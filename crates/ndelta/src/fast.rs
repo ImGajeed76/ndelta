@@ -56,11 +56,15 @@ fn extra_bits(code: usize) -> u32 {
     }
 }
 
-/// Kind of the copy `src` is, as the contexts after it see it.
-fn kind_of(src: Src) -> usize {
-    let mut st = State::new();
-    st.apply(src, 0);
-    st.kind()
+/// Kind of the copy `src` is, as the contexts after it see it (see [`State::kind`]).
+const fn kind_of(src: Src) -> usize {
+    match src {
+        Src::Rep(0) => 1,
+        Src::Rep(DIAGONAL) => 3,
+        Src::Rep(_) => 2,
+        Src::Base(_) => 4,
+        Src::Target(_) => 5,
+    }
 }
 
 /// Class of the byte before a literal, the literal's context.
@@ -521,10 +525,16 @@ impl Prices {
         run + self.sources[ctx][code] + (extra << crate::rc::PRICE_FRAC)
     }
 
-    /// The length of a copy from `src`.
+    /// Length prices for copies from `src`, for [`Prices::length_in`].
     #[inline]
-    pub(crate) fn length(&self, src: Src, len: usize) -> u32 {
-        Self::value(&self.lengths[kind_of(src)], len as u64 - 1)
+    pub(crate) fn lengths_for(&self, src: Src) -> &[u32] {
+        &self.lengths[kind_of(src)]
+    }
+
+    /// The length of a copy whose length prices are `table`.
+    #[inline]
+    pub(crate) fn length_in(table: &[u32], len: usize) -> u32 {
+        Self::value(table, len as u64 - 1)
     }
 }
 

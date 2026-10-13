@@ -612,8 +612,13 @@ impl Parser<'_> {
         }
         let all = self.cfg.all_lengths;
         let lengths = (lo.max(c.back + 1)..=len.min(all)).chain((len > all).then_some(len));
+        let fast_lengths = fast.map(|p| p.lengths_for(src));
         for l in lengths {
-            let cost = head + fast.map_or_else(|| self.model.len_price(src, l), |p| p.length(src, l));
+            let cost = head
+                + fast_lengths.map_or_else(
+                    || self.model.len_price(src, l),
+                    |table| crate::fast::Prices::length_in(table, l),
+                );
             if cost < self.nodes[from + l].cost {
                 self.nodes[from + l] = Node {
                     cost,
