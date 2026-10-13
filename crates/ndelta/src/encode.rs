@@ -658,16 +658,6 @@ impl Parser<'_> {
         }
     }
 
-    fn literal(&mut self, i: usize) {
-        self.record_literal();
-        #[cfg(feature = "research")]
-        stats::literal_byte(self.new[i]);
-        let prev = self.prev(i);
-        let matched = self.st.match_byte(self.base, &self.new[..i]);
-        self.model
-            .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], matched);
-    }
-
     /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking.
     fn best_greedy(
         &self,
@@ -717,13 +707,13 @@ impl Parser<'_> {
             let _ = score;
             self.misses = 0;
             let from = i - c.back;
-            for p in pending..from {
-                self.literal(p);
+            for _ in pending..from {
+                self.record_literal();
+                self.st.push_literal();
             }
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
-            self.model
-                .encode_copy(&mut self.enc, &mut self.st, src, len);
+            self.st.apply(src, len);
             self.ops.push((Some(src), len));
             let edge = self.cfg.target_edge;
             let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
@@ -733,8 +723,9 @@ impl Parser<'_> {
             i = from + len;
             pending = i;
         }
-        for p in pending..n {
-            self.literal(p);
+        for _ in pending..n {
+            self.record_literal();
+            self.st.push_literal();
         }
         self.cands = cands;
     }
@@ -834,12 +825,22 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
         );
     }
     let ops = std::mem::take(&mut parser.ops);
-    let inline = parser.enc.finish(start);
     let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+    let prefix = parser.enc.prefix().to_vec();
+    let inline = if cfg.greedy {
+        if literals >= SEPARATE_ONLY_LITERALS {
+            let mut separated = prefix;
+            encode_separated(new, &ops, literals, &mut separated);
+            return (separated, true);
+        }
+        encode_inline(base, new, &ops, prefix.clone())
+    } else {
+        parser.enc.finish(start)
+    };
     if literals < SEPARATE_MIN_LITERALS {
         return (inline, false);
     }
-    let mut separated = inline[..start].to_vec();
+    let mut separated = prefix;
     encode_separated(new, &ops, literals, &mut separated);
     let tolerance = inline.len() / 100 * cfg.separate_slack;
     if separated.len() <= inline.len() + tolerance {
@@ -847,6 +848,32 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     } else {
         (inline, false)
     }
+}
+
+/// The greedy parser codes literal-heavy deltas with separate literals without comparing.
+const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
+
+/// Codes recorded `ops` with literals inline, as the decoder's default layout expects.
+fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], out: Vec<u8>) -> Vec<u8> {
+    let start = out.len();
+    let mut enc = Encoder::new(out);
+    let mut model = Model::new();
+    model.seed_literals(base);
+    let mut st = State::new();
+    let mut i = 0;
+    for &(src, len) in ops {
+        match src {
+            None => {
+                for p in i..i + len {
+                    let matched = st.match_byte(base, &new[..p]);
+                    model.encode_literal(&mut enc, &mut st, crate::codec::lit_context(new, p), new[p], matched);
+                }
+            }
+            Some(src) => model.encode_copy(&mut enc, &mut st, src, len),
+        }
+        i += len;
+    }
+    enc.finish(start)
 }
 
 /// Literal deltas smaller than this always stay inline; their decode speed does not matter.
