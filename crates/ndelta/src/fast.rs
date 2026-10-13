@@ -311,8 +311,9 @@ const GROUP_SINGLE: u64 = 1;
 const GROUP_PER_CONTEXT: u64 = 2;
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
-fn finish(items: &[Item], out: &mut Vec<u8>) {
-    let set = all_prices()
+/// The static table set under which `items` cost least.
+fn choose_set(items: &[Item]) -> usize {
+    all_prices()
         .iter()
         .enumerate()
         .map(|(k, p)| {
@@ -328,7 +329,11 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
             (cost, k)
         })
         .min()
-        .map_or(0, |(_, k)| k);
+        .map_or(0, |(_, k)| k)
+}
+
+fn finish(items: &[Item], out: &mut Vec<u8>) {
+    let set = choose_set(items);
     let static_tables = &all_tables()[set];
     let static_prices = &all_prices()[set];
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
