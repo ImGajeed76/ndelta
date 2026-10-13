@@ -1,3 +1,5 @@
+//! Randomized roundtrip and corruption tests.
+
 #![allow(clippy::unwrap_used)]
 
 struct Rng(u64);
@@ -212,8 +214,14 @@ fn output_limit_is_enforced() {
     let new = vec![b'z'; 10_000];
     let delta = ndelta::encode(base, &new);
     assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
-    assert_eq!(ndelta::decode_with_limit(base, &delta, 9_999), Err(ndelta::Error::TooLarge));
-    assert_eq!(ndelta::decode_with_limit(base, &delta, 10_000).unwrap(), new);
+    assert_eq!(
+        ndelta::decode_with_limit(base, &delta, 9_999),
+        Err(ndelta::Error::TooLarge)
+    );
+    assert_eq!(
+        ndelta::decode_with_limit(base, &delta, 10_000).unwrap(),
+        new
+    );
 }
 
 #[test]
@@ -224,7 +232,10 @@ fn large_inputs_use_parallel_segments() {
     for threads in [1, 4] {
         let options = ndelta::Options::level(1).threads(threads);
         let delta = ndelta::encode_with(&base, &new, options);
-        assert!(ndelta::decode(&base, &delta).unwrap() == new, "threads {threads}");
+        assert!(
+            ndelta::decode(&base, &delta).unwrap() == new,
+            "threads {threads}"
+        );
     }
 }
 
@@ -235,11 +246,21 @@ fn streaming_matches_in_memory_decoding() {
         let base = text(&mut rng, size);
         let new = mutate(&mut rng, &base, 200);
         let mut delta = Vec::new();
-        let written = ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut delta, ndelta::Options::level(1)).unwrap();
+        let written = ndelta::encode_stream(
+            &base,
+            &new[..],
+            new.len() as u64,
+            &mut delta,
+            ndelta::Options::level(1),
+        )
+        .unwrap();
         assert_eq!(written, delta.len() as u64);
         let mut back = Vec::new();
         ndelta::decode_stream(&base, &delta[..], &mut back).unwrap();
         assert!(back == new, "stream roundtrip {size}");
-        assert!(ndelta::decode(&base, &delta).unwrap() == new, "in-memory decode of stream {size}");
+        assert!(
+            ndelta::decode(&base, &delta).unwrap() == new,
+            "in-memory decode of stream {size}"
+        );
     }
 }

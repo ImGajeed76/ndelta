@@ -14,6 +14,7 @@ unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
+missing_docs = "warn"
 unused_qualifications = "warn"
 
 [workspace.lints.clippy]

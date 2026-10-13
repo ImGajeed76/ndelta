@@ -1,3 +1,5 @@
+//! Times decoding of a list of pairs.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {

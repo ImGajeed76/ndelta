@@ -1,3 +1,5 @@
+//! Regression cases found while developing.
+
 #![allow(clippy::unwrap_used)]
 
 fn check(base: &[u8], new: &[u8]) {

@@ -1,3 +1,5 @@
+//! Encodes one pair repeatedly, for profiling.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
 fn main() {

@@ -1,3 +1,5 @@
+//! Trains the operation priors from a list of pairs.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
 fn main() {

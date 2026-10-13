@@ -143,8 +143,16 @@ fn all_tables() -> &'static [Tables] {
         SETS.iter()
             .map(|set| Tables {
                 runs: set.runs.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
-                sources: set.sources.iter().map(|t| Table::new(t, SRC_CODES)).collect(),
-                lengths: set.lengths.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
+                sources: set
+                    .sources
+                    .iter()
+                    .map(|t| Table::new(t, SRC_CODES))
+                    .collect(),
+                lengths: set
+                    .lengths
+                    .iter()
+                    .map(|t| Table::new(t, LEN_CODES))
+                    .collect(),
                 literals: set.literals.iter().map(|t| Table::new(t, 256)).collect(),
             })
             .collect()
@@ -205,7 +213,11 @@ impl Writer {
 }
 
 fn mask(count: u32) -> u64 {
-    if count >= 64 { u64::MAX } else { (1u64 << count) - 1 }
+    if count >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    }
 }
 
 /// Frequencies summing to `SCALE` for the symbols counted in `counts`.
@@ -247,7 +259,12 @@ fn put_number(items: &mut Vec<Item>, mut value: u64) {
 /// Description of a fitted table: entry count, then per present symbol the gap to the
 /// previous one and its frequency minus one.
 fn describe(freq: &[u16], items: &mut Vec<Item>) {
-    let present: Vec<(usize, u16)> = freq.iter().copied().enumerate().filter(|&(_, f)| f > 0).collect();
+    let present: Vec<(usize, u16)> = freq
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, f)| f > 0)
+        .collect();
     put_number(items, present.len() as u64);
     let mut next = 0;
     for (symbol, f) in present {
@@ -283,7 +300,11 @@ impl Fitted {
 }
 
 /// A fitted table for `counts` and its cost in price units: symbols plus description.
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn fit(counts: &[u32]) -> (Vec<u16>, u64) {
     let freq = normalize(counts);
     let bits: f64 = counts
@@ -320,9 +341,11 @@ fn choose_set(items: &[Item]) -> usize {
             let cost: u64 = items
                 .iter()
                 .map(|item| match *item {
-                    Item::Symbol { group, ctx, symbol } => {
-                        u64::from(p.symbol(usize::from(group), usize::from(ctx), usize::from(symbol)))
-                    }
+                    Item::Symbol { group, ctx, symbol } => u64::from(p.symbol(
+                        usize::from(group),
+                        usize::from(ctx),
+                        usize::from(symbol),
+                    )),
                     Item::Bits(..) => 0,
                 })
                 .sum();
@@ -524,10 +547,26 @@ fn all_prices() -> &'static [Prices] {
         all_tables()
             .iter()
             .map(|t| Prices {
-                runs: t.runs.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
-                sources: t.sources.iter().map(|x| symbol_prices(x, SRC_ESC_BITS)).collect(),
-                lengths: t.lengths.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
-                literals: t.literals.iter().map(|x| symbol_prices(x, LIT_ESC_BITS)).collect(),
+                runs: t
+                    .runs
+                    .iter()
+                    .map(|x| symbol_prices(x, LEN_ESC_BITS))
+                    .collect(),
+                sources: t
+                    .sources
+                    .iter()
+                    .map(|x| symbol_prices(x, SRC_ESC_BITS))
+                    .collect(),
+                lengths: t
+                    .lengths
+                    .iter()
+                    .map(|x| symbol_prices(x, LEN_ESC_BITS))
+                    .collect(),
+                literals: t
+                    .literals
+                    .iter()
+                    .map(|x| symbol_prices(x, LIT_ESC_BITS))
+                    .collect(),
             })
             .collect()
     })
@@ -686,7 +725,12 @@ impl Reader<'_> {
 }
 
 /// Decodes a delta written by [`encode`].
-pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(
+    base: &[u8],
+    data: &[u8],
+    new_len: usize,
+    cursor: usize,
+) -> Result<Vec<u8>, Error> {
     if new_len == 0 {
         return Ok(Vec::new());
     }
@@ -697,10 +741,17 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
     let t = all_tables().get(set).ok_or(Error::Corrupt)?;
     let fitted = r.read_tables()?;
     let table = |group: usize, ctx: usize| fitted.table(t, group, ctx);
-    let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(data.len() << 6).saturating_add(1 << 16)));
+    let mut out = Vec::with_capacity(
+        new_len.min(
+            base.len()
+                .saturating_add(data.len() << 6)
+                .saturating_add(1 << 16),
+        ),
+    );
     let mut st = State::at(cursor);
     while out.len() < new_len {
-        let run = usize::try_from(r.length(table(RUNS_GROUP, st.kind()))?).map_err(|_| Error::Corrupt)?;
+        let run =
+            usize::try_from(r.length(table(RUNS_GROUP, st.kind()))?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
@@ -738,7 +789,9 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
             }
             _ => return Err(Error::Corrupt),
         };
-        let len = r.length(table(LENGTHS_GROUP, kind_of(src)))?.saturating_add(1);
+        let len = r
+            .length(table(LENGTHS_GROUP, kind_of(src)))?
+            .saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -766,10 +819,16 @@ mod tests {
     #[test]
     fn tables_cover_the_scale() {
         for t in all_tables() {
-        for table in t.runs.iter().chain(&t.sources).chain(&t.lengths).chain(&t.literals) {
-            let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
-            assert_eq!(total, SCALE);
-        }
+            for table in t
+                .runs
+                .iter()
+                .chain(&t.sources)
+                .chain(&t.lengths)
+                .chain(&t.literals)
+            {
+                let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
+                assert_eq!(total, SCALE);
+            }
         }
     }
 }

@@ -1,6 +1,10 @@
 //! Command-line front end: `ndelta encode|decode|info`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr, clippy::cast_precision_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::cast_precision_loss
+)]
 
 use std::fs;
 use std::io::{self, Write};
@@ -21,7 +25,9 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
 /// The output file, or stdout.
 fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
     Ok(match path {
-        Some(p) => Box::new(io::BufWriter::new(fs::File::create(p).map_err(|e| format!("{p}: {e}"))?)),
+        Some(p) => Box::new(io::BufWriter::new(
+            fs::File::create(p).map_err(|e| format!("{p}: {e}"))?,
+        )),
         None => Box::new(io::BufWriter::new(io::stdout().lock())),
     })
 }
@@ -61,8 +67,14 @@ fn run(args: &[String]) -> Result<(), String> {
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
             let options = ndelta::Options::level(level.unwrap_or(3));
             let start = Instant::now();
-            let size = ndelta::encode_stream(&base, io::BufReader::new(file), new_len, output(out)?, options)
-                .map_err(|e| e.to_string())?;
+            let size = ndelta::encode_stream(
+                &base,
+                io::BufReader::new(file),
+                new_len,
+                output(out)?,
+                options,
+            )
+            .map_err(|e| e.to_string())?;
             eprintln!(
                 "{new_len} -> {size} bytes ({:.3}% of new) in {:.2?}",
                 100.0 * size as f64 / new_len.max(1) as f64,
@@ -73,11 +85,14 @@ fn run(args: &[String]) -> Result<(), String> {
         ("decode", [base, delta]) => {
             let base = read(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
-            ndelta::decode_stream(&base, io::BufReader::new(file), output(out)?).map_err(|e| e.to_string())?;
+            ndelta::decode_stream(&base, io::BufReader::new(file), output(out)?)
+                .map_err(|e| e.to_string())?;
             Ok(())
         }
         ("info", [base, delta]) => {
-            let base_len = fs::metadata(base).map_err(|e| format!("{base}: {e}"))?.len();
+            let base_len = fs::metadata(base)
+                .map_err(|e| format!("{base}: {e}"))?
+                .len();
             let delta = read(delta)?;
             let base_len = usize::try_from(base_len).map_err(|e| e.to_string())?;
             let len = ndelta::decoded_len(base_len, &delta).map_err(|e| e.to_string())?;

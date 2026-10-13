@@ -1,3 +1,5 @@
+//! Encodes and decodes a list of pairs, printing totals.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {

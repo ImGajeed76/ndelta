@@ -1,3 +1,5 @@
+//! Research statistics: where the bits go.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {

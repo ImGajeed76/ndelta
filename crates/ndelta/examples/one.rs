@@ -1,3 +1,5 @@
+//! Encodes and decodes one pair, printing sizes and times.
+
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
 fn main() {

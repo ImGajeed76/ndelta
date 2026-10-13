@@ -105,7 +105,12 @@ impl<const LEN: usize> Index<LEN> {
 
     /// Inserts every position from `positions` in order, as repeated `insert` calls would,
     /// with the buckets split among `threads` threads that each own a range of them.
-    fn fill(&mut self, data: &[u8], positions: impl Iterator<Item = usize> + Clone + Send, threads: usize) {
+    fn fill(
+        &mut self,
+        data: &[u8],
+        positions: impl Iterator<Item = usize> + Clone + Send,
+        threads: usize,
+    ) {
         let parts = threads.next_power_of_two().min(1 << self.bits);
         if parts <= 1 {
             for pos in positions {
@@ -576,7 +581,8 @@ impl Parser<'_> {
         } else {
             self.model.prepare_literal(self.prev(i));
             let matched = st.match_byte(self.base, &self.new[..i]);
-            self.model.literal_price(st, self.prev(i), self.new[i], matched)
+            self.model
+                .literal_price(st, self.prev(i), self.new[i], matched)
         };
         let cost = self.nodes[j].cost + price;
         if self.nodes.len() < j + 2 {
@@ -606,7 +612,10 @@ impl Parser<'_> {
         let src = origin_st.canonical(c.src);
         let fast = self.cfg.fast.then(crate::fast::prices);
         let head = self.nodes[from].cost
-            + fast.map_or_else(|| self.model.src_price(&origin_st, src), |p| p.head(&origin_st, src));
+            + fast.map_or_else(
+                || self.model.src_price(&origin_st, src),
+                |p| p.head(&origin_st, src),
+            );
         if self.nodes.len() < from + len + 1 {
             self.nodes.resize(from + len + 1, EMPTY);
         }
@@ -754,7 +763,10 @@ impl Parser<'_> {
             .map(|c| {
                 let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
                 let gain = i64::try_from(c.len).unwrap_or(i64::MAX / 16) * 8;
-                (gain - Self::source_bits(st, st.canonical(c.src)) - len_bits, *c)
+                (
+                    gain - Self::source_bits(st, st.canonical(c.src)) - len_bits,
+                    *c,
+                )
             })
             .max_by_key(|&(score, _)| score)
             .filter(|&(score, _)| score > 8)
@@ -867,18 +879,26 @@ impl<'a> Shared<'a> {
     ) -> Self {
         let (lo, hi) = edges.map_or((0, 0), |(prefix, suffix)| {
             let lo = prefix.saturating_sub(cfg.margin);
-            (lo, (base.len() - suffix + cfg.margin).min(base.len()).max(lo))
+            (
+                lo,
+                (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
+            )
         });
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
         let mut base_index = BaseIndex::new(span, cfg.base_ways);
         let last = base.len().saturating_sub(BASE_HASH_LEN);
-        let positions = std::iter::successors((base.len() >= BASE_HASH_LEN).then_some(0), move |&pos| {
-            let next = pos + if pos >= lo && pos < hi { dense } else { far };
-            (next <= last).then_some(next)
-        });
-        let threads = if base.len() >= PARALLEL_INDEX_MIN { threads } else { 1 };
+        let positions =
+            std::iter::successors((base.len() >= BASE_HASH_LEN).then_some(0), move |&pos| {
+                let next = pos + if pos >= lo && pos < hi { dense } else { far };
+                (next <= last).then_some(next)
+            });
+        let threads = if base.len() >= PARALLEL_INDEX_MIN {
+            threads
+        } else {
+            1
+        };
         base_index.fill(base, positions, threads);
         let sa = new
             .filter(|_| cfg.suffix_array)
@@ -911,14 +931,20 @@ impl<'a> Shared<'a> {
             None
         };
         found.unwrap_or_else(|| {
-            let scaled = u128::from(start as u64) * self.base.len() as u128 / self.new_len.max(1) as u128;
+            let scaled =
+                u128::from(start as u64) * self.base.len() as u128 / self.new_len.max(1) as u128;
             usize::try_from(scaled).unwrap_or(0)
         })
     }
 
     /// Encodes the segment `new`, which begins at `start` in the new data, on its own, with
     /// the base cursor starting at `cursor`.
-    pub(crate) fn encode_segment(&self, new: &[u8], start: usize, cursor: usize) -> (Vec<u8>, Layout) {
+    pub(crate) fn encode_segment(
+        &self,
+        new: &[u8],
+        start: usize,
+        cursor: usize,
+    ) -> (Vec<u8>, Layout) {
         let (base, cfg) = (self.base, self.cfg);
         let target_span = if cfg.target_edge > new.len() {
             new.len()
@@ -972,7 +998,10 @@ impl<'a> Shared<'a> {
                 return (fast, Layout::Fast);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
-                (encode_separated(new, &ops, literals, cursor), Layout::Separated)
+                (
+                    encode_separated(new, &ops, literals, cursor),
+                    Layout::Separated,
+                )
             } else {
                 (encode_inline(base, new, &ops, cursor), Layout::Inline)
             };
@@ -985,7 +1014,10 @@ impl<'a> Shared<'a> {
         }
         let inline = if cfg.greedy {
             if literals >= SEPARATE_ONLY_LITERALS {
-                return (encode_separated(new, &ops, literals, cursor), Layout::Separated);
+                return (
+                    encode_separated(new, &ops, literals, cursor),
+                    Layout::Separated,
+                );
             }
             encode_inline(base, new, &ops, cursor)
         } else {
@@ -1022,7 +1054,13 @@ fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: 
             None => {
                 for p in i..i + len {
                     let matched = st.match_byte(base, &new[..p]);
-                    model.encode_literal(&mut enc, &mut st, crate::codec::lit_context(new, p), new[p], matched);
+                    model.encode_literal(
+                        &mut enc,
+                        &mut st,
+                        crate::codec::lit_context(new, p),
+                        new[p],
+                        matched,
+                    );
                 }
             }
             Some(src) => model.encode_copy(&mut enc, &mut st, src, len),
@@ -1036,7 +1074,12 @@ fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: 
 const SEPARATE_MIN_LITERALS: usize = 1024;
 
 /// Codes `ops` with the literals in a separate block-coded stream.
-fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, cursor: usize) -> Vec<u8> {
+fn encode_separated(
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    literals: usize,
+    cursor: usize,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + literals);
     let mut bytes = Vec::with_capacity(literals);
     let mut i = 0;

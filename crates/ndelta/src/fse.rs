@@ -67,7 +67,10 @@ impl Table {
                 _ => {
                     let max_bits = LOG - (u32::from(f) - 1).ilog2();
                     let min_state_plus = u32::from(f) << max_bits;
-                    ((max_bits << 16).wrapping_sub(min_state_plus), cumul[s] as i32 - i32::from(f))
+                    (
+                        (max_bits << 16).wrapping_sub(min_state_plus),
+                        cumul[s] as i32 - i32::from(f),
+                    )
                 }
             })
             .collect();
@@ -245,7 +248,13 @@ mod tests {
         let total: u32 = counts.iter().sum();
         let mut freq: Vec<u16> = counts
             .iter()
-            .map(|&c| if c == 0 { 0 } else { ((c as usize * SIZE) / total as usize).max(1) as u16 })
+            .map(|&c| {
+                if c == 0 {
+                    0
+                } else {
+                    ((c as usize * SIZE) / total as usize).max(1) as u16
+                }
+            })
             .collect();
         let sum: i32 = freq.iter().map(|&f| i32::from(f)).sum();
         let big = (0..freq.len()).max_by_key(|&i| freq[i]).unwrap_or(0);

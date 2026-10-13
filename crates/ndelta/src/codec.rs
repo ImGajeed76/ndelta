@@ -552,7 +552,13 @@ fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
 }
 
 /// Appends the `len` bytes copy `src` names, checking every bound.
-pub(crate) fn copy_into(out: &mut Vec<u8>, base: &[u8], st: &State, src: Src, len: usize) -> Result<(), Error> {
+pub(crate) fn copy_into(
+    out: &mut Vec<u8>,
+    base: &[u8],
+    st: &State,
+    src: Src,
+    len: usize,
+) -> Result<(), Error> {
     if let Src::Target(dist) = src {
         if dist == 0 || dist > out.len() {
             return Err(Error::Corrupt);
@@ -652,7 +658,12 @@ fn decode_copy(
 }
 
 /// Decodes a delta whose literals are coded inline with the operations.
-pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(
+    base: &[u8],
+    stream: &[u8],
+    new_len: usize,
+    cursor: usize,
+) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();

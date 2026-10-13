@@ -42,7 +42,8 @@ pub fn encode_stream(
     options: Options,
 ) -> io::Result<u64> {
     let segment = 1usize << STREAM_SEGMENT_LOG;
-    let total = usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let total =
+        usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if total < 2 * segment {
         let data = read_window(&mut new, total)?;
         if data.len() != total {
@@ -74,7 +75,10 @@ pub fn encode_stream(
         }
         let parts = parallel(windows.len(), threads, |k| {
             let cursor = shared.cursor_for(&windows[k], offsets[k]);
-            (cursor, shared.encode_segment(&windows[k], offsets[k], cursor))
+            (
+                cursor,
+                shared.encode_segment(&windows[k], offsets[k], cursor),
+            )
         });
         for (cursor, (body, layout)) in parts {
             let mut frame = Vec::with_capacity(20);
@@ -133,12 +137,16 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         let mut batch = Vec::with_capacity(threads);
         let mut at = done;
         while batch.len() < threads && at < new_len {
-            let cursor = usize::try_from(read_varint_io(&mut delta)?).map_err(|_| invalid(Error::Corrupt))?;
+            let cursor = usize::try_from(read_varint_io(&mut delta)?)
+                .map_err(|_| invalid(Error::Corrupt))?;
             let word = read_varint_io(&mut delta)?;
             if word >> 2 > max_body {
                 return Err(invalid(Error::Corrupt));
             }
-            let body = read_window(&mut delta, usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?)?;
+            let body = read_window(
+                &mut delta,
+                usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?,
+            )?;
             if body.len() as u64 != word >> 2 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }

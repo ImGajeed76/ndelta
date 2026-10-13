@@ -19,9 +19,9 @@ pub use stream::{decode_stream, encode_stream};
 mod model;
 mod priors;
 mod rans;
-mod stream;
 mod rc;
 mod sa;
+mod stream;
 mod tune;
 
 use std::fmt;
@@ -108,12 +108,18 @@ fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
 
 /// Header of a coded delta: size difference, a two-bit layout and a clear low bit.
 fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
-    write_varint(out, (size_diff(base, new) << 3) | (layout << 1) | MODE_CODED);
+    write_varint(
+        out,
+        (size_diff(base, new) << 3) | (layout << 1) | MODE_CODED,
+    );
 }
 
 /// Header of a segmented delta of `new_len` bytes against a base of `base_len`.
 fn segmented_header(out: &mut Vec<u8>, base_len: u64, new_len: u64) {
-    write_varint(out, (size_diff_of(base_len, new_len) << 3) | (LAYOUT_SEGMENTED << 1) | MODE_CODED);
+    write_varint(
+        out,
+        (size_diff_of(base_len, new_len) << 3) | (LAYOUT_SEGMENTED << 1) | MODE_CODED,
+    );
 }
 
 /// Mode, layout and size difference from a header value.
@@ -150,7 +156,10 @@ fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + S
             .collect();
         workers
             .into_iter()
-            .flat_map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .flat_map(|w| {
+                w.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
             .collect()
     });
     results.sort_unstable_by_key(|r| r.0);
@@ -209,7 +218,8 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        let level = u8::try_from(tune::get("LEVEL", usize::from(self.level))).unwrap_or(DEFAULT_LEVEL);
+        let level =
+            u8::try_from(tune::get("LEVEL", usize::from(self.level))).unwrap_or(DEFAULT_LEVEL);
         encode::Config::level(level)
     }
 }
@@ -255,7 +265,14 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return simple.clone();
     }
     let threads = options.thread_count();
-    let shared = encode::Shared::build(base, Some(new), Some((prefix, suffix)), new.len(), options.config(), threads);
+    let shared = encode::Shared::build(
+        base,
+        Some(new),
+        Some((prefix, suffix)),
+        new.len(),
+        options.config(),
+        threads,
+    );
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
@@ -268,11 +285,18 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         write_varint(&mut coded, u64::from(segment_log));
         let count = new.len().div_ceil(segment);
         let window = |k: usize| &new[k * segment..((k + 1) * segment).min(new.len())];
-        let cursors: Vec<usize> = (0..count).map(|k| shared.cursor_for(window(k), k * segment)).collect();
-        let parts = parallel(count, threads, |k| shared.encode_segment(window(k), k * segment, cursors[k]));
+        let cursors: Vec<usize> = (0..count)
+            .map(|k| shared.cursor_for(window(k), k * segment))
+            .collect();
+        let parts = parallel(count, threads, |k| {
+            shared.encode_segment(window(k), k * segment, cursors[k])
+        });
         for ((body, layout), cursor) in parts.iter().zip(&cursors) {
             write_varint(&mut coded, *cursor as u64);
-            write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
+            write_varint(
+                &mut coded,
+                ((body.len() as u64) << 2) | layout_code(*layout),
+            );
             coded.extend_from_slice(body);
         }
     } else {
@@ -303,7 +327,13 @@ fn layout_code(layout: encode::Layout) -> u64 {
 }
 
 /// Decodes one segment of `len` bytes coded in `layout`.
-fn decode_segment(base: &[u8], body: &[u8], layout: u64, len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+fn decode_segment(
+    base: &[u8],
+    body: &[u8],
+    layout: u64,
+    len: usize,
+    cursor: usize,
+) -> Result<Vec<u8>, Error> {
     match layout {
         LAYOUT_INLINE => codec::decode(base, body, len, cursor),
         LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
@@ -331,13 +361,21 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         let cursor = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         let word = next(&mut pos)?;
         let len = usize::try_from(word >> 2).map_err(|_| Error::Corrupt)?;
-        let body = data.get(pos..pos.saturating_add(len)).ok_or(Error::Truncated)?;
+        let body = data
+            .get(pos..pos.saturating_add(len))
+            .ok_or(Error::Truncated)?;
         pos += len;
         parts.push((cursor, word & 3, body));
     }
     let decoded = parallel(count, threads_available(), |k| {
         let (cursor, layout, body) = parts[k];
-        decode_segment(base, body, layout, segment.min(new_len - k * segment), cursor)
+        decode_segment(
+            base,
+            body,
+            layout,
+            segment.min(new_len - k * segment),
+            cursor,
+        )
     });
     let mut out = Vec::with_capacity(new_len);
     for part in decoded {
