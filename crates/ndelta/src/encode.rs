@@ -1011,17 +1011,7 @@ impl<'a> Shared<'a> {
                 } else {
                     std::mem::replace(&mut parser.enc, Encoder::new(Vec::new())).finish(0)
                 };
-                let inline = (inline, Layout::Inline);
-                if literals < SEPARATE_MIN_LITERALS {
-                    inline
-                } else {
-                    let separated = encode_separated(base, new, &ops, literals, cursor);
-                    if separated.len() < inline.0.len() {
-                        (separated, Layout::Separated)
-                    } else {
-                        inline
-                    }
-                }
+                inline_or_separated(base, new, &ops, literals, cursor, inline)
             };
             let adaptive = approximate(base, new, &ops, cursor, adaptive, false);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
@@ -1353,6 +1343,27 @@ fn order0_bits(data: &[u8]) -> f64 {
             c * (n / c).log2()
         })
         .sum()
+}
+
+/// The inline coding of `ops`, or the separated one if there are enough literals for it to
+/// be smaller.
+fn inline_or_separated(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    literals: usize,
+    cursor: usize,
+    inline: Vec<u8>,
+) -> (Vec<u8>, Layout) {
+    if literals < SEPARATE_MIN_LITERALS {
+        return (inline, Layout::Inline);
+    }
+    let separated = encode_separated(base, new, ops, literals, cursor);
+    if separated.len() < inline.len() {
+        (separated, Layout::Separated)
+    } else {
+        (inline, Layout::Inline)
+    }
 }
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
