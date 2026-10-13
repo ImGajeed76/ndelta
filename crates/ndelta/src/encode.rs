@@ -220,6 +220,7 @@ impl Config {
                 separate_slack: 3,
             },
             2 => Self {
+                far_stride: 8,
                 greedy: false,
                 fast: true,
                 fast_slack: 10,
