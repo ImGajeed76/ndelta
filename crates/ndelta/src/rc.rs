@@ -56,6 +56,28 @@ fn update(prob: &mut Prob, bit: bool) {
     *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }
 
+/// A 16-bit probability of a zero bit, stored XOR `0x8000` so that zeroed memory means ½,
+/// adapting at a fixed rate of 1/16. Its finer resolution makes near-certain bits cheaper
+/// than a [`Prob`] can (down to about 0.0003 bits instead of 0.005).
+pub(crate) type FineProb = u16;
+
+const FINE_HALF: u16 = 0x8000;
+const FINE_SHIFT: u32 = 4;
+
+#[inline(always)]
+fn fine_update(prob: &mut FineProb, bit: bool) {
+    let p = u32::from(*prob ^ FINE_HALF);
+    let p = if bit {
+        p - (p >> FINE_SHIFT)
+    } else {
+        p + ((0x1_0000 - p) >> FINE_SHIFT)
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        *prob = p as u16 ^ FINE_HALF;
+    }
+}
+
 #[inline(always)]
 pub(crate) fn price(prob: Prob, bit: bool) -> u32 {
     let p = get(prob);
@@ -115,6 +137,22 @@ impl Encoder {
             cache: 0,
             cache_size: 1,
             out,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn fine_bit(&mut self, prob: &mut FineProb, bit: bool) {
+        let bound = (self.range >> 16) * u32::from(*prob ^ FINE_HALF);
+        if bit {
+            self.low += u64::from(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        fine_update(prob, bit);
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
         }
     }
 
@@ -221,6 +259,21 @@ impl<'a> Decoder<'a> {
         let byte = self.data.get(self.pos).copied().unwrap_or(0);
         self.pos += 1;
         byte
+    }
+
+    #[inline(always)]
+    pub(crate) fn fine_bit(&mut self, prob: &mut FineProb) -> bool {
+        let bound = (self.range >> 16) * u32::from(*prob ^ FINE_HALF);
+        let bit = self.code >= bound;
+        let mask = u32::from(bit).wrapping_neg();
+        self.code -= bound & mask;
+        self.range = ((self.range - bound) & mask) | (bound & !mask);
+        fine_update(prob, bit);
+        while self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
+        bit
     }
 
     #[inline(always)]

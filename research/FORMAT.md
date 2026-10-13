@@ -71,12 +71,21 @@ plus 4 modeled mantissa bits plus raw bits), length the same way.
 
 ## Separated layout
 
-A varint `(literal count << 1) | diffs`, the literals as rANS blocks (`rans.rs`: per 128 KiB block a mode
-byte, stored / single byte / order-0 rANS with a 12-bit table), then a range-coded stream
-like the inline one, where each copy is preceded by the length of the literal run before
-it. If `diffs` is set, the k-th literal of a run is stored as `byte - base[last_end + run +
-k]` (wrapping; 0 past the end of the base): bsdiff's add bytes, for recompiled code whose
-addresses moved.
+A varint `(literal count << 2) | mode`, the literals as rANS blocks (`rans.rs`: per 128 KiB
+block a mode byte, stored / single byte / order-0 rANS with a 12-bit table), then a
+range-coded stream like the inline one, where each copy is preceded by the length of the
+literal run before it. Modes:
+
+- `0`: the literals are the bytes.
+- `1`: the k-th literal of a run is stored as `byte - base[last_end + run + k]` (wrapping; 0
+  past the end of the base): bsdiff's add bytes, for recompiled code whose addresses moved.
+- `2`: raw literals, and base copies are *approximate* (`approx.rs`). After each base copy's
+  operation: an "exact" bit (context: the previous copy's bit). If not exact, per copied
+  byte a changed flag, coded with a 16-bit probability (rate 1/16, zeroed memory = ½) in the
+  context of the base byte before it, whether the previous byte changed, and whether the
+  distance since the last change equals the gap between the last two changes, or between
+  the two before. A changed byte adds a nonzero difference, coded as an 8-bit bit tree in
+  the context of the previous difference. These states carry over across copies.
 
 ## Fast layout (static tables)
 

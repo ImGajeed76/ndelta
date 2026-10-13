@@ -7,6 +7,7 @@
 //! assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 //! ```
 
+mod approx;
 mod codec;
 mod encode;
 mod fast;

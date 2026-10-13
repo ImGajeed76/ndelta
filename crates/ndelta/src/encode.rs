@@ -1,4 +1,6 @@
-use crate::codec::{DIAGONAL, MIN_BASE_COPY, MIN_TARGET_COPY, Model, REPS, Src, State};
+use crate::codec::{
+    DIAGONAL, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, REPS, Src, State,
+};
 use crate::rc::Encoder;
 
 const BASE_HASH_LEN: usize = 6;
@@ -1060,11 +1062,13 @@ const MIN_JOINS: usize = 8;
 
 /// bsdiff's approximate copies in this format: where two base copies lie on one diagonal
 /// with a few bytes between them, the operations between become literals, which the
-/// separated layout codes as differences from the base. Returns `None` when too few
+/// separated layout codes as differences from the base. With `chain`, the copies and
+/// everything between them become one approximate copy instead. Returns `None` when too few
 /// stretches merge to matter.
 fn merge_diagonals(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    chain: bool,
 ) -> Option<Vec<(Option<Src>, usize)>> {
     let mut st = State::at(cursor);
     let mut absolute = Vec::with_capacity(ops.len());
@@ -1083,28 +1087,37 @@ fn merge_diagonals(
     }
     let mut merged: Vec<(Option<Src>, usize)> = Vec::with_capacity(absolute.len());
     let mut joins = 0;
-    // Output and base end of the last few base copies, and their indices in `merged`.
-    let mut recent: Vec<(usize, usize, usize)> = Vec::with_capacity(MERGE_RECENT + 1);
+    // Output and base end of the last few base copies (extended over folded copies), their
+    // indices in `merged`, and where their literals start.
+    let mut recent: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(MERGE_RECENT + 1);
     let mut o = 0;
     for &(src, len) in &absolute {
         if let Some(Src::Base(offset)) = src {
-            let on_diagonal = recent.iter().rev().copied().find(|&(o_end, b_end, _)| {
+            let on_diagonal = recent.iter().rev().copied().find(|&(o_end, b_end, _, _)| {
                 let gap = o - o_end;
                 gap > 0 && gap <= MERGE_GAP && offset.checked_sub(b_end) == Some(gap)
             });
-            if let Some((o_end, _, at)) = on_diagonal
-                && merged[at + 1..].iter().any(|op| op.0.is_some())
+            if let Some((_, _, at, copy_end)) = on_diagonal
+                && (chain || merged[at + 1..].iter().any(|op| op.0.is_some()))
             {
                 merged.truncate(at + 1);
-                merged.push((None, o - o_end));
                 recent.retain(|r| r.2 <= at);
                 joins += 1;
+                if chain {
+                    merged[at].1 += o + len - copy_end;
+                    if let Some(r) = recent.last_mut() {
+                        *r = (o + len, offset + len, at, o + len);
+                    }
+                    o += len;
+                    continue;
+                }
+                merged.push((None, o - copy_end));
             }
             merged.push((src, len));
             if recent.len() == MERGE_RECENT {
                 recent.remove(0);
             }
-            recent.push((o + len, offset + len, merged.len() - 1));
+            recent.push((o + len, offset + len, merged.len() - 1, o + len));
         } else {
             merged.push((src, len));
         }
@@ -1144,20 +1157,25 @@ fn approximate(
     cursor: usize,
     best: (Vec<u8>, Layout),
 ) -> (Vec<u8>, Layout) {
-    let Some(merged) = merge_diagonals(ops, cursor) else {
-        return best;
-    };
-    let literals = merged
-        .iter()
-        .filter(|op| op.0.is_none())
-        .map(|op| op.1)
-        .sum();
-    let separated = encode_separated(base, new, &merged, literals, cursor);
-    if separated.len() < best.0.len() {
-        (separated, Layout::Separated)
-    } else {
-        best
+    let mut best = best;
+    if let Some(merged) = merge_diagonals(ops, cursor, false) {
+        let literals = merged
+            .iter()
+            .filter(|op| op.0.is_none())
+            .map(|op| op.1)
+            .sum();
+        let separated = encode_separated(base, new, &merged, literals, cursor);
+        if separated.len() < best.0.len() {
+            best = (separated, Layout::Separated);
+        }
     }
+    if let Some(chained) = merge_diagonals(ops, cursor, true) {
+        let approximate = encode_approximate(base, new, &chained, cursor);
+        if approximate.len() < best.0.len() {
+            best = (approximate, Layout::Separated);
+        }
+    }
+    best
 }
 
 /// Order-0 entropy of `data` in bits.
@@ -1227,7 +1245,6 @@ fn encode_separated(
     literals: usize,
     cursor: usize,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + literals);
     let mut bytes = Vec::with_capacity(literals);
     let mut diffs = Vec::with_capacity(literals);
     let mut st = State::at(cursor);
@@ -1246,26 +1263,63 @@ fn encode_separated(
         }
         i += len;
     }
-    let use_diffs = order0_bits(&diffs) < order0_bits(&bytes);
-    if use_diffs {
-        bytes = diffs;
+    if order0_bits(&diffs) < order0_bits(&bytes) {
+        write_separated(base, new, ops, &diffs, LiteralMode::Diffs, cursor)
+    } else {
+        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor)
     }
-    crate::write_varint(&mut out, ((literals as u64) << 1) | u64::from(use_diffs));
-    crate::rans::encode(&bytes, &mut out);
+}
+
+/// Codes `ops` whose base copies may differ from the base, with approximate copies.
+fn encode_approximate(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut i = 0;
+    for &(src, len) in ops {
+        if src.is_none() {
+            bytes.extend_from_slice(&new[i..i + len]);
+        }
+        i += len;
+    }
+    write_separated(base, new, ops, &bytes, LiteralMode::Approximate, cursor)
+}
+
+fn write_separated(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    literals: &[u8],
+    mode: LiteralMode,
+    cursor: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + literals.len());
+    crate::write_varint(&mut out, ((literals.len() as u64) << 2) | mode as u64);
+    crate::rans::encode(literals, &mut out);
     let start = out.len();
     let mut enc = Encoder::new(out);
     let mut model = Model::new();
+    let mut approx = (mode == LiteralMode::Approximate).then(crate::approx::Approx::new);
     let mut st = State::at(cursor);
     let mut run = 0;
+    let mut i = 0;
     for &(src, len) in ops {
         match src {
             None => run += len,
             Some(src) => {
                 model.encode_literal_run(&mut enc, &mut st, run);
                 run = 0;
+                let offset = st.base_offset(src);
                 model.encode_copy_body(&mut enc, &mut st, src, len);
+                if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
+                    approx.encode(&mut enc, base, offset, &new[i..i + len], i);
+                }
             }
         }
+        i += len;
     }
     if run > 0 {
         model.encode_literal_run(&mut enc, &mut st, run);
@@ -1354,7 +1408,8 @@ pub mod stats {
                         Src::Base(o) => ("b".to_owned(), o as i64 - st.reps[0] as i64),
                         Src::Target(d) => ("t".to_owned(), d as i64),
                     };
-                    let _ = writeln!(text, "C {kind} {len} {dist}");
+                    let at = st.base_offset(src).map_or(-1, |o| o as i64);
+                    let _ = writeln!(text, "C {kind} {len} {dist} {at}");
                     st.apply(src, len);
                 }
             }

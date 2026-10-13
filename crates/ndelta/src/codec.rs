@@ -611,7 +611,7 @@ fn decode_copy(
     base: &[u8],
     out: &mut Vec<u8>,
     new_len: usize,
-) -> Result<(), Error> {
+) -> Result<Option<usize>, Error> {
     let s = st.context;
     let last = st.last();
     let remaining = (new_len - out.len()) as u64;
@@ -647,7 +647,7 @@ fn decode_copy(
         }
         st.apply(Src::Target(dist), len);
         model.after_copy();
-        return Ok(());
+        return Ok(None);
     } else {
         let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
         let dist = p.base_dist.decode(dec).saturating_add(1);
@@ -674,7 +674,7 @@ fn decode_copy(
     out.extend_from_slice(source);
     st.apply(copy, len);
     model.after_copy();
-    Ok(())
+    Ok(Some(offset))
 }
 
 /// Decodes a delta whose literals are coded inline with the operations.
@@ -705,6 +705,28 @@ pub(crate) fn decode(
     Ok(out)
 }
 
+/// How the separated layout stores its literals and copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiteralMode {
+    /// The literal bytes themselves.
+    Raw = 0,
+    /// Each literal minus the base byte on the diagonal of the last copy.
+    Diffs = 1,
+    /// Raw literals, and base copies may be approximate (`approx.rs`).
+    Approximate = 2,
+}
+
+impl LiteralMode {
+    fn from_bits(bits: u64) -> Result<Self, Error> {
+        match bits {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Diffs),
+            2 => Ok(Self::Approximate),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
 /// Decodes a delta whose literals are a separate block-coded stream: the operations only
 /// say how many of them come before each copy.
 pub(crate) fn decode_separated(
@@ -714,8 +736,8 @@ pub(crate) fn decode_separated(
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
     let (header, used) = crate::read_varint(data)?;
-    let diffs = header & 1 == 1;
-    let count = usize::try_from(header >> 1).map_err(|_| Error::Corrupt)?;
+    let mode = LiteralMode::from_bits(header & 3)?;
+    let count = usize::try_from(header >> 2).map_err(|_| Error::Corrupt)?;
     if count > new_len {
         return Err(Error::Corrupt);
     }
@@ -726,6 +748,7 @@ pub(crate) fn decode_separated(
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     let mut st = State::at(cursor);
+    let mut approx = (mode == LiteralMode::Approximate).then(crate::approx::Approx::new);
     let mut next = 0;
     while out.len() < new_len {
         if dec.overrun() {
@@ -738,7 +761,7 @@ pub(crate) fn decode_separated(
         if out.len() + run > new_len {
             return Err(Error::Corrupt);
         }
-        if diffs {
+        if mode == LiteralMode::Diffs {
             let from = st.diagonal_start();
             out.extend(lits.iter().enumerate().map(|(k, &d)| {
                 d.wrapping_add(base.get(from.wrapping_add(k)).copied().unwrap_or(0))
@@ -753,7 +776,11 @@ pub(crate) fn decode_separated(
         if out.len() == new_len {
             break;
         }
-        decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+        let at = out.len();
+        let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+        if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
+            approx.decode(&mut dec, base, offset, &mut out, at)?;
+        }
     }
     if next != literals.len() {
         return Err(Error::Corrupt);

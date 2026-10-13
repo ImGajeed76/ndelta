@@ -240,6 +240,14 @@ fn relocated_addresses_become_small_differences() {
             );
         }
     }
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
+    for _ in 0..2000 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
 }
 
 #[test]
