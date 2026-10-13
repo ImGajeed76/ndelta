@@ -56,25 +56,43 @@ fn update(prob: &mut Prob, bit: bool) {
     *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }
 
-/// A 16-bit probability of a zero bit, stored XOR `0x8000` so that zeroed memory means ½,
-/// adapting at a fixed rate of 1/16. Its finer resolution makes near-certain bits cheaper
-/// than a [`Prob`] can (down to about 0.0003 bits instead of 0.005).
-pub(crate) type FineProb = u16;
+/// A probability of a zero bit with 22 bits of precision, stored XOR ½ so that zeroed
+/// memory means ½, and an update count in the top 10 bits. It adapts at rate
+/// `1/(count + 1.5)` down to `1/FINE_LIMIT`, and is coded with 16 bits, so near-certain bits
+/// cost far less than with a [`Prob`] (down to about 0.00002 bits instead of 0.005).
+pub(crate) type FineProb = u32;
 
-const FINE_HALF: u16 = 0x8000;
-const FINE_SHIFT: u32 = 4;
+const FINE_BITS: u32 = 22;
+const FINE_HALF: u32 = 1 << (FINE_BITS - 1);
+const FINE_MASK: u32 = (1 << FINE_BITS) - 1;
+const FINE_LIMIT: u32 = 12;
+
+/// `2^16 / (count + 1.5)`.
+const FINE_RATES: [u32; FINE_LIMIT as usize + 1] = {
+    let mut rates = [0; FINE_LIMIT as usize + 1];
+    let mut i = 0;
+    while i <= FINE_LIMIT {
+        rates[i as usize] = (2 << 16) / (2 * i + 3);
+        i += 1;
+    }
+    rates
+};
+
+/// The probability of a zero bit, in 16 bits, never 0 or 1.
+#[inline(always)]
+fn fine_get(prob: FineProb) -> u32 {
+    (((prob & FINE_MASK) ^ FINE_HALF) >> (FINE_BITS - 16)).clamp(1, 0xffff)
+}
 
 #[inline(always)]
 fn fine_update(prob: &mut FineProb, bit: bool) {
-    let p = u32::from(*prob ^ FINE_HALF);
-    let p = if bit {
-        p - (p >> FINE_SHIFT)
-    } else {
-        p + ((0x1_0000 - p) >> FINE_SHIFT)
-    };
-    #[allow(clippy::cast_possible_truncation)]
+    let count = (*prob >> FINE_BITS).min(FINE_LIMIT);
+    let p = i64::from((*prob & FINE_MASK) ^ FINE_HALF);
+    let target = if bit { 0 } else { i64::from(FINE_MASK) };
+    let p = p + (((target - p) * i64::from(FINE_RATES[count as usize])) >> 16);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
-        *prob = p as u16 ^ FINE_HALF;
+        *prob = ((p as u32) ^ FINE_HALF) | ((count + 1).min(FINE_LIMIT) << FINE_BITS);
     }
 }
 
@@ -142,7 +160,7 @@ impl Encoder {
 
     #[inline(always)]
     pub(crate) fn fine_bit(&mut self, prob: &mut FineProb, bit: bool) {
-        let bound = (self.range >> 16) * u32::from(*prob ^ FINE_HALF);
+        let bound = (self.range >> 16) * fine_get(*prob);
         if bit {
             self.low += u64::from(bound);
             self.range -= bound;
@@ -263,7 +281,7 @@ impl<'a> Decoder<'a> {
 
     #[inline(always)]
     pub(crate) fn fine_bit(&mut self, prob: &mut FineProb) -> bool {
-        let bound = (self.range >> 16) * u32::from(*prob ^ FINE_HALF);
+        let bound = (self.range >> 16) * fine_get(*prob);
         let bit = self.code >= bound;
         let mask = u32::from(bit).wrapping_neg();
         self.code -= bound & mask;

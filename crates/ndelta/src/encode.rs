@@ -1052,7 +1052,7 @@ impl<'a> Shared<'a> {
 
 /// Longest stretch between two copies on one base diagonal that [`merge_diagonals`] turns
 /// into difference literals.
-const MERGE_GAP: usize = 16;
+const MERGE_GAP: usize = 32;
 
 /// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
 const MERGE_RECENT: usize = 4;
@@ -1171,12 +1171,16 @@ fn approximate(
     }
     if let Some(chained) = merge_diagonals(ops, cursor, true) {
         let approximate = encode_approximate(base, new, &chained, cursor);
-        if approximate.len() < best.0.len() {
+        // Approximate copies decode bytewise, so they must save clearly.
+        if approximate.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len() {
             best = (approximate, Layout::Separated);
         }
     }
     best
 }
+
+/// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`.
+const APPROXIMATE_MARGIN: usize = 32;
 
 /// Order-0 entropy of `data` in bits.
 #[allow(clippy::cast_precision_loss)]

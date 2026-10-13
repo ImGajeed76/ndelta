@@ -81,11 +81,13 @@ literal run before it. Modes:
   past the end of the base): bsdiff's add bytes, for recompiled code whose addresses moved.
 - `2`: raw literals, and base copies are *approximate* (`approx.rs`). After each base copy's
   operation: an "exact" bit (context: the previous copy's bit). If not exact, per copied
-  byte a changed flag, coded with a 16-bit probability (rate 1/16, zeroed memory = ½) in the
-  context of the base byte before it, whether the previous byte changed, and whether the
-  distance since the last change equals the gap between the last two changes, or between
-  the two before. A changed byte adds a nonzero difference, coded as an 8-bit bit tree in
-  the context of the previous difference. These states carry over across copies.
+  byte a changed flag in the context of the base byte before it, whether the previous byte
+  changed, and whether the distance since the last change equals the gap between the last
+  two changes, or between the two before. A changed byte adds a nonzero difference, an
+  8-bit bit tree in the context of the previous difference if the previous byte changed,
+  else of the base byte before it. Flags and difference bits use fine probabilities: 22-bit
+  precision coded with 16 bits, rate `1/(n + 1.5)` down to 1/13.5. These states carry over
+  across copies.
 
 ## Fast layout (static tables)
 

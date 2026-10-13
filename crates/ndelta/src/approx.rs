@@ -5,10 +5,11 @@
 //! "changed", whose context is the base byte before it, whether the previous byte changed,
 //! and whether the distance since the last change repeats one of the previous two gaps
 //! (fields at a fixed stride in tables and in instruction sequences). A changed byte then
-//! codes its difference from the base byte in the context of the previous difference.
+//! codes its difference from the base byte, in the context of the previous difference while
+//! a multi-byte field is changing, else of the base byte before it. Both use finely
+//! adapting probabilities ([`FineProb`]), since most flags are near-certain.
 
 use crate::Error;
-use crate::model::BitTree;
 use crate::rc::{Decoder, Encoder, FineProb, Prob};
 
 const PERIODS: usize = 4;
@@ -17,7 +18,7 @@ const PERIODS: usize = 4;
 pub(crate) struct Approx {
     exact: [Prob; 2],
     changed: Vec<FineProb>,
-    diff: Vec<BitTree<256>>,
+    diff: Vec<[FineProb; 256]>,
     last_exact: bool,
     /// Output positions of the last three changed bytes, newest first.
     changes: [usize; 3],
@@ -30,7 +31,7 @@ impl Approx {
         Self {
             exact: [0; 2],
             changed: vec![0; 256 * 2 * PERIODS],
-            diff: vec![BitTree::new(); 256],
+            diff: vec![[0; 256]; 512],
             last_exact: false,
             changes: [0; 3],
             prev_changed: false,
@@ -45,6 +46,17 @@ impl Approx {
         let period = usize::from(gap == self.changes[0] - self.changes[1]) * 2
             + usize::from(gap == self.changes[1] - self.changes[2]);
         (usize::from(before) * 2 + usize::from(self.prev_changed)) * PERIODS + period
+    }
+
+    /// The previous difference while a multi-byte field is changing, else the base byte
+    /// before.
+    #[inline]
+    fn diff_context(&self, base: &[u8], q: usize) -> usize {
+        if self.prev_changed {
+            usize::from(self.prev_diff)
+        } else {
+            256 + if q > 0 { usize::from(base[q - 1]) } else { 0 }
+        }
     }
 
     #[inline]
@@ -77,7 +89,14 @@ impl Approx {
             let c = self.context(base, src + k, at + k);
             enc.fine_bit(&mut self.changed[c], diff != 0);
             if diff != 0 {
-                self.diff[usize::from(self.prev_diff)].encode(enc, usize::from(diff));
+                let dc = self.diff_context(base, src + k);
+                let tree = &mut self.diff[dc];
+                let mut node = 1;
+                for i in (0..8).rev() {
+                    let bit = (diff >> i) & 1;
+                    enc.fine_bit(&mut tree[node], bit != 0);
+                    node = (node << 1) | usize::from(bit);
+                }
             }
             self.record(at + k, diff);
         }
@@ -101,9 +120,15 @@ impl Approx {
             let c = self.context(base, src + k, at + k);
             let mut diff = 0;
             if dec.fine_bit(&mut self.changed[c]) {
+                let dc = self.diff_context(base, src + k);
+                let tree = &mut self.diff[dc];
+                let mut node = 1;
+                for _ in 0..8 {
+                    node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
+                }
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    diff = self.diff[usize::from(self.prev_diff)].decode(dec) as u8;
+                    diff = node as u8;
                 }
                 if diff == 0 {
                     return Err(Error::Corrupt);
