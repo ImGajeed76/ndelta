@@ -206,7 +206,7 @@ fn normalize(counts: &[u32]) -> Vec<u16> {
     while sum != i64::from(SCALE) {
         let big = (0..freq.len()).max_by_key(|&i| freq[i]).unwrap_or(0);
         let fix = (i64::from(SCALE) - sum).max(1 - i64::from(freq[big]));
-        freq[big] = (i64::from(freq[big]) + fix) as u16;
+        freq[big] = u16::try_from(i64::from(freq[big]) + fix).unwrap_or(1);
         sum += fix;
     }
     freq
@@ -292,8 +292,8 @@ const GROUP_PER_CONTEXT: u64 = 2;
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
 fn finish(items: &[Item], out: &mut Vec<u8>) {
-    let t = tables();
-    let p = prices();
+    let static_tables = tables();
+    let static_prices = prices();
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
         .map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]])
         .collect();
@@ -302,7 +302,7 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
         if let Item::Symbol { group, ctx, symbol } = *item {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
             counts[g][c][s] += 1;
-            static_cost[g][c] += u64::from(p.symbol(g, c, s));
+            static_cost[g][c] += u64::from(static_prices.symbol(g, c, s));
         }
     }
     let flag = 1u64 << crate::rc::PRICE_FRAC;
@@ -368,7 +368,7 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
             Item::Bits(value, count) => events.push(Event::Bits(value, count)),
             Item::Symbol { group, ctx, symbol } => {
                 let g = usize::from(group);
-                let table = fitted.table(t, g, usize::from(ctx));
+                let table = fitted.table(static_tables, g, usize::from(ctx));
                 if table.freq(usize::from(symbol)) == 0 {
                     #[allow(clippy::cast_possible_truncation)]
                     events.push(Event::Symbol(&table.fse, table.escape as u16));
