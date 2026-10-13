@@ -1,6 +1,6 @@
 //! Command-line front end: `ndelta encode|decode|info`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::cast_precision_loss)]
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,8 +25,11 @@ fn write(path: Option<&str>, data: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Positional arguments, the `-o` path and the level flag.
+type Parsed<'a> = (Vec<&'a str>, Option<&'a str>, Option<u8>);
+
 /// Splits arguments into positional ones, an optional `-o` path and an optional level flag.
-fn parse(args: &[String]) -> Result<(Vec<&str>, Option<&str>, Option<u8>), String> {
+fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut positional = Vec::new();
     let mut out = None;
     let mut level = None;
