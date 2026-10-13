@@ -1,4 +1,4 @@
-use crate::codec::{MIN_BASE_COPY, MIN_TARGET_COPY, Model, REPS, Src, State};
+use crate::codec::{DIAGONAL, MIN_BASE_COPY, MIN_TARGET_COPY, Model, REPS, Src, State};
 use crate::rc::Encoder;
 
 const BASE_HASH_LEN: usize = 6;
@@ -282,6 +282,15 @@ impl Parser<'_> {
             let len = match_len(&self.base[p..], rest);
             if len > 0 {
                 cands.push(Cand { src: Src::Rep(k), len, back: 0 });
+            }
+        }
+        if let Some(p) = st.diagonal()
+            && p < self.base.len()
+            && !st.reps.contains(&p)
+        {
+            let len = match_len(&self.base[p..], rest);
+            if len > 0 {
+                cands.push(Cand { src: Src::Rep(DIAGONAL), len, back: 0 });
             }
         }
         let base_cand = |p: usize, cands: &mut Vec<Cand>| {

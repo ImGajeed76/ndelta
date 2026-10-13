@@ -168,3 +168,30 @@ fn garbage_never_panics() {
     let junk = bytes(&mut rng, 300);
     let _ = ndelta::decode(&base, &junk);
 }
+
+#[test]
+fn literal_heavy_substitutions() {
+    let mut rng = Rng(31);
+    for round in 0..20 {
+        let len = 20_000 + rng.below(80_000);
+        let base = if round % 2 == 0 { bytes(&mut rng, len) } else { text(&mut rng, len) };
+        let mut new = base.clone();
+        let edits = 50 + rng.below(400);
+        for _ in 0..edits {
+            let at = rng.below(new.len().saturating_sub(64));
+            let n = 1 + rng.below(48);
+            for b in &mut new[at..at + n] {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *b = rng.next() as u8;
+                }
+            }
+            if rng.below(4) == 0 {
+                let count = rng.below(32);
+                let ins = bytes(&mut rng, count);
+                new.splice(at..at, ins);
+            }
+        }
+        check(&base, &new);
+    }
+}

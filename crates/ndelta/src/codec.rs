@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 const PRIOR_COUNT: u16 = 2;
 
 pub(crate) const REPS: usize = 4;
+/// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
+/// the last copy replaced base bytes one for one: the cheap way back after a substitution.
+pub(crate) const DIAGONAL: usize = REPS;
 /// Copies at least this long move the alignment cursor.
 const ANCHOR_LEN: usize = 32;
 /// Copies starting this close to the cursor move it too.
@@ -46,6 +49,7 @@ pub(crate) struct State {
     state: usize,
     pub(crate) reps: [usize; REPS],
     target_dist: usize,
+    run: usize,
 }
 
 impl State {
@@ -54,10 +58,14 @@ impl State {
             state: 0,
             reps: [0; REPS],
             target_dist: 0,
+            run: 0,
         }
     }
 
     fn push(&mut self, class: Class) {
+        if class != Class::Lit {
+            self.run = 0;
+        }
         self.state = (self.state % CLASSES) * CLASSES + class as usize;
     }
 
@@ -68,7 +76,18 @@ impl State {
     }
 
     pub(crate) fn push_literal(&mut self) {
+        self.push_literals(1);
+    }
+
+    pub(crate) fn push_literals(&mut self, count: usize) {
+        self.run += count;
         self.push(Class::Lit);
+    }
+
+    /// Base position on the diagonal through the cursor, if literals were coded since.
+    #[inline]
+    pub(crate) fn diagonal(&self) -> Option<usize> {
+        (self.run > 0).then(|| self.reps[0] + self.run)
     }
 
     fn last(&self) -> usize {
@@ -93,11 +112,10 @@ impl State {
     #[inline]
     pub(crate) fn canonical(&self, src: Src) -> Src {
         match src {
-            Src::Base(offset) => self
-                .reps
-                .iter()
-                .position(|&r| r == offset)
-                .map_or(src, Src::Rep),
+            Src::Base(offset) => self.reps.iter().position(|&r| r == offset).map_or_else(
+                || if self.diagonal() == Some(offset) { Src::Rep(DIAGONAL) } else { src },
+                Src::Rep,
+            ),
             _ => src,
         }
     }
@@ -105,6 +123,7 @@ impl State {
     /// Base offset a copy reads from.
     pub(crate) fn base_offset(&self, copy: Src) -> Option<usize> {
         match copy {
+            Src::Rep(DIAGONAL) => self.diagonal(),
             Src::Rep(i) => Some(self.reps[i]),
             Src::Base(offset) => Some(offset),
             Src::Target(_) => None,
@@ -115,6 +134,10 @@ impl State {
         match copy {
             Src::Rep(0) => {
                 self.reps[0] += len;
+                self.push(Class::Rep0);
+            }
+            Src::Rep(DIAGONAL) => {
+                self.reps[0] += self.run + len;
                 self.push(Class::Rep0);
             }
             Src::Rep(i) => {
@@ -251,7 +274,7 @@ impl Model {
     pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, ctx: u8, byte: u8, matched: Option<u8>) {
         enc.bit(&mut self.p.is_copy[st.state], false);
         self.lit.encode(enc, ctx, byte, matched);
-        st.push(Class::Lit);
+        st.push_literal();
     }
 
     /// Allocates the literal table for context `ctx` ahead of pricing it.
@@ -277,7 +300,7 @@ impl Model {
     pub(crate) fn encode_literal_run(&mut self, enc: &mut Encoder, st: &mut State, run: usize) {
         self.p.lit_run[st.last()].encode(enc, run as u64);
         if run > 0 {
-            st.push_literal();
+            st.push_literals(run);
         }
     }
 
@@ -448,7 +471,7 @@ fn decode_copy(
         (Src::Rep(0), p.len[0].decode(dec) + 1)
     } else if dec.bit(&mut p.is_rep[s]) {
         let i = p.rep_index[last].decode(dec) + 1;
-        if i >= REPS {
+        if i == DIAGONAL && st.diagonal().is_none() {
             return Err(Error::Corrupt);
         }
         (Src::Rep(i), p.len[1].decode(dec) + 1)
@@ -554,7 +577,7 @@ pub(crate) fn decode_separated(base: &[u8], data: &[u8], new_len: usize) -> Resu
         out.extend_from_slice(lits);
         next = run_end;
         if run > 0 {
-            st.push_literal();
+            st.push_literals(run);
         }
         if out.len() == new_len {
             break;
