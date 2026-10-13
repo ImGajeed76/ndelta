@@ -11,7 +11,19 @@ use std::sync::OnceLock;
 
 use crate::Error;
 use crate::codec::{DIAGONAL, REPS, Src, State};
-use crate::fast_tables::{LENGTHS, LITERALS, RUNS, SOURCES};
+use crate::fast_tables::SETS;
+
+/// One set of trained frequencies (symbol, frequency) per context of each group.
+#[derive(Debug)]
+pub(crate) struct TableSet {
+    pub(crate) runs: &'static [&'static [(u16, u16)]],
+    pub(crate) sources: &'static [&'static [(u16, u16)]],
+    pub(crate) lengths: &'static [&'static [(u16, u16)]],
+    pub(crate) literals: &'static [&'static [(u16, u16)]],
+}
+
+/// Bits that select the table set.
+const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
 use crate::fse::Event;
 
 const SCALE_BITS: u32 = crate::fse::LOG;
@@ -125,13 +137,17 @@ struct Tables {
     literals: Vec<Table>,
 }
 
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| Tables {
-        runs: RUNS.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
-        sources: SOURCES.iter().map(|t| Table::new(t, SRC_CODES)).collect(),
-        lengths: LENGTHS.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
-        literals: LITERALS.iter().map(|t| Table::new(t, 256)).collect(),
+fn all_tables() -> &'static [Tables] {
+    static TABLES: OnceLock<Vec<Tables>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        SETS.iter()
+            .map(|set| Tables {
+                runs: set.runs.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
+                sources: set.sources.iter().map(|t| Table::new(t, SRC_CODES)).collect(),
+                lengths: set.lengths.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
+                literals: set.literals.iter().map(|t| Table::new(t, 256)).collect(),
+            })
+            .collect()
     })
 }
 
@@ -296,8 +312,25 @@ const GROUP_PER_CONTEXT: u64 = 2;
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
 fn finish(items: &[Item], out: &mut Vec<u8>) {
-    let static_tables = tables();
-    let static_prices = prices();
+    let set = all_prices()
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let cost: u64 = items
+                .iter()
+                .map(|item| match *item {
+                    Item::Symbol { group, ctx, symbol } => {
+                        u64::from(p.symbol(usize::from(group), usize::from(ctx), usize::from(symbol)))
+                    }
+                    Item::Bits(..) => 0,
+                })
+                .sum();
+            (cost, k)
+        })
+        .min()
+        .map_or(0, |(_, k)| k);
+    let static_tables = &all_tables()[set];
+    let static_prices = &all_prices()[set];
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
         .map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]])
         .collect();
@@ -359,7 +392,8 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
                 .collect();
         }
     }
-    let mut header = Vec::with_capacity(1 + GROUPS);
+    let mut header = Vec::with_capacity(2 + GROUPS);
+    header.push(Item::Bits(set as u64, SET_BITS));
     let any = modes.iter().any(|&m| m != GROUP_STATIC);
     header.push(Item::Bits(u64::from(any), 1));
     if any {
@@ -479,17 +513,24 @@ fn symbol_prices(table: &Table, escape_bits: u32) -> Vec<u32> {
         .collect()
 }
 
-pub(crate) fn prices() -> &'static Prices {
-    static PRICES: OnceLock<Prices> = OnceLock::new();
+fn all_prices() -> &'static [Prices] {
+    static PRICES: OnceLock<Vec<Prices>> = OnceLock::new();
     PRICES.get_or_init(|| {
-        let t = tables();
-        Prices {
-            runs: t.runs.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
-            sources: t.sources.iter().map(|x| symbol_prices(x, SRC_ESC_BITS)).collect(),
-            lengths: t.lengths.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
-            literals: t.literals.iter().map(|x| symbol_prices(x, LIT_ESC_BITS)).collect(),
-        }
+        all_tables()
+            .iter()
+            .map(|t| Prices {
+                runs: t.runs.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
+                sources: t.sources.iter().map(|x| symbol_prices(x, SRC_ESC_BITS)).collect(),
+                lengths: t.lengths.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
+                literals: t.literals.iter().map(|x| symbol_prices(x, LIT_ESC_BITS)).collect(),
+            })
+            .collect()
     })
+}
+
+/// Prices the parser plans with: the first table set's.
+pub(crate) fn prices() -> &'static Prices {
+    &all_prices()[0]
 }
 
 impl Prices {
@@ -641,13 +682,14 @@ impl Reader<'_> {
 
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
-    let t = tables();
     if new_len == 0 {
         return Ok(Vec::new());
     }
     let mut r = Reader {
         inner: crate::fse::Reader::new(data)?,
     };
+    let set = usize::try_from(r.bits(SET_BITS)?).map_err(|_| Error::Corrupt)?;
+    let t = all_tables().get(set).ok_or(Error::Corrupt)?;
     let fitted = r.read_tables()?;
     let table = |group: usize, ctx: usize| fitted.table(t, group, ctx);
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(data.len() << 6).saturating_add(1 << 16)));
@@ -718,10 +760,11 @@ mod tests {
 
     #[test]
     fn tables_cover_the_scale() {
-        let t = tables();
+        for t in all_tables() {
         for table in t.runs.iter().chain(&t.sources).chain(&t.lengths).chain(&t.literals) {
             let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
             assert_eq!(total, SCALE);
+        }
         }
     }
 }
