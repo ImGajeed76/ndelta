@@ -1323,11 +1323,18 @@ fn approximate(
             best = (separated, Layout::Separated);
         }
     }
+    // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
+    // where decode speed matters most, a lot.
+    let margin = if quick {
+        QUICK_APPROXIMATE_MARGIN
+    } else {
+        APPROXIMATE_MARGIN
+    };
     // The other variants are tried only when the first comes close (at the fastest level,
-    // only when it already wins).
+    // only when it is no larger).
     let first = canonical_ops(&chained, cursor);
     let close = if quick {
-        best.0.len() - best.0.len() / APPROXIMATE_MARGIN
+        best.0.len()
     } else {
         best.0.len() + best.0.len() / 10
     };
@@ -1350,15 +1357,16 @@ fn approximate(
             }
         }
     }
-    // Approximate copies decode bytewise, so they must save clearly.
-    if smallest.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len() {
+    if smallest.len() + best.0.len() / margin < best.0.len() {
         best = (smallest, Layout::Separated);
     }
     best
 }
 
-/// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`.
+/// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`, or
+/// `1/QUICK_APPROXIMATE_MARGIN` at the fastest level.
 const APPROXIMATE_MARGIN: usize = 32;
+const QUICK_APPROXIMATE_MARGIN: usize = 4;
 
 /// Order-0 entropy of `data` in bits.
 #[allow(clippy::cast_precision_loss)]
