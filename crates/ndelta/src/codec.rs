@@ -718,7 +718,13 @@ pub(crate) enum LiteralMode {
     Approximate = 2,
     /// As `Approximate`, with change flags also looking at the base byte after.
     ApproximateAhead = 3,
+    /// As `Approximate`, with change flags and differences also predicted from the previous
+    /// cluster of changes (records of a fixed layout, such as archive headers).
+    ApproximateClusters = 4,
 }
+
+/// Bits of the separated layout's header that hold the literal mode.
+pub(crate) const MODE_BITS: u32 = 3;
 
 impl LiteralMode {
     fn from_bits(bits: u64) -> Result<Self, Error> {
@@ -727,15 +733,18 @@ impl LiteralMode {
             1 => Ok(Self::Diffs),
             2 => Ok(Self::Approximate),
             3 => Ok(Self::ApproximateAhead),
+            4 => Ok(Self::ApproximateClusters),
             _ => Err(Error::Corrupt),
         }
     }
 
-    /// For approximate copies, whether their flags look ahead.
-    pub(crate) fn approximate(self) -> Option<bool> {
+    /// For approximate copies, the model that codes their differences.
+    pub(crate) fn approximate(self) -> Option<crate::approx::Approx> {
+        use crate::approx::Approx;
         match self {
-            Self::Approximate => Some(false),
-            Self::ApproximateAhead => Some(true),
+            Self::Approximate => Some(Approx::new(false, false)),
+            Self::ApproximateAhead => Some(Approx::new(true, false)),
+            Self::ApproximateClusters => Some(Approx::new(false, true)),
             Self::Raw | Self::Diffs => None,
         }
     }
@@ -750,8 +759,8 @@ pub(crate) fn decode_separated(
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
     let (header, used) = crate::read_varint(data)?;
-    let mode = LiteralMode::from_bits(header & 3)?;
-    let count = usize::try_from(header >> 2).map_err(|_| Error::Corrupt)?;
+    let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
+    let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
     if count > new_len {
         return Err(Error::Corrupt);
     }
@@ -762,7 +771,7 @@ pub(crate) fn decode_separated(
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     let mut st = State::at(cursor);
-    let mut approx = mode.approximate().map(crate::approx::Approx::new);
+    let mut approx = mode.approximate();
     let mut next = 0;
     while out.len() < new_len {
         if dec.overrun() {

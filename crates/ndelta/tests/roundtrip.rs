@@ -354,9 +354,43 @@ fn small_edits_in_large_bases_find_distant_copies() {
     for level in 1..=6 {
         for new in [&small, &moved] {
             let delta = ndelta::encode_with(&base, new, ndelta::Options::level(level));
-            assert_eq!(&ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+            assert_eq!(
+                &ndelta::decode(&base, &delta).unwrap(),
+                new,
+                "level {level}"
+            );
         }
         let moved_delta = ndelta::encode_with(&base, &moved, ndelta::Options::level(level));
-        assert!(moved_delta.len() < 200, "level {level}: {} bytes", moved_delta.len());
+        assert!(
+            moved_delta.len() < 200,
+            "level {level}: {} bytes",
+            moved_delta.len()
+        );
+    }
+}
+
+#[test]
+fn records_changing_in_the_same_places() {
+    let mut rng = Rng(0x7a12_0042);
+    // An archive-like file: members of random length, each behind a 512-byte header whose
+    // timestamp and checksum fields change between versions.
+    let mut base = Vec::new();
+    let mut new = Vec::new();
+    for member in 0..300u32 {
+        let mut header = text(&mut rng, 512);
+        header.truncate(512);
+        let mut changed = header.clone();
+        changed[136..148].copy_from_slice(b"14513352010\0");
+        changed[148..156].copy_from_slice(format!("{:06o}\0 ", 10_000 + member).as_bytes());
+        let len = 200 + rng.below(3000);
+        let body = text(&mut rng, len);
+        base.extend_from_slice(&header);
+        base.extend_from_slice(&body);
+        new.extend_from_slice(&changed);
+        new.extend_from_slice(&body);
+    }
+    for level in 1..=6 {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
     }
 }

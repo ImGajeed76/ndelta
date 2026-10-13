@@ -10,17 +10,32 @@
 //! and its carry, so a pointer moved by a constant costs almost nothing past its first byte;
 //! at the start of a field in the context of the last field's first difference. All of it
 //! uses finely adapting probabilities ([`FineProb`]), since most flags are near-certain.
+//!
+//! The cluster variant is for records of a fixed layout that change in the same places,
+//! such as the headers of an archive's members (modification time, checksum). A change opens
+//! a cluster of 64 bytes; inside it each byte's flag also knows whether the previous cluster
+//! changed the byte at the same offset, and a changed byte first says whether it repeats the
+//! previous cluster's difference there. Outside a cluster, the distance to the next change is
+//! coded as a number instead of a flag per byte, so unchanged stretches cost neither bits nor
+//! decoding time.
 
 use crate::Error;
+use crate::model::NumCoder;
 use crate::rc::{Decoder, Encoder, FineProb, Prob};
 
 const PERIODS: usize = 4;
 const FLAG_CONTEXTS: usize = 256 * 2 * PERIODS;
+/// Within a cluster, whether the previous cluster changed the byte at the same offset.
+const CLUSTER_STATES: usize = 2;
+/// Changes further apart than this start a new cluster; clusters span at most this many
+/// bytes.
+const CLUSTER_SPAN: usize = 64;
 /// Difference contexts: previous difference and carry inside a field, then the start of a
 /// field.
 const DIFF_CONTEXTS: usize = 512 + 256;
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Approx {
     /// Whether flags look at the base byte after as well as the one before.
     ahead: bool,
@@ -34,21 +49,69 @@ pub(crate) struct Approx {
     prev_diff: u8,
     /// Difference of the first changed byte of the last changed field.
     lead_diff: u8,
+    /// Whether changes are also predicted from the previous cluster of changes.
+    clusters: bool,
+    /// Output position of the first change of the current cluster.
+    cluster_start: usize,
+    /// Differences at each offset of the current and the previous cluster (0: unchanged).
+    cluster: [u8; CLUSTER_SPAN],
+    prev_cluster: [u8; CLUSTER_SPAN],
+    /// Whether a change repeats the previous cluster's difference, after a change or not.
+    same: [FineProb; 2],
+    /// Distances from the end of a cluster's span to the next change.
+    gaps: NumCoder,
 }
 
 impl Approx {
-    pub(crate) fn new(ahead: bool) -> Self {
+    pub(crate) fn new(ahead: bool, clusters: bool) -> Self {
         Self {
             ahead,
             exact: [0; 2],
-            changed: vec![0; FLAG_CONTEXTS],
+            changed: vec![0; FLAG_CONTEXTS * if clusters { CLUSTER_STATES } else { 1 }],
             diff: vec![[0; 256]; DIFF_CONTEXTS],
             last_exact: false,
             changes: [0; 3],
             prev_changed: false,
             prev_diff: 0,
             lead_diff: 0,
+            clusters,
+            cluster_start: usize::MAX,
+            cluster: [0; CLUSTER_SPAN],
+            prev_cluster: [0; CLUSTER_SPAN],
+            same: [0; 2],
+            gaps: NumCoder::new(),
         }
+    }
+
+    /// The previous cluster's difference at this offset of the current one, if `p` lies
+    /// within the current cluster's span.
+    #[inline]
+    fn predicted(&self, p: usize) -> Option<u8> {
+        let offset = p.wrapping_sub(self.cluster_start);
+        (offset < CLUSTER_SPAN).then(|| self.prev_cluster[offset])
+    }
+
+    #[inline]
+    fn cluster_context(&self, base: &[u8], q: usize, p: usize, predicted: u8) -> usize {
+        self.context(base, q, p) * CLUSTER_STATES + usize::from(predicted != 0)
+    }
+
+    /// The first difference of the last cluster, to guess a new cluster's first one.
+    fn cluster_lead(&self) -> Option<u8> {
+        (self.cluster_start != usize::MAX).then_some(self.cluster[0])
+    }
+
+    #[inline]
+    fn record_cluster(&mut self, p: usize, diff: u8) {
+        if diff != 0 {
+            if p.wrapping_sub(self.cluster_start) >= CLUSTER_SPAN {
+                self.prev_cluster = self.cluster;
+                self.cluster = [0; CLUSTER_SPAN];
+                self.cluster_start = p;
+            }
+            self.cluster[p - self.cluster_start] = diff;
+        }
+        self.record(p, diff);
     }
 
     #[inline]
@@ -107,6 +170,10 @@ impl Approx {
         if exact {
             return;
         }
+        if self.clusters {
+            self.encode_clusters(enc, base, src, new, at);
+            return;
+        }
         for (k, (&b, &s)) in new.iter().zip(source).enumerate() {
             let diff = b.wrapping_sub(s);
             let c = self.context(base, src + k, at + k);
@@ -146,6 +213,9 @@ impl Approx {
         if exact {
             return Ok(());
         }
+        if self.clusters {
+            return self.decode_clusters(dec, base, src, out, at);
+        }
         for (k, byte) in out[at..].iter_mut().enumerate() {
             let c = self.context(base, src + k, at + k);
             let mut diff = 0;
@@ -166,6 +236,145 @@ impl Approx {
                 *byte = byte.wrapping_add(diff);
             }
             self.record(at + k, diff);
+        }
+        Ok(())
+    }
+    fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
+        let dc = self.diff_context(base, q);
+        let tree = &mut self.diff[dc];
+        let mut node = 1;
+        for i in (0..8).rev() {
+            let bit = (diff >> i) & 1;
+            enc.fine_bit(&mut tree[node], bit != 0);
+            node = (node << 1) | usize::from(bit);
+        }
+    }
+
+    fn decode_diff(&mut self, dec: &mut Decoder<'_>, base: &[u8], q: usize) -> Result<u8, Error> {
+        let dc = self.diff_context(base, q);
+        let tree = &mut self.diff[dc];
+        let mut node = 1;
+        for _ in 0..8 {
+            node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        match node as u8 {
+            0 => Err(Error::Corrupt),
+            diff => Ok(diff),
+        }
+    }
+
+    /// Codes a changed byte's difference, first as "repeats `guess`" when there is one.
+    fn encode_change(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8, guess: u8) {
+        if guess != 0 {
+            enc.fine_bit(
+                &mut self.same[usize::from(self.prev_changed)],
+                guess == diff,
+            );
+            if guess == diff {
+                return;
+            }
+        }
+        self.encode_diff(enc, base, q, diff);
+    }
+
+    fn decode_change(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        q: usize,
+        guess: u8,
+    ) -> Result<u8, Error> {
+        if guess != 0 && dec.fine_bit(&mut self.same[usize::from(self.prev_changed)]) {
+            return Ok(guess);
+        }
+        self.decode_diff(dec, base, q)
+    }
+
+    /// As the loop in `encode`, with clusters: outside one, the distance to the next change
+    /// (or that there is none in this copy) instead of a flag per byte; inside one, flags
+    /// that also know what the previous cluster changed. Kept apart so the common modes'
+    /// loop stays as the compiler likes it.
+    #[inline(never)]
+    fn encode_clusters(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        src: usize,
+        new: &[u8],
+        at: usize,
+    ) {
+        let source = &base[src..src + new.len()];
+        let mut k = 0;
+        while k < new.len() {
+            let p = at + k;
+            let Some(predicted) = self.predicted(p) else {
+                let next = new[k..].iter().zip(&source[k..]).position(|(a, b)| a != b);
+                self.gaps.encode(enc, next.map_or(0, |g| g as u64 + 1));
+                let Some(gap) = next else { break };
+                if gap > 0 {
+                    self.prev_changed = false;
+                }
+                k += gap;
+                let diff = new[k].wrapping_sub(source[k]);
+                let guess = self.cluster_lead().unwrap_or(0);
+                self.encode_change(enc, base, src + k, diff, guess);
+                self.record_cluster(at + k, diff);
+                k += 1;
+                continue;
+            };
+            let diff = new[k].wrapping_sub(source[k]);
+            let c = self.cluster_context(base, src + k, p, predicted);
+            enc.fine_bit(&mut self.changed[c], diff != 0);
+            if diff != 0 {
+                self.encode_change(enc, base, src + k, diff, predicted);
+            }
+            self.record_cluster(p, diff);
+            k += 1;
+        }
+    }
+
+    #[inline(never)]
+    fn decode_clusters(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        src: usize,
+        out: &mut [u8],
+        at: usize,
+    ) -> Result<(), Error> {
+        let len = out.len() - at;
+        let mut k = 0;
+        while k < len {
+            let p = at + k;
+            let Some(predicted) = self.predicted(p) else {
+                let next = self.gaps.decode(dec);
+                if next == 0 {
+                    break;
+                }
+                let gap = usize::try_from(next - 1).map_err(|_| Error::Corrupt)?;
+                if gap >= len - k {
+                    return Err(Error::Corrupt);
+                }
+                if gap > 0 {
+                    self.prev_changed = false;
+                }
+                k += gap;
+                let guess = self.cluster_lead().unwrap_or(0);
+                let diff = self.decode_change(dec, base, src + k, guess)?;
+                out[at + k] = out[at + k].wrapping_add(diff);
+                self.record_cluster(at + k, diff);
+                k += 1;
+                continue;
+            };
+            let c = self.cluster_context(base, src + k, p, predicted);
+            let mut diff = 0;
+            if dec.fine_bit(&mut self.changed[c]) {
+                diff = self.decode_change(dec, base, src + k, predicted)?;
+                out[p] = out[p].wrapping_add(diff);
+            }
+            self.record_cluster(p, diff);
+            k += 1;
         }
         Ok(())
     }

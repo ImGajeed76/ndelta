@@ -82,7 +82,7 @@ plus 4 modeled mantissa bits plus raw bits), length the same way.
 
 ## Separated layout
 
-A varint `(literal count << 2) | mode`, the literals as rANS blocks (`rans.rs`: per 128 KiB
+A varint `(literal count << 3) | mode`, the literals as rANS blocks (`rans.rs`: per 128 KiB
 block a mode byte, stored / single byte / order-0 rANS with a 12-bit table), then a
 range-coded stream like the inline one, where each copy is preceded by the length of the
 literal run before it. Modes:
@@ -103,6 +103,22 @@ literal run before it. Modes:
     changes) and the high nibble of `base[q-1]`.
   Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
   rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
+- `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive
+  headers). State: the output position `s` where the current cluster started (initially
+  none) and the differences per offset `0..64` of the current and the previous cluster
+  (0 = unchanged). After a copy's "exact" bit, for its bytes in order, at output position
+  `p`:
+  - if no cluster is open (none yet, or `p - s ≥ 64`): a number `g` (the operation stream's
+    number coder, own model): 0 means no further change in this copy; otherwise the next
+    `g - 1` bytes are unchanged and the byte after them changed. That change opens a cluster
+    (`s` = its position; the current cluster becomes the previous one). Its difference is
+    coded as below with guess = the last cluster's difference at offset 0.
+  - inside a cluster: a changed flag in mode 2's context times 2, plus 1 if the previous
+    cluster changed offset `p - s`. If changed, its difference with guess = the previous
+    cluster's difference at `p - s`.
+  - a difference with a nonzero guess `g` first codes a fine bit "equals `g`" (context:
+    whether the previous byte changed); otherwise, or if that bit is 0, the 8-bit tree of
+    mode 2.
 
 ## Fast layout (static tables)
 

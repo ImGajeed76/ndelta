@@ -1428,9 +1428,15 @@ fn approximate(
         let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
         for (variant, mode) in [
             (&first, LiteralMode::ApproximateAhead),
+            (&first, LiteralMode::ApproximateClusters),
             (&extended, LiteralMode::Approximate),
             (&extended, LiteralMode::ApproximateAhead),
+            (&extended, LiteralMode::ApproximateClusters),
         ] {
+            // Clusters pay off on archives; the fastest level does not try them.
+            if quick && mode == LiteralMode::ApproximateClusters {
+                continue;
+            }
             if let Some(candidate) =
                 encode_approximate(base, new, variant, cursor, mode, smallest.len())
             {
@@ -1602,12 +1608,15 @@ fn write_separated(
     limit: usize,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(16 + literals.len());
-    crate::write_varint(&mut out, ((literals.len() as u64) << 2) | mode as u64);
+    crate::write_varint(
+        &mut out,
+        ((literals.len() as u64) << crate::codec::MODE_BITS) | mode as u64,
+    );
     crate::rans::encode(literals, &mut out);
     let start = out.len();
     let mut enc = Encoder::new(out);
     let mut model = Model::new();
-    let mut approx = mode.approximate().map(crate::approx::Approx::new);
+    let mut approx = mode.approximate();
     let mut st = State::at(cursor);
     let mut run = 0;
     let mut i = 0;
