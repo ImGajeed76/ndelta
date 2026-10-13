@@ -234,7 +234,7 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    fn prev(&self, i: usize) -> u16 {
+    fn prev(&self, i: usize) -> u8 {
         crate::codec::lit_context(self.new, i)
     }
 
@@ -559,7 +559,11 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     let mut parser = Parser {
         base,
         new,
-        model: Model::new(base),
+        model: {
+            let mut model = Model::new();
+            model.seed_literals(base);
+            model
+        },
         st: State::new(),
         enc: Encoder::new(out),
         base_index,

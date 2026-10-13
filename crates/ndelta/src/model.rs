@@ -139,16 +139,32 @@ impl NumCoder {
 }
 
 const LIT_TABLE: usize = 0x300;
-pub(crate) const LIT_CONTEXTS: usize = 1 << 12;
+const LIT_CONTEXTS: usize = 256;
+/// Bytes of the base sampled for byte-pair statistics.
+const O1_SAMPLE: usize = 4 << 10;
+/// Context tables allocated up front; text deltas rarely need more.
+const RESERVED_CONTEXTS: usize = 32;
+/// Update count seeded probabilities start with.
+const SEED_COUNT: u16 = 4;
+/// How many pseudo-observations the overall byte frequencies add to a context's own.
+const SEED_STRENGTH: u64 = 64;
+/// Fixed-point scale of the overall byte frequencies.
+const O0_SCALE: u32 = 20;
 
 /// Order-1 literal model with an optional "match byte" that steers the first bits.
 ///
-/// Context tables are allocated on first use, so small deltas touch little memory.
-#[derive(Debug)]
+/// A context starts from what followed its byte in the base, blended with the base's overall
+/// byte frequencies. Tables are allocated on first use and each node is seeded the first time
+/// it is visited, so a context that codes a couple of literals costs a couple of divisions.
+#[derive(Clone, Debug)]
 pub(crate) struct LitCoder {
     slot: Vec<u16>,
     probs: Vec<Prob>,
-    seed: [Prob; LIT_TABLE],
+    cumulative: Vec<[u64; 257]>,
+    o0: [u64; 256],
+    o1_next: Vec<u8>,
+    o1_start: [u16; 257],
+    seeded: bool,
 }
 
 impl LitCoder {
@@ -156,54 +172,132 @@ impl LitCoder {
         Self {
             slot: vec![0; LIT_CONTEXTS],
             probs: Vec::new(),
-            seed: [0; LIT_TABLE],
+            cumulative: Vec::new(),
+            o0: [0; 256],
+            o1_next: Vec::new(),
+            o1_start: [0; 257],
+            seeded: false,
         }
     }
 
-    /// Starts every context from the byte frequencies of `sample` instead of uniform odds.
+    pub(crate) fn is_seeded(&self) -> bool {
+        self.seeded
+    }
+
+    /// Learns byte statistics from `chunks` of the base to start new contexts from. Byte
+    /// frequencies use all of them, byte pairs only the first `O1_SAMPLE` bytes.
+    pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone) {
+        let mut lanes = [[0u32; 256]; 4];
+        for chunk in chunks.clone() {
+            let mut quads = chunk.chunks_exact(4);
+            for q in &mut quads {
+                lanes[0][usize::from(q[0])] += 1;
+                lanes[1][usize::from(q[1])] += 1;
+                lanes[2][usize::from(q[2])] += 1;
+                lanes[3][usize::from(q[3])] += 1;
+            }
+            for &b in quads.remainder() {
+                lanes[0][usize::from(b)] += 1;
+            }
+        }
+        let o0: [u64; 256] = std::array::from_fn(|b| u64::from(lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b]));
+        let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
+        let mut budget = O1_SAMPLE;
+        for c in chunks {
+            if budget == 0 {
+                break;
+            }
+            let take = c.len().min(budget + 1);
+            budget = budget.saturating_sub(take.saturating_sub(1));
+            pair_chunks.push(&c[..take]);
+        }
+        let mut start = [0u16; 257];
+        for chunk in &pair_chunks {
+            for &prev in &chunk[..chunk.len().saturating_sub(1)] {
+                start[usize::from(prev) + 1] += 1;
+            }
+        }
+        for i in 1..257 {
+            start[i] += start[i - 1];
+        }
+        let mut fill = start;
+        let mut next = vec![0u8; usize::from(start[256])];
+        for chunk in &pair_chunks {
+            for pair in chunk.windows(2) {
+                let slot = &mut fill[usize::from(pair[0])];
+                next[usize::from(*slot)] = pair[1];
+                *slot += 1;
+            }
+        }
+        let total: u64 = o0.iter().sum();
+        let scale = (1u64 << (O0_SCALE + 32)) / (2 * total + 256);
+        self.o0 = std::array::from_fn(|b| ((o0[b] * 2 + 1) * scale) >> 32);
+        self.o1_next = next;
+        self.o1_start = start;
+        self.seeded = true;
+        self.probs.reserve(LIT_TABLE * RESERVED_CONTEXTS);
+        self.cumulative.reserve(RESERVED_CONTEXTS);
+    }
+
+    /// Cumulative seed weights of context `ctx` over byte values.
+    fn cumulative_for(&self, ctx: u8) -> [u64; 257] {
+        let c = usize::from(ctx);
+        let mut own = [0u64; 256];
+        let followers = self
+            .o1_next
+            .get(usize::from(self.o1_start[c])..usize::from(self.o1_start[c + 1]))
+            .unwrap_or_default();
+        for &b in followers {
+            own[usize::from(b)] += 1 << O0_SCALE;
+        }
+        let mut sums = [0u64; 257];
+        for b in 0..256 {
+            sums[b + 1] = sums[b] + own[b] + SEED_STRENGTH * self.o0[b];
+        }
+        sums
+    }
+
+    /// Seed probability of tree node `node` (1..256) under cumulative weights `sums`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
+    fn node_seed(sums: &[u64; 257], node: usize) -> Prob {
+        let depth = usize::BITS - 1 - node.leading_zeros();
+        let span = 256 >> depth;
+        let lo = (node - (1 << depth)) * span;
+        let zero = (sums[lo + span / 2] - sums[lo]) as f32;
+        let all = (sums[lo + span] - sums[lo]).max(1) as f32;
+        let one = (1u32 << crate::rc::PROB_BITS) as f32;
+        let p = (zero / all * one).clamp(48.0, one - 48.0);
+        crate::rc::make_prob(p as u16, SEED_COUNT)
+    }
+
+    /// Start of the table for `ctx`, allocating it on first use.
+    #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn seed_from(&mut self, sample: impl Iterator<Item = u8>) {
-        let mut counts = [0u32; 256];
-        let mut total = 0u32;
-        for b in sample {
-            counts[usize::from(b)] += 1;
-            total += 1;
+    fn table_index(&mut self, ctx: u8) -> usize {
+        let slot = usize::from(self.slot[usize::from(ctx)]);
+        if slot != 0 {
+            return slot - 1;
         }
-        if total == 0 {
-            return;
+        let sums = self.cumulative_for(ctx);
+        self.cumulative.push(sums);
+        self.probs.resize(self.probs.len() + LIT_TABLE, 0);
+        self.slot[usize::from(ctx)] = self.cumulative.len() as u16;
+        self.cumulative.len() - 1
+    }
+
+    /// The probability at `index` of table `t`, seeding it on first visit.
+    #[inline]
+    fn prob(&mut self, t: usize, index: usize) -> &mut Prob {
+        let cell = t * LIT_TABLE + index;
+        if self.probs[cell] == 0 && index < 0x100 {
+            self.probs[cell] = Self::node_seed(&self.cumulative[t], index);
         }
-        let count_bits = crate::tune::get("SEED_COUNT", 2) as u16;
-        let prior = crate::tune::get("SEED_PRIOR", 1) as u32;
-        let mut subtree = [0u32; 512];
-        for (b, &c) in counts.iter().enumerate() {
-            subtree[256 + b] = c + prior;
-        }
-        for node in (1..256).rev() {
-            subtree[node] = subtree[2 * node] + subtree[2 * node + 1];
-        }
-        for node in 1..256 {
-            let zero = u64::from(subtree[2 * node]);
-            let all = u64::from(subtree[node]).max(1);
-            let p = ((zero << crate::rc::PROB_BITS) / all).clamp(64, (1 << crate::rc::PROB_BITS) - 64) as u16;
-            self.seed[node] = crate::rc::make_prob(p, count_bits);
-        }
+        &mut self.probs[cell]
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    fn table(&mut self, ctx: u16) -> &mut [Prob] {
-        let slot = &mut self.slot[usize::from(ctx)];
-        if *slot == 0 {
-            self.probs.extend_from_slice(&self.seed);
-            *slot = (self.probs.len() / LIT_TABLE) as u16;
-        }
-        let start = (usize::from(*slot) - 1) * LIT_TABLE;
-        &mut self.probs[start..start + LIT_TABLE]
-    }
-
-    #[inline]
-    pub(crate) fn encode(&mut self, enc: &mut Encoder, ctx: u16, byte: u8, matched: Option<u8>) {
-        let table = self.table(ctx);
+    pub(crate) fn encode(&mut self, enc: &mut Encoder, ctx: u8, byte: u8, matched: Option<u8>) {
+        let t = self.table_index(ctx);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -218,15 +312,15 @@ impl LitCoder {
                 }
                 None => node,
             };
-            enc.bit(&mut table[index], bit != 0);
+            enc.bit(self.prob(t, index), bit != 0);
             node = (node << 1) | bit;
         }
     }
 
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, ctx: u16, matched: Option<u8>) -> u8 {
-        let table = self.table(ctx);
+    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, ctx: u8, matched: Option<u8>) -> u8 {
+        let t = self.table_index(ctx);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -234,7 +328,7 @@ impl LitCoder {
                 Some(m) => 0x100 + (((m >> i) & 1) << 8) + node,
                 None => node,
             };
-            let bit = usize::from(dec.bit(&mut table[index]));
+            let bit = usize::from(dec.bit(self.prob(t, index)));
             if let Some(m) = matching
                 && (m >> i) & 1 != bit
             {
@@ -246,20 +340,12 @@ impl LitCoder {
     }
 
     #[inline]
-    pub(crate) fn price(&self, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
-        let Some(start) = usize::from(self.slot[usize::from(ctx)])
-            .checked_sub(1)
-            .map(|s| s * LIT_TABLE)
-        else {
-            return Self::table_price(&self.seed, byte, matched);
-        };
-        Self::table_price(&self.probs[start..start + LIT_TABLE], byte, matched)
-    }
-
-    fn table_price(table: &[Prob], byte: u8, matched: Option<u8>) -> u32 {
+    pub(crate) fn price(&self, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {
+        let slot = usize::from(self.slot[usize::from(ctx)]);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;
+        let mut fresh = None;
         for i in (0..8).rev() {
             let bit = (usize::from(byte) >> i) & 1;
             let index = match matching {
@@ -272,7 +358,15 @@ impl LitCoder {
                 }
                 None => node,
             };
-            total += price(table[index], bit != 0);
+            let mut prob = if slot == 0 { 0 } else { self.probs[(slot - 1) * LIT_TABLE + index] };
+            if prob == 0 && index < 0x100 {
+                let sums = match slot {
+                    0 => fresh.get_or_insert_with(|| self.cumulative_for(ctx)),
+                    s => &self.cumulative[s - 1],
+                };
+                prob = Self::node_seed(sums, index);
+            }
+            total += price(prob, bit != 0);
             node = (node << 1) | bit;
         }
         total
