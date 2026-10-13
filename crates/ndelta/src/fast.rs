@@ -131,36 +131,56 @@ fn tables() -> &'static Tables {
     })
 }
 
-/// Collects symbols and raw bits in decoding order for the tANS coder.
-struct Writer<'t> {
-    events: Vec<Event<'t>>,
+/// Symbol groups; each may replace its static tables with one table fitted to the delta.
+const GROUPS: usize = 4;
+const RUNS_GROUP: usize = 0;
+const SOURCES_GROUP: usize = 1;
+const LENGTHS_GROUP: usize = 2;
+const LITERALS_GROUP: usize = 3;
+const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256];
+const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
+
+/// A symbol or raw bits, before tables are chosen.
+#[derive(Clone, Copy)]
+enum Item {
+    Symbol { group: u8, ctx: u8, symbol: u16 },
+    Bits(u64, u32),
 }
 
-impl<'t> Writer<'t> {
+fn static_table(t: &Tables, group: usize, ctx: usize) -> &Table {
+    match group {
+        RUNS_GROUP => &t.runs[ctx],
+        SOURCES_GROUP => &t.sources[ctx],
+        LENGTHS_GROUP => &t.lengths[ctx],
+        _ => &t.literals[ctx],
+    }
+}
+
+/// Collects symbols and raw bits in decoding order.
+struct Writer {
+    items: Vec<Item>,
+}
+
+impl Writer {
     fn put_bits(&mut self, value: u64, count: u32) {
         if count > 0 {
-            self.events.push(Event::Bits(value & mask(count), count));
+            self.items.push(Item::Bits(value & mask(count), count));
         }
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn symbol(&mut self, table: &'t Table, symbol: usize, escape_bits: u32) {
-        if table.freq(symbol) == 0 {
-            self.events.push(Event::Symbol(&table.fse, table.escape as u16));
-            self.put_bits(symbol as u64, escape_bits);
-        } else {
-            self.events.push(Event::Symbol(&table.fse, symbol as u16));
-        }
+    fn symbol(&mut self, group: usize, ctx: usize, symbol: usize) {
+        self.items.push(Item::Symbol {
+            group: group as u8,
+            ctx: ctx as u8,
+            symbol: symbol as u16,
+        });
     }
 
-    fn length(&mut self, table: &'t Table, value: u64) {
+    fn length(&mut self, group: usize, ctx: usize, value: u64) {
         let (code, extra) = len_code(value);
-        self.symbol(table, code, LEN_ESC_BITS);
+        self.symbol(group, ctx, code);
         self.put_bits(value, extra);
-    }
-
-    fn finish(self, out: &mut Vec<u8>) {
-        crate::fse::encode(&self.events, out);
     }
 }
 
@@ -168,11 +188,135 @@ fn mask(count: u32) -> u64 {
     if count >= 64 { u64::MAX } else { (1u64 << count) - 1 }
 }
 
+/// Frequencies summing to `SCALE` for the symbols counted in `counts`.
+#[allow(clippy::cast_possible_truncation)]
+fn normalize(counts: &[u32]) -> Vec<u16> {
+    let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    let mut freq: Vec<u16> = counts
+        .iter()
+        .map(|&c| {
+            if c == 0 {
+                0
+            } else {
+                (u64::from(c) * u64::from(SCALE) / total).max(1) as u16
+            }
+        })
+        .collect();
+    let mut sum: i64 = freq.iter().map(|&f| i64::from(f)).sum();
+    while sum != i64::from(SCALE) {
+        let big = (0..freq.len()).max_by_key(|&i| freq[i]).unwrap_or(0);
+        let fix = (i64::from(SCALE) - sum).max(1 - i64::from(freq[big]));
+        freq[big] = (i64::from(freq[big]) + fix) as u16;
+        sum += fix;
+    }
+    freq
+}
+
+/// Variable-length number as raw bits: 7 bits per group, then a continuation bit.
+fn put_number(items: &mut Vec<Item>, mut value: u64) {
+    loop {
+        let more = value >= 0x80;
+        items.push(Item::Bits((value & 0x7f) | (u64::from(more) << 7), 8));
+        value >>= 7;
+        if !more {
+            break;
+        }
+    }
+}
+
+/// Description of a fitted table: entry count, then per present symbol the gap to the
+/// previous one and its frequency minus one.
+fn describe(freq: &[u16], items: &mut Vec<Item>) {
+    let present: Vec<(usize, u16)> = freq.iter().copied().enumerate().filter(|&(_, f)| f > 0).collect();
+    put_number(items, present.len() as u64);
+    let mut next = 0;
+    for (symbol, f) in present {
+        put_number(items, (symbol - next) as u64);
+        put_number(items, u64::from(f) - 1);
+        next = symbol + 1;
+    }
+}
+
+fn description_bits(freq: &[u16]) -> u64 {
+    let mut items = Vec::new();
+    describe(freq, &mut items);
+    items.len() as u64 * 8
+}
+
+/// Codes the collected items, fitting a table to a group where that is smaller.
+fn finish(items: &[Item], out: &mut Vec<u8>) {
+    let t = tables();
+    let p = prices();
+    let mut counts: Vec<Vec<u32>> = ALPHABETS.iter().map(|&n| vec![0; n]).collect();
+    let mut static_cost = [0u64; GROUPS];
+    for item in items {
+        if let Item::Symbol { group, ctx, symbol } = *item {
+            let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+            counts[g][s] += 1;
+            static_cost[g] += u64::from(p.symbol(g, c, s));
+        }
+    }
+    let mut flags = Vec::with_capacity(GROUPS);
+    let mut descriptions = Vec::new();
+    let mut fitted: [Option<Table>; GROUPS] = Default::default();
+    for g in 0..GROUPS {
+        let used: u64 = counts[g].iter().map(|&c| u64::from(c)).sum();
+        let mut fits = false;
+        if used >= FIT_MIN_SYMBOLS {
+            let freq = normalize(&counts[g]);
+            let cost: f64 = counts[g]
+                .iter()
+                .zip(&freq)
+                .filter(|&(&c, _)| c > 0)
+                .map(|(&c, &f)| f64::from(c) * (f64::from(SCALE_BITS) - f64::from(f).log2()))
+                .sum();
+            let frac = f64::from(1u32 << crate::rc::PRICE_FRAC);
+            #[allow(clippy::cast_precision_loss)]
+            let fitted_cost = cost * frac + (description_bits(&freq) as f64) * frac;
+            #[allow(clippy::cast_precision_loss)]
+            if fitted_cost < static_cost[g] as f64 {
+                let mut with_escape = freq.clone();
+                with_escape.push(0);
+                fitted[g] = Some(Table {
+                    fse: crate::fse::Table::new(&with_escape),
+                    escape: ALPHABETS[g],
+                });
+                describe(&freq, &mut descriptions);
+                fits = true;
+            }
+        }
+        flags.push(Item::Bits(u64::from(fits), 1));
+    }
+    let header: Vec<Item> = flags.into_iter().chain(descriptions).collect();
+    let mut events: Vec<Event<'_>> = Vec::with_capacity(header.len() + items.len());
+    for item in header.iter().chain(items) {
+        match *item {
+            Item::Bits(value, count) => events.push(Event::Bits(value, count)),
+            Item::Symbol { group, ctx, symbol } => {
+                let g = usize::from(group);
+                let table = fitted[g]
+                    .as_ref()
+                    .unwrap_or_else(|| static_table(t, g, usize::from(ctx)));
+                if table.freq(usize::from(symbol)) == 0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    events.push(Event::Symbol(&table.fse, table.escape as u16));
+                    events.push(Event::Bits(u64::from(symbol), ESCAPE_BITS[g]));
+                } else {
+                    events.push(Event::Symbol(&table.fse, symbol));
+                }
+            }
+        }
+    }
+    crate::fse::encode(&events, out);
+}
+
+/// Groups with fewer symbols always use the static tables.
+const FIT_MIN_SYMBOLS: u64 = 64;
+
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
-    let t = tables();
     let mut w = Writer {
-        events: Vec::with_capacity(ops.len() * 5),
+        items: Vec::with_capacity(ops.len() * 5),
     };
     let mut st = State::at(cursor);
     let mut i = 0;
@@ -183,10 +327,10 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
             run += len;
             k += 1;
         }
-        w.length(&t.runs[st.kind()], run as u64);
+        w.length(RUNS_GROUP, st.kind(), run as u64);
         for p in i..i + run {
             let before = if p == 0 { 0 } else { new[p - 1] };
-            w.symbol(&t.literals[lit_class(before)], usize::from(new[p]), LIT_ESC_BITS);
+            w.symbol(LITERALS_GROUP, lit_class(before), usize::from(new[p]));
         }
         i += run;
         if run > 0 {
@@ -198,16 +342,16 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value) = source_code(&st, src);
-        w.symbol(&t.sources[ctx], code, SRC_ESC_BITS);
+        w.symbol(SOURCES_GROUP, ctx, code);
         if code >= 5 {
             w.put_bits(value, len_code(value).1);
         }
-        w.length(&t.lengths[kind_of(src)], len as u64 - 1);
+        w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
         st.apply(src, len);
         i += len;
     }
-    let mut out = Vec::with_capacity(16 + w.events.len());
-    w.finish(&mut out);
+    let mut out = Vec::with_capacity(16 + w.items.len());
+    finish(&w.items, &mut out);
     out
 }
 
@@ -271,6 +415,17 @@ pub(crate) fn prices() -> &'static Prices {
 }
 
 impl Prices {
+    /// Static price of `symbol` in context `ctx` of `group`, escape bits included.
+    fn symbol(&self, group: usize, ctx: usize, symbol: usize) -> u32 {
+        let table = match group {
+            RUNS_GROUP => &self.runs[ctx],
+            SOURCES_GROUP => &self.sources[ctx],
+            LENGTHS_GROUP => &self.lengths[ctx],
+            _ => &self.literals[ctx],
+        };
+        table[symbol]
+    }
+
     fn value(table: &[u32], value: u64) -> u32 {
         let (code, extra) = len_code(value);
         table[code] + (extra << crate::rc::PRICE_FRAC)
@@ -311,6 +466,61 @@ impl Reader<'_> {
     }
 
     #[inline]
+    /// Reads the per-delta table choices and any fitted tables.
+    fn read_tables(&mut self) -> Result<[Option<Table>; GROUPS], Error> {
+        let mut flags = [false; GROUPS];
+        for flag in &mut flags {
+            *flag = self.bits(1)? == 1;
+        }
+        let mut fitted: [Option<Table>; GROUPS] = Default::default();
+        for (g, &has) in flags.iter().enumerate() {
+            if has {
+                fitted[g] = Some(self.read_table(ALPHABETS[g])?);
+            }
+        }
+        Ok(fitted)
+    }
+
+    fn number(&mut self) -> Result<usize, Error> {
+        let mut value = 0u64;
+        for shift in (0..63).step_by(7) {
+            let byte = self.bits(8)?;
+            value |= (byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return usize::try_from(value).map_err(|_| Error::Corrupt);
+            }
+        }
+        Err(Error::Corrupt)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn read_table(&mut self, alphabet: usize) -> Result<Table, Error> {
+        let entries = self.number()?;
+        if entries == 0 || entries > alphabet {
+            return Err(Error::Corrupt);
+        }
+        let mut freq = vec![0u16; alphabet + 1];
+        let mut next = 0;
+        let mut sum = 0usize;
+        for _ in 0..entries {
+            let symbol = next + self.number()?;
+            let f = self.number()? + 1;
+            if symbol >= alphabet || f > SCALE as usize {
+                return Err(Error::Corrupt);
+            }
+            freq[symbol] = f as u16;
+            sum += f;
+            next = symbol + 1;
+        }
+        if sum != SCALE as usize {
+            return Err(Error::Corrupt);
+        }
+        Ok(Table {
+            fse: crate::fse::Table::new(&freq),
+            escape: alphabet,
+        })
+    }
+
     fn escaped(&mut self, table: &Table, bits: u32) -> Result<usize, Error> {
         let s = self.inner.symbol(&table.fse)?;
         if s == table.escape {
@@ -338,16 +548,18 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
     let mut r = Reader {
         inner: crate::fse::Reader::new(data)?,
     };
+    let fitted = r.read_tables()?;
+    let table = |group: usize, ctx: usize| fitted[group].as_ref().unwrap_or_else(|| static_table(t, group, ctx));
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(data.len() << 6).saturating_add(1 << 16)));
     let mut st = State::at(cursor);
     while out.len() < new_len {
-        let run = usize::try_from(r.length(&t.runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
+        let run = usize::try_from(r.length(table(RUNS_GROUP, st.kind()))?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
         for _ in 0..run {
             let before = out.last().copied().unwrap_or(0);
-            let b = r.escaped(&t.literals[lit_class(before)], LIT_ESC_BITS)?;
+            let b = r.escaped(table(LITERALS_GROUP, lit_class(before)), LIT_ESC_BITS)?;
             out.push(u8::try_from(b).map_err(|_| Error::Corrupt)?);
         }
         if run > 0 {
@@ -357,7 +569,7 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let code = r.escaped(&t.sources[ctx], SRC_ESC_BITS)?;
+        let code = r.escaped(table(SOURCES_GROUP, ctx), SRC_ESC_BITS)?;
         let src = match code {
             0..REPS => Src::Rep(code),
             4 => {
@@ -379,7 +591,7 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
             }
             _ => return Err(Error::Corrupt),
         };
-        let len = r.length(&t.lengths[kind_of(src)])?.saturating_add(1);
+        let len = r.length(table(LENGTHS_GROUP, kind_of(src)))?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
