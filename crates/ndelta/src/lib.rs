@@ -255,7 +255,7 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return simple.clone();
     }
     let threads = options.thread_count();
-    let shared = encode::Shared::build(base, Some(new), new.len(), options.config(), threads);
+    let shared = encode::Shared::build(base, Some(new), Some((prefix, suffix)), new.len(), options.config(), threads);
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)

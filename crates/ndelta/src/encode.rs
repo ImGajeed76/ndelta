@@ -98,7 +98,8 @@ impl<const LEN: usize> Index<LEN> {
     fn insert(&mut self, data: &[u8], pos: usize) {
         if pos + LEN <= data.len() && pos < MAX_INDEXED {
             let h = hash(read_u64(data, pos), LEN, self.bits);
-            push_front(&mut self.slots[h * self.ways..(h + 1) * self.ways], pos);
+            let at = h * self.ways;
+            push_front(&mut self.slots[at..at + self.ways], pos);
         }
     }
 
@@ -147,8 +148,14 @@ impl<const LEN: usize> Index<LEN> {
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
 fn push_front(bucket: &mut [u32], pos: usize) {
-    for k in (1..bucket.len()).rev() {
-        bucket[k] = bucket[k - 1];
+    match bucket {
+        [a, b] => *b = *a,
+        [a, b, c, d] => {
+            *d = *c;
+            *c = *b;
+            *b = *a;
+        }
+        _ => bucket.copy_within(..bucket.len() - 1, 1),
     }
     bucket[0] = pos as u32 + 1;
 }
@@ -844,10 +851,16 @@ impl<'a> Shared<'a> {
     /// Indexes `base`. With all of the new data at hand (`new`), the region around the edits
     /// is indexed densely and the suffix array is available; a stream of `new_len` bytes gets
     /// a uniformly sampled index.
-    pub(crate) fn build(base: &'a [u8], new: Option<&[u8]>, new_len: usize, cfg: Config, threads: usize) -> Self {
-        let (lo, hi) = new.map_or((0, 0), |new| {
-            let prefix = match_len(base, new);
-            let suffix = common_suffix(&base[prefix..], &new[prefix..]);
+    /// `edges` are the lengths of the common prefix and suffix of base and new, if known.
+    pub(crate) fn build(
+        base: &'a [u8],
+        new: Option<&[u8]>,
+        edges: Option<(usize, usize)>,
+        new_len: usize,
+        cfg: Config,
+        threads: usize,
+    ) -> Self {
+        let (lo, hi) = edges.map_or((0, 0), |(prefix, suffix)| {
             let lo = prefix.saturating_sub(cfg.margin);
             (lo, (base.len() - suffix + cfg.margin).min(base.len()).max(lo))
         });
