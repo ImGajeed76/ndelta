@@ -13,6 +13,7 @@ mod encode;
 #[doc(hidden)]
 pub use encode::stats;
 mod model;
+mod priors;
 mod rc;
 mod sa;
 mod tune;

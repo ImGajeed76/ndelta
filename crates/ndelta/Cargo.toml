@@ -17,6 +17,10 @@ research = []
 name = "stats"
 required-features = ["research"]
 
+[[example]]
+name = "train"
+required-features = ["research"]
+
 [dev-dependencies]
 
 [lints]

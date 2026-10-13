@@ -15,6 +15,10 @@ impl<const SIZE: usize> BitTree<SIZE> {
         Self { probs: [0; SIZE] }
     }
 
+    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
+        self.probs[1..].iter_mut().for_each(f);
+    }
+
     #[inline]
     pub(crate) fn encode(&mut self, enc: &mut Encoder, symbol: usize) {
         let mut node = 1;
@@ -70,6 +74,13 @@ impl NumCoder {
         Self {
             slot: BitTree::new(),
             mantissa: std::array::from_fn(|_| BitTree::new()),
+        }
+    }
+
+    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
+        self.slot.visit(f);
+        for tree in &mut self.mantissa {
+            tree.visit(f);
         }
     }
 

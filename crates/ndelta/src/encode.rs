@@ -369,7 +369,7 @@ impl Parser<'_> {
                 }
                 let st = self.states[j];
                 let lit = node.cost
-                    + self.model.literal_price(&st, self.prev(i), self.new[i], self.base);
+                    + self.model.literal_price(&st, self.prev(i), self.new[i], st.match_byte(self.base, &self.new[..i]));
                 if self.nodes.len() < j + 2 {
                     self.nodes.push(EMPTY);
                 }
@@ -464,7 +464,7 @@ impl Parser<'_> {
                 None => {
                     #[cfg(feature = "research")]
                     {
-                        stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.base));
+                        stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.st.match_byte(self.base, &self.new[..i])));
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
                     }
                     #[cfg(feature = "research")]
@@ -472,8 +472,9 @@ impl Parser<'_> {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
                     }
                     let prev = self.prev(i);
+                    let matched = self.st.match_byte(self.base, &self.new[..i]);
                     self.model
-                        .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], self.base);
+                        .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], matched);
                 }
                 Some(src) => {
                     debug_assert!(
@@ -575,6 +576,12 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     let t2 = std::time::Instant::now();
     parser.run();
     #[cfg(feature = "research")]
+    if std::env::var_os("NDTRAIN").is_some() {
+        let mut probs = Vec::new();
+        parser.model.visit(&mut |p| probs.push(*p));
+        stats::record_probs(&probs);
+    }
+    #[cfg(feature = "research")]
     if std::env::var_os("NDTIME").is_some() {
         eprintln!("index {:?} setup {:?} parse {:?}", t1 - t0, t2 - t1, t2.elapsed());
     }
@@ -588,6 +595,37 @@ pub mod stats {
 
     thread_local! {
         static BITS: RefCell<[u64; 32]> = const { RefCell::new([0; 32]) };
+    }
+
+    thread_local! {
+        static PROBS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Accumulates the probabilities a model ended with, for training priors.
+    pub(crate) fn record_probs(probs: &[u16]) {
+        PROBS.with(|acc| {
+            let mut acc = acc.borrow_mut();
+            acc.resize(probs.len(), (0, 0));
+            for (a, &p) in acc.iter_mut().zip(probs) {
+                let count = u64::from(p >> 12);
+                if count > 0 {
+                    a.0 += u64::from((p & 0xfff) ^ 0x800) * count;
+                    a.1 += count;
+                }
+            }
+        });
+    }
+
+    /// Weighted mean of the recorded probabilities, 0 where nothing was seen.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn take_priors() -> Vec<u16> {
+        PROBS.with(|acc| {
+            acc.borrow()
+                .iter()
+                .map(|&(sum, n)| if n >= 8 { (sum / n).clamp(32, 4064) as u16 } else { 0 })
+                .collect()
+        })
     }
 
     pub(crate) fn add(slot: usize, price: u32) {

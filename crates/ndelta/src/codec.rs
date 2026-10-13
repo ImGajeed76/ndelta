@@ -37,6 +37,7 @@ const STATES: usize = CLASSES * CLASSES;
 pub(crate) struct State {
     state: usize,
     pub(crate) reps: [usize; REPS],
+    target_dist: usize,
 }
 
 impl State {
@@ -44,6 +45,7 @@ impl State {
         Self {
             state: 0,
             reps: [0; REPS],
+            target_dist: 0,
         }
     }
 
@@ -65,14 +67,18 @@ impl State {
         self.state % CLASSES
     }
 
-    /// The base byte a literal is predicted to resemble, right after a base copy.
+    /// The byte a literal right after a copy is predicted to resemble: the one the copy
+    /// would have continued with. `history` is the output so far.
     #[inline]
-    pub(crate) fn match_byte(&self, base: &[u8]) -> Option<u8> {
-        let last = self.last();
-        if last == Class::Lit as usize || last == Class::Target as usize {
-            return None;
+    pub(crate) fn match_byte(&self, base: &[u8], history: &[u8]) -> Option<u8> {
+        match self.last() {
+            l if l == Class::Lit as usize => None,
+            l if l == Class::Target as usize => {
+                let _ = history;
+                None
+            }
+            _ => base.get(self.reps[0]).copied(),
         }
-        base.get(self.reps[0]).copied()
     }
 
     /// The cheapest equivalent way to name a base copy in this state.
@@ -124,7 +130,10 @@ impl State {
                 }
                 self.push(Class::Base);
             }
-            Src::Target(_) => self.push(Class::Target),
+            Src::Target(dist) => {
+                self.target_dist = dist;
+                self.push(Class::Target);
+            }
         }
     }
 }
@@ -150,7 +159,35 @@ impl Model {
     pub(crate) fn new(base: &[u8]) -> Self {
         let mut model = Self::cold();
         model.lit.seed_from(base_sample(base));
+        if crate::tune::get("PRIORS", 1) == 1 {
+            let count = crate::tune::get("PRIOR_COUNT", 2) as u16;
+            let mut i = 0;
+            model.visit(&mut |p| {
+                if let Some(&prior) = crate::priors::PRIORS.get(i)
+                    && prior != 0
+                {
+                    *p = crate::rc::make_prob(prior, count);
+                }
+                i += 1;
+            });
+        }
         model
+    }
+
+    /// Calls `f` on every probability outside the literal model, in a fixed order.
+    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
+        for table in [&mut self.is_copy, &mut self.is_rep0, &mut self.is_rep, &mut self.is_target] {
+            table.iter_mut().for_each(&mut *f);
+        }
+        for tree in &mut self.rep_index {
+            tree.visit(f);
+        }
+        self.sign.iter_mut().for_each(&mut *f);
+        self.base_dist.visit(f);
+        self.target_dist.visit(f);
+        for coder in &mut self.len {
+            coder.visit(f);
+        }
     }
 
     fn cold() -> Self {
@@ -171,26 +208,14 @@ impl Model {
         }
     }
 
-    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, ctx: u16, byte: u8, base: &[u8]) {
+    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, ctx: u16, byte: u8, matched: Option<u8>) {
         enc.bit(&mut self.is_copy[st.state], false);
-        let matched = st.match_byte(base);
         self.lit.encode(enc, ctx, byte, matched);
         st.push(Class::Lit);
     }
 
-    pub(crate) fn literal_price(&self, st: &State, ctx: u16, byte: u8, base: &[u8]) -> u32 {
-        price(self.is_copy[st.state], false) + self.lit.price(ctx, byte, st.match_byte(base))
-    }
-
-    /// Price of a run of literals, assuming the state settles after the first one.
-    pub(crate) fn literals_price(&self, st: &State, data: &[u8], start: usize, end: usize, base: &[u8]) -> u32 {
-        let mut total = 0;
-        let mut st = *st;
-        for i in start..end {
-            total += self.literal_price(&st, lit_context(data, i), data[i], base);
-            st.push(Class::Lit);
-        }
-        total
+    pub(crate) fn literal_price(&self, st: &State, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
+        price(self.is_copy[st.state], false) + self.lit.price(ctx, byte, matched)
     }
 
     pub(crate) fn encode_copy(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
@@ -371,7 +396,7 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
         let last = st.last();
         if !dec.bit(&mut model.is_copy[s]) {
             let ctx = lit_context(&out, out.len());
-            let matched = st.match_byte(base);
+            let matched = st.match_byte(base, &out);
             out.push(model.lit.decode(&mut dec, ctx, matched));
             #[cfg(feature = "research")]
             if std::env::var_os("NDTRACE").is_some() {
