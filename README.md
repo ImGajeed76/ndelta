@@ -17,6 +17,15 @@ assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 let small = ndelta::encode_with(base, new, ndelta::Options::level(4));
 ```
 
+Command line:
+
+```
+cargo install --path crates/ndelta
+ndelta encode old.txt new.txt -o patch     # -1 (fastest) .. -5 (smallest), default -3
+ndelta decode old.txt patch -o new.txt
+ndelta info old.txt patch
+```
+
 ## Results so far
 
 Real file histories: 643 held-out (old, new) pairs from tokio, rust-analyzer and mdn/content,
