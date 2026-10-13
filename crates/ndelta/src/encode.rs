@@ -1098,12 +1098,12 @@ const MERGE_RECENT: usize = 4;
 /// Merges that make [`merge_diagonals`] worth trying as a separate candidate.
 const MIN_JOINS: usize = 8;
 
-/// At the fastest level, inputs below `QUICK_STRICT_BELOW` bytes are checked for
-/// approximate copies only if they have `QUICK_MIN_OPS` operations, one in `QUICK_JOINS`
-/// of which joins along a diagonal, and further variants are tried only if the first wins.
-const QUICK_STRICT_BELOW: usize = 1 << 20;
-const QUICK_MIN_OPS: usize = 128;
-const QUICK_JOINS: usize = 8;
+/// The fastest level does not look for approximate copies in deltas with fewer operations.
+const QUICK_MIN_OPS: usize = 1024;
+
+/// Approximate copies are tried only if chaining along diagonals removes at least one
+/// operation in this many.
+const CHAINED_SHARE: usize = 16;
 
 /// How far [`extend_forward`] looks past the best extension found so far.
 const EXTEND_SLACK: i64 = 512;
@@ -1299,22 +1299,19 @@ fn approximate(
     quick: bool,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
-    // The fastest level only looks for approximate copies where joins are common.
-    let quick = quick && new.len() < QUICK_STRICT_BELOW;
-    let min_joins = if quick {
-        MIN_JOINS.max(ops.len() / QUICK_JOINS)
-    } else {
-        MIN_JOINS
-    };
     if quick && ops.len() < QUICK_MIN_OPS {
         return best;
     }
     let absolute = absolute_ops(ops, cursor);
-    let merged = merge_diagonals(base, new, &absolute, false, min_joins);
-    if quick && merged.is_none() {
+    let Some(chained) = merge_diagonals(base, new, &absolute, true, MIN_JOINS) else {
+        return best;
+    };
+    // In recompiled code a good share of the operations line up along diagonals; in text
+    // few do, and approximate copies would only cost time.
+    if (absolute.len() - chained.len()) * CHAINED_SHARE < absolute.len() {
         return best;
     }
-    if let Some(merged) = merged {
+    if let Some(merged) = merge_diagonals(base, new, &absolute, false, MIN_JOINS) {
         let merged = canonical_ops(&merged, cursor);
         let literals = merged
             .iter()
@@ -1326,11 +1323,8 @@ fn approximate(
             best = (separated, Layout::Separated);
         }
     }
-    let Some(chained) = merge_diagonals(base, new, &absolute, true, min_joins) else {
-        return best;
-    };
     // The other variants are tried only when the first comes close (at the fastest level,
-    // for small inputs, only when it already wins): text rarely gains.
+    // only when it already wins).
     let first = canonical_ops(&chained, cursor);
     let close = if quick {
         best.0.len() - best.0.len() / APPROXIMATE_MARGIN
