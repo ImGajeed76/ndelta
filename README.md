@@ -49,7 +49,12 @@ in every text group, typically 5–35% below `zstd -19`. Examples:
 
 - WordPress 5.3.1→5.3.2 (46 MB, the zstd patch-from benchmark pair): 4,583 bytes, against
   11,260 for `zstd -19 --long`.
-- ripgrep binary (6.6 MB): 1.17–1.18 MB at levels 5–6, against 1.19 MB for `zstd -19`.
+- Recompiled binaries, where bsdiff used to be the tool to beat: Go toolchain 1.22.0→1.22.1
+  (233 MB) 1.09 MB at level 5 (bsdiff 1.39 MB, `zstd -19` 4.40 MB), decoded in 0.25 s; jq
+  1.7→1.7.1 32 KB (bsdiff 49 KB); node 20.11→20.12 6.9 MB (bsdiff 8.1 MB). bsdiff stays
+  ahead on node 20.11.0→20.11.1 by about 1%.
+- ripgrep binary (6.6 MB): 1.15 MB at level 5, against 1.19 MB for `zstd -19` and 1.69 MB
+  for bsdiff.
 - Linux 5.8→5.9-rc7 tarball (1 GB): 4.1 MB, encoded in 8 s on 8 threads, decoded in 0.2 s.
 
 See `research/LOG.md` for every experiment, including the ones that failed.
@@ -96,6 +101,13 @@ happens around edits. Level 1 uses a greedy parser instead.
 encoded and decoded in parallel against one shared index of the whole base. `encode_stream` /
 `decode_stream` index the base first and then stream the new data window by window, so memory
 stays bounded while matches can still come from anywhere in the base.
+
+**Approximate copies for binaries.** Recompiled code moves addresses, so long stretches
+match the old file except for scattered bytes. As in bsdiff, such a stretch is one copy
+plus byte differences. Unlike bsdiff, the differences are not left to a generic
+compressor: a context model codes per byte whether it changed. It looks at the surrounding
+old bytes, at whether changes repeat at a fixed stride, and at the carry when an address
+moved by a constant.
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
