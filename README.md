@@ -21,7 +21,7 @@ Command line:
 
 ```
 cargo install --path crates/ndelta
-ndelta encode old.txt new.txt -o patch     # -1 (fastest) .. -5 (smallest), default -3
+ndelta encode old.txt new.txt -o patch     # -1 (fastest) .. -6 (smallest), default -3
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```

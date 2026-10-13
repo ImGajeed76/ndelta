@@ -178,13 +178,15 @@ pub(crate) struct Config {
     greedy: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
+    /// Percent by which the fast layout may be larger than the adaptive one and still win.
+    fast_slack: usize,
     /// Whether the greedy parser looks one position ahead before taking a match.
     lazy: bool,
     /// Percent by which a separated-literal delta may be larger and still be preferred.
     separate_slack: usize,
 }
 
-pub(crate) const MAX_LEVEL: u8 = 5;
+pub(crate) const MAX_LEVEL: u8 = 6;
 
 /// After `skip_after` positions without a match, the search step grows by one every
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
@@ -213,12 +215,14 @@ impl Config {
                 skip_after: 32,
                 greedy: true,
                 fast: true,
+                fast_slack: 25,
                 lazy: true,
                 separate_slack: 3,
             },
             2 => Self {
                 greedy: false,
                 fast: true,
+                fast_slack: 10,
                 lazy: false,
                 nice: 32,
                 all_lengths: 4,
@@ -227,6 +231,11 @@ impl Config {
                 ..Self::level(1)
             },
             3 => Self {
+                fast: true,
+                fast_slack: 3,
+                ..Self::level(4)
+            },
+            4 => Self {
                 dense_stride: 1,
                 far_stride: 2,
                 margin: 4096,
@@ -242,24 +251,25 @@ impl Config {
                 skip_after: 256,
                 greedy: false,
                 fast: false,
+                fast_slack: 0,
                 lazy: false,
                 separate_slack: 0,
             },
-            4 => Self {
+            5 => Self {
                 suffix_array: true,
                 far_stride: 1,
                 base_copy_edge: usize::MAX / 4,
                 sa_side: 4,
                 sa_steps: 64,
                 skip_after: 1024,
-                ..Self::level(3)
+                ..Self::level(4)
             },
             _ => Self {
                 base_ways: 8,
                 sa_side: 8,
                 sa_steps: 128,
                 nice: 256,
-                ..Self::level(4)
+                ..Self::level(5)
             },
         };
         let t = crate::tune::get;
@@ -278,6 +288,7 @@ impl Config {
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
         c.fast = t("FAST", usize::from(c.fast)) == 1;
+        c.fast_slack = t("FSLACK", c.fast_slack);
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
         c
@@ -931,12 +942,15 @@ impl<'a> Shared<'a> {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
             let fast = crate::fast::encode(new, &ops, cursor);
+            if cfg.greedy && literals < SEPARATE_ONLY_LITERALS {
+                return (fast, Layout::Fast);
+            }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
                 (encode_separated(new, &ops, literals, cursor), Layout::Separated)
             } else {
                 (encode_inline(base, new, &ops, cursor), Layout::Inline)
             };
-            let tolerance = adaptive.0.len() / 100 * crate::tune::get("FSLACK", FAST_SLACK) + FAST_SLACK_BYTES;
+            let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
             } else {
@@ -964,8 +978,7 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Percent, plus a few bytes, by which the fast layout may be larger and still be chosen.
-const FAST_SLACK: usize = 3;
+/// Bytes by which the fast layout may be larger, on top of the level's percentage.
 const FAST_SLACK_BYTES: usize = 2;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.

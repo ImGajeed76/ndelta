@@ -9,7 +9,7 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 usage:
-  ndelta encode [-1..-5] BASE NEW [-o DELTA]   write a delta that turns BASE into NEW
+  ndelta encode [-1..-6] BASE NEW [-o DELTA]   write a delta that turns BASE into NEW
   ndelta decode BASE DELTA [-o NEW]            rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
 Without -o, output goes to stdout. Level 3 is the default.";
