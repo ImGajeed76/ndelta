@@ -198,6 +198,11 @@ pub(crate) struct Config {
     lazy: bool,
     /// Percent by which a separated-literal delta may be larger and still be preferred.
     separate_slack: usize,
+    /// Whether the base away from the edits is indexed too.
+    far: bool,
+    /// The base index has `1 << index_shrink` times fewer buckets than indexed positions
+    /// would suggest: smaller tables stay in cache while filling.
+    index_shrink: u32,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -218,8 +223,17 @@ const ANCHOR_NEAR: usize = 64;
 const LAZY_MARGIN: i64 = 12;
 
 impl Config {
+    /// The same settings with only the base around the edits indexed.
+    pub(crate) const fn near_only(self) -> Self {
+        Self {
+            far: false,
+            suffix_array: false,
+            ..self
+        }
+    }
+
     pub(crate) fn level(level: u8) -> Self {
-        let mut c = match level.clamp(1, MAX_LEVEL) {
+        let c = match level.clamp(1, MAX_LEVEL) {
             1 => Self {
                 dense_stride: 4,
                 far_stride: 16,
@@ -239,6 +253,8 @@ impl Config {
                 fast_slack: 25,
                 lazy: true,
                 separate_slack: 3,
+                far: true,
+                index_shrink: 0,
             },
             2 => Self {
                 far_stride: 8,
@@ -276,6 +292,8 @@ impl Config {
                 fast_slack: 0,
                 lazy: false,
                 separate_slack: 0,
+                far: true,
+                index_shrink: 1,
             },
             5 => Self {
                 suffix_array: true,
@@ -284,6 +302,7 @@ impl Config {
                 sa_side: 4,
                 sa_steps: 64,
                 skip_after: 1024,
+                index_shrink: 0,
                 ..Self::level(4)
             },
             _ => Self {
@@ -294,6 +313,12 @@ impl Config {
                 ..Self::level(5)
             },
         };
+        c.tuned()
+    }
+
+    /// Applies the `NDT_*` research overrides.
+    fn tuned(self) -> Self {
+        let mut c = self;
         let t = crate::tune::get;
         c.dense_stride = t("BSTRIDE", c.dense_stride).max(1);
         c.far_stride = t("FAR_STRIDE", c.far_stride).max(1);
@@ -313,6 +338,7 @@ impl Config {
         c.fast_slack = t("FSLACK", c.fast_slack);
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
+        c.index_shrink = u32::try_from(t("SHRINK", c.index_shrink as usize)).unwrap_or(0);
         c
     }
 }
@@ -973,14 +999,23 @@ impl<'a> Shared<'a> {
         });
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
-        let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
-        let mut base_index = BaseIndex::new(span, cfg.base_ways);
-        let last = base.len().saturating_sub(BASE_HASH_LEN);
-        let positions =
-            std::iter::successors((base.len() >= BASE_HASH_LEN).then_some(0), move |&pos| {
+        let (span, first, last) = if cfg.far {
+            (
+                (hi - lo) / dense + (base.len() - (hi - lo)) / far,
+                0,
+                base.len().saturating_sub(BASE_HASH_LEN),
+            )
+        } else {
+            ((hi - lo) / dense, lo, hi.saturating_sub(BASE_HASH_LEN))
+        };
+        let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways);
+        let positions = std::iter::successors(
+            (base.len() >= BASE_HASH_LEN && first <= last).then_some(first),
+            move |&pos| {
                 let next = pos + if pos >= lo && pos < hi { dense } else { far };
                 (next <= last).then_some(next)
-            });
+            },
+        );
         let threads = if base.len() >= PARALLEL_INDEX_MIN {
             threads
         } else {

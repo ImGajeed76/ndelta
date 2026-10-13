@@ -103,6 +103,13 @@ const STORED_MARGIN: usize = 16;
 /// Above this length a splice is not even considered.
 const SPLICE_MAX: usize = 4096;
 
+/// Bases at least this large are first indexed only around the edits.
+const LAZY_INDEX_MIN_BASE: usize = 64 << 10;
+
+/// A delta this small from the near index is kept: indexing the rest of the base could save
+/// at most these few bytes.
+const LAZY_INDEX_ACCEPT: usize = 64;
+
 /// Layouts of a coded delta.
 const LAYOUT_INLINE: u64 = 0;
 const LAYOUT_SEPARATED: u64 = 1;
@@ -296,14 +303,59 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return simple.clone();
     }
     let threads = options.thread_count();
+    let cfg = options.config();
+    // Most edits need only the base around them: try that first, and index all of the
+    // base only when the result is big enough for distant matches to matter.
+    let changed = base.len().saturating_sub(prefix + suffix);
+    if base.len() >= LAZY_INDEX_MIN_BASE && changed * 8 <= base.len() {
+        let near = encode::Shared::build(
+            base,
+            Some(new),
+            Some((prefix, suffix)),
+            new.len(),
+            cfg.near_only(),
+            threads,
+        );
+        let coded = code(
+            base,
+            new,
+            &near,
+            threads,
+            simple.as_deref(),
+            (prefix, suffix),
+        );
+        if coded.len() <= LAZY_INDEX_ACCEPT {
+            return coded;
+        }
+    }
     let shared = encode::Shared::build(
         base,
         Some(new),
         Some((prefix, suffix)),
         new.len(),
-        options.config(),
+        cfg,
         threads,
     );
+    code(
+        base,
+        new,
+        &shared,
+        threads,
+        simple.as_deref(),
+        (prefix, suffix),
+    )
+}
+
+/// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
+fn code(
+    base: &[u8],
+    new: &[u8],
+    shared: &encode::Shared<'_>,
+    threads: usize,
+    simple: Option<&[u8]>,
+    (prefix, suffix): (usize, usize),
+) -> Vec<u8> {
+    let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
@@ -336,7 +388,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         coded.extend_from_slice(&body);
     }
     match simple {
-        Some(simple) if simple.len() <= coded.len() => simple,
+        Some(simple) if simple.len() <= coded.len() => simple.to_vec(),
         _ if coded.len() > inserted + STORED_MARGIN => {
             let stored = splice(base, new, prefix, suffix);
             if stored.len() < coded.len() {
