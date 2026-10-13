@@ -158,6 +158,7 @@ struct OpProbs {
     base_dist: NumCoder,
     target_dist: NumCoder,
     len: [NumCoder; 4],
+    lit_run: [NumCoder; CLASSES],
 }
 
 impl OpProbs {
@@ -172,6 +173,7 @@ impl OpProbs {
             base_dist: NumCoder::new(),
             target_dist: NumCoder::new(),
             len: std::array::from_fn(|_| NumCoder::new()),
+            lit_run: std::array::from_fn(|_| NumCoder::new()),
         }
     }
 
@@ -186,7 +188,7 @@ impl OpProbs {
         self.sign.iter_mut().for_each(&mut *f);
         self.base_dist.visit(f);
         self.target_dist.visit(f);
-        for coder in &mut self.len {
+        for coder in self.len.iter_mut().chain(&mut self.lit_run) {
             coder.visit(f);
         }
     }
@@ -262,9 +264,30 @@ impl Model {
     }
 
     pub(crate) fn encode_copy(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
+        enc.bit(&mut self.p.is_copy[st.state], true);
+        self.encode_copy_body(enc, st, copy, len);
+    }
+
+    /// Codes the number of literals before the next copy, in the separated-literal layout.
+    pub(crate) fn encode_literal_run(&mut self, enc: &mut Encoder, st: &mut State, run: usize) {
+        self.p.lit_run[st.last()].encode(enc, run as u64);
+        if run > 0 {
+            st.push_literal();
+        }
+    }
+
+    /// Bumps the price epoch after a copy has updated the model.
+    fn after_copy(&mut self) {
+        self.copies += 1;
+        if self.copies.is_multiple_of(EPOCH_COPIES) {
+            self.epoch += 1;
+        }
+    }
+
+    /// Codes a copy without the decision that it is one.
+    pub(crate) fn encode_copy_body(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
         let s = st.state;
         let last = st.last();
-        enc.bit(&mut self.p.is_copy[s], true);
         match copy {
             Src::Rep(0) => {
                 enc.bit(&mut self.p.is_rep0[s], true);
@@ -296,10 +319,7 @@ impl Model {
             }
         }
         st.apply(copy, len);
-        self.copies += 1;
-        if self.copies.is_multiple_of(EPOCH_COPIES) {
-            self.epoch += 1;
-        }
+        self.after_copy();
     }
 
     /// Price split into (flags, distance, length) for research statistics.
@@ -402,8 +422,83 @@ pub(crate) fn lit_context(data: &[u8], i: usize) -> u8 {
     if i == 0 { 0 } else { data[i - 1] }
 }
 
+fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
+    new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16))
+}
+
+/// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
+fn decode_copy(
+    dec: &mut Decoder<'_>,
+    model: &mut Model,
+    st: &mut State,
+    base: &[u8],
+    out: &mut Vec<u8>,
+    new_len: usize,
+) -> Result<(), Error> {
+    let s = st.state;
+    let last = st.last();
+    let remaining = (new_len - out.len()) as u64;
+    let p = &mut model.p;
+    let (copy, len) = if dec.bit(&mut p.is_rep0[s]) {
+        (Src::Rep(0), p.len[0].decode(dec) + 1)
+    } else if dec.bit(&mut p.is_rep[s]) {
+        let i = p.rep_index[last].decode(dec) + 1;
+        if i >= REPS {
+            return Err(Error::Corrupt);
+        }
+        (Src::Rep(i), p.len[1].decode(dec) + 1)
+    } else if dec.bit(&mut p.is_target[s]) {
+        let dist = p.target_dist.decode(dec) + 1;
+        let len = p.len[3].decode(dec).saturating_add(MIN_TARGET_COPY as u64);
+        if dist > out.len() as u64 || len > remaining {
+            return Err(Error::Corrupt);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let (dist, len) = (dist as usize, len as usize);
+        let start = out.len() - dist;
+        if dist >= len {
+            out.extend_from_within(start..start + len);
+        } else {
+            for i in 0..len {
+                let byte = out[start + i];
+                out.push(byte);
+            }
+        }
+        st.apply(Src::Target(dist), len);
+        model.after_copy();
+        return Ok(());
+    } else {
+        let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
+        let dist = p.base_dist.decode(dec).saturating_add(1);
+        let cursor = st.reps[0] as u64;
+        let offset = if back {
+            cursor.checked_sub(dist).ok_or(Error::Corrupt)?
+        } else {
+            cursor.saturating_add(dist)
+        };
+        let len = p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64);
+        #[allow(clippy::cast_possible_truncation)]
+        (Src::Base(offset.min(u64::MAX >> 1) as usize), len)
+    };
+    if len > remaining {
+        return Err(Error::Corrupt);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let len = len as usize;
+    let offset = st.base_offset(copy).ok_or(Error::Corrupt)?;
+    let source = offset
+        .checked_add(len)
+        .and_then(|end| base.get(offset..end))
+        .ok_or(Error::Corrupt)?;
+    out.extend_from_slice(source);
+    st.apply(copy, len);
+    model.after_copy();
+    Ok(())
+}
+
+/// Decodes a delta whose literals are coded inline with the operations.
 pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16)));
+    let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     let mut st = State::new();
@@ -411,81 +506,58 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
         if dec.overrun() {
             return Err(Error::Truncated);
         }
-        let s = st.state;
-        let last = st.last();
-        if !dec.bit(&mut model.p.is_copy[s]) {
+        if dec.bit(&mut model.p.is_copy[st.state]) {
+            decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+        } else {
             model.seed_literals(base);
             let ctx = lit_context(&out, out.len());
             let matched = st.match_byte(base, &out);
             out.push(model.lit.decode(&mut dec, ctx, matched));
-            #[cfg(feature = "research")]
-            if std::env::var_os("NDTRACE").is_some() {
-                eprintln!("D{} lit {:?}", out.len() - 1, char::from(out[out.len() - 1]));
-            }
-            st.push(Class::Lit);
-            continue;
+            st.push_literal();
         }
-        let remaining = (new_len - out.len()) as u64;
-        let (copy, len) = if dec.bit(&mut model.p.is_rep0[s]) {
-            (Src::Rep(0), model.p.len[0].decode(&mut dec) + 1)
-        } else if dec.bit(&mut model.p.is_rep[s]) {
-            let i = model.p.rep_index[last].decode(&mut dec) + 1;
-            if i >= REPS {
-                return Err(Error::Corrupt);
-            }
-            (Src::Rep(i), model.p.len[1].decode(&mut dec) + 1)
-        } else if dec.bit(&mut model.p.is_target[s]) {
-            let dist = model.p.target_dist.decode(&mut dec) + 1;
-            let len = model.p.len[3].decode(&mut dec).saturating_add(MIN_TARGET_COPY as u64);
-            if dist > out.len() as u64 || len > remaining {
-                return Err(Error::Corrupt);
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            let (dist, len) = (dist as usize, len as usize);
-            #[cfg(feature = "research")]
-            if std::env::var_os("NDTRACE").is_some() {
-                eprintln!("D{} copy Target({dist}) len {len} reps {:?}", out.len(), st.reps);
-            }
-            let start = out.len() - dist;
-            if dist >= len {
-                out.extend_from_within(start..start + len);
-            } else {
-                for i in 0..len {
-                    let byte = out[start + i];
-                    out.push(byte);
-                }
-            }
-            st.apply(Src::Target(dist), len);
-            continue;
-        } else {
-            let back = dec.bit(&mut model.p.sign[usize::from(last == Class::Lit as usize)]);
-            let dist = model.p.base_dist.decode(&mut dec).saturating_add(1);
-            let cursor = st.reps[0] as u64;
-            let offset = if back {
-                cursor.checked_sub(dist).ok_or(Error::Corrupt)?
-            } else {
-                cursor.saturating_add(dist)
-            };
-            let len = model.p.len[2].decode(&mut dec).saturating_add(MIN_BASE_COPY as u64);
-            #[allow(clippy::cast_possible_truncation)]
-            (Src::Base(offset.min(u64::MAX >> 1) as usize), len)
-        };
-        #[cfg(feature = "research")]
-        if std::env::var_os("NDTRACE").is_some() {
-            eprintln!("D{} copy {copy:?} len {len} reps {:?}", out.len(), st.reps);
+    }
+    Ok(out)
+}
+
+/// Decodes a delta whose literals are a separate block-coded stream: the operations only
+/// say how many of them come before each copy.
+pub(crate) fn decode_separated(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+    let (count, used) = crate::read_varint(data)?;
+    let count = usize::try_from(count).map_err(|_| Error::Corrupt)?;
+    if count > new_len {
+        return Err(Error::Corrupt);
+    }
+    let mut pos = used;
+    let literals = crate::rans::decode(data, &mut pos, count)?;
+    let stream = &data[pos..];
+    let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
+    let mut dec = Decoder::new(stream);
+    let mut model = Model::new();
+    let mut st = State::new();
+    let mut next = 0;
+    while out.len() < new_len {
+        if dec.overrun() {
+            return Err(Error::Truncated);
         }
-        if len > remaining {
+        let run = model.p.lit_run[st.last()].decode(&mut dec);
+        let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
+        let run_end = next + run;
+        let lits = literals.get(next..run_end).ok_or(Error::Corrupt)?;
+        if out.len() + run > new_len {
             return Err(Error::Corrupt);
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let len = len as usize;
-        let offset = st.base_offset(copy).ok_or(Error::Corrupt)?;
-        let source = offset
-            .checked_add(len)
-            .and_then(|end| base.get(offset..end))
-            .ok_or(Error::Corrupt)?;
-        out.extend_from_slice(source);
-        st.apply(copy, len);
+        out.extend_from_slice(lits);
+        next = run_end;
+        if run > 0 {
+            st.push_literal();
+        }
+        if out.len() == new_len {
+            break;
+        }
+        decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+    }
+    if next != literals.len() {
+        return Err(Error::Corrupt);
     }
     Ok(out)
 }

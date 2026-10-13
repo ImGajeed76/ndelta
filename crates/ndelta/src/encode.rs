@@ -117,6 +117,8 @@ pub(crate) struct Config {
     all_lengths: usize,
     skip_after: usize,
     greedy: bool,
+    /// Percent by which a separated-literal delta may be larger and still be preferred.
+    separate_slack: usize,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 5;
@@ -142,6 +144,7 @@ impl Config {
                 all_lengths: 2,
                 skip_after: 32,
                 greedy: true,
+                separate_slack: 3,
             },
             2 => Self {
                 dense_stride: 1,
@@ -157,6 +160,7 @@ impl Config {
                 all_lengths: 16,
                 skip_after: 128,
                 greedy: false,
+                separate_slack: 2,
             },
             3 => Self {
                 dense_stride: 1,
@@ -172,6 +176,7 @@ impl Config {
                 all_lengths: 24,
                 skip_after: 256,
                 greedy: false,
+                separate_slack: 0,
             },
             4 => Self {
                 suffix_array: true,
@@ -202,6 +207,7 @@ impl Config {
         c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
+        c.separate_slack = t("SLACK", c.separate_slack);
         c
     }
 }
@@ -247,6 +253,7 @@ struct Parser<'a> {
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
     misses: usize,
+    ops: Vec<(Option<Src>, usize)>,
 }
 
 impl Parser<'_> {
@@ -504,6 +511,7 @@ impl Parser<'_> {
                     let matched = self.st.match_byte(self.base, &self.new[..i]);
                     self.model
                         .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], matched);
+                    self.ops.push((None, 1));
                 }
                 Some(src) => {
                     debug_assert!(
@@ -542,6 +550,7 @@ impl Parser<'_> {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
                     self.model.encode_copy(&mut self.enc, &mut self.st, src, len);
+                    self.ops.push((Some(src), len));
                 }
             }
             i += len;
@@ -560,6 +569,7 @@ impl Parser<'_> {
     }
 
     fn literal(&mut self, i: usize) {
+        self.ops.push((None, 1));
         #[cfg(feature = "research")]
         stats::literal_byte(self.new[i]);
         let prev = self.prev(i);
@@ -602,6 +612,7 @@ impl Parser<'_> {
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
             self.model.encode_copy(&mut self.enc, &mut self.st, src, len);
+            self.ops.push((Some(src), len));
             let edge = self.cfg.target_edge;
             let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
             for p in (from + 1..from + len).take(edge).chain(tail..from + len) {
@@ -635,8 +646,9 @@ impl Parser<'_> {
     }
 }
 
-/// Encodes `new` against `base`, appending the coded stream to `out`.
-pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) -> Vec<u8> {
+/// Encodes `new` against `base`, appending the coded stream to `out`. The flag tells whether
+/// the literals were moved to a separate stream.
+pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) -> (Vec<u8>, bool) {
     #[cfg(feature = "research")]
     let t0 = std::time::Instant::now();
     let start = out.len();
@@ -677,6 +689,7 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
         sa_buf: std::cell::RefCell::new(Vec::new()),
         cfg,
         misses: 0,
+        ops: Vec::new(),
     };
     #[cfg(feature = "research")]
     let t2 = std::time::Instant::now();
@@ -691,7 +704,56 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     if std::env::var_os("NDTIME").is_some() {
         eprintln!("index {:?} setup {:?} parse {:?}", t1 - t0, t2 - t1, t2.elapsed());
     }
-    parser.enc.finish(start)
+    let ops = std::mem::take(&mut parser.ops);
+    let inline = parser.enc.finish(start);
+    let literals = ops.iter().filter(|op| op.0.is_none()).count();
+    if literals < SEPARATE_MIN_LITERALS {
+        return (inline, false);
+    }
+    let mut separated = inline[..start].to_vec();
+    encode_separated(new, &ops, literals, &mut separated);
+    let tolerance = inline.len() / 100 * cfg.separate_slack;
+    if separated.len() <= inline.len() + tolerance {
+        (separated, true)
+    } else {
+        (inline, false)
+    }
+}
+
+/// Literal deltas smaller than this always stay inline; their decode speed does not matter.
+const SEPARATE_MIN_LITERALS: usize = 1024;
+
+/// Codes `ops` with the literals in a separate block-coded stream.
+fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, out: &mut Vec<u8>) {
+    let mut bytes = Vec::with_capacity(literals);
+    let mut i = 0;
+    for &(src, len) in ops {
+        if src.is_none() {
+            bytes.push(new[i]);
+        }
+        i += len;
+    }
+    crate::write_varint(out, literals as u64);
+    crate::rans::encode(&bytes, out);
+    let start = out.len();
+    let mut enc = Encoder::new(std::mem::take(out));
+    let mut model = Model::new();
+    let mut st = State::new();
+    let mut run = 0;
+    for &(src, len) in ops {
+        match src {
+            None => run += 1,
+            Some(src) => {
+                model.encode_literal_run(&mut enc, &mut st, run);
+                run = 0;
+                model.encode_copy_body(&mut enc, &mut st, src, len);
+            }
+        }
+    }
+    if run > 0 {
+        model.encode_literal_run(&mut enc, &mut st, run);
+    }
+    *out = enc.finish(start);
 }
 
 #[cfg(feature = "research")]

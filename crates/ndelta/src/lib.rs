@@ -14,6 +14,7 @@ mod encode;
 pub use encode::stats;
 mod model;
 mod priors;
+mod rans;
 mod rc;
 mod sa;
 mod tune;
@@ -40,7 +41,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         #[allow(clippy::cast_possible_truncation)]
         out.push(value as u8 | 0x80);
@@ -50,7 +51,7 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
+pub(crate) fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
     let mut value = 0u64;
     for (i, &byte) in data.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7f) << (7 * i);
@@ -67,16 +68,22 @@ const MODE_INSERT_OR_REMOVE: u64 = 0b11;
 
 /// Inserted bytes up to this length are always sent as a splice without trying the coder.
 const SPLICE_ALWAYS: usize = 2;
+/// A coded delta this much larger than the changed region falls back to a plain splice.
+const STORED_MARGIN: usize = 16;
 /// Above this length a splice is not even considered.
 const SPLICE_MAX: usize = 4096;
 
 fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
+    header_with(out, base, new, mode, 0);
+}
+
+/// Writes the size difference and mode; coded deltas carry one more bit, `separated`.
+fn header_with(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64, separated: u64) {
     let diff = i128::try_from(new.len()).unwrap_or(i128::MAX)
         - i128::try_from(base.len()).unwrap_or(i128::MAX);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let zigzag = ((diff << 1) ^ (diff >> 127)) as u64;
-    let shift = if mode == MODE_CODED { 1 } else { 2 };
-    write_varint(out, (zigzag << shift) | mode);
+    write_varint(out, (zigzag << 2) | (separated << 1) | mode);
 }
 
 /// Encodes a single replaced region: everything outside it is unchanged.
@@ -140,12 +147,17 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     {
         return simple.clone();
     }
-    let mut out = Vec::with_capacity(16 + new.len() / 8);
-    header(&mut out, base, new, MODE_CODED);
     let level = u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
-    let coded = encode::encode_into(base, new, out, encode::Config::level(level));
+    let (mut coded, separated) = encode::encode_into(base, new, Vec::with_capacity(16 + new.len() / 8), encode::Config::level(level));
+    let mut head = Vec::with_capacity(10);
+    header_with(&mut head, base, new, MODE_CODED, u64::from(separated));
+    coded.splice(0..0, head);
     match simple {
         Some(simple) if simple.len() <= coded.len() => simple,
+        _ if coded.len() > inserted + STORED_MARGIN => {
+            let stored = splice(base, new, prefix, suffix);
+            if stored.len() < coded.len() { stored } else { coded }
+        }
         _ => coded,
     }
 }
@@ -157,15 +169,14 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// Returns an error if the delta is malformed or does not belong to `base`.
 pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
     let (head, mut used) = read_varint(delta)?;
-    let (mode, zigzag) = if head & 1 == MODE_CODED {
-        (MODE_CODED, head >> 1)
-    } else {
-        (head & 3, head >> 2)
-    };
+    let mode = if head & 1 == MODE_CODED { MODE_CODED } else { head & 3 };
+    let separated = mode == MODE_CODED && head & 2 != 0;
+    let zigzag = head >> 2;
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
     let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
     match mode {
+        MODE_CODED if separated => codec::decode_separated(base, &delta[used..], new_len),
         MODE_CODED => codec::decode(base, &delta[used..], new_len),
         MODE_SPLICE | MODE_INSERT_OR_REMOVE => {
             let (prefix, n) = read_varint(&delta[used..])?;
