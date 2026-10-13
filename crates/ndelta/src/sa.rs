@@ -5,6 +5,9 @@
 //! target suffix are its nearest such neighbours in suffix order. Their match lengths are
 //! running minima of the LCP array, found without comparing any bytes.
 
+/// About 12 bytes of memory per input byte are needed; larger inputs use hashing only.
+const MAX_INPUT: usize = 1 << 28;
+
 pub(crate) struct SaIndex {
     sa: Vec<i32>,
     lcp: Vec<i32>,
@@ -17,7 +20,7 @@ impl SaIndex {
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     pub(crate) fn build(base: &[u8], new: &[u8]) -> Option<Self> {
         let n = base.len() + new.len();
-        if n >= i32::MAX as usize / 2 {
+        if n > MAX_INPUT {
             return None;
         }
         let mut text = Vec::with_capacity(n);

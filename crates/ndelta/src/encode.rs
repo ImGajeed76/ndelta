@@ -56,6 +56,9 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
     (masked.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
 }
 
+/// Positions are stored as `u32`; data beyond this is reached only through reps and target copies.
+const MAX_INDEXED: usize = u32::MAX as usize - 1;
+
 /// Hash of the next `LEN` bytes to the last `WAYS` positions seen with it.
 struct Index<const LEN: usize> {
     slots: Vec<u32>,
@@ -76,7 +79,7 @@ impl<const LEN: usize> Index<LEN> {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn insert(&mut self, data: &[u8], pos: usize) {
-        if pos + LEN <= data.len() {
+        if pos + LEN <= data.len() && pos < MAX_INDEXED {
             let h = hash(read_u64(data, pos), LEN, self.bits);
             let bucket = &mut self.slots[h * self.ways..(h + 1) * self.ways];
             for k in (1..bucket.len()).rev() {

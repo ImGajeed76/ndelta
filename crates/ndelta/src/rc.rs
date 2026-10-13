@@ -5,29 +5,38 @@
 
 pub(crate) const PROB_BITS: u32 = 12;
 const PROB_ONE: u32 = 1 << PROB_BITS;
-const MOVE_BITS: u32 = 5;
 const TOP: u32 = 1 << 24;
 const DIRECT_CHUNK: u32 = 16;
 
-/// Probability of a zero bit, stored XOR `HALF` so that zeroed memory starts at one half.
+/// Probability of a zero bit in the low `PROB_BITS`, stored XOR `HALF` so that zeroed memory
+/// starts at one half, and in the top bits how often it has been updated. Young
+/// probabilities adapt quickly and settle to a slower rate as they see more bits.
 pub(crate) type Prob = u16;
 const HALF: u32 = 1 << (PROB_BITS - 1);
+const PROB_MASK: u32 = PROB_ONE - 1;
+const MAX_COUNT: u32 = 15;
+
+/// Adaptation shift by update count: about the first two updates move halfway, then the
+/// rate slows down to 1/16.
+const SHIFTS: [u32; 16] = [1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
 #[inline(always)]
 fn get(prob: Prob) -> u32 {
-    u32::from(prob) ^ HALF
+    (u32::from(prob) & PROB_MASK) ^ HALF
 }
 
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation)]
 fn update(prob: &mut Prob, bit: bool) {
+    let count = u32::from(*prob) >> PROB_BITS;
+    let shift = SHIFTS[count as usize];
     let p = get(*prob);
     let p = if bit {
-        p - (p >> MOVE_BITS)
+        p - (p >> shift)
     } else {
-        p + ((PROB_ONE - p) >> MOVE_BITS)
+        p + ((PROB_ONE - p) >> shift)
     };
-    *prob = (p ^ HALF) as u16;
+    *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }
 
 #[inline(always)]
