@@ -11,6 +11,7 @@ mod codec;
 mod encode;
 mod model;
 mod rc;
+mod tune;
 
 use std::fmt;
 

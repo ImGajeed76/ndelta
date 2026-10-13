@@ -50,6 +50,12 @@ impl State {
         self.state = (self.state % CLASSES) * CLASSES + class as usize;
     }
 
+    /// Whether a copy is long or close enough to become the new alignment cursor.
+    /// Short copies from elsewhere borrow a phrase without losing the alignment.
+    fn anchors(&self, offset: usize, len: usize) -> bool {
+        len >= crate::tune::get("ANCHOR_LEN", 32) || offset.abs_diff(self.reps[0]) <= crate::tune::get("ANCHOR_NEAR", 64)
+    }
+
     pub(crate) fn push_literal(&mut self) {
         self.push(Class::Lit);
     }
@@ -68,6 +74,19 @@ impl State {
         base.get(self.reps[0]).copied()
     }
 
+    /// The cheapest equivalent way to name a base copy in this state.
+    #[inline]
+    pub(crate) fn canonical(&self, src: Src) -> Src {
+        match src {
+            Src::Base(offset) => self
+                .reps
+                .iter()
+                .position(|&r| r == offset)
+                .map_or(src, Src::Rep),
+            _ => src,
+        }
+    }
+
     /// Base offset a copy reads from.
     pub(crate) fn base_offset(&self, copy: Src) -> Option<usize> {
         match copy {
@@ -77,7 +96,7 @@ impl State {
         }
     }
 
-    fn apply(&mut self, copy: Src, len: usize) {
+    pub(crate) fn apply(&mut self, copy: Src, len: usize) {
         match copy {
             Src::Rep(0) => {
                 self.reps[0] += len;
@@ -85,13 +104,23 @@ impl State {
             }
             Src::Rep(i) => {
                 let cursor = self.reps[i] + len;
-                self.reps.copy_within(0..i, 1);
-                self.reps[0] = cursor;
+                if self.anchors(self.reps[i], len) {
+                    self.reps.copy_within(0..i, 1);
+                    self.reps[0] = cursor;
+                } else {
+                    self.reps.copy_within(1..i, 2);
+                    self.reps[1] = cursor;
+                }
                 self.push(Class::Rep);
             }
             Src::Base(offset) => {
-                self.reps.copy_within(0..REPS - 1, 1);
-                self.reps[0] = offset + len;
+                if self.anchors(offset, len) {
+                    self.reps.copy_within(0..REPS - 1, 1);
+                    self.reps[0] = offset + len;
+                } else {
+                    self.reps.copy_within(1..REPS - 1, 2);
+                    self.reps[1] = offset + len;
+                }
                 self.push(Class::Base);
             }
             Src::Target(_) => self.push(Class::Target),
@@ -227,7 +256,7 @@ impl Model {
 }
 
 pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(new_len);
+    let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16)));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     let mut st = State::new();

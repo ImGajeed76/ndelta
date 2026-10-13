@@ -1,0 +1,166 @@
+#![allow(clippy::unwrap_used)]
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+const WORDS: &[&str] = &[
+    "fn", "let", "mut", "self", "value", "return", "match", "Some", "None", " ", "  ", "\n", "{", "}",
+    "(", ")", ";", "impl", "struct", "pub", "the", "a", "of", "delta", "base", "=", "->", "0", "42",
+];
+
+fn text(rng: &mut Rng, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len + 16);
+    while out.len() < len {
+        out.extend_from_slice(WORDS[rng.below(WORDS.len())].as_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+fn bytes(rng: &mut Rng, len: usize) -> Vec<u8> {
+    #[allow(clippy::cast_possible_truncation)]
+    (0..len).map(|_| rng.next() as u8).collect()
+}
+
+fn mutate(rng: &mut Rng, base: &[u8], edits: usize) -> Vec<u8> {
+    let mut out = base.to_vec();
+    for _ in 0..edits {
+        let at = rng.below(out.len() + 1);
+        match rng.below(6) {
+            0 => {
+                let n = rng.below(40);
+                let ins = text(rng, n);
+                out.splice(at..at, ins);
+            }
+            1 => {
+                let end = (at + rng.below(60)).min(out.len());
+                out.drain(at..end);
+            }
+            2 if !out.is_empty() => {
+                let i = at.min(out.len() - 1);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out[i] = rng.next() as u8;
+                }
+            }
+            3 => {
+                let from = rng.below(base.len() + 1);
+                let end = (from + rng.below(300)).min(base.len());
+                out.splice(at..at, base[from..end].iter().copied());
+            }
+            4 if at > 0 => {
+                let from = rng.below(at);
+                let end = (from + rng.below(200)).min(at);
+                let chunk = out[from..end].to_vec();
+                out.splice(at..at, chunk);
+            }
+            _ => {
+                let n = rng.below(16);
+                let ins = bytes(rng, n);
+                out.splice(at..at, ins);
+            }
+        }
+    }
+    out
+}
+
+fn check(base: &[u8], new: &[u8]) {
+    let delta = ndelta::encode(base, new);
+    let back = ndelta::decode(base, &delta).unwrap();
+    assert!(back == new, "roundtrip failed: base {} new {}", base.len(), new.len());
+}
+
+#[test]
+fn empty_inputs() {
+    check(b"", b"");
+    check(b"abc", b"");
+    check(b"", b"abc");
+    check(b"a", b"a");
+}
+
+#[test]
+fn identical_and_tiny() {
+    let mut rng = Rng(1);
+    for len in 0..64 {
+        let base = text(&mut rng, len);
+        check(&base, &base);
+        let new = mutate(&mut rng, &base, 1);
+        check(&base, &new);
+    }
+}
+
+#[test]
+fn random_text_edits() {
+    let mut rng = Rng(0x00de_17a5);
+    for round in 0..300 {
+        let len = [100, 1000, 5000, 20000][round % 4];
+        let base = text(&mut rng, len);
+        let edits = 1 + rng.below(30);
+        let new = mutate(&mut rng, &base, edits);
+        check(&base, &new);
+    }
+}
+
+#[test]
+fn random_binary_edits() {
+    let mut rng = Rng(77);
+    for _ in 0..100 {
+        let len = rng.below(10000);
+        let base = bytes(&mut rng, len);
+        let edits = rng.below(20);
+        let new = mutate(&mut rng, &base, edits);
+        check(&base, &new);
+    }
+}
+
+#[test]
+fn unrelated_and_repetitive() {
+    let mut rng = Rng(5);
+    let base = text(&mut rng, 30000);
+    let new = text(&mut rng, 30000);
+    check(&base, &new);
+    check(&base, &vec![b'x'; 70000]);
+    check(&vec![0; 1000], &vec![0; 100_000]);
+    let mut runs = Vec::new();
+    for i in 0..5000u32 {
+        runs.extend_from_slice(&i.to_le_bytes());
+    }
+    check(&runs[..1000], &runs);
+}
+
+#[test]
+fn garbage_never_panics() {
+    let mut rng = Rng(9);
+    let base = text(&mut rng, 2000);
+    let new = mutate(&mut rng, &base, 10);
+    let delta = ndelta::encode(&base, &new);
+    for _ in 0..2000 {
+        let mut bad = delta.clone();
+        let n = 1 + rng.below(3);
+        for _ in 0..n {
+            let i = rng.below(bad.len());
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                bad[i] ^= 1 << rng.below(8);
+            }
+        }
+        let _ = ndelta::decode(&base, &bad);
+        let cut = rng.below(delta.len());
+        let _ = ndelta::decode(&base, &delta[..cut]);
+    }
+    let junk = bytes(&mut rng, 300);
+    let _ = ndelta::decode(&base, &junk);
+}
