@@ -1,0 +1,102 @@
+# ndelta delta format (draft, not frozen)
+
+A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
+called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
+high bit = more follows).
+
+## Header
+
+The delta starts with one varint `h`.
+
+- `h & 1 == 1`: a **splice**. `h & 3` is the mode, `h >> 2` the size difference.
+  - `0b01` splice: varint `prefix`, varint `removed`, then the inserted bytes to the end.
+    The new data is `base[..prefix] + inserted + base[prefix + removed..]`.
+  - `0b11` insert-or-remove: varint `prefix`, then the inserted bytes. `removed` is implied:
+    the negated size difference if the new data is shorter, else 0.
+- `h & 1 == 0`: a **coded** delta. `(h >> 1) & 3` is the layout, `h >> 3` the size
+  difference:
+  - `0` inline, `1` separated, `2` segmented, `3` fast.
+
+The size difference is zigzag-coded `new_len - base_len` (`(d << 1) ^ (d >> 63)`), so the
+decoder knows the output length before reading anything else.
+
+## Shared operation model
+
+Every coded layout describes the new data as literals and copies. Decoding keeps a small
+state:
+
+- `reps[0..4]`: base cursors. `reps[0]` is *the* cursor: where the last aligned copy ended.
+- `run`: literals since the last copy; `kind`: kind of the last copy (0 none, 1 cursor,
+  2 other repeat, 3 diagonal, 4 base, 5 target).
+- the previous target distance.
+
+Copy sources:
+
+| source | reads from |
+|---|---|
+| `Rep(0)` | `base[reps[0]..]` |
+| `Rep(1..=3)` | `base[reps[k]..]` |
+| `Rep(4)`, the diagonal | `base[reps[0] + run..]`, valid only when `run > 0` |
+| `Base(d)` | `base[reps[0] ± d..]` (signed distance from the cursor) |
+| `Target(d)` | the output `d` bytes back; overlapping copies repeat bytes |
+
+After a copy of `len` bytes:
+
+- `Rep(0)`: `reps[0] += len`.
+- Diagonal: `reps[0] += run + len`.
+- `Rep(k)` and `Base`: if the copy *anchors* (`len >= 32` or it starts within 64 bytes of
+  `reps[0]`), its end becomes `reps[0]` and the others shift down; otherwise its end goes to
+  `reps[1]` and `reps[0]` stays (short borrowed phrases do not lose the alignment).
+
+Every copy must lie within the base or the output produced so far; a decoder must reject
+anything else.
+
+## Inline layout (adaptive)
+
+An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
+stream trimmed after the last needed byte, missing bytes read as zero). Each probability
+carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1/16. All
+operation probabilities start from trained priors (`priors.rs`).
+
+Per position: a copy flag in a context of the last two operation classes. Literals use an
+order-1 bit tree whose first visit to each node is seeded from a sample of the base:
+byte frequencies over four spread 1 KiB chunks, byte pairs over the first 2 KiB of them.
+The byte the last copy would have continued with steers the first bits (matched literal).
+Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
+plus 4 modeled mantissa bits plus raw bits), length the same way.
+
+## Separated layout
+
+A varint literal count, the literals as rANS blocks (`rans.rs`: per 128 KiB block a mode
+byte, stored / single byte / order-0 rANS with a 12-bit table), then a range-coded stream
+like the inline one, where each copy is preceded by the length of the literal run before
+it.
+
+## Fast layout (static tables)
+
+One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit.
+Its first bits:
+
+1. the table set (2 bits; sets trained on source code, documents and structured data);
+2. a flag; if set, a 2-bit mode per symbol group (runs, sources, lengths, literals): static
+   tables, one fitted table for the group, or fitted tables per context, followed by the
+   fitted tables' descriptions (entry count, then symbol gap and frequency minus one, as
+   8-bit varint groups).
+
+Then per sequence:
+
+- literal-run code in context `kind`, then each literal in the context of the byte class of
+  the byte before it;
+- unless the output is complete: source code, in context `0` if `run > 0`, else
+  `1 + kind`; then a length code in context of the copy's kind.
+
+Run, length and distance values use zstd-style codes: exact below 16, then two codes per
+power of two, the remaining low bits raw. A symbol a table cannot code is an escape
+followed by its raw value.
+
+## Segmented layout
+
+A varint `log`; the new data is split into segments of `1 << log` bytes. Then per segment:
+varint starting cursor, varint `(body_len << 2) | layout`, and the body in that layout
+(inline, separated or fast). Segments are independent (target copies stay within their
+segment), so they can be decoded in parallel or streamed.

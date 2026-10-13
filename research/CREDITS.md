@@ -25,3 +25,10 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **Skip acceleration over incompressible data**: LZ4 (Yann Collet).
 - **BCJ x86 filter** (tried; negative here): xz/LZMA SDK (Igor Pavlov, Lasse Collin).
 - **deltabench** corpus and harness: Oliver Seifert.
+- **tANS / FSE**: Jarek Duda (ANS); Yann Collet (FSE, the table construction and the
+  backward bitstream used by the fast layout).
+- **Sequences of literal-run, offset and match-length codes with raw extra bits, and
+  predefined tables for small inputs**: zstd (Yann Collet, Nick Terrell and contributors).
+  ndelta's fast layout follows that structure with its own source alphabet and contexts.
+- **Training corpora**: tokio, rust-analyzer, mdn/content, React, pandas, Rails and
+  PostgreSQL histories (their respective authors and licences).

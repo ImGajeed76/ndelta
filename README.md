@@ -121,5 +121,5 @@ garbage) run with `cargo test`, and the decoder returns an error rather than pan
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Ideas this work builds on are credited in
+MIT. See [LICENSE](LICENSE). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).
