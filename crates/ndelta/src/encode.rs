@@ -1271,22 +1271,26 @@ fn approximate(
     let Some(chained) = merge_diagonals(base, new, &absolute, true) else {
         return best;
     };
-    let extended = extend_forward(base, new, &chained);
-    let mut smallest: Option<Vec<u8>> = None;
-    for variant in [chained, extended] {
-        let variant = canonical_ops(&variant, cursor);
-        for mode in [LiteralMode::Approximate, LiteralMode::ApproximateAhead] {
-            let candidate = encode_approximate(base, new, &variant, cursor, mode);
-            if smallest.as_ref().is_none_or(|s| candidate.len() < s.len()) {
-                smallest = Some(candidate);
+    let first = canonical_ops(&chained, cursor);
+    let mut smallest = encode_approximate(base, new, &first, cursor, LiteralMode::Approximate);
+    // Text rarely gains from approximate copies; the other variants are tried only when
+    // the first one comes close.
+    if smallest.len() <= best.0.len() + best.0.len() / 10 {
+        let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
+        for (variant, mode) in [
+            (&first, LiteralMode::ApproximateAhead),
+            (&extended, LiteralMode::Approximate),
+            (&extended, LiteralMode::ApproximateAhead),
+        ] {
+            let candidate = encode_approximate(base, new, variant, cursor, mode);
+            if candidate.len() < smallest.len() {
+                smallest = candidate;
             }
         }
     }
     // Approximate copies decode bytewise, so they must save clearly.
-    if let Some(candidate) = smallest
-        && candidate.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len()
-    {
-        best = (candidate, Layout::Separated);
+    if smallest.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len() {
+        best = (smallest, Layout::Separated);
     }
     best
 }
