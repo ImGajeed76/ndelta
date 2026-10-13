@@ -16,9 +16,18 @@ const HALF: u32 = 1 << (PROB_BITS - 1);
 const PROB_MASK: u32 = PROB_ONE - 1;
 const MAX_COUNT: u32 = 15;
 
-/// Adaptation shift by update count: about the first two updates move halfway, then the
-/// rate slows down to 1/16.
-const SHIFTS: [u32; 16] = [1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+/// Adaptation rate by update count, in units of 1/65536: `1 / (count + 1.5)`, so a young
+/// probability tracks the running frequency, settling at 1/16.
+const RATES: [u32; 16] = {
+    let mut table = [0u32; 16];
+    let mut n = 0;
+    while n < 16 {
+        let twice = if n * 2 + 3 > 32 { 32 } else { n * 2 + 3 };
+        table[n] = 2 * 65536 / twice as u32;
+        n += 1;
+    }
+    table
+};
 
 /// A probability of a zero bit `p` (out of `PROB_ONE`) that has already seen `count` updates.
 #[allow(clippy::cast_possible_truncation)]
@@ -35,12 +44,12 @@ fn get(prob: Prob) -> u32 {
 #[allow(clippy::cast_possible_truncation)]
 fn update(prob: &mut Prob, bit: bool) {
     let count = u32::from(*prob) >> PROB_BITS;
-    let shift = SHIFTS[count as usize];
+    let rate = RATES[count as usize];
     let p = get(*prob);
     let p = if bit {
-        p - (p >> shift)
+        p - ((p * rate) >> 16)
     } else {
-        p + ((PROB_ONE - p) >> shift)
+        p + (((PROB_ONE - p) * rate) >> 16)
     };
     *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }

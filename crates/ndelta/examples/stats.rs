@@ -16,7 +16,14 @@ fn main() {
     }
     let kb = |b: u64| b as f64 / 8.0 / 1024.0;
     println!("delta bytes {bytes}  dp positions {} candidates {} blocks {}", total[20], total[21], total[22]);
-    println!("literals: {:.1} KiB over {} bytes = {:.2} bits/byte", kb(total[0]), total[1], total[0] as f64 / total[1] as f64);
+    println!(
+        "literals: {:.1} KiB over {} bytes = {:.2} bits/byte (flag {:.2} bits/byte, {} after a copy)",
+        kb(total[0]),
+        total[1],
+        total[0] as f64 / total[1] as f64,
+        total[2] as f64 / total[1] as f64,
+        total[3]
+    );
     for (k, name) in ["rep0", "rep", "base", "target"].iter().enumerate() {
         let i = (k + 1) * 3 + 2;
         println!(

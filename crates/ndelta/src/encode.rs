@@ -500,7 +500,11 @@ impl Parser<'_> {
                     stats::literal_byte(self.new[i]);
                     #[cfg(feature = "research")]
                     {
-                        stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.st.match_byte(self.base, &self.new[..i])));
+                        let matched = self.st.match_byte(self.base, &self.new[..i]);
+                        let total = self.model.literal_price(&self.st, self.prev(i), self.new[i], matched);
+                        stats::add(0, total);
+                        stats::add(2, self.model.literal_flag_price(&self.st));
+                        stats::add(3, u32::from(matched.is_some()) << crate::rc::PRICE_FRAC);
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
                     }
                     #[cfg(feature = "research")]

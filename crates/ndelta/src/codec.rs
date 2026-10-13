@@ -259,6 +259,11 @@ impl Model {
         self.lit.prepare(ctx);
     }
 
+    #[cfg(feature = "research")]
+    pub(crate) fn literal_flag_price(&self, st: &State) -> u32 {
+        price(self.p.is_copy[st.state], false)
+    }
+
     pub(crate) fn literal_price(&self, st: &State, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {
         price(self.p.is_copy[st.state], false) + self.lit.price(ctx, byte, matched)
     }
