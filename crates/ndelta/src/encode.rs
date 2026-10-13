@@ -115,9 +115,15 @@ pub(crate) struct Config {
     sa_steps: usize,
     nice: usize,
     all_lengths: usize,
+    skip_after: usize,
+    greedy: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 5;
+
+/// After `skip_after` positions without a match, the search step grows by one every
+/// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
+const SKIP_SHIFT: u32 = 5;
 
 impl Config {
     pub(crate) fn level(level: u8) -> Self {
@@ -134,6 +140,8 @@ impl Config {
                 sa_steps: 0,
                 nice: 16,
                 all_lengths: 2,
+                skip_after: 32,
+                greedy: true,
             },
             2 => Self {
                 dense_stride: 1,
@@ -147,6 +155,8 @@ impl Config {
                 sa_steps: 0,
                 nice: 128,
                 all_lengths: 16,
+                skip_after: 128,
+                greedy: false,
             },
             3 => Self {
                 dense_stride: 1,
@@ -160,11 +170,14 @@ impl Config {
                 sa_steps: 0,
                 nice: 128,
                 all_lengths: 24,
+                skip_after: 256,
+                greedy: false,
             },
             4 => Self {
                 suffix_array: true,
                 sa_side: 4,
                 sa_steps: 64,
+                skip_after: 1024,
                 ..Self::level(3)
             },
             _ => Self {
@@ -187,6 +200,8 @@ impl Config {
         c.sa_steps = t("SA_STEPS", c.sa_steps);
         c.nice = t("NICE", c.nice).max(8);
         c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
+        c.skip_after = t("SKIP_AFTER", c.skip_after);
+        c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
         c
     }
 }
@@ -231,6 +246,7 @@ struct Parser<'a> {
     sa: Option<crate::sa::SaIndex>,
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
+    misses: usize,
 }
 
 impl Parser<'_> {
@@ -248,7 +264,7 @@ impl Parser<'_> {
 
     /// Collects copy candidates at `i`, longest per source.
     #[inline(never)]
-    fn candidates(&self, st: &State, i: usize, floor: usize, cands: &mut Vec<Cand>) {
+    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
         cands.clear();
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         for k in 0..REPS {
@@ -278,6 +294,9 @@ impl Parser<'_> {
         };
         if let Some(p) = (i + self.base.len()).checked_sub(self.new.len()) {
             base_cand(p, cands);
+        }
+        if !search {
+            return;
         }
         if let Some(sa) = &self.sa {
             let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
@@ -368,6 +387,7 @@ impl Parser<'_> {
                     self.states[j] = st;
                 }
                 let st = self.states[j];
+                self.model.prepare_literal(self.prev(i));
                 let lit = node.cost
                     + self.model.literal_price(&st, self.prev(i), self.new[i], st.match_byte(self.base, &self.new[..i]));
                 if self.nodes.len() < j + 2 {
@@ -384,7 +404,14 @@ impl Parser<'_> {
                 furthest = furthest.max(j + 1);
                 #[cfg(feature = "research")]
                 let tc = std::time::Instant::now();
-                self.candidates(&st, i, start, &mut cands);
+                let search = self.misses < self.cfg.skip_after
+                    || i % (1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT)) == 0;
+                self.candidates(&st, i, start, search, &mut cands);
+                if cands.is_empty() {
+                    self.misses += 1;
+                } else {
+                    self.misses = 0;
+                }
                 #[cfg(feature = "research")]
                 stats::add(23, u32::try_from(tc.elapsed().as_nanos()).unwrap_or(0) << crate::rc::PRICE_FRAC);
                 cands.retain(|c| c.back == 0 || self.nodes[j - c.back].cost != INF);
@@ -463,6 +490,8 @@ impl Parser<'_> {
             match src {
                 None => {
                     #[cfg(feature = "research")]
+                    stats::literal_byte(self.new[i]);
+                    #[cfg(feature = "research")]
                     {
                         stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.st.match_byte(self.base, &self.new[..i])));
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
@@ -519,7 +548,79 @@ impl Parser<'_> {
         }
     }
 
+    /// Rough cost in bits of naming a copy source, for the greedy parser.
+    fn source_bits(st: &State, src: Src) -> i64 {
+        let log = |x: usize| i64::from(usize::BITS - x.leading_zeros());
+        match src {
+            Src::Rep(0) => 3,
+            Src::Rep(_) => 7,
+            Src::Base(offset) => 10 + log(offset.abs_diff(st.reps[0])),
+            Src::Target(dist) => 9 + log(dist),
+        }
+    }
+
+    fn literal(&mut self, i: usize) {
+        #[cfg(feature = "research")]
+        stats::literal_byte(self.new[i]);
+        let prev = self.prev(i);
+        let matched = self.st.match_byte(self.base, &self.new[..i]);
+        self.model
+            .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], matched);
+    }
+
+    /// One pass, taking the best-looking match at each position: the fast levels.
+    fn greedy(&mut self) {
+        let n = self.new.len();
+        let mut cands = std::mem::take(&mut self.cands);
+        let mut pending = 0;
+        let mut i = 0;
+        while i < n {
+            self.target_index.insert(self.new, i);
+            let search = self.misses < self.cfg.skip_after
+                || i % (1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT)) == 0;
+            let st = self.st;
+            self.candidates(&st, i, pending, search, &mut cands);
+            let best = cands
+                .iter()
+                .filter(|c| c.len >= Self::min_len(c.src))
+                .map(|c| {
+                    let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
+                    (8 * c.len as i64 - Self::source_bits(&st, st.canonical(c.src)) - len_bits, *c)
+                })
+                .max_by_key(|&(score, _)| score);
+            let Some((score, c)) = best.filter(|&(score, _)| score > 8) else {
+                self.misses += 1;
+                i += 1;
+                continue;
+            };
+            let _ = score;
+            self.misses = 0;
+            let from = i - c.back;
+            for p in pending..from {
+                self.literal(p);
+            }
+            let src = self.st.canonical(c.src);
+            let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
+            self.model.encode_copy(&mut self.enc, &mut self.st, src, len);
+            let edge = self.cfg.target_edge;
+            let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
+            for p in (from + 1..from + len).take(edge).chain(tail..from + len) {
+                self.target_index.insert(self.new, p);
+            }
+            i = from + len;
+            pending = i;
+        }
+        for p in pending..n {
+            self.literal(p);
+        }
+        self.cands = cands;
+    }
+
     fn run(&mut self) {
+        if self.cfg.greedy {
+            self.greedy();
+            return;
+        }
         let mut i = 0;
         while i < self.new.len() {
             #[cfg(feature = "research")]
@@ -575,6 +676,7 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
         sa: cfg.suffix_array.then(|| crate::sa::SaIndex::build(base, new)).flatten(),
         sa_buf: std::cell::RefCell::new(Vec::new()),
         cfg,
+        misses: 0,
     };
     #[cfg(feature = "research")]
     let t2 = std::time::Instant::now();
@@ -630,6 +732,20 @@ pub mod stats {
                 .map(|&(sum, n)| if n >= 8 { (sum / n).clamp(32, 4064) as u16 } else { 0 })
                 .collect()
         })
+    }
+
+    thread_local! {
+        static LITERALS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn literal_byte(b: u8) {
+        LITERALS.with(|l| l.borrow_mut().push(b));
+    }
+
+    /// Literal bytes emitted since the last call.
+    #[must_use]
+    pub fn take_literals() -> Vec<u8> {
+        LITERALS.with(|l| std::mem::take(&mut *l.borrow_mut()))
     }
 
     pub(crate) fn add(slot: usize, price: u32) {

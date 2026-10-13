@@ -15,6 +15,10 @@ use std::sync::OnceLock;
 const PRIOR_COUNT: u16 = 2;
 
 pub(crate) const REPS: usize = 4;
+/// Copies at least this long move the alignment cursor.
+const ANCHOR_LEN: usize = 32;
+/// Copies starting this close to the cursor move it too.
+const ANCHOR_NEAR: usize = 64;
 pub(crate) const MIN_BASE_COPY: usize = 4;
 pub(crate) const MIN_TARGET_COPY: usize = 3;
 
@@ -60,7 +64,7 @@ impl State {
     /// Whether a copy is long or close enough to become the new alignment cursor.
     /// Short copies from elsewhere borrow a phrase without losing the alignment.
     fn anchors(&self, offset: usize, len: usize) -> bool {
-        len >= crate::tune::get("ANCHOR_LEN", 32) || offset.abs_diff(self.reps[0]) <= crate::tune::get("ANCHOR_NEAR", 64)
+        len >= ANCHOR_LEN || offset.abs_diff(self.reps[0]) <= ANCHOR_NEAR
     }
 
     pub(crate) fn push_literal(&mut self) {
@@ -246,6 +250,11 @@ impl Model {
         enc.bit(&mut self.p.is_copy[st.state], false);
         self.lit.encode(enc, ctx, byte, matched);
         st.push(Class::Lit);
+    }
+
+    /// Allocates the literal table for context `ctx` ahead of pricing it.
+    pub(crate) fn prepare_literal(&mut self, ctx: u8) {
+        self.lit.prepare(ctx);
     }
 
     pub(crate) fn literal_price(&self, st: &State, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {

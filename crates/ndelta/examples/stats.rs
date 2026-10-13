@@ -11,6 +11,9 @@ fn main() {
             *t += s;
         }
     }
+    if let Ok(path) = std::env::var("DUMP_LITERALS") {
+        std::fs::write(path, ndelta::stats::take_literals()).unwrap();
+    }
     let kb = |b: u64| b as f64 / 8.0 / 1024.0;
     println!("delta bytes {bytes}  dp positions {} candidates {} blocks {}", total[20], total[21], total[22]);
     println!("literals: {:.1} KiB over {} bytes = {:.2} bits/byte", kb(total[0]), total[1], total[0] as f64 / total[1] as f64);

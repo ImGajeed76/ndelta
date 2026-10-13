@@ -270,6 +270,10 @@ impl LitCoder {
         crate::rc::make_prob(p as u16, SEED_COUNT)
     }
 
+    pub(crate) fn prepare(&mut self, ctx: u8) {
+        self.table_index(ctx);
+    }
+
     /// Start of the table for `ctx`, allocating it on first use.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
