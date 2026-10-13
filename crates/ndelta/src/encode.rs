@@ -206,6 +206,13 @@ pub(crate) const MAX_LEVEL: u8 = 6;
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
 const SKIP_SHIFT: u32 = 5;
 
+/// Base copies at least this long anchor the greedy parser: the position aligned with them
+/// stays a candidate after it wanders off to short matches elsewhere.
+const ANCHOR_LEN: usize = 32;
+
+/// Base sources this close to the anchored position do not count as leaving it.
+const ANCHOR_NEAR: usize = 64;
+
 /// Estimated bits by which the next position's match must beat the current one for the lazy
 /// parser to emit a literal first.
 const LAZY_MARGIN: i64 = 12;
@@ -795,19 +802,36 @@ impl Parser<'_> {
         i: usize,
         pending: usize,
         search: bool,
+        anchor: Option<usize>,
         cands: &mut Vec<Cand>,
     ) -> Option<(i64, Cand)> {
         self.candidates(st, i, pending, search, cands);
+        if let Some(p) = anchor
+            && p < self.base.len()
+            && !st.reps.contains(&p)
+            && st.diagonal() != Some(p)
+        {
+            let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
+            let len = match_len(&self.base[p..], rest);
+            if len >= MIN_BASE_COPY {
+                Self::push_cand(cands, Src::Base(p), len, 0);
+            }
+        }
         cands
             .iter()
             .filter(|c| c.len >= Self::min_len(c.src))
             .map(|c| {
                 let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
                 let gain = i64::try_from(c.len).unwrap_or(i64::MAX / 16) * 8;
-                (
-                    gain - Self::source_bits(st, st.canonical(c.src)) - len_bits,
-                    *c,
-                )
+                let src = st.canonical(c.src);
+                // Leaving the anchored alignment for a far source costs coming back too.
+                let leave = match src {
+                    Src::Base(p) if anchor.is_some_and(|a| p.abs_diff(a) > ANCHOR_NEAR) => {
+                        Self::source_bits(st, src)
+                    }
+                    _ => 0,
+                };
+                (gain - Self::source_bits(st, src) - len_bits - leave, *c)
             })
             .max_by_key(|&(score, _)| score)
             .filter(|&(score, _)| score > 8)
@@ -818,19 +842,36 @@ impl Parser<'_> {
         let n = self.new.len();
         let mut cands = std::mem::take(&mut self.cands);
         let mut pending = 0;
+        // Base position aligned with output position, through the last long base copy.
+        let mut anchor: Option<(usize, usize)> = None;
         let mut i = 0;
         while i < n {
             self.target_index.insert(self.new, i);
             let search = self.misses < self.cfg.skip_after
                 || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
-            let st = self.st;
-            let Some((score, c)) = self.best_greedy(&st, i, pending, search, &mut cands) else {
+            // Candidates see the literals since the last copy, so the diagonal is offered.
+            let mut st = self.st;
+            if i > pending {
+                st.push_literals(i - pending);
+            }
+            let aligned = anchor.map(|(b, o)| b + (i - o));
+            let Some((score, c)) = self.best_greedy(&st, i, pending, search, aligned, &mut cands)
+            else {
                 self.misses += 1;
                 i += 1;
                 continue;
             };
             if self.cfg.lazy && c.len < self.cfg.nice && i + 1 < n {
-                let next = self.best_greedy(&st, i + 1, pending, search, &mut cands);
+                let mut next_st = st;
+                next_st.push_literal();
+                let next = self.best_greedy(
+                    &next_st,
+                    i + 1,
+                    pending,
+                    search,
+                    aligned.map(|p| p + 1),
+                    &mut cands,
+                );
                 if next.is_some_and(|(next_score, _)| next_score > score + LAZY_MARGIN) {
                     self.misses = 0;
                     i += 1;
@@ -846,6 +887,11 @@ impl Parser<'_> {
             }
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
+            if len >= ANCHOR_LEN
+                && let Some(o) = self.st.base_offset(src)
+            {
+                anchor = Some((o + len, from + len));
+            }
             self.st.apply(src, len);
             self.ops.push((Some(src), len));
             let edge = self.cfg.target_edge;
@@ -1052,7 +1098,7 @@ impl<'a> Shared<'a> {
                 };
                 inline_or_separated(base, new, &ops, literals, cursor, inline)
             };
-            let adaptive = approximate(base, new, &ops, cursor, adaptive, false);
+            let adaptive = approximate(base, new, &ops, cursor, adaptive, cfg.greedy);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
