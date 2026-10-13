@@ -184,8 +184,8 @@ impl Config {
             },
             3 => Self {
                 dense_stride: 1,
-                far_stride: 1,
-                margin: 0,
+                far_stride: 2,
+                margin: 4096,
                 base_ways: 4,
                 target_ways: 4,
                 target_edge: usize::MAX / 4,
@@ -201,6 +201,7 @@ impl Config {
             },
             4 => Self {
                 suffix_array: true,
+                far_stride: 1,
                 base_copy_edge: usize::MAX / 4,
                 sa_side: 4,
                 sa_steps: 64,
