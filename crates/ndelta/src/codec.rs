@@ -531,6 +531,32 @@ fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
     )
 }
 
+/// Appends the `len` bytes copy `src` names, checking every bound.
+pub(crate) fn copy_into(out: &mut Vec<u8>, base: &[u8], st: &State, src: Src, len: usize) -> Result<(), Error> {
+    if let Src::Target(dist) = src {
+        if dist == 0 || dist > out.len() {
+            return Err(Error::Corrupt);
+        }
+        let start = out.len() - dist;
+        if dist >= len {
+            out.extend_from_within(start..start + len);
+        } else {
+            for i in 0..len {
+                let byte = out[start + i];
+                out.push(byte);
+            }
+        }
+        return Ok(());
+    }
+    let offset = st.base_offset(src).ok_or(Error::Corrupt)?;
+    let source = offset
+        .checked_add(len)
+        .and_then(|end| base.get(offset..end))
+        .ok_or(Error::Corrupt)?;
+    out.extend_from_slice(source);
+    Ok(())
+}
+
 /// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
 fn decode_copy(
     dec: &mut Decoder<'_>,

@@ -11,6 +11,9 @@ fn main() {
             *t += s;
         }
     }
+    if let Ok(path) = std::env::var("DUMP_OPS") {
+        std::fs::write(path, ndelta::stats::take_ops()).unwrap();
+    }
     if let Ok(path) = std::env::var("DUMP_LITERALS") {
         std::fs::write(path, ndelta::stats::take_literals()).unwrap();
     }

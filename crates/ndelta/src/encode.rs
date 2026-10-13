@@ -158,6 +158,7 @@ type TargetIndex = Index<{ MIN_TARGET_COPY + 1 }>;
 
 /// Encoder effort settings derived from a compression level.
 #[derive(Clone, Copy, Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Config {
     dense_stride: usize,
     far_stride: usize,
@@ -175,6 +176,8 @@ pub(crate) struct Config {
     all_lengths: usize,
     skip_after: usize,
     greedy: bool,
+    /// Whether operations are coded in the fast layout (static tables).
+    fast: bool,
     /// Whether the greedy parser looks one position ahead before taking a match.
     lazy: bool,
     /// Percent by which a separated-literal delta may be larger and still be preferred.
@@ -209,11 +212,13 @@ impl Config {
                 all_lengths: 2,
                 skip_after: 32,
                 greedy: true,
+                fast: true,
                 lazy: true,
                 separate_slack: 3,
             },
             2 => Self {
                 greedy: false,
+                fast: false,
                 lazy: false,
                 nice: 32,
                 all_lengths: 4,
@@ -236,6 +241,7 @@ impl Config {
                 all_lengths: 24,
                 skip_after: 256,
                 greedy: false,
+                fast: false,
                 lazy: false,
                 separate_slack: 0,
             },
@@ -271,6 +277,7 @@ impl Config {
         c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
+        c.fast = t("FAST", usize::from(c.fast)) == 1;
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
         c
@@ -797,6 +804,17 @@ impl Parser<'_> {
     }
 }
 
+/// How a segment's operations are coded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Adaptive range coding with literals interleaved.
+    Inline,
+    /// Adaptive range coding of operations, literals in rANS blocks.
+    Separated,
+    /// Static tables in one rANS stream.
+    Fast,
+}
+
 /// Match structures over the base (and new data) shared by every segment of one encode.
 pub(crate) struct Shared<'a> {
     base: &'a [u8],
@@ -860,8 +878,7 @@ impl<'a> Shared<'a> {
     }
 
     /// Encodes `new[start..end]` on its own, with the base cursor starting at `cursor`.
-    /// Returns the coded bytes and whether the literals were separated.
-    pub(crate) fn encode_segment(&self, start: usize, end: usize, cursor: usize) -> (Vec<u8>, bool) {
+    pub(crate) fn encode_segment(&self, start: usize, end: usize, cursor: usize) -> (Vec<u8>, Layout) {
         let (base, cfg) = (self.base, self.cfg);
         let new = &self.new[start..end];
         let target_span = if cfg.target_edge > new.len() {
@@ -901,24 +918,40 @@ impl<'a> Shared<'a> {
             stats::record_probs(&probs);
         }
         let ops = std::mem::take(&mut parser.ops);
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDOPS").is_some() {
+            stats::dump_ops(new, &ops, cursor);
+        }
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+        if cfg.fast {
+            let fast = crate::fast::encode(new, &ops, cursor);
+            if literals < SEPARATE_ONLY_LITERALS {
+                return (fast, Layout::Fast);
+            }
+            let separated = encode_separated(new, &ops, literals, cursor);
+            return if separated.len() < fast.len() {
+                (separated, Layout::Separated)
+            } else {
+                (fast, Layout::Fast)
+            };
+        }
         let inline = if cfg.greedy {
             if literals >= SEPARATE_ONLY_LITERALS {
-                return (encode_separated(new, &ops, literals, cursor), true);
+                return (encode_separated(new, &ops, literals, cursor), Layout::Separated);
             }
             encode_inline(base, new, &ops, cursor)
         } else {
             parser.enc.finish(0)
         };
         if literals < SEPARATE_MIN_LITERALS {
-            return (inline, false);
+            return (inline, Layout::Inline);
         }
         let separated = encode_separated(new, &ops, literals, cursor);
         let tolerance = inline.len() / 100 * cfg.separate_slack;
         if separated.len() <= inline.len() + tolerance {
-            (separated, true)
+            (separated, Layout::Separated)
         } else {
-            (inline, false)
+            (inline, Layout::Inline)
         }
     }
 }
@@ -1033,6 +1066,52 @@ pub mod stats {
 
     thread_local! {
         static LITERALS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    thread_local! {
+        static OPS: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    /// Records the chosen operations as text lines: `L <run> <byte before> <hex bytes>` for literal runs,
+    /// `C <kind> <len> <signed distance>` for copies, kind being r0..r3, d (diagonal),
+    /// b (base, distance from the cursor) or t (target, distance back).
+    pub(crate) fn dump_ops(new: &[u8], ops: &[(Option<crate::codec::Src>, usize)], cursor: usize) {
+        use crate::codec::{DIAGONAL, Src, State};
+        use std::fmt::Write;
+        let mut st = State::at(cursor);
+        let mut text = String::new();
+        let mut i = 0;
+        for &(src, len) in ops {
+            match src {
+                None => {
+                    let hex: String = new[i..i + len].iter().map(|b| format!("{b:02x}")).collect();
+                    let before = if i == 0 { 0 } else { new[i - 1] };
+                    let _ = writeln!(text, "L {len} {before:02x} {hex}");
+                    for _ in 0..len {
+                        st.push_literal();
+                    }
+                }
+                Some(src) => {
+                    let (kind, dist) = match src {
+                        Src::Rep(DIAGONAL) => ("d".to_owned(), 0i64),
+                        Src::Rep(k) => (format!("r{k}"), 0),
+                        Src::Base(o) => ("b".to_owned(), o as i64 - st.reps[0] as i64),
+                        Src::Target(d) => ("t".to_owned(), d as i64),
+                    };
+                    let _ = writeln!(text, "C {kind} {len} {dist}");
+                    st.apply(src, len);
+                }
+            }
+            i += len;
+        }
+        text.push_str("E\n");
+        OPS.with(|o| o.borrow_mut().push_str(&text));
+    }
+
+    /// Operation lines recorded since the last call.
+    #[must_use]
+    pub fn take_ops() -> String {
+        OPS.with(|o| std::mem::take(&mut *o.borrow_mut()))
     }
 
     pub(crate) fn literal_byte(b: u8) {

@@ -9,6 +9,8 @@
 
 mod codec;
 mod encode;
+mod fast;
+mod fast_tables;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
@@ -80,6 +82,7 @@ const SPLICE_MAX: usize = 4096;
 const LAYOUT_INLINE: u64 = 0;
 const LAYOUT_SEPARATED: u64 = 1;
 const LAYOUT_SEGMENTED: u64 = 2;
+const LAYOUT_FAST: u64 = 3;
 
 /// Segments of a large delta cover at least `1 << MIN_SEGMENT_LOG` bytes of new data each.
 const MIN_SEGMENT_LOG: u32 = 25;
@@ -249,15 +252,14 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             let end = ((k + 1) * segment).min(new.len());
             shared.encode_segment(k * segment, end, cursors[k])
         });
-        for ((body, separated), cursor) in parts.iter().zip(&cursors) {
+        for ((body, layout), cursor) in parts.iter().zip(&cursors) {
             write_varint(&mut coded, *cursor as u64);
-            write_varint(&mut coded, ((body.len() as u64) << 1) | u64::from(*separated));
+            write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
             coded.extend_from_slice(body);
         }
     } else {
-        let (body, separated) = shared.encode_segment(0, new.len(), 0);
-        let layout = if separated { LAYOUT_SEPARATED } else { LAYOUT_INLINE };
-        coded_header(&mut coded, base, new, layout);
+        let (body, layout) = shared.encode_segment(0, new.len(), 0);
+        coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
     }
     match simple {
@@ -271,6 +273,14 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             }
         }
         _ => coded,
+    }
+}
+
+fn layout_code(layout: encode::Layout) -> u64 {
+    match layout {
+        encode::Layout::Inline => LAYOUT_INLINE,
+        encode::Layout::Separated => LAYOUT_SEPARATED,
+        encode::Layout::Fast => LAYOUT_FAST,
     }
 }
 
@@ -292,18 +302,19 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     for _ in 0..count {
         let cursor = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         let word = next(&mut pos)?;
-        let len = usize::try_from(word >> 1).map_err(|_| Error::Corrupt)?;
+        let len = usize::try_from(word >> 2).map_err(|_| Error::Corrupt)?;
         let body = data.get(pos..pos.saturating_add(len)).ok_or(Error::Truncated)?;
         pos += len;
-        parts.push((cursor, word & 1 == 1, body));
+        parts.push((cursor, word & 3, body));
     }
     let decoded = parallel(count, threads_available(), |k| {
-        let (cursor, separated, body) = parts[k];
+        let (cursor, layout, body) = parts[k];
         let len = segment.min(new_len - k * segment);
-        if separated {
-            codec::decode_separated(base, body, len, cursor)
-        } else {
-            codec::decode(base, body, len, cursor)
+        match layout {
+            LAYOUT_INLINE => codec::decode(base, body, len, cursor),
+            LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
+            LAYOUT_FAST => fast::decode(base, body, len, cursor),
+            _ => Err(Error::Corrupt),
         }
     });
     let mut out = Vec::with_capacity(new_len);
@@ -346,6 +357,7 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0),
             LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0),
             LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
+            LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
             _ => Err(Error::Corrupt),
         },
         MODE_SPLICE | MODE_INSERT_OR_REMOVE => {
