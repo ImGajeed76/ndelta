@@ -13,7 +13,7 @@ let new = b"fn main() {\n    println!(\"hello, world\");\n}\n";
 let delta = ndelta::encode(base, new);
 assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 
-// Levels 1 (fastest) to 5 (smallest) produce the same format.
+// Levels 1 (fastest) to 6 (smallest) produce the same format.
 let small = ndelta::encode_with(base, new, ndelta::Options::level(4));
 ```
 
@@ -29,24 +29,30 @@ ndelta info old.txt patch
 ## Results so far
 
 Real file histories: 643 held-out (old, new) pairs from tokio, rust-analyzer and mdn/content,
-7.5 MB of new data. Total delta size (smaller is better):
+7.5 MB of new data. Total delta size (smaller is better); speeds are single-threaded on this
+machine, and decode is the average time per pair:
 
-| tool | bytes | vs zstd -19 |
-|---|---|---|
-| gdelta | 136,882 | +110% |
-| xpatch | 92,626 | +42% |
-| zstd --patch-from -3 | 78,945 | +21% |
-| zstd --patch-from -19 | 65,136 | — |
-| **ndelta level 1** | **61,770** | −5% |
-| **ndelta level 3 (default)** | **47,884** | **−26%** |
-| **ndelta level 4** | **47,188** | **−28%** |
+| tool | bytes | encode | decode / pair |
+|---|---|---|---|
+| gdelta | 136,882 | ~5.7 GB/s | — |
+| xpatch | 92,626 | ~1.0 GB/s | — |
+| zstd --patch-from -3 | 78,945 | ~0.8 GB/s | ~2.5 µs |
+| zstd --patch-from -19 | 65,136 | ~25 MB/s | ~2.5 µs |
+| **ndelta -1** | **61,149** | ~0.5 GB/s | **2.0 µs** |
+| **ndelta -2** | **55,762** | ~180 MB/s | 3.8 µs |
+| **ndelta -3 (default)** | **49,142** | ~70 MB/s | 3.5 µs |
+| **ndelta -4** | **48,208** | ~70 MB/s | 11.6 µs |
+| **ndelta -5** | **47,285** | ~12 MB/s | 11.0 µs |
 
 On [deltabench](https://github.com/ImGajeed76/deltabench), ndelta has the smallest deltas
-in every text group (source and documents; single edits and big edits), typically 5–35%
-below `zstd -19`. One example is zstd's own patch-from benchmark pair, WordPress
-5.3.1→5.3.2 (46 MB): 4,580 bytes against 11,260 for `zstd -19 --long`. Binaries and CSV
-data are close to `zstd -19`, and work on them continues. See `research/LOG.md` for every
-experiment, including the ones that failed.
+in every text group, typically 5–35% below `zstd -19`. Examples:
+
+- WordPress 5.3.1→5.3.2 (46 MB, the zstd patch-from benchmark pair): 4,583 bytes, against
+  11,260 for `zstd -19 --long`.
+- ripgrep binary (6.6 MB): 1.17–1.18 MB at levels 5–6, against 1.19 MB for `zstd -19`.
+- Linux 5.8→5.9-rc7 tarball (1 GB): 4.1 MB, encoded in 8 s on 8 threads, decoded in 0.2 s.
+
+See `research/LOG.md` for every experiment, including the ones that failed.
 
 ## How it works
 
@@ -62,7 +68,13 @@ Other sources are:
 Short phrases borrowed from elsewhere do not move the cursor (the *anchor* rule), so the
 alignment survives them.
 
-**Adaptive binary range coding with trained priors.** Every decision is coded with
+**Two coders, one format.** The *fast layout* (levels 1–3) codes each copy as three
+symbols (literal run, source, length) plus raw bits, with static tANS tables trained on real
+file histories. Decoding needs no setup and one table lookup per symbol. A delta can carry
+fitted tables of its own when that is smaller, which is how data and binaries stay compact. A
+segment falls back to the adaptive coder when that is clearly smaller.
+
+**Adaptive binary range coding with trained priors** (levels 4–6, and the fallback). Every decision is coded with
 probabilities that adapt as the delta is decoded, at a rate of about `1/(n+1.5)` for a
 probability updated `n` times, so they learn quickly from a few samples. They start from
 priors trained on real file histories rather than from even odds. Small patches, which are
@@ -79,6 +91,11 @@ decodes much faster.
 array over base and new. It chooses operations by dynamic programming over the live model
 prices. Unchanged stretches are taken as one long copy, so the expensive search only
 happens around edits. Level 1 uses a greedy parser instead.
+
+**Large inputs and streaming.** Inputs of 64 MiB or more are split into independent segments,
+encoded and decoded in parallel against one shared index of the whole base. `encode_stream` /
+`decode_stream` index the base first and then stream the new data window by window, so memory
+stays bounded while matches can still come from anywhere in the base.
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
