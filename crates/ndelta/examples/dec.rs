@@ -22,7 +22,7 @@ fn main() {
             std::hint::black_box(ndelta::decode(base, delta).unwrap());
         }
     }
-    let dec = t.elapsed() / rounds;
+    let dec = t.elapsed() / rounds.max(1);
     println!(
         "dec {dec:?} ({:.0} MB/s, {:.2} us/file)",
         bytes as f64 / dec.as_secs_f64() / 1e6,

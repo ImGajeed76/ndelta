@@ -496,7 +496,7 @@ const LEN_CACHE: usize = 64;
 const EPOCH_COPIES: u32 = 1;
 
 const SAMPLE_CHUNK: usize = 4096;
-const SAMPLE_CHUNKS: usize = 4;
+const SAMPLE_CHUNKS: usize = 1;
 
 /// Up to `SAMPLE_CHUNKS` evenly spaced chunks of the base, enough to estimate byte statistics.
 fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
