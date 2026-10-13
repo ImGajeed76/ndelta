@@ -8,14 +8,16 @@ import sys, collections
 SCALE = 1 << 12
 ESC_FREQ = 4
 
+SUB_BITS = 1
+
 def len_code(v):
     if v < 16:
         return v
     b = v.bit_length() - 1
-    sub = (v >> (b - 1)) & 1
-    return 16 + (b - 4) * 2 + sub
+    sub = (v >> (b - SUB_BITS)) & ((1 << SUB_BITS) - 1)
+    return 16 + ((b - 4) << SUB_BITS) + sub
 
-LEN_CODES = 16 + (63 - 4) * 2 + 2   # 136
+LEN_CODES = 16 + (64 - 4) * (1 << SUB_BITS)
 KIND = {"start": 0, "r0": 1, "r1": 2, "r2": 2, "r3": 2, "d": 3, "b": 4, "t": 5}
 SRC = {"r0": 0, "r1": 1, "r2": 2, "r3": 3, "d": 4}
 

@@ -12,27 +12,30 @@ use std::sync::OnceLock;
 use crate::Error;
 use crate::codec::{DIAGONAL, REPS, Src, State};
 use crate::fast_tables::{LENGTHS, LITERALS, RUNS, SOURCES};
+use crate::fse::Event;
 
-const SCALE_BITS: u32 = 12;
+const SCALE_BITS: u32 = crate::fse::LOG;
 const SCALE: u32 = 1 << SCALE_BITS;
-const LOWER: u32 = 1 << 23;
 const ESC_FREQ: u16 = 4;
 
-const LEN_CODES: usize = 136;
+/// Each power of two above 16 is split into `1 << SUB_BITS` codes.
+const SUB_BITS: u32 = 1;
+const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
 const SRC_CODES: usize = 5 + 3 * LEN_CODES;
 const LEN_ESC_BITS: u32 = 8;
 const SRC_ESC_BITS: u32 = 9;
 const LIT_ESC_BITS: u32 = 8;
 
-/// Code of a length-like value and how many raw bits follow it.
+/// Code of a length-like value and how many raw bits follow it: exact below 16, then the
+/// power of two and the next `SUB_BITS` bits.
 #[allow(clippy::cast_possible_truncation)]
 fn len_code(v: u64) -> (usize, u32) {
     if v < 16 {
         return (v as usize, 0);
     }
     let b = v.ilog2();
-    let sub = ((v >> (b - 1)) & 1) as usize;
-    (16 + (b as usize - 4) * 2 + sub, b - 1)
+    let sub = ((v >> (b - SUB_BITS)) & ((1 << SUB_BITS) - 1)) as usize;
+    (16 + ((b as usize - 4) << SUB_BITS) + sub, b - SUB_BITS)
 }
 
 /// The value with code `code` whose raw bits are `extra`.
@@ -40,26 +43,24 @@ fn len_value(code: usize, extra: u64) -> u64 {
     if code < 16 {
         return code as u64;
     }
-    let b = (code - 16) / 2 + 4;
-    let sub = ((code - 16) % 2) as u64;
-    (1 << b) | (sub << (b - 1)) | extra
+    let b = ((code - 16) >> SUB_BITS) + 4;
+    let sub = ((code - 16) & ((1 << SUB_BITS) - 1)) as u64;
+    (1 << b) | (sub << (b - SUB_BITS as usize)) | extra
 }
 
 fn extra_bits(code: usize) -> u32 {
-    if code < 16 { 0 } else { u32::try_from((code - 16) / 2 + 3).unwrap_or(0) }
+    if code < 16 {
+        0
+    } else {
+        u32::try_from(((code - 16) >> SUB_BITS) + 4).unwrap_or(0) - SUB_BITS
+    }
 }
 
-/// Context kinds: what the previous operation was.
-const KIND_START: usize = 0;
-
+/// Kind of the copy `src` is, as the contexts after it see it.
 fn kind_of(src: Src) -> usize {
-    match src {
-        Src::Rep(0) => 1,
-        Src::Rep(DIAGONAL) => 3,
-        Src::Rep(_) => 2,
-        Src::Base(_) => 4,
-        Src::Target(_) => 5,
-    }
+    let mut st = State::new();
+    st.apply(src, 0);
+    st.kind()
 }
 
 /// Class of the byte before a literal, the literal's context.
@@ -84,42 +85,32 @@ pub(crate) const fn lit_class(b: u8) -> usize {
     }
 }
 
-/// One context's static distribution, ready for coding.
+/// One context's static distribution: a tANS table over the alphabet plus an escape.
 struct Table {
-    /// Frequency and cumulative start per symbol of the alphabet (0 frequency: escaped);
-    /// the escape is the last entry.
-    freq: Vec<u16>,
-    start: Vec<u16>,
-    /// Symbol for each of the `SCALE` slots.
-    slot: Vec<u16>,
+    fse: crate::fse::Table,
+    escape: usize,
 }
 
 impl Table {
     #[allow(clippy::cast_possible_truncation)]
     fn new(trained: &[(u16, u16)], alphabet: usize) -> Self {
         let mut freq = vec![0u16; alphabet + 1];
-        let mut start = vec![0u16; alphabet + 1];
-        let mut slot = vec![0u16; SCALE as usize];
-        let mut at = 0usize;
-        let entries = trained.iter().copied().chain(std::iter::once((alphabet as u16, ESC_FREQ)));
-        let entries: Vec<(u16, u16)> = if trained.is_empty() {
-            vec![(alphabet as u16, SCALE as u16)]
+        if trained.is_empty() {
+            freq[alphabet] = SCALE as u16;
         } else {
-            entries.collect()
-        };
-        for (symbol, f) in entries {
-            let s = usize::from(symbol);
-            freq[s] = f;
-            start[s] = at as u16;
-            slot[at..at + usize::from(f)].fill(symbol);
-            at += usize::from(f);
+            for &(symbol, f) in trained {
+                freq[usize::from(symbol)] = f;
+            }
+            freq[alphabet] = ESC_FREQ;
         }
-        debug_assert_eq!(at, SCALE as usize);
-        Self { freq, start, slot }
+        Self {
+            fse: crate::fse::Table::new(&freq),
+            escape: alphabet,
+        }
     }
 
-    fn escape(&self) -> usize {
-        self.freq.len() - 1
+    fn freq(&self, symbol: usize) -> u16 {
+        self.fse.freq(symbol)
     }
 }
 
@@ -140,88 +131,50 @@ fn tables() -> &'static Tables {
     })
 }
 
-/// Collects symbols in coding order; rANS then codes them backwards.
+/// Collects symbols and raw bits in decoding order for the tANS coder.
 struct Writer<'t> {
-    symbols: Vec<(&'t Table, u16)>,
-    bits: u64,
-    bit_count: u32,
-    raw: Vec<u8>,
+    events: Vec<Event<'t>>,
 }
 
 impl<'t> Writer<'t> {
     fn put_bits(&mut self, value: u64, count: u32) {
-        let mut value = value;
-        let mut count = count;
-        while count > 0 {
-            let take = count.min(32);
-            let part = value & ((1u64 << take) - 1);
-            self.bits |= part << self.bit_count;
-            self.bit_count += take;
-            value >>= take.min(63);
-            count -= take;
-            while self.bit_count >= 8 {
-                #[allow(clippy::cast_possible_truncation)]
-                self.raw.push(self.bits as u8);
-                self.bits >>= 8;
-                self.bit_count -= 8;
-            }
+        if count > 0 {
+            self.events.push(Event::Bits(value & mask(count), count));
         }
     }
 
     #[allow(clippy::cast_possible_truncation)]
     fn symbol(&mut self, table: &'t Table, symbol: usize, escape_bits: u32) {
-        if table.freq[symbol] == 0 {
-            self.symbols.push((table, table.escape() as u16));
+        if table.freq(symbol) == 0 {
+            self.events.push(Event::Symbol(&table.fse, table.escape as u16));
             self.put_bits(symbol as u64, escape_bits);
         } else {
-            self.symbols.push((table, symbol as u16));
+            self.events.push(Event::Symbol(&table.fse, symbol as u16));
         }
     }
 
     fn length(&mut self, table: &'t Table, value: u64) {
         let (code, extra) = len_code(value);
         self.symbol(table, code, LEN_ESC_BITS);
-        self.put_bits(value & ((1u64 << extra) - 1), extra);
+        self.put_bits(value, extra);
     }
 
-    fn finish(mut self, out: &mut Vec<u8>) {
-        let mut state = LOWER;
-        let mut emitted = Vec::with_capacity(self.symbols.len());
-        for &(table, symbol) in self.symbols.iter().rev() {
-            let s = usize::from(symbol);
-            let f = u32::from(table.freq[s]);
-            let x_max = ((LOWER >> SCALE_BITS) << 8) * f;
-            while state >= x_max {
-                #[allow(clippy::cast_possible_truncation)]
-                emitted.push(state as u8);
-                state >>= 8;
-            }
-            state = ((state / f) << SCALE_BITS) + (state % f) + u32::from(table.start[s]);
-        }
-        if self.bit_count > 0 {
-            #[allow(clippy::cast_possible_truncation)]
-            self.raw.push(self.bits as u8);
-            self.bit_count = 0;
-        }
-        let coded = 4 + emitted.len();
-        crate::write_varint(out, coded as u64);
-        out.extend_from_slice(&state.to_le_bytes());
-        out.extend(emitted.iter().rev());
-        out.extend_from_slice(&self.raw);
+    fn finish(self, out: &mut Vec<u8>) {
+        crate::fse::encode(&self.events, out);
     }
+}
+
+fn mask(count: u32) -> u64 {
+    if count >= 64 { u64::MAX } else { (1u64 << count) - 1 }
 }
 
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
     let t = tables();
     let mut w = Writer {
-        symbols: Vec::with_capacity(ops.len() * 3),
-        bits: 0,
-        bit_count: 0,
-        raw: Vec::new(),
+        events: Vec::with_capacity(ops.len() * 5),
     };
     let mut st = State::at(cursor);
-    let mut prev = KIND_START;
     let mut i = 0;
     let mut k = 0;
     while k < ops.len() || i < new.len() {
@@ -230,7 +183,7 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
             run += len;
             k += 1;
         }
-        w.length(&t.runs[prev], run as u64);
+        w.length(&t.runs[st.kind()], run as u64);
         for p in i..i + run {
             let before = if p == 0 { 0 } else { new[p - 1] };
             w.symbol(&t.literals[lit_class(before)], usize::from(new[p]), LIT_ESC_BITS);
@@ -243,20 +196,17 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
             break;
         };
         k += 1;
-        let ctx = if run > 0 { 0 } else { 1 + prev };
+        let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value) = source_code(&st, src);
         w.symbol(&t.sources[ctx], code, SRC_ESC_BITS);
         if code >= 5 {
-            let (_, extra) = len_code(value);
-            w.put_bits(value & ((1u64 << extra) - 1), extra);
+            w.put_bits(value, len_code(value).1);
         }
-        let kind = kind_of(src);
-        w.length(&t.lengths[kind], len as u64 - 1);
+        w.length(&t.lengths[kind_of(src)], len as u64 - 1);
         st.apply(src, len);
-        prev = kind;
         i += len;
     }
-    let mut out = Vec::with_capacity(16 + w.raw.len() + w.symbols.len());
+    let mut out = Vec::with_capacity(16 + w.events.len());
     w.finish(&mut out);
     out
 }
@@ -281,54 +231,89 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
     }
 }
 
-/// Reads symbols forwards from the rANS part and raw bits from the rest.
+/// Exact static prices, in `1 / 2^PRICE_FRAC` bits, for parsing towards the fast layout.
+pub(crate) struct Prices {
+    runs: Vec<Vec<u32>>,
+    sources: Vec<Vec<u32>>,
+    lengths: Vec<Vec<u32>>,
+    literals: Vec<Vec<u32>>,
+}
+
+/// Price of each symbol of `table`, escaped ones including their raw bits.
+fn symbol_prices(table: &Table, escape_bits: u32) -> Vec<u32> {
+    let frac = crate::rc::PRICE_FRAC;
+    let cost = |f: u16| -> u32 {
+        let bits = f64::from(SCALE_BITS) - f64::from(f).log2();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let scaled = (bits * f64::from(1u32 << frac)).round() as u32;
+        scaled
+    };
+    let escape = cost(table.freq(table.escape)) + (escape_bits << frac);
+    (0..table.escape)
+        .map(|s| match table.freq(s) {
+            0 => escape,
+            f => cost(f),
+        })
+        .collect()
+}
+
+pub(crate) fn prices() -> &'static Prices {
+    static PRICES: OnceLock<Prices> = OnceLock::new();
+    PRICES.get_or_init(|| {
+        let t = tables();
+        Prices {
+            runs: t.runs.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
+            sources: t.sources.iter().map(|x| symbol_prices(x, SRC_ESC_BITS)).collect(),
+            lengths: t.lengths.iter().map(|x| symbol_prices(x, LEN_ESC_BITS)).collect(),
+            literals: t.literals.iter().map(|x| symbol_prices(x, LIT_ESC_BITS)).collect(),
+        }
+    })
+}
+
+impl Prices {
+    fn value(table: &[u32], value: u64) -> u32 {
+        let (code, extra) = len_code(value);
+        table[code] + (extra << crate::rc::PRICE_FRAC)
+    }
+
+    /// A literal `byte` following `before`.
+    #[inline]
+    pub(crate) fn literal(&self, before: u8, byte: u8) -> u32 {
+        self.literals[lit_class(before)][usize::from(byte)]
+    }
+
+    /// Everything a copy from `src` costs except its length: the literal run before it and
+    /// its source.
+    pub(crate) fn head(&self, st: &State, src: Src) -> u32 {
+        let run = Self::value(&self.runs[st.kind()], st.run() as u64);
+        let ctx = if st.run() > 0 { 0 } else { 1 + st.kind() };
+        let (code, value) = source_code(st, src);
+        let extra = if code >= 5 { len_code(value).1 } else { 0 };
+        run + self.sources[ctx][code] + (extra << crate::rc::PRICE_FRAC)
+    }
+
+    /// The length of a copy from `src`.
+    #[inline]
+    pub(crate) fn length(&self, src: Src, len: usize) -> u32 {
+        Self::value(&self.lengths[kind_of(src)], len as u64 - 1)
+    }
+}
+
+/// Reads symbols and raw bits in coding order.
 struct Reader<'a> {
-    state: u32,
-    coded: &'a [u8],
-    pos: usize,
-    raw: &'a [u8],
-    raw_pos: usize,
-    bits: u64,
-    bit_count: u32,
+    inner: crate::fse::Reader<'a>,
 }
 
 impl Reader<'_> {
     #[inline]
-    fn symbol(&mut self, table: &Table) -> Result<usize, Error> {
-        let slot = self.state & (SCALE - 1);
-        let s = usize::from(table.slot[slot as usize]);
-        self.state = u32::from(table.freq[s]) * (self.state >> SCALE_BITS) + slot - u32::from(table.start[s]);
-        while self.state < LOWER {
-            let byte = *self.coded.get(self.pos).ok_or(Error::Truncated)?;
-            self.pos += 1;
-            self.state = (self.state << 8) | u32::from(byte);
-        }
-        Ok(s)
+    fn bits(&mut self, count: u32) -> Result<u64, Error> {
+        self.inner.bits_long(count)
     }
 
     #[inline]
-    fn bits(&mut self, count: u32) -> Result<u64, Error> {
-        let mut value = 0u64;
-        let mut got = 0;
-        while got < count {
-            if self.bit_count == 0 {
-                let byte = *self.raw.get(self.raw_pos).ok_or(Error::Truncated)?;
-                self.raw_pos += 1;
-                self.bits = u64::from(byte);
-                self.bit_count = 8;
-            }
-            let take = (count - got).min(self.bit_count);
-            value |= (self.bits & ((1 << take) - 1)) << got;
-            self.bits >>= take;
-            self.bit_count -= take;
-            got += take;
-        }
-        Ok(value)
-    }
-
     fn escaped(&mut self, table: &Table, bits: u32) -> Result<usize, Error> {
-        let s = self.symbol(table)?;
-        if s == table.escape() {
+        let s = self.inner.symbol(&table.fse)?;
+        if s == table.escape {
             usize::try_from(self.bits(bits)?).map_err(|_| Error::Corrupt)
         } else {
             Ok(s)
@@ -340,35 +325,23 @@ impl Reader<'_> {
         if code >= LEN_CODES {
             return Err(Error::Corrupt);
         }
-        let extra = extra_bits(code);
-        Ok(len_value(code, self.bits(extra)?))
+        Ok(len_value(code, self.bits(extra_bits(code))?))
     }
 }
 
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
     let t = tables();
-    let (coded_len, used) = crate::read_varint(data)?;
-    let coded_len = usize::try_from(coded_len).map_err(|_| Error::Corrupt)?;
-    let coded = data.get(used..used.saturating_add(coded_len)).ok_or(Error::Truncated)?;
-    let state = u32::from_le_bytes(coded.get(..4).ok_or(Error::Truncated)?.try_into().map_err(|_| Error::Corrupt)?);
-    if !(LOWER..LOWER << 8).contains(&state) {
-        return Err(Error::Corrupt);
+    if new_len == 0 {
+        return Ok(Vec::new());
     }
     let mut r = Reader {
-        state,
-        coded,
-        pos: 4,
-        raw: &data[used + coded_len..],
-        raw_pos: 0,
-        bits: 0,
-        bit_count: 0,
+        inner: crate::fse::Reader::new(data)?,
     };
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(data.len() << 6).saturating_add(1 << 16)));
     let mut st = State::at(cursor);
-    let mut prev = KIND_START;
     while out.len() < new_len {
-        let run = usize::try_from(r.length(&t.runs[prev])?).map_err(|_| Error::Corrupt)?;
+        let run = usize::try_from(r.length(&t.runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
@@ -383,7 +356,7 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
         if out.len() == new_len {
             break;
         }
-        let ctx = if run > 0 { 0 } else { 1 + prev };
+        let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let code = r.escaped(&t.sources[ctx], SRC_ESC_BITS)?;
         let src = match code {
             0..REPS => Src::Rep(code),
@@ -406,15 +379,13 @@ pub(crate) fn decode(base: &[u8], data: &[u8], new_len: usize, cursor: usize) ->
             }
             _ => return Err(Error::Corrupt),
         };
-        let kind = kind_of(src);
-        let len = r.length(&t.lengths[kind])?.saturating_add(1);
+        let len = r.length(&t.lengths[kind_of(src)])?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }
         crate::codec::copy_into(&mut out, base, &st, src, len)?;
         st.apply(src, len);
-        prev = kind;
     }
     Ok(out)
 }
@@ -437,7 +408,7 @@ mod tests {
     fn tables_cover_the_scale() {
         let t = tables();
         for table in t.runs.iter().chain(&t.sources).chain(&t.lengths).chain(&t.literals) {
-            let total: u32 = table.freq.iter().map(|&f| u32::from(f)).sum();
+            let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
             assert_eq!(total, SCALE);
         }
     }

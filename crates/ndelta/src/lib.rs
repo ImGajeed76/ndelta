@@ -11,6 +11,7 @@ mod codec;
 mod encode;
 mod fast;
 mod fast_tables;
+mod fse;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;

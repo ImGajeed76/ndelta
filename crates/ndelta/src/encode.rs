@@ -218,7 +218,7 @@ impl Config {
             },
             2 => Self {
                 greedy: false,
-                fast: false,
+                fast: true,
                 lazy: false,
                 nice: 32,
                 all_lengths: 4,
@@ -552,12 +552,14 @@ impl Parser<'_> {
 
     #[allow(clippy::cast_possible_truncation)]
     fn relax_literal(&mut self, j: usize, i: usize, st: &State) {
-        self.model.prepare_literal(self.prev(i));
-        let matched = st.match_byte(self.base, &self.new[..i]);
-        let cost = self.nodes[j].cost
-            + self
-                .model
-                .literal_price(st, self.prev(i), self.new[i], matched);
+        let price = if self.cfg.fast {
+            crate::fast::prices().literal(self.prev(i), self.new[i])
+        } else {
+            self.model.prepare_literal(self.prev(i));
+            let matched = st.match_byte(self.base, &self.new[..i]);
+            self.model.literal_price(st, self.prev(i), self.new[i], matched)
+        };
+        let cost = self.nodes[j].cost + price;
         if self.nodes.len() < j + 2 {
             self.nodes.push(EMPTY);
         }
@@ -583,14 +585,16 @@ impl Parser<'_> {
         }
         let origin_st = self.states[from];
         let src = origin_st.canonical(c.src);
-        let head = self.nodes[from].cost + self.model.src_price(&origin_st, src);
+        let fast = self.cfg.fast.then(crate::fast::prices);
+        let head = self.nodes[from].cost
+            + fast.map_or_else(|| self.model.src_price(&origin_st, src), |p| p.head(&origin_st, src));
         if self.nodes.len() < from + len + 1 {
             self.nodes.resize(from + len + 1, EMPTY);
         }
         let all = self.cfg.all_lengths;
         let lengths = (lo.max(c.back + 1)..=len.min(all)).chain((len > all).then_some(len));
         for l in lengths {
-            let cost = head + self.model.len_price(src, l);
+            let cost = head + fast.map_or_else(|| self.model.len_price(src, l), |p| p.length(src, l));
             if cost < self.nodes[from + l].cost {
                 self.nodes[from + l] = Node {
                     cost,
@@ -924,15 +928,19 @@ impl<'a> Shared<'a> {
         }
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.fast {
+            // Static tables fit text; other data keeps the adaptive coder unless the fast
+            // layout is nearly as small.
             let fast = crate::fast::encode(new, &ops, cursor);
-            if literals < SEPARATE_ONLY_LITERALS {
-                return (fast, Layout::Fast);
-            }
-            let separated = encode_separated(new, &ops, literals, cursor);
-            return if separated.len() < fast.len() {
-                (separated, Layout::Separated)
+            let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
+                (encode_separated(new, &ops, literals, cursor), Layout::Separated)
             } else {
+                (encode_inline(base, new, &ops, cursor), Layout::Inline)
+            };
+            let tolerance = adaptive.0.len() / 100 * crate::tune::get("FSLACK", FAST_SLACK) + FAST_SLACK_BYTES;
+            return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
+            } else {
+                adaptive
             };
         }
         let inline = if cfg.greedy {
@@ -955,6 +963,10 @@ impl<'a> Shared<'a> {
         }
     }
 }
+
+/// Percent, plus a few bytes, by which the fast layout may be larger and still be chosen.
+const FAST_SLACK: usize = 3;
+const FAST_SLACK_BYTES: usize = 2;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;

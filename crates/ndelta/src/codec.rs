@@ -52,6 +52,7 @@ pub(crate) struct State {
     pub(crate) reps: [usize; REPS],
     target_dist: usize,
     run: usize,
+    kind: u8,
 }
 
 impl State {
@@ -68,6 +69,7 @@ impl State {
             reps: [0; REPS],
             target_dist: 0,
             run: 0,
+            kind: 0,
         }
     }
 
@@ -145,7 +147,25 @@ impl State {
         }
     }
 
+    /// Literals coded since the last copy.
+    pub(crate) const fn run(&self) -> usize {
+        self.run
+    }
+
+    /// Kind of the last copy for the fast layout's contexts: 0 none yet, 1 cursor, 2 other
+    /// repeat, 3 diagonal, 4 base, 5 target.
+    pub(crate) const fn kind(&self) -> usize {
+        self.kind as usize
+    }
+
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
+        self.kind = match copy {
+            Src::Rep(0) => 1,
+            Src::Rep(DIAGONAL) => 3,
+            Src::Rep(_) => 2,
+            Src::Base(_) => 4,
+            Src::Target(_) => 5,
+        };
         match copy {
             Src::Rep(0) => {
                 self.reps[0] += len;
