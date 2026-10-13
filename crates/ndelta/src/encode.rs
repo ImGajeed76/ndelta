@@ -298,8 +298,9 @@ impl Parser<'_> {
                     }
                     let origin = self.nodes[from];
                     let src = origin.st.canonical(c.src);
+                    let head = origin.cost + self.model.src_price(&origin.st, src);
                     let relax = |l: usize, nodes: &mut Vec<Node>| {
-                        let cost = origin.cost + self.model.copy_price(&origin.st, src, l);
+                        let cost = head + self.model.len_price(src, l);
                         if cost < nodes[from + l].cost {
                             let mut next = origin.st;
                             next.apply(src, l);

@@ -8,6 +8,7 @@
 use crate::model::{BitTree, LitCoder, NumCoder};
 use crate::rc::{Decoder, Encoder, Prob, price};
 use crate::Error;
+use std::cell::Cell;
 
 pub(crate) const REPS: usize = 4;
 pub(crate) const MIN_BASE_COPY: usize = 4;
@@ -140,6 +141,9 @@ pub(crate) struct Model {
     target_dist: NumCoder,
     len: [NumCoder; 4],
     lit: LitCoder,
+    len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 4],
+    epoch: u32,
+    copies: u32,
 }
 
 impl Model {
@@ -155,6 +159,9 @@ impl Model {
             target_dist: NumCoder::new(),
             len: std::array::from_fn(|_| NumCoder::new()),
             lit: LitCoder::new(),
+            len_cache: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new((0, u32::MAX)))),
+            epoch: 0,
+            copies: 0,
         }
     }
 
@@ -216,6 +223,10 @@ impl Model {
             }
         }
         st.apply(copy, len);
+        self.copies += 1;
+        if self.copies.is_multiple_of(EPOCH_COPIES) {
+            self.epoch += 1;
+        }
     }
 
     /// Price split into (flags, distance, length) for research statistics.
@@ -237,18 +248,22 @@ impl Model {
     }
 
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
+        self.src_price(st, copy) + self.len_price(copy, len)
+    }
+
+    /// Price of announcing a copy and its source, without the length.
+    pub(crate) fn src_price(&self, st: &State, copy: Src) -> u32 {
         let s = st.state;
         let last = st.last();
         let mut total = price(self.is_copy[s], true);
         match copy {
             Src::Rep(0) => {
-                total += price(self.is_rep0[s], true) + self.len[0].price(len as u64 - 1);
+                total += price(self.is_rep0[s], true);
             }
             Src::Rep(i) => {
                 total += price(self.is_rep0[s], false)
                     + price(self.is_rep[s], true)
-                    + self.rep_index[last].price(i - 1)
-                    + self.len[1].price(len as u64 - 1);
+                    + self.rep_index[last].price(i - 1);
             }
             Src::Base(offset) => {
                 let cursor = st.reps[0];
@@ -258,20 +273,43 @@ impl Model {
                     + price(self.is_rep[s], false)
                     + price(self.is_target[s], false)
                     + price(self.sign[usize::from(last == Class::Lit as usize)], back)
-                    + self.base_dist.price(dist as u64 - 1)
-                    + self.len[2].price((len - MIN_BASE_COPY) as u64);
+                    + self.base_dist.price(dist as u64 - 1);
             }
             Src::Target(dist) => {
                 total += price(self.is_rep0[s], false)
                     + price(self.is_rep[s], false)
                     + price(self.is_target[s], true)
-                    + self.target_dist.price(dist as u64 - 1)
-                    + self.len[3].price((len - MIN_TARGET_COPY) as u64);
+                    + self.target_dist.price(dist as u64 - 1);
             }
         }
         total
     }
+
+    /// Price of a copy length, cached for short lengths and refreshed as the model adapts.
+    #[inline]
+    pub(crate) fn len_price(&self, copy: Src, len: usize) -> u32 {
+        let (coder, value) = match copy {
+            Src::Rep(0) => (0, len - 1),
+            Src::Rep(_) => (1, len - 1),
+            Src::Base(_) => (2, len - MIN_BASE_COPY),
+            Src::Target(_) => (3, len - MIN_TARGET_COPY),
+        };
+        if value >= LEN_CACHE {
+            return self.len[coder].price(value as u64);
+        }
+        let slot = &self.len_cache[coder][value];
+        let (cached, epoch) = slot.get();
+        if epoch == self.epoch {
+            return cached;
+        }
+        let fresh = self.len[coder].price(value as u64);
+        slot.set((fresh, self.epoch));
+        fresh
+    }
 }
+
+const LEN_CACHE: usize = 64;
+const EPOCH_COPIES: u32 = 1;
 
 pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16)));
