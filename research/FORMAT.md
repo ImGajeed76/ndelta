@@ -26,6 +26,7 @@ Every coded layout describes the new data as literals and copies. Decoding keeps
 state:
 
 - `reps[0..4]`: base cursors. `reps[0]` is *the* cursor: where the last aligned copy ended.
+- `last_end`: where the last base copy ended, aligned or not (starts at the cursor).
 - `run`: literals since the last copy; `kind`: kind of the last copy (0 none, 1 cursor,
   2 other repeat, 3 diagonal, 4 base, 5 target).
 - the previous target distance.
@@ -36,17 +37,19 @@ Copy sources:
 |---|---|
 | `Rep(0)` | `base[reps[0]..]` |
 | `Rep(1..=3)` | `base[reps[k]..]` |
-| `Rep(4)`, the diagonal | `base[reps[0] + run..]`, valid only when `run > 0` |
+| `Rep(4)`, the diagonal | `base[last_end + run..]`, valid only when `run > 0` |
 | `Base(d)` | `base[reps[0] ± d..]` (signed distance from the cursor) |
 | `Target(d)` | the output `d` bytes back; overlapping copies repeat bytes |
 
 After a copy of `len` bytes:
 
 - `Rep(0)`: `reps[0] += len`.
-- Diagonal: `reps[0] += run + len`.
+- Diagonal starting at `s = last_end + run`: if `last_end == reps[0]` or the copy anchors,
+  `reps[0] = s + len`; otherwise `reps[1] = s + len`. No other cursor moves.
 - `Rep(k)` and `Base`: if the copy *anchors* (`len >= 32` or it starts within 64 bytes of
   `reps[0]`), its end becomes `reps[0]` and the others shift down; otherwise its end goes to
   `reps[1]` and `reps[0]` stays (short borrowed phrases do not lose the alignment).
+- Every base copy sets `last_end` to its end.
 
 Every copy must lie within the base or the output produced so far; a decoder must reject
 anything else.
@@ -61,16 +64,19 @@ operation probabilities start from trained priors (`priors.rs`).
 Per position: a copy flag in a context of the last two operation classes. Literals use an
 order-1 bit tree whose first visit to each node is seeded from a sample of the base:
 byte frequencies over four spread 1 KiB chunks, byte pairs over the first 2 KiB of them.
-The byte the last copy would have continued with steers the first bits (matched literal).
+The byte the last base copy would have continued with, `base[last_end]`, steers the first
+bits (matched literal).
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
 plus 4 modeled mantissa bits plus raw bits), length the same way.
 
 ## Separated layout
 
-A varint literal count, the literals as rANS blocks (`rans.rs`: per 128 KiB block a mode
+A varint `(literal count << 1) | diffs`, the literals as rANS blocks (`rans.rs`: per 128 KiB block a mode
 byte, stored / single byte / order-0 rANS with a 12-bit table), then a range-coded stream
 like the inline one, where each copy is preceded by the length of the literal run before
-it.
+it. If `diffs` is set, the k-th literal of a run is stored as `byte - base[last_end + run +
+k]` (wrapping; 0 past the end of the base): bsdiff's add bytes, for recompiled code whose
+addresses moved.
 
 ## Fast layout (static tables)
 

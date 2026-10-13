@@ -999,12 +999,23 @@ impl<'a> Shared<'a> {
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
                 (
-                    encode_separated(new, &ops, literals, cursor),
+                    encode_separated(base, new, &ops, literals, cursor),
                     Layout::Separated,
                 )
             } else {
-                (encode_inline(base, new, &ops, cursor), Layout::Inline)
+                let inline = (encode_inline(base, new, &ops, cursor), Layout::Inline);
+                if literals < SEPARATE_MIN_LITERALS {
+                    inline
+                } else {
+                    let separated = encode_separated(base, new, &ops, literals, cursor);
+                    if separated.len() < inline.0.len() {
+                        (separated, Layout::Separated)
+                    } else {
+                        inline
+                    }
+                }
             };
+            let adaptive = approximate(base, new, &ops, cursor, adaptive);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
@@ -1015,7 +1026,7 @@ impl<'a> Shared<'a> {
         let inline = if cfg.greedy {
             if literals >= SEPARATE_ONLY_LITERALS {
                 return (
-                    encode_separated(new, &ops, literals, cursor),
+                    encode_separated(base, new, &ops, literals, cursor),
                     Layout::Separated,
                 );
             }
@@ -1024,16 +1035,147 @@ impl<'a> Shared<'a> {
             parser.enc.finish(0)
         };
         if literals < SEPARATE_MIN_LITERALS {
-            return (inline, Layout::Inline);
+            return approximate(base, new, &ops, cursor, (inline, Layout::Inline));
         }
-        let separated = encode_separated(new, &ops, literals, cursor);
+        let separated = encode_separated(base, new, &ops, literals, cursor);
         let tolerance = inline.len() / 100 * cfg.separate_slack;
-        if separated.len() <= inline.len() + tolerance {
+        let best = if separated.len() <= inline.len() + tolerance {
             (separated, Layout::Separated)
         } else {
             (inline, Layout::Inline)
+        };
+        approximate(base, new, &ops, cursor, best)
+    }
+}
+
+/// Longest stretch between two copies on one base diagonal that [`merge_diagonals`] turns
+/// into difference literals.
+const MERGE_GAP: usize = 16;
+
+/// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
+const MERGE_RECENT: usize = 4;
+
+/// Merges that make [`merge_diagonals`] worth trying as a separate candidate.
+const MIN_JOINS: usize = 8;
+
+/// bsdiff's approximate copies in this format: where two base copies lie on one diagonal
+/// with a few bytes between them, the operations between become literals, which the
+/// separated layout codes as differences from the base. Returns `None` when too few
+/// stretches merge to matter.
+fn merge_diagonals(
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> Option<Vec<(Option<Src>, usize)>> {
+    let mut st = State::at(cursor);
+    let mut absolute = Vec::with_capacity(ops.len());
+    for &(src, len) in ops {
+        match src {
+            None => {
+                st.push_literals(len);
+                absolute.push((None, len));
+            }
+            Some(src) => {
+                let abs = st.base_offset(src).map_or(src, Src::Base);
+                st.apply(src, len);
+                absolute.push((Some(abs), len));
+            }
         }
     }
+    let mut merged: Vec<(Option<Src>, usize)> = Vec::with_capacity(absolute.len());
+    let mut joins = 0;
+    // Output and base end of the last few base copies, and their indices in `merged`.
+    let mut recent: Vec<(usize, usize, usize)> = Vec::with_capacity(MERGE_RECENT + 1);
+    let mut o = 0;
+    for &(src, len) in &absolute {
+        if let Some(Src::Base(offset)) = src {
+            let on_diagonal = recent.iter().rev().copied().find(|&(o_end, b_end, _)| {
+                let gap = o - o_end;
+                gap > 0 && gap <= MERGE_GAP && offset.checked_sub(b_end) == Some(gap)
+            });
+            if let Some((o_end, _, at)) = on_diagonal
+                && merged[at + 1..].iter().any(|op| op.0.is_some())
+            {
+                merged.truncate(at + 1);
+                merged.push((None, o - o_end));
+                recent.retain(|r| r.2 <= at);
+                joins += 1;
+            }
+            merged.push((src, len));
+            if recent.len() == MERGE_RECENT {
+                recent.remove(0);
+            }
+            recent.push((o + len, offset + len, merged.len() - 1));
+        } else {
+            merged.push((src, len));
+        }
+        o += len;
+    }
+    if joins < MIN_JOINS {
+        return None;
+    }
+    let mut st = State::at(cursor);
+    let mut out: Vec<(Option<Src>, usize)> = Vec::with_capacity(merged.len());
+    for (src, len) in merged {
+        let src = src.map(|src| st.canonical(src));
+        // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
+        let src = src.filter(|&src| !matches!(src, Src::Base(_)) || len >= MIN_BASE_COPY);
+        match src {
+            None => {
+                st.push_literals(len);
+                match out.last_mut() {
+                    Some((None, run)) => *run += len,
+                    _ => out.push((None, len)),
+                }
+            }
+            Some(src) => {
+                st.apply(src, len);
+                out.push((Some(src), len));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// `best`, or the separated layout over [`merge_diagonals`] if that is smaller.
+fn approximate(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    best: (Vec<u8>, Layout),
+) -> (Vec<u8>, Layout) {
+    let Some(merged) = merge_diagonals(ops, cursor) else {
+        return best;
+    };
+    let literals = merged
+        .iter()
+        .filter(|op| op.0.is_none())
+        .map(|op| op.1)
+        .sum();
+    let separated = encode_separated(base, new, &merged, literals, cursor);
+    if separated.len() < best.0.len() {
+        (separated, Layout::Separated)
+    } else {
+        best
+    }
+}
+
+/// Order-0 entropy of `data` in bits.
+#[allow(clippy::cast_precision_loss)]
+fn order0_bits(data: &[u8]) -> f64 {
+    let mut counts = [0u32; 256];
+    for &b in data {
+        counts[usize::from(b)] += 1;
+    }
+    let n = data.len() as f64;
+    counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let c = f64::from(c);
+            c * (n / c).log2()
+        })
+        .sum()
 }
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
@@ -1074,7 +1216,12 @@ fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: 
 const SEPARATE_MIN_LITERALS: usize = 1024;
 
 /// Codes `ops` with the literals in a separate block-coded stream.
+///
+/// The literals are stored either as they are or, when that looks cheaper, as differences
+/// from the base bytes on the diagonal of the last copy (bsdiff's trick: recompiled code
+/// changes many addresses by the same amount).
 fn encode_separated(
+    base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     literals: usize,
@@ -1082,14 +1229,28 @@ fn encode_separated(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + literals);
     let mut bytes = Vec::with_capacity(literals);
+    let mut diffs = Vec::with_capacity(literals);
+    let mut st = State::at(cursor);
     let mut i = 0;
     for &(src, len) in ops {
-        if src.is_none() {
-            bytes.extend_from_slice(&new[i..i + len]);
+        match src {
+            None => {
+                let from = st.diagonal_start();
+                for (k, &b) in new[i..i + len].iter().enumerate() {
+                    bytes.push(b);
+                    diffs.push(b.wrapping_sub(base.get(from + k).copied().unwrap_or(0)));
+                }
+                st.push_literals(len);
+            }
+            Some(src) => st.apply(src, len),
         }
         i += len;
     }
-    crate::write_varint(&mut out, literals as u64);
+    let use_diffs = order0_bits(&diffs) < order0_bits(&bytes);
+    if use_diffs {
+        bytes = diffs;
+    }
+    crate::write_varint(&mut out, ((literals as u64) << 1) | u64::from(use_diffs));
     crate::rans::encode(&bytes, &mut out);
     let start = out.len();
     let mut enc = Encoder::new(out);

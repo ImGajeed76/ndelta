@@ -50,6 +50,8 @@ const STATES: usize = CLASSES * CLASSES;
 pub(crate) struct State {
     context: usize,
     pub(crate) reps: [usize; REPS],
+    /// Where the last base copy ended, anchored or not.
+    last_end: usize,
     target_dist: usize,
     run: usize,
     kind: u8,
@@ -60,6 +62,7 @@ impl State {
     pub(crate) const fn at(cursor: usize) -> Self {
         let mut st = Self::new();
         st.reps[0] = cursor;
+        st.last_end = cursor;
         st
     }
 
@@ -67,6 +70,7 @@ impl State {
         Self {
             context: 0,
             reps: [0; REPS],
+            last_end: 0,
             target_dist: 0,
             run: 0,
             kind: 0,
@@ -95,10 +99,17 @@ impl State {
         self.push(Class::Lit);
     }
 
-    /// Base position on the diagonal through the cursor, if literals were coded since.
+    /// Base position on the diagonal through the end of the last base copy, if literals
+    /// were coded since.
     #[inline]
     pub(crate) fn diagonal(&self) -> Option<usize> {
-        (self.run > 0).then(|| self.reps[0] + self.run)
+        (self.run > 0).then(|| self.last_end + self.run)
+    }
+
+    /// Base position on the diagonal through the end of the last base copy, at the next
+    /// output byte.
+    pub(crate) const fn diagonal_start(&self) -> usize {
+        self.last_end + self.run
     }
 
     fn last(&self) -> usize {
@@ -115,7 +126,7 @@ impl State {
                 let _ = history;
                 None
             }
-            _ => base.get(self.reps[0]).copied(),
+            _ => base.get(self.last_end).copied(),
         }
     }
 
@@ -169,14 +180,22 @@ impl State {
         match copy {
             Src::Rep(0) => {
                 self.reps[0] += len;
+                self.last_end = self.reps[0];
                 self.push(Class::Rep0);
             }
             Src::Rep(DIAGONAL) => {
-                self.reps[0] += self.run + len;
+                let start = self.last_end + self.run;
+                if start == self.reps[0] + self.run || self.anchors(start, len) {
+                    self.reps[0] = start + len;
+                } else {
+                    self.reps[1] = start + len;
+                }
+                self.last_end = start + len;
                 self.push(Class::Rep0);
             }
             Src::Rep(i) => {
                 let cursor = self.reps[i] + len;
+                self.last_end = cursor;
                 if self.anchors(self.reps[i], len) {
                     self.reps.copy_within(0..i, 1);
                     self.reps[0] = cursor;
@@ -187,6 +206,7 @@ impl State {
                 self.push(Class::Rep);
             }
             Src::Base(offset) => {
+                self.last_end = offset + len;
                 if self.anchors(offset, len) {
                     self.reps.copy_within(0..REPS - 1, 1);
                     self.reps[0] = offset + len;
@@ -693,8 +713,9 @@ pub(crate) fn decode_separated(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
-    let (count, used) = crate::read_varint(data)?;
-    let count = usize::try_from(count).map_err(|_| Error::Corrupt)?;
+    let (header, used) = crate::read_varint(data)?;
+    let diffs = header & 1 == 1;
+    let count = usize::try_from(header >> 1).map_err(|_| Error::Corrupt)?;
     if count > new_len {
         return Err(Error::Corrupt);
     }
@@ -717,7 +738,14 @@ pub(crate) fn decode_separated(
         if out.len() + run > new_len {
             return Err(Error::Corrupt);
         }
-        out.extend_from_slice(lits);
+        if diffs {
+            let from = st.diagonal_start();
+            out.extend(lits.iter().enumerate().map(|(k, &d)| {
+                d.wrapping_add(base.get(from.wrapping_add(k)).copied().unwrap_or(0))
+            }));
+        } else {
+            out.extend_from_slice(lits);
+        }
         next = run_end;
         if run > 0 {
             st.push_literals(run);

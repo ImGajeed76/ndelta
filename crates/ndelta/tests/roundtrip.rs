@@ -208,6 +208,40 @@ fn literal_heavy_substitutions() {
     }
 }
 
+/// Recompiled code: the same instructions with many addresses moved by one offset.
+#[test]
+fn relocated_addresses_become_small_differences() {
+    let mut rng = Rng(77);
+    let mut base = bytes(&mut rng, 300_000);
+    let mut at = 0;
+    let mut fields = Vec::new();
+    while at + 4 < base.len() {
+        #[allow(clippy::cast_possible_truncation)]
+        let address = 0x0040_0000 + at as u32;
+        base[at..at + 4].copy_from_slice(&address.to_le_bytes());
+        fields.push(at);
+        at += 12 + rng.below(20);
+    }
+    let mut new = base.clone();
+    for &f in &fields {
+        let moved = u32::from_le_bytes(new[f..f + 4].try_into().unwrap()) + 0x1d0;
+        new[f..f + 4].copy_from_slice(&moved.to_le_bytes());
+    }
+    let inserted = bytes(&mut rng, 500);
+    new.splice(1000..1000, inserted);
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        if level >= 2 {
+            assert!(
+                delta.len() < new.len() / 16,
+                "level {level}: {}",
+                delta.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";
