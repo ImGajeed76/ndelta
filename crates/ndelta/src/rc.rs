@@ -7,6 +7,7 @@ pub(crate) const PROB_BITS: u32 = 12;
 const PROB_ONE: u32 = 1 << PROB_BITS;
 const MOVE_BITS: u32 = 5;
 const TOP: u32 = 1 << 24;
+const DIRECT_CHUNK: u32 = 16;
 
 /// Probability of a zero bit, stored XOR `HALF` so that zeroed memory starts at one half.
 pub(crate) type Prob = u16;
@@ -109,11 +110,13 @@ impl Encoder {
 
     /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
     pub(crate) fn direct(&mut self, value: u64, count: u32) {
-        for i in (0..count).rev() {
-            self.range >>= 1;
-            if (value >> i) & 1 != 0 {
-                self.low += u64::from(self.range);
-            }
+        let mut left = count;
+        while left > 0 {
+            let take = left.min(DIRECT_CHUNK);
+            left -= take;
+            let chunk = (value >> left) & ((1 << take) - 1);
+            self.range >>= take;
+            self.low += u64::from(self.range) * chunk;
             while self.range < TOP {
                 self.range <<= 8;
                 self.shift_low();
@@ -214,14 +217,15 @@ impl<'a> Decoder<'a> {
 
     pub(crate) fn direct(&mut self, count: u32) -> u64 {
         let mut value = 0u64;
-        for _ in 0..count {
-            self.range >>= 1;
-            let bit = self.code >= self.range;
-            if bit {
-                self.code -= self.range;
-            }
-            value = (value << 1) | u64::from(bit);
-            if self.range < TOP {
+        let mut left = count;
+        while left > 0 {
+            let take = left.min(DIRECT_CHUNK);
+            left -= take;
+            self.range >>= take;
+            let chunk = (self.code / self.range).min((1 << take) - 1);
+            self.code -= chunk * self.range;
+            value = (value << take) | u64::from(chunk);
+            while self.range < TOP {
                 self.range <<= 8;
                 self.code = (self.code << 8) | u32::from(self.next_byte());
             }

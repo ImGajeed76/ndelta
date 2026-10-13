@@ -120,8 +120,8 @@ impl Config {
     pub(crate) fn level(level: u8) -> Self {
         let mut c = match level.clamp(1, MAX_LEVEL) {
             1 => Self {
-                dense_stride: 2,
-                far_stride: 16,
+                dense_stride: 4,
+                far_stride: 8,
                 margin: 1024,
                 base_ways: 2,
                 target_ways: 2,
@@ -129,8 +129,8 @@ impl Config {
                 suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
-                nice: 64,
-                all_lengths: 8,
+                nice: 16,
+                all_lengths: 2,
             },
             2 => Self {
                 dense_stride: 1,
