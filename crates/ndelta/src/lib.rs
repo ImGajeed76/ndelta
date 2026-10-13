@@ -9,6 +9,7 @@
 
 mod codec;
 mod encode;
+#[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
 mod model;
@@ -94,9 +95,41 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
     out
 }
 
-/// Encodes `new` as a delta against `base`.
+/// Encoder settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    level: u8,
+}
+
+impl Options {
+    /// Highest supported level.
+    pub const MAX_LEVEL: u8 = encode::MAX_LEVEL;
+
+    /// Effort from 1 (fastest) to [`Options::MAX_LEVEL`] (smallest deltas). Every level
+    /// produces the same format, so the decoder does not need to know it.
+    #[must_use]
+    pub const fn level(level: u8) -> Self {
+        Self { level }
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self::level(DEFAULT_LEVEL)
+    }
+}
+
+const DEFAULT_LEVEL: u8 = 3;
+
+/// Encodes `new` as a delta against `base` at the default level.
 #[must_use]
 pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
+    encode_with(base, new, Options::default())
+}
+
+/// Encodes `new` as a delta against `base` with the given options.
+#[must_use]
+pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
@@ -108,7 +141,8 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(16 + new.len() / 8);
     header(&mut out, base, new, MODE_CODED);
-    let coded = encode::encode_into(base, new, out);
+    let level = u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
+    let coded = encode::encode_into(base, new, out, encode::Config::level(level));
     match simple {
         Some(simple) if simple.len() <= coded.len() => simple,
         _ => coded,

@@ -230,6 +230,7 @@ impl Model {
     }
 
     /// Price split into (flags, distance, length) for research statistics.
+    #[cfg(feature = "research")]
     pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize) -> [u32; 3] {
         let (dist, length) = match copy {
             Src::Rep(0) => (0, self.len[0].price(len as u64 - 1)),

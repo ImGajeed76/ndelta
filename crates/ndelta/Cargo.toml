@@ -10,6 +10,13 @@ rust-version.workspace = true
 [dependencies]
 divsufsort = "2"
 
+[features]
+research = []
+
+[[example]]
+name = "stats"
+required-features = ["research"]
+
 [dev-dependencies]
 
 [lints]

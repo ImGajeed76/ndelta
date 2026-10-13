@@ -12,7 +12,7 @@ fn main() {
         }
     }
     let kb = |b: u64| b as f64 / 8.0 / 1024.0;
-    println!("delta bytes {bytes}");
+    println!("delta bytes {bytes}  dp positions {} candidates {} blocks {}", total[20], total[21], total[22]);
     println!("literals: {:.1} KiB over {} literal ops... (count n/a)", kb(total[0]), "");
     for (k, name) in ["rep0", "rep", "base", "target"].iter().enumerate() {
         let i = (k + 1) * 3 + 2;

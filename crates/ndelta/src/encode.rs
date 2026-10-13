@@ -5,6 +5,9 @@ const BASE_HASH_LEN: usize = 6;
 
 #[inline]
 fn read_u64(data: &[u8], at: usize) -> u64 {
+    if let Some(bytes) = data.get(at..at + 8) {
+        return u64::from_le_bytes(bytes.try_into().unwrap_or_default());
+    }
     let mut word = [0u8; 8];
     let end = (at + 8).min(data.len());
     word[..end - at].copy_from_slice(&data[at..end]);
@@ -70,23 +73,15 @@ impl<const LEN: usize> Index<LEN> {
         }
     }
 
-    fn build(data: &[u8], start: usize, end: usize, stride: usize, ways: usize) -> Self {
-        let mut index = Self::new(end.saturating_sub(start) / stride, ways);
-        if end >= start + LEN {
-            for pos in (start..=end - LEN).step_by(stride) {
-                index.insert(data, pos);
-            }
-        }
-        index
-    }
-
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn insert(&mut self, data: &[u8], pos: usize) {
         if pos + LEN <= data.len() {
             let h = hash(read_u64(data, pos), LEN, self.bits);
             let bucket = &mut self.slots[h * self.ways..(h + 1) * self.ways];
-            bucket.copy_within(0..self.ways - 1, 1);
+            for k in (1..bucket.len()).rev() {
+                bucket[k] = bucket[k - 1];
+            }
             bucket[0] = pos as u32 + 1;
         }
     }
@@ -103,9 +98,97 @@ impl<const LEN: usize> Index<LEN> {
 type BaseIndex = Index<BASE_HASH_LEN>;
 type TargetIndex = Index<{ MIN_TARGET_COPY + 1 }>;
 
-const NICE: usize = 128;
+/// Encoder effort settings derived from a compression level.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Config {
+    dense_stride: usize,
+    far_stride: usize,
+    margin: usize,
+    base_ways: usize,
+    target_ways: usize,
+    target_edge: usize,
+    suffix_array: bool,
+    sa_side: usize,
+    sa_steps: usize,
+    nice: usize,
+    all_lengths: usize,
+}
+
+pub(crate) const MAX_LEVEL: u8 = 5;
+
+impl Config {
+    pub(crate) fn level(level: u8) -> Self {
+        let mut c = match level.clamp(1, MAX_LEVEL) {
+            1 => Self {
+                dense_stride: 2,
+                far_stride: 16,
+                margin: 1024,
+                base_ways: 2,
+                target_ways: 2,
+                target_edge: 16,
+                suffix_array: false,
+                sa_side: 0,
+                sa_steps: 0,
+                nice: 64,
+                all_lengths: 8,
+            },
+            2 => Self {
+                dense_stride: 1,
+                far_stride: 8,
+                margin: 4096,
+                base_ways: 4,
+                target_ways: 4,
+                target_edge: 64,
+                suffix_array: false,
+                sa_side: 0,
+                sa_steps: 0,
+                nice: 128,
+                all_lengths: 16,
+            },
+            3 => Self {
+                dense_stride: 1,
+                far_stride: 1,
+                margin: 0,
+                base_ways: 4,
+                target_ways: 4,
+                target_edge: usize::MAX / 4,
+                suffix_array: false,
+                sa_side: 0,
+                sa_steps: 0,
+                nice: 128,
+                all_lengths: 24,
+            },
+            4 => Self {
+                suffix_array: true,
+                sa_side: 4,
+                sa_steps: 64,
+                ..Self::level(3)
+            },
+            _ => Self {
+                base_ways: 8,
+                sa_side: 8,
+                sa_steps: 128,
+                nice: 256,
+                ..Self::level(4)
+            },
+        };
+        let t = crate::tune::get;
+        c.dense_stride = t("BSTRIDE", c.dense_stride).max(1);
+        c.far_stride = t("FAR_STRIDE", c.far_stride).max(1);
+        c.margin = t("MARGIN", c.margin);
+        c.base_ways = t("BWAYS", c.base_ways).max(1);
+        c.target_ways = t("TWAYS", c.target_ways).max(1);
+        c.target_edge = t("TEDGE", c.target_edge);
+        c.suffix_array = t("SA", usize::from(c.suffix_array)) == 1;
+        c.sa_side = t("SA_SIDE", c.sa_side);
+        c.sa_steps = t("SA_STEPS", c.sa_steps);
+        c.nice = t("NICE", c.nice).max(8);
+        c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
+        c
+    }
+}
+
 const WINDOW: usize = 1 << 12;
-const ALL_LENGTHS: usize = 24;
 const INF: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -121,7 +204,6 @@ struct Node {
     from: u32,
     src: Option<Src>,
     len: u32,
-    st: State,
 }
 
 const EMPTY: Node = Node {
@@ -129,7 +211,6 @@ const EMPTY: Node = Node {
     from: 0,
     src: None,
     len: 0,
-    st: State::new(),
 };
 
 struct Parser<'a> {
@@ -141,13 +222,12 @@ struct Parser<'a> {
     base_index: BaseIndex,
     target_index: TargetIndex,
     nodes: Vec<Node>,
+    states: Vec<State>,
     cands: Vec<Cand>,
     path: Vec<(Option<Src>, usize)>,
     sa: Option<crate::sa::SaIndex>,
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
-    sa_side: usize,
-    sa_steps: usize,
-    use_hash: bool,
+    cfg: Config,
 }
 
 impl Parser<'_> {
@@ -164,9 +244,10 @@ impl Parser<'_> {
     }
 
     /// Collects copy candidates at `i`, longest per source.
+    #[inline(never)]
     fn candidates(&self, st: &State, i: usize, floor: usize, cands: &mut Vec<Cand>) {
         cands.clear();
-        let rest = &self.new[i..];
+        let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         for k in 0..REPS {
             let p = st.reps[k];
             if st.reps[..k].contains(&p) || p >= self.base.len() {
@@ -198,7 +279,7 @@ impl Parser<'_> {
         if let Some(sa) = &self.sa {
             let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
             found.clear();
-            sa.matches(i, MIN_TARGET_COPY, self.sa_side, self.sa_steps, &mut found);
+            sa.matches(i, MIN_TARGET_COPY, self.cfg.sa_side, self.cfg.sa_steps, &mut found);
             for &(p, len) in &found {
                 if p < self.base.len() {
                     if len.min(self.base.len() - p) >= MIN_BASE_COPY {
@@ -206,17 +287,17 @@ impl Parser<'_> {
                     }
                 } else {
                     let p = p - self.base.len();
-                    Self::push_cand(cands, Src::Target(i - p), len, 0);
+                    Self::push_cand(cands, Src::Target(i - p), len.min(rest.len()), 0);
                 }
             }
             *self.sa_buf.borrow_mut() = found;
         }
-        if self.use_hash && rest.len() >= BASE_HASH_LEN {
+        if rest.len() >= BASE_HASH_LEN {
             for p in self.base_index.bucket(self.new, i) {
                 base_cand(p, cands);
             }
         }
-        if self.use_hash && rest.len() > MIN_TARGET_COPY {
+        if rest.len() > MIN_TARGET_COPY {
             for p in self.target_index.bucket(self.new, i) {
                 if p >= i {
                     continue;
@@ -225,6 +306,18 @@ impl Parser<'_> {
                 if len >= MIN_TARGET_COPY {
                     Self::push_cand(cands, Src::Target(i - p), len, 0);
                 }
+            }
+        }
+    }
+
+    /// How much further a copy that already matched `done` bytes up to `at` keeps matching.
+    fn extend(&self, st: &State, src: Src, at: usize, done: usize) -> usize {
+        let rest = &self.new[at..];
+        match src {
+            Src::Target(dist) => match_len(&self.new[at - dist..], rest),
+            _ => {
+                let offset = st.base_offset(src).unwrap_or(usize::MAX) + done;
+                self.base.get(offset..).map_or(0, |b| match_len(b, rest))
             }
         }
     }
@@ -240,16 +333,13 @@ impl Parser<'_> {
     /// Finds the cheapest parse from `start` up to a point every path passes through,
     /// then encodes it. Returns the position reached.
     #[allow(clippy::cast_possible_truncation)]
+    #[inline(never)]
     fn optimal_block(&mut self, start: usize) -> usize {
         let n = self.new.len();
         let limit = WINDOW.min(n - start);
         self.nodes.clear();
-        self.nodes.resize(limit + 1, EMPTY);
-        self.nodes[0] = Node {
-            cost: 0,
-            st: self.st,
-            ..EMPTY
-        };
+        self.nodes.push(Node { cost: 0, ..EMPTY });
+        self.states.clear();
         let mut cands = std::mem::take(&mut self.cands);
         let mut furthest = 0;
         let mut end = limit;
@@ -261,34 +351,54 @@ impl Parser<'_> {
             }
             let node = self.nodes[j];
             let i = start + j;
+            self.states.push(self.st);
+            #[cfg(feature = "research")]
+            stats::add(20, 1 << crate::rc::PRICE_FRAC);
             if node.cost != INF {
                 self.target_index.insert(self.new, i);
-                let st = node.st;
+                if j > 0 {
+                    let mut st = self.states[node.from as usize];
+                    match node.src {
+                        Some(src) => st.apply(src, node.len as usize),
+                        None => st.push_literal(),
+                    }
+                    self.states[j] = st;
+                }
+                let st = self.states[j];
                 let lit = node.cost
                     + self.model.literal_price(&st, self.prev(i), self.new[i], self.base);
+                if self.nodes.len() < j + 2 {
+                    self.nodes.push(EMPTY);
+                }
                 if lit < self.nodes[j + 1].cost {
-                    let mut next = st;
-                    next.push_literal();
                     self.nodes[j + 1] = Node {
                         cost: lit,
                         from: j as u32,
                         src: None,
                         len: 1,
-                        st: next,
                     };
                 }
                 furthest = furthest.max(j + 1);
+                #[cfg(feature = "research")]
+                let tc = std::time::Instant::now();
                 self.candidates(&st, i, start, &mut cands);
+                #[cfg(feature = "research")]
+                stats::add(23, u32::try_from(tc.elapsed().as_nanos()).unwrap_or(0) << crate::rc::PRICE_FRAC);
                 cands.retain(|c| c.back == 0 || self.nodes[j - c.back].cost != INF);
-                if let Some(c) = cands.iter().filter(|c| c.len - c.back >= NICE).max_by_key(|c| c.len - c.back) {
+                if let Some(c) = cands.iter().filter(|c| c.len - c.back >= self.cfg.nice).max_by_key(|c| c.len - c.back) {
                     let c = *c;
                     self.path_to(j - c.back);
-                    let src = self.nodes[j - c.back].st.canonical(c.src);
-                    self.path.push((Some(src), c.len));
+                    let st = self.states[j - c.back];
+                    let src = st.canonical(c.src);
+                    let from = i - c.back;
+                    let len = c.len + self.extend(&st, src, from + c.len, c.len);
+                    self.path.push((Some(src), len));
                     self.cands = cands;
                     self.emit_path(start);
-                    return i - c.back + c.len;
+                    return from + len;
                 }
+                #[cfg(feature = "research")]
+                stats::add(21, u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC);
                 for &c in &cands {
                     let from = j - c.back;
                     let len = c.len.min(limit - from);
@@ -297,26 +407,27 @@ impl Parser<'_> {
                         continue;
                     }
                     let origin = self.nodes[from];
-                    let src = origin.st.canonical(c.src);
-                    let head = origin.cost + self.model.src_price(&origin.st, src);
+                    let origin_st = self.states[from];
+                    let src = origin_st.canonical(c.src);
+                    let head = origin.cost + self.model.src_price(&origin_st, src);
+                    if self.nodes.len() < from + len + 1 {
+                        self.nodes.resize(from + len + 1, EMPTY);
+                    }
                     let relax = |l: usize, nodes: &mut Vec<Node>| {
                         let cost = head + self.model.len_price(src, l);
                         if cost < nodes[from + l].cost {
-                            let mut next = origin.st;
-                            next.apply(src, l);
                             nodes[from + l] = Node {
                                 cost,
                                 from: from as u32,
                                 src: Some(src),
                                 len: l as u32,
-                                st: next,
                             };
                         }
                     };
-                    for l in lo.max(c.back + 1)..=len.min(ALL_LENGTHS) {
+                    for l in lo.max(c.back + 1)..=len.min(self.cfg.all_lengths) {
                         relax(l, &mut self.nodes);
                     }
-                    if len > ALL_LENGTHS {
+                    if len > self.cfg.all_lengths {
                         relax(len, &mut self.nodes);
                     }
                     furthest = furthest.max(from + len);
@@ -341,14 +452,19 @@ impl Parser<'_> {
         self.path.reverse();
     }
 
+    #[inline(never)]
     fn emit_path(&mut self, start: usize) {
         let mut i = start;
         for k in 0..self.path.len() {
             let (src, len) = self.path[k];
             match src {
                 None => {
+                    #[cfg(feature = "research")]
                     stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.base));
-                    if std::env::var_os("NDTRACE").is_some() { eprintln!("{i} lit {:?}", self.new[i] as char); }
+                    #[cfg(feature = "research")]
+                    if std::env::var_os("NDTRACE").is_some() {
+                        eprintln!("{i} lit {:?}", self.new[i] as char);
+                    }
                     let prev = self.prev(i);
                     self.model
                         .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], self.base);
@@ -365,18 +481,30 @@ impl Parser<'_> {
                         "bad copy at {i}: {src:?} len {len} reps {:?}",
                         self.st.reps
                     );
-                    let edge = crate::tune::get("TEDGE", usize::MAX / 4);
-                    for p in (i + 1..i + len).filter(|&p| p < i + edge || p + edge >= i + len) {
+                    let edge = self.cfg.target_edge;
+                    let head = (i + 1..i + len).take(edge);
+                    let tail = (i + 1).max((i + len).saturating_sub(edge)).max(i + 1 + edge)..i + len;
+                    for p in head.chain(tail) {
                         self.target_index.insert(self.new, p);
                     }
-                    let parts = self.model.copy_price_parts(&self.st, src, len);
-                    let kind = match src { Src::Rep(0) => 1, Src::Rep(_) => 2, Src::Base(_) => 3, Src::Target(_) => 4 };
-                    stats::add(kind * 3 + 2, parts[0]);
-                    stats::add(kind * 3 + 3, parts[1]);
-                    stats::add(kind * 3 + 4, parts[2]);
-                    stats::add(1, 1 << crate::rc::PRICE_FRAC);
-                    stats::add(16 + kind, 1 << crate::rc::PRICE_FRAC);
-                    if std::env::var_os("NDTRACE").is_some() { eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps); }
+                    #[cfg(feature = "research")]
+                    {
+                        let parts = self.model.copy_price_parts(&self.st, src, len);
+                        let kind = match src {
+                            Src::Rep(0) => 1,
+                            Src::Rep(_) => 2,
+                            Src::Base(_) => 3,
+                            Src::Target(_) => 4,
+                        };
+                        stats::add(kind * 3 + 2, parts[0]);
+                        stats::add(kind * 3 + 3, parts[1]);
+                        stats::add(kind * 3 + 4, parts[2]);
+                        stats::add(16 + kind, 1 << crate::rc::PRICE_FRAC);
+                    }
+                    #[cfg(feature = "research")]
+                    if std::env::var_os("NDTRACE").is_some() {
+                        eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
+                    }
                     self.model.encode_copy(&mut self.enc, &mut self.st, src, len);
                 }
             }
@@ -387,15 +515,40 @@ impl Parser<'_> {
     fn run(&mut self) {
         let mut i = 0;
         while i < self.new.len() {
+            #[cfg(feature = "research")]
+            stats::add(22, 1 << crate::rc::PRICE_FRAC);
             i = self.optimal_block(i);
+        }
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDTIME").is_some() {
+            let t = stats::take();
+            eprintln!("dp {} cands {} blocks {} cand_ns {}", t[20], t[21], t[22], t[23]);
         }
     }
 }
 
 /// Encodes `new` against `base`, appending the coded stream to `out`.
-pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>) -> Vec<u8> {
+pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) -> Vec<u8> {
+    #[cfg(feature = "research")]
+    let t0 = std::time::Instant::now();
     let start = out.len();
-    let base_index = BaseIndex::build(base, 0, base.len(), crate::tune::get("BSTRIDE", 1), crate::tune::get("BWAYS", 4));
+    let prefix = match_len(base, new);
+    let suffix = common_suffix(&base[prefix..], &new[prefix..]);
+    let lo = prefix.saturating_sub(cfg.margin);
+    let hi = (base.len() - suffix + cfg.margin).min(base.len()).max(lo);
+    let span = (hi - lo) / cfg.dense_stride + (base.len() - (hi - lo)) / cfg.far_stride;
+    let mut base_index = BaseIndex::new(span, cfg.base_ways);
+    if base.len() >= BASE_HASH_LEN {
+        let last = base.len() - BASE_HASH_LEN;
+        let mut pos = 0;
+        while pos <= last {
+            base_index.insert(base, pos);
+            pos += if pos >= lo && pos < hi { cfg.dense_stride } else { cfg.far_stride };
+        }
+    }
+    #[cfg(feature = "research")]
+    let t1 = std::time::Instant::now();
+    let target_span = if cfg.target_edge > new.len() { new.len() } else { new.len() / 4 };
     let mut parser = Parser {
         base,
         new,
@@ -403,20 +556,26 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>) -> Vec<u8> {
         st: State::new(),
         enc: Encoder::new(out),
         base_index,
-        target_index: TargetIndex::new(new.len(), crate::tune::get("TWAYS", 4)),
+        target_index: TargetIndex::new(target_span, cfg.target_ways),
         nodes: Vec::new(),
+        states: Vec::new(),
         cands: Vec::new(),
         path: Vec::new(),
-        sa: (crate::tune::get("SA", 1) == 1).then(|| crate::sa::SaIndex::build(base, new)).flatten(),
+        sa: cfg.suffix_array.then(|| crate::sa::SaIndex::build(base, new)).flatten(),
         sa_buf: std::cell::RefCell::new(Vec::new()),
-        sa_side: crate::tune::get("SA_SIDE", 4),
-        sa_steps: crate::tune::get("SA_STEPS", 64),
-        use_hash: crate::tune::get("HASH", 1) == 1,
+        cfg,
     };
+    #[cfg(feature = "research")]
+    let t2 = std::time::Instant::now();
     parser.run();
+    #[cfg(feature = "research")]
+    if std::env::var_os("NDTIME").is_some() {
+        eprintln!("index {:?} setup {:?} parse {:?}", t1 - t0, t2 - t1, t2.elapsed());
+    }
     parser.enc.finish(start)
 }
 
+#[cfg(feature = "research")]
 #[doc(hidden)]
 pub mod stats {
     use std::cell::RefCell;
