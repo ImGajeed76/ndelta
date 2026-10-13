@@ -17,7 +17,11 @@ pub(crate) struct SaIndex {
 
 impl SaIndex {
     /// Builds the index, or returns `None` if the input is too large for 32-bit positions.
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap
+    )]
     pub(crate) fn build(base: &[u8], new: &[u8]) -> Option<Self> {
         let n = base.len() + new.len();
         if n > MAX_INPUT {
@@ -60,7 +64,14 @@ impl SaIndex {
     /// Pushes `(concat_position, len)` for the closest earlier suffixes in both directions,
     /// up to `per_side` each, with lengths of at least `min_len`.
     #[allow(clippy::cast_sign_loss)]
-    pub(crate) fn matches(&self, i: usize, min_len: usize, per_side: usize, steps: usize, out: &mut Vec<(usize, usize)>) {
+    pub(crate) fn matches(
+        &self,
+        i: usize,
+        min_len: usize,
+        per_side: usize,
+        steps: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) {
         let here = self.base_len + i;
         let r = self.rank[i] as usize;
         let mut len = usize::MAX;

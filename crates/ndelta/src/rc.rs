@@ -18,12 +18,13 @@ const MAX_COUNT: u32 = 15;
 
 /// Adaptation rate by update count, in units of 1/65536: `1 / (count + 1.5)`, so a young
 /// probability tracks the running frequency, settling at 1/16.
+#[allow(clippy::cast_possible_truncation)]
 const RATES: [u32; 16] = {
     let mut table = [0u32; 16];
     let mut n = 0;
     while n < 16 {
-        let twice = if n * 2 + 3 > 32 { 32 } else { n * 2 + 3 };
-        table[n] = 2 * 65536 / twice as u32;
+        let twice: u32 = if n * 2 + 3 > 32 { 32 } else { n as u32 * 2 + 3 };
+        table[n] = 2 * 65536 / twice;
         n += 1;
     }
     table
@@ -81,7 +82,7 @@ const fn build_prices() -> [u32; PRICE_ENTRIES] {
 
 /// `-log2(num / den)` with `PRICE_FRAC` fractional bits; `den` must be a power of two.
 const fn neg_log2_fixed(num: u64, den: u64) -> u32 {
-    let exp = 63 - num.leading_zeros();
+    let exp = num.ilog2();
     let mut mantissa = (num as u128) << (32 - exp);
     let mut log = exp << PRICE_FRAC;
     let mut bit = PRICE_FRAC;
@@ -93,7 +94,7 @@ const fn neg_log2_fixed(num: u64, den: u64) -> u32 {
             log += 1 << bit;
         }
     }
-    ((63 - den.leading_zeros()) << PRICE_FRAC) - log
+    (den.ilog2() << PRICE_FRAC) - log
 }
 
 #[derive(Debug)]
@@ -317,12 +318,13 @@ mod tests {
         for _ in 0..200_000 {
             let r = next();
             if r % 3 == 0 {
-                let count = (r >> 8) as u32 % 41;
+                let count = u32::try_from((r >> 8) % 41).unwrap_or(0);
                 let value = next() & ((1u64 << count) - 1);
                 ops.push((true, count, value));
             } else {
                 let skewed = (r >> 30) % 64 != 0;
-                ops.push((false, (r >> 8) as u32 % 4, u64::from(!skewed && (r >> 20) & 1 == 1)));
+                let lane = u32::try_from((r >> 8) % 4).unwrap_or(0);
+                ops.push((false, lane, u64::from(!skewed && (r >> 20) & 1 == 1)));
             }
         }
         let mut probs = [0; 4];
@@ -349,7 +351,7 @@ mod tests {
     #[test]
     fn tiny_streams_are_tiny() {
         let enc = Encoder::new(Vec::new());
-        assert!(enc.finish(0).is_empty());
+        assert_eq!(enc.finish(0), Vec::<u8>::new());
         let mut enc = Encoder::new(Vec::new());
         let mut p = 0;
         enc.bit(&mut p, false);

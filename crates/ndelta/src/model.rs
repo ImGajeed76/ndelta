@@ -65,7 +65,7 @@ pub(crate) struct NumCoder {
 #[inline]
 fn split(value: u64) -> (usize, u32, u64) {
     let n = value + 1;
-    let slot = 63 - n.leading_zeros();
+    let slot = n.ilog2();
     (slot as usize, slot, n ^ (1 << slot))
 }
 
@@ -189,18 +189,20 @@ impl LitCoder {
     pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone) {
         let mut lanes = [[0u32; 256]; 4];
         for chunk in chunks.clone() {
-            let mut quads = chunk.chunks_exact(4);
-            for q in &mut quads {
+            let (quads, rest) = chunk.as_chunks::<4>();
+            for q in quads {
                 lanes[0][usize::from(q[0])] += 1;
                 lanes[1][usize::from(q[1])] += 1;
                 lanes[2][usize::from(q[2])] += 1;
                 lanes[3][usize::from(q[3])] += 1;
             }
-            for &b in quads.remainder() {
+            for &b in rest {
                 lanes[0][usize::from(b)] += 1;
             }
         }
-        let o0: [u64; 256] = std::array::from_fn(|b| u64::from(lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b]));
+        let o0: [u64; 256] = std::array::from_fn(|b| {
+            u64::from(lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b])
+        });
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
         let mut budget = O1_SAMPLE;
         for c in chunks {
@@ -258,7 +260,11 @@ impl LitCoder {
     }
 
     /// Seed probability of tree node `node` (1..256) under cumulative weights `sums`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
     fn node_seed(sums: &[u64; 257], node: usize) -> Prob {
         let depth = usize::BITS - 1 - node.leading_zeros();
         let span = 256 >> depth;
@@ -362,7 +368,11 @@ impl LitCoder {
                 }
                 None => node,
             };
-            let mut prob = if slot == 0 { 0 } else { self.probs[(slot - 1) * LIT_TABLE + index] };
+            let mut prob = if slot == 0 {
+                0
+            } else {
+                self.probs[(slot - 1) * LIT_TABLE + index]
+            };
             if prob == 0 && index < 0x100 {
                 let sums = match slot {
                     0 => fresh.get_or_insert_with(|| self.cumulative_for(ctx)),

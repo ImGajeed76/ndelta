@@ -5,9 +5,9 @@
 //! jumps back to recently used cursors come next, and fresh base offsets are coded
 //! as a signed distance from the cursor rather than as absolute positions.
 
+use crate::Error;
 use crate::model::{BitTree, LitCoder, NumCoder};
 use crate::rc::{Decoder, Encoder, Prob, price};
-use crate::Error;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
@@ -48,7 +48,7 @@ const STATES: usize = CLASSES * CLASSES;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
-    state: usize,
+    context: usize,
     pub(crate) reps: [usize; REPS],
     target_dist: usize,
     run: usize,
@@ -57,7 +57,7 @@ pub(crate) struct State {
 impl State {
     pub(crate) const fn new() -> Self {
         Self {
-            state: 0,
+            context: 0,
             reps: [0; REPS],
             target_dist: 0,
             run: 0,
@@ -68,7 +68,7 @@ impl State {
         if class != Class::Lit {
             self.run = 0;
         }
-        self.state = (self.state % CLASSES) * CLASSES + class as usize;
+        self.context = (self.context % CLASSES) * CLASSES + class as usize;
     }
 
     /// Whether a copy is long or close enough to become the new alignment cursor.
@@ -93,7 +93,7 @@ impl State {
     }
 
     fn last(&self) -> usize {
-        self.state % CLASSES
+        self.context % CLASSES
     }
 
     /// The byte a literal right after a copy is predicted to resemble: the one the copy
@@ -115,7 +115,13 @@ impl State {
     pub(crate) fn canonical(&self, src: Src) -> Src {
         match src {
             Src::Base(offset) => self.reps.iter().position(|&r| r == offset).map_or_else(
-                || if self.diagonal() == Some(offset) { Src::Rep(DIAGONAL) } else { src },
+                || {
+                    if self.diagonal() == Some(offset) {
+                        Src::Rep(DIAGONAL)
+                    } else {
+                        src
+                    }
+                },
                 Src::Rep,
             ),
             _ => src,
@@ -206,7 +212,12 @@ impl OpProbs {
 
     /// Calls `f` on every probability, in a fixed order.
     fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
-        for table in [&mut self.is_copy, &mut self.is_rep0, &mut self.is_rep, &mut self.is_target] {
+        for table in [
+            &mut self.is_copy,
+            &mut self.is_rep0,
+            &mut self.is_rep,
+            &mut self.is_target,
+        ] {
             table.iter_mut().for_each(&mut *f);
         }
         for tree in &mut self.rep_index {
@@ -276,8 +287,15 @@ impl Model {
         self.p.visit(f);
     }
 
-    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, ctx: u8, byte: u8, matched: Option<u8>) {
-        enc.bit(&mut self.p.is_copy[st.state], false);
+    pub(crate) fn encode_literal(
+        &mut self,
+        enc: &mut Encoder,
+        st: &mut State,
+        ctx: u8,
+        byte: u8,
+        matched: Option<u8>,
+    ) {
+        enc.bit(&mut self.p.is_copy[st.context], false);
         self.lit.encode(enc, ctx, byte, matched);
         st.push_literal();
     }
@@ -289,15 +307,15 @@ impl Model {
 
     #[cfg(feature = "research")]
     pub(crate) fn literal_flag_price(&self, st: &State) -> u32 {
-        price(self.p.is_copy[st.state], false)
+        price(self.p.is_copy[st.context], false)
     }
 
     pub(crate) fn literal_price(&self, st: &State, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {
-        price(self.p.is_copy[st.state], false) + self.lit.price(ctx, byte, matched)
+        price(self.p.is_copy[st.context], false) + self.lit.price(ctx, byte, matched)
     }
 
     pub(crate) fn encode_copy(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
-        enc.bit(&mut self.p.is_copy[st.state], true);
+        enc.bit(&mut self.p.is_copy[st.context], true);
         self.encode_copy_body(enc, st, copy, len);
     }
 
@@ -318,8 +336,14 @@ impl Model {
     }
 
     /// Codes a copy without the decision that it is one.
-    pub(crate) fn encode_copy_body(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
-        let s = st.state;
+    pub(crate) fn encode_copy_body(
+        &mut self,
+        enc: &mut Encoder,
+        st: &mut State,
+        copy: Src,
+        len: usize,
+    ) {
+        let s = st.context;
         let last = st.last();
         match copy {
             Src::Rep(0) => {
@@ -338,8 +362,15 @@ impl Model {
                 enc.bit(&mut self.p.is_target[s], false);
                 let cursor = st.reps[0];
                 let back = offset < cursor;
-                enc.bit(&mut self.p.sign[usize::from(last == Class::Lit as usize)], back);
-                let dist = if back { cursor - offset } else { offset - cursor };
+                enc.bit(
+                    &mut self.p.sign[usize::from(last == Class::Lit as usize)],
+                    back,
+                );
+                let dist = if back {
+                    cursor - offset
+                } else {
+                    offset - cursor
+                };
                 self.p.base_dist.encode(enc, dist as u64 - 1);
                 self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
             }
@@ -366,27 +397,36 @@ impl Model {
     pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize) -> [u32; 3] {
         let (dist, length) = match copy {
             Src::Rep(0) => (0, self.p.len[0].price(len as u64 - 1)),
-            Src::Rep(i) => (self.p.rep_index[st.last()].price(i - 1), self.p.len[1].price(len as u64 - 1)),
+            Src::Rep(i) => (
+                self.p.rep_index[st.last()].price(i - 1),
+                self.p.len[1].price(len as u64 - 1),
+            ),
             Src::Base(offset) => {
                 let d = offset.abs_diff(st.reps[0]);
                 (
-                    price(self.p.sign[usize::from(st.last() == Class::Lit as usize)], offset < st.reps[0])
-                        + self.p.base_dist.price(d as u64 - 1),
+                    price(
+                        self.p.sign[usize::from(st.last() == Class::Lit as usize)],
+                        offset < st.reps[0],
+                    ) + self.p.base_dist.price(d as u64 - 1),
                     self.p.len[2].price((len - MIN_BASE_COPY) as u64),
                 )
             }
-            Src::Target(d) => (self.p.target_dist.price(d as u64 - 1), self.p.len[3].price((len - MIN_TARGET_COPY) as u64)),
+            Src::Target(d) => (
+                self.p.target_dist.price(d as u64 - 1),
+                self.p.len[3].price((len - MIN_TARGET_COPY) as u64),
+            ),
         };
         [self.copy_price(st, copy, len) - dist - length, dist, length]
     }
 
+    #[cfg(feature = "research")]
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
         self.src_price(st, copy) + self.len_price(copy, len)
     }
 
     /// Price of announcing a copy and its source, without the length.
     pub(crate) fn src_price(&self, st: &State, copy: Src) -> u32 {
-        let s = st.state;
+        let s = st.context;
         let last = st.last();
         let mut total = price(self.p.is_copy[s], true);
         match copy {
@@ -401,7 +441,11 @@ impl Model {
             Src::Base(offset) => {
                 let cursor = st.reps[0];
                 let back = offset < cursor;
-                let dist = if back { cursor - offset } else { offset - cursor };
+                let dist = if back {
+                    cursor - offset
+                } else {
+                    offset - cursor
+                };
                 total += price(self.p.is_rep0[s], false)
                     + price(self.p.is_rep[s], false)
                     + price(self.p.is_target[s], false)
@@ -417,7 +461,8 @@ impl Model {
                     } else if dist == st.target_dist {
                         price(self.p.is_target_rep[s], true)
                     } else {
-                        price(self.p.is_target_rep[s], false) + self.p.target_dist.price(dist as u64 - 1)
+                        price(self.p.is_target_rep[s], false)
+                            + self.p.target_dist.price(dist as u64 - 1)
                     };
             }
         }
@@ -456,7 +501,11 @@ const SAMPLE_CHUNKS: usize = 4;
 /// Up to `SAMPLE_CHUNKS` evenly spaced chunks of the base, enough to estimate byte statistics.
 fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
     let whole = base.len() <= SAMPLE_CHUNK * SAMPLE_CHUNKS;
-    let step = if whole { base.len().max(1) } else { base.len() / SAMPLE_CHUNKS };
+    let step = if whole {
+        base.len().max(1)
+    } else {
+        base.len() / SAMPLE_CHUNKS
+    };
     let len = if whole { base.len() } else { SAMPLE_CHUNK };
     base.chunks(step).map(move |c| &c[..len.min(c.len())])
 }
@@ -468,7 +517,11 @@ pub(crate) fn lit_context(data: &[u8], i: usize) -> u8 {
 }
 
 fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
-    new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16))
+    new_len.min(
+        base.len()
+            .saturating_add(stream.len() << 6)
+            .saturating_add(1 << 16),
+    )
 }
 
 /// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
@@ -480,7 +533,7 @@ fn decode_copy(
     out: &mut Vec<u8>,
     new_len: usize,
 ) -> Result<(), Error> {
-    let s = st.state;
+    let s = st.context;
     let last = st.last();
     let remaining = (new_len - out.len()) as u64;
     let p = &mut model.p;
@@ -555,7 +608,7 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
         if dec.overrun() {
             return Err(Error::Truncated);
         }
-        if dec.bit(&mut model.p.is_copy[st.state]) {
+        if dec.bit(&mut model.p.is_copy[st.context]) {
             decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
         } else {
             model.seed_literals(base);

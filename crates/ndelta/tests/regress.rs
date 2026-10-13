@@ -3,7 +3,12 @@
 fn check(base: &[u8], new: &[u8]) {
     let delta = ndelta::encode(base, new);
     let back = ndelta::decode(base, &delta).unwrap();
-    assert!(back == new, "roundtrip failed: base {} new {}", base.len(), new.len());
+    assert!(
+        back == new,
+        "roundtrip failed: base {} new {}",
+        base.len(),
+        new.len()
+    );
 }
 
 #[test]

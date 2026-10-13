@@ -1,4 +1,4 @@
-#![allow(clippy::print_stdout, clippy::unwrap_used)]
+#![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {
     let list = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
@@ -12,7 +12,10 @@ fn main() {
             (base, delta)
         })
         .collect();
-    let bytes: usize = cases.iter().map(|(b, d)| ndelta::decode(b, d).unwrap().len()).sum();
+    let bytes: usize = cases
+        .iter()
+        .map(|(b, d)| ndelta::decode(b, d).unwrap().len())
+        .sum();
     let t = std::time::Instant::now();
     for _ in 0..rounds {
         for (base, delta) in &cases {
@@ -20,5 +23,9 @@ fn main() {
         }
     }
     let dec = t.elapsed() / rounds;
-    println!("dec {dec:?} ({:.0} MB/s, {:.2} us/file)", bytes as f64 / dec.as_secs_f64() / 1e6, dec.as_secs_f64() * 1e6 / cases.len() as f64);
+    println!(
+        "dec {dec:?} ({:.0} MB/s, {:.2} us/file)",
+        bytes as f64 / dec.as_secs_f64() / 1e6,
+        dec.as_secs_f64() * 1e6 / cases.len() as f64
+    );
 }

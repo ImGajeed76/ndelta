@@ -113,7 +113,7 @@ fn encode_block(data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&x.to_le_bytes());
     }
     out.extend(emitted.iter().rev());
-    if out.len() - start >= data.len() + 1 {
+    if out.len() - start > data.len() {
         out.truncate(start);
         out.push(MODE_STORED);
         out.extend_from_slice(data);
@@ -261,26 +261,36 @@ mod tests {
         let mut state = 1u64;
         let noise: Vec<u8> = (0..300_000)
             .map(|_| {
-                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
                 (state >> 56) as u8
             })
             .collect();
         assert!(roundtrip(&noise) <= noise.len() + 4);
-        let text: Vec<u8> = (0..400_000u32).map(|i| b"the quick brown fox "[(i * 7 % 20) as usize]).collect();
+        let text: Vec<u8> = (0..400_000u32)
+            .map(|i| b"the quick brown fox "[(i * 7 % 20) as usize])
+            .collect();
         assert!(roundtrip(&text) < text.len() / 2);
-        let skewed: Vec<u8> = (0..50_000u32).map(|i| if i % 97 == 0 { (i % 251) as u8 } else { b' ' }).collect();
+        let skewed: Vec<u8> = (0..50_000u32)
+            .map(|i| if i % 97 == 0 { (i % 251) as u8 } else { b' ' })
+            .collect();
         roundtrip(&skewed);
     }
 
     #[test]
     fn corrupt_input_is_an_error() {
-        let text: Vec<u8> = (0..5000u32).map(|i| b"hello world"[(i % 11) as usize]).collect();
+        let text: Vec<u8> = (0..5000u32)
+            .map(|i| b"hello world"[(i % 11) as usize])
+            .collect();
         let mut out = Vec::new();
         encode(&text, &mut out);
         let mut state = 9u64;
         for _ in 0..3000 {
             let mut bad = out.clone();
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             let i = (state >> 33) as usize % bad.len();
             bad[i] ^= 1 << (state % 8);
             let mut pos = 0;

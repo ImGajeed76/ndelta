@@ -141,14 +141,21 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
-    let simple = (inserted <= SPLICE_MAX && tune::get("NOSPLICE", 0) == 0).then(|| splice(base, new, prefix, suffix));
+    let simple = (inserted <= SPLICE_MAX && tune::get("NOSPLICE", 0) == 0)
+        .then(|| splice(base, new, prefix, suffix));
     if let Some(simple) = &simple
         && inserted <= SPLICE_ALWAYS
     {
         return simple.clone();
     }
-    let level = u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
-    let (mut coded, separated) = encode::encode_into(base, new, Vec::with_capacity(16 + new.len() / 8), encode::Config::level(level));
+    let level =
+        u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
+    let (mut coded, separated) = encode::encode_into(
+        base,
+        new,
+        Vec::with_capacity(16 + new.len() / 8),
+        encode::Config::level(level),
+    );
     let mut head = Vec::with_capacity(10);
     header_with(&mut head, base, new, MODE_CODED, u64::from(separated));
     coded.splice(0..0, head);
@@ -156,7 +163,11 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         Some(simple) if simple.len() <= coded.len() => simple,
         _ if coded.len() > inserted + STORED_MARGIN => {
             let stored = splice(base, new, prefix, suffix);
-            if stored.len() < coded.len() { stored } else { coded }
+            if stored.len() < coded.len() {
+                stored
+            } else {
+                coded
+            }
         }
         _ => coded,
     }
@@ -169,7 +180,11 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// Returns an error if the delta is malformed or does not belong to `base`.
 pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
     let (head, mut used) = read_varint(delta)?;
-    let mode = if head & 1 == MODE_CODED { MODE_CODED } else { head & 3 };
+    let mode = if head & 1 == MODE_CODED {
+        MODE_CODED
+    } else {
+        head & 3
+    };
     let separated = mode == MODE_CODED && head & 2 != 0;
     let zigzag = head >> 2;
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);

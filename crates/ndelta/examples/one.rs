@@ -10,6 +10,11 @@ fn main() {
     let t = std::time::Instant::now();
     let back = ndelta::decode(&base, &delta).unwrap();
     let d = t.elapsed();
-    assert!(back == new);
-    println!("base {} new {} delta {} enc {e:?} dec {d:?}", base.len(), new.len(), delta.len());
+    assert!(back == new, "roundtrip failed");
+    println!(
+        "base {} new {} delta {} enc {e:?} dec {d:?}",
+        base.len(),
+        new.len(),
+        delta.len()
+    );
 }

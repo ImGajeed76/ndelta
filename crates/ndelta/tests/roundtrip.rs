@@ -17,8 +17,9 @@ impl Rng {
 }
 
 const WORDS: &[&str] = &[
-    "fn", "let", "mut", "self", "value", "return", "match", "Some", "None", " ", "  ", "\n", "{", "}",
-    "(", ")", ";", "impl", "struct", "pub", "the", "a", "of", "delta", "base", "=", "->", "0", "42",
+    "fn", "let", "mut", "self", "value", "return", "match", "Some", "None", " ", "  ", "\n", "{",
+    "}", "(", ")", ";", "impl", "struct", "pub", "the", "a", "of", "delta", "base", "=", "->", "0",
+    "42",
 ];
 
 fn text(rng: &mut Rng, len: usize) -> Vec<u8> {
@@ -80,7 +81,12 @@ fn mutate(rng: &mut Rng, base: &[u8], edits: usize) -> Vec<u8> {
 fn check(base: &[u8], new: &[u8]) {
     let delta = ndelta::encode(base, new);
     let back = ndelta::decode(base, &delta).unwrap();
-    assert!(back == new, "roundtrip failed: base {} new {}", base.len(), new.len());
+    assert!(
+        back == new,
+        "roundtrip failed: base {} new {}",
+        base.len(),
+        new.len()
+    );
 }
 
 #[test]
@@ -174,7 +180,11 @@ fn literal_heavy_substitutions() {
     let mut rng = Rng(31);
     for round in 0..20 {
         let len = 20_000 + rng.below(80_000);
-        let base = if round % 2 == 0 { bytes(&mut rng, len) } else { text(&mut rng, len) };
+        let base = if round % 2 == 0 {
+            bytes(&mut rng, len)
+        } else {
+            text(&mut rng, len)
+        };
         let mut new = base.clone();
         let edits = 50 + rng.below(400);
         for _ in 0..edits {

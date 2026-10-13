@@ -10,5 +10,8 @@ fn main() {
     for _ in 0..n {
         size = std::hint::black_box(ndelta::encode(&base, &new)).len();
     }
-    println!("delta {size} enc {:?}/iter", t.elapsed() / u32::try_from(n).unwrap());
+    println!(
+        "delta {size} enc {:?}/iter",
+        t.elapsed() / u32::try_from(n).unwrap()
+    );
 }

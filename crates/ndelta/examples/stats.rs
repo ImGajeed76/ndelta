@@ -15,7 +15,10 @@ fn main() {
         std::fs::write(path, ndelta::stats::take_literals()).unwrap();
     }
     let kb = |b: u64| b as f64 / 8.0 / 1024.0;
-    println!("delta bytes {bytes}  dp positions {} candidates {} blocks {}", total[20], total[21], total[22]);
+    println!(
+        "delta bytes {bytes}  dp positions {} candidates {} blocks {}",
+        total[20], total[21], total[22]
+    );
     println!(
         "literals: {:.1} KiB over {} bytes = {:.2} bits/byte (flag {:.2} bits/byte, {} after a copy)",
         kb(total[0]),

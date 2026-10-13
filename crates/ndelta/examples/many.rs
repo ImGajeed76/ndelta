@@ -1,13 +1,24 @@
-#![allow(clippy::print_stdout, clippy::unwrap_used)]
+#![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {
     let list = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let pairs: Vec<(Vec<u8>, Vec<u8>)> = list
         .lines()
-        .map(|p| (std::fs::read(format!("{p}.base")).unwrap(), std::fs::read(format!("{p}.new")).unwrap()))
+        .map(|p| {
+            (
+                std::fs::read(format!("{p}.base")).unwrap(),
+                std::fs::read(format!("{p}.new")).unwrap(),
+            )
+        })
         .collect();
-    let rounds: u32 = std::env::var("ROUNDS").ok().map_or(1, |r| r.parse().unwrap());
-    let enc_rounds = if std::env::var_os("DEC_ONLY").is_some() { 1 } else { rounds };
+    let rounds: u32 = std::env::var("ROUNDS")
+        .ok()
+        .map_or(1, |r| r.parse().unwrap());
+    let enc_rounds = if std::env::var_os("DEC_ONLY").is_some() {
+        1
+    } else {
+        rounds
+    };
     let t = std::time::Instant::now();
     let mut total = 0;
     for _ in 0..enc_rounds {
@@ -26,7 +37,10 @@ fn main() {
     }
     let dec = t.elapsed() / rounds;
     for ((base, new), delta) in pairs.iter().zip(&deltas) {
-        assert!(ndelta::decode(base, delta).unwrap() == *new, "roundtrip failed");
+        assert!(
+            ndelta::decode(base, delta).unwrap() == *new,
+            "roundtrip failed"
+        );
     }
     if std::env::var_os("SLOWEST").is_some() {
         let mut times: Vec<(std::time::Duration, usize, usize, &str)> = pairs
