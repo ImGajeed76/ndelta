@@ -332,19 +332,18 @@ impl LitCoder {
     pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, ctx: u8, matched: Option<u8>) -> u8 {
         let t = self.table_index(ctx);
         let mut node = 1usize;
-        let mut matching = matched.map(usize::from);
-        for i in (0..8).rev() {
-            let index = match matching {
-                Some(m) => 0x100 + (((m >> i) & 1) << 8) + node,
-                None => node,
-            };
-            let bit = usize::from(dec.bit(self.prob(t, index)));
-            if let Some(m) = matching
-                && (m >> i) & 1 != bit
-            {
-                matching = None;
+        if let Some(m) = matched.map(usize::from) {
+            for i in (0..8).rev() {
+                let mb = (m >> i) & 1;
+                let bit = usize::from(dec.bit(self.prob(t, 0x100 + (mb << 8) + node)));
+                node = (node << 1) | bit;
+                if bit != mb {
+                    break;
+                }
             }
-            node = (node << 1) | bit;
+        }
+        while node < 0x100 {
+            node = (node << 1) | usize::from(dec.bit(self.prob(t, node)));
         }
         node as u8
     }
