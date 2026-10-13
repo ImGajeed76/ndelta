@@ -338,3 +338,25 @@ fn deltas_carry_a_format_version() {
     .unwrap();
     assert_eq!(streamed[0], 0x42);
 }
+
+#[test]
+fn small_edits_in_large_bases_find_distant_copies() {
+    let mut rng = Rng(0x5eed_1a2e);
+    // Random bytes, so only the moved block itself can match it.
+    let base = bytes(&mut rng, 300_000);
+    // A one-word change: the region around the edit is enough.
+    let mut small = base.clone();
+    small[150_000..150_004].copy_from_slice(b"WORD");
+    // A block copied from far away into the middle: needs the whole base indexed.
+    let mut moved = base[..150_000].to_vec();
+    moved.extend_from_slice(&base[10_000..14_000]);
+    moved.extend_from_slice(&base[150_000..]);
+    for level in 1..=6 {
+        for new in [&small, &moved] {
+            let delta = ndelta::encode_with(&base, new, ndelta::Options::level(level));
+            assert_eq!(&ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        }
+        let moved_delta = ndelta::encode_with(&base, &moved, ndelta::Options::level(level));
+        assert!(moved_delta.len() < 200, "level {level}: {} bytes", moved_delta.len());
+    }
+}
