@@ -47,11 +47,12 @@ fn update(prob: &mut Prob, bit: bool) {
     let count = u32::from(*prob) >> PROB_BITS;
     let rate = RATES[count as usize];
     let p = get(*prob);
-    let p = if bit {
-        p - ((p * rate) >> 16)
-    } else {
-        p + (((PROB_ONE - p) * rate) >> 16)
-    };
+    // Both outcomes are computed and one is selected by mask: data bits are often
+    // unpredictable, and a mispredicted branch costs more than the extra arithmetic.
+    let down = p - ((p * rate) >> 16);
+    let up = p + (((PROB_ONE - p) * rate) >> 16);
+    let mask = u32::from(bit).wrapping_neg();
+    let p = (down & mask) | (up & !mask);
     *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }
 
@@ -233,12 +234,9 @@ impl<'a> Decoder<'a> {
     pub(crate) fn bit(&mut self, prob: &mut Prob) -> bool {
         let bound = (self.range >> PROB_BITS) * get(*prob);
         let bit = self.code >= bound;
-        if bit {
-            self.code -= bound;
-            self.range -= bound;
-        } else {
-            self.range = bound;
-        }
+        let mask = u32::from(bit).wrapping_neg();
+        self.code -= bound & mask;
+        self.range = ((self.range - bound) & mask) | (bound & !mask);
         update(prob, bit);
         while self.range < TOP {
             self.range <<= 8;
