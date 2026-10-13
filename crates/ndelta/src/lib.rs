@@ -38,7 +38,8 @@ pub enum Error {
     Corrupt,
     /// The delta would produce more output than the caller allowed.
     TooLarge,
-    /// The delta was written in a format version this library does not know.
+    /// The delta starts with a version byte this library does not know: a newer format
+    /// version, or not an ndelta delta at all.
     UnsupportedVersion,
 }
 
@@ -48,23 +49,22 @@ impl fmt::Display for Error {
             Self::Truncated => "delta is truncated",
             Self::Corrupt => "delta is corrupt or does not match the base",
             Self::TooLarge => "delta output exceeds the allowed size",
-            Self::UnsupportedVersion => "delta format version is not supported",
+            Self::UnsupportedVersion => {
+                "delta has an unknown format version (or is not an ndelta delta)"
+            }
         })
     }
 }
 
 impl std::error::Error for Error {}
 
-/// First byte of every delta: the magic nibble `0xD` and the format version in the low nibble.
-const MAGIC: u8 = 0xD0;
-pub(crate) const VERSION_BYTE: u8 = MAGIC | 1;
+/// First byte of every delta: the format version. Each version gets its own byte, never
+/// reused; version 1 is 42.
+pub(crate) const VERSION_BYTE: u8 = 0x42;
 
 /// The delta after its version byte.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
     let (&first, rest) = delta.split_first().ok_or(Error::Truncated)?;
-    if first & 0xF0 != MAGIC {
-        return Err(Error::Corrupt);
-    }
     if first != VERSION_BYTE {
         return Err(Error::UnsupportedVersion);
     }

@@ -6,10 +6,13 @@ high bit = more follows).
 
 ## Version byte
 
-Every delta starts with one byte: the magic nibble `0xD` in the high half and the format
-version in the low half. This document describes version 1, so the byte is `0xD1`. Decoders
-reject other magic values as not an ndelta delta and other versions as unsupported. Streams
-carry the same byte first.
+Every delta starts with one byte that names the format version. Each version gets its own
+byte, chosen when the version is made and never reused; decoders refuse bytes they do not
+know (a newer version, or not an ndelta delta). Streams carry the same byte first.
+
+| version | byte |
+|---|---|
+| 1 (this document) | `0x42` (42) |
 
 ## Header
 

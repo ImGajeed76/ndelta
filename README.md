@@ -115,8 +115,8 @@ region, so a delta never grows past the input by more than a few bytes.
 
 ## Format
 
-Every delta starts with a version byte (`0xD1`: magic nibble `0xD`, format version 1), so a
-decoder can recognise ndelta deltas and refuse versions it does not know. Then a varint header
+Every delta starts with a version byte, so a decoder can refuse versions it does not know.
+Each version gets its own byte, never reused; version 1 is `0x42`. Then a varint header
 holds the size difference and the mode:
 
 - **coded**, with literals either inline or as a separate rANS block stream;
