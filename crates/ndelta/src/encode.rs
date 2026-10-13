@@ -125,6 +125,9 @@ pub(crate) struct Config {
     base_ways: usize,
     target_ways: usize,
     target_edge: usize,
+    /// Like `target_edge`, for copies taken from the base, whose content the base index
+    /// already finds.
+    base_copy_edge: usize,
     suffix_array: bool,
     sa_side: usize,
     sa_steps: usize,
@@ -152,6 +155,7 @@ impl Config {
                 base_ways: 2,
                 target_ways: 2,
                 target_edge: 16,
+                base_copy_edge: 16,
                 suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
@@ -168,6 +172,7 @@ impl Config {
                 base_ways: 4,
                 target_ways: 4,
                 target_edge: 64,
+                base_copy_edge: 64,
                 suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
@@ -184,6 +189,7 @@ impl Config {
                 base_ways: 4,
                 target_ways: 4,
                 target_edge: usize::MAX / 4,
+                base_copy_edge: 256,
                 suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
@@ -195,6 +201,7 @@ impl Config {
             },
             4 => Self {
                 suffix_array: true,
+                base_copy_edge: usize::MAX / 4,
                 sa_side: 4,
                 sa_steps: 64,
                 skip_after: 1024,
@@ -215,6 +222,7 @@ impl Config {
         c.base_ways = t("BWAYS", c.base_ways).max(1);
         c.target_ways = t("TWAYS", c.target_ways).max(1);
         c.target_edge = t("TEDGE", c.target_edge);
+        c.base_copy_edge = t("BASE_EDGE", c.base_copy_edge);
         c.suffix_array = t("SA", usize::from(c.suffix_array)) == 1;
         c.sa_side = t("SA_SIDE", c.sa_side);
         c.sa_steps = t("SA_STEPS", c.sa_steps);
@@ -598,7 +606,11 @@ impl Parser<'_> {
                         "bad copy at {i}: {src:?} len {len} reps {:?}",
                         self.st.reps
                     );
-                    let edge = self.cfg.target_edge;
+                    let edge = if matches!(src, Src::Target(_)) {
+                        self.cfg.target_edge
+                    } else {
+                        self.cfg.base_copy_edge
+                    };
                     let head = (i + 1..i + len).take(edge);
                     let tail = (i + 1)
                         .max((i + len).saturating_sub(edge))
