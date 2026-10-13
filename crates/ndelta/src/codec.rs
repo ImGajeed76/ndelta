@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 const PRIOR_COUNT: u16 = 2;
 
 pub(crate) const REPS: usize = 4;
+/// Whether a target copy may repeat the previous target distance with a single flag.
+const TARGET_REP: bool = true;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
 /// the last copy replaced base bytes one for one: the cheap way back after a substitution.
 pub(crate) const DIAGONAL: usize = REPS;
@@ -176,6 +178,7 @@ struct OpProbs {
     is_rep0: [Prob; STATES],
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
+    is_target_rep: [Prob; STATES],
     rep_index: [BitTree<4>; CLASSES],
     sign: [Prob; 2],
     base_dist: NumCoder,
@@ -191,6 +194,7 @@ impl OpProbs {
             is_rep0: [0; STATES],
             is_rep: [0; STATES],
             is_target: [0; STATES],
+            is_target_rep: [0; STATES],
             rep_index: std::array::from_fn(|_| BitTree::new()),
             sign: [0; 2],
             base_dist: NumCoder::new(),
@@ -214,6 +218,7 @@ impl OpProbs {
         for coder in self.len.iter_mut().chain(&mut self.lit_run) {
             coder.visit(f);
         }
+        self.is_target_rep.iter_mut().for_each(&mut *f);
     }
 
     /// The probabilities the trained priors start from.
@@ -342,7 +347,13 @@ impl Model {
                 enc.bit(&mut self.p.is_rep0[s], false);
                 enc.bit(&mut self.p.is_rep[s], false);
                 enc.bit(&mut self.p.is_target[s], true);
-                self.p.target_dist.encode(enc, dist as u64 - 1);
+                let repeat = dist == st.target_dist;
+                if TARGET_REP {
+                    enc.bit(&mut self.p.is_target_rep[s], repeat);
+                }
+                if !(TARGET_REP && repeat) {
+                    self.p.target_dist.encode(enc, dist as u64 - 1);
+                }
                 self.p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
             }
         }
@@ -401,7 +412,13 @@ impl Model {
                 total += price(self.p.is_rep0[s], false)
                     + price(self.p.is_rep[s], false)
                     + price(self.p.is_target[s], true)
-                    + self.p.target_dist.price(dist as u64 - 1);
+                    + if !TARGET_REP {
+                        self.p.target_dist.price(dist as u64 - 1)
+                    } else if dist == st.target_dist {
+                        price(self.p.is_target_rep[s], true)
+                    } else {
+                        price(self.p.is_target_rep[s], false) + self.p.target_dist.price(dist as u64 - 1)
+                    };
             }
         }
         total
@@ -476,9 +493,13 @@ fn decode_copy(
         }
         (Src::Rep(i), p.len[1].decode(dec) + 1)
     } else if dec.bit(&mut p.is_target[s]) {
-        let dist = p.target_dist.decode(dec) + 1;
+        let dist = if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
+            st.target_dist as u64
+        } else {
+            p.target_dist.decode(dec) + 1
+        };
         let len = p.len[3].decode(dec).saturating_add(MIN_TARGET_COPY as u64);
-        if dist > out.len() as u64 || len > remaining {
+        if dist == 0 || dist > out.len() as u64 || len > remaining {
             return Err(Error::Corrupt);
         }
         #[allow(clippy::cast_possible_truncation)]
