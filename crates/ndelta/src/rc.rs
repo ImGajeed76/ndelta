@@ -333,9 +333,68 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// Cost in bits of coding `bit` with `prob`, for research statistics.
+#[cfg(feature = "research")]
+pub(crate) fn fine_cost(prob: FineProb, bit: bool) -> f64 {
+    let p0 = f64::from(fine_get(prob)) / 65536.0;
+    -(if bit { 1.0 - p0 } else { p0 }).log2()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrip_fine_bits_mixed_with_coarse() {
+        let mut state = 0x0bad_cafe_dead_beefu64;
+        let mut bits = Vec::new();
+        for i in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let p = match i / 20_000 % 3 {
+                0 => 1,
+                1 => 500,
+                _ => 9_990,
+            };
+            bits.push((state % 10_000) < p);
+        }
+        let mut fine = [0; 3];
+        let mut coarse = [0; 2];
+        let mut enc = Encoder::new(Vec::new());
+        for (i, &b) in bits.iter().enumerate() {
+            if i % 5 == 0 {
+                enc.bit(&mut coarse[i % 2], b);
+            } else {
+                enc.fine_bit(&mut fine[i % 3], b);
+            }
+        }
+        let out = enc.finish(0);
+        let mut fine = [0; 3];
+        let mut coarse = [0; 2];
+        let mut dec = Decoder::new(&out);
+        for (i, &b) in bits.iter().enumerate() {
+            let got = if i % 5 == 0 {
+                dec.bit(&mut coarse[i % 2])
+            } else {
+                dec.fine_bit(&mut fine[i % 3])
+            };
+            assert_eq!(got, b, "bit {i}");
+        }
+    }
+
+    #[test]
+    fn fine_probabilities_get_confident() {
+        let mut prob = 0;
+        for _ in 0..100_000 {
+            fine_update(&mut prob, false);
+        }
+        assert!(fine_get(prob) >= 0xfff0);
+        for _ in 0..100_000 {
+            fine_update(&mut prob, true);
+        }
+        assert!(fine_get(prob) <= 0x10);
+    }
 
     #[test]
     fn prices_are_monotonic() {

@@ -79,15 +79,19 @@ literal run before it. Modes:
 - `0`: the literals are the bytes.
 - `1`: the k-th literal of a run is stored as `byte - base[last_end + run + k]` (wrapping; 0
   past the end of the base): bsdiff's add bytes, for recompiled code whose addresses moved.
-- `2`: raw literals, and base copies are *approximate* (`approx.rs`). After each base copy's
-  operation: an "exact" bit (context: the previous copy's bit). If not exact, per copied
-  byte a changed flag in the context of the base byte before it, whether the previous byte
-  changed, and whether the distance since the last change equals the gap between the last
-  two changes, or between the two before. A changed byte adds a nonzero difference, an
-  8-bit bit tree in the context of the previous difference if the previous byte changed,
-  else of the base byte before it. Flags and difference bits use fine probabilities: 22-bit
-  precision coded with 16 bits, rate `1/(n + 1.5)` down to 1/13.5. These states carry over
-  across copies.
+- `2` and `3`: raw literals, and base copies are *approximate* (`approx.rs`). After each
+  base copy's operation: an "exact" bit (context: the previous copy's bit). If not exact,
+  per copied byte at base position `q` and output position `p`:
+  - a changed flag. Context: a byte `a` (mode 2: `base[q-1]`; mode 3: the high nibble of
+    `base[q-1]` and the high nibble of `base[q+1]`), whether the previous byte changed, and
+    two bits saying whether `p - c0` equals `c0 - c1` and whether it equals `c1 - c2`,
+    where `c0, c1, c2` are the output positions of the last three changes (initially 0).
+  - if changed, the nonzero difference `new - base` as an 8-bit bit tree. Context: if the
+    previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
+    the high nibble of the first difference of the last changed field (a run of adjacent
+    changes) and the high nibble of `base[q-1]`.
+  Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
+  rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
 
 ## Fast layout (static tables)
 

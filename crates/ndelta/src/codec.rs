@@ -714,6 +714,8 @@ pub(crate) enum LiteralMode {
     Diffs = 1,
     /// Raw literals, and base copies may be approximate (`approx.rs`).
     Approximate = 2,
+    /// As `Approximate`, with change flags also looking at the base byte after.
+    ApproximateAhead = 3,
 }
 
 impl LiteralMode {
@@ -722,7 +724,17 @@ impl LiteralMode {
             0 => Ok(Self::Raw),
             1 => Ok(Self::Diffs),
             2 => Ok(Self::Approximate),
+            3 => Ok(Self::ApproximateAhead),
             _ => Err(Error::Corrupt),
+        }
+    }
+
+    /// For approximate copies, whether their flags look ahead.
+    pub(crate) fn approximate(self) -> Option<bool> {
+        match self {
+            Self::Approximate => Some(false),
+            Self::ApproximateAhead => Some(true),
+            Self::Raw | Self::Diffs => None,
         }
     }
 }
@@ -748,7 +760,7 @@ pub(crate) fn decode_separated(
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     let mut st = State::at(cursor);
-    let mut approx = (mode == LiteralMode::Approximate).then(crate::approx::Approx::new);
+    let mut approx = mode.approximate().map(crate::approx::Approx::new);
     let mut next = 0;
     while out.len() < new_len {
         if dec.overrun() {

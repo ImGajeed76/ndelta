@@ -1050,9 +1050,12 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Longest stretch between two copies on one base diagonal that [`merge_diagonals`] turns
-/// into difference literals.
+/// Longest stretch between two copies on one base diagonal that [`merge_diagonals`] always
+/// bridges.
 const MERGE_GAP: usize = 32;
+
+/// Longest stretch it bridges when at least half of the bytes along the diagonal match.
+const MERGE_SIMILAR_GAP: usize = 1 << 16;
 
 /// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
 const MERGE_RECENT: usize = 4;
@@ -1060,42 +1063,87 @@ const MERGE_RECENT: usize = 4;
 /// Merges that make [`merge_diagonals`] worth trying as a separate candidate.
 const MIN_JOINS: usize = 8;
 
-/// bsdiff's approximate copies in this format: where two base copies lie on one diagonal
-/// with a few bytes between them, the operations between become literals, which the
-/// separated layout codes as differences from the base. With `chain`, the copies and
-/// everything between them become one approximate copy instead. Returns `None` when too few
-/// stretches merge to matter.
-fn merge_diagonals(
-    ops: &[(Option<Src>, usize)],
-    cursor: usize,
-    chain: bool,
-) -> Option<Vec<(Option<Src>, usize)>> {
+/// How far [`extend_forward`] looks past the best extension found so far.
+const EXTEND_SLACK: i64 = 512;
+
+type Ops = Vec<(Option<Src>, usize)>;
+
+/// `ops` with every base source as an absolute `Src::Base` offset.
+fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
     let mut st = State::at(cursor);
-    let mut absolute = Vec::with_capacity(ops.len());
-    for &(src, len) in ops {
-        match src {
+    ops.iter()
+        .map(|&(src, len)| match src {
             None => {
                 st.push_literals(len);
-                absolute.push((None, len));
+                (None, len)
             }
             Some(src) => {
                 let abs = st.base_offset(src).map_or(src, Src::Base);
                 st.apply(src, len);
-                absolute.push((Some(abs), len));
+                (Some(abs), len)
+            }
+        })
+        .collect()
+}
+
+/// Absolute operations back in their cheapest form, with adjacent literal runs joined.
+fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
+    let mut st = State::at(cursor);
+    let mut out: Ops = Vec::with_capacity(absolute.len());
+    for &(src, len) in absolute {
+        let src = src.map(|src| st.canonical(src));
+        // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
+        let src = src.filter(|&src| !matches!(src, Src::Base(_)) || len >= MIN_BASE_COPY);
+        match src {
+            None => {
+                st.push_literals(len);
+                match out.last_mut() {
+                    Some((None, run)) => *run += len,
+                    _ => out.push((None, len)),
+                }
+            }
+            Some(src) => {
+                st.apply(src, len);
+                out.push((Some(src), len));
             }
         }
     }
-    let mut merged: Vec<(Option<Src>, usize)> = Vec::with_capacity(absolute.len());
+    out
+}
+
+/// bsdiff's approximate copies in this format: where two base copies lie on one diagonal
+/// with a few bytes between them (or more, if at least half of them match the base), the
+/// operations between become literals, which the separated layout codes as differences
+/// from the base. With `chain`, the copies and everything between them become one
+/// approximate copy instead. Works on absolute operations; returns `None` when too few
+/// stretches merge to matter.
+fn merge_diagonals(
+    base: &[u8],
+    new: &[u8],
+    absolute: &[(Option<Src>, usize)],
+    chain: bool,
+) -> Option<Ops> {
+    let mut merged: Ops = Vec::with_capacity(absolute.len());
     let mut joins = 0;
-    // Output and base end of the last few base copies (extended over folded copies), their
+    // Output and base end of the last few base copies (extended over chained copies), their
     // indices in `merged`, and where their literals start.
     let mut recent: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(MERGE_RECENT + 1);
     let mut o = 0;
-    for &(src, len) in &absolute {
+    for &(src, len) in absolute {
         if let Some(Src::Base(offset)) = src {
             let on_diagonal = recent.iter().rev().copied().find(|&(o_end, b_end, _, _)| {
                 let gap = o - o_end;
-                gap > 0 && gap <= MERGE_GAP && offset.checked_sub(b_end) == Some(gap)
+                gap > 0
+                    && offset.checked_sub(b_end) == Some(gap)
+                    && (gap <= MERGE_GAP
+                        || (chain && gap <= MERGE_SIMILAR_GAP && {
+                            let same = new[o_end..o]
+                                .iter()
+                                .zip(&base[b_end..offset])
+                                .filter(|(a, b)| a == b)
+                                .count();
+                            same * 2 >= gap
+                        }))
             });
             if let Some((_, _, at, copy_end)) = on_diagonal
                 && (chain || merged[at + 1..].iter().any(|op| op.0.is_some()))
@@ -1123,33 +1171,82 @@ fn merge_diagonals(
         }
         o += len;
     }
-    if joins < MIN_JOINS {
-        return None;
-    }
-    let mut st = State::at(cursor);
-    let mut out: Vec<(Option<Src>, usize)> = Vec::with_capacity(merged.len());
-    for (src, len) in merged {
-        let src = src.map(|src| st.canonical(src));
-        // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
-        let src = src.filter(|&src| !matches!(src, Src::Base(_)) || len >= MIN_BASE_COPY);
-        match src {
-            None => {
-                st.push_literals(len);
-                match out.last_mut() {
-                    Some((None, run)) => *run += len,
-                    _ => out.push((None, len)),
+    (joins >= MIN_JOINS).then_some(merged)
+}
+
+/// bsdiff's forward extension: each base copy grows along its diagonal to the length that
+/// maximizes `2 * matching bytes - length`, taking over (and trimming) the operations it
+/// covers. Works on absolute operations.
+fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops {
+    let mut out: Ops = Vec::with_capacity(ops.len());
+    let mut pending: std::collections::VecDeque<(Option<Src>, usize)> =
+        ops.iter().copied().collect();
+    let mut o = 0;
+    while let Some((src, len)) = pending.pop_front() {
+        out.push((src, len));
+        o += len;
+        let Some(Src::Base(offset)) = src else {
+            continue;
+        };
+        let mut b_end = offset + len;
+        loop {
+            // Absorb following copies that continue the diagonal exactly.
+            while let Some(&(Some(Src::Base(next)), next_len)) = pending.front()
+                && next == b_end
+            {
+                pending.pop_front();
+                if let Some(last) = out.last_mut() {
+                    last.1 += next_len;
+                }
+                o += next_len;
+                b_end += next_len;
+            }
+            let limit = (new.len() - o).min(base.len() - b_end);
+            let (mut score, mut best, mut best_len) = (0i64, 0i64, 0usize);
+            for k in 0..limit {
+                score += if new[o + k] == base[b_end + k] { 1 } else { -1 };
+                if score > best {
+                    best = score;
+                    best_len = k + 1;
+                } else if score < best - EXTEND_SLACK {
+                    break;
                 }
             }
-            Some(src) => {
-                st.apply(src, len);
-                out.push((Some(src), len));
+            if best_len == 0 {
+                break;
+            }
+            if let Some(last) = out.last_mut() {
+                last.1 += best_len;
+            }
+            o += best_len;
+            b_end += best_len;
+            let mut covered = best_len;
+            while covered > 0 {
+                let Some((next_src, next_len)) = pending.pop_front() else {
+                    break;
+                };
+                if next_len <= covered {
+                    covered -= next_len;
+                    continue;
+                }
+                let rest = next_len - covered;
+                let trimmed = match next_src {
+                    Some(Src::Base(at)) if rest >= MIN_BASE_COPY => Some(Src::Base(at + covered)),
+                    Some(Src::Target(d)) if rest >= MIN_TARGET_COPY => Some(Src::Target(d)),
+                    _ => None,
+                };
+                pending.push_front((trimmed, rest));
+                covered = 0;
+            }
+            if !matches!(pending.front(), Some(&(Some(Src::Base(next)), _)) if next == b_end) {
+                break;
             }
         }
     }
-    Some(out)
+    out
 }
 
-/// `best`, or the separated layout over [`merge_diagonals`] if that is smaller.
+/// `best`, or a smaller separated layout with difference literals or approximate copies.
 fn approximate(
     base: &[u8],
     new: &[u8],
@@ -1158,7 +1255,9 @@ fn approximate(
     best: (Vec<u8>, Layout),
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
-    if let Some(merged) = merge_diagonals(ops, cursor, false) {
+    let absolute = absolute_ops(ops, cursor);
+    if let Some(merged) = merge_diagonals(base, new, &absolute, false) {
+        let merged = canonical_ops(&merged, cursor);
         let literals = merged
             .iter()
             .filter(|op| op.0.is_none())
@@ -1169,12 +1268,25 @@ fn approximate(
             best = (separated, Layout::Separated);
         }
     }
-    if let Some(chained) = merge_diagonals(ops, cursor, true) {
-        let approximate = encode_approximate(base, new, &chained, cursor);
-        // Approximate copies decode bytewise, so they must save clearly.
-        if approximate.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len() {
-            best = (approximate, Layout::Separated);
+    let Some(chained) = merge_diagonals(base, new, &absolute, true) else {
+        return best;
+    };
+    let extended = extend_forward(base, new, &chained);
+    let mut smallest: Option<Vec<u8>> = None;
+    for variant in [chained, extended] {
+        let variant = canonical_ops(&variant, cursor);
+        for mode in [LiteralMode::Approximate, LiteralMode::ApproximateAhead] {
+            let candidate = encode_approximate(base, new, &variant, cursor, mode);
+            if smallest.as_ref().is_none_or(|s| candidate.len() < s.len()) {
+                smallest = Some(candidate);
+            }
         }
+    }
+    // Approximate copies decode bytewise, so they must save clearly.
+    if let Some(candidate) = smallest
+        && candidate.len() + best.0.len() / APPROXIMATE_MARGIN < best.0.len()
+    {
+        best = (candidate, Layout::Separated);
     }
     best
 }
@@ -1280,6 +1392,7 @@ fn encode_approximate(
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    mode: LiteralMode,
 ) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut i = 0;
@@ -1289,7 +1402,7 @@ fn encode_approximate(
         }
         i += len;
     }
-    write_separated(base, new, ops, &bytes, LiteralMode::Approximate, cursor)
+    write_separated(base, new, ops, &bytes, mode, cursor)
 }
 
 fn write_separated(
@@ -1306,7 +1419,7 @@ fn write_separated(
     let start = out.len();
     let mut enc = Encoder::new(out);
     let mut model = Model::new();
-    let mut approx = (mode == LiteralMode::Approximate).then(crate::approx::Approx::new);
+    let mut approx = mode.approximate().map(crate::approx::Approx::new);
     let mut st = State::at(cursor);
     let mut run = 0;
     let mut i = 0;

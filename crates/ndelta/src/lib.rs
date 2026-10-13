@@ -14,6 +14,8 @@ mod fast;
 mod fast_tables;
 mod fse;
 #[cfg(feature = "research")]
+pub use approx::stats as approx_stats;
+#[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
 pub use stream::{decode_stream, encode_stream};
