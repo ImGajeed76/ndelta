@@ -205,3 +205,13 @@ fn literal_heavy_substitutions() {
         check(&base, &new);
     }
 }
+
+#[test]
+fn output_limit_is_enforced() {
+    let base = b"hello world, hello world";
+    let new = vec![b'z'; 10_000];
+    let delta = ndelta::encode(base, &new);
+    assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+    assert_eq!(ndelta::decode_with_limit(base, &delta, 9_999), Err(ndelta::Error::TooLarge));
+    assert_eq!(ndelta::decode_with_limit(base, &delta, 10_000).unwrap(), new);
+}

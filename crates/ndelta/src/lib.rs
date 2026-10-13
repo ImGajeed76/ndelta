@@ -28,6 +28,8 @@ pub enum Error {
     Truncated,
     /// The delta is malformed or was made against a different base.
     Corrupt,
+    /// The delta would produce more output than the caller allowed.
+    TooLarge,
 }
 
 impl fmt::Display for Error {
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Truncated => "delta is truncated",
             Self::Corrupt => "delta is corrupt or does not match the base",
+            Self::TooLarge => "delta output exceeds the allowed size",
         })
     }
 }
@@ -129,6 +132,19 @@ impl Default for Options {
 
 const DEFAULT_LEVEL: u8 = 3;
 
+/// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
+///
+/// # Errors
+///
+/// Returns an error if the header is malformed.
+pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    let (head, _) = read_varint(delta)?;
+    let zigzag = head >> 2;
+    let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
+    let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
+    usize::try_from(len).map_err(|_| Error::Corrupt)
+}
+
 /// Encodes `new` as a delta against `base` at the default level.
 #[must_use]
 pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
@@ -175,10 +191,24 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 
 /// Rebuilds the data a delta was made from, given the same `base`.
 ///
+/// A few bytes of delta can describe gigabytes of output, as any compressed format can. For
+/// deltas from untrusted sources use [`decode_with_limit`].
+///
 /// # Errors
 ///
 /// Returns an error if the delta is malformed or does not belong to `base`.
 pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
+    decode_with_limit(base, delta, usize::MAX)
+}
+
+/// Like [`decode`], but refuses deltas that would produce more than `limit` bytes before
+/// doing any work.
+///
+/// # Errors
+///
+/// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
+/// delta is malformed or does not belong to `base`.
+pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let (head, mut used) = read_varint(delta)?;
     let mode = if head & 1 == MODE_CODED {
         MODE_CODED
@@ -190,6 +220,9 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
     let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
     match mode {
         MODE_CODED if separated => codec::decode_separated(base, &delta[used..], new_len),
         MODE_CODED => codec::decode(base, &delta[used..], new_len),
