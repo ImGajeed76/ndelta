@@ -1,0 +1,27 @@
+#![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
+
+fn main() {
+    let mut total = [0u64; 24];
+    let mut bytes = 0;
+    for path in std::env::args().skip(1) {
+        let base = std::fs::read(format!("{path}.base")).unwrap();
+        let new = std::fs::read(format!("{path}.new")).unwrap();
+        bytes += ndelta::encode(&base, &new).len();
+        for (t, s) in total.iter_mut().zip(ndelta::stats::take()) {
+            *t += s;
+        }
+    }
+    let kb = |b: u64| b as f64 / 8.0 / 1024.0;
+    println!("delta bytes {bytes}");
+    println!("literals: {:.1} KiB over {} literal ops... (count n/a)", kb(total[0]), "");
+    for (k, name) in ["rep0", "rep", "base", "target"].iter().enumerate() {
+        let i = (k + 1) * 3 + 2;
+        println!(
+            "{name:>6}: n={:>6} flags {:.1} KiB dist {:.1} KiB len {:.1} KiB",
+            total[17 + k],
+            kb(total[i]),
+            kb(total[i + 1]),
+            kb(total[i + 2])
+        );
+    }
+}

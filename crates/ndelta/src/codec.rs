@@ -218,6 +218,24 @@ impl Model {
         st.apply(copy, len);
     }
 
+    /// Price split into (flags, distance, length) for research statistics.
+    pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize) -> [u32; 3] {
+        let (dist, length) = match copy {
+            Src::Rep(0) => (0, self.len[0].price(len as u64 - 1)),
+            Src::Rep(i) => (self.rep_index[st.last()].price(i - 1), self.len[1].price(len as u64 - 1)),
+            Src::Base(offset) => {
+                let d = offset.abs_diff(st.reps[0]);
+                (
+                    price(self.sign[usize::from(st.last() == Class::Lit as usize)], offset < st.reps[0])
+                        + self.base_dist.price(d as u64 - 1),
+                    self.len[2].price((len - MIN_BASE_COPY) as u64),
+                )
+            }
+            Src::Target(d) => (self.target_dist.price(d as u64 - 1), self.len[3].price((len - MIN_TARGET_COPY) as u64)),
+        };
+        [self.copy_price(st, copy, len) - dist - length, dist, length]
+    }
+
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
         let s = st.state;
         let last = st.last();

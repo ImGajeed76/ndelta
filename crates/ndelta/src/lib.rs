@@ -9,6 +9,8 @@
 
 mod codec;
 mod encode;
+#[doc(hidden)]
+pub use encode::stats;
 mod model;
 mod rc;
 mod tune;
@@ -56,16 +58,60 @@ fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
     Err(Error::Truncated)
 }
 
-/// Encodes `new` as a delta against `base`.
-#[must_use]
-pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
+const MODE_CODED: u64 = 0b0;
+const MODE_SPLICE: u64 = 0b01;
+const MODE_INSERT_OR_REMOVE: u64 = 0b11;
+
+/// Inserted bytes up to this length are always sent as a splice without trying the coder.
+const SPLICE_ALWAYS: usize = 2;
+/// Above this length a splice is not even considered.
+const SPLICE_MAX: usize = 4096;
+
+fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
     let diff = i128::try_from(new.len()).unwrap_or(i128::MAX)
         - i128::try_from(base.len()).unwrap_or(i128::MAX);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let zigzag = ((diff << 1) ^ (diff >> 127)) as u64;
+    let shift = if mode == MODE_CODED { 1 } else { 2 };
+    write_varint(out, (zigzag << shift) | mode);
+}
+
+/// Encodes a single replaced region: everything outside it is unchanged.
+fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
+    let removed = base.len() - prefix - suffix;
+    let inserted = &new[prefix..new.len() - suffix];
+    let mut out = Vec::with_capacity(inserted.len() + 16);
+    if removed == 0 || inserted.is_empty() {
+        header(&mut out, base, new, MODE_INSERT_OR_REMOVE);
+        write_varint(&mut out, prefix as u64);
+    } else {
+        header(&mut out, base, new, MODE_SPLICE);
+        write_varint(&mut out, prefix as u64);
+        write_varint(&mut out, removed as u64);
+    }
+    out.extend_from_slice(inserted);
+    out
+}
+
+/// Encodes `new` as a delta against `base`.
+#[must_use]
+pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
+    let prefix = encode::match_len(base, new);
+    let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
+    let inserted = new.len() - prefix - suffix;
+    let simple = (inserted <= SPLICE_MAX && tune::get("NOSPLICE", 0) == 0).then(|| splice(base, new, prefix, suffix));
+    if let Some(simple) = &simple
+        && inserted <= SPLICE_ALWAYS
+    {
+        return simple.clone();
+    }
     let mut out = Vec::with_capacity(16 + new.len() / 8);
-    write_varint(&mut out, zigzag);
-    encode::encode_into(base, new, out)
+    header(&mut out, base, new, MODE_CODED);
+    let coded = encode::encode_into(base, new, out);
+    match simple {
+        Some(simple) if simple.len() <= coded.len() => simple,
+        _ => coded,
+    }
 }
 
 /// Rebuilds the data a delta was made from, given the same `base`.
@@ -74,9 +120,43 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 ///
 /// Returns an error if the delta is malformed or does not belong to `base`.
 pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
-    let (zigzag, used) = read_varint(delta)?;
+    let (head, mut used) = read_varint(delta)?;
+    let (mode, zigzag) = if head & 1 == MODE_CODED {
+        (MODE_CODED, head >> 1)
+    } else {
+        (head & 3, head >> 2)
+    };
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
     let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
-    codec::decode(base, &delta[used..], new_len)
+    match mode {
+        MODE_CODED => codec::decode(base, &delta[used..], new_len),
+        MODE_SPLICE | MODE_INSERT_OR_REMOVE => {
+            let (prefix, n) = read_varint(&delta[used..])?;
+            used += n;
+            let removed = if mode == MODE_SPLICE {
+                let (removed, n) = read_varint(&delta[used..])?;
+                used += n;
+                removed
+            } else {
+                u64::try_from(-diff.min(0)).map_err(|_| Error::Corrupt)?
+            };
+            let prefix = usize::try_from(prefix).map_err(|_| Error::Corrupt)?;
+            let removed = usize::try_from(removed).map_err(|_| Error::Corrupt)?;
+            let inserted = &delta[used..];
+            let tail = prefix
+                .checked_add(removed)
+                .filter(|&end| end <= base.len())
+                .ok_or(Error::Corrupt)?;
+            if prefix + inserted.len() + (base.len() - tail) != new_len {
+                return Err(Error::Corrupt);
+            }
+            let mut out = Vec::with_capacity(new_len);
+            out.extend_from_slice(&base[..prefix]);
+            out.extend_from_slice(inserted);
+            out.extend_from_slice(&base[tail..]);
+            Ok(out)
+        }
+        _ => unreachable!("every two-bit mode with the low bit set is handled"),
+    }
 }

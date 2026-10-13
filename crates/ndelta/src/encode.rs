@@ -32,6 +32,22 @@ pub(crate) fn match_len(a: &[u8], b: &[u8]) -> usize {
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
+pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[a.len() - n..], &b[b.len() - n..]);
+    let mut len = 0;
+    while len + 8 <= n {
+        let x = u64::from_le_bytes(a[n - len - 8..n - len].try_into().unwrap_or_default())
+            ^ u64::from_le_bytes(b[n - len - 8..n - len].try_into().unwrap_or_default());
+        if x != 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            return len + (x.leading_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    len + a[..n - len].iter().rev().zip(b[..n - len].iter().rev()).take_while(|(x, y)| x == y).count()
+}
+
 fn hash(word: u64, len: usize, bits: u32) -> usize {
     let masked = word << (64 - 8 * len as u32);
     (masked.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
@@ -309,6 +325,7 @@ impl Parser<'_> {
             let (src, len) = self.path[k];
             match src {
                 None => {
+                    stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.base));
                     if std::env::var_os("NDTRACE").is_some() { eprintln!("{i} lit {:?}", self.new[i] as char); }
                     let prev = self.prev(i);
                     self.model
@@ -330,6 +347,13 @@ impl Parser<'_> {
                     for p in (i + 1..i + len).filter(|&p| p < i + edge || p + edge >= i + len) {
                         self.target_index.insert(self.new, p);
                     }
+                    let parts = self.model.copy_price_parts(&self.st, src, len);
+                    let kind = match src { Src::Rep(0) => 1, Src::Rep(_) => 2, Src::Base(_) => 3, Src::Target(_) => 4 };
+                    stats::add(kind * 3 + 2, parts[0]);
+                    stats::add(kind * 3 + 3, parts[1]);
+                    stats::add(kind * 3 + 4, parts[2]);
+                    stats::add(1, 1 << crate::rc::PRICE_FRAC);
+                    stats::add(16 + kind, 1 << crate::rc::PRICE_FRAC);
                     if std::env::var_os("NDTRACE").is_some() { eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps); }
                     self.model.encode_copy(&mut self.enc, &mut self.st, src, len);
                 }
@@ -364,4 +388,24 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>) -> Vec<u8> {
     };
     parser.run();
     parser.enc.finish(start)
+}
+
+#[doc(hidden)]
+pub mod stats {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BITS: RefCell<[u64; 24]> = const { RefCell::new([0; 24]) };
+    }
+
+    pub(crate) fn add(slot: usize, price: u32) {
+        BITS.with(|b| b.borrow_mut()[slot] += u64::from(price));
+    }
+
+    /// Accumulated price statistics in bits: literals, copies, then per copy kind
+    /// (rep0, rep, base, target) flags/distance/length, then copy counts per kind.
+    #[must_use]
+    pub fn take() -> [u64; 24] {
+        BITS.with(|b| std::mem::take(&mut *b.borrow_mut()).map(|x| x >> crate::rc::PRICE_FRAC))
+    }
 }
