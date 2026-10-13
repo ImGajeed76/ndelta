@@ -49,7 +49,8 @@ After a copy of `len` bytes:
 - `Rep(k)` and `Base`: if the copy *anchors* (`len >= 32` or it starts within 64 bytes of
   `reps[0]`), its end becomes `reps[0]` and the others shift down; otherwise its end goes to
   `reps[1]` and `reps[0]` stays (short borrowed phrases do not lose the alignment).
-- Every base copy sets `last_end` to its end.
+- Every base copy sets `last_end` to its end. A target copy adds `run + len` to it: like
+  literals, it counts as a same-length substitution on the diagonal.
 
 Every copy must lie within the base or the output produced so far; a decoder must reject
 anything else.

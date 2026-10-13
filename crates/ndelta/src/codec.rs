@@ -218,6 +218,8 @@ impl State {
             }
             Src::Target(dist) => {
                 self.target_dist = dist;
+                // A target copy counts as a substitution on the diagonal, like literals.
+                self.last_end += self.run + len;
                 self.push(Class::Target);
             }
         }

@@ -311,6 +311,8 @@ impl Config {
 }
 
 const WINDOW: usize = 1 << 12;
+/// Literals [`Parser::diagonal_detour`] may spend to get back on the diagonal.
+const DETOUR_LITERALS: usize = 4;
 const INF: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -530,6 +532,15 @@ impl Parser<'_> {
                     self.path_to(j - c.back);
                     let st = self.states[j - c.back];
                     let src = st.canonical(c.src);
+                    if c.back == 0
+                        && let Some((skip, len)) = self.diagonal_detour(&st, i, c.len, src)
+                    {
+                        self.path.extend(std::iter::repeat_n((None, 1), skip));
+                        self.path.push((Some(Src::Rep(DIAGONAL)), len));
+                        self.cands = cands;
+                        self.emit_path(start);
+                        return i + skip + len;
+                    }
                     let from = i - c.back;
                     let len = c.len + self.extend(&st, src, from + c.len, c.len);
                     self.path.push((Some(src), len));
@@ -736,6 +747,34 @@ impl Parser<'_> {
             }
             i += len;
         }
+    }
+
+    /// A cheaper way past a long copy from far away: a few literals, then the diagonal again,
+    /// reaching at least as far. Changed fields (dates, checksums) in otherwise aligned data
+    /// otherwise send the parse to some other place that happens to match, and back.
+    fn diagonal_detour(
+        &self,
+        st: &State,
+        i: usize,
+        reach: usize,
+        far: Src,
+    ) -> Option<(usize, usize)> {
+        if !matches!(far, Src::Base(_)) {
+            return None;
+        }
+        // Leaving and coming back both cost about the far source's bits.
+        let budget = 2 * Self::source_bits(st, far);
+        (1..=DETOUR_LITERALS).find_map(|skip| {
+            let at = i + skip;
+            let len = self
+                .base
+                .get(st.diagonal_start() + skip..)
+                .zip(self.new.get(at..))
+                .map_or(0, |(b, n)| match_len(b, n));
+            #[allow(clippy::cast_possible_wrap)]
+            let cost = 8 * skip as i64 + Self::source_bits(st, Src::Rep(1));
+            (skip + len >= reach && cost < budget).then_some((skip, len))
+        })
     }
 
     /// Rough cost in bits of naming a copy source, for the greedy parser.
