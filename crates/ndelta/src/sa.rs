@@ -63,16 +63,20 @@ impl SaIndex {
 
     /// Pushes `(concat_position, len)` for the closest earlier suffixes in both directions,
     /// up to `per_side` each, with lengths of at least `min_len`.
+    /// Target positions before `target_floor` (relative to the new data) are not offered.
     #[allow(clippy::cast_sign_loss)]
     pub(crate) fn matches(
         &self,
         i: usize,
+        target_floor: usize,
         min_len: usize,
         per_side: usize,
         steps: usize,
         out: &mut Vec<(usize, usize)>,
     ) {
         let here = self.base_len + i;
+        let floor = self.base_len + target_floor;
+        let usable = |p: usize| p < here && (p < self.base_len || p >= floor);
         let r = self.rank[i] as usize;
         let mut len = usize::MAX;
         let mut found = 0;
@@ -82,7 +86,7 @@ impl SaIndex {
                 break;
             }
             let p = self.sa[s] as usize;
-            if p < here {
+            if usable(p) {
                 out.push((p, len));
                 found += 1;
                 if found == per_side {
@@ -98,7 +102,7 @@ impl SaIndex {
                 break;
             }
             let p = self.sa[s] as usize;
-            if p < here {
+            if usable(p) {
                 out.push((p, len));
                 found += 1;
                 if found == per_side {

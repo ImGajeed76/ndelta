@@ -105,7 +105,6 @@ pub(crate) struct Encoder {
     cache: u8,
     cache_size: u64,
     out: Vec<u8>,
-    start: usize,
 }
 
 impl Encoder {
@@ -115,7 +114,6 @@ impl Encoder {
             range: u32::MAX,
             cache: 0,
             cache_size: 1,
-            start: out.len(),
             out,
         }
     }
@@ -169,11 +167,6 @@ impl Encoder {
         }
         self.cache_size += 1;
         self.low = (self.low & 0x00FF_FFFF) << 8;
-    }
-
-    /// Bytes written before the coded stream started.
-    pub(crate) fn prefix(&self) -> &[u8] {
-        &self.out[..self.start]
     }
 
     /// Ends the stream, choosing the final value with the most trailing zero bytes.

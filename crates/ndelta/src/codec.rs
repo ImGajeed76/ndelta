@@ -55,6 +55,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// The state at the start of a stream whose base cursor starts at `cursor`.
+    pub(crate) const fn at(cursor: usize) -> Self {
+        let mut st = Self::new();
+        st.reps[0] = cursor;
+        st
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             context: 0,
@@ -599,11 +606,11 @@ fn decode_copy(
 }
 
 /// Decodes a delta whose literals are coded inline with the operations.
-pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
-    let mut st = State::new();
+    let mut st = State::at(cursor);
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
@@ -623,7 +630,12 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
 
 /// Decodes a delta whose literals are a separate block-coded stream: the operations only
 /// say how many of them come before each copy.
-pub(crate) fn decode_separated(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode_separated(
+    base: &[u8],
+    data: &[u8],
+    new_len: usize,
+    cursor: usize,
+) -> Result<Vec<u8>, Error> {
     let (count, used) = crate::read_varint(data)?;
     let count = usize::try_from(count).map_err(|_| Error::Corrupt)?;
     if count > new_len {
@@ -635,7 +647,7 @@ pub(crate) fn decode_separated(base: &[u8], data: &[u8], new_len: usize) -> Resu
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
-    let mut st = State::new();
+    let mut st = State::at(cursor);
     let mut next = 0;
     while out.len() < new_len {
         if dec.overrun() {

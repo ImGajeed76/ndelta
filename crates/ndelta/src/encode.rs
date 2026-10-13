@@ -67,6 +67,9 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
 /// inputs overwrite older entries instead of growing memory further.
 const MAX_SLOTS_LOG2: u32 = 26;
 
+/// Bases at least this large are indexed by several threads.
+const PARALLEL_INDEX_MIN: usize = 8 << 20;
+
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
 
@@ -92,16 +95,43 @@ impl<const LEN: usize> Index<LEN> {
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     fn insert(&mut self, data: &[u8], pos: usize) {
         if pos + LEN <= data.len() && pos < MAX_INDEXED {
             let h = hash(read_u64(data, pos), LEN, self.bits);
-            let bucket = &mut self.slots[h * self.ways..(h + 1) * self.ways];
-            for k in (1..bucket.len()).rev() {
-                bucket[k] = bucket[k - 1];
-            }
-            bucket[0] = pos as u32 + 1;
+            push_front(&mut self.slots[h * self.ways..(h + 1) * self.ways], pos);
         }
+    }
+
+    /// Inserts every position from `positions` in order, as repeated `insert` calls would,
+    /// with the buckets split among `threads` threads that each own a range of them.
+    fn fill(&mut self, data: &[u8], positions: impl Iterator<Item = usize> + Clone + Send, threads: usize) {
+        let parts = threads.next_power_of_two().min(1 << self.bits);
+        if parts <= 1 {
+            for pos in positions {
+                self.insert(data, pos);
+            }
+            return;
+        }
+        let shift = self.bits - parts.ilog2();
+        let ways = self.ways;
+        let bits = self.bits;
+        std::thread::scope(|scope| {
+            for (part, slots) in self.slots.chunks_mut(ways << shift).enumerate() {
+                let positions = positions.clone();
+                scope.spawn(move || {
+                    for pos in positions {
+                        if pos + LEN > data.len() || pos >= MAX_INDEXED {
+                            continue;
+                        }
+                        let h = hash(read_u64(data, pos), LEN, bits);
+                        if h >> shift == part {
+                            let local = h - (part << shift);
+                            push_front(&mut slots[local * ways..(local + 1) * ways], pos);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[inline]
@@ -111,6 +141,16 @@ impl<const LEN: usize> Index<LEN> {
             .iter()
             .map_while(|&slot| (slot as usize).checked_sub(1))
     }
+}
+
+/// Puts `pos` first in `bucket`, shifting older entries down and dropping the oldest.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_front(bucket: &mut [u32], pos: usize) {
+    for k in (1..bucket.len()).rev() {
+        bucket[k] = bucket[k - 1];
+    }
+    bucket[0] = pos as u32 + 1;
 }
 
 type BaseIndex = Index<BASE_HASH_LEN>;
@@ -268,17 +308,21 @@ struct Parser<'a> {
     model: Model,
     st: State,
     enc: Encoder,
-    base_index: BaseIndex,
+    base_index: &'a BaseIndex,
     target_index: TargetIndex,
     nodes: Vec<Node>,
     states: Vec<State>,
     cands: Vec<Cand>,
     path: Vec<(Option<Src>, usize)>,
-    sa: Option<crate::sa::SaIndex>,
+    sa: Option<&'a crate::sa::SaIndex>,
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
     misses: usize,
     ops: Vec<(Option<Src>, usize)>,
+    /// Where this parser's part of the new data starts within all of it.
+    offset: usize,
+    /// Length of all of the new data.
+    full_len: usize,
 }
 
 impl Parser<'_> {
@@ -341,17 +385,18 @@ impl Parser<'_> {
                 Self::push_cand(cands, Src::Base(p - back), len + back, back);
             }
         };
-        if let Some(p) = (i + self.base.len()).checked_sub(self.new.len()) {
+        if let Some(p) = (i + self.offset + self.base.len()).checked_sub(self.full_len) {
             base_cand(p, cands);
         }
         if !search {
             return;
         }
-        if let Some(sa) = &self.sa {
+        if let Some(sa) = self.sa {
             let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
             found.clear();
             sa.matches(
-                i,
+                i + self.offset,
+                self.offset,
                 MIN_TARGET_COPY,
                 self.cfg.sa_side,
                 self.cfg.sa_steps,
@@ -363,7 +408,7 @@ impl Parser<'_> {
                         base_cand(p, cands);
                     }
                 } else {
-                    let p = p - self.base.len();
+                    let p = p - self.base.len() - self.offset;
                     Self::push_cand(cands, Src::Target(i - p), len.min(rest.len()), 0);
                 }
             }
@@ -752,101 +797,129 @@ impl Parser<'_> {
     }
 }
 
-/// Encodes `new` against `base`, appending the coded stream to `out`. The flag tells whether
-/// the literals were moved to a separate stream.
-pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) -> (Vec<u8>, bool) {
-    #[cfg(feature = "research")]
-    let t0 = std::time::Instant::now();
-    let start = out.len();
-    let prefix = match_len(base, new);
-    let suffix = common_suffix(&base[prefix..], &new[prefix..]);
-    let lo = prefix.saturating_sub(cfg.margin);
-    let hi = (base.len() - suffix + cfg.margin).min(base.len()).max(lo);
-    let scale = (base.len() >> HUGE_SHIFT).max(1);
-    let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
-    let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
-    let mut base_index = BaseIndex::new(span, cfg.base_ways);
-    if base.len() >= BASE_HASH_LEN {
-        let last = base.len() - BASE_HASH_LEN;
-        let mut pos = 0;
-        while pos <= last {
-            base_index.insert(base, pos);
-            pos += if pos >= lo && pos < hi { dense } else { far };
-        }
-    }
-    #[cfg(feature = "research")]
-    let t1 = std::time::Instant::now();
-    let target_span = if cfg.target_edge > new.len() {
-        new.len()
-    } else {
-        new.len() / 4
-    };
-    let mut parser = Parser {
-        base,
-        new,
-        model: {
-            let mut model = Model::new();
-            model.seed_literals(base);
-            model
-        },
-        st: State::new(),
-        enc: Encoder::new(out),
-        base_index,
-        target_index: TargetIndex::new(target_span, cfg.target_ways),
-        nodes: Vec::new(),
-        states: Vec::new(),
-        cands: Vec::new(),
-        path: Vec::new(),
-        sa: cfg
+/// Match structures over the base (and new data) shared by every segment of one encode.
+pub(crate) struct Shared<'a> {
+    base: &'a [u8],
+    new: &'a [u8],
+    base_index: BaseIndex,
+    sa: Option<crate::sa::SaIndex>,
+    cfg: Config,
+}
+
+impl<'a> Shared<'a> {
+    pub(crate) fn build(base: &'a [u8], new: &'a [u8], cfg: Config, threads: usize) -> Self {
+        let prefix = match_len(base, new);
+        let suffix = common_suffix(&base[prefix..], &new[prefix..]);
+        let lo = prefix.saturating_sub(cfg.margin);
+        let hi = (base.len() - suffix + cfg.margin).min(base.len()).max(lo);
+        let scale = (base.len() >> HUGE_SHIFT).max(1);
+        let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
+        let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
+        let mut base_index = BaseIndex::new(span, cfg.base_ways);
+        let last = base.len().saturating_sub(BASE_HASH_LEN);
+        let positions = std::iter::successors((base.len() >= BASE_HASH_LEN).then_some(0), move |&pos| {
+            let next = pos + if pos >= lo && pos < hi { dense } else { far };
+            (next <= last).then_some(next)
+        });
+        let threads = if base.len() >= PARALLEL_INDEX_MIN { threads } else { 1 };
+        base_index.fill(base, positions, threads);
+        let sa = cfg
             .suffix_array
             .then(|| crate::sa::SaIndex::build(base, new))
-            .flatten(),
-        sa_buf: std::cell::RefCell::new(Vec::new()),
-        cfg,
-        misses: 0,
-        ops: Vec::new(),
-    };
-    #[cfg(feature = "research")]
-    let t2 = std::time::Instant::now();
-    parser.run();
-    #[cfg(feature = "research")]
-    if std::env::var_os("NDTRAIN").is_some() {
-        let mut probs = Vec::new();
-        parser.model.visit(&mut |p| probs.push(*p));
-        stats::record_probs(&probs);
-    }
-    #[cfg(feature = "research")]
-    if std::env::var_os("NDTIME").is_some() {
-        eprintln!(
-            "index {:?} setup {:?} parse {:?}",
-            t1 - t0,
-            t2 - t1,
-            t2.elapsed()
-        );
-    }
-    let ops = std::mem::take(&mut parser.ops);
-    let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
-    let prefix = parser.enc.prefix().to_vec();
-    let inline = if cfg.greedy {
-        if literals >= SEPARATE_ONLY_LITERALS {
-            let mut separated = prefix;
-            encode_separated(new, &ops, literals, &mut separated);
-            return (separated, true);
+            .flatten();
+        Self {
+            base,
+            new,
+            base_index,
+            sa,
+            cfg,
         }
-        encode_inline(base, new, &ops, prefix.clone())
-    } else {
-        parser.enc.finish(start)
-    };
-    if literals < SEPARATE_MIN_LITERALS {
-        return (inline, false);
     }
-    let mut separated = prefix;
-    encode_separated(new, &ops, literals, &mut separated);
-    let tolerance = inline.len() / 100 * cfg.separate_slack;
-    if separated.len() <= inline.len() + tolerance {
-        (separated, true)
-    } else {
-        (inline, false)
+
+    /// A base position to start the cursor at for a segment beginning at `start`: where the
+    /// segment's first bytes occur in the base, or the proportional position.
+    pub(crate) fn cursor_for(&self, start: usize) -> usize {
+        if start == 0 {
+            return 0;
+        }
+        let rest = &self.new[start..(start + 4096).min(self.new.len())];
+        let found = if rest.len() >= BASE_HASH_LEN {
+            self.base_index
+                .bucket(self.new, start)
+                .map(|p| (match_len(&self.base[p..], rest), p))
+                .max()
+                .filter(|&(len, _)| len >= MIN_BASE_COPY)
+                .map(|(_, p)| p)
+        } else {
+            None
+        };
+        found.unwrap_or_else(|| {
+            let scaled = u128::from(start as u64) * self.base.len() as u128 / self.new.len().max(1) as u128;
+            usize::try_from(scaled).unwrap_or(0)
+        })
+    }
+
+    /// Encodes `new[start..end]` on its own, with the base cursor starting at `cursor`.
+    /// Returns the coded bytes and whether the literals were separated.
+    pub(crate) fn encode_segment(&self, start: usize, end: usize, cursor: usize) -> (Vec<u8>, bool) {
+        let (base, cfg) = (self.base, self.cfg);
+        let new = &self.new[start..end];
+        let target_span = if cfg.target_edge > new.len() {
+            new.len()
+        } else {
+            new.len() / 4
+        };
+        let mut parser = Parser {
+            base,
+            new,
+            model: {
+                let mut model = Model::new();
+                model.seed_literals(base);
+                model
+            },
+            st: State::at(cursor),
+            enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
+            base_index: &self.base_index,
+            target_index: TargetIndex::new(target_span, cfg.target_ways),
+            nodes: Vec::new(),
+            states: Vec::new(),
+            cands: Vec::new(),
+            path: Vec::new(),
+            sa: self.sa.as_ref(),
+            sa_buf: std::cell::RefCell::new(Vec::new()),
+            cfg,
+            misses: 0,
+            ops: Vec::new(),
+            offset: start,
+            full_len: self.new.len(),
+        };
+        parser.run();
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDTRAIN").is_some() {
+            let mut probs = Vec::new();
+            parser.model.visit(&mut |p| probs.push(*p));
+            stats::record_probs(&probs);
+        }
+        let ops = std::mem::take(&mut parser.ops);
+        let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+        let inline = if cfg.greedy {
+            if literals >= SEPARATE_ONLY_LITERALS {
+                return (encode_separated(new, &ops, literals, cursor), true);
+            }
+            encode_inline(base, new, &ops, cursor)
+        } else {
+            parser.enc.finish(0)
+        };
+        if literals < SEPARATE_MIN_LITERALS {
+            return (inline, false);
+        }
+        let separated = encode_separated(new, &ops, literals, cursor);
+        let tolerance = inline.len() / 100 * cfg.separate_slack;
+        if separated.len() <= inline.len() + tolerance {
+            (separated, true)
+        } else {
+            (inline, false)
+        }
     }
 }
 
@@ -854,12 +927,11 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
 
 /// Codes recorded `ops` with literals inline, as the decoder's default layout expects.
-fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], out: Vec<u8>) -> Vec<u8> {
-    let start = out.len();
-    let mut enc = Encoder::new(out);
+fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
+    let mut enc = Encoder::new(Vec::with_capacity(16 + new.len() / 8));
     let mut model = Model::new();
     model.seed_literals(base);
-    let mut st = State::new();
+    let mut st = State::at(cursor);
     let mut i = 0;
     for &(src, len) in ops {
         match src {
@@ -873,14 +945,15 @@ fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], out: Vec
         }
         i += len;
     }
-    enc.finish(start)
+    enc.finish(0)
 }
 
 /// Literal deltas smaller than this always stay inline; their decode speed does not matter.
 const SEPARATE_MIN_LITERALS: usize = 1024;
 
 /// Codes `ops` with the literals in a separate block-coded stream.
-fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, out: &mut Vec<u8>) {
+fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, cursor: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + literals);
     let mut bytes = Vec::with_capacity(literals);
     let mut i = 0;
     for &(src, len) in ops {
@@ -889,12 +962,12 @@ fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, o
         }
         i += len;
     }
-    crate::write_varint(out, literals as u64);
-    crate::rans::encode(&bytes, out);
+    crate::write_varint(&mut out, literals as u64);
+    crate::rans::encode(&bytes, &mut out);
     let start = out.len();
-    let mut enc = Encoder::new(std::mem::take(out));
+    let mut enc = Encoder::new(out);
     let mut model = Model::new();
-    let mut st = State::new();
+    let mut st = State::at(cursor);
     let mut run = 0;
     for &(src, len) in ops {
         match src {
@@ -909,7 +982,7 @@ fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, o
     if run > 0 {
         model.encode_literal_run(&mut enc, &mut st, run);
     }
-    *out = enc.finish(start);
+    enc.finish(start)
 }
 
 #[cfg(feature = "research")]

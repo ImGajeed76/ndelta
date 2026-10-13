@@ -76,17 +76,71 @@ const STORED_MARGIN: usize = 16;
 /// Above this length a splice is not even considered.
 const SPLICE_MAX: usize = 4096;
 
-fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
-    header_with(out, base, new, mode, 0);
-}
+/// Layouts of a coded delta.
+const LAYOUT_INLINE: u64 = 0;
+const LAYOUT_SEPARATED: u64 = 1;
+const LAYOUT_SEGMENTED: u64 = 2;
 
-/// Writes the size difference and mode; coded deltas carry one more bit, `separated`.
-fn header_with(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64, separated: u64) {
+/// Segments of a large delta cover at least `1 << MIN_SEGMENT_LOG` bytes of new data each.
+const MIN_SEGMENT_LOG: u32 = 25;
+
+fn size_diff(base: &[u8], new: &[u8]) -> u64 {
     let diff = i128::try_from(new.len()).unwrap_or(i128::MAX)
         - i128::try_from(base.len()).unwrap_or(i128::MAX);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let zigzag = ((diff << 1) ^ (diff >> 127)) as u64;
-    write_varint(out, (zigzag << 2) | (separated << 1) | mode);
+    zigzag
+}
+
+/// Header of a splice: size difference and a two-bit mode with the low bit set.
+fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
+    write_varint(out, (size_diff(base, new) << 2) | mode);
+}
+
+/// Header of a coded delta: size difference, a two-bit layout and a clear low bit.
+fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
+    write_varint(out, (size_diff(base, new) << 3) | (layout << 1) | MODE_CODED);
+}
+
+/// Mode, layout and size difference from a header value.
+fn parse_header(head: u64) -> (u64, u64, u64) {
+    if head & 1 == MODE_CODED {
+        (MODE_CODED, (head >> 1) & 3, head >> 3)
+    } else {
+        (head & 3, 0, head >> 2)
+    }
+}
+
+fn threads_available() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+/// Runs `work` for every index below `count` on up to `threads` threads, in any order.
+fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            break done;
+                        }
+                        done.push((i, work(i)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    results.sort_unstable_by_key(|r| r.0);
+    results.into_iter().map(|r| r.1).collect()
 }
 
 /// Encodes a single replaced region: everything outside it is unchanged.
@@ -110,6 +164,7 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     level: u8,
+    threads: usize,
 }
 
 impl Options {
@@ -120,7 +175,14 @@ impl Options {
     /// produces the same format, so the decoder does not need to know it.
     #[must_use]
     pub const fn level(level: u8) -> Self {
-        Self { level }
+        Self { level, threads: 0 }
+    }
+
+    /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
+    /// of 8 MiB or more are split into segments that are coded, and decoded, in parallel.
+    #[must_use]
+    pub const fn threads(self, threads: usize) -> Self {
+        Self { threads, ..self }
     }
 }
 
@@ -139,7 +201,7 @@ const DEFAULT_LEVEL: u8 = 3;
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     let (head, _) = read_varint(delta)?;
-    let zigzag = head >> 2;
+    let (_, _, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
     usize::try_from(len).map_err(|_| Error::Corrupt)
@@ -166,15 +228,38 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     }
     let level =
         u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
-    let (mut coded, separated) = encode::encode_into(
-        base,
-        new,
-        Vec::with_capacity(16 + new.len() / 8),
-        encode::Config::level(level),
-    );
-    let mut head = Vec::with_capacity(10);
-    header_with(&mut head, base, new, MODE_CODED, u64::from(separated));
-    coded.splice(0..0, head);
+    let threads = match tune::get("THREADS", options.threads) {
+        0 => threads_available(),
+        n => n,
+    };
+    let shared = encode::Shared::build(base, new, encode::Config::level(level), threads);
+    // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
+    let segment_log = (new.len() / (2 * threads).max(1))
+        .max(1)
+        .ilog2()
+        .max(MIN_SEGMENT_LOG);
+    let segment = 1usize << segment_log;
+    let mut coded = Vec::with_capacity(16 + new.len() / 8);
+    if threads > 1 && new.len() >= 2 * segment {
+        coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
+        write_varint(&mut coded, u64::from(segment_log));
+        let count = new.len().div_ceil(segment);
+        let cursors: Vec<usize> = (0..count).map(|k| shared.cursor_for(k * segment)).collect();
+        let parts = parallel(count, threads, |k| {
+            let end = ((k + 1) * segment).min(new.len());
+            shared.encode_segment(k * segment, end, cursors[k])
+        });
+        for ((body, separated), cursor) in parts.iter().zip(&cursors) {
+            write_varint(&mut coded, *cursor as u64);
+            write_varint(&mut coded, ((body.len() as u64) << 1) | u64::from(*separated));
+            coded.extend_from_slice(body);
+        }
+    } else {
+        let (body, separated) = shared.encode_segment(0, new.len(), 0);
+        let layout = if separated { LAYOUT_SEPARATED } else { LAYOUT_INLINE };
+        coded_header(&mut coded, base, new, layout);
+        coded.extend_from_slice(&body);
+    }
     match simple {
         Some(simple) if simple.len() <= coded.len() => simple,
         _ if coded.len() > inserted + STORED_MARGIN => {
@@ -187,6 +272,45 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         }
         _ => coded,
     }
+}
+
+/// Decodes the independent segments of a large delta in parallel.
+fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+    let mut pos = 0;
+    let next = |pos: &mut usize| -> Result<u64, Error> {
+        let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
+        *pos += used;
+        Ok(value)
+    };
+    let log = next(&mut pos)?;
+    if !(16..=40).contains(&log) {
+        return Err(Error::Corrupt);
+    }
+    let segment = 1usize << log;
+    let count = new_len.div_ceil(segment);
+    let mut parts = Vec::with_capacity(count.min(data.len()));
+    for _ in 0..count {
+        let cursor = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+        let word = next(&mut pos)?;
+        let len = usize::try_from(word >> 1).map_err(|_| Error::Corrupt)?;
+        let body = data.get(pos..pos.saturating_add(len)).ok_or(Error::Truncated)?;
+        pos += len;
+        parts.push((cursor, word & 1 == 1, body));
+    }
+    let decoded = parallel(count, threads_available(), |k| {
+        let (cursor, separated, body) = parts[k];
+        let len = segment.min(new_len - k * segment);
+        if separated {
+            codec::decode_separated(base, body, len, cursor)
+        } else {
+            codec::decode(base, body, len, cursor)
+        }
+    });
+    let mut out = Vec::with_capacity(new_len);
+    for part in decoded {
+        out.extend_from_slice(&part?);
+    }
+    Ok(out)
 }
 
 /// Rebuilds the data a delta was made from, given the same `base`.
@@ -210,13 +334,7 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let (head, mut used) = read_varint(delta)?;
-    let mode = if head & 1 == MODE_CODED {
-        MODE_CODED
-    } else {
-        head & 3
-    };
-    let separated = mode == MODE_CODED && head & 2 != 0;
-    let zigzag = head >> 2;
+    let (mode, layout, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
     let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
@@ -224,8 +342,12 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         return Err(Error::TooLarge);
     }
     match mode {
-        MODE_CODED if separated => codec::decode_separated(base, &delta[used..], new_len),
-        MODE_CODED => codec::decode(base, &delta[used..], new_len),
+        MODE_CODED => match layout {
+            LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0),
+            LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0),
+            LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
+            _ => Err(Error::Corrupt),
+        },
         MODE_SPLICE | MODE_INSERT_OR_REMOVE => {
             let (prefix, n) = read_varint(&delta[used..])?;
             used += n;

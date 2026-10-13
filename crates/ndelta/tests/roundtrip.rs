@@ -215,3 +215,15 @@ fn output_limit_is_enforced() {
     assert_eq!(ndelta::decode_with_limit(base, &delta, 9_999), Err(ndelta::Error::TooLarge));
     assert_eq!(ndelta::decode_with_limit(base, &delta, 10_000).unwrap(), new);
 }
+
+#[test]
+fn large_inputs_use_parallel_segments() {
+    let mut rng = Rng(4242);
+    let base = text(&mut rng, 65 << 20);
+    let new = mutate(&mut rng, &base, 300);
+    for threads in [1, 4] {
+        let options = ndelta::Options::level(1).threads(threads);
+        let delta = ndelta::encode_with(&base, &new, options);
+        assert!(ndelta::decode(&base, &delta).unwrap() == new, "threads {threads}");
+    }
+}
