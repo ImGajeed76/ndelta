@@ -38,6 +38,8 @@ pub enum Error {
     Corrupt,
     /// The delta would produce more output than the caller allowed.
     TooLarge,
+    /// The delta was written in a format version this library does not know.
+    UnsupportedVersion,
 }
 
 impl fmt::Display for Error {
@@ -46,11 +48,28 @@ impl fmt::Display for Error {
             Self::Truncated => "delta is truncated",
             Self::Corrupt => "delta is corrupt or does not match the base",
             Self::TooLarge => "delta output exceeds the allowed size",
+            Self::UnsupportedVersion => "delta format version is not supported",
         })
     }
 }
 
 impl std::error::Error for Error {}
+
+/// First byte of every delta: the magic nibble `0xD` and the format version in the low nibble.
+const MAGIC: u8 = 0xD0;
+pub(crate) const VERSION_BYTE: u8 = MAGIC | 1;
+
+/// The delta after its version byte.
+pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
+    let (&first, rest) = delta.split_first().ok_or(Error::Truncated)?;
+    if first & 0xF0 != MAGIC {
+        return Err(Error::Corrupt);
+    }
+    if first != VERSION_BYTE {
+        return Err(Error::UnsupportedVersion);
+    }
+    Ok(rest)
+}
 
 pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -241,7 +260,7 @@ const DEFAULT_LEVEL: u8 = 3;
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
-    let (head, _) = read_varint(delta)?;
+    let (head, _) = read_varint(versioned(delta)?)?;
     let (_, _, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
@@ -257,6 +276,15 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let body = encode_body(base, new, options);
+    let mut delta = Vec::with_capacity(1 + body.len());
+    delta.push(VERSION_BYTE);
+    delta.extend_from_slice(&body);
+    delta
+}
+
+/// A delta without its version byte.
+fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
@@ -407,6 +435,7 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let delta = versioned(delta)?;
     let (head, mut used) = read_varint(delta)?;
     let (mode, layout, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);

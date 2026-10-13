@@ -1,12 +1,19 @@
-# ndelta delta format (draft, not frozen)
+# ndelta delta format, version 1 (draft, not frozen)
 
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
 high bit = more follows).
 
+## Version byte
+
+Every delta starts with one byte: the magic nibble `0xD` in the high half and the format
+version in the low half. This document describes version 1, so the byte is `0xD1`. Decoders
+reject other magic values as not an ndelta delta and other versions as unsupported. Streams
+carry the same byte first.
+
 ## Header
 
-The delta starts with one varint `h`.
+After the version byte comes one varint `h`.
 
 - `h & 1 == 1`: a **splice**. `h & 3` is the mode, `h >> 2` the size difference.
   - `0b01` splice: varint `prefix`, varint `removed`, then the inserted bytes to the end.

@@ -306,3 +306,38 @@ fn streaming_matches_in_memory_decoding() {
         );
     }
 }
+
+#[test]
+fn deltas_carry_a_format_version() {
+    let base = b"the quick brown fox jumps over the lazy dog".repeat(50);
+    let mut new = base.clone();
+    new[700..705].copy_from_slice(b"QUICK");
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(delta[0], 0xD1, "level {level}");
+        let mut future = delta.clone();
+        future[0] = 0xD2;
+        assert_eq!(
+            ndelta::decode(&base, &future),
+            Err(ndelta::Error::UnsupportedVersion)
+        );
+        let mut foreign = delta.clone();
+        foreign[0] = 0x28;
+        assert_eq!(ndelta::decode(&base, &foreign), Err(ndelta::Error::Corrupt));
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+        let mut out = Vec::new();
+        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        assert_eq!(out, new);
+        assert!(ndelta::decode_stream(&base, &future[..], &mut Vec::new()).is_err());
+    }
+    let mut streamed = Vec::new();
+    ndelta::encode_stream(
+        &base,
+        &new[..],
+        new.len() as u64,
+        &mut streamed,
+        ndelta::Options::default(),
+    )
+    .unwrap();
+    assert_eq!(streamed[0], 0xD1);
+}

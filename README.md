@@ -115,7 +115,9 @@ region, so a delta never grows past the input by more than a few bytes.
 
 ## Format
 
-A varint header holds the size difference and the mode:
+Every delta starts with a version byte (`0xD1`: magic nibble `0xD`, format version 1), so a
+decoder can recognise ndelta deltas and refuse versions it does not know. Then a varint header
+holds the size difference and the mode:
 
 - **coded**, with literals either inline or as a separate rANS block stream;
 - **splice**, which is prefix length, removed length and inserted bytes;

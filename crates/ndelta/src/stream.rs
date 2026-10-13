@@ -55,7 +55,7 @@ pub fn encode_stream(
     }
     let threads = options.thread_count();
     let shared = encode::Shared::build(base, None, None, total, options.config(), threads);
-    let mut head = Vec::new();
+    let mut head = vec![crate::VERSION_BYTE];
     segmented_header(&mut head, base.len() as u64, new_len);
     write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
     out.write_all(&head)?;
@@ -113,8 +113,11 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 /// Returns reading or writing errors, and `InvalidData` if the delta is malformed or does
 /// not belong to `base`.
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
+    let mut version = [0u8];
+    delta.read_exact(&mut version)?;
+    crate::versioned(&version).map_err(invalid)?;
     let head = read_varint_io(&mut delta)?;
-    let mut head_bytes = Vec::new();
+    let mut head_bytes = vec![crate::VERSION_BYTE];
     write_varint(&mut head_bytes, head);
     let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
     let segmented = head & 1 == 0 && (head >> 1) & 3 == crate::LAYOUT_SEGMENTED;
