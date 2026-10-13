@@ -1114,6 +1114,7 @@ fn encode_separated(
 
 #[cfg(feature = "research")]
 #[doc(hidden)]
+#[allow(clippy::format_collect, clippy::cast_possible_wrap)]
 pub mod stats {
     use std::cell::RefCell;
 
