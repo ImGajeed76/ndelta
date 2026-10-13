@@ -135,6 +135,8 @@ pub(crate) struct Config {
     all_lengths: usize,
     skip_after: usize,
     greedy: bool,
+    /// Whether the greedy parser looks one position ahead before taking a match.
+    lazy: bool,
     /// Percent by which a separated-literal delta may be larger and still be preferred.
     separate_slack: usize,
 }
@@ -144,6 +146,10 @@ pub(crate) const MAX_LEVEL: u8 = 5;
 /// After `skip_after` positions without a match, the search step grows by one every
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
 const SKIP_SHIFT: u32 = 5;
+
+/// Estimated bits by which the next position's match must beat the current one for the lazy
+/// parser to emit a literal first.
+const LAZY_MARGIN: i64 = 12;
 
 impl Config {
     pub(crate) fn level(level: u8) -> Self {
@@ -163,24 +169,17 @@ impl Config {
                 all_lengths: 2,
                 skip_after: 32,
                 greedy: true,
+                lazy: true,
                 separate_slack: 3,
             },
             2 => Self {
-                dense_stride: 1,
-                far_stride: 8,
-                margin: 4096,
-                base_ways: 4,
-                target_ways: 4,
-                target_edge: 64,
-                base_copy_edge: 64,
-                suffix_array: false,
-                sa_side: 0,
-                sa_steps: 0,
-                nice: 128,
-                all_lengths: 16,
-                skip_after: 128,
                 greedy: false,
+                lazy: false,
+                nice: 32,
+                all_lengths: 4,
+                skip_after: 64,
                 separate_slack: 2,
+                ..Self::level(1)
             },
             3 => Self {
                 dense_stride: 1,
@@ -197,6 +196,7 @@ impl Config {
                 all_lengths: 24,
                 skip_after: 256,
                 greedy: false,
+                lazy: false,
                 separate_slack: 0,
             },
             4 => Self {
@@ -231,6 +231,7 @@ impl Config {
         c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
+        c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
         c
     }
@@ -667,6 +668,28 @@ impl Parser<'_> {
             .encode_literal(&mut self.enc, &mut self.st, prev, self.new[i], matched);
     }
 
+    /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking.
+    fn best_greedy(
+        &self,
+        st: &State,
+        i: usize,
+        pending: usize,
+        search: bool,
+        cands: &mut Vec<Cand>,
+    ) -> Option<(i64, Cand)> {
+        self.candidates(st, i, pending, search, cands);
+        cands
+            .iter()
+            .filter(|c| c.len >= Self::min_len(c.src))
+            .map(|c| {
+                let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
+                let gain = i64::try_from(c.len).unwrap_or(i64::MAX / 16) * 8;
+                (gain - Self::source_bits(st, st.canonical(c.src)) - len_bits, *c)
+            })
+            .max_by_key(|&(score, _)| score)
+            .filter(|&(score, _)| score > 8)
+    }
+
     /// One pass, taking the best-looking match at each position: the fast levels.
     fn greedy(&mut self) {
         let n = self.new.len();
@@ -678,24 +701,19 @@ impl Parser<'_> {
             let search = self.misses < self.cfg.skip_after
                 || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
             let st = self.st;
-            self.candidates(&st, i, pending, search, &mut cands);
-            let best = cands
-                .iter()
-                .filter(|c| c.len >= Self::min_len(c.src))
-                .map(|c| {
-                    let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
-                    let gain = i64::try_from(c.len).unwrap_or(i64::MAX / 16) * 8;
-                    (
-                        gain - Self::source_bits(&st, st.canonical(c.src)) - len_bits,
-                        *c,
-                    )
-                })
-                .max_by_key(|&(score, _)| score);
-            let Some((score, c)) = best.filter(|&(score, _)| score > 8) else {
+            let Some((score, c)) = self.best_greedy(&st, i, pending, search, &mut cands) else {
                 self.misses += 1;
                 i += 1;
                 continue;
             };
+            if self.cfg.lazy && c.len < self.cfg.nice && i + 1 < n {
+                let next = self.best_greedy(&st, i + 1, pending, search, &mut cands);
+                if next.is_some_and(|(next_score, _)| next_score > score + LAZY_MARGIN) {
+                    self.misses = 0;
+                    i += 1;
+                    continue;
+                }
+            }
             let _ = score;
             self.misses = 0;
             let from = i - c.back;
