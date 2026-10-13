@@ -380,6 +380,7 @@ fn records_changing_in_the_same_places() {
         let mut header = text(&mut rng, 512);
         header.truncate(512);
         let mut changed = header.clone();
+        changed[3] ^= 1;
         changed[136..148].copy_from_slice(b"14513352010\0");
         changed[148..156].copy_from_slice(format!("{:06o}\0 ", 10_000 + member).as_bytes());
         let len = 200 + rng.below(3000);

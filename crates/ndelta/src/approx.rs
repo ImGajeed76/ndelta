@@ -87,8 +87,15 @@ impl Approx {
     /// within the current cluster's span.
     #[inline]
     fn predicted(&self, p: usize) -> Option<u8> {
-        let offset = p.wrapping_sub(self.cluster_start);
-        (offset < CLUSTER_SPAN).then(|| self.prev_cluster[offset])
+        self.cluster_offset(p)
+            .map(|offset| self.prev_cluster[offset])
+    }
+
+    /// Where `p` lies in the open cluster, if one is open there.
+    #[inline]
+    fn cluster_offset(&self, p: usize) -> Option<usize> {
+        p.checked_sub(self.cluster_start)
+            .filter(|&offset| offset < CLUSTER_SPAN)
     }
 
     #[inline]
@@ -104,12 +111,13 @@ impl Approx {
     #[inline]
     fn record_cluster(&mut self, p: usize, diff: u8) {
         if diff != 0 {
-            if p.wrapping_sub(self.cluster_start) >= CLUSTER_SPAN {
+            let offset = self.cluster_offset(p).unwrap_or_else(|| {
                 self.prev_cluster = self.cluster;
                 self.cluster = [0; CLUSTER_SPAN];
                 self.cluster_start = p;
-            }
-            self.cluster[p - self.cluster_start] = diff;
+                0
+            });
+            self.cluster[offset] = diff;
         }
         self.record(p, diff);
     }
@@ -377,6 +385,39 @@ impl Approx {
             k += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::Approx;
+    use crate::rc::{Decoder, Encoder};
+
+    /// Copies of records whose changes repeat, starting right at the first output byte.
+    #[test]
+    fn clusters_roundtrip_from_the_first_byte() {
+        let base: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut new = base.clone();
+        for record in (0..4096).step_by(512) {
+            new[record + 3] ^= 0x10;
+            new[record + 20] = new[record + 20].wrapping_add(5);
+        }
+        let copies = [(0, 1000), (1000, 3096)];
+        let mut enc = Encoder::new(Vec::new());
+        let mut model = Approx::new(false, true);
+        for &(at, len) in &copies {
+            model.encode(&mut enc, &base, at, &new[at..at + len], at);
+        }
+        let data = enc.finish(0);
+        let mut dec = Decoder::new(&data);
+        let mut model = Approx::new(false, true);
+        let mut out = Vec::new();
+        for &(at, len) in &copies {
+            out.extend_from_slice(&base[at..at + len]);
+            model.decode(&mut dec, &base, at, &mut out, at).unwrap();
+        }
+        assert_eq!(out, new);
     }
 }
 
