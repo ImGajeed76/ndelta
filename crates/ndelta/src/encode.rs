@@ -1005,7 +1005,13 @@ impl<'a> Shared<'a> {
                     Layout::Separated,
                 )
             } else {
-                let inline = (encode_inline(base, new, &ops, cursor), Layout::Inline);
+                // The parser coded its path inline as it went (the greedy one does not).
+                let inline = if cfg.greedy {
+                    encode_inline(base, new, &ops, cursor)
+                } else {
+                    std::mem::replace(&mut parser.enc, Encoder::new(Vec::new())).finish(0)
+                };
+                let inline = (inline, Layout::Inline);
                 if literals < SEPARATE_MIN_LITERALS {
                     inline
                 } else {
