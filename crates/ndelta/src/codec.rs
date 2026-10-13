@@ -147,7 +147,13 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(base: &[u8]) -> Self {
+        let mut model = Self::cold();
+        model.lit.seed_from(base_sample(base));
+        model
+    }
+
+    fn cold() -> Self {
         Self {
             is_copy: [0; STATES],
             is_rep0: [0; STATES],
@@ -165,15 +171,15 @@ impl Model {
         }
     }
 
-    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, prev: u8, byte: u8, base: &[u8]) {
+    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, ctx: u16, byte: u8, base: &[u8]) {
         enc.bit(&mut self.is_copy[st.state], false);
         let matched = st.match_byte(base);
-        self.lit.encode(enc, prev, byte, matched);
+        self.lit.encode(enc, ctx, byte, matched);
         st.push(Class::Lit);
     }
 
-    pub(crate) fn literal_price(&self, st: &State, prev: u8, byte: u8, base: &[u8]) -> u32 {
-        price(self.is_copy[st.state], false) + self.lit.price(prev, byte, st.match_byte(base))
+    pub(crate) fn literal_price(&self, st: &State, ctx: u16, byte: u8, base: &[u8]) -> u32 {
+        price(self.is_copy[st.state], false) + self.lit.price(ctx, byte, st.match_byte(base))
     }
 
     /// Price of a run of literals, assuming the state settles after the first one.
@@ -181,8 +187,7 @@ impl Model {
         let mut total = 0;
         let mut st = *st;
         for i in start..end {
-            let prev = if i == 0 { 0 } else { data[i - 1] };
-            total += self.literal_price(&st, prev, data[i], base);
+            total += self.literal_price(&st, lit_context(data, i), data[i], base);
             st.push(Class::Lit);
         }
         total
@@ -312,10 +317,51 @@ impl Model {
 const LEN_CACHE: usize = 64;
 const EPOCH_COPIES: u32 = 1;
 
+const SAMPLE_CHUNK: usize = 4096;
+const SAMPLE_CHUNKS: usize = 16;
+
+/// Up to `SAMPLE_CHUNKS` evenly spaced chunks of the base, enough to estimate byte statistics.
+fn base_sample(base: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let whole = base.len() <= SAMPLE_CHUNK * SAMPLE_CHUNKS;
+    let step = if whole { base.len().max(1) } else { base.len() / SAMPLE_CHUNKS };
+    let len = if whole { base.len() } else { SAMPLE_CHUNK };
+    base.chunks(step).flat_map(move |c| &c[..len.min(c.len())]).copied()
+}
+
+/// Literal context from the bytes before position `i`.
+#[inline]
+pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
+    let b2 = if i >= 2 { data[i - 2] } else { 0 };
+    let p1 = if i >= 1 { u16::from(data[i - 1]) } else { 0 };
+    let p2 = u16::from(b2);
+    match crate::tune::get("LITCTX", 1) {
+        1 => p1,
+        2 => (p1 | (p2 << 8)).wrapping_mul(0x9E37) >> 4,
+        3 => p1 | ((p2 >> 4) << 8),
+        4 => p1 | (u16::from(class(b2)) << 8),
+        _ => p1 | (u16::from(class(b2) * 4 + class(if i >= 3 { data[i - 3] } else { 0 }).min(3)) << 8),
+    }
+}
+
+/// Coarse character class: 0 other, 1 space/control, 2 letter, 3 digit… used for context.
+const fn class(b: u8) -> u8 {
+    match b {
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => 2,
+        b'0'..=b'9' => 3,
+        b' ' | b'\t' => 1,
+        b'\n' | b'\r' => 4,
+        b'(' | b')' | b'[' | b']' | b'{' | b'}' => 5,
+        b'.' | b',' | b';' | b':' => 6,
+        b'"' | b'\'' | b'`' => 7,
+        128..=255 => 8,
+        _ => 0,
+    }
+}
+
 pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(stream.len() << 6).saturating_add(1 << 16)));
     let mut dec = Decoder::new(stream);
-    let mut model = Model::new();
+    let mut model = Model::new(base);
     let mut st = State::new();
     while out.len() < new_len {
         if dec.overrun() {
@@ -324,9 +370,13 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
         let s = st.state;
         let last = st.last();
         if !dec.bit(&mut model.is_copy[s]) {
-            let prev = out.last().copied().unwrap_or(0);
+            let ctx = lit_context(&out, out.len());
             let matched = st.match_byte(base);
-            out.push(model.lit.decode(&mut dec, prev, matched));
+            out.push(model.lit.decode(&mut dec, ctx, matched));
+            #[cfg(feature = "research")]
+            if std::env::var_os("NDTRACE").is_some() {
+                eprintln!("D{} lit {:?}", out.len() - 1, char::from(out[out.len() - 1]));
+            }
             st.push(Class::Lit);
             continue;
         }
@@ -347,6 +397,10 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
             }
             #[allow(clippy::cast_possible_truncation)]
             let (dist, len) = (dist as usize, len as usize);
+            #[cfg(feature = "research")]
+            if std::env::var_os("NDTRACE").is_some() {
+                eprintln!("D{} copy Target({dist}) len {len} reps {:?}", out.len(), st.reps);
+            }
             let start = out.len() - dist;
             if dist >= len {
                 out.extend_from_within(start..start + len);
@@ -371,6 +425,10 @@ pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u
             #[allow(clippy::cast_possible_truncation)]
             (Src::Base(offset.min(u64::MAX >> 1) as usize), len)
         };
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDTRACE").is_some() {
+            eprintln!("D{} copy {copy:?} len {len} reps {:?}", out.len(), st.reps);
+        }
         if len > remaining {
             return Err(Error::Corrupt);
         }

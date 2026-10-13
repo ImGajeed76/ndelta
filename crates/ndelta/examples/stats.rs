@@ -1,7 +1,7 @@
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 fn main() {
-    let mut total = [0u64; 24];
+    let mut total = [0u64; 32];
     let mut bytes = 0;
     for path in std::env::args().skip(1) {
         let base = std::fs::read(format!("{path}.base")).unwrap();
@@ -13,12 +13,12 @@ fn main() {
     }
     let kb = |b: u64| b as f64 / 8.0 / 1024.0;
     println!("delta bytes {bytes}  dp positions {} candidates {} blocks {}", total[20], total[21], total[22]);
-    println!("literals: {:.1} KiB over {} literal ops... (count n/a)", kb(total[0]), "");
+    println!("literals: {:.1} KiB over {} bytes = {:.2} bits/byte", kb(total[0]), total[1], total[0] as f64 / total[1] as f64);
     for (k, name) in ["rep0", "rep", "base", "target"].iter().enumerate() {
         let i = (k + 1) * 3 + 2;
         println!(
             "{name:>6}: n={:>6} flags {:.1} KiB dist {:.1} KiB len {:.1} KiB",
-            total[17 + k],
+            total[25 + k],
             kb(total[i]),
             kb(total[i + 1]),
             kb(total[i + 2])

@@ -16,6 +16,10 @@ fn main() {
         }
     }
     let enc = t.elapsed() / rounds;
+    for (base, new) in &pairs {
+        let delta = ndelta::encode(base, new);
+        assert!(ndelta::decode(base, &delta).unwrap() == *new, "roundtrip failed");
+    }
     if std::env::var_os("SLOWEST").is_some() {
         let mut times: Vec<(std::time::Duration, usize, usize, &str)> = pairs
             .iter()

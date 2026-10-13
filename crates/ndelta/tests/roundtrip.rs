@@ -131,6 +131,10 @@ fn unrelated_and_repetitive() {
     let mut rng = Rng(5);
     let base = text(&mut rng, 30000);
     let new = text(&mut rng, 30000);
+    if std::env::var_os("DUMP").is_some() {
+        std::fs::write("./u.base", &base).unwrap();
+        std::fs::write("./u.new", &new).unwrap();
+    }
     check(&base, &new);
     check(&base, &vec![b'x'; 70000]);
     check(&vec![0; 1000], &vec![0; 100_000]);

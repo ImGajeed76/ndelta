@@ -234,8 +234,8 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    fn prev(&self, i: usize) -> u8 {
-        if i == 0 { 0 } else { self.new[i - 1] }
+    fn prev(&self, i: usize) -> u16 {
+        crate::codec::lit_context(self.new, i)
     }
 
     fn push_cand(cands: &mut Vec<Cand>, src: Src, len: usize, back: usize) {
@@ -463,7 +463,10 @@ impl Parser<'_> {
             match src {
                 None => {
                     #[cfg(feature = "research")]
-                    stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.base));
+                    {
+                        stats::add(0, self.model.literal_price(&self.st, self.prev(i), self.new[i], self.base));
+                        stats::add(1, 1 << crate::rc::PRICE_FRAC);
+                    }
                     #[cfg(feature = "research")]
                     if std::env::var_os("NDTRACE").is_some() {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
@@ -502,7 +505,7 @@ impl Parser<'_> {
                         stats::add(kind * 3 + 2, parts[0]);
                         stats::add(kind * 3 + 3, parts[1]);
                         stats::add(kind * 3 + 4, parts[2]);
-                        stats::add(16 + kind, 1 << crate::rc::PRICE_FRAC);
+                        stats::add(24 + kind, 1 << crate::rc::PRICE_FRAC);
                     }
                     #[cfg(feature = "research")]
                     if std::env::var_os("NDTRACE").is_some() {
@@ -555,7 +558,7 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     let mut parser = Parser {
         base,
         new,
-        model: Model::new(),
+        model: Model::new(base),
         st: State::new(),
         enc: Encoder::new(out),
         base_index,
@@ -584,7 +587,7 @@ pub mod stats {
     use std::cell::RefCell;
 
     thread_local! {
-        static BITS: RefCell<[u64; 24]> = const { RefCell::new([0; 24]) };
+        static BITS: RefCell<[u64; 32]> = const { RefCell::new([0; 32]) };
     }
 
     pub(crate) fn add(slot: usize, price: u32) {
@@ -594,7 +597,7 @@ pub mod stats {
     /// Accumulated price statistics in bits: literals, copies, then per copy kind
     /// (rep0, rep, base, target) flags/distance/length, then copy counts per kind.
     #[must_use]
-    pub fn take() -> [u64; 24] {
+    pub fn take() -> [u64; 32] {
         BITS.with(|b| std::mem::take(&mut *b.borrow_mut()).map(|x| x >> crate::rc::PRICE_FRAC))
     }
 }

@@ -20,6 +20,12 @@ const MAX_COUNT: u32 = 15;
 /// rate slows down to 1/16.
 const SHIFTS: [u32; 16] = [1, 1, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
 
+/// A probability of a zero bit `p` (out of `PROB_ONE`) that has already seen `count` updates.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn make_prob(p: u16, count: u16) -> Prob {
+    (u32::from(p) ^ HALF | (u32::from(count.min(MAX_COUNT as u16)) << PROB_BITS)) as u16
+}
+
 #[inline(always)]
 fn get(prob: Prob) -> u32 {
     (u32::from(prob) & PROB_MASK) ^ HALF
@@ -217,7 +223,7 @@ impl<'a> Decoder<'a> {
             self.range = bound;
         }
         update(prob, bit);
-        if self.range < TOP {
+        while self.range < TOP {
             self.range <<= 8;
             self.code = (self.code << 8) | u32::from(self.next_byte());
         }
@@ -285,6 +291,48 @@ mod tests {
             assert_eq!(dec.bit(&mut probs[i % 4]), b);
             if i % 97 == 0 {
                 assert_eq!(dec.direct(17), i as u64 & 0x1_ffff);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_bits_mixed_with_modeled() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut ops = Vec::new();
+        for _ in 0..200_000 {
+            let r = next();
+            if r % 3 == 0 {
+                let count = (r >> 8) as u32 % 41;
+                let value = next() & ((1u64 << count) - 1);
+                ops.push((true, count, value));
+            } else {
+                let skewed = (r >> 30) % 64 != 0;
+                ops.push((false, (r >> 8) as u32 % 4, u64::from(!skewed && (r >> 20) & 1 == 1)));
+            }
+        }
+        let mut probs = [0; 4];
+        let mut enc = Encoder::new(Vec::new());
+        for &(direct, a, v) in &ops {
+            if direct {
+                enc.direct(v, a);
+            } else {
+                enc.bit(&mut probs[a as usize], v == 1);
+            }
+        }
+        let out = enc.finish(0);
+        let mut probs = [0; 4];
+        let mut dec = Decoder::new(&out);
+        for (i, &(direct, a, v)) in ops.iter().enumerate() {
+            if direct {
+                assert_eq!(dec.direct(a), v, "op {i}");
+            } else {
+                assert_eq!(dec.bit(&mut probs[a as usize]), v == 1, "op {i}");
             }
         }
     }
