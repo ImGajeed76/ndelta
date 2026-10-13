@@ -14,3 +14,14 @@ Ideas this work builds on, and who they come from. Details and links are in
   prefix plus long-distance matching; the main baseline.
 - **Bit-optimal LZ77**: P. Ferragina, I. Nitto, R. Venturini (SODA 2009).
 - **Zucchini/Courgette** (Google Chrome): reference and label correction for executables.
+- **Asymmetric numeral systems (rANS)**: Jarek Duda. Interleaved rANS as popularized by
+  Fabian Giesen (ryg_rans). Used for the separated literal stream.
+- **divsufsort**: Yuta Mori (suffix array construction); Rust port by Amos Wenger.
+- **Longest previous factor via suffix array and LCP**: Crochemore, Ilie and others.
+- **Adaptive-rate probability counters**: PAQ/LPAQ family (Matt Mahoney and contributors),
+  LZMA (Igor Pavlov).
+- **Repeat offsets**: LZMA rep0–rep3 and zstd repcodes. The diagonal rep here is the delta
+  analogue of zstd's offset repeat.
+- **Skip acceleration over incompressible data**: LZ4 (Yann Collet).
+- **BCJ x86 filter** (tried; negative here): xz/LZMA SDK (Igor Pavlov, Lasse Collin).
+- **deltabench** corpus and harness: Oliver Seifert.

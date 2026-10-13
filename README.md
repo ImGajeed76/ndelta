@@ -1,0 +1,99 @@
+# ndelta
+
+Delta compression built for text, usable for anything. *(Working name.)*
+
+Given an old version of a file (the *base*) and a new one, `ndelta` produces a small patch
+that rebuilds the new version from the base. It is designed around how people actually edit
+text: single-character fixes, scattered word and line changes, inserted and moved blocks,
+rewrites. It still works on binaries, data files and archives.
+
+```rust
+let base = b"fn main() {\n    println!(\"hello\");\n}\n";
+let new = b"fn main() {\n    println!(\"hello, world\");\n}\n";
+let delta = ndelta::encode(base, new);
+assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
+
+// Levels 1 (fastest) to 5 (smallest) produce the same format.
+let small = ndelta::encode_with(base, new, ndelta::Options::level(4));
+```
+
+## Results so far
+
+Real file histories: 643 held-out (old, new) pairs from tokio, rust-analyzer and mdn/content,
+7.5 MB of new data. Total delta size (smaller is better):
+
+| tool | bytes | vs zstd -19 |
+|---|---|---|
+| gdelta | 136,882 | +110% |
+| xpatch | 92,626 | +42% |
+| zstd --patch-from -3 | 78,945 | +21% |
+| zstd --patch-from -19 | 65,136 | — |
+| **ndelta level 1** | **61,770** | −5% |
+| **ndelta level 3 (default)** | **47,884** | **−26%** |
+| **ndelta level 4** | **47,188** | **−28%** |
+
+On [deltabench](https://github.com/ImGajeed76/deltabench), ndelta has the smallest deltas
+in every text group (source and documents; single edits and big edits), typically 5–35%
+below `zstd -19`. One example is zstd's own patch-from benchmark pair, WordPress
+5.3.1→5.3.2 (46 MB): 4,580 bytes against 11,260 for `zstd -19 --long`. Binaries and CSV
+data are close to `zstd -19`, and work on them continues. See `research/LOG.md` for every
+experiment, including the ones that failed.
+
+## How it works
+
+**Cursor-relative copies.** The decoder keeps a cursor into the base, where the last copy
+ended. Most edits continue right there, so "copy from the cursor" costs a few bits.
+Other sources are:
+
+- earlier cursors;
+- a *diagonal* cursor that steps over a same-length substitution;
+- a signed distance from the cursor;
+- an earlier part of the new file.
+
+Short phrases borrowed from elsewhere do not move the cursor (the *anchor* rule), so the
+alignment survives them.
+
+**Adaptive binary range coding with trained priors.** Every decision is coded with
+probabilities that adapt as the delta is decoded, at a rate of about `1/(n+1.5)` for a
+probability updated `n` times, so they learn quickly from a few samples. They start from
+priors trained on real file histories rather than from even odds. Small patches, which are
+most patches, do not pay to warm up a model.
+
+**Literals predicted from the base.** Bytes that must be sent literally are coded with an
+order-1 context model whose tables start from the base's own byte and byte-pair statistics.
+Both sides compute these from a sample of the base. After a copy, the byte the copy would
+have continued with steers the first bits (LZMA's matched literal). Literal-heavy deltas can
+instead put their literals in a separate block stream coded with interleaved rANS, which
+decodes much faster.
+
+**Optimal parsing.** The encoder finds matches with hash buckets and, from level 4, a suffix
+array over base and new. It chooses operations by dynamic programming over the live model
+prices. Unchanged stretches are taken as one long copy, so the expensive search only
+happens around edits. Level 1 uses a greedy parser instead.
+
+**Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
+for a one-character change). Incompressible input falls back to a splice of the changed
+region, so a delta never grows past the input by more than a few bytes.
+
+## Format
+
+A varint header holds the size difference and the mode:
+
+- **coded**, with literals either inline or as a separate rANS block stream;
+- **splice**, which is prefix length, removed length and inserted bytes;
+- **insert-or-remove**.
+
+The range-coded body has no further framing and is trimmed to the bytes it needs. The format
+is not yet frozen.
+
+## Safety
+
+The library has no `unsafe` code (`unsafe_code = "deny"`) and is lint-clean under
+`clippy::pedantic`. Decoding validates every operation against the base and the output
+size. Randomized roundtrip tests and corruption tests (bit flips, truncation, random
+garbage) run with `cargo test`, and the decoder returns an error rather than panicking.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Ideas this work builds on are credited in
+[research/CREDITS.md](research/CREDITS.md).
