@@ -833,18 +833,23 @@ pub(crate) enum Layout {
 /// Match structures over the base (and new data) shared by every segment of one encode.
 pub(crate) struct Shared<'a> {
     base: &'a [u8],
-    new: &'a [u8],
+    new_len: usize,
     base_index: BaseIndex,
     sa: Option<crate::sa::SaIndex>,
     cfg: Config,
 }
 
 impl<'a> Shared<'a> {
-    pub(crate) fn build(base: &'a [u8], new: &'a [u8], cfg: Config, threads: usize) -> Self {
-        let prefix = match_len(base, new);
-        let suffix = common_suffix(&base[prefix..], &new[prefix..]);
-        let lo = prefix.saturating_sub(cfg.margin);
-        let hi = (base.len() - suffix + cfg.margin).min(base.len()).max(lo);
+    /// Indexes `base`. With all of the new data at hand (`new`), the region around the edits
+    /// is indexed densely and the suffix array is available; a stream of `new_len` bytes gets
+    /// a uniformly sampled index.
+    pub(crate) fn build(base: &'a [u8], new: Option<&[u8]>, new_len: usize, cfg: Config, threads: usize) -> Self {
+        let (lo, hi) = new.map_or((0, 0), |new| {
+            let prefix = match_len(base, new);
+            let suffix = common_suffix(&base[prefix..], &new[prefix..]);
+            let lo = prefix.saturating_sub(cfg.margin);
+            (lo, (base.len() - suffix + cfg.margin).min(base.len()).max(lo))
+        });
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
@@ -856,29 +861,29 @@ impl<'a> Shared<'a> {
         });
         let threads = if base.len() >= PARALLEL_INDEX_MIN { threads } else { 1 };
         base_index.fill(base, positions, threads);
-        let sa = cfg
-            .suffix_array
-            .then(|| crate::sa::SaIndex::build(base, new))
-            .flatten();
+        let sa = new
+            .filter(|_| cfg.suffix_array)
+            .and_then(|new| crate::sa::SaIndex::build(base, new));
         Self {
             base,
-            new,
+            new_len,
             base_index,
             sa,
             cfg,
         }
     }
 
-    /// A base position to start the cursor at for a segment beginning at `start`: where the
-    /// segment's first bytes occur in the base, or the proportional position.
-    pub(crate) fn cursor_for(&self, start: usize) -> usize {
+    /// A base position to start the cursor at for the segment `window`, which begins at
+    /// `start` in the new data: where its first bytes occur in the base, or the proportional
+    /// position.
+    pub(crate) fn cursor_for(&self, window: &[u8], start: usize) -> usize {
         if start == 0 {
             return 0;
         }
-        let rest = &self.new[start..(start + 4096).min(self.new.len())];
+        let rest = &window[..4096.min(window.len())];
         let found = if rest.len() >= BASE_HASH_LEN {
             self.base_index
-                .bucket(self.new, start)
+                .bucket(window, 0)
                 .map(|p| (match_len(&self.base[p..], rest), p))
                 .max()
                 .filter(|&(len, _)| len >= MIN_BASE_COPY)
@@ -887,15 +892,15 @@ impl<'a> Shared<'a> {
             None
         };
         found.unwrap_or_else(|| {
-            let scaled = u128::from(start as u64) * self.base.len() as u128 / self.new.len().max(1) as u128;
+            let scaled = u128::from(start as u64) * self.base.len() as u128 / self.new_len.max(1) as u128;
             usize::try_from(scaled).unwrap_or(0)
         })
     }
 
-    /// Encodes `new[start..end]` on its own, with the base cursor starting at `cursor`.
-    pub(crate) fn encode_segment(&self, start: usize, end: usize, cursor: usize) -> (Vec<u8>, Layout) {
+    /// Encodes the segment `new`, which begins at `start` in the new data, on its own, with
+    /// the base cursor starting at `cursor`.
+    pub(crate) fn encode_segment(&self, new: &[u8], start: usize, cursor: usize) -> (Vec<u8>, Layout) {
         let (base, cfg) = (self.base, self.cfg);
-        let new = &self.new[start..end];
         let target_span = if cfg.target_edge > new.len() {
             new.len()
         } else {
@@ -923,7 +928,7 @@ impl<'a> Shared<'a> {
             misses: 0,
             ops: Vec::new(),
             offset: start,
-            full_len: self.new.len(),
+            full_len: self.new_len,
         };
         parser.run();
         #[cfg(feature = "research")]

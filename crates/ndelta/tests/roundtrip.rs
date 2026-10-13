@@ -227,3 +227,19 @@ fn large_inputs_use_parallel_segments() {
         assert!(ndelta::decode(&base, &delta).unwrap() == new, "threads {threads}");
     }
 }
+
+#[test]
+fn streaming_matches_in_memory_decoding() {
+    let mut rng = Rng(777);
+    for size in [50_000usize, 70 << 20] {
+        let base = text(&mut rng, size);
+        let new = mutate(&mut rng, &base, 200);
+        let mut delta = Vec::new();
+        let written = ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut delta, ndelta::Options::level(1)).unwrap();
+        assert_eq!(written, delta.len() as u64);
+        let mut back = Vec::new();
+        ndelta::decode_stream(&base, &delta[..], &mut back).unwrap();
+        assert!(back == new, "stream roundtrip {size}");
+        assert!(ndelta::decode(&base, &delta).unwrap() == new, "in-memory decode of stream {size}");
+    }
+}

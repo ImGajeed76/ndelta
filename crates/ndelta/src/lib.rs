@@ -15,9 +15,11 @@ mod fse;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
+pub use stream::{decode_stream, encode_stream};
 mod model;
 mod priors;
 mod rans;
+mod stream;
 mod rc;
 mod sa;
 mod tune;
@@ -89,8 +91,11 @@ const LAYOUT_FAST: u64 = 3;
 const MIN_SEGMENT_LOG: u32 = 25;
 
 fn size_diff(base: &[u8], new: &[u8]) -> u64 {
-    let diff = i128::try_from(new.len()).unwrap_or(i128::MAX)
-        - i128::try_from(base.len()).unwrap_or(i128::MAX);
+    size_diff_of(base.len() as u64, new.len() as u64)
+}
+
+fn size_diff_of(base_len: u64, new_len: u64) -> u64 {
+    let diff = i128::from(new_len) - i128::from(base_len);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let zigzag = ((diff << 1) ^ (diff >> 127)) as u64;
     zigzag
@@ -104,6 +109,11 @@ fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
 /// Header of a coded delta: size difference, a two-bit layout and a clear low bit.
 fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
     write_varint(out, (size_diff(base, new) << 3) | (layout << 1) | MODE_CODED);
+}
+
+/// Header of a segmented delta of `new_len` bytes against a base of `base_len`.
+fn segmented_header(out: &mut Vec<u8>, base_len: u64, new_len: u64) {
+    write_varint(out, (size_diff_of(base_len, new_len) << 3) | (LAYOUT_SEGMENTED << 1) | MODE_CODED);
 }
 
 /// Mode, layout and size difference from a header value.
@@ -190,6 +200,20 @@ impl Options {
     }
 }
 
+impl Options {
+    fn thread_count(self) -> usize {
+        match tune::get("THREADS", self.threads) {
+            0 => threads_available(),
+            n => n,
+        }
+    }
+
+    fn config(self) -> encode::Config {
+        let level = u8::try_from(tune::get("LEVEL", usize::from(self.level))).unwrap_or(DEFAULT_LEVEL);
+        encode::Config::level(level)
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self::level(DEFAULT_LEVEL)
@@ -230,13 +254,8 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     {
         return simple.clone();
     }
-    let level =
-        u8::try_from(tune::get("LEVEL", usize::from(options.level))).unwrap_or(DEFAULT_LEVEL);
-    let threads = match tune::get("THREADS", options.threads) {
-        0 => threads_available(),
-        n => n,
-    };
-    let shared = encode::Shared::build(base, new, encode::Config::level(level), threads);
+    let threads = options.thread_count();
+    let shared = encode::Shared::build(base, Some(new), new.len(), options.config(), threads);
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
@@ -248,18 +267,16 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
         write_varint(&mut coded, u64::from(segment_log));
         let count = new.len().div_ceil(segment);
-        let cursors: Vec<usize> = (0..count).map(|k| shared.cursor_for(k * segment)).collect();
-        let parts = parallel(count, threads, |k| {
-            let end = ((k + 1) * segment).min(new.len());
-            shared.encode_segment(k * segment, end, cursors[k])
-        });
+        let window = |k: usize| &new[k * segment..((k + 1) * segment).min(new.len())];
+        let cursors: Vec<usize> = (0..count).map(|k| shared.cursor_for(window(k), k * segment)).collect();
+        let parts = parallel(count, threads, |k| shared.encode_segment(window(k), k * segment, cursors[k]));
         for ((body, layout), cursor) in parts.iter().zip(&cursors) {
             write_varint(&mut coded, *cursor as u64);
             write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
             coded.extend_from_slice(body);
         }
     } else {
-        let (body, layout) = shared.encode_segment(0, new.len(), 0);
+        let (body, layout) = shared.encode_segment(new, 0, 0);
         coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
     }
@@ -282,6 +299,16 @@ fn layout_code(layout: encode::Layout) -> u64 {
         encode::Layout::Inline => LAYOUT_INLINE,
         encode::Layout::Separated => LAYOUT_SEPARATED,
         encode::Layout::Fast => LAYOUT_FAST,
+    }
+}
+
+/// Decodes one segment of `len` bytes coded in `layout`.
+fn decode_segment(base: &[u8], body: &[u8], layout: u64, len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+    match layout {
+        LAYOUT_INLINE => codec::decode(base, body, len, cursor),
+        LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
+        LAYOUT_FAST => fast::decode(base, body, len, cursor),
+        _ => Err(Error::Corrupt),
     }
 }
 
@@ -310,13 +337,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     }
     let decoded = parallel(count, threads_available(), |k| {
         let (cursor, layout, body) = parts[k];
-        let len = segment.min(new_len - k * segment);
-        match layout {
-            LAYOUT_INLINE => codec::decode(base, body, len, cursor),
-            LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
-            LAYOUT_FAST => fast::decode(base, body, len, cursor),
-            _ => Err(Error::Corrupt),
-        }
+        decode_segment(base, body, layout, segment.min(new_len - k * segment), cursor)
     });
     let mut out = Vec::with_capacity(new_len);
     for part in decoded {

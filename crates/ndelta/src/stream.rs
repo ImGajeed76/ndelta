@@ -1,0 +1,159 @@
+//! Streaming encode and decode, for new data too large to hold in memory.
+//!
+//! The base is indexed once, in full, before any new data is read, so every window of the
+//! new data can copy from anywhere in the base. The new data is then read window by window;
+//! each window becomes an independent segment, so memory stays at the index plus a few
+//! windows. For a base too large for memory, pass a memory map of it.
+
+use std::io::{self, Read, Write};
+
+use crate::{
+    Error, Options, decode_segment, encode, layout_code, parallel, segmented_header,
+    threads_available, write_varint,
+};
+
+/// Each streamed segment covers `1 << STREAM_SEGMENT_LOG` bytes of new data.
+const STREAM_SEGMENT_LOG: u32 = 25;
+
+fn invalid(e: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// Reads up to `limit` bytes, fewer only at the end of the stream.
+fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(limit);
+    reader.by_ref().take(limit as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Encodes the `new_len` bytes read from `new` as a delta against `base`, writing it to
+/// `out`, with bounded memory. Returns the delta's size. Inputs small enough to be worth
+/// comparing as a whole are encoded in memory, exactly as [`crate::encode_with`] would.
+///
+/// # Errors
+///
+/// Returns reading or writing errors, and `UnexpectedEof` if `new` holds fewer than
+/// `new_len` bytes.
+pub fn encode_stream(
+    base: &[u8],
+    mut new: impl Read,
+    new_len: u64,
+    mut out: impl Write,
+    options: Options,
+) -> io::Result<u64> {
+    let segment = 1usize << STREAM_SEGMENT_LOG;
+    let total = usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if total < 2 * segment {
+        let data = read_window(&mut new, total)?;
+        if data.len() != total {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let delta = crate::encode_with(base, &data, options);
+        out.write_all(&delta)?;
+        return Ok(delta.len() as u64);
+    }
+    let threads = options.thread_count();
+    let shared = encode::Shared::build(base, None, total, options.config(), threads);
+    let mut head = Vec::new();
+    segmented_header(&mut head, base.len() as u64, new_len);
+    write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
+    out.write_all(&head)?;
+    let mut written = head.len() as u64;
+    let mut start = 0;
+    while start < total {
+        let mut windows = Vec::with_capacity(threads);
+        let mut offsets = Vec::with_capacity(threads);
+        while windows.len() < threads && start < total {
+            let window = read_window(&mut new, segment.min(total - start))?;
+            if window.len() != segment.min(total - start) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            offsets.push(start);
+            start += window.len();
+            windows.push(window);
+        }
+        let parts = parallel(windows.len(), threads, |k| {
+            let cursor = shared.cursor_for(&windows[k], offsets[k]);
+            (cursor, shared.encode_segment(&windows[k], offsets[k], cursor))
+        });
+        for (cursor, (body, layout)) in parts {
+            let mut frame = Vec::with_capacity(20);
+            write_varint(&mut frame, cursor as u64);
+            write_varint(&mut frame, ((body.len() as u64) << 2) | layout_code(layout));
+            out.write_all(&frame)?;
+            out.write_all(&body)?;
+            written += (frame.len() + body.len()) as u64;
+        }
+    }
+    Ok(written)
+}
+
+fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let mut byte = [0u8];
+        reader.read_exact(&mut byte)?;
+        value |= u64::from(byte[0] & 0x7f).checked_shl(shift).unwrap_or(0);
+        if byte[0] & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(invalid(Error::Corrupt))
+}
+
+/// Decodes a delta read from `delta` against `base`, writing the rebuilt data to `out` with
+/// bounded memory for segmented (large) deltas. Returns the number of bytes written.
+///
+/// # Errors
+///
+/// Returns reading or writing errors, and `InvalidData` if the delta is malformed or does
+/// not belong to `base`.
+pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
+    let head = read_varint_io(&mut delta)?;
+    let mut head_bytes = Vec::new();
+    write_varint(&mut head_bytes, head);
+    let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
+    let segmented = head & 1 == 0 && (head >> 1) & 3 == crate::LAYOUT_SEGMENTED;
+    if !segmented {
+        let mut rest = head_bytes;
+        delta.read_to_end(&mut rest)?;
+        let data = crate::decode(base, &rest).map_err(invalid)?;
+        out.write_all(&data)?;
+        return Ok(data.len() as u64);
+    }
+    let log = read_varint_io(&mut delta)?;
+    if !(16..=40).contains(&log) {
+        return Err(invalid(Error::Corrupt));
+    }
+    let segment = 1usize << log;
+    let max_body = (segment as u64) * 2 + (1 << 20);
+    let threads = threads_available();
+    let mut done = 0;
+    while done < new_len {
+        let mut batch = Vec::with_capacity(threads);
+        let mut at = done;
+        while batch.len() < threads && at < new_len {
+            let cursor = usize::try_from(read_varint_io(&mut delta)?).map_err(|_| invalid(Error::Corrupt))?;
+            let word = read_varint_io(&mut delta)?;
+            if word >> 2 > max_body {
+                return Err(invalid(Error::Corrupt));
+            }
+            let body = read_window(&mut delta, usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?)?;
+            if body.len() as u64 != word >> 2 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let len = segment.min(new_len - at);
+            batch.push((cursor, word & 3, body, len));
+            at += len;
+        }
+        let decoded = parallel(batch.len(), threads, |k| {
+            let (cursor, layout, ref body, len) = batch[k];
+            decode_segment(base, body, layout, len, cursor)
+        });
+        for part in decoded {
+            out.write_all(&part.map_err(invalid)?)?;
+        }
+        done = at;
+    }
+    Ok(new_len as u64)
+}

@@ -18,11 +18,12 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
-fn write(path: Option<&str>, data: &[u8]) -> Result<(), String> {
-    match path {
-        Some(p) => fs::write(p, data).map_err(|e| format!("{p}: {e}")),
-        None => io::stdout().write_all(data).map_err(|e| format!("stdout: {e}")),
-    }
+/// The output file, or stdout.
+fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
+    Ok(match path {
+        Some(p) => Box::new(io::BufWriter::new(fs::File::create(p).map_err(|e| format!("{p}: {e}"))?)),
+        None => Box::new(io::BufWriter::new(io::stdout().lock())),
+    })
 }
 
 /// Positional arguments, the `-o` path and the level flag.
@@ -55,24 +56,25 @@ fn run(args: &[String]) -> Result<(), String> {
     let (positional, out, level) = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
-            let (base, new) = (read(base)?, read(new)?);
+            let base = read(base)?;
+            let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
+            let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
             let options = ndelta::Options::level(level.unwrap_or(3));
             let start = Instant::now();
-            let delta = ndelta::encode_with(&base, &new, options);
-            let took = start.elapsed();
-            write(out, &delta)?;
+            let size = ndelta::encode_stream(&base, io::BufReader::new(file), new_len, output(out)?, options)
+                .map_err(|e| e.to_string())?;
             eprintln!(
-                "{} -> {} bytes ({:.3}% of new) in {took:.2?}",
-                new.len(),
-                delta.len(),
-                100.0 * delta.len() as f64 / new.len().max(1) as f64
+                "{new_len} -> {size} bytes ({:.3}% of new) in {:.2?}",
+                100.0 * size as f64 / new_len.max(1) as f64,
+                start.elapsed()
             );
             Ok(())
         }
         ("decode", [base, delta]) => {
-            let (base, delta) = (read(base)?, read(delta)?);
-            let new = ndelta::decode(&base, &delta).map_err(|e| e.to_string())?;
-            write(out, &new)
+            let base = read(base)?;
+            let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
+            ndelta::decode_stream(&base, io::BufReader::new(file), output(out)?).map_err(|e| e.to_string())?;
+            Ok(())
         }
         ("info", [base, delta]) => {
             let base_len = fs::metadata(base).map_err(|e| format!("{base}: {e}"))?.len();
