@@ -63,6 +63,13 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
     (masked.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize
 }
 
+/// Index tables hold at most `1 << MAX_SLOTS_LOG2` positions (256 MiB at 4 bytes each); larger
+/// inputs overwrite older entries instead of growing memory further.
+const MAX_SLOTS_LOG2: u32 = 26;
+
+/// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
+const HUGE_SHIFT: u32 = 27;
+
 /// Positions are stored as `u32`; data beyond this is reached only through reps and target copies.
 const MAX_INDEXED: usize = u32::MAX as usize - 1;
 
@@ -75,7 +82,8 @@ struct Index<const LEN: usize> {
 
 impl<const LEN: usize> Index<LEN> {
     fn new(span: usize, ways: usize) -> Self {
-        let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, 28) - 1;
+        let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
+        let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         Self {
             slots: vec![0; ways << bits],
             bits,
@@ -458,6 +466,14 @@ impl Parser<'_> {
         start + end
     }
 
+    /// Notes one literal in the operation record, merging runs.
+    fn record_literal(&mut self) {
+        match self.ops.last_mut() {
+            Some((None, run)) => *run += 1,
+            _ => self.ops.push((None, 1)),
+        }
+    }
+
     /// The coder state at node `j`, derived from its best predecessor.
     fn node_state(&mut self, j: usize) -> State {
         if j > 0 {
@@ -569,7 +585,7 @@ impl Parser<'_> {
                         self.new[i],
                         matched,
                     );
-                    self.ops.push((None, 1));
+                    self.record_literal();
                 }
                 Some(src) => {
                     debug_assert!(
@@ -629,7 +645,7 @@ impl Parser<'_> {
     }
 
     fn literal(&mut self, i: usize) {
-        self.ops.push((None, 1));
+        self.record_literal();
         #[cfg(feature = "research")]
         stats::literal_byte(self.new[i]);
         let prev = self.prev(i);
@@ -724,18 +740,16 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     let suffix = common_suffix(&base[prefix..], &new[prefix..]);
     let lo = prefix.saturating_sub(cfg.margin);
     let hi = (base.len() - suffix + cfg.margin).min(base.len()).max(lo);
-    let span = (hi - lo) / cfg.dense_stride + (base.len() - (hi - lo)) / cfg.far_stride;
+    let scale = (base.len() >> HUGE_SHIFT).max(1);
+    let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
+    let span = (hi - lo) / dense + (base.len() - (hi - lo)) / far;
     let mut base_index = BaseIndex::new(span, cfg.base_ways);
     if base.len() >= BASE_HASH_LEN {
         let last = base.len() - BASE_HASH_LEN;
         let mut pos = 0;
         while pos <= last {
             base_index.insert(base, pos);
-            pos += if pos >= lo && pos < hi {
-                cfg.dense_stride
-            } else {
-                cfg.far_stride
-            };
+            pos += if pos >= lo && pos < hi { dense } else { far };
         }
     }
     #[cfg(feature = "research")]
@@ -790,7 +804,7 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>, cfg: Config) ->
     }
     let ops = std::mem::take(&mut parser.ops);
     let inline = parser.enc.finish(start);
-    let literals = ops.iter().filter(|op| op.0.is_none()).count();
+    let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
     if literals < SEPARATE_MIN_LITERALS {
         return (inline, false);
     }
@@ -813,7 +827,7 @@ fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, o
     let mut i = 0;
     for &(src, len) in ops {
         if src.is_none() {
-            bytes.push(new[i]);
+            bytes.extend_from_slice(&new[i..i + len]);
         }
         i += len;
     }
@@ -826,7 +840,7 @@ fn encode_separated(new: &[u8], ops: &[(Option<Src>, usize)], literals: usize, o
     let mut run = 0;
     for &(src, len) in ops {
         match src {
-            None => run += 1,
+            None => run += len,
             Some(src) => {
                 model.encode_literal_run(&mut enc, &mut st, run);
                 run = 0;
