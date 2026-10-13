@@ -108,9 +108,16 @@ literal run before it. Modes:
   none) and the differences per offset `0..256` of the current and the previous cluster
   (0 = unchanged). After a copy's "exact" bit, for its bytes in order, at output position
   `p`:
-  - if no cluster is open (none yet, or `p - s ≥ 256`): a number `g` (the operation stream's
-    number coder, own model): 0 means no further change in this copy; otherwise the next
-    `g - 1` bytes are unchanged and the byte after them changed. That change opens a cluster
+  - if no cluster is open (none yet, or `p - s ≥ 256`): the distance to the next change.
+    Prediction: let `k` be the 8 base bytes `base[c-4..c+4]` around the base position `c`
+    of the last cluster's first change (none before the first cluster, or if they do not
+    exist). Searching from the current base position `q` (`m ≥ max(q, 4)`), below
+    `q + min(64 KiB, bytes left in this copy)` and below `len(base) - 4`, the first `m`
+    with `base[m-4..m+4] = k` predicts that the next change is `m - q` bytes ahead. If there
+    is a prediction, a fine bit says whether it is right; if there is none or it is wrong, a
+    number `g` (the operation stream's number coder, own model): 0 means no further change
+    in this copy; otherwise the next `g - 1` bytes are unchanged and the byte after them
+    changed. That change opens a cluster
     (`s` = its position; the current cluster becomes the previous one). Its difference is
     coded as below with guess = the last cluster's difference at offset 0.
   - inside a cluster: a changed flag in mode 2's context times 2, plus 1 if the previous

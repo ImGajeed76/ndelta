@@ -17,7 +17,9 @@
 //! byte's flag also knows whether the previous cluster changed the byte at the same offset,
 //! and a changed byte first says whether it repeats the previous cluster's difference there.
 //! Outside a cluster, the distance to the next change is coded as a number instead of a flag
-//! per byte, so unchanged stretches cost neither bits nor decoding time.
+//! per byte, so unchanged stretches cost neither bits nor decoding time. Usually it needs no
+//! number: the next record starts where the base next holds the bytes around the last
+//! cluster's first change (in a tar, the next header), and one bit says so.
 
 use crate::Error;
 use crate::model::NumCoder;
@@ -30,6 +32,10 @@ const CLUSTER_STATES: usize = 2;
 /// Changes further apart than this start a new cluster; clusters span at most this many
 /// bytes.
 const CLUSTER_SPAN: usize = 256;
+/// How far ahead the base is searched for the next record like the last cluster's.
+const RECORD_SEARCH: usize = 64 << 10;
+/// Base bytes before and after a cluster's first change that identify its record.
+const KEY_SIDE: usize = 4;
 /// Difference contexts: previous difference and carry inside a field, then the start of a
 /// field.
 const DIFF_CONTEXTS: usize = 512 + 256;
@@ -60,6 +66,10 @@ pub(crate) struct Approx {
     same: [FineProb; 2],
     /// Distances from the end of a cluster's span to the next change.
     gaps: NumCoder,
+    /// The base bytes around the last cluster's first change.
+    key: Option<[u8; 2 * KEY_SIDE]>,
+    /// Whether the next change is where the base next has those bytes.
+    as_predicted: FineProb,
 }
 
 impl Approx {
@@ -80,6 +90,8 @@ impl Approx {
             prev_cluster: [0; CLUSTER_SPAN],
             same: [0; 2],
             gaps: NumCoder::new(),
+            key: None,
+            as_predicted: 0,
         }
     }
 
@@ -101,6 +113,28 @@ impl Approx {
     #[inline]
     fn cluster_context(&self, base: &[u8], q: usize, p: usize, predicted: u8) -> usize {
         self.context(base, q, p) * CLUSTER_STATES + usize::from(predicted != 0)
+    }
+
+    /// The distance from base position `q` to where the base next holds the bytes around the
+    /// last cluster's first change: records of a fixed layout repeat there. At most `limit`.
+    fn predicted_gap(&self, base: &[u8], q: usize, limit: usize) -> Option<usize> {
+        let key = self.key?;
+        let mut m = q.max(KEY_SIDE);
+        let end = (q + limit.min(RECORD_SEARCH)).min(base.len().saturating_sub(KEY_SIDE));
+        while m < end {
+            m += find_byte(&base[m..end], key[KEY_SIDE])?;
+            if base[m - KEY_SIDE..m + KEY_SIDE] == key {
+                return Some(m - q);
+            }
+            m += 1;
+        }
+        None
+    }
+
+    fn set_key(&mut self, base: &[u8], q: usize) {
+        self.key = base
+            .get(q.wrapping_sub(KEY_SIDE)..q + KEY_SIDE)
+            .and_then(|bytes| bytes.try_into().ok());
     }
 
     /// The first difference of the last cluster, to guess a new cluster's first one.
@@ -318,7 +352,13 @@ impl Approx {
             let p = at + k;
             let Some(predicted) = self.predicted(p) else {
                 let next = new[k..].iter().zip(&source[k..]).position(|(a, b)| a != b);
-                self.gaps.encode(enc, next.map_or(0, |g| g as u64 + 1));
+                let predicted = self.predicted_gap(base, src + k, new.len() - k);
+                if let Some(predicted) = predicted {
+                    enc.fine_bit(&mut self.as_predicted, next == Some(predicted));
+                }
+                if predicted.is_none() || next != predicted {
+                    self.gaps.encode(enc, next.map_or(0, |g| g as u64 + 1));
+                }
                 let Some(gap) = next else { break };
                 if gap > 0 {
                     self.prev_changed = false;
@@ -328,6 +368,7 @@ impl Approx {
                 let guess = self.cluster_lead().unwrap_or(0);
                 self.encode_change(enc, base, src + k, diff, guess);
                 self.record_cluster(at + k, diff);
+                self.set_key(base, src + k);
                 k += 1;
                 continue;
             };
@@ -356,11 +397,14 @@ impl Approx {
         while k < len {
             let p = at + k;
             let Some(predicted) = self.predicted(p) else {
-                let next = self.gaps.decode(dec);
-                if next == 0 {
-                    break;
-                }
-                let gap = usize::try_from(next - 1).map_err(|_| Error::Corrupt)?;
+                let predicted = self.predicted_gap(base, src + k, len - k);
+                let gap = match predicted {
+                    Some(gap) if dec.fine_bit(&mut self.as_predicted) => gap,
+                    _ => match self.gaps.decode(dec) {
+                        0 => break,
+                        next => usize::try_from(next - 1).map_err(|_| Error::Corrupt)?,
+                    },
+                };
                 if gap >= len - k {
                     return Err(Error::Corrupt);
                 }
@@ -372,6 +416,7 @@ impl Approx {
                 let diff = self.decode_change(dec, base, src + k, guess)?;
                 out[at + k] = out[at + k].wrapping_add(diff);
                 self.record_cluster(at + k, diff);
+                self.set_key(base, src + k);
                 k += 1;
                 continue;
             };
@@ -386,6 +431,22 @@ impl Approx {
         }
         Ok(())
     }
+}
+
+/// The position of the first `byte` in `hay`, eight bytes at a time.
+fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let pattern = LOW * u64::from(byte);
+    let (words, rest) = hay.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*word) ^ pattern;
+        if x.wrapping_sub(LOW) & !x & (LOW << 7) != 0 {
+            return word.iter().position(|&b| b == byte).map(|j| i * 8 + j);
+        }
+    }
+    rest.iter()
+        .position(|&b| b == byte)
+        .map(|j| words.len() * 8 + j)
 }
 
 #[cfg(test)]
