@@ -105,10 +105,10 @@ literal run before it. Modes:
   rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
 - `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive
   headers). State: the output position `s` where the current cluster started (initially
-  none) and the differences per offset `0..64` of the current and the previous cluster
+  none) and the differences per offset `0..256` of the current and the previous cluster
   (0 = unchanged). After a copy's "exact" bit, for its bytes in order, at output position
   `p`:
-  - if no cluster is open (none yet, or `p - s ≥ 64`): a number `g` (the operation stream's
+  - if no cluster is open (none yet, or `p - s ≥ 256`): a number `g` (the operation stream's
     number coder, own model): 0 means no further change in this copy; otherwise the next
     `g - 1` bytes are unchanged and the byte after them changed. That change opens a cluster
     (`s` = its position; the current cluster becomes the previous one). Its difference is

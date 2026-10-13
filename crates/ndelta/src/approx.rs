@@ -12,12 +12,12 @@
 //! uses finely adapting probabilities ([`FineProb`]), since most flags are near-certain.
 //!
 //! The cluster variant is for records of a fixed layout that change in the same places,
-//! such as the headers of an archive's members (modification time, checksum). A change opens
-//! a cluster of 64 bytes; inside it each byte's flag also knows whether the previous cluster
-//! changed the byte at the same offset, and a changed byte first says whether it repeats the
-//! previous cluster's difference there. Outside a cluster, the distance to the next change is
-//! coded as a number instead of a flag per byte, so unchanged stretches cost neither bits nor
-//! decoding time.
+//! such as the headers of an archive's members (name, modification time, checksum). A change
+//! opens a cluster of 256 bytes (a tar header's changes span about 160); inside it each
+//! byte's flag also knows whether the previous cluster changed the byte at the same offset,
+//! and a changed byte first says whether it repeats the previous cluster's difference there.
+//! Outside a cluster, the distance to the next change is coded as a number instead of a flag
+//! per byte, so unchanged stretches cost neither bits nor decoding time.
 
 use crate::Error;
 use crate::model::NumCoder;
@@ -29,7 +29,7 @@ const FLAG_CONTEXTS: usize = 256 * 2 * PERIODS;
 const CLUSTER_STATES: usize = 2;
 /// Changes further apart than this start a new cluster; clusters span at most this many
 /// bytes.
-const CLUSTER_SPAN: usize = 64;
+const CLUSTER_SPAN: usize = 256;
 /// Difference contexts: previous difference and carry inside a field, then the start of a
 /// field.
 const DIFF_CONTEXTS: usize = 512 + 256;
