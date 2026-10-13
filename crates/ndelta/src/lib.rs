@@ -13,6 +13,7 @@ mod encode;
 pub use encode::stats;
 mod model;
 mod rc;
+mod sa;
 mod tune;
 
 use std::fmt;

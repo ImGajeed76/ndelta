@@ -8,6 +8,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+divsufsort = "2"
 
 [dev-dependencies]
 

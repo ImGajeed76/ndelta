@@ -143,6 +143,11 @@ struct Parser<'a> {
     nodes: Vec<Node>,
     cands: Vec<Cand>,
     path: Vec<(Option<Src>, usize)>,
+    sa: Option<crate::sa::SaIndex>,
+    sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
+    sa_side: usize,
+    sa_steps: usize,
+    use_hash: bool,
 }
 
 impl Parser<'_> {
@@ -190,12 +195,28 @@ impl Parser<'_> {
         if let Some(p) = (i + self.base.len()).checked_sub(self.new.len()) {
             base_cand(p, cands);
         }
-        if rest.len() >= BASE_HASH_LEN {
+        if let Some(sa) = &self.sa {
+            let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
+            found.clear();
+            sa.matches(i, MIN_TARGET_COPY, self.sa_side, self.sa_steps, &mut found);
+            for &(p, len) in &found {
+                if p < self.base.len() {
+                    if len.min(self.base.len() - p) >= MIN_BASE_COPY {
+                        base_cand(p, cands);
+                    }
+                } else {
+                    let p = p - self.base.len();
+                    Self::push_cand(cands, Src::Target(i - p), len, 0);
+                }
+            }
+            *self.sa_buf.borrow_mut() = found;
+        }
+        if self.use_hash && rest.len() >= BASE_HASH_LEN {
             for p in self.base_index.bucket(self.new, i) {
                 base_cand(p, cands);
             }
         }
-        if rest.len() > MIN_TARGET_COPY {
+        if self.use_hash && rest.len() > MIN_TARGET_COPY {
             for p in self.target_index.bucket(self.new, i) {
                 if p >= i {
                     continue;
@@ -385,6 +406,11 @@ pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>) -> Vec<u8> {
         nodes: Vec::new(),
         cands: Vec::new(),
         path: Vec::new(),
+        sa: (crate::tune::get("SA", 1) == 1).then(|| crate::sa::SaIndex::build(base, new)).flatten(),
+        sa_buf: std::cell::RefCell::new(Vec::new()),
+        sa_side: crate::tune::get("SA_SIDE", 4),
+        sa_steps: crate::tune::get("SA_STEPS", 64),
+        use_hash: crate::tune::get("HASH", 1) == 1,
     };
     parser.run();
     parser.enc.finish(start)
