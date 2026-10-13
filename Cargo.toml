@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/ndelta", "bench"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+authors = ["Oliver Seifert <github.staging362@passmail.net>"]
+rust-version = "1.92"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+unwrap_used = "warn"
+module_name_repetitions = "allow"
+inline_always = "allow"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = 1
+
+[profile.bench]
+inherits = "release"

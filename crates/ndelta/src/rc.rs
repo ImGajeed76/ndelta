@@ -1,0 +1,291 @@
+//! Adaptive binary range coder.
+//!
+//! Carry-propagating encoder in the style of LZMA. The encoder trims its tail so that a
+//! stream costs only the bytes it needs; the decoder treats bytes past the end as zero.
+
+pub(crate) const PROB_BITS: u32 = 12;
+const PROB_ONE: u32 = 1 << PROB_BITS;
+const MOVE_BITS: u32 = 5;
+const TOP: u32 = 1 << 24;
+
+/// Probability of a zero bit, stored XOR `HALF` so that zeroed memory starts at one half.
+pub(crate) type Prob = u16;
+const HALF: u32 = 1 << (PROB_BITS - 1);
+
+#[inline(always)]
+fn get(prob: Prob) -> u32 {
+    u32::from(prob) ^ HALF
+}
+
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn update(prob: &mut Prob, bit: bool) {
+    let p = get(*prob);
+    let p = if bit {
+        p - (p >> MOVE_BITS)
+    } else {
+        p + ((PROB_ONE - p) >> MOVE_BITS)
+    };
+    *prob = (p ^ HALF) as u16;
+}
+
+#[inline(always)]
+pub(crate) fn price(prob: Prob, bit: bool) -> u32 {
+    let p = get(prob);
+    let p = if bit { PROB_ONE - p } else { p };
+    PRICES[(p >> PRICE_SHIFT) as usize]
+}
+
+pub(crate) const PRICE_FRAC: u32 = 4;
+const PRICE_SHIFT: u32 = 2;
+const PRICE_ENTRIES: usize = (PROB_ONE >> PRICE_SHIFT) as usize;
+
+/// `PRICES[p]` is `-log2(p / PRICE_ENTRIES)` in units of `1 / 2^PRICE_FRAC` bits.
+static PRICES: [u32; PRICE_ENTRIES] = build_prices();
+
+const fn build_prices() -> [u32; PRICE_ENTRIES] {
+    let mut table = [0u32; PRICE_ENTRIES];
+    let mut i = 1;
+    while i < PRICE_ENTRIES {
+        table[i] = neg_log2_fixed(i as u64, PRICE_ENTRIES as u64);
+        i += 1;
+    }
+    table[0] = table[1] + (1 << PRICE_FRAC);
+    table
+}
+
+/// `-log2(num / den)` with `PRICE_FRAC` fractional bits; `den` must be a power of two.
+const fn neg_log2_fixed(num: u64, den: u64) -> u32 {
+    let exp = 63 - num.leading_zeros();
+    let mut mantissa = (num as u128) << (32 - exp);
+    let mut log = exp << PRICE_FRAC;
+    let mut bit = PRICE_FRAC;
+    while bit > 0 {
+        bit -= 1;
+        mantissa = (mantissa * mantissa) >> 32;
+        if mantissa >= 2 << 32 {
+            mantissa >>= 1;
+            log += 1 << bit;
+        }
+    }
+    ((63 - den.leading_zeros()) << PRICE_FRAC) - log
+}
+
+#[derive(Debug)]
+pub(crate) struct Encoder {
+    low: u64,
+    range: u32,
+    cache: u8,
+    cache_size: u64,
+    out: Vec<u8>,
+}
+
+impl Encoder {
+    pub(crate) fn new(out: Vec<u8>) -> Self {
+        Self {
+            low: 0,
+            range: u32::MAX,
+            cache: 0,
+            cache_size: 1,
+            out,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bit(&mut self, prob: &mut Prob, bit: bool) {
+        let bound = (self.range >> PROB_BITS) * get(*prob);
+        if bit {
+            self.low += u64::from(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        update(prob, bit);
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
+    /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
+    pub(crate) fn direct(&mut self, value: u64, count: u32) {
+        for i in (0..count).rev() {
+            self.range >>= 1;
+            if (value >> i) & 1 != 0 {
+                self.low += u64::from(self.range);
+            }
+            while self.range < TOP {
+                self.range <<= 8;
+                self.shift_low();
+            }
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn shift_low(&mut self) {
+        if self.low < 0xFF00_0000 || self.low >= 1 << 32 {
+            let carry = (self.low >> 32) as u8;
+            let mut byte = self.cache;
+            loop {
+                self.out.push(byte.wrapping_add(carry));
+                byte = 0xFF;
+                self.cache_size -= 1;
+                if self.cache_size == 0 {
+                    break;
+                }
+            }
+            self.cache = (self.low >> 24) as u8;
+        }
+        self.cache_size += 1;
+        self.low = (self.low & 0x00FF_FFFF) << 8;
+    }
+
+    /// Ends the stream, choosing the final value with the most trailing zero bytes.
+    pub(crate) fn finish(mut self, start: usize) -> Vec<u8> {
+        let high = self.low + u64::from(self.range);
+        for shift in [32u32, 24, 16, 8, 0] {
+            let mask = (1u64 << shift) - 1;
+            let value = (self.low + mask) & !mask;
+            if value < high {
+                self.low = value;
+                break;
+            }
+        }
+        for _ in 0..5 {
+            self.shift_low();
+        }
+        let mut out = self.out;
+        // The first byte the encoder emits is the empty initial cache, always zero.
+        debug_assert_eq!(out.get(start), Some(&0));
+        out.remove(start);
+        while out.len() > start && out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Decoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> Decoder<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
+        let mut dec = Self {
+            data,
+            pos: 0,
+            range: u32::MAX,
+            code: 0,
+        };
+        for _ in 0..4 {
+            dec.code = (dec.code << 8) | u32::from(dec.next_byte());
+        }
+        dec
+    }
+
+    #[inline(always)]
+    fn next_byte(&mut self) -> u8 {
+        let byte = self.data.get(self.pos).copied().unwrap_or(0);
+        self.pos += 1;
+        byte
+    }
+
+    #[inline(always)]
+    pub(crate) fn bit(&mut self, prob: &mut Prob) -> bool {
+        let bound = (self.range >> PROB_BITS) * get(*prob);
+        let bit = self.code >= bound;
+        if bit {
+            self.code -= bound;
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        update(prob, bit);
+        if self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
+        bit
+    }
+
+    pub(crate) fn direct(&mut self, count: u32) -> u64 {
+        let mut value = 0u64;
+        for _ in 0..count {
+            self.range >>= 1;
+            let bit = self.code >= self.range;
+            if bit {
+                self.code -= self.range;
+            }
+            value = (value << 1) | u64::from(bit);
+            if self.range < TOP {
+                self.range <<= 8;
+                self.code = (self.code << 8) | u32::from(self.next_byte());
+            }
+        }
+        value
+    }
+
+    /// True once the decoder has consumed more padding than any valid stream needs.
+    pub(crate) fn overrun(&self) -> bool {
+        self.pos > self.data.len() + 8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prices_are_monotonic() {
+        assert!(PRICES.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(PRICES[PRICE_ENTRIES / 2], 1 << PRICE_FRAC);
+        assert_eq!(PRICES[PRICE_ENTRIES / 4], 2 << PRICE_FRAC);
+    }
+
+    #[test]
+    fn roundtrip_bits() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut bits = Vec::new();
+        for i in 0..100_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            bits.push((state % 100) < if i % 1000 < 500 { 3 } else { 60 });
+        }
+        let mut probs = [0; 4];
+        let mut enc = Encoder::new(vec![9, 9]);
+        for (i, &b) in bits.iter().enumerate() {
+            enc.bit(&mut probs[i % 4], b);
+            if i % 97 == 0 {
+                enc.direct(i as u64, 17);
+            }
+        }
+        let out = enc.finish(2);
+        assert_eq!(&out[..2], &[9, 9]);
+        let mut probs = [0; 4];
+        let mut dec = Decoder::new(&out[2..]);
+        for (i, &b) in bits.iter().enumerate() {
+            assert_eq!(dec.bit(&mut probs[i % 4]), b);
+            if i % 97 == 0 {
+                assert_eq!(dec.direct(17), i as u64 & 0x1_ffff);
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_streams_are_tiny() {
+        let enc = Encoder::new(Vec::new());
+        assert!(enc.finish(0).is_empty());
+        let mut enc = Encoder::new(Vec::new());
+        let mut p = 0;
+        enc.bit(&mut p, false);
+        let out = enc.finish(0);
+        assert!(out.len() <= 1);
+        let mut p = 0;
+        assert!(!Decoder::new(&out).bit(&mut p));
+    }
+}

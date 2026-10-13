@@ -1,0 +1,302 @@
+//! Operation model: how literals and copies are turned into bits.
+//!
+//! The base is consumed through a cursor. Most edits continue right where the last
+//! base copy ended, so a copy at the cursor (`Rep(0)`) is the cheapest operation,
+//! jumps back to recently used cursors come next, and fresh base offsets are coded
+//! as a signed distance from the cursor rather than as absolute positions.
+
+use crate::model::{BitTree, LitCoder, NumCoder};
+use crate::rc::{Decoder, Encoder, Prob, price};
+use crate::Error;
+
+pub(crate) const REPS: usize = 4;
+pub(crate) const MIN_BASE_COPY: usize = 4;
+pub(crate) const MIN_TARGET_COPY: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Src {
+    Rep(usize),
+    Base(usize),
+    Target(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Lit = 0,
+    Rep0 = 1,
+    Rep = 2,
+    Base = 3,
+    Target = 4,
+}
+
+const CLASSES: usize = 5;
+const STATES: usize = CLASSES * CLASSES;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct State {
+    state: usize,
+    pub(crate) reps: [usize; REPS],
+}
+
+impl State {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: 0,
+            reps: [0; REPS],
+        }
+    }
+
+    fn push(&mut self, class: Class) {
+        self.state = (self.state % CLASSES) * CLASSES + class as usize;
+    }
+
+    pub(crate) fn push_literal(&mut self) {
+        self.push(Class::Lit);
+    }
+
+    fn last(&self) -> usize {
+        self.state % CLASSES
+    }
+
+    /// The base byte a literal is predicted to resemble, right after a base copy.
+    #[inline]
+    pub(crate) fn match_byte(&self, base: &[u8]) -> Option<u8> {
+        let last = self.last();
+        if last == Class::Lit as usize || last == Class::Target as usize {
+            return None;
+        }
+        base.get(self.reps[0]).copied()
+    }
+
+    /// Base offset a copy reads from.
+    pub(crate) fn base_offset(&self, copy: Src) -> Option<usize> {
+        match copy {
+            Src::Rep(i) => Some(self.reps[i]),
+            Src::Base(offset) => Some(offset),
+            Src::Target(_) => None,
+        }
+    }
+
+    fn apply(&mut self, copy: Src, len: usize) {
+        match copy {
+            Src::Rep(0) => {
+                self.reps[0] += len;
+                self.push(Class::Rep0);
+            }
+            Src::Rep(i) => {
+                let cursor = self.reps[i] + len;
+                self.reps.copy_within(0..i, 1);
+                self.reps[0] = cursor;
+                self.push(Class::Rep);
+            }
+            Src::Base(offset) => {
+                self.reps.copy_within(0..REPS - 1, 1);
+                self.reps[0] = offset + len;
+                self.push(Class::Base);
+            }
+            Src::Target(_) => self.push(Class::Target),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Model {
+    is_copy: [Prob; STATES],
+    is_rep0: [Prob; STATES],
+    is_rep: [Prob; STATES],
+    is_target: [Prob; STATES],
+    rep_index: [BitTree<4>; CLASSES],
+    sign: [Prob; 2],
+    base_dist: NumCoder,
+    target_dist: NumCoder,
+    len: [NumCoder; 4],
+    lit: LitCoder,
+}
+
+impl Model {
+    pub(crate) fn new() -> Self {
+        Self {
+            is_copy: [0; STATES],
+            is_rep0: [0; STATES],
+            is_rep: [0; STATES],
+            is_target: [0; STATES],
+            rep_index: std::array::from_fn(|_| BitTree::new()),
+            sign: [0; 2],
+            base_dist: NumCoder::new(),
+            target_dist: NumCoder::new(),
+            len: std::array::from_fn(|_| NumCoder::new()),
+            lit: LitCoder::new(),
+        }
+    }
+
+    pub(crate) fn encode_literal(&mut self, enc: &mut Encoder, st: &mut State, prev: u8, byte: u8, base: &[u8]) {
+        enc.bit(&mut self.is_copy[st.state], false);
+        let matched = st.match_byte(base);
+        self.lit.encode(enc, prev, byte, matched);
+        st.push(Class::Lit);
+    }
+
+    pub(crate) fn literal_price(&self, st: &State, prev: u8, byte: u8, base: &[u8]) -> u32 {
+        price(self.is_copy[st.state], false) + self.lit.price(prev, byte, st.match_byte(base))
+    }
+
+    /// Price of a run of literals, assuming the state settles after the first one.
+    pub(crate) fn literals_price(&self, st: &State, data: &[u8], start: usize, end: usize, base: &[u8]) -> u32 {
+        let mut total = 0;
+        let mut st = *st;
+        for i in start..end {
+            let prev = if i == 0 { 0 } else { data[i - 1] };
+            total += self.literal_price(&st, prev, data[i], base);
+            st.push(Class::Lit);
+        }
+        total
+    }
+
+    pub(crate) fn encode_copy(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
+        let s = st.state;
+        let last = st.last();
+        enc.bit(&mut self.is_copy[s], true);
+        match copy {
+            Src::Rep(0) => {
+                enc.bit(&mut self.is_rep0[s], true);
+                self.len[0].encode(enc, len as u64 - 1);
+            }
+            Src::Rep(i) => {
+                enc.bit(&mut self.is_rep0[s], false);
+                enc.bit(&mut self.is_rep[s], true);
+                self.rep_index[last].encode(enc, i - 1);
+                self.len[1].encode(enc, len as u64 - 1);
+            }
+            Src::Base(offset) => {
+                enc.bit(&mut self.is_rep0[s], false);
+                enc.bit(&mut self.is_rep[s], false);
+                enc.bit(&mut self.is_target[s], false);
+                let cursor = st.reps[0];
+                let back = offset < cursor;
+                enc.bit(&mut self.sign[usize::from(last == Class::Lit as usize)], back);
+                let dist = if back { cursor - offset } else { offset - cursor };
+                self.base_dist.encode(enc, dist as u64 - 1);
+                self.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+            }
+            Src::Target(dist) => {
+                enc.bit(&mut self.is_rep0[s], false);
+                enc.bit(&mut self.is_rep[s], false);
+                enc.bit(&mut self.is_target[s], true);
+                self.target_dist.encode(enc, dist as u64 - 1);
+                self.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
+            }
+        }
+        st.apply(copy, len);
+    }
+
+    pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
+        let s = st.state;
+        let last = st.last();
+        let mut total = price(self.is_copy[s], true);
+        match copy {
+            Src::Rep(0) => {
+                total += price(self.is_rep0[s], true) + self.len[0].price(len as u64 - 1);
+            }
+            Src::Rep(i) => {
+                total += price(self.is_rep0[s], false)
+                    + price(self.is_rep[s], true)
+                    + self.rep_index[last].price(i - 1)
+                    + self.len[1].price(len as u64 - 1);
+            }
+            Src::Base(offset) => {
+                let cursor = st.reps[0];
+                let back = offset < cursor;
+                let dist = if back { cursor - offset } else { offset - cursor };
+                total += price(self.is_rep0[s], false)
+                    + price(self.is_rep[s], false)
+                    + price(self.is_target[s], false)
+                    + price(self.sign[usize::from(last == Class::Lit as usize)], back)
+                    + self.base_dist.price(dist as u64 - 1)
+                    + self.len[2].price((len - MIN_BASE_COPY) as u64);
+            }
+            Src::Target(dist) => {
+                total += price(self.is_rep0[s], false)
+                    + price(self.is_rep[s], false)
+                    + price(self.is_target[s], true)
+                    + self.target_dist.price(dist as u64 - 1)
+                    + self.len[3].price((len - MIN_TARGET_COPY) as u64);
+            }
+        }
+        total
+    }
+}
+
+pub(crate) fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(new_len);
+    let mut dec = Decoder::new(stream);
+    let mut model = Model::new();
+    let mut st = State::new();
+    while out.len() < new_len {
+        if dec.overrun() {
+            return Err(Error::Truncated);
+        }
+        let s = st.state;
+        let last = st.last();
+        if !dec.bit(&mut model.is_copy[s]) {
+            let prev = out.last().copied().unwrap_or(0);
+            let matched = st.match_byte(base);
+            out.push(model.lit.decode(&mut dec, prev, matched));
+            st.push(Class::Lit);
+            continue;
+        }
+        let remaining = (new_len - out.len()) as u64;
+        let (copy, len) = if dec.bit(&mut model.is_rep0[s]) {
+            (Src::Rep(0), model.len[0].decode(&mut dec) + 1)
+        } else if dec.bit(&mut model.is_rep[s]) {
+            let i = model.rep_index[last].decode(&mut dec) + 1;
+            if i >= REPS {
+                return Err(Error::Corrupt);
+            }
+            (Src::Rep(i), model.len[1].decode(&mut dec) + 1)
+        } else if dec.bit(&mut model.is_target[s]) {
+            let dist = model.target_dist.decode(&mut dec) + 1;
+            let len = model.len[3].decode(&mut dec).saturating_add(MIN_TARGET_COPY as u64);
+            if dist > out.len() as u64 || len > remaining {
+                return Err(Error::Corrupt);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let (dist, len) = (dist as usize, len as usize);
+            let start = out.len() - dist;
+            if dist >= len {
+                out.extend_from_within(start..start + len);
+            } else {
+                for i in 0..len {
+                    let byte = out[start + i];
+                    out.push(byte);
+                }
+            }
+            st.apply(Src::Target(dist), len);
+            continue;
+        } else {
+            let back = dec.bit(&mut model.sign[usize::from(last == Class::Lit as usize)]);
+            let dist = model.base_dist.decode(&mut dec).saturating_add(1);
+            let cursor = st.reps[0] as u64;
+            let offset = if back {
+                cursor.checked_sub(dist).ok_or(Error::Corrupt)?
+            } else {
+                cursor.saturating_add(dist)
+            };
+            let len = model.len[2].decode(&mut dec).saturating_add(MIN_BASE_COPY as u64);
+            #[allow(clippy::cast_possible_truncation)]
+            (Src::Base(offset.min(u64::MAX >> 1) as usize), len)
+        };
+        if len > remaining {
+            return Err(Error::Corrupt);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let len = len as usize;
+        let offset = st.base_offset(copy).ok_or(Error::Corrupt)?;
+        let source = offset
+            .checked_add(len)
+            .and_then(|end| base.get(offset..end))
+            .ok_or(Error::Corrupt)?;
+        out.extend_from_slice(source);
+        st.apply(copy, len);
+    }
+    Ok(out)
+}
