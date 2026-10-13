@@ -32,10 +32,6 @@ pub(crate) fn match_len(a: &[u8], b: &[u8]) -> usize {
     len
 }
 
-fn common_suffix(a: &[u8], b: &[u8]) -> usize {
-    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
-}
-
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
 fn hash(word: u64, len: usize, bits: u32) -> usize {
@@ -252,13 +248,7 @@ fn advance_literal(st: State) -> State {
 /// Encodes `new` against `base`, appending the coded stream to `out`.
 pub(crate) fn encode_into(base: &[u8], new: &[u8], out: Vec<u8>) -> Vec<u8> {
     let start = out.len();
-    let prefix = match_len(base, new);
-    let suffix = common_suffix(&base[prefix..], &new[prefix..]);
-    let index_end = base.len() - suffix;
-    let mut base_index = BaseIndex::build(base, prefix, index_end);
-    for pos in index_end..(index_end + 8).min(base.len().saturating_sub(BASE_HASH_LEN - 1)) {
-        base_index.insert(base, pos);
-    }
+    let base_index = BaseIndex::build(base, 0, base.len());
     let mut parser = Parser {
         base,
         new,
