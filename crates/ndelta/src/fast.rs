@@ -318,7 +318,7 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
             }
         }
         let used: u64 = merged.iter().map(|&c| u64::from(c)).sum();
-        if used < FIT_MIN_SYMBOLS {
+        if used < FIT_MIN_GROUP {
             continue;
         }
         let (single_freq, single_cost) = fit(&merged);
@@ -384,6 +384,8 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
 
 /// Groups with fewer symbols always use the static tables.
 const FIT_MIN_SYMBOLS: u64 = 32;
+/// Groups with fewer symbols in all are not worth describing a table for.
+const FIT_MIN_GROUP: u64 = 256;
 
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {

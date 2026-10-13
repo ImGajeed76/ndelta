@@ -201,7 +201,7 @@ impl Config {
         let mut c = match level.clamp(1, MAX_LEVEL) {
             1 => Self {
                 dense_stride: 4,
-                far_stride: 8,
+                far_stride: 16,
                 margin: 1024,
                 base_ways: 2,
                 target_ways: 2,
@@ -911,7 +911,9 @@ impl<'a> Shared<'a> {
             new,
             model: {
                 let mut model = Model::new();
-                model.seed_literals(base);
+                if !cfg.greedy {
+                    model.seed_literals(base);
+                }
                 model
             },
             st: State::at(cursor),
