@@ -225,6 +225,11 @@ impl Encoder {
         self.low = (self.low & 0x00FF_FFFF) << 8;
     }
 
+    /// Bytes written so far, including what the stream started with.
+    pub(crate) fn len(&self) -> usize {
+        self.out.len()
+    }
+
     /// Ends the stream, choosing the final value with the most trailing zero bytes.
     pub(crate) fn finish(mut self, start: usize) -> Vec<u8> {
         let high = self.low + u64::from(self.range);

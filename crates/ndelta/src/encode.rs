@@ -997,7 +997,7 @@ impl<'a> Shared<'a> {
             // layout is nearly as small.
             let fast = crate::fast::encode(new, &ops, cursor);
             if cfg.greedy && literals < SEPARATE_ONLY_LITERALS {
-                return (fast, Layout::Fast);
+                return approximate(base, new, &ops, cursor, (fast, Layout::Fast), true);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
                 (
@@ -1017,7 +1017,7 @@ impl<'a> Shared<'a> {
                     }
                 }
             };
-            let adaptive = approximate(base, new, &ops, cursor, adaptive);
+            let adaptive = approximate(base, new, &ops, cursor, adaptive, false);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
@@ -1037,7 +1037,7 @@ impl<'a> Shared<'a> {
             parser.enc.finish(0)
         };
         if literals < SEPARATE_MIN_LITERALS {
-            return approximate(base, new, &ops, cursor, (inline, Layout::Inline));
+            return approximate(base, new, &ops, cursor, (inline, Layout::Inline), false);
         }
         let separated = encode_separated(base, new, &ops, literals, cursor);
         let tolerance = inline.len() / 100 * cfg.separate_slack;
@@ -1046,7 +1046,7 @@ impl<'a> Shared<'a> {
         } else {
             (inline, Layout::Inline)
         };
-        approximate(base, new, &ops, cursor, best)
+        approximate(base, new, &ops, cursor, best, false)
     }
 }
 
@@ -1062,6 +1062,13 @@ const MERGE_RECENT: usize = 4;
 
 /// Merges that make [`merge_diagonals`] worth trying as a separate candidate.
 const MIN_JOINS: usize = 8;
+
+/// At the fastest level, inputs below `QUICK_STRICT_BELOW` bytes are checked for
+/// approximate copies only if they have `QUICK_MIN_OPS` operations, one in `QUICK_JOINS`
+/// of which joins along a diagonal, and further variants are tried only if the first wins.
+const QUICK_STRICT_BELOW: usize = 1 << 20;
+const QUICK_MIN_OPS: usize = 128;
+const QUICK_JOINS: usize = 8;
 
 /// How far [`extend_forward`] looks past the best extension found so far.
 const EXTEND_SLACK: i64 = 512;
@@ -1122,6 +1129,7 @@ fn merge_diagonals(
     new: &[u8],
     absolute: &[(Option<Src>, usize)],
     chain: bool,
+    min_joins: usize,
 ) -> Option<Ops> {
     let mut merged: Ops = Vec::with_capacity(absolute.len());
     let mut joins = 0;
@@ -1171,7 +1179,7 @@ fn merge_diagonals(
         }
         o += len;
     }
-    (joins >= MIN_JOINS).then_some(merged)
+    (joins >= min_joins).then_some(merged)
 }
 
 /// bsdiff's forward extension: each base copy grows along its diagonal to the length that
@@ -1253,10 +1261,25 @@ fn approximate(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     best: (Vec<u8>, Layout),
+    quick: bool,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
+    // The fastest level only looks for approximate copies where joins are common.
+    let quick = quick && new.len() < QUICK_STRICT_BELOW;
+    let min_joins = if quick {
+        MIN_JOINS.max(ops.len() / QUICK_JOINS)
+    } else {
+        MIN_JOINS
+    };
+    if quick && ops.len() < QUICK_MIN_OPS {
+        return best;
+    }
     let absolute = absolute_ops(ops, cursor);
-    if let Some(merged) = merge_diagonals(base, new, &absolute, false) {
+    let merged = merge_diagonals(base, new, &absolute, false, min_joins);
+    if quick && merged.is_none() {
+        return best;
+    }
+    if let Some(merged) = merged {
         let merged = canonical_ops(&merged, cursor);
         let literals = merged
             .iter()
@@ -1268,22 +1291,32 @@ fn approximate(
             best = (separated, Layout::Separated);
         }
     }
-    let Some(chained) = merge_diagonals(base, new, &absolute, true) else {
+    let Some(chained) = merge_diagonals(base, new, &absolute, true, min_joins) else {
         return best;
     };
+    // The other variants are tried only when the first comes close (at the fastest level,
+    // for small inputs, only when it already wins): text rarely gains.
     let first = canonical_ops(&chained, cursor);
-    let mut smallest = encode_approximate(base, new, &first, cursor, LiteralMode::Approximate);
-    // Text rarely gains from approximate copies; the other variants are tried only when
-    // the first one comes close.
-    if smallest.len() <= best.0.len() + best.0.len() / 10 {
+    let close = if quick {
+        best.0.len() - best.0.len() / APPROXIMATE_MARGIN
+    } else {
+        best.0.len() + best.0.len() / 10
+    };
+    let Some(mut smallest) =
+        encode_approximate(base, new, &first, cursor, LiteralMode::Approximate, close)
+    else {
+        return best;
+    };
+    {
         let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
         for (variant, mode) in [
             (&first, LiteralMode::ApproximateAhead),
             (&extended, LiteralMode::Approximate),
             (&extended, LiteralMode::ApproximateAhead),
         ] {
-            let candidate = encode_approximate(base, new, variant, cursor, mode);
-            if candidate.len() < smallest.len() {
+            if let Some(candidate) =
+                encode_approximate(base, new, variant, cursor, mode, smallest.len())
+            {
                 smallest = candidate;
             }
         }
@@ -1384,20 +1417,31 @@ fn encode_separated(
         i += len;
     }
     if order0_bits(&diffs) < order0_bits(&bytes) {
-        write_separated(base, new, ops, &diffs, LiteralMode::Diffs, cursor)
+        write_separated(
+            base,
+            new,
+            ops,
+            &diffs,
+            LiteralMode::Diffs,
+            cursor,
+            usize::MAX,
+        )
     } else {
-        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor)
+        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor, usize::MAX)
     }
+    .unwrap_or_default()
 }
 
-/// Codes `ops` whose base copies may differ from the base, with approximate copies.
+/// Codes `ops` whose base copies may differ from the base, with approximate copies; `None`
+/// as soon as the output would exceed `limit` bytes.
 fn encode_approximate(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     mode: LiteralMode,
-) -> Vec<u8> {
+    limit: usize,
+) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {
@@ -1406,7 +1450,7 @@ fn encode_approximate(
         }
         i += len;
     }
-    write_separated(base, new, ops, &bytes, mode, cursor)
+    write_separated(base, new, ops, &bytes, mode, cursor, limit)
 }
 
 fn write_separated(
@@ -1416,7 +1460,8 @@ fn write_separated(
     literals: &[u8],
     mode: LiteralMode,
     cursor: usize,
-) -> Vec<u8> {
+    limit: usize,
+) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(16 + literals.len());
     crate::write_varint(&mut out, ((literals.len() as u64) << 2) | mode as u64);
     crate::rans::encode(literals, &mut out);
@@ -1438,6 +1483,9 @@ fn write_separated(
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
+                if enc.len() > limit {
+                    return None;
+                }
             }
         }
         i += len;
@@ -1445,7 +1493,7 @@ fn write_separated(
     if run > 0 {
         model.encode_literal_run(&mut enc, &mut st, run);
     }
-    enc.finish(start)
+    Some(enc.finish(start))
 }
 
 #[cfg(feature = "research")]
