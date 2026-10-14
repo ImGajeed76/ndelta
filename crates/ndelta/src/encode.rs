@@ -1465,8 +1465,8 @@ impl Parser<'_> {
         }
     }
 
-    /// Scores a copy from `raw` of `len` bytes, `back` of them before position `i`, for
-    /// [`Parser::scan`] after `run` literals, and keeps it in `best` if it scores higher.
+    /// Scores a copy from `raw` of `len` bytes, `back` of them taken from the `run` literals
+    /// before it, for [`Parser::scan`], and keeps it in `best` if it scores higher.
     #[inline(always)]
     fn scan_consider(&self, best: &mut Found, run: usize, raw: Src, back: usize, len: usize) {
         let st = &self.st;
@@ -2430,10 +2430,10 @@ fn difference_literals(
 }
 
 /// The coding of the fastest level's binary parse: approximate copies chained along
-/// diagonals (inline literals) where chaining shrinks the operations
-/// enough for them to be clearly smaller, else the fast layout. Measured on the binary sets,
-/// where chaining leaves under `APPROXIMATE_SHARE`% of the operations, approximate copies
-/// were 0.7 to 0.9 times the fast layout's size; above it, 0.8 to 1.
+/// diagonals (inline literals) where chaining shrinks the operations enough for them to be
+/// clearly smaller, else the fast layout. Measured on the binary sets, where chaining leaves
+/// under `APPROXIMATE_SHARE`% of the operations, approximate copies were 0.7 to 0.9 times the
+/// fast layout's size; above it, 0.8 to 1.
 fn scan_coding(
     base: &[u8],
     new: &[u8],
