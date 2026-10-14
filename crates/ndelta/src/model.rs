@@ -158,7 +158,7 @@ const RESERVED_CONTEXTS: usize = 32;
 /// Update count seeded probabilities start with.
 const SEED_COUNT: u16 = 4;
 /// How many pseudo-observations the overall byte frequencies add to a context's own.
-const SEED_STRENGTH: u64 = 16;
+const SEED_STRENGTH: u64 = 128;
 /// The trained prior counts as 256 observations: its frequencies sum to 4096.
 const PRIOR_SHIFT: u32 = O0_SCALE - 12 + 8;
 /// Fixed-point scale of the overall byte frequencies.
