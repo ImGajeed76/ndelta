@@ -18,7 +18,7 @@
 //! The cluster variant is for records of a fixed layout that change in the same places,
 //! such as the headers of an archive's members (name, modification time, checksum). A change
 //! opens a cluster of 256 bytes (a tar header's changes span about 160); inside it each
-//! byte's flag also knows whether the previous cluster changed the byte at the same offset,
+//! byte's flag also knows which of the last four clusters changed the byte at the same offset,
 //! and a changed byte first says whether it repeats the previous cluster's difference there.
 //! Outside a cluster, the distance to the next change is coded as a number instead of a flag
 //! per byte, so unchanged stretches cost neither bits nor decoding time. Usually it needs no
@@ -70,7 +70,7 @@ pub(crate) struct Approx {
     /// Differences at each offset of the current and the previous cluster (0: unchanged).
     cluster: [u8; CLUSTER_SPAN],
     prev_cluster: [u8; CLUSTER_SPAN],
-    /// Per offset, whether the two clusters before the previous one changed it.
+    /// Per offset, whether each of the three clusters before the previous one changed it.
     history: [u8; CLUSTER_SPAN],
     /// Whether a change repeats the previous cluster's difference, after a change or not.
     same: [FineProb; 2],
