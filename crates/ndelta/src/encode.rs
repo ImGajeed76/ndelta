@@ -2117,7 +2117,8 @@ fn difference_literals(
 /// The approximate candidates tried after the first (`first`, from `chained`): the
 /// look-ahead variant of it, and the rest of its family (records when `similar` is the text
 /// threshold). The fastest level (`quick`) leaves out the extended records, which never won
-/// over the others on archives of text and tables, and on archives the look-ahead variant.
+/// over the others on archives of text and tables, and on archives the look-ahead and
+/// forward-extended variants.
 #[allow(clippy::too_many_arguments)]
 fn later_variants(
     base: &[u8],
@@ -2130,8 +2131,10 @@ fn later_variants(
     quick: bool,
 ) -> Vec<(Ops, LiteralMode)> {
     let mut variants = Vec::with_capacity(4);
-    // The look-ahead flags pay off on plain text, not on archives (zero padding).
-    if !(quick && similar == TEXT_MERGE_SIMILAR && padded(new)) {
+    // The look-ahead flags and forward extension pay off on plain text and tables, hardly
+    // on archives (zero padding).
+    let archive = quick && similar == TEXT_MERGE_SIMILAR && padded(new);
+    if !archive {
         variants.push((first.to_vec(), LiteralMode::ApproximateAhead));
     }
     if similar != TEXT_MERGE_SIMILAR {
@@ -2151,8 +2154,10 @@ fn later_variants(
         similar,
     )
     .unwrap_or_else(|| chained.to_vec());
-    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-    variants.push((extended, LiteralMode::ApproximateClusters));
+    if !archive {
+        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+        variants.push((extended, LiteralMode::ApproximateClusters));
+    }
     if !quick {
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
