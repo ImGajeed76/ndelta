@@ -80,7 +80,8 @@ per context: the byte before and the class of the byte two before (letter, space
 newline, digit; `codec::lit_context`). Its first visit to each node is seeded from a sample
 of the base (byte frequencies over four spread 1 KiB chunks as 128 observations, what
 followed the byte before in the first 1 KiB of them) and a trained prior per context
-(`lit_prior.bin`) as 256 observations.
+(`lit_prior.bin`) as 256 observations, or 64 when fewer than 92% of the first 256 byte
+pairs of that sample are common in the prior (`lit_prior_common.bin`; base64, binaries).
 The byte the last base copy would have continued with, `base[last_end]`, steers the first
 bits (matched literal); a matched node is seeded like the plain node at the same position,
 except at the eighth bit after seven matching ones, where the matching value starts at

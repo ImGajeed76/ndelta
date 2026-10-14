@@ -1,6 +1,6 @@
 """Builds ndelta's order-1 literal prior from operation dumps (see stats::dump_ops).
 
-Usage: python3 -I gen_lit_prior.py lit_prior.bin K K2 DUMP...
+Usage: python3 -I gen_lit_prior.py lit_prior.bin K K2 DUMP...  (also writes lit_prior_common.bin)
 The table is cumulative counts out of 4096 per context, as little-endian u16, 257 per
 context; contexts are `class of the byte two before * 256 + byte before` (codec::lit_context).
 Each previous byte's followers are smoothed towards its byte class (K pseudo-observations),
@@ -72,4 +72,19 @@ for e in range(EARLIER_CLASSES):
             cum += int(round((o2[e][p][b] + K2 * p1) / (n2 + K2) * SCALE))
             table += cum.to_bytes(2, "little")
 open(sys.argv[1], "wb").write(table)
+
+# Byte pairs (before, byte) that some context gives at least COMMON/4096: one bit each,
+# for telling bases like the training data from others (`lit_prior::common`).
+COMMON = 16
+bits = bytearray(256 * 256 // 8)
+for p in range(256):
+    for b in range(256):
+        for e in range(EARLIER_CLASSES):
+            at = 2 * ((e * 256 + p) * 257 + b)
+            lo = int.from_bytes(table[at:at + 2], "little")
+            hi = int.from_bytes(table[at + 2:at + 4], "little")
+            if hi - lo >= COMMON:
+                bits[(p * 256 + b) >> 3] |= 1 << (b & 7)
+                break
+open(sys.argv[1].replace(".bin", "_common.bin"), "wb").write(bits)
 

@@ -19,3 +19,12 @@ pub(crate) fn row(ctx: usize) -> &'static [u8; 514] {
 pub(crate) fn below(row: &[u8; 514], x: usize) -> u16 {
     u16::from_le_bytes([row[2 * x], row[2 * x + 1]])
 }
+
+static COMMON: &[u8; 8192] = include_bytes!("lit_prior_common.bin");
+
+/// Whether some context of the prior gives `byte` after `before` at least 16/4096.
+#[inline]
+pub(crate) fn common(before: u8, byte: u8) -> bool {
+    let pair = usize::from(before) << 8 | usize::from(byte);
+    COMMON[pair >> 3] >> (pair & 7) & 1 == 1
+}

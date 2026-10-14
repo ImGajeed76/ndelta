@@ -159,8 +159,12 @@ const RESERVED_CONTEXTS: usize = 32;
 const SEED_COUNT: u16 = 4;
 /// How many pseudo-observations the overall byte frequencies add to a context's own.
 const SEED_STRENGTH: u64 = 128;
-/// The trained prior counts as 256 observations: its frequencies sum to 4096.
+/// The trained prior counts as 256 observations: its frequencies sum to 4096. A base whose
+/// sampled byte pairs are less than `COMMON_PERCENT` percent common in the prior gets 64.
 const PRIOR_SHIFT: u32 = O0_SCALE - 12 + 8;
+const COMMON_PERCENT: usize = 92;
+/// Byte pairs of the base sample that test it.
+const FIT_SAMPLE: usize = 256;
 /// Fixed-point scale of the overall byte frequencies.
 const O0_SCALE: u32 = 20;
 
@@ -185,6 +189,7 @@ pub(crate) struct LitCoder {
     /// Per byte value, one plus the index of its cumulative follower counts in `own`.
     own_slot: [u16; 256],
     own: Vec<[u16; 257]>,
+    prior_shift: u32,
     seeded: bool,
 }
 
@@ -193,6 +198,7 @@ struct Weights<'a> {
     own: &'a [u16; 257],
     o0: &'a [u64; 257],
     prior: &'static [u8; 514],
+    prior_shift: u32,
 }
 
 impl Weights<'_> {
@@ -200,7 +206,7 @@ impl Weights<'_> {
     #[inline]
     fn at(&self, x: usize) -> u64 {
         let prior = u64::from(crate::lit_prior::below(self.prior, x));
-        (u64::from(self.own[x]) << O0_SCALE) + self.o0[x] + (prior << PRIOR_SHIFT)
+        (u64::from(self.own[x]) << O0_SCALE) + self.o0[x] + (prior << self.prior_shift)
     }
 }
 
@@ -215,6 +221,7 @@ impl LitCoder {
             o1_start: [0; 257],
             own_slot: [0; 256],
             own: Vec::new(),
+            prior_shift: PRIOR_SHIFT,
             seeded: false,
         }
     }
@@ -277,6 +284,22 @@ impl LitCoder {
             sum += SEED_STRENGTH * (((count * 2 + 1) * scale) >> 32);
             *cumulative = sum;
         }
+        self.prior_shift = PRIOR_SHIFT;
+        // A base unlike the training data (base64, binary) gets less of the prior.
+        let mut pairs = 0;
+        let mut common = 0;
+        for chunk in &pair_chunks {
+            let chunk = &chunk[..chunk.len().min(FIT_SAMPLE + 1 - pairs.min(FIT_SAMPLE))];
+            for w in chunk.windows(2) {
+                common += usize::from(crate::lit_prior::common(w[0], w[1]));
+            }
+            pairs += chunk.len().saturating_sub(1);
+        }
+        self.prior_shift = if common * 100 < pairs * COMMON_PERCENT {
+            PRIOR_SHIFT - 2
+        } else {
+            PRIOR_SHIFT
+        };
         self.o1_next = next;
         self.o1_start = start;
         self.seeded = true;
@@ -318,6 +341,7 @@ impl LitCoder {
             own,
             o0: &self.o0,
             prior: crate::lit_prior::row(usize::from(ctx)),
+            prior_shift: self.prior_shift,
         }
     }
 
