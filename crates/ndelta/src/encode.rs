@@ -276,6 +276,9 @@ const SKIP_SHIFT: u32 = 5;
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 
+/// A repeat, diagonal or proportional candidate this long skips the index search.
+const REP_ENOUGH: usize = 32;
+
 /// Base copies at least this long anchor the greedy parser: the position aligned with them
 /// stays a candidate after it wanders off to short matches elsewhere.
 const ANCHOR_LEN: usize = 32;
@@ -541,7 +544,8 @@ impl Parser<'_> {
         if let Some(p) = (i + self.offset + self.base.len()).checked_sub(self.full_len) {
             base_cand(p, cands);
         }
-        if !search {
+        // A long repeat or diagonal match is rarely beaten by anything the indexes find.
+        if !search || cands.iter().any(|c| c.len >= REP_ENOUGH) {
             return;
         }
         if let Some(sa) = self.sa {
