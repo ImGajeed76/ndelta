@@ -85,8 +85,10 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
 /// inputs overwrite older entries instead of growing memory further.
 const MAX_SLOTS_LOG2: u32 = 26;
 
-/// Indexes of at least this many positions are filled by several threads.
-const PARALLEL_INDEX_MIN: usize = 1 << 21;
+/// Indexes of at least this many positions are filled by several threads. Below, one
+/// thread was faster: the positions handed over between threads fill buffers as large as the
+/// index, paged in anew for every encode (data, 3 MB: 12 ms on 3 threads, 7 ms on one).
+const PARALLEL_INDEX_MIN: usize = 1 << 25;
 
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
@@ -304,8 +306,21 @@ impl<const LEN: usize> Index<LEN> {
                 .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos)))
         };
         if parts <= 1 {
+            // Positions whose hashed bytes lie inside the data first, read without the
+            // checks for the end; then the rest.
+            let inside = data.len().saturating_sub(LEN.max(8)).min(MAX_INDEXED - 1);
             for &(start, step, count) in runs {
-                let run = (0..count).map(|k| start + k * step);
+                let body = if start > inside {
+                    0
+                } else {
+                    ((inside - start) / step + 1).min(count)
+                };
+                let body_run = (0..body).map(|k| {
+                    let pos = start + k * step;
+                    (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos))
+                });
+                fill_slots(&mut self.slots, ways, body_run);
+                let run = (body..count).map(|k| start + k * step);
                 fill_slots(&mut self.slots, ways, run.filter_map(hashed));
             }
             return;
@@ -408,32 +423,52 @@ const PREFETCH_MIN_SLOTS: usize = 1 << 18;
 /// every bucket `FILL_AHEAD` insertions before writing it: index tables are mostly larger than
 /// the cache, and waiting for one bucket at a time made filling them memory-bound.
 fn fill_slots(slots: &mut [u32], ways: usize, hashed: impl Iterator<Item = (usize, u32)>) {
-    if slots.len() < PREFETCH_MIN_SLOTS {
+    match ways {
+        1 => fill_buckets::<1>(slots, hashed),
+        2 => fill_buckets::<2>(slots, hashed),
+        4 => fill_buckets::<4>(slots, hashed),
+        8 => fill_buckets::<8>(slots, hashed),
+        _ => {
+            for (h, value) in hashed {
+                push_front(&mut slots[h * ways..(h + 1) * ways], value);
+            }
+        }
+    }
+}
+
+/// [`fill_slots`] for buckets of `WAYS` slots.
+fn fill_buckets<const WAYS: usize>(slots: &mut [u32], hashed: impl Iterator<Item = (usize, u32)>) {
+    let push = |bucket: &mut [u32; WAYS], value: u32| {
+        bucket.copy_within(..WAYS - 1, 1);
+        bucket[0] = value;
+    };
+    let (buckets, _) = slots.as_chunks_mut::<WAYS>();
+    if buckets.len() * WAYS < PREFETCH_MIN_SLOTS {
         for (h, value) in hashed {
-            push_front(&mut slots[h * ways..(h + 1) * ways], value);
+            push(&mut buckets[h], value);
         }
         return;
     }
     let mut ring = [(0, 0); FILL_AHEAD];
     let mut n = 0;
     for (h, value) in hashed {
-        prefetch(slots, h * ways);
+        prefetch(buckets, h);
         let (old_h, old_value) = std::mem::replace(&mut ring[n % FILL_AHEAD], (h, value));
         if n >= FILL_AHEAD {
-            push_front(&mut slots[old_h * ways..(old_h + 1) * ways], old_value);
+            push(&mut buckets[old_h], old_value);
         }
         n += 1;
     }
     for k in n.saturating_sub(FILL_AHEAD)..n {
         let (h, value) = ring[k % FILL_AHEAD];
-        push_front(&mut slots[h * ways..(h + 1) * ways], value);
+        push(&mut buckets[h], value);
     }
 }
 
 /// Starts loading `slots[at]` into the cache without waiting for it.
 #[inline(always)]
 #[allow(unsafe_code)]
-fn prefetch(slots: &[u32], at: usize) {
+fn prefetch<T>(slots: &[T], at: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Some(slot) = slots.get(at) {
         // SAFETY: a prefetch only hints the cache; it neither reads into the program nor
