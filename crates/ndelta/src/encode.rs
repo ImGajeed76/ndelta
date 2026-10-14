@@ -1628,7 +1628,9 @@ impl<'a> Shared<'a> {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
             let fast = crate::fast::encode(new, ops, cursor);
-            if cfg.greedy && literals < SEPARATE_ONLY_LITERALS {
+            // The fastest level codes a stream joined from windows in the fast layout: the
+            // adaptive one was never the quarter smaller it would have to be.
+            if cfg.greedy && (literals < SEPARATE_ONLY_LITERALS || !try_approximate) {
                 return approximate((fast, Layout::Fast), true);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
@@ -2059,7 +2061,7 @@ fn difference_literals(
 /// The approximate candidates tried after the first (`first`, from `chained`): the
 /// look-ahead variant of it, and the rest of its family (records when `similar` is the text
 /// threshold). The fastest level (`quick`) leaves out the extended records: on archives of
-/// text they never won over the others.
+/// text and tables they never won over the others.
 #[allow(clippy::too_many_arguments)]
 fn later_variants(
     base: &[u8],
@@ -2089,9 +2091,9 @@ fn later_variants(
         similar,
     )
     .unwrap_or_else(|| chained.to_vec());
+    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+    variants.push((extended, LiteralMode::ApproximateClusters));
     if !quick {
-        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-        variants.push((extended, LiteralMode::ApproximateClusters));
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
             LiteralMode::ApproximateClusters,
