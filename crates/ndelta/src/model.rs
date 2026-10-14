@@ -401,15 +401,21 @@ impl LitCoder {
     }
 
     /// The probability at `index` of table `t`, seeding it on first visit.
-    #[inline]
+    #[inline(always)]
     fn prob(&mut self, t: usize, index: usize) -> &mut Prob {
         let cell = t * LIT_TABLE + index;
         if self.probs[cell] == 0 {
-            let ctx = self.contexts[t];
-            let own = &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1];
-            self.probs[cell] = Self::seed(&self.weights(ctx, own), index);
+            self.probs[cell] = self.first_seed(t, index);
         }
         &mut self.probs[cell]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn first_seed(&self, t: usize, index: usize) -> Prob {
+        let ctx = self.contexts[t];
+        let own = &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1];
+        Self::seed(&self.weights(ctx, own), index)
     }
 
     #[inline]
