@@ -787,35 +787,90 @@ impl Runs {
     }
 }
 
-/// A copy candidate as [`Parser::relax_copies`] offers it: start node, source, cost up to
-/// its length, the length table pricing it (a coder or a static table) with the length that
-/// table codes as 0, and the lengths offered: `first..=last` and `len`.
-#[derive(Clone, Copy)]
-struct Edge {
-    from: usize,
-    src: Src,
-    head: u32,
-    table: usize,
-    min: usize,
-    first: usize,
-    last: usize,
-    len: usize,
-}
-
+/// The last operation on the cheapest known path to a node: the node it starts from, and
+/// its source (`None`: a literal) and length. The cost of that path is kept apart, so that
+/// offering a copy at many lengths is a minimum over a row of prices.
 #[derive(Clone, Copy, Debug)]
-struct Node {
-    cost: u32,
+struct Link {
     from: u32,
-    src: Option<Src>,
     len: u32,
+    src: Option<Src>,
 }
 
-const EMPTY: Node = Node {
-    cost: INF,
+const UNLINKED: Link = Link {
     from: 0,
-    src: None,
     len: 0,
+    src: None,
 };
+
+/// Index of the static length table copies from `src` use, in [`fast_length_rows`].
+const fn kind_index(src: Src) -> usize {
+    match src {
+        Src::Rep(0) => 0,
+        Src::Rep(DIAGONAL) => 2,
+        Src::Rep(_) => 1,
+        Src::Base(_) => 3,
+        Src::Target(_) => 4,
+    }
+}
+
+/// The static length prices of each [`kind_index`], by length below `LEN_ROW`.
+fn fast_length_rows() -> &'static [[u32; LEN_ROW]; 5] {
+    static ROWS: std::sync::OnceLock<[[u32; LEN_ROW]; 5]> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let prices = crate::fast::prices();
+        [
+            Src::Rep(0),
+            Src::Rep(1),
+            Src::Rep(DIAGONAL),
+            Src::Base(0),
+            Src::Target(1),
+        ]
+        .map(|src| {
+            let table = prices.lengths_for(src);
+            std::array::from_fn(|l| crate::fast::Prices::length_in(table, l.max(1)))
+        })
+    })
+}
+
+/// Offers `link` at length `l` of the nodes `costs` and `links` start at, for `cost`.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn offer(costs: &mut [u32], links: &mut [Link], l: usize, cost: u32, link: Link) {
+    if cost < costs[l] {
+        costs[l] = cost;
+        links[l] = Link {
+            len: l as u32,
+            ..link
+        };
+    }
+}
+
+/// Offers `link` at the lengths from `first` on, one per price in `row`, each for `head`
+/// plus its price.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn offer_row(
+    costs: &mut [u32],
+    links: &mut [Link],
+    first: usize,
+    head: u32,
+    row: &[u32],
+    link: Link,
+) {
+    let costs = &mut costs[first..first + row.len()];
+    let links = &mut links[first..first + row.len()];
+    for (l, ((cost, slot), &price)) in costs.iter_mut().zip(links.iter_mut()).zip(row).enumerate() {
+        let offered = head + price;
+        if offered < *cost {
+            *cost = offered;
+            *slot = Link {
+                len: (first + l) as u32,
+                ..link
+            };
+        }
+    }
+}
 
 struct Parser<'a> {
     base: &'a [u8],
@@ -827,10 +882,10 @@ struct Parser<'a> {
     long_index: Option<&'a LongIndex>,
     target_index: TargetIndex,
     long_target: Option<LongTargetIndex>,
-    nodes: Vec<Node>,
+    costs: Vec<u32>,
+    links: Vec<Link>,
     states: Vec<State>,
     cands: Vec<Cand>,
-    edges: Vec<Edge>,
     runs: Runs,
     path: Vec<(Option<Src>, usize)>,
     sa: Option<&'a crate::sa::SaIndex>,
@@ -1048,8 +1103,10 @@ impl Parser<'_> {
         let n = self.new.len();
         self.block_start = start;
         let limit = WINDOW.min(n - start);
-        self.nodes.clear();
-        self.nodes.push(Node { cost: 0, ..EMPTY });
+        self.costs.clear();
+        self.costs.push(0);
+        self.links.clear();
+        self.links.push(UNLINKED);
         self.states.clear();
         let mut cands = std::mem::take(&mut self.cands);
         let mut runs = std::mem::take(&mut self.runs);
@@ -1065,25 +1122,24 @@ impl Parser<'_> {
             self.prefetch(i);
             #[cfg(feature = "research")]
             stats::add(20, 1 << crate::rc::PRICE_FRAC);
-            if self.nodes[j].cost == INF {
+            if self.costs[j] == INF {
                 self.states.push(self.st);
             } else {
                 self.target_index.insert(self.new, i);
                 if let Some(t) = self.long_target.as_mut() {
                     t.insert(self.new, i);
                 }
-                let st = self.node_state(j);
-                self.states.push(st);
-                self.relax_literal(j, i, &st);
+                self.push_state(j);
+                self.relax_literal(j, i);
                 furthest = furthest.max(j + 1);
                 let search = self.misses < self.cfg.skip_after
                     || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
-                if self.candidates(&st, i, start, search, &mut cands, &mut runs) {
+                if self.candidates(&self.states[j], i, start, search, &mut cands, &mut runs) {
                     self.misses = 0;
                 } else {
                     self.misses += 1;
                 }
-                cands.retain(|c| c.back == 0 || self.nodes[j - c.back].cost != INF);
+                cands.retain(|c| c.back == 0 || self.costs[j - c.back] != INF);
                 if let Some(c) = cands
                     .iter()
                     .filter(|c| c.len - c.back >= self.cfg.nice)
@@ -1159,57 +1215,58 @@ impl Parser<'_> {
     }
 
     /// The coder state at node `j`, derived from its best predecessor.
-    fn node_state(&self, j: usize) -> State {
+    ///
+    /// The state is updated where it is stored and read from there: copying it right after
+    /// the update made the copy wait for the update's narrow stores.
+    fn push_state(&mut self, j: usize) {
         if j == 0 {
-            return self.st;
+            self.states.push(self.st);
+            return;
         }
-        let node = self.nodes[j];
-        let mut st = self.states[node.from as usize];
-        match node.src {
-            Some(src) => st.apply(src, node.len as usize),
-            None => st.push_literal(),
+        let link = self.links[j];
+        self.states.push(self.states[link.from as usize]);
+        if let Some(st) = self.states.last_mut() {
+            match link.src {
+                Some(src) => st.apply(src, link.len as usize),
+                None => st.push_literal(),
+            }
         }
-        st
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn relax_literal(&mut self, j: usize, i: usize, st: &State) {
-        if self.nodes.len() < j + 2 {
-            self.nodes.push(EMPTY);
+    fn relax_literal(&mut self, j: usize, i: usize) {
+        if self.costs.len() < j + 2 {
+            self.costs.push(INF);
+            self.links.push(UNLINKED);
         }
         // No price is negative: a node already reached as cheaply needs no pricing.
-        if self.nodes[j].cost >= self.nodes[j + 1].cost {
+        if self.costs[j] >= self.costs[j + 1] {
             return;
         }
         let price = if self.cfg.fast {
             crate::fast::prices().literal(self.prev(i), self.new[i])
         } else {
+            let st = &self.states[j];
             self.model.prepare_literal(self.prev(i));
             let matched = st.match_byte(self.base, &self.new[..i]);
             self.model
                 .literal_price(st, self.prev(i), self.new[i], matched)
         };
-        let cost = self.nodes[j].cost + price;
-        if cost < self.nodes[j + 1].cost {
-            self.nodes[j + 1] = Node {
-                cost,
+        let cost = self.costs[j] + price;
+        if cost < self.costs[j + 1] {
+            self.costs[j + 1] = cost;
+            self.links[j + 1] = Link {
                 from: j as u32,
-                src: None,
                 len: 1,
+                src: None,
             };
         }
     }
 
     /// Offers every useful length of the copy candidates `cands`, found at node `j`, to the
     /// nodes they reach. Returns the furthest node reached.
-    ///
-    /// A length is skipped where another candidate from the same node, priced by the same
-    /// length table, already offers it at a lower cost, or at the same cost and earlier: it
-    /// could not have replaced that offer.
-    #[allow(clippy::cast_possible_truncation, clippy::needless_bitwise_bool)]
+    #[allow(clippy::cast_possible_truncation)]
     fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
-        let mut edges = std::mem::take(&mut self.edges);
-        edges.clear();
         let mut furthest = 0;
         let fast = self.cfg.fast.then(crate::fast::prices);
         let all = self.cfg.all_lengths;
@@ -1223,86 +1280,63 @@ impl Parser<'_> {
                 continue;
             }
             furthest = furthest.max(from + len);
+            if self.costs.len() < from + len + 1 {
+                self.costs.resize(from + len + 1, INF);
+                self.links.resize(from + len + 1, UNLINKED);
+            }
             let src = origin_st.canonical(c.src);
-            let (price, table, min) = if let Some(p) = fast {
-                let table = p.lengths_for(src);
-                (p.head(origin_st, src), table.as_ptr() as usize, 0)
-            } else {
-                let before = crate::codec::before_byte(self.prev(self.block_start + from));
-                let (coder, min) = Model::len_coder(origin_st, src);
-                (self.model.src_price(origin_st, src, before), coder, min)
-            };
-            edges.push(Edge {
-                from,
-                src,
-                head: self.nodes[from].cost + price,
-                table,
-                min,
-                first: lo.max(c.back + 1),
-                last: len.min(all),
-                len,
-            });
-        }
-        if self.nodes.len() < furthest + 1 {
-            self.nodes.resize(furthest + 1, EMPTY);
-        }
-        for (b, e) in edges.iter().enumerate() {
-            let mut first = e.first;
-            let mut full = e.len > e.last;
-            for (a, d) in edges.iter().enumerate() {
-                // Without branches: the outcomes are hard to predict.
-                let dominates = (a != b)
-                    & (d.from == e.from)
-                    & (d.table == e.table)
-                    & ((d.head < e.head) | ((d.head == e.head) & (a < b)));
-                let covered = if dominates & (d.first <= e.first) {
-                    d.last + 1
-                } else {
-                    0
-                };
-                first = first.max(covered);
-                full &= !dominates | (d.len != e.len);
-            }
-            let (from, src, head) = (e.from, e.src, e.head);
-            let node = |cost: u32, l: usize| Node {
-                cost,
+            let (first, last) = (lo.max(c.back + 1), len.min(all));
+            let link = Link {
                 from: from as u32,
+                len: 0,
                 src: Some(src),
-                len: l as u32,
             };
-            let nodes = &mut self.nodes[from..=from + e.len];
-            let mut offer = |l: usize, price: u32| {
-                let cost = head + price;
-                if cost < nodes[l].cost {
-                    nodes[l] = node(cost, l);
-                }
-            };
+            let costs = &mut self.costs[from..=from + len];
+            let links = &mut self.links[from..=from + len];
+            let head = costs[0];
             if let Some(p) = fast {
+                let head = head + p.head(origin_st, src);
                 let table = p.lengths_for(src);
-                for l in first..=e.last {
-                    offer(l, crate::fast::Prices::length_in(table, l));
+                let rowed = last.min(LEN_ROW - 1);
+                if first <= rowed {
+                    let row = &fast_length_rows()[kind_index(src)][first..=rowed];
+                    offer_row(costs, links, first, head, row, link);
                 }
-                if full {
-                    offer(e.len, crate::fast::Prices::length_in(table, e.len));
+                for l in first.max(rowed + 1)..=last {
+                    offer(
+                        costs,
+                        links,
+                        l,
+                        head + crate::fast::Prices::length_in(table, l),
+                        link,
+                    );
+                }
+                if len > last {
+                    let price = crate::fast::Prices::length_in(table, len);
+                    offer(costs, links, len, head + price, link);
                 }
             } else {
-                let (coder, min) = (e.table, e.min);
-                let rowed = e.last.min(min + LEN_ROW - 1);
+                let before = crate::codec::before_byte(crate::codec::lit_context(
+                    self.new,
+                    self.block_start + from,
+                ));
+                let head = head + self.model.src_price(origin_st, src, before);
+                let (coder, min) = Model::len_coder(origin_st, src);
+                let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {
-                    let row = self.model.len_prices(coder, rowed + 1 - min);
-                    for l in first..=rowed {
-                        offer(l, row[l - min]);
-                    }
+                    let row = &self.model.len_prices(coder, rowed + 1 - min)[first - min..];
+                    offer_row(costs, links, first, head, row, link);
                 }
-                for l in first.max(rowed + 1)..=e.last {
-                    offer(l, self.model.coded_len_price(coder, l - min));
+                for l in first.max(rowed + 1)..=last {
+                    let price = self.model.coded_len_price(coder, l - min);
+                    offer(costs, links, l, head + price, link);
                 }
-                if full {
-                    offer(e.len, self.model.coded_len_price(coder, e.len - min));
+                if len > last {
+                    let price = self.model.coded_len_price(coder, len - min);
+                    offer(costs, links, len, head + price, link);
                 }
             }
         }
-        self.edges = edges;
         furthest
     }
 
@@ -1310,9 +1344,9 @@ impl Parser<'_> {
         self.path.clear();
         let mut j = end;
         while j > 0 {
-            let node = self.nodes[j];
-            self.path.push((node.src, node.len as usize));
-            j = node.from as usize;
+            let link = self.links[j];
+            self.path.push((link.src, link.len as usize));
+            j = link.from as usize;
         }
         self.path.reverse();
     }
@@ -2002,10 +2036,10 @@ impl<'a> Shared<'a> {
             long_target: cfg
                 .long_target
                 .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len())),
-            nodes: Vec::new(),
+            costs: Vec::new(),
+            links: Vec::new(),
             states: Vec::new(),
             cands: Vec::new(),
-            edges: Vec::new(),
             runs: Runs::default(),
             path: Vec::new(),
             sa: self.sa.as_ref(),
