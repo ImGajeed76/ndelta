@@ -925,9 +925,8 @@ fn decode_inline(
             }
         } else {
             model.seed_literals(base);
-            let ctx = lit_context(&out, out.len());
             let matched = st.match_byte(base, &out);
-            out.push(model.lit.decode(&mut dec, before_byte(ctx), matched));
+            out.push(model.lit.decode(&mut dec, before, matched));
             st.push_literal();
         }
     }
