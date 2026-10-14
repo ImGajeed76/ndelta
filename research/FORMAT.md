@@ -39,7 +39,9 @@ state:
 - `last_end`: where the last base copy ended, aligned or not (starts at the cursor).
 - `run`: literals since the last copy; `kind`: kind of the last copy (0 none, 1 cursor,
   2 other repeat, 3 diagonal, 4 base, 5 target).
-- the previous target distance.
+- the previous target distance (0 before the first).
+- `delta`: the last `Base(d)` copy's signed offset from the cursor it was coded against
+  (0 before the first); `reps[0] + delta` is the *repeat delta* position.
 
 Copy sources:
 
@@ -169,7 +171,10 @@ Then per sequence:
 - literal-run code in context `kind`, then each literal in the context the table set assigns
   to the byte before it (32 clusters of byte values, `literal_context` in `fast_tables.rs`);
 - unless the output is complete: source code, in context `0` if `run > 0`, else
-  `1 + kind`; then a length code in context of the copy's kind.
+  `1 + kind`; then a length code in context of the copy's kind. Source codes: 0–3 the
+  repeats, 4 the diagonal, 5 a base copy at the repeat delta position (valid when
+  `delta != 0`), 6 a target copy at the previous target distance (valid when it is not 0),
+  then base forward, base backward and target distance codes.
 
 Run, length and distance values use zstd-style codes: exact below 16, then two codes per
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape

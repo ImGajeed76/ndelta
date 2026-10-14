@@ -53,6 +53,8 @@ pub(crate) struct State {
     /// Where the last base copy ended, anchored or not.
     last_end: usize,
     target_dist: usize,
+    /// Offset of the last base copy from the cursor it was coded against.
+    base_delta: isize,
     run: usize,
     kind: u8,
 }
@@ -72,6 +74,7 @@ impl State {
             reps: [0; REPS],
             last_end: 0,
             target_dist: 0,
+            base_delta: 0,
             run: 0,
             kind: 0,
         }
@@ -158,6 +161,18 @@ impl State {
         }
     }
 
+    /// The last target copy's distance, 0 before the first.
+    pub(crate) const fn target_dist(&self) -> usize {
+        self.target_dist
+    }
+
+    /// The base position at the same offset from the cursor as the last base copy had.
+    pub(crate) fn repeat_delta(&self) -> Option<usize> {
+        self.reps[0]
+            .checked_add_signed(self.base_delta)
+            .filter(|_| self.base_delta != 0)
+    }
+
     /// Literals coded since the last copy.
     pub(crate) const fn run(&self) -> usize {
         self.run
@@ -206,6 +221,10 @@ impl State {
                 self.push(Class::Rep);
             }
             Src::Base(offset) => {
+                #[allow(clippy::cast_possible_wrap)]
+                {
+                    self.base_delta = offset.wrapping_sub(self.reps[0]) as isize;
+                }
                 self.last_end = offset + len;
                 if self.anchors(offset, len) {
                     self.reps.copy_within(0..REPS - 1, 1);

@@ -582,11 +582,9 @@ impl Parser<'_> {
         }
     }
 
-    /// Collects copy candidates at `i`, longest per source.
-    #[inline(never)]
-    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
-        cands.clear();
-        let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
+    /// Candidates the state names without a search: the repeats, the diagonal and the last
+    /// target distance.
+    fn repeat_candidates(&self, st: &State, i: usize, rest: &[u8], cands: &mut Vec<Cand>) {
         for k in 0..REPS {
             let p = st.reps[k];
             if st.reps[..k].contains(&p) || p >= self.base.len() {
@@ -614,6 +612,21 @@ impl Parser<'_> {
                 });
             }
         }
+        let dist = st.target_dist();
+        if dist != 0 && dist <= i {
+            let len = match_len(&self.new[i - dist..], rest);
+            if len >= MIN_TARGET_COPY {
+                Self::push_cand(cands, Src::Target(dist), len, 0);
+            }
+        }
+    }
+
+    /// Collects copy candidates at `i`, longest per source.
+    #[inline(never)]
+    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
+        cands.clear();
+        let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
+        self.repeat_candidates(st, i, rest, cands);
         let base_cand = |p: usize, cands: &mut Vec<Cand>| {
             if p >= self.base.len() || st.reps.contains(&p) {
                 return;
@@ -630,6 +643,9 @@ impl Parser<'_> {
             }
         };
         if let Some(p) = (i + self.offset + self.base.len()).checked_sub(self.full_len) {
+            base_cand(p, cands);
+        }
+        if let Some(p) = st.repeat_delta() {
             base_cand(p, cands);
         }
         // A long repeat or diagonal match is rarely beaten by anything the indexes find.

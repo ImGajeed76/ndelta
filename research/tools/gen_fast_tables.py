@@ -25,14 +25,20 @@ LEN_CODES = 16 + (64 - 4) * (1 << SUB_BITS)
 KIND = {"start": 0, "r0": 1, "r1": 2, "r2": 2, "r3": 2, "d": 3, "b": 4, "t": 5}
 SRC = {"r0": 0, "r1": 1, "r2": 2, "r3": 3, "d": 4}
 
-def src_code(kind, dist):
+SRC_REPEAT_DELTA, SRC_REPEAT_TARGET, SRC_DISTANCES = 5, 6, 7
+
+def src_code(kind, dist, last_delta, last_target):
     if kind in SRC:
         return SRC[kind]
     if kind == "b":
-        return 5 + (LEN_CODES if dist < 0 else 0) + len_code(abs(dist) - 1)
-    return 5 + 2 * LEN_CODES + len_code(dist - 1)
+        if dist == last_delta:
+            return SRC_REPEAT_DELTA
+        return SRC_DISTANCES + (LEN_CODES if dist < 0 else 0) + len_code(abs(dist) - 1)
+    if dist == last_target:
+        return SRC_REPEAT_TARGET
+    return SRC_DISTANCES + 2 * LEN_CODES + len_code(dist - 1)
 
-SRC_CODES = 5 + 3 * LEN_CODES
+SRC_CODES = SRC_DISTANCES + 3 * LEN_CODES
 
 def entropy(v):
     n = sum(v)
@@ -67,14 +73,14 @@ def count(paths, lit_ctx):
     lits = collections.defaultdict(collections.Counter)    # by class of previous byte
 
     for path in paths:
-        prev, run, last_byte = 0, 0, 0
+        prev, run, last_delta, last_target = 0, 0, 0, 0
         for line in open(path):
             f = line.split()
             if not f:
                 continue
             if f[0] == "E":
                 runs[prev][len_code(run)] += 1
-                prev, run = 0, 0
+                prev, run, last_delta, last_target = 0, 0, 0, 0
                 continue
             if f[0] == "L":
                 run += int(f[1])
@@ -86,7 +92,11 @@ def count(paths, lit_ctx):
                 continue
             kind, ln, dist = f[1], int(f[2]), int(f[3])
             runs[prev][len_code(run)] += 1
-            srcs[0 if run else 1 + prev][src_code(kind, dist)] += 1
+            srcs[0 if run else 1 + prev][src_code(kind, dist, last_delta, last_target)] += 1
+            if kind == "b":
+                last_delta = dist
+            elif kind == "t":
+                last_target = dist
             k = KIND[kind]
             lens[k][len_code(ln - 1)] += 1
             prev, run = k, 0

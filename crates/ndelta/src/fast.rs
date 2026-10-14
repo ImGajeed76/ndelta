@@ -36,7 +36,12 @@ const ESC_FREQ: u16 = 4;
 /// Each power of two above 16 is split into `1 << SUB_BITS` codes.
 const SUB_BITS: u32 = 1;
 const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
-const SRC_CODES: usize = 5 + 3 * LEN_CODES;
+/// Source codes: the four repeats, the diagonal, the last base copy's distance from the
+/// cursor again, the last target distance again, then distance codes.
+const SRC_REPEAT_DELTA: usize = 5;
+const SRC_REPEAT_TARGET: usize = 6;
+const SRC_DISTANCES: usize = 7;
+const SRC_CODES: usize = SRC_DISTANCES + 3 * LEN_CODES;
 const LEN_ESC_BITS: u32 = 8;
 const SRC_ESC_BITS: u32 = 9;
 const LIT_ESC_BITS: u32 = 8;
@@ -481,7 +486,7 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value) = source_code(&st, src);
         w.symbol(SOURCES_GROUP, ctx, code);
-        if code >= 5 {
+        if code >= SRC_DISTANCES {
             w.put_bits(value, len_code(value).1);
         }
         w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
@@ -498,17 +503,19 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
     match src {
         Src::Rep(DIAGONAL) => (4, 0),
         Src::Rep(k) => (k, 0),
+        Src::Base(offset) if Some(offset) == st.repeat_delta() => (SRC_REPEAT_DELTA, 0),
+        Src::Target(dist) if dist == st.target_dist() => (SRC_REPEAT_TARGET, 0),
         Src::Base(offset) => {
             let cursor = st.reps[0];
             let back = offset < cursor;
             let value = offset.abs_diff(cursor) as u64 - 1;
             let (code, _) = len_code(value);
-            (5 + usize::from(back) * LEN_CODES + code, value)
+            (SRC_DISTANCES + usize::from(back) * LEN_CODES + code, value)
         }
         Src::Target(dist) => {
             let value = dist as u64 - 1;
             let (code, _) = len_code(value);
-            (5 + 2 * LEN_CODES + code, value)
+            (SRC_DISTANCES + 2 * LEN_CODES + code, value)
         }
     }
 }
@@ -607,7 +614,11 @@ impl Prices {
         let run = Self::value(&self.runs[st.kind()], st.run() as u64);
         let ctx = if st.run() > 0 { 0 } else { 1 + st.kind() };
         let (code, value) = source_code(st, src);
-        let extra = if code >= 5 { len_code(value).1 } else { 0 };
+        let extra = if code >= SRC_DISTANCES {
+            len_code(value).1
+        } else {
+            0
+        };
         run + self.sources[ctx][code] + (extra << crate::rc::PRICE_FRAC)
     }
 
@@ -807,8 +818,15 @@ pub(crate) fn decode(
                 }
                 Src::Rep(DIAGONAL)
             }
+            SRC_REPEAT_DELTA => Src::Base(st.repeat_delta().ok_or(Error::Corrupt)?),
+            SRC_REPEAT_TARGET => {
+                if st.target_dist() == 0 {
+                    return Err(Error::Corrupt);
+                }
+                Src::Target(st.target_dist())
+            }
             _ if code < SRC_CODES => {
-                let rel = code - 5;
+                let rel = code - SRC_DISTANCES;
                 let (group, lc) = (rel / LEN_CODES, rel % LEN_CODES);
                 let value = len_value(lc, r.bits(extra_bits(lc))?) + 1;
                 let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
