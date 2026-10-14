@@ -805,14 +805,14 @@ pub(crate) fn decode_separated(
     let mut model = Model::new();
     let mut st = State::at(cursor);
     let mut approx = mode.approximate();
-    let mut next = 0;
+    let mut next = 0usize;
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
         }
         let run = model.p.lit_run[st.last()].decode(&mut dec);
         let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
-        let run_end = next + run;
+        let run_end = next.checked_add(run).ok_or(Error::Corrupt)?;
         let lits = literals.get(next..run_end).ok_or(Error::Corrupt)?;
         if out.len() + run > new_len {
             return Err(Error::Corrupt);
