@@ -101,6 +101,16 @@ literal run before it. Modes:
     previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
     the high nibble of the first difference of the last changed field (a run of adjacent
     changes) and the high nibble of `base[q-1]`.
+  - at the first changed byte of a field (the previous byte unchanged), before its
+    difference: a fine bit "word" (context: the previous such bit). The model keeps 64
+    recent 32-bit differences `w`, most recent first (initially 0). If set, a 2-bit tree
+    gives an alignment `a` and a 6-bit tree an index `i`: the 4 bytes at copy offset
+    `s = k - a` (`k` the current offset; `s + 4` at most the copy's length) are the
+    little-endian `base word + w[i]` (wrapping); bytes `s..k` must come out unchanged and
+    byte `k` changed. `w[i]` moves to the front, and coding resumes at offset `s + 4`.
+    If clear, the field's difference is coded as above, and once the copy's bytes up to
+    `k + 4` are known (within this copy), the 32-bit difference at `k` is put in front
+    (the last one drops out).
   Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
   rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
 - `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive

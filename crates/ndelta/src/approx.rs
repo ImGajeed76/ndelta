@@ -10,6 +10,10 @@
 //! and its carry, so a pointer moved by a constant costs almost nothing past its first byte;
 //! at the start of a field in the context of the last field's first difference. All of it
 //! uses finely adapting probabilities ([`FineProb`]), since most flags are near-certain.
+//! A field may instead name one of the last 64 differences of whole 32-bit words: every
+//! relative call into a function that moved changes by the same amount, so a reference costs
+//! a few bits instead of a byte or two (after Zucchini's reference deltas, without parsing
+//! the code).
 //!
 //! The cluster variant is for records of a fixed layout that change in the same places,
 //! such as the headers of an archive's members (name, modification time, checksum). A change
@@ -39,6 +43,10 @@ const KEY_SIDE: usize = 4;
 /// Difference contexts: previous difference and carry inside a field, then the start of a
 /// field.
 const DIFF_CONTEXTS: usize = 512 + 256;
+/// Recent 32-bit differences, most recent first: references into code that moved by the
+/// same amount change by the same amount.
+const WORDS: usize = 64;
+const WORD: usize = 4;
 
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -70,6 +78,14 @@ pub(crate) struct Approx {
     key: Option<[u8; 2 * KEY_SIDE]>,
     /// Whether the next change is where the base next has those bytes.
     as_predicted: FineProb,
+    words: [u32; WORDS],
+    /// Whether a field's word difference is a recent one, after a field that was or not.
+    word_hit: [FineProb; 2],
+    last_hit: bool,
+    word_align: [FineProb; WORD],
+    word_index: [FineProb; WORDS],
+    /// Copy offset of the last field's word that missed, to learn its difference once known.
+    pending: Option<usize>,
 }
 
 impl Approx {
@@ -92,6 +108,12 @@ impl Approx {
             gaps: NumCoder::new(),
             key: None,
             as_predicted: 0,
+            words: [0; WORDS],
+            word_hit: [0; 2],
+            last_hit: false,
+            word_align: [0; WORD],
+            word_index: [0; WORDS],
+            pending: None,
         }
     }
 
@@ -216,8 +238,11 @@ impl Approx {
             self.encode_clusters(enc, base, src, new, at);
             return;
         }
-        for (k, (&b, &s)) in new.iter().zip(source).enumerate() {
-            let diff = b.wrapping_sub(s);
+        self.pending = None;
+        let mut k = 0;
+        while k < new.len() {
+            self.learn_word(base, src, new, k);
+            let diff = new[k].wrapping_sub(source[k]);
             let c = self.context(base, src + k, at + k);
             #[cfg(feature = "research")]
             stats::add(
@@ -225,6 +250,26 @@ impl Approx {
                 crate::rc::fine_cost(self.changed[c], diff != 0),
             );
             enc.fine_bit(&mut self.changed[c], diff != 0);
+            if diff != 0 && !self.prev_changed {
+                let hit = self.find_word(base, src, new, k);
+                enc.fine_bit(
+                    &mut self.word_hit[usize::from(self.last_hit)],
+                    hit.is_some(),
+                );
+                self.last_hit = hit.is_some();
+                if let Some((align, index)) = hit {
+                    code_tree(enc, &mut self.word_align, align, 2);
+                    code_tree(enc, &mut self.word_index, index, 6);
+                    self.words[..=index].rotate_right(1);
+                    let end = k - align + WORD;
+                    for j in k..end {
+                        self.record(at + j, new[j].wrapping_sub(source[j]));
+                    }
+                    k = end;
+                    continue;
+                }
+                self.pending = Some(k);
+            }
             if diff != 0 {
                 let dc = self.diff_context(base, src + k);
                 let tree = &mut self.diff[dc];
@@ -238,6 +283,31 @@ impl Approx {
                 }
             }
             self.record(at + k, diff);
+            k += 1;
+        }
+        self.learn_word(base, src, new, new.len());
+    }
+
+    /// The alignment and cache index of a recent difference that turns the base word at
+    /// copy offset `k - align` into the new one, for a field starting at `k`.
+    fn find_word(&self, base: &[u8], src: usize, new: &[u8], k: usize) -> Option<(usize, usize)> {
+        (0..WORD.min(k + 1)).find_map(|align| {
+            let s = k - align;
+            let d = word_diff(base, src + s, new.get(s..s + WORD)?);
+            Some((align, self.words.iter().position(|&w| w == d)?))
+        })
+    }
+
+    /// Once the word of the last missed field is complete (`k` bytes of the copy known),
+    /// makes its difference the most recent.
+    fn learn_word(&mut self, base: &[u8], src: usize, new: &[u8], k: usize) {
+        if let Some(s) = self.pending
+            && s + WORD <= k
+        {
+            self.pending = None;
+            let d = word_diff(base, src + s, &new[s..s + WORD]);
+            self.words.rotate_right(1);
+            self.words[0] = d;
         }
     }
 
@@ -258,10 +328,41 @@ impl Approx {
         if self.clusters {
             return self.decode_clusters(dec, base, src, out, at);
         }
-        for (k, byte) in out[at..].iter_mut().enumerate() {
+        self.pending = None;
+        let len = out.len() - at;
+        let mut k = 0;
+        while k < len {
+            self.learn_word(base, src, &out[at..], k);
             let c = self.context(base, src + k, at + k);
             let mut diff = 0;
             if dec.fine_bit(&mut self.changed[c]) {
+                if !self.prev_changed {
+                    let hit = dec.fine_bit(&mut self.word_hit[usize::from(self.last_hit)]);
+                    self.last_hit = hit;
+                    if hit {
+                        let align = decode_tree(dec, &mut self.word_align, 2);
+                        let index = decode_tree(dec, &mut self.word_index, 6);
+                        let s = k.checked_sub(align).ok_or(Error::Corrupt)?;
+                        let end = s + WORD;
+                        if end > len {
+                            return Err(Error::Corrupt);
+                        }
+                        let d = self.words[index];
+                        self.words[..=index].rotate_right(1);
+                        let word = read_word(base, src + s).wrapping_add(d).to_le_bytes();
+                        let copy = &mut out[at + s..at + end];
+                        if copy[..align] != word[..align] || copy[align] == word[align] {
+                            return Err(Error::Corrupt);
+                        }
+                        copy.copy_from_slice(&word);
+                        for j in k..end {
+                            self.record(at + j, out[at + j].wrapping_sub(base[src + j]));
+                        }
+                        k = end;
+                        continue;
+                    }
+                    self.pending = Some(k);
+                }
                 let dc = self.diff_context(base, src + k);
                 let tree = &mut self.diff[dc];
                 let mut node = 1;
@@ -275,10 +376,12 @@ impl Approx {
                 if diff == 0 {
                     return Err(Error::Corrupt);
                 }
-                *byte = byte.wrapping_add(diff);
+                out[at + k] = out[at + k].wrapping_add(diff);
             }
             self.record(at + k, diff);
+            k += 1;
         }
+        self.learn_word(base, src, &out[at..], len);
         Ok(())
     }
     fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
@@ -449,6 +552,33 @@ fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
         .map(|j| words.len() * 8 + j)
 }
 
+fn read_word(base: &[u8], q: usize) -> u32 {
+    u32::from_le_bytes(base[q..q + WORD].try_into().unwrap_or_default())
+}
+
+/// The difference between the new word and the base word at `q`, as 32-bit integers.
+fn word_diff(base: &[u8], q: usize, new: &[u8]) -> u32 {
+    u32::from_le_bytes(new.try_into().unwrap_or_default()).wrapping_sub(read_word(base, q))
+}
+
+/// Codes the low `bits` bits of `value` with a bit tree.
+fn code_tree(enc: &mut Encoder, tree: &mut [FineProb], value: usize, bits: u32) {
+    let mut node = 1;
+    for i in (0..bits).rev() {
+        let bit = (value >> i) & 1;
+        enc.fine_bit(&mut tree[node], bit != 0);
+        node = (node << 1) | bit;
+    }
+}
+
+fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize {
+    let mut node = 1;
+    for _ in 0..bits {
+        node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
+    }
+    node - (1 << bits)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
@@ -473,6 +603,36 @@ mod tests {
         let data = enc.finish(0);
         let mut dec = Decoder::new(&data);
         let mut model = Approx::new(false, true);
+        let mut out = Vec::new();
+        for &(at, len) in &copies {
+            out.extend_from_slice(&base[at..at + len]);
+            model.decode(&mut dec, &base, at, &mut out, at).unwrap();
+        }
+        assert_eq!(out, new);
+    }
+
+    /// Words moved by a few recurring amounts, at every alignment, up to the copy's end.
+    #[test]
+    fn word_differences_roundtrip() {
+        let base: Vec<u8> = (0..8192u32).map(|i| (i * 13 % 241) as u8).collect();
+        let mut new = base.clone();
+        let deltas = [0x40u32, 0x1234, 0xffff_ff00, 7];
+        for (n, at) in (5..8188).step_by(37).enumerate() {
+            let word = u32::from_le_bytes(new[at..at + 4].try_into().unwrap());
+            let moved = word.wrapping_add(deltas[n % deltas.len()]);
+            new[at..at + 4].copy_from_slice(&moved.to_le_bytes());
+        }
+        new[8191] ^= 1;
+        let copies = [(0, 3001), (3001, 5191)];
+        let mut enc = Encoder::new(Vec::new());
+        let mut model = Approx::new(true, false);
+        for &(at, len) in &copies {
+            model.encode(&mut enc, &base, at, &new[at..at + len], at);
+        }
+        let data = enc.finish(0);
+        assert!(data.len() < 600, "{}", data.len());
+        let mut dec = Decoder::new(&data);
+        let mut model = Approx::new(true, false);
         let mut out = Vec::new();
         for &(at, len) in &copies {
             out.extend_from_slice(&base[at..at + len]);

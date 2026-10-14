@@ -364,14 +364,15 @@ fn code(
 ) -> Vec<u8> {
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
+    let min_log = if encode::looks_textual(new) {
+        MIN_SEGMENT_LOG
+    } else {
+        MIN_BINARY_SEGMENT_LOG
+    };
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
         .ilog2()
-        .max(if encode::looks_textual(new) {
-            MIN_SEGMENT_LOG
-        } else {
-            MIN_BINARY_SEGMENT_LOG
-        });
+        .max(min_log);
     let segment = 1usize << segment_log;
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     if threads > 1 && new.len() >= 2 * segment {
