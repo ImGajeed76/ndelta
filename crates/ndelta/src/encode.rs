@@ -2440,18 +2440,21 @@ fn scan_coding(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
 ) -> (Vec<u8>, Layout) {
-    match machine_approximate(base, new, ops, cursor) {
+    match machine_approximate(base, new, ops, cursor, false) {
         Some(coded) => (coded, Layout::Separated),
         None => (crate::fast::encode(new, ops, cursor), Layout::Fast),
     }
 }
 
-/// [`scan_coding`]'s approximate copies, if chaining shrinks the operations enough.
+/// [`scan_coding`]'s approximate copies, if chaining shrinks the operations enough. With
+/// `both`, copies extended along their diagonals and copies not extended are both coded
+/// where they differ, else one of them by estimate.
 fn machine_approximate(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    both: bool,
 ) -> Option<Vec<u8>> {
     let chained = (ops.len() >= QUICK_MIN_OPS)
         .then(|| {
@@ -2467,27 +2470,37 @@ fn machine_approximate(
         })
         .flatten()
         .filter(|chained| chained.len() * 100 < ops.len() * APPROXIMATE_SHARE)?;
-    // Extending copies along their diagonals pays where it turns literals into few changed
-    // bytes; where it overrides exact copies with a worse diagonal, it costs.
+    // Extending copies along their diagonals pays where it turns literals and operations into
+    // few changed bytes; where it overrides exact copies with a worse diagonal, it costs.
     let extended = extend_forward(base, new, &chained);
     let (before, after) = (
         mismatches(base, new, &chained),
         mismatches(base, new, &extended),
     );
-    let chained = if after.0.saturating_sub(before.0) * EXTEND_CHANGED
-        < before.1.saturating_sub(after.1) * EXTEND_LITERALS
-    {
-        extended
-    } else {
-        chained
+    let removed = before.1.saturating_sub(after.1) + chained.len().saturating_sub(extended.len());
+    let (first, second) =
+        if after.0.saturating_sub(before.0) * EXTEND_CHANGED < removed * EXTEND_REMOVED {
+            (extended, chained)
+        } else {
+            (chained, extended)
+        };
+    let coded = |ops: &[(Option<Src>, usize)], limit| {
+        let mode = if plain_flags_fit(base, new, ops) {
+            LiteralMode::InlineApproximate
+        } else {
+            LiteralMode::InlineApproximateAhead
+        };
+        encode_approximate(base, new, &canonical_ops(ops, cursor), cursor, mode, limit)
     };
-    let mode = if plain_flags_fit(base, new, &chained) {
-        LiteralMode::InlineApproximate
-    } else {
-        LiteralMode::InlineApproximateAhead
-    };
-    let chained = canonical_ops(&chained, cursor);
-    encode_approximate(base, new, &chained, cursor, mode, usize::MAX)
+    let best = coded(&first, usize::MAX)?;
+    if both && second != first {
+        return Some(
+            coded(&second, best.len())
+                .filter(|c| c.len() < best.len())
+                .unwrap_or(best),
+        );
+    }
+    Some(best)
 }
 
 /// [`plain_flags_fit`] looks at every this many copies.
@@ -2533,8 +2546,9 @@ fn plain_flags_fit(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> boo
 
 /// The coding of a segment that looks like text in binary data at the fastest level (string
 /// tables, embedded scripts): the smallest of the fast layout, cluster copies as for text
-/// records, and [`scan_coding`]'s approximate copies, which suit machine code with strings in
-/// it. Approximate copies must save `1/QUICK_APPROXIMATE_MARGIN` to be taken.
+/// records, and [`scan_coding`]'s approximate copies with and without extension, which suit
+/// machine code with strings in it. Approximate copies must save `1/QUICK_APPROXIMATE_MARGIN`
+/// to be taken.
 fn text_in_binary_coding(
     base: &[u8],
     new: &[u8],
@@ -2572,7 +2586,7 @@ fn text_in_binary_coding(
         limit = coded.len();
         best = (coded, Layout::Separated);
     }
-    if let Some(coded) = machine_approximate(base, new, ops, cursor)
+    if let Some(coded) = machine_approximate(base, new, ops, cursor, true)
         && coded.len() < limit
     {
         best = (coded, Layout::Separated);
@@ -2585,9 +2599,9 @@ fn text_in_binary_coding(
 const APPROXIMATE_SHARE: usize = 65;
 
 /// The extension is taken if the bytes it newly changes, times `EXTEND_CHANGED`, are fewer
-/// than the literals it removes, times `EXTEND_LITERALS`.
-const EXTEND_CHANGED: usize = 2;
-const EXTEND_LITERALS: usize = 5;
+/// than the literals and operations it removes, times `EXTEND_REMOVED`.
+const EXTEND_CHANGED: usize = 10;
+const EXTEND_REMOVED: usize = 17;
 
 /// Bytes of absolute operations' base copies that differ from the base, and literals.
 fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, usize) {
