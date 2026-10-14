@@ -939,6 +939,23 @@ impl Parser<'_> {
                     i += 1;
                     continue;
                 }
+                // And two positions ahead, as zstd's lazy2 does.
+                if i + 2 < n {
+                    next_st.push_literal();
+                    let after = self.best_greedy(
+                        &next_st,
+                        i + 2,
+                        pending,
+                        search,
+                        aligned.map(|p| p + 2),
+                        &mut cands,
+                    );
+                    if after.is_some_and(|(s2, _)| s2 > score + 2 * LAZY_MARGIN) {
+                        self.misses = 0;
+                        i += 2;
+                        continue;
+                    }
+                }
             }
             let _ = score;
             self.misses = 0;
