@@ -312,10 +312,13 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 }
 
 /// A delta without its version byte, no larger than the next lower level's: the levels above
-/// the default parse differently, not strictly better, so each also tries the one below.
+/// the default parse differently, not strictly better, so each also tries the one below. So
+/// does level 2, whose optimal parse lacks the fastest level's dense indexes around the edits.
+/// The default does not, to keep its speed.
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let body = encode_body(base, new, options);
-    if options.level.min(Options::MAX_LEVEL) <= DEFAULT_LEVEL {
+    let level = options.level.min(Options::MAX_LEVEL);
+    if level <= 1 || level == DEFAULT_LEVEL {
         return body;
     }
     let lower = Options {

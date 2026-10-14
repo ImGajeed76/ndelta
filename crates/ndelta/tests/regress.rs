@@ -49,7 +49,8 @@ fn overflowing_literal_run() {
     }
 }
 
-/// A higher level is never larger than a lower one from the default up.
+/// A higher level is never larger than a lower one from the default up, and level 2 never
+/// larger than level 1.
 #[test]
 fn levels_above_the_default_are_never_larger() {
     let base: Vec<u8> = (0..60_000u32)
@@ -61,4 +62,5 @@ fn levels_above_the_default_are_never_larger() {
     let size = |level| ndelta::encode_with(&base, &new, ndelta::Options::level(level)).len();
     let sizes: Vec<usize> = (3..=ndelta::Options::MAX_LEVEL).map(size).collect();
     assert!(sizes.windows(2).all(|w| w[1] <= w[0]), "{sizes:?}");
+    assert!(size(2) <= size(1));
 }
