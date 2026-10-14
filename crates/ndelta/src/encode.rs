@@ -2227,17 +2227,7 @@ fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops 
                 o += next_len;
                 b_end += next_len;
             }
-            let limit = (new.len() - o).min(base.len() - b_end);
-            let (mut score, mut best, mut best_len) = (0i64, 0i64, 0usize);
-            for k in 0..limit {
-                score += if new[o + k] == base[b_end + k] { 1 } else { -1 };
-                if score > best {
-                    best = score;
-                    best_len = k + 1;
-                } else if score < best - EXTEND_SLACK {
-                    break;
-                }
-            }
+            let best_len = best_extension(&new[o..], &base[b_end..]);
             if best_len == 0 {
                 break;
             }
@@ -2270,6 +2260,35 @@ fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops 
         }
     }
     out
+}
+
+/// The length up to which `new` matching `base` maximizes `2 * matching bytes - length`,
+/// looking at most `EXTEND_SLACK` past the best so far.
+fn best_extension(new: &[u8], base: &[u8]) -> usize {
+    let limit = new.len().min(base.len());
+    let (mut score, mut best, mut best_len) = (0i64, 0i64, 0usize);
+    let mut k = 0;
+    while k < limit {
+        // Equal words only raise the score, so only their end can be a new best.
+        if k + 8 <= limit && new[k..k + 8] == base[k..k + 8] {
+            score += 8;
+            if score > best {
+                best = score;
+                best_len = k + 8;
+            }
+            k += 8;
+            continue;
+        }
+        score += if new[k] == base[k] { 1 } else { -1 };
+        if score > best {
+            best = score;
+            best_len = k + 1;
+        } else if score < best - EXTEND_SLACK {
+            break;
+        }
+        k += 1;
+    }
+    best_len
 }
 
 /// Whether `data` looks like text, ignoring zero bytes (archive headers are mostly
@@ -2519,7 +2538,7 @@ fn scan_coding(
 
 /// Chaining that leaves at least this percentage of the operations keeps the fast layout;
 /// below `APPROXIMATE_ONLY_SHARE` it takes approximate copies without trying the fast layout.
-const FAST_ONLY_SHARE: usize = 75;
+const FAST_ONLY_SHARE: usize = 65;
 const APPROXIMATE_ONLY_SHARE: usize = 45;
 
 /// The extension is taken if the bytes it newly changes, times `EXTEND_CHANGED`, are fewer
