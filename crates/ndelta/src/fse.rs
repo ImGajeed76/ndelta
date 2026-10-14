@@ -24,29 +24,31 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// Builds a table from frequencies that sum to `1 << LOG`.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    /// Builds a table from frequencies that sum to `1 << LOG`, for coding and decoding.
     pub(crate) fn new(freq: &[u16]) -> Self {
-        debug_assert_eq!(freq.iter().map(|&f| usize::from(f)).sum::<usize>(), SIZE);
-        let mut spread = vec![0u16; SIZE];
-        let step = (SIZE >> 1) + (SIZE >> 3) + 3;
-        let mut pos = 0;
-        for (s, &f) in freq.iter().enumerate() {
-            for _ in 0..f {
-                spread[pos] = s as u16;
-                pos = (pos + step) & (SIZE - 1);
-            }
+        let spread = spread(freq);
+        let mut table = Self::encoder(freq, &spread);
+        table.decode = decode_states(freq, &spread);
+        table
+    }
+
+    /// A table that can only code.
+    pub(crate) fn for_encoding(freq: &[u16]) -> Self {
+        Self::encoder(freq, &spread(freq))
+    }
+
+    /// A table that can only decode.
+    pub(crate) fn for_decoding(freq: &[u16]) -> Self {
+        Self {
+            decode: decode_states(freq, &spread(freq)),
+            encode: Vec::new(),
+            freq: freq.to_vec(),
+            next: Vec::new(),
         }
-        let mut next_state: Vec<u32> = freq.iter().map(|&f| u32::from(f)).collect();
-        let mut decode = vec![0u32; SIZE];
-        for (u, slot) in decode.iter_mut().enumerate() {
-            let s = usize::from(spread[u]);
-            let x = next_state[s];
-            next_state[s] += 1;
-            let bits = LOG - x.ilog2();
-            let base = (x << bits) - SIZE as u32;
-            *slot = s as u32 | (bits << 16) | (base << 20);
-        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn encoder(freq: &[u16], spread: &[u16]) -> Self {
         let mut cumul = vec![0u32; freq.len() + 1];
         for (s, &f) in freq.iter().enumerate() {
             cumul[s + 1] = cumul[s] + u32::from(f);
@@ -75,7 +77,7 @@ impl Table {
             })
             .collect();
         Self {
-            decode,
+            decode: Vec::new(),
             encode,
             freq: freq.to_vec(),
             next,
@@ -92,6 +94,38 @@ impl Table {
     }
 }
 
+/// The symbol of each state: symbols in order, each spread over its share of the states.
+#[allow(clippy::cast_possible_truncation)]
+fn spread(freq: &[u16]) -> Vec<u16> {
+    debug_assert_eq!(freq.iter().map(|&f| usize::from(f)).sum::<usize>(), SIZE);
+    let mut spread = vec![0u16; SIZE];
+    let step = (SIZE >> 1) + (SIZE >> 3) + 3;
+    let mut pos = 0;
+    for (s, &f) in freq.iter().enumerate() {
+        for _ in 0..f {
+            spread[pos] = s as u16;
+            pos = (pos + step) & (SIZE - 1);
+        }
+    }
+    spread
+}
+
+/// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
+#[allow(clippy::cast_possible_truncation)]
+fn decode_states(freq: &[u16], spread: &[u16]) -> Vec<u32> {
+    let mut next_state: Vec<u32> = freq.iter().map(|&f| u32::from(f)).collect();
+    spread
+        .iter()
+        .map(|&s| {
+            let x = next_state[usize::from(s)];
+            next_state[usize::from(s)] += 1;
+            let bits = LOG - x.ilog2();
+            let base = (x << bits) - SIZE as u32;
+            u32::from(s) | (bits << 16) | (base << 20)
+        })
+        .collect()
+}
+
 /// Bits appended least significant first; finished with a marker bit.
 #[derive(Debug, Default)]
 pub(crate) struct BitWriter {
@@ -106,11 +140,11 @@ impl BitWriter {
         debug_assert!(count <= 32);
         self.acc |= (value & ((1u64 << count) - 1)) << self.count;
         self.count += count;
-        while self.count >= 8 {
+        if self.count >= 32 {
             #[allow(clippy::cast_possible_truncation)]
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.count -= 8;
+            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.count -= 32;
         }
     }
 
@@ -126,40 +160,68 @@ impl BitWriter {
 
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
         self.put(1, 1);
-        if self.count > 0 {
-            #[allow(clippy::cast_possible_truncation)]
-            self.out.push(self.acc as u8);
-        }
+        let bytes = self.count.div_ceil(8) as usize;
+        self.out.extend_from_slice(&self.acc.to_le_bytes()[..bytes]);
         out.extend_from_slice(&self.out);
     }
 }
 
 /// Codes `symbols` (each with its table) and the raw `extras` between them. `events` lists,
 /// in decoding order, either a symbol index into `symbols` or raw bits.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Event<'t> {
     Symbol(&'t Table, u16),
     Bits(u64, u32),
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[cfg(test)]
 pub(crate) fn encode(events: &[Event<'_>], out: &mut Vec<u8>) {
-    let mut w = BitWriter::default();
-    let mut state = SIZE as u32;
+    let mut enc = Encoder::new();
     for event in events.iter().rev() {
         match *event {
-            Event::Bits(value, count) => w.put_long(value, count),
-            Event::Symbol(table, symbol) => {
-                let (delta_bits, delta_state) = table.encode[usize::from(symbol)];
-                let bits = state.wrapping_add(delta_bits) >> 16;
-                w.put(u64::from(state), bits);
-                let index = (i64::from(state >> bits) + i64::from(delta_state)) as usize;
-                state = u32::from(table.next[index]);
-            }
+            Event::Bits(value, count) => enc.bits(value, count),
+            Event::Symbol(table, symbol) => enc.symbol(table, symbol),
         }
     }
-    w.put(u64::from(state) - SIZE as u64, LOG);
-    w.finish(out);
+    enc.finish(out);
+}
+
+/// Codes symbols and raw bits given in reverse decoding order.
+#[derive(Debug)]
+pub(crate) struct Encoder {
+    w: BitWriter,
+    state: u32,
+}
+
+impl Encoder {
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn new() -> Self {
+        Self {
+            w: BitWriter::default(),
+            state: SIZE as u32,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bits(&mut self, value: u64, count: u32) {
+        self.w.put_long(value, count);
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn symbol(&mut self, table: &Table, symbol: u16) {
+        let (delta_bits, delta_state) = table.encode[usize::from(symbol)];
+        let bits = self.state.wrapping_add(delta_bits) >> 16;
+        self.w.put(u64::from(self.state), bits);
+        let index = (i64::from(self.state >> bits) + i64::from(delta_state)) as usize;
+        self.state = u32::from(table.next[index]);
+    }
+
+    pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
+        self.w.put(u64::from(self.state) - SIZE as u64, LOG);
+        self.w.finish(out);
+    }
 }
 
 /// Reads the bitstream backwards from its marker bit.

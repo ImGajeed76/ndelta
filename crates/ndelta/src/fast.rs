@@ -30,7 +30,6 @@ pub(crate) struct TableSet {
 
 /// Bits that select the table set.
 const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
-use crate::fse::Event;
 
 const SCALE_BITS: u32 = crate::fse::LOG;
 const SCALE: u32 = 1 << SCALE_BITS;
@@ -289,10 +288,24 @@ fn describe(freq: &[u16], items: &mut Vec<Item>) {
     }
 }
 
+/// Bits [`describe`] writes for `freq`.
 fn description_bits(freq: &[u16]) -> u64 {
-    let mut items = Vec::new();
-    describe(freq, &mut items);
-    items.len() as u64 * 8
+    let groups = |value: u64| u64::from((64 - value.leading_zeros()).max(1).div_ceil(7));
+    let mut count = 0u64;
+    let mut items = 0;
+    let mut next = 0;
+    for (symbol, &f) in freq.iter().enumerate().filter(|&(_, &f)| f > 0) {
+        items += groups((symbol - next) as u64) + groups(u64::from(f) - 1);
+        count += 1;
+        next = symbol + 1;
+    }
+    (items + groups(count)) * 8
+}
+
+/// `log2` of every frequency up to the scale.
+fn log2_of() -> &'static [f64] {
+    static LOG2: OnceLock<Vec<f64>> = OnceLock::new();
+    LOG2.get_or_init(|| (0..=SCALE).map(|f| f64::from(f).log2()).collect())
 }
 
 /// Contexts per group.
@@ -322,22 +335,24 @@ impl Fitted {
 )]
 fn fit(counts: &[u32]) -> (Vec<u16>, u64) {
     let freq = normalize(counts);
+    let log2 = log2_of();
     let bits: f64 = counts
         .iter()
         .zip(&freq)
         .filter(|&(&c, _)| c > 0)
-        .map(|(&c, &f)| f64::from(c) * (f64::from(SCALE_BITS) - f64::from(f).log2()))
+        .map(|(&c, &f)| f64::from(c) * (f64::from(SCALE_BITS) - log2[usize::from(f)]))
         .sum::<f64>()
         + description_bits(&freq) as f64;
     let cost = (bits * f64::from(1u32 << crate::rc::PRICE_FRAC)) as u64;
     (freq, cost)
 }
 
+/// A fitted table, for coding with.
 fn table_from(freq: &[u16], alphabet: usize) -> Table {
     let mut with_escape = freq.to_vec();
     with_escape.push(0);
     Table {
-        fse: crate::fse::Table::new(&with_escape),
+        fse: crate::fse::Table::for_encoding(&with_escape),
         escape: alphabet,
     }
 }
@@ -346,30 +361,22 @@ const GROUP_STATIC: u64 = 0;
 const GROUP_SINGLE: u64 = 1;
 const GROUP_PER_CONTEXT: u64 = 2;
 
-/// Codes the collected items, fitting tables to the delta where that is smaller.
 /// The static table set under which `items` cost least.
 fn choose_set(items: &[Item]) -> usize {
-    all_prices()
-        .iter()
-        .enumerate()
-        .map(|(k, p)| {
-            let cost: u64 = items
-                .iter()
-                .map(|item| match *item {
-                    Item::Symbol { group, ctx, symbol } => u64::from(p.symbol(
-                        usize::from(group),
-                        usize::from(ctx),
-                        usize::from(symbol),
-                    )),
-                    Item::Bits(..) => 0,
-                })
-                .sum();
-            (cost, k)
-        })
-        .min()
-        .map_or(0, |(_, k)| k)
+    let prices = all_prices();
+    let mut cost = [0u64; SETS.len()];
+    for item in items {
+        if let Item::Symbol { group, ctx, symbol } = *item {
+            let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+            for (total, p) in cost.iter_mut().zip(prices) {
+                *total += u64::from(p.symbol(g, c, s));
+            }
+        }
+    }
+    (0..SETS.len()).min_by_key(|&k| (cost[k], k)).unwrap_or(0)
 }
 
+/// Codes the collected items, fitting tables to the delta where that is smaller.
 fn finish(items: &[Item], out: &mut Vec<u8>) {
     let set = choose_set(items);
     let static_tables = set_tables(set);
@@ -445,25 +452,42 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
         header.extend(modes.iter().map(|&m| Item::Bits(m, 2)));
         header.extend(descriptions);
     }
-    let mut events: Vec<Event<'_>> = Vec::with_capacity(header.len() + items.len());
-    for item in header.iter().chain(items) {
+    write(&header, items, static_tables, &fitted, out);
+}
+
+/// Codes `header` and `items` with the static tables `t` where `fitted` brings none.
+fn write(header: &[Item], items: &[Item], t: &Tables, fitted: &Fitted, out: &mut Vec<u8>) {
+    let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
+    let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
+    let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
+    let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
+    let mut enc = crate::fse::Encoder::new();
+    for item in items.iter().rev().chain(header.iter().rev()) {
         match *item {
-            Item::Bits(value, count) => events.push(Event::Bits(value, count)),
+            Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
                 let g = usize::from(group);
-                let table =
-                    fitted.table(static_tables, g, static_tables.context(g, usize::from(ctx)));
+                let table = match g {
+                    RUNS_GROUP => runs[usize::from(ctx)],
+                    SOURCES_GROUP => sources[usize::from(ctx)],
+                    LENGTHS_GROUP => lengths[usize::from(ctx)],
+                    _ => literals[usize::from(t.literal_context[usize::from(ctx)])],
+                };
                 if table.freq(usize::from(symbol)) == 0 {
+                    enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
                     #[allow(clippy::cast_possible_truncation)]
-                    events.push(Event::Symbol(&table.fse, table.escape as u16));
-                    events.push(Event::Bits(u64::from(symbol), ESCAPE_BITS[g]));
+                    enc.symbol(&table.fse, table.escape as u16);
                 } else {
-                    events.push(Event::Symbol(&table.fse, symbol));
+                    enc.symbol(&table.fse, symbol);
                 }
             }
         }
     }
-    crate::fse::encode(&events, out);
+    enc.finish(out);
 }
 
 /// Groups with fewer symbols always use the static tables.
@@ -719,7 +743,7 @@ impl Reader<'_> {
             return Err(Error::Corrupt);
         }
         Ok(Table {
-            fse: crate::fse::Table::new(&freq),
+            fse: crate::fse::Table::for_decoding(&freq),
             escape: alphabet,
         })
     }
