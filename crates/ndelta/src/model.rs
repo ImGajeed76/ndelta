@@ -365,19 +365,24 @@ impl LitCoder {
     }
 
     /// Cumulative counts of what followed byte `c` in the base sample.
-    fn own_counts(&self, c: usize) -> [u16; 257] {
-        let followers = self
-            .o1_next
-            .get(usize::from(self.o1_start[c])..usize::from(self.o1_start[c + 1]))
-            .unwrap_or_default();
-        let mut own = [0u16; 257];
+    fn own_counts(followers: &[u8], own: &mut [u16; 257]) {
+        const Q: usize = 64;
         for &b in followers {
             own[usize::from(b) + 1] += 1;
         }
-        for x in 1..257 {
-            own[x] += own[x - 1];
+        // Running sums in four independent quarters, then each quarter offset by the ones
+        // before it: four short dependency chains instead of one long one.
+        for i in 2..=Q {
+            for q in 0..4 {
+                own[q * Q + i] += own[q * Q + i - 1];
+            }
         }
-        own
+        for q in 1..4 {
+            let before = own[q * Q];
+            for x in &mut own[q * Q + 1..=q * Q + Q] {
+                *x += before;
+            }
+        }
     }
 
     /// Index in `own` of the follower counts of the byte in context `ctx`, computing them on
@@ -386,8 +391,14 @@ impl LitCoder {
     fn own_index(&mut self, ctx: u16) -> usize {
         let c = usize::from(ctx & 0xff);
         if self.own_slot[c] == 0 {
-            let own = self.own_counts(c);
-            self.own.push(own);
+            let followers = self
+                .o1_next
+                .get(usize::from(self.o1_start[c])..usize::from(self.o1_start[c + 1]))
+                .unwrap_or_default();
+            self.own.push([0; 257]);
+            if let Some(own) = self.own.last_mut() {
+                Self::own_counts(followers, own);
+            }
             self.own_slot[c] = self.own.len() as u16;
         }
         usize::from(self.own_slot[c]) - 1
@@ -413,8 +424,9 @@ impl LitCoder {
         let span = 256 >> depth;
         let lo = (node - (1 << depth)) * span;
         let first = sums.at(lo);
-        let zero = (sums.at(lo + span / 2) - first) as f32;
-        let all = (sums.at(lo + span) - first).max(1) as f32;
+        // The weights stay far below 2^63: through `i64`, the conversion is one instruction.
+        let zero = (sums.at(lo + span / 2) - first).cast_signed() as f32;
+        let all = (sums.at(lo + span) - first).max(1).cast_signed() as f32;
         let one = (1u32 << crate::rc::PROB_BITS) as f32;
         let p = (zero / all * one).clamp(48.0, one - 48.0);
         crate::rc::make_prob(p as u16, SEED_COUNT)
