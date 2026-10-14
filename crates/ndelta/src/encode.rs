@@ -78,6 +78,18 @@ const HUGE_SHIFT: u32 = 27;
 /// Positions are stored as `u32`; data beyond this is reached only through reps and target copies.
 const MAX_INDEXED: usize = u32::MAX as usize - 1;
 
+thread_local! {
+    /// Dropped index tables of this thread, reused so that a new one is cleared in memory
+    /// already mapped instead of faulting in fresh zeroed pages.
+    static SPARE_SLOTS: std::cell::RefCell<Vec<Vec<u32>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Index tables up to this many slots (16 MiB) are kept for reuse, at most `SPARE_TABLES`
+/// per thread.
+const SPARE_MAX_SLOTS: usize = 4 << 20;
+const SPARE_TABLES: usize = 4;
+
 /// Hash of the next `LEN` bytes to the last `WAYS` positions seen with it.
 struct Index<const LEN: usize> {
     slots: Vec<u32>,
@@ -85,15 +97,39 @@ struct Index<const LEN: usize> {
     ways: usize,
 }
 
+impl<const LEN: usize> Drop for Index<LEN> {
+    fn drop(&mut self) {
+        if self.slots.capacity() <= SPARE_MAX_SLOTS {
+            let slots = std::mem::take(&mut self.slots);
+            SPARE_SLOTS.with_borrow_mut(|spare| {
+                if spare.len() < SPARE_TABLES {
+                    spare.push(slots);
+                } else if let Some(k) = (0..spare.len()).min_by_key(|&k| spare[k].capacity())
+                    && spare[k].capacity() < slots.capacity()
+                {
+                    spare[k] = slots;
+                }
+            });
+        }
+    }
+}
+
 impl<const LEN: usize> Index<LEN> {
     fn new(span: usize, ways: usize) -> Self {
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
-        Self {
-            slots: vec![0; ways << bits],
-            bits,
-            ways,
-        }
+        let len = ways << bits;
+        let mut slots = SPARE_SLOTS.with_borrow_mut(|spare| {
+            // The smallest table that is large enough, else the largest.
+            let fits = (0..spare.len())
+                .filter(|&k| spare[k].capacity() >= len)
+                .min_by_key(|&k| spare[k].capacity());
+            let pick = fits.or_else(|| (0..spare.len()).max_by_key(|&k| spare[k].capacity()));
+            pick.map(|k| spare.swap_remove(k)).unwrap_or_default()
+        });
+        slots.clear();
+        slots.resize(len, 0);
+        Self { slots, bits, ways }
     }
 
     #[inline]
