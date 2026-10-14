@@ -577,12 +577,16 @@ impl Approx {
         end: usize,
     ) {
         let context = self.run_context(base, src, at);
-        for k in k..end {
-            let c = context(k);
-            #[cfg(feature = "research")]
-            stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
-            enc.fine_bit(&mut self.changed[c], false);
+        #[cfg(feature = "research")]
+        if stats::enabled() {
+            for k in k..end {
+                let c = context(k);
+                stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
+                enc.fine_bit(&mut self.changed[c], false);
+            }
+            return;
         }
+        enc.fine_zeros(&mut self.changed, (k..end).map(context));
     }
 
     /// Decodes the flags of copy offsets from `k` on while they say unchanged, after an
@@ -671,7 +675,8 @@ impl Approx {
         while k < new.len() {
             let p = at + k;
             let Some(predicted) = self.predicted(p) else {
-                let next = new[k..].iter().zip(&source[k..]).position(|(a, b)| a != b);
+                let same = crate::encode::match_len(&new[k..], &source[k..]);
+                let next = (k + same < new.len()).then_some(same);
                 let predicted = self.predicted_gap(base, src + k, new.len() - k);
                 if let Some(predicted) = predicted {
                     enc.fine_bit(&mut self.as_predicted, next == Some(predicted));
@@ -917,6 +922,11 @@ pub mod stats {
     /// Starts counting; until then counting costs nothing.
     pub fn enable() {
         ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether counting is on.
+    pub(crate) fn enabled() -> bool {
+        ON.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]

@@ -197,6 +197,33 @@ impl Encoder {
         }
     }
 
+    /// Codes a zero bit with each of `contexts`' probabilities in `probs`, in order, as
+    /// [`Encoder::fine_bit`] would: the range stays in a register, and a probability used
+    /// again right away is not stored and loaded back in between (unchanged runs of
+    /// approximate copies repeat the same context for long stretches).
+    #[inline]
+    pub(crate) fn fine_zeros(
+        &mut self,
+        probs: &mut [FineProb],
+        contexts: impl Iterator<Item = usize>,
+    ) {
+        let mut range = self.range;
+        for c in contexts {
+            let prob = &mut probs[c];
+            range = (range >> 16) * fine_get(*prob);
+            fine_update(prob, false);
+            if range < TOP {
+                self.range = range;
+                while self.range < TOP {
+                    self.range <<= 8;
+                    self.shift_low();
+                }
+                range = self.range;
+            }
+        }
+        self.range = range;
+    }
+
     /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
     pub(crate) fn direct(&mut self, value: u64, count: u32) {
         let mut left = count;
