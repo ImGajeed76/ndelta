@@ -107,6 +107,56 @@ thread_local! {
 const SPARE_MAX_SLOTS: usize = 4 << 20;
 const SPARE_TABLES: usize = 4;
 
+/// The greedy parser's choice among the candidates offered at one position.
+struct Pick<'s> {
+    st: &'s State,
+    anchor: Option<usize>,
+    /// The best score so far (`i64::MIN` before the first) and its candidate.
+    score: i64,
+    best: Cand,
+    /// The longest match offered, usable or not.
+    longest: usize,
+}
+
+impl Pick<'_> {
+    fn offer(&mut self, src: Src, len: usize, back: usize) {
+        self.longest = self.longest.max(len);
+        if len < Parser::min_len(src) {
+            return;
+        }
+        let st = self.st;
+        let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
+        #[allow(clippy::cast_possible_wrap)]
+        let gain = len as i64 * 8;
+        let named = st.canonical(src);
+        // Leaving the anchored alignment for a far source costs coming back too.
+        let leave = match named {
+            Src::Base(p) if self.anchor.is_some_and(|a| p.abs_diff(a) > ANCHOR_NEAR) => {
+                Parser::source_bits(st, named)
+            }
+            _ => 0,
+        };
+        let score = gain - Parser::source_bits(st, named) - len_bits - leave;
+        if score >= self.score {
+            self.score = score;
+            self.best = Cand { src, len, back };
+        }
+    }
+}
+
+/// How far `src[p..]` matches `new[i..]`, whose first eight bytes are `here`, up to `limit`
+/// bytes.
+#[inline(always)]
+fn word_match(src: &[u8], p: usize, new: &[u8], i: usize, here: u64, limit: usize) -> usize {
+    let same = (read_u64(src, p) ^ here).trailing_zeros() as usize / 8;
+    let len = if same == 8 && limit > 8 {
+        8 + match_len(&src[(p + 8).min(src.len())..], &new[i + 8..i + limit])
+    } else {
+        same
+    };
+    len.min(limit).min(src.len() - p)
+}
+
 /// Hash of the next `LEN` bytes to the last `WAYS` positions seen with it.
 ///
 /// A slot holds a position plus `floor + 1`; values up to `floor` are empty. A reused table
@@ -1079,83 +1129,145 @@ impl Parser<'_> {
         }
     }
 
-    /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking.
+    /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking,
+    /// with the literals from `pending` on: score and candidate. The indexes are looked into
+    /// only with `search`, and not when a repeat already matches `REP_ENOUGH` bytes.
+    #[inline(never)]
     fn best_greedy(
         &self,
-        st: &State,
         i: usize,
         pending: usize,
         search: bool,
         anchor: Option<usize>,
-        cands: &mut Vec<Cand>,
     ) -> Option<(i64, Cand)> {
-        self.candidates(st, i, pending, search, cands);
+        let (base, new) = (self.base, self.new);
+        let mut st = self.st;
+        if i > pending {
+            st.push_literals(i - pending);
+        }
+        let limit = self.cfg.nice.min(new.len() - i);
+        let here = read_u64(new, i);
+        let mut pick = Pick {
+            st: &st,
+            anchor,
+            score: i64::MIN,
+            best: Cand {
+                src: Src::Rep(0),
+                len: 0,
+                back: 0,
+            },
+            longest: 0,
+        };
+        for k in 0..REPS {
+            let p = st.reps[k];
+            if p < base.len() && !st.reps[..k].contains(&p) {
+                let len = word_match(base, p, new, i, here, limit);
+                if len > 0 {
+                    pick.offer(Src::Rep(k), len, 0);
+                }
+            }
+        }
+        if let Some(p) = st.diagonal()
+            && p < base.len()
+            && !st.reps.contains(&p)
+        {
+            let len = word_match(base, p, new, i, here, limit);
+            if len > 0 {
+                pick.offer(Src::Rep(DIAGONAL), len, 0);
+            }
+        }
+        let dist = st.target_dist();
+        if dist != 0 && dist <= i {
+            let len = word_match(new, i - dist, new, i, here, limit);
+            if len >= st.min_len(Src::Target(dist)) {
+                pick.offer(Src::Target(dist), len, 0);
+            }
+        }
+        let base_cand = |p: usize, pick: &mut Pick<'_>| {
+            if p < base.len() && !st.reps.contains(&p) {
+                let len = word_match(base, p, new, i, here, limit);
+                if len >= MIN_BASE_COPY {
+                    let k = p.min(i - pending);
+                    let back = common_suffix(&base[p - k..p], &new[i - k..i]);
+                    pick.offer(Src::Base(p - back), len + back, back);
+                }
+            }
+        };
+        if let Some(p) = (i + self.offset + base.len()).checked_sub(self.full_len) {
+            base_cand(p, &mut pick);
+        }
+        if let Some(p) = st.repeat_delta() {
+            base_cand(p, &mut pick);
+        }
+        if search && pick.longest < REP_ENOUGH {
+            if limit >= BASE_HASH_LEN {
+                for p in self.base_index.bucket(new, i) {
+                    base_cand(p, &mut pick);
+                }
+            }
+            if limit > MIN_TARGET_COPY {
+                for p in self.target_index.bucket(new, i) {
+                    if p < i {
+                        let len = word_match(new, p, new, i, here, limit);
+                        if len >= MIN_TARGET_COPY {
+                            pick.offer(Src::Target(i - p), len, 0);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(p) = anchor
-            && p < self.base.len()
+            && p < base.len()
             && !st.reps.contains(&p)
             && st.diagonal() != Some(p)
         {
-            let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
-            let len = match_len(&self.base[p..], rest);
+            let len = word_match(base, p, new, i, here, limit);
             if len >= MIN_BASE_COPY {
-                Self::push_cand(cands, Src::Base(p), len, 0);
+                pick.offer(Src::Base(p), len, 0);
             }
         }
-        cands
-            .iter()
-            .filter(|c| c.len >= Self::min_len(c.src))
-            .map(|c| {
-                let len_bits = 2 * i64::from(usize::BITS - c.len.leading_zeros());
-                let gain = i64::try_from(c.len).unwrap_or(i64::MAX / 16) * 8;
-                let src = st.canonical(c.src);
-                // Leaving the anchored alignment for a far source costs coming back too.
-                let leave = match src {
-                    Src::Base(p) if anchor.is_some_and(|a| p.abs_diff(a) > ANCHOR_NEAR) => {
-                        Self::source_bits(st, src)
-                    }
-                    _ => 0,
-                };
-                (gain - Self::source_bits(st, src) - len_bits - leave, *c)
-            })
-            .max_by_key(|&(score, _)| score)
-            .filter(|&(score, _)| score > 8)
+        (pick.score > 8).then_some((pick.score, pick.best))
     }
 
-    /// One pass, taking the best-looking match at each position: the fast levels.
+    /// One pass, taking the best-looking match at each position: the fast levels. Each
+    /// position is looked up in the target index before it is added to it.
     fn greedy(&mut self) {
         let n = self.new.len();
-        let mut cands = std::mem::take(&mut self.cands);
         let mut pending = 0;
         // Base position aligned with output position, through the last long base copy.
         let mut anchor: Option<(usize, usize)> = None;
+        // Look-ahead results at positions after the current one, for when the parse moves on
+        // to them without emitting anything.
+        let mut ahead: [(usize, Option<(i64, Cand)>); 2] = [(usize::MAX, None); 2];
+        // The positions up to which the target index is filled.
+        let mut indexed = 0;
         let mut i = 0;
         while i < n {
-            self.target_index.insert(self.new, i);
             let search = self.misses < self.cfg.skip_after
                 || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
-            // Candidates see the literals since the last copy, so the diagonal is offered.
-            let mut st = self.st;
-            if i > pending {
-                st.push_literals(i - pending);
-            }
             let aligned = anchor.map(|(b, o)| b + (i - o));
-            let Some((score, c)) = self.best_greedy(&st, i, pending, search, aligned, &mut cands)
-            else {
+            // Looked-ahead results were found with a search, which is on again at once.
+            let at = |parser: &Self, ahead: &[(usize, Option<(i64, Cand)>)], j: usize| match ahead
+                .iter()
+                .find(|a| a.0 == j)
+            {
+                Some(&(_, found)) if search => found,
+                _ => parser.best_greedy(j, pending, search, aligned.map(|p| p + (j - i))),
+            };
+            let found = at(self, &ahead, i);
+            if indexed <= i {
+                self.target_index.insert(self.new, i);
+                indexed = i + 1;
+            }
+            let Some((score, c)) = found else {
                 self.misses += 1;
                 i += 1;
                 continue;
             };
             if self.cfg.lazy && c.len < self.cfg.nice && i + 1 < n {
-                let mut next_st = st;
-                next_st.push_literal();
-                let next = self.best_greedy(
-                    &next_st,
-                    i + 1,
-                    pending,
-                    search,
-                    aligned.map(|p| p + 1),
-                    &mut cands,
-                );
+                let next = at(self, &ahead, i + 1);
+                let kept = if search { i + 1 } else { usize::MAX };
+                ahead = [(kept, next), (usize::MAX, None)];
                 if next.is_some_and(|(next_score, _)| next_score > score + LAZY_MARGIN) {
                     self.misses = 0;
                     i += 1;
@@ -1163,15 +1275,14 @@ impl Parser<'_> {
                 }
                 // And two positions ahead, as zstd's lazy2 does.
                 if i + 2 < n {
-                    next_st.push_literal();
-                    let after = self.best_greedy(
-                        &next_st,
-                        i + 2,
-                        pending,
-                        search,
-                        aligned.map(|p| p + 2),
-                        &mut cands,
-                    );
+                    if indexed <= i + 1 {
+                        self.target_index.insert(self.new, i + 1);
+                        indexed = i + 2;
+                    }
+                    let after = at(self, &ahead, i + 2);
+                    if search {
+                        ahead[1] = (i + 2, after);
+                    }
                     if after.is_some_and(|(s2, _)| s2 > score + 2 * LAZY_MARGIN) {
                         self.misses = 0;
                         i += 2;
@@ -1179,12 +1290,12 @@ impl Parser<'_> {
                     }
                 }
             }
-            let _ = score;
             self.misses = 0;
+            ahead = [(usize::MAX, None); 2];
             let from = i - c.back;
-            for _ in pending..from {
-                self.record_literal();
-                self.st.push_literal();
+            if from > pending {
+                self.ops.push((None, from - pending));
+                self.st.push_literals(from - pending);
             }
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
@@ -1197,17 +1308,20 @@ impl Parser<'_> {
             self.ops.push((Some(src), len));
             let edge = self.cfg.target_edge;
             let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
-            for p in (from + 1..from + len).take(edge).chain(tail..from + len) {
+            let head = indexed.max(i + 1);
+            for p in (head..from + len)
+                .take(edge)
+                .chain(tail.max(head)..from + len)
+            {
                 self.target_index.insert(self.new, p);
             }
             i = from + len;
             pending = i;
         }
-        for _ in pending..n {
-            self.record_literal();
-            self.st.push_literal();
+        if n > pending {
+            self.ops.push((None, n - pending));
+            self.st.push_literals(n - pending);
         }
-        self.cands = cands;
     }
 
     fn run(&mut self) {
