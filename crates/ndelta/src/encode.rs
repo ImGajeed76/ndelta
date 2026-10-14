@@ -86,7 +86,7 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
 const MAX_SLOTS_LOG2: u32 = 26;
 
 /// Bases at least this large are indexed by several threads.
-const PARALLEL_INDEX_MIN: usize = 8 << 20;
+const PARALLEL_INDEX_MIN: usize = 1 << 20;
 
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
@@ -245,14 +245,10 @@ impl<const LEN: usize> Index<LEN> {
         }
     }
 
-    /// Inserts every position from `positions` in order, as repeated `insert` calls would,
-    /// with the buckets split among `threads` threads that each own a range of them.
-    fn fill(
-        &mut self,
-        data: &[u8],
-        positions: impl Iterator<Item = usize> + Clone + Send,
-        threads: usize,
-    ) {
+    /// Inserts every position of `runs` in order, as repeated `insert` calls would. With
+    /// several threads, each hashes a share of the positions, sorted out by the range of
+    /// buckets they fall in, and each range is then filled by one thread.
+    fn fill(&mut self, data: &[u8], runs: &[Run], threads: usize) {
         let parts = threads.next_power_of_two().min(1 << self.bits);
         let (ways, bits, floor) = (self.ways, self.bits, self.floor);
         let hashed = move |pos: usize| {
@@ -260,17 +256,30 @@ impl<const LEN: usize> Index<LEN> {
                 .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos)))
         };
         if parts <= 1 {
-            fill_slots(&mut self.slots, ways, positions.filter_map(hashed));
+            fill_slots(&mut self.slots, ways, positions(runs).filter_map(hashed));
             return;
         }
         let shift = bits - parts.ilog2();
+        let total: usize = runs.iter().map(|r| r.2).sum();
+        let share = total.div_ceil(threads);
+        #[allow(clippy::cast_possible_truncation)]
+        let sorted: Vec<Vec<Vec<(u32, u32)>>> = crate::parallel(threads, threads, |t| {
+            let mut out = vec![Vec::with_capacity(share / parts + 64); parts];
+            for (h, value) in positions_from(runs, t * share)
+                .take(share)
+                .filter_map(hashed)
+            {
+                out[h >> shift].push(((h & ((1 << shift) - 1)) as u32, value));
+            }
+            out
+        });
         std::thread::scope(|scope| {
             for (part, slots) in self.slots.chunks_mut(ways << shift).enumerate() {
-                let mine = positions
-                    .clone()
-                    .filter_map(hashed)
-                    .filter(move |&(h, _)| h >> shift == part)
-                    .map(move |(h, value)| (h - (part << shift), value));
+                let sorted = &sorted;
+                let mine = sorted
+                    .iter()
+                    .flat_map(move |by_part| by_part[part].iter())
+                    .map(|&(h, value)| (h as usize, value));
                 scope.spawn(move || fill_slots(slots, ways, mine));
             }
         });
@@ -284,6 +293,50 @@ impl<const LEN: usize> Index<LEN> {
             .iter()
             .map_while(move |&slot| (slot as usize).checked_sub(floor))
     }
+}
+
+/// Evenly spaced positions: first, step and count.
+type Run = (usize, usize, usize);
+
+fn positions(runs: &[Run]) -> impl Iterator<Item = usize> + Clone + '_ {
+    runs.iter()
+        .flat_map(|&(start, step, count)| (0..count).map(move |k| start + k * step))
+}
+
+/// The positions of `runs` from the `skip`th on.
+fn positions_from(runs: &[Run], skip: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut left = skip;
+    runs.iter().flat_map(move |&(start, step, count)| {
+        let from = left.min(count);
+        left -= from;
+        (from..count).map(move |k| start + k * step)
+    })
+}
+
+/// The positions from `first` up to `last` that step by `dense` within `lo..hi` and by `far`
+/// elsewhere, as runs.
+fn stepped_runs(
+    first: usize,
+    last: usize,
+    (lo, hi): (usize, usize),
+    dense: usize,
+    far: usize,
+) -> Vec<Run> {
+    let mut runs = Vec::with_capacity(3);
+    let mut pos = first;
+    while pos <= last {
+        let (step, end) = if pos < lo {
+            (far, lo)
+        } else if pos < hi {
+            (dense, hi)
+        } else {
+            (far, usize::MAX)
+        };
+        let count = (end.min(last + 1) - pos).div_ceil(step);
+        runs.push((pos, step, count));
+        pos += count * step;
+    }
+    runs
 }
 
 /// Insertions [`fill_slots`] looks ahead: about the latency of a memory access.
@@ -1402,19 +1455,17 @@ impl<'a> Shared<'a> {
             ((hi - lo) / dense, lo, hi.saturating_sub(BASE_HASH_LEN))
         };
         let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways, base.len());
-        let positions = std::iter::successors(
-            (base.len() >= BASE_HASH_LEN && first <= last).then_some(first),
-            move |&pos| {
-                let next = pos + if pos >= lo && pos < hi { dense } else { far };
-                (next <= last).then_some(next)
-            },
-        );
+        let runs = if base.len() >= BASE_HASH_LEN {
+            stepped_runs(first, last, (lo, hi), dense, far)
+        } else {
+            Vec::new()
+        };
         let threads = if base.len() >= PARALLEL_INDEX_MIN {
             threads
         } else {
             1
         };
-        base_index.fill(base, positions, threads);
+        base_index.fill(base, &runs, threads);
         // Small edits rarely need it; large changed regions do.
         let long_index = (cfg.long
             && base.len() >= LONG_HASH_LEN
@@ -1427,7 +1478,12 @@ impl<'a> Shared<'a> {
                 };
                 let mut index = LongIndex::new((hi - lo) / LONG_STRIDE, 2, base.len());
                 let end = hi.min(base.len() - LONG_HASH_LEN);
-                index.fill(base, (lo..=end).step_by(LONG_STRIDE), threads);
+                let count = if end < lo {
+                    0
+                } else {
+                    (end - lo) / LONG_STRIDE + 1
+                };
+                index.fill(base, &[(lo, LONG_STRIDE, count)], threads);
                 index
             });
         let sa = new
