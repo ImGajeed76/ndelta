@@ -206,8 +206,11 @@ impl NumPrices {
 const LIT_TABLE: usize = 0x300;
 /// Bytes of the base sampled for byte-pair statistics.
 const O1_SAMPLE: usize = 1 << 10;
-/// Context tables allocated up front; text deltas rarely need more.
-const RESERVED_CONTEXTS: usize = 32;
+/// Context tables reserved up front: all there can be. Growing the tables instead moved them
+/// between allocations of increasing size, and those above the allocator's mapping
+/// threshold were page-faulted in afresh for each delta (small deltas decoded 1.6x slower).
+/// Only the pages of tables in use are ever touched.
+const RESERVED_CONTEXTS: usize = 256;
 /// Update count seeded probabilities start with.
 const SEED_COUNT: u16 = 4;
 /// How many pseudo-observations the overall byte frequencies add to a context's own.
@@ -358,6 +361,7 @@ impl LitCoder {
         self.seeded = true;
         self.probs.reserve(LIT_TABLE * RESERVED_CONTEXTS);
         self.contexts.reserve(RESERVED_CONTEXTS);
+        self.own.reserve(RESERVED_CONTEXTS);
     }
 
     /// Cumulative counts of what followed byte `c` in the base sample.
@@ -498,23 +502,6 @@ impl LitCoder {
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, before: u8, matched: Option<u8>) -> u8 {
         let t = self.table_index(before);
-        let mut node = 1usize;
-        if let Some(m) = matched.map(usize::from) {
-            for i in (0..8).rev() {
-                let mb = (m >> i) & 1;
-                let bit = usize::from(dec.bit(self.prob(t, 0x100 + (mb << 8) + node)));
-                node = (node << 1) | bit;
-                if bit != mb {
-                    break;
-                }
-            }
-        }
-        if node >= 0x100 {
-            return node as u8;
-        }
-        // The rest of the tree, with both children's probabilities loaded before the bit
-        // that chooses between them is known.
-        let mut prob = *self.prob(t, node);
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
@@ -522,14 +509,42 @@ impl LitCoder {
             prior: crate::lit_prior::row(usize::from(ctx)),
             prior_shift: self.prior_shift,
         };
-        let probs = &mut self.probs[t * LIT_TABLE..];
-        let Some(probs) = probs.first_chunk_mut::<0x100>() else {
+        let Some(probs) = self
+            .probs
+            .get_mut(t * LIT_TABLE..)
+            .and_then(<[Prob]>::first_chunk_mut::<LIT_TABLE>)
+        else {
             return 0;
         };
+        let mut node = 1usize;
+        if let Some(m) = matched.map(usize::from) {
+            // While the bits agree with the match byte, cells of their own (see `seed`).
+            for i in (0..8).rev() {
+                let mb = (m >> i) & 1;
+                let index = 0x100 + (mb << 8) + node;
+                let mut prob = probs[index];
+                if prob == 0 {
+                    prob = Self::seed(&sums, index);
+                }
+                let (bit, updated) = dec.bit_of(prob);
+                probs[index] = updated;
+                node = (node << 1) | usize::from(bit);
+                if usize::from(bit) != mb {
+                    break;
+                }
+            }
+            if node >= 0x100 {
+                return node as u8;
+            }
+        }
+        // The rest of the tree, with both children's probabilities loaded before the bit
+        // that chooses between them is known.
+        let mut prob = probs[node];
+        if prob == 0 {
+            prob = Self::node_seed(&sums, node);
+        }
         loop {
-            let children = probs
-                .get(2 * node..2 * node + 2)
-                .map_or([1, 1], |c| [c[0], c[1]]);
+            let children = [probs[(2 * node) & 0xff], probs[(2 * node + 1) & 0xff]];
             let (bit, updated) = dec.bit_of(prob);
             probs[node] = updated;
             node = (node << 1) | usize::from(bit);
@@ -539,7 +554,6 @@ impl LitCoder {
             prob = children[usize::from(bit)];
             if prob == 0 {
                 prob = Self::node_seed(&sums, node);
-                probs[node] = prob;
             }
         }
     }
