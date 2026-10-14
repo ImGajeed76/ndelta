@@ -365,7 +365,7 @@ fn code(
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
     let min_log = if encode::looks_textual(new) {
-        MIN_SEGMENT_LOG
+        u32::try_from(tune::get("TLOG", MIN_SEGMENT_LOG as usize)).unwrap_or(MIN_SEGMENT_LOG)
     } else {
         MIN_BINARY_SEGMENT_LOG
     };
