@@ -21,6 +21,27 @@ fn read_u64(data: &[u8], at: usize) -> u64 {
 pub(crate) fn match_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut len = 0;
+    // A short first word decides most calls; long matches go on 32 bytes at a time.
+    if n >= 8 {
+        let x = u64::from_le_bytes(a[..8].try_into().unwrap_or_default())
+            ^ u64::from_le_bytes(b[..8].try_into().unwrap_or_default());
+        if x != 0 {
+            return (x.trailing_zeros() / 8) as usize;
+        }
+        len = 8;
+        let (wa, _) = a[8..n].as_chunks::<32>();
+        let (wb, _) = b[8..n].as_chunks::<32>();
+        for (x, y) in wa.iter().zip(wb) {
+            let mut differ = 0u32;
+            for j in 0..32 {
+                differ |= u32::from(x[j] != y[j]) << j;
+            }
+            if differ != 0 {
+                return len + differ.trailing_zeros() as usize;
+            }
+            len += 32;
+        }
+    }
     while len + 8 <= n {
         let x = u64::from_le_bytes(a[len..len + 8].try_into().unwrap_or_default())
             ^ u64::from_le_bytes(b[len..len + 8].try_into().unwrap_or_default());
@@ -41,11 +62,30 @@ pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let (a, b) = (&a[a.len() - n..], &b[b.len() - n..]);
     let mut len = 0;
+    if n >= 8 {
+        let x = u64::from_le_bytes(a[n - 8..].try_into().unwrap_or_default())
+            ^ u64::from_le_bytes(b[n - 8..].try_into().unwrap_or_default());
+        if x != 0 {
+            return (x.leading_zeros() / 8) as usize;
+        }
+        len = 8;
+        let (_, wa) = a[..n - 8].as_rchunks::<32>();
+        let (_, wb) = b[..n - 8].as_rchunks::<32>();
+        for (x, y) in wa.iter().rev().zip(wb.iter().rev()) {
+            let mut differ = 0u32;
+            for j in 0..32 {
+                differ |= u32::from(x[j] != y[j]) << j;
+            }
+            if differ != 0 {
+                return len + differ.leading_zeros() as usize;
+            }
+            len += 32;
+        }
+    }
     while len + 8 <= n {
         let x = u64::from_le_bytes(a[n - len - 8..n - len].try_into().unwrap_or_default())
             ^ u64::from_le_bytes(b[n - len - 8..n - len].try_into().unwrap_or_default());
         if x != 0 {
-            #[allow(clippy::cast_possible_truncation)]
             return len + (x.leading_zeros() / 8) as usize;
         }
         len += 8;
