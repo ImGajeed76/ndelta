@@ -1357,7 +1357,11 @@ fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
     for &(src, len) in absolute {
         let src = src.map(|src| st.canonical(src));
         // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
-        let src = src.filter(|&src| !matches!(src, Src::Base(_)) || len >= MIN_BASE_COPY);
+        let src = src.filter(|&src| match src {
+            Src::Base(_) => len >= MIN_BASE_COPY,
+            Src::Target(_) => len >= MIN_TARGET_COPY,
+            Src::Rep(_) => true,
+        });
         match src {
             None => {
                 st.push_literals(len);
