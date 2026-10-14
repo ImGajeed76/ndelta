@@ -124,6 +124,9 @@ const LAYOUT_FAST: u64 = 3;
 /// layout, which suits files that mix code, data and text.
 const MIN_SEGMENT_LOG: u32 = 21;
 
+/// Text is coded as one stream instead of segments when that is smaller by `1/JOIN_MARGIN`.
+const JOIN_MARGIN: usize = 100;
+
 /// The same for binary data, whose parse is slower and gains from more threads.
 const MIN_BINARY_SEGMENT_LOG: u32 = 20;
 
@@ -365,8 +368,9 @@ fn code(
 ) -> Vec<u8> {
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
-    let min_log = if encode::looks_textual(new) {
-        u32::try_from(tune::get("TLOG", MIN_SEGMENT_LOG as usize)).unwrap_or(MIN_SEGMENT_LOG)
+    let textual = encode::looks_textual(new);
+    let min_log = if textual {
+        MIN_SEGMENT_LOG
     } else {
         MIN_BINARY_SEGMENT_LOG
     };
@@ -376,7 +380,36 @@ fn code(
         .max(min_log);
     let segment = 1usize << segment_log;
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
-    if threads > 1 && new.len() >= 2 * segment {
+    if threads > 1 && new.len() >= 2 * segment && textual {
+        // Text is parsed in windows on all threads, then coded both ways: as independent
+        // segments (decoded in parallel) and as one stream, whose model keeps learning across
+        // the windows. One stream must be clearly smaller to give up parallel decoding.
+        let count = new.len().div_ceil(segment);
+        let starts: Vec<usize> = (0..count).map(|k| k * segment).collect();
+        let window = |k: usize| &new[starts[k]..(starts[k] + segment).min(new.len())];
+        let cursors: Vec<usize> = (0..count)
+            .map(|k| shared.cursor_for(window(k), starts[k]))
+            .collect();
+        let windows = shared.encode_windows(new, &starts, &cursors, threads);
+        let mut segmented = Vec::with_capacity(16 + new.len() / 8);
+        coded_header(&mut segmented, base, new, LAYOUT_SEGMENTED);
+        write_varint(&mut segmented, u64::from(segment_log));
+        for ((body, layout), cursor) in windows.segments.iter().zip(&cursors) {
+            write_varint(&mut segmented, *cursor as u64);
+            write_varint(
+                &mut segmented,
+                ((body.len() as u64) << 2) | layout_code(*layout),
+            );
+            segmented.extend_from_slice(body);
+        }
+        let (body, layout) = windows.joined;
+        if body.len() + body.len() / JOIN_MARGIN < segmented.len() {
+            coded_header(&mut coded, base, new, layout_code(layout));
+            coded.extend_from_slice(&body);
+        } else {
+            coded = segmented;
+        }
+    } else if threads > 1 && new.len() >= 2 * segment {
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
         write_varint(&mut coded, u64::from(segment_log));
         let count = new.len().div_ceil(segment);

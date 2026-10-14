@@ -1409,14 +1409,26 @@ impl<'a> Shared<'a> {
         start: usize,
         cursor: usize,
     ) -> (Vec<u8>, Layout) {
-        let (base, mut cfg) = (self.base, self.cfg);
-        // The static tables were fitted to text; on machine code and other binary data they
-        // misprice the parse, so that is priced with the adaptive model instead.
+        let (ops, cfg, inline) = self.parse(new, start, cursor);
+        self.code_ops(new, &ops, cursor, cfg, inline, true)
+    }
+
+    /// The settings for `new`: the static tables were fitted to text; on machine code and
+    /// other binary data they misprice the parse, so that is priced with the adaptive model.
+    fn config_for(&self, new: &[u8]) -> Config {
+        let mut cfg = self.cfg;
         if (cfg.fast || cfg.long_target) && !cfg.greedy && !looks_textual(new) {
             cfg.fast = false;
             // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
             cfg.long_target = false;
         }
+        cfg
+    }
+
+    /// Parses `new` (output position `start`, starting cursor `cursor`): its operations, the
+    /// settings used, and the inline coding of them if the parser produced it as it went.
+    fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
+        let cfg = self.config_for(new);
         let mut parser = self.parser(new, start, cursor, cfg);
         parser.run();
         #[cfg(feature = "research")]
@@ -1430,29 +1442,90 @@ impl<'a> Shared<'a> {
         if std::env::var_os("NDOPS").is_some() {
             stats::dump_ops(new, &ops, cursor);
         }
+        // The greedy parser does not code as it goes.
+        let inline = (!cfg.greedy).then(|| parser.enc.finish(0));
+        (ops, cfg, inline)
+    }
+
+    /// Parses the windows of `new` that start at `starts` in parallel, then codes them both
+    /// as independent segments and as one stream, whose model keeps learning across them. The
+    /// stream skips approximate copies: racing their variants over all of the data on one
+    /// thread cost a third more encode time.
+    pub(crate) fn encode_windows(
+        &self,
+        new: &[u8],
+        starts: &[usize],
+        cursors: &[usize],
+        threads: usize,
+    ) -> Windows {
+        let window = |k: usize| &new[starts[k]..starts.get(k + 1).copied().unwrap_or(new.len())];
+        let parsed = crate::parallel(starts.len(), threads, |k| {
+            self.parse(window(k), starts[k], cursors[k])
+        });
+        let absolute: Ops = parsed
+            .iter()
+            .zip(cursors)
+            .flat_map(|((ops, _, _), &cursor)| absolute_ops(ops, cursor))
+            .collect();
+        let parsed: Vec<_> = parsed
+            .into_iter()
+            .map(|p| std::sync::Mutex::new(Some(p)))
+            .collect();
+        // The joined coding takes longest, so it goes first.
+        let mut codings = crate::parallel(starts.len() + 1, threads, |k| {
+            if k == 0 {
+                let ops = canonical_ops(&absolute, 0);
+                return self.code_ops(new, &ops, 0, self.config_for(new), None, false);
+            }
+            let taken = parsed[k - 1]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let (ops, cfg, inline) =
+                taken.unwrap_or_else(|| self.parse(window(k - 1), starts[k - 1], cursors[k - 1]));
+            self.code_ops(window(k - 1), &ops, cursors[k - 1], cfg, inline, true)
+        });
+        let segments = codings.split_off(1);
+        let joined = codings.remove(0);
+        Windows { joined, segments }
+    }
+
+    /// The smallest coding of `ops` for `new`; `inline` is their inline coding if already made.
+    fn code_ops(
+        &self,
+        new: &[u8],
+        ops: &[(Option<Src>, usize)],
+        cursor: usize,
+        cfg: Config,
+        inline: Option<Vec<u8>>,
+        try_approximate: bool,
+    ) -> (Vec<u8>, Layout) {
+        let base = self.base;
+        let approximate = |best: (Vec<u8>, Layout), quick: bool| {
+            if try_approximate {
+                approximate(base, new, ops, cursor, best, quick)
+            } else {
+                best
+            }
+        };
+        let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor));
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
-            let fast = crate::fast::encode(new, &ops, cursor);
+            let fast = crate::fast::encode(new, ops, cursor);
             if cfg.greedy && literals < SEPARATE_ONLY_LITERALS {
-                return approximate(base, new, &ops, cursor, (fast, Layout::Fast), true);
+                return approximate((fast, Layout::Fast), true);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
                 (
-                    encode_separated(base, new, &ops, literals, cursor),
+                    encode_separated(base, new, ops, literals, cursor),
                     Layout::Separated,
                 )
             } else {
-                // The parser coded its path inline as it went (the greedy one does not).
-                let inline = if cfg.greedy {
-                    encode_inline(base, new, &ops, cursor)
-                } else {
-                    std::mem::replace(&mut parser.enc, Encoder::new(Vec::new())).finish(0)
-                };
-                inline_or_separated(base, new, &ops, literals, cursor, inline)
+                inline_or_separated(base, new, ops, literals, cursor, inline())
             };
-            let adaptive = approximate(base, new, &ops, cursor, adaptive, cfg.greedy);
+            let adaptive = approximate(adaptive, cfg.greedy);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
@@ -1460,28 +1533,24 @@ impl<'a> Shared<'a> {
                 adaptive
             };
         }
-        let inline = if cfg.greedy {
-            if literals >= SEPARATE_ONLY_LITERALS {
-                return (
-                    encode_separated(base, new, &ops, literals, cursor),
-                    Layout::Separated,
-                );
-            }
-            encode_inline(base, new, &ops, cursor)
-        } else {
-            parser.enc.finish(0)
-        };
-        if literals < SEPARATE_MIN_LITERALS {
-            return approximate(base, new, &ops, cursor, (inline, Layout::Inline), false);
+        if cfg.greedy && literals >= SEPARATE_ONLY_LITERALS {
+            return (
+                encode_separated(base, new, ops, literals, cursor),
+                Layout::Separated,
+            );
         }
-        let separated = encode_separated(base, new, &ops, literals, cursor);
+        let inline = inline();
+        if literals < SEPARATE_MIN_LITERALS {
+            return approximate((inline, Layout::Inline), false);
+        }
+        let separated = encode_separated(base, new, ops, literals, cursor);
         let tolerance = inline.len() / 100 * cfg.separate_slack;
         let best = if separated.len() <= inline.len() + tolerance {
             (separated, Layout::Separated)
         } else {
             (inline, Layout::Inline)
         };
-        approximate(base, new, &ops, cursor, best, false)
+        approximate(best, false)
     }
 }
 
@@ -1518,6 +1587,14 @@ const CHAINED_SHARE: usize = 16;
 const EXTEND_SLACK: i64 = 512;
 
 type Ops = Vec<(Option<Src>, usize)>;
+
+/// The two codings of windows parsed separately.
+pub(crate) struct Windows {
+    /// All operations as one stream.
+    pub(crate) joined: (Vec<u8>, Layout),
+    /// Each window's operations as an independent segment.
+    pub(crate) segments: Vec<(Vec<u8>, Layout)>,
+}
 
 /// `ops` with every base source as an absolute `Src::Base` offset.
 fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
