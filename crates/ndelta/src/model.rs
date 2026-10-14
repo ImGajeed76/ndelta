@@ -210,7 +210,9 @@ const O1_SAMPLE: usize = 1 << 10;
 /// between allocations of increasing size, and those above the allocator's mapping
 /// threshold were page-faulted in afresh for each delta (small deltas decoded 1.6x slower).
 /// Only the pages of tables in use are ever touched.
-const RESERVED_CONTEXTS: usize = 256;
+const RESERVED_CONTEXTS: usize = 256 + X86_SLOTS;
+/// Values of the x86 field slot in a literal context's high byte ([`crate::codec::x86_slot`]).
+pub(crate) const X86_SLOTS: usize = 9;
 /// Update count seeded probabilities start with.
 const SEED_COUNT: u16 = 4;
 /// How many pseudo-observations the overall byte frequencies add to a context's own.
@@ -382,7 +384,7 @@ impl Weights<'_> {
 impl LitCoder {
     pub(crate) fn new() -> Self {
         Self {
-            slot: vec![0; 256],
+            slot: vec![0; 256 * X86_SLOTS],
             probs: Vec::new(),
             contexts: Vec::new(),
             o0: [0; 257],
@@ -533,7 +535,7 @@ impl LitCoder {
         Weights {
             own,
             o0: &self.o0,
-            prior: crate::lit_prior::row(usize::from(ctx)),
+            prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         }
     }
@@ -575,15 +577,16 @@ impl LitCoder {
         crate::rc::make_prob(zero, SEED_COUNT)
     }
 
-    pub(crate) fn prepare(&mut self, before: u8) {
-        self.table_index(before);
+    pub(crate) fn prepare(&mut self, key: u16) {
+        self.table_index(key);
     }
 
-    /// Start of the table for `ctx`, allocating it on first use.
+    /// Start of the table for the context `key` (the byte before, and in the high byte the
+    /// x86 field slot), allocating it on first use. Seeds depend on the byte before only.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn table_index(&mut self, before: u8) -> usize {
-        let ctx = u16::from(before);
+    fn table_index(&mut self, key: u16) -> usize {
+        let ctx = key;
         let slot = usize::from(self.slot[usize::from(ctx)]);
         if slot != 0 {
             return slot - 1;
@@ -614,8 +617,8 @@ impl LitCoder {
     }
 
     #[inline]
-    pub(crate) fn encode(&mut self, enc: &mut Encoder, before: u8, byte: u8, matched: Option<u8>) {
-        let t = self.table_index(before);
+    pub(crate) fn encode(&mut self, enc: &mut Encoder, key: u16, byte: u8, matched: Option<u8>) {
+        let t = self.table_index(key);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -635,15 +638,15 @@ impl LitCoder {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, before: u8, matched: Option<u8>) -> u8 {
-        let t = self.table_index(before);
+    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, key: u16, matched: Option<u8>) -> u8 {
+        let t = self.table_index(key);
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
             o0: &self.o0,
-            prior: crate::lit_prior::row(usize::from(ctx)),
+            prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         };
         let Some(probs) = self
@@ -700,14 +703,14 @@ impl LitCoder {
     pub(crate) fn encode_mixed(
         &mut self,
         enc: &mut Encoder,
-        before: u8,
-        earlier: u8,
+        key: u16,
+        (before, earlier): (u8, u8),
         byte: u8,
         matched: Option<u8>,
     ) {
-        let t = self.table_index(before);
+        let t = self.table_index(key);
         let Some(mut mix) = self.mix.take() else {
-            return self.encode(enc, before, byte, matched);
+            return self.encode(enc, key, byte, matched);
         };
         let t2 = mix.table_index(before, earlier);
         let mut node = 1usize;
@@ -747,20 +750,20 @@ impl LitCoder {
     pub(crate) fn decode_mixed(
         &mut self,
         dec: &mut Decoder<'_>,
-        before: u8,
-        earlier: u8,
+        key: u16,
+        (before, earlier): (u8, u8),
         matched: Option<u8>,
     ) -> u8 {
-        let t = self.table_index(before);
+        let t = self.table_index(key);
         let Some(mix) = self.mix.as_deref_mut() else {
-            return self.decode(dec, before, matched);
+            return self.decode(dec, key, matched);
         };
         let t2 = mix.table_index(before, earlier);
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
             o0: &self.o0,
-            prior: crate::lit_prior::row(usize::from(ctx)),
+            prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         };
         let (Some(probs), Some(probs2)) = (
@@ -839,14 +842,14 @@ impl LitCoder {
     #[inline]
     pub(crate) fn price_mixed(
         &mut self,
-        before: u8,
-        earlier: u8,
+        key: u16,
+        (before, earlier): (u8, u8),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
-        let t = self.table_index(before);
+        let t = self.table_index(key);
         let Some(mut mix) = self.mix.take() else {
-            return self.price(before, byte, matched);
+            return self.price(key, byte, matched);
         };
         let t2 = mix.table_index(before, earlier);
         let mut node = 1usize;
@@ -878,8 +881,8 @@ impl LitCoder {
     /// Price of coding `byte` after `before`. Seeds the cells it reads, as coding them
     /// would: their seeds do not depend on what was coded before.
     #[inline]
-    pub(crate) fn price(&mut self, before: u8, byte: u8, matched: Option<u8>) -> u32 {
-        let t = self.table_index(before);
+    pub(crate) fn price(&mut self, key: u16, byte: u8, matched: Option<u8>) -> u32 {
+        let t = self.table_index(key);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;
@@ -941,9 +944,10 @@ mod tests {
         for (i, &b) in data.iter().enumerate() {
             let before = if i > 0 { data[i - 1] } else { 0 };
             let earlier = if i > 1 { data[i - 2] } else { 0 };
-            priced += u64::from(coder.price_mixed(before, earlier, b, matched(i)));
-            coder.encode_mixed(&mut enc, before, earlier, b, matched(i));
-            plain.encode(&mut plain_enc, before, b, matched(i));
+            let key = u16::from(before);
+            priced += u64::from(coder.price_mixed(key, (before, earlier), b, matched(i)));
+            coder.encode_mixed(&mut enc, key, (before, earlier), b, matched(i));
+            plain.encode(&mut plain_enc, key, b, matched(i));
         }
         let out = enc.finish(0);
         let plain_out = plain_enc.finish(0);
@@ -962,7 +966,9 @@ mod tests {
         for (i, &b) in data.iter().enumerate() {
             let before = if i > 0 { data[i - 1] } else { 0 };
             let earlier = if i > 1 { data[i - 2] } else { 0 };
-            assert_eq!(coder.decode_mixed(&mut dec, before, earlier, matched(i)), b, "byte {i}");
+            let key = u16::from(before);
+            let got = coder.decode_mixed(&mut dec, key, (before, earlier), matched(i));
+            assert_eq!(got, b, "byte {i}");
         }
     }
 }

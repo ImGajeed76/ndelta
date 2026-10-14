@@ -173,11 +173,20 @@ literal run before it. Modes:
 
 In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 3):
 
-- bit 1, **binary copy-flag contexts**: the copy flag's byte class (above) is replaced by the
-  pair of classes of the byte before and the byte two before (0 before the start), each one
-  of 0; `FF`; `01`–`0F`; `10`–`7F`; `80`–`FE` (25 classes × 25 operation contexts). These
-  flags start from the trained flags after "other" bytes. Encoders use it in heavily changed
-  binary segments.
+- bit 1, **binary contexts** (encoders use them in heavily changed binary segments):
+  - the copy flag's byte class (above) is replaced by the pair of classes of the byte before
+    and the byte two before (0 before the start), each one of 0; `FF`; `01`–`0F`; `10`–`7F`;
+    `80`–`FE` (25 classes × 25 operation contexts). These flags start from the trained flags
+    after "other" bytes.
+  - a literal at a position inside an x86-64 32-bit field is coded with a tree of its own per
+    field slot instead of the order-1 tree of the byte before. The slot of a position `i`:
+    `k` (1–4) for the smallest `k` where the byte at `i - k` is `E8` or `E9`, or is `80`–`8F`
+    with `0F` before it; else `4 + k` for the smallest `k` (1–4) where the byte at `i - k` has
+    `(b & C7) == 05` and the byte before it is one of `01 03 0B 10 11 12 13 23 28 29 2A 2B 2E
+    2F 33 38 39 3A 3B 54 57 58 59 5C 5E 63 6F 7F 80 81 83 85 87 88 89 8A 8B 8D B6 B7 C6 C7
+    FF`; else 0 (the order-1 tree as usual). Bytes before the segment count as 0. A slot's
+    tree is seeded like the order-1 tree after byte 0. With the mixed model, the slot's tree
+    takes the order-1 tree's place; the second model is unchanged.
 - bit 0, the **mixed binary literal model** (levels 5+ use it for binary segments where it
   is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
 (12-bit, as above): `p1` from the order-1 tree, and `p2` from a second tree of the same shape

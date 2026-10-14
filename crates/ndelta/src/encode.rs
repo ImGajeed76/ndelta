@@ -1474,10 +1474,11 @@ impl Parser<'_> {
             crate::fast::prices().literal(crate::codec::lit_context(self.new, i), self.new[i])
         } else {
             let st = &self.states[j];
-            self.model.prepare_literal(self.prev(i));
+            let ctx = (self.prev(i), self.model.literal_slot(self.new, i));
+            self.model.prepare_literal(ctx);
             let matched = st.match_byte(self.base, &self.new[..i]);
             self.model
-                .literal_price(st, self.prev(i), self.new[i], matched)
+                .literal_price(st, ctx, self.new[i], matched)
         };
         let cost = self.costs[j] + price;
         if cost < self.costs[j + 1] {
@@ -1589,7 +1590,12 @@ impl Parser<'_> {
                         let matched = self.st.match_byte(self.base, &self.new[..i]);
                         let total =
                             self.model
-                                .literal_price(&self.st, self.prev(i), self.new[i], matched);
+                                .literal_price(
+                                    &self.st,
+                                    (self.prev(i), self.model.literal_slot(self.new, i)),
+                                    self.new[i],
+                                    matched,
+                                );
                         stats::add(0, total);
                         stats::add(2, self.model.literal_flag_price(&self.st));
                         stats::add(3, u32::from(matched.is_some()) << crate::rc::PRICE_FRAC);
@@ -1604,7 +1610,7 @@ impl Parser<'_> {
                     self.model.encode_literal(
                         &mut self.enc,
                         &mut self.st,
-                        prev,
+                        (prev, self.model.literal_slot(self.new, i)),
                         self.new[i],
                         matched,
                     );
@@ -3481,7 +3487,7 @@ fn write_inline(
                     model.encode_literal(
                         &mut enc,
                         &mut st,
-                        crate::codec::lit_pair(new, p),
+                        (crate::codec::lit_pair(new, p), model.literal_slot(new, p)),
                         new[p],
                         matched,
                     );

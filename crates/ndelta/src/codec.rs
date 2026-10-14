@@ -424,7 +424,7 @@ impl OpProbs {
     }
 
     /// The copy flag in operation context `context` after the bytes `ctx` ([`lit_pair`]).
-    #[inline]
+    #[inline(always)]
     fn copy_flag(&mut self, context: usize, ctx: u16) -> &mut Prob {
         if self.binary {
             return &mut self.is_copy_binary[binary_flag_class(ctx)][context];
@@ -520,27 +520,42 @@ impl Model {
         self.p.visit(f);
     }
 
+    /// Codes the literal `byte` after the bytes `ctx` ([`lit_pair`]) in x86 field slot `slot`
+    /// ([`Model::literal_slot`]).
     pub(crate) fn encode_literal(
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
-        ctx: u16,
+        (ctx, slot): (u16, u8),
         byte: u8,
         matched: Option<u8>,
     ) {
         enc.bit(self.p.copy_flag(st.ctx(), ctx), false);
+        let key = literal_key(ctx, slot);
         if self.lit.mixes() {
-            self.lit
-                .encode_mixed(enc, before_byte(ctx), earlier_byte(ctx), byte, matched);
+            self.lit.encode_mixed(
+                enc,
+                key,
+                (before_byte(ctx), earlier_byte(ctx)),
+                byte,
+                matched,
+            );
         } else {
-            self.lit.encode(enc, before_byte(ctx), byte, matched);
+            self.lit.encode(enc, key, byte, matched);
         }
         st.push_literal();
     }
 
-    /// Allocates the literal table for context `ctx` ahead of pricing it.
-    pub(crate) fn prepare_literal(&mut self, ctx: u16) {
-        self.lit.prepare(before_byte(ctx));
+    /// The x86 field slot of position `i` of `data` for literal contexts: only binary
+    /// contexts use one.
+    #[inline]
+    pub(crate) fn literal_slot(&self, data: &[u8], i: usize) -> u8 {
+        if self.p.binary { x86_slot(data, i) } else { 0 }
+    }
+
+    /// Allocates the literal table for context `ctx` and `slot` ahead of pricing it.
+    pub(crate) fn prepare_literal(&mut self, (ctx, slot): (u16, u8)) {
+        self.lit.prepare(literal_key(ctx, slot));
     }
 
     #[cfg(feature = "research")]
@@ -551,15 +566,16 @@ impl Model {
     pub(crate) fn literal_price(
         &mut self,
         st: &State,
-        ctx: u16,
+        (ctx, slot): (u16, u8),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
+        let key = literal_key(ctx, slot);
         let literal = if self.lit.mixes() {
             self.lit
-                .price_mixed(before_byte(ctx), earlier_byte(ctx), byte, matched)
+                .price_mixed(key, (before_byte(ctx), earlier_byte(ctx)), byte, matched)
         } else {
-            self.lit.price(before_byte(ctx), byte, matched)
+            self.lit.price(key, byte, matched)
         };
         price(*self.p.copy_flag_ref(st.ctx(), ctx), false) + literal
     }
@@ -863,6 +879,177 @@ pub(crate) fn lit_pair(data: &[u8], i: usize) -> u16 {
     u16::from(earlier) << 8 | u16::from(before)
 }
 
+/// The literal model's table key: the byte before, or inside an x86 field its slot alone
+/// (the byte before is then part of the same address or displacement, and splitting by it
+/// only spreads the field's few bytes over many tables). A slot's table starts from the
+/// statistics after byte 0.
+#[inline]
+const fn literal_key(ctx: u16, slot: u8) -> u16 {
+    if slot == 0 { ctx & 0xff } else { (slot as u16) << 8 }
+}
+
+/// Properties of x86-64 bytes for [`x86_slot`].
+const X86_REL32_OP: u8 = 1;
+const X86_JCC: u8 = 2;
+const X86_RIP_MODRM: u8 = 4;
+const X86_RIP_OP: u8 = 8;
+
+const X86: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut f = 0;
+        if b == 0xe8 || b == 0xe9 {
+            f |= X86_REL32_OP;
+        }
+        if b >= 0x80 && b <= 0x8f {
+            f |= X86_JCC;
+        }
+        if b & 0xc7 == 0x05 {
+            f |= X86_RIP_MODRM;
+        }
+        f |= match b {
+            0x01 | 0x03 | 0x0b | 0x10..=0x13 | 0x23 | 0x28 | 0x29 | 0x2a | 0x2b | 0x2e | 0x2f
+            | 0x33 | 0x38 | 0x39 | 0x3a | 0x3b | 0x54 | 0x57 | 0x58 | 0x59 | 0x5c | 0x5e
+            | 0x63 | 0x6f | 0x7f | 0x80 | 0x81 | 0x83 | 0x85 | 0x87 | 0x88 | 0x89 | 0x8a
+            | 0x8b | 0x8d | 0xb6 | 0xb7 | 0xc6 | 0xc7 | 0xff => X86_RIP_OP,
+            _ => 0,
+        };
+        table[b] = f;
+        b += 1;
+    }
+    table
+};
+
+#[cfg(test)]
+fn x86_slot_by_search(data: &[u8], i: usize) -> u8 {
+    let at = |k: usize| X86[usize::from(data[i - k])];
+    for k in 1..=4.min(i) {
+        let f = at(k);
+        if f & X86_REL32_OP != 0 || (f & X86_JCC != 0 && k < i && data[i - k - 1] == 0x0f) {
+            return u8::try_from(k).unwrap_or(0);
+        }
+    }
+    for k in 1..=4.min(i.saturating_sub(1)) {
+        if at(k) & X86_RIP_MODRM != 0 && at(k + 1) & X86_RIP_OP != 0 {
+            return u8::try_from(4 + k).unwrap_or(0);
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn x86_slots_match_a_plain_search() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut data = Vec::new();
+        for _ in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Mostly bytes that matter to the search.
+            let pick = [0xe8, 0xe9, 0x0f, 0x85, 0x8d, 0x05, 0x15, 0x48, 0x00, 0xff];
+            #[allow(clippy::cast_possible_truncation)]
+            data.push(if state.is_multiple_of(4) { state as u8 } else { pick[(state >> 8) as usize % 10] });
+        }
+        let mut state = super::X86State::default();
+        for i in 0..data.len() {
+            assert_eq!(super::x86_slot(&data, i), super::x86_slot_by_search(&data, i), "{i}");
+            assert_eq!(state.slot(), super::x86_slot(&data, i), "{i}");
+            if i % 7 == 0 {
+                assert_eq!(super::X86State::of(&data[..i]), state, "{i}");
+            }
+            state = state.step(data[i]);
+        }
+    }
+}
+
+/// Where position `i` of `data` falls in an x86-64 32-bit field, if it seems to: 1 to 4 for
+/// the bytes after a call or jump opcode (`E8`, `E9`, `0F 80`..`0F 8F`), 5 to 8 after a
+/// RIP-relative `ModRM` byte (`05`, `0D`, ..`3D`) behind a common opcode; else 0. The nearest
+/// call or jump wins, then the nearest RIP-relative operand.
+#[inline]
+pub(crate) fn x86_slot(data: &[u8], i: usize) -> u8 {
+    // The five bytes before `i`, nearest first in the low bits (zeros before the start; no
+    // flags are set for zero).
+    let window = if i >= 8 {
+        u64::from_be_bytes(data[i - 8..i].try_into().unwrap_or([0; 8]))
+    } else {
+        data[..i].iter().fold(0u64, |w, &b| w << 8 | u64::from(b))
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let byte = |k: u32| (window >> (8 * k)) as u8;
+    let flags = |k: u32| u32::from(X86[usize::from(byte(k))]);
+    let (f1, f2, f3, f4, f5) = (flags(0), flags(1), flags(2), flags(3), flags(4));
+    let jcc = |f: u32, k: u32| f & u32::from(byte(k) == 0x0f) << 1;
+    // Bit k-1: position i-k starts a call/jump field; then the same for RIP-relative operands.
+    let rel = (f1 & u32::from(X86_REL32_OP) | jcc(f1, 1) >> 1)
+        | (f2 & u32::from(X86_REL32_OP) | jcc(f2, 2) >> 1) << 1
+        | (f3 & u32::from(X86_REL32_OP) | jcc(f3, 3) >> 1) << 2
+        | (f4 & u32::from(X86_REL32_OP) | jcc(f4, 4) >> 1) << 3;
+    let rip = |modrm: u32, op: u32| (modrm >> 2) & (op >> 3) & 1;
+    let rip = rip(f1, f2) | rip(f2, f3) << 1 | rip(f3, f4) << 2 | rip(f4, f5) << 3;
+    #[allow(clippy::cast_possible_truncation)]
+    if rel != 0 {
+        rel.trailing_zeros() as u8 + 1
+    } else if rip != 0 {
+        rip.trailing_zeros() as u8 + 5
+    } else {
+        0
+    }
+}
+
+/// [`x86_slot`] kept up to date as bytes are appended, for the decoder: the slot depends
+/// only on the last six bytes. Bits 0-2: distance to the nearest call or jump opcode within 4
+/// (0: none); bits 3-5: the same for a RIP-relative `ModRM` byte; bit 6: the last byte was
+/// `0F`; bit 7: the last byte can be a RIP-relative instruction's opcode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct X86State(u8);
+
+/// The next distance to an opcode `d` (1-4) bytes back, after one more byte; 0 beyond 4.
+const X86_FARTHER: [u8; 8] = [0, 2, 3, 4, 0, 0, 0, 0];
+
+impl X86State {
+    /// The state after byte `b`.
+    #[inline(always)]
+    pub(crate) fn step(self, b: u8) -> Self {
+        let f = X86[usize::from(b)];
+        let s = self.0;
+        let rel_hit = f & X86_REL32_OP != 0 || (f & X86_JCC != 0 && s & 0x40 != 0);
+        let rip_hit = f & X86_RIP_MODRM != 0 && s & 0x80 != 0;
+        let rel = if rel_hit { 1 } else { X86_FARTHER[usize::from(s & 7)] };
+        let rip = if rip_hit {
+            1
+        } else {
+            X86_FARTHER[usize::from(s >> 3 & 7)]
+        };
+        let prev = u8::from(b == 0x0f) << 6 | u8::from(f & X86_RIP_OP != 0) << 7;
+        Self(rel | rip << 3 | prev)
+    }
+
+    /// The state at the end of `data`.
+    pub(crate) fn of(data: &[u8]) -> Self {
+        data[data.len().saturating_sub(6)..]
+            .iter()
+            .fold(Self::default(), |s, &b| s.step(b))
+    }
+
+    /// The [`x86_slot`] of the position after the bytes so far.
+    #[inline(always)]
+    pub(crate) const fn slot(self) -> u8 {
+        let rel = self.0 & 7;
+        let rip = self.0 >> 3 & 7;
+        if rel != 0 {
+            rel
+        } else if rip != 0 {
+            4 + rip
+        } else {
+            0
+        }
+    }
+}
+
 /// The byte two before a position, from its [`lit_pair`].
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
@@ -1074,6 +1261,23 @@ fn decode_inline(
     stream: &[u8],
     new_len: usize,
     cursor: usize,
+    approx: Option<crate::approx::Approx>,
+    models: InlineModels,
+) -> Result<Vec<u8>, Error> {
+    // Binary contexts get a loop of their own: the plain one stays as lean as before.
+    if models.binary {
+        decode_inline_with::<true>(base, stream, new_len, cursor, approx, models)
+    } else {
+        decode_inline_with::<false>(base, stream, new_len, cursor, approx, models)
+    }
+}
+
+/// [`decode_inline`] with binary contexts if `BINARY`.
+fn decode_inline_with<const BINARY: bool>(
+    base: &[u8],
+    stream: &[u8],
+    new_len: usize,
+    cursor: usize,
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
 ) -> Result<Vec<u8>, Error> {
@@ -1082,14 +1286,18 @@ fn decode_inline(
     let mut model = Model::new();
     model.set_up(models);
     let mut st = State::at(cursor);
+    // Binary contexts: the x86 state (rebuilt from the output after copies, when a literal
+    // needs it) and the byte two back.
+    let mut x86 = X86State::default();
+    let mut x86_current = true;
+    let mut earlier = 0u8;
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
         }
         let before = out.last().copied().unwrap_or(0);
-        // The byte two back only matters to binary contexts.
-        let ctx = if models.binary {
-            lit_pair(&out, out.len())
+        let ctx = if BINARY {
+            u16::from(earlier) << 8 | u16::from(before)
         } else {
             u16::from(before)
         };
@@ -1099,16 +1307,35 @@ fn decode_inline(
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                 approx.decode(&mut dec, base, offset, &mut out, at)?;
             }
+            if BINARY {
+                x86_current = false;
+                earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
+            }
         } else {
             model.seed_literals(base);
             let matched = st.match_byte(base, &out);
+            let key = if BINARY {
+                if !x86_current {
+                    x86 = X86State::of(&out);
+                    x86_current = true;
+                }
+                literal_key(u16::from(before), x86.slot())
+            } else {
+                u16::from(before)
+            };
             let byte = if model.lit.mixes() {
                 let earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
-                model.lit.decode_mixed(&mut dec, before, earlier, matched)
+                model
+                    .lit
+                    .decode_mixed(&mut dec, key, (before, earlier), matched)
             } else {
-                model.lit.decode(&mut dec, before, matched)
+                model.lit.decode(&mut dec, key, matched)
             };
             out.push(byte);
+            if BINARY {
+                x86 = x86.step(byte);
+                earlier = before;
+            }
             st.push_literal();
         }
     }
