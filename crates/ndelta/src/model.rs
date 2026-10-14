@@ -364,7 +364,9 @@ impl LitCoder {
             return 0;
         };
         loop {
-            let children = probs.get(2 * node..2 * node + 2).map_or([1, 1], |c| [c[0], c[1]]);
+            let children = probs
+                .get(2 * node..2 * node + 2)
+                .map_or([1, 1], |c| [c[0], c[1]]);
             let (bit, updated) = dec.bit_of(prob);
             probs[node] = updated;
             node = (node << 1) | usize::from(bit);

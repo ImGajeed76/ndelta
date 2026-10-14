@@ -96,8 +96,9 @@ const MAX_INDEXED: usize = u32::MAX as usize - 1;
 
 thread_local! {
     /// Dropped index tables of this thread, reused so that a new one is cleared in memory
-    /// already mapped instead of faulting in fresh zeroed pages.
-    static SPARE_SLOTS: std::cell::RefCell<Vec<Vec<u32>>> =
+    /// already mapped instead of faulting in fresh zeroed pages; each with a bound on the
+    /// slot values it holds.
+    static SPARE_SLOTS: std::cell::RefCell<Vec<(Vec<u32>, u32)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -107,23 +108,30 @@ const SPARE_MAX_SLOTS: usize = 4 << 20;
 const SPARE_TABLES: usize = 4;
 
 /// Hash of the next `LEN` bytes to the last `WAYS` positions seen with it.
+///
+/// A slot holds a position plus `floor + 1`; values up to `floor` are empty. A reused table
+/// starts with its floor above every value it held, so it needs no clearing: for a small edit
+/// in a large file, clearing took longer than the rest of the encode.
 struct Index<const LEN: usize> {
     slots: Vec<u32>,
     bits: u32,
     ways: usize,
+    floor: u32,
+    /// Bound on the values this table may hold: `floor` plus the data length plus one.
+    top: u32,
 }
 
 impl<const LEN: usize> Drop for Index<LEN> {
     fn drop(&mut self) {
         if self.slots.capacity() <= SPARE_MAX_SLOTS {
-            let slots = std::mem::take(&mut self.slots);
+            let table = (std::mem::take(&mut self.slots), self.top);
             SPARE_SLOTS.with_borrow_mut(|spare| {
                 if spare.len() < SPARE_TABLES {
-                    spare.push(slots);
-                } else if let Some(k) = (0..spare.len()).min_by_key(|&k| spare[k].capacity())
-                    && spare[k].capacity() < slots.capacity()
+                    spare.push(table);
+                } else if let Some(k) = (0..spare.len()).min_by_key(|&k| spare[k].0.capacity())
+                    && spare[k].0.capacity() < table.0.capacity()
                 {
-                    spare[k] = slots;
+                    spare[k] = table;
                 }
             });
         }
@@ -131,21 +139,48 @@ impl<const LEN: usize> Drop for Index<LEN> {
 }
 
 impl<const LEN: usize> Index<LEN> {
-    fn new(span: usize, ways: usize) -> Self {
+    /// An empty index for `span` positions of data `len` bytes long.
+    fn new(span: usize, ways: usize, len: usize) -> Self {
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
-        let len = ways << bits;
-        let mut slots = SPARE_SLOTS.with_borrow_mut(|spare| {
+        let size = ways << bits;
+        let (mut slots, used) = SPARE_SLOTS.with_borrow_mut(|spare| {
             // The smallest table that is large enough, else the largest.
             let fits = (0..spare.len())
-                .filter(|&k| spare[k].capacity() >= len)
-                .min_by_key(|&k| spare[k].capacity());
-            let pick = fits.or_else(|| (0..spare.len()).max_by_key(|&k| spare[k].capacity()));
+                .filter(|&k| spare[k].0.capacity() >= size)
+                .min_by_key(|&k| spare[k].0.capacity());
+            let pick = fits.or_else(|| (0..spare.len()).max_by_key(|&k| spare[k].0.capacity()));
             pick.map(|k| spare.swap_remove(k)).unwrap_or_default()
         });
-        slots.clear();
-        slots.resize(len, 0);
-        Self { slots, bits, ways }
+        let indexed = len.min(MAX_INDEXED);
+        let floor = match u32::try_from(used as usize + indexed + 1) {
+            Ok(_) if slots.capacity() >= size => {
+                slots.truncate(size);
+                slots.resize(size, 0);
+                used
+            }
+            _ => {
+                slots.clear();
+                slots.resize(size, 0);
+                0
+            }
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let top = floor + indexed as u32 + 1;
+        Self {
+            slots,
+            bits,
+            ways,
+            floor,
+            top,
+        }
+    }
+
+    /// The slot value of `pos`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn value(floor: u32, pos: usize) -> u32 {
+        pos as u32 + floor + 1
     }
 
     #[inline]
@@ -153,7 +188,10 @@ impl<const LEN: usize> Index<LEN> {
         if pos + LEN <= data.len() && pos < MAX_INDEXED {
             let h = slot_hash::<LEN>(data, pos, self.bits);
             let at = h * self.ways;
-            push_front(&mut self.slots[at..at + self.ways], pos);
+            push_front(
+                &mut self.slots[at..at + self.ways],
+                Self::value(self.floor, pos),
+            );
         }
     }
 
@@ -166,10 +204,10 @@ impl<const LEN: usize> Index<LEN> {
         threads: usize,
     ) {
         let parts = threads.next_power_of_two().min(1 << self.bits);
-        let (ways, bits) = (self.ways, self.bits);
+        let (ways, bits, floor) = (self.ways, self.bits, self.floor);
         let hashed = move |pos: usize| {
             (pos + LEN <= data.len() && pos < MAX_INDEXED)
-                .then(|| (slot_hash::<LEN>(data, pos, bits), pos))
+                .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos)))
         };
         if parts <= 1 {
             fill_slots(&mut self.slots, ways, positions.filter_map(hashed));
@@ -182,7 +220,7 @@ impl<const LEN: usize> Index<LEN> {
                     .clone()
                     .filter_map(hashed)
                     .filter(move |&(h, _)| h >> shift == part)
-                    .map(move |(h, pos)| (h - (part << shift), pos));
+                    .map(move |(h, value)| (h - (part << shift), value));
                 scope.spawn(move || fill_slots(slots, ways, mine));
             }
         });
@@ -191,9 +229,10 @@ impl<const LEN: usize> Index<LEN> {
     #[inline]
     fn bucket(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
         let h = slot_hash::<LEN>(data, pos, self.bits);
+        let floor = self.floor as usize + 1;
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
-            .map_while(|&slot| (slot as usize).checked_sub(1))
+            .map_while(move |&slot| (slot as usize).checked_sub(floor))
     }
 }
 
@@ -206,26 +245,26 @@ const PREFETCH_MIN_SLOTS: usize = 1 << 18;
 /// Puts each position first in its bucket (`(bucket, position)` pairs, in order), asking for
 /// every bucket `FILL_AHEAD` insertions before writing it: index tables are mostly larger than
 /// the cache, and waiting for one bucket at a time made filling them memory-bound.
-fn fill_slots(slots: &mut [u32], ways: usize, hashed: impl Iterator<Item = (usize, usize)>) {
+fn fill_slots(slots: &mut [u32], ways: usize, hashed: impl Iterator<Item = (usize, u32)>) {
     if slots.len() < PREFETCH_MIN_SLOTS {
-        for (h, pos) in hashed {
-            push_front(&mut slots[h * ways..(h + 1) * ways], pos);
+        for (h, value) in hashed {
+            push_front(&mut slots[h * ways..(h + 1) * ways], value);
         }
         return;
     }
     let mut ring = [(0, 0); FILL_AHEAD];
     let mut n = 0;
-    for (h, pos) in hashed {
+    for (h, value) in hashed {
         prefetch(slots, h * ways);
-        let (old_h, old_pos) = std::mem::replace(&mut ring[n % FILL_AHEAD], (h, pos));
+        let (old_h, old_value) = std::mem::replace(&mut ring[n % FILL_AHEAD], (h, value));
         if n >= FILL_AHEAD {
-            push_front(&mut slots[old_h * ways..(old_h + 1) * ways], old_pos);
+            push_front(&mut slots[old_h * ways..(old_h + 1) * ways], old_value);
         }
         n += 1;
     }
     for k in n.saturating_sub(FILL_AHEAD)..n {
-        let (h, pos) = ring[k % FILL_AHEAD];
-        push_front(&mut slots[h * ways..(h + 1) * ways], pos);
+        let (h, value) = ring[k % FILL_AHEAD];
+        push_front(&mut slots[h * ways..(h + 1) * ways], value);
     }
 }
 
@@ -247,10 +286,10 @@ fn prefetch(slots: &[u32], at: usize) {
     let _ = (slots, at);
 }
 
-/// Puts `pos` first in `bucket`, shifting older entries down and dropping the oldest.
+/// Puts slot value `value` first in `bucket`, shifting older entries down and dropping the
+/// oldest.
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn push_front(bucket: &mut [u32], pos: usize) {
+fn push_front(bucket: &mut [u32], value: u32) {
     match bucket {
         [a, b] => *b = *a,
         [a, b, c, d] => {
@@ -260,7 +299,7 @@ fn push_front(bucket: &mut [u32], pos: usize) {
         }
         _ => bucket.copy_within(..bucket.len() - 1, 1),
     }
-    bucket[0] = pos as u32 + 1;
+    bucket[0] = value;
 }
 
 type BaseIndex = Index<BASE_HASH_LEN>;
@@ -1173,7 +1212,7 @@ impl<'a> Shared<'a> {
         } else {
             ((hi - lo) / dense, lo, hi.saturating_sub(BASE_HASH_LEN))
         };
-        let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways);
+        let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways, base.len());
         let positions = std::iter::successors(
             (base.len() >= BASE_HASH_LEN && first <= last).then_some(first),
             move |&pos| {
@@ -1197,7 +1236,7 @@ impl<'a> Shared<'a> {
                 } else {
                     (first, last)
                 };
-                let mut index = LongIndex::new((hi - lo) / LONG_STRIDE, 2);
+                let mut index = LongIndex::new((hi - lo) / LONG_STRIDE, 2, base.len());
                 let end = hi.min(base.len() - LONG_HASH_LEN);
                 index.fill(base, (lo..=end).step_by(LONG_STRIDE), threads);
                 index
@@ -1277,7 +1316,11 @@ impl<'a> Shared<'a> {
             enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
             base_index: &self.base_index,
             long_index: self.long_index.as_ref(),
-            target_index: TargetIndex::new(self.target_span(cfg, new.len()), cfg.target_ways),
+            target_index: TargetIndex::new(
+                self.target_span(cfg, new.len()),
+                cfg.target_ways,
+                new.len(),
+            ),
             nodes: Vec::new(),
             states: Vec::new(),
             cands: Vec::new(),
@@ -2105,5 +2148,29 @@ pub mod stats {
     #[must_use]
     pub fn take() -> [u64; 32] {
         BITS.with(|b| std::mem::take(&mut *b.borrow_mut()).map(|x| x >> crate::rc::PRICE_FRAC))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BaseIndex, MAX_INDEXED};
+
+    /// A reused table finds only what was inserted since, also once its floor would pass
+    /// the largest slot value and it is cleared instead.
+    #[test]
+    fn reused_tables_start_empty() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        for len in [data.len(), MAX_INDEXED / 3] {
+            for round in 0..5 {
+                let mut index = BaseIndex::new(1024, 4, len);
+                assert!(
+                    (0..data.len() - 8).all(|p| index.bucket(&data, p).next().is_none()),
+                    "round {round}"
+                );
+                index.insert(&data, 100 + round);
+                let found: Vec<usize> = index.bucket(&data, 100 + round).collect();
+                assert_eq!(found, [100 + round]);
+            }
+        }
     }
 }

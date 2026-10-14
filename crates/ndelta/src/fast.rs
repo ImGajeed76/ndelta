@@ -798,9 +798,7 @@ pub(crate) fn decode(
             }
             _ => return Err(Error::Corrupt),
         };
-        let len = r
-            .length(lengths[kind_of(src)])?
-            .saturating_add(1);
+        let len = r.length(lengths[kind_of(src)])?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
