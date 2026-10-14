@@ -706,6 +706,7 @@ impl Reader<'_> {
         })
     }
 
+    #[inline]
     fn escaped(&mut self, table: &Table, bits: u32) -> Result<usize, Error> {
         let s = self.inner.symbol(&table.fse)?;
         if s == table.escape {
@@ -715,6 +716,7 @@ impl Reader<'_> {
         }
     }
 
+    #[inline]
     fn length(&mut self, table: &Table) -> Result<u64, Error> {
         let code = self.escaped(table, LEN_ESC_BITS)?;
         if code >= LEN_CODES {
@@ -740,7 +742,14 @@ pub(crate) fn decode(
     let set = usize::try_from(r.bits(SET_BITS)?).map_err(|_| Error::Corrupt)?;
     let t = all_tables().get(set).ok_or(Error::Corrupt)?;
     let fitted = r.read_tables()?;
-    let table = |group: usize, ctx: usize| fitted.table(t, group, ctx);
+    let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
+    let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
+    let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
+    let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
     let mut out = Vec::with_capacity(
         new_len.min(
             base.len()
@@ -750,15 +759,15 @@ pub(crate) fn decode(
     );
     let mut st = State::at(cursor);
     while out.len() < new_len {
-        let run =
-            usize::try_from(r.length(table(RUNS_GROUP, st.kind()))?).map_err(|_| Error::Corrupt)?;
+        let run = usize::try_from(r.length(runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
+        let mut before = out.last().copied().unwrap_or(0);
         for _ in 0..run {
-            let before = out.last().copied().unwrap_or(0);
-            let b = r.escaped(table(LITERALS_GROUP, lit_class(before)), LIT_ESC_BITS)?;
-            out.push(u8::try_from(b).map_err(|_| Error::Corrupt)?);
+            let b = r.escaped(literals[lit_class(before)], LIT_ESC_BITS)?;
+            before = u8::try_from(b).map_err(|_| Error::Corrupt)?;
+            out.push(before);
         }
         if run > 0 {
             st.push_literals(run);
@@ -767,7 +776,7 @@ pub(crate) fn decode(
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let code = r.escaped(table(SOURCES_GROUP, ctx), SRC_ESC_BITS)?;
+        let code = r.escaped(sources[ctx], SRC_ESC_BITS)?;
         let src = match code {
             0..REPS => Src::Rep(code),
             4 => {
@@ -790,7 +799,7 @@ pub(crate) fn decode(
             _ => return Err(Error::Corrupt),
         };
         let len = r
-            .length(table(LENGTHS_GROUP, kind_of(src)))?
+            .length(lengths[kind_of(src)])?
             .saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
