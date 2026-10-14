@@ -31,11 +31,7 @@ impl<const SIZE: usize> BitTree<SIZE> {
 
     #[inline]
     pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>) -> usize {
-        let mut node = 1;
-        for _ in 0..Self::BITS {
-            node = (node << 1) | usize::from(dec.bit(&mut self.probs[node]));
-        }
-        node - SIZE
+        decode_tree(dec, &mut self.probs, Self::BITS) - SIZE
     }
 
     #[inline]
@@ -49,6 +45,25 @@ impl<const SIZE: usize> BitTree<SIZE> {
         }
         total
     }
+}
+
+/// Decodes `levels` bits down the binary tree `probs` (children of node `n` at `2n` and
+/// `2n + 1`), loading both children's probabilities before the bit that chooses between
+/// them is known. Returns the node reached.
+#[inline]
+fn decode_tree(dec: &mut Decoder<'_>, probs: &mut [Prob], levels: u32) -> usize {
+    let mut node = 1;
+    let mut prob = probs[1];
+    for _ in 0..levels {
+        let children = probs
+            .get(2 * node..2 * node + 2)
+            .map_or([0, 0], |c| [c[0], c[1]]);
+        let (bit, updated) = dec.bit_of(prob);
+        probs[node] = updated;
+        node = (node << 1) | usize::from(bit);
+        prob = children[usize::from(bit)];
+    }
+    node
 }
 
 const SLOTS: usize = 64;
@@ -109,11 +124,7 @@ impl NumCoder {
         let bits = slot as u32;
         let modeled = bits.min(MODELED_BITS);
         let raw = bits - modeled;
-        let tree = &mut self.mantissa[slot];
-        let mut node = 1usize;
-        for _ in 0..modeled {
-            node = (node << 1) | usize::from(dec.bit(&mut tree.probs[node]));
-        }
+        let node = decode_tree(dec, &mut self.mantissa[slot].probs, modeled);
         let top = (node ^ (1 << modeled)) as u64;
         let n = (1u64 << bits) | (top << raw) | dec.direct(raw);
         n - 1
@@ -342,10 +353,30 @@ impl LitCoder {
                 }
             }
         }
-        while node < 0x100 {
-            node = (node << 1) | usize::from(dec.bit(self.prob(t, node)));
+        if node >= 0x100 {
+            return node as u8;
         }
-        node as u8
+        // The rest of the tree, with both children's probabilities loaded before the bit
+        // that chooses between them is known.
+        let mut prob = *self.prob(t, node);
+        let (probs, sums) = (&mut self.probs[t * LIT_TABLE..], &self.cumulative[t]);
+        let Some(probs) = probs.first_chunk_mut::<0x100>() else {
+            return 0;
+        };
+        loop {
+            let children = probs.get(2 * node..2 * node + 2).map_or([1, 1], |c| [c[0], c[1]]);
+            let (bit, updated) = dec.bit_of(prob);
+            probs[node] = updated;
+            node = (node << 1) | usize::from(bit);
+            if node >= 0x100 {
+                return node as u8;
+            }
+            prob = children[usize::from(bit)];
+            if prob == 0 {
+                prob = Self::node_seed(sums, node);
+                probs[node] = prob;
+            }
+        }
     }
 
     #[inline]

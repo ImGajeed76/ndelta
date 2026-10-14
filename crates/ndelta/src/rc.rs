@@ -47,12 +47,11 @@ fn update(prob: &mut Prob, bit: bool) {
     let count = u32::from(*prob) >> PROB_BITS;
     let rate = RATES[count as usize];
     let p = get(*prob);
-    // Both outcomes are computed and one is selected by mask: data bits are often
-    // unpredictable, and a mispredicted branch costs more than the extra arithmetic.
-    let down = p - ((p * rate) >> 16);
-    let up = p + (((PROB_ONE - p) * rate) >> 16);
+    // The distance to move and the direction are selected by mask, without a branch: data
+    // bits are often unpredictable, and a mispredicted branch costs more than the arithmetic.
     let mask = u32::from(bit).wrapping_neg();
-    let p = (down & mask) | (up & !mask);
+    let step = (((p & mask) | ((PROB_ONE - p) & !mask)) * rate) >> 16;
+    let p = p.wrapping_add((step ^ mask).wrapping_sub(mask));
     *prob = ((p ^ HALF) | ((count + 1).min(MAX_COUNT) << PROB_BITS)) as u16;
 }
 
@@ -331,6 +330,14 @@ impl<'a> Decoder<'a> {
             self.code = (self.code << 8) | u32::from(self.next_byte());
         }
         bit
+    }
+
+    /// [`Decoder::bit`] on a probability already loaded: the bit and the updated probability.
+    #[inline(always)]
+    pub(crate) fn bit_of(&mut self, prob: Prob) -> (bool, Prob) {
+        let mut prob = prob;
+        let bit = self.bit(&mut prob);
+        (bit, prob)
     }
 
     #[inline(always)]
