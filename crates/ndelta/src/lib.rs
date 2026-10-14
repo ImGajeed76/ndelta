@@ -462,20 +462,23 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         pos += len;
         parts.push((cursor, word & 3, body));
     }
-    let decoded = parallel(count, threads_available(), |k| {
+    // Each segment is copied into place by the thread that decoded it: copying them all
+    // afterwards, on one thread, took as long as decoding on several.
+    let mut out = vec![0; new_len];
+    let places: Vec<std::sync::Mutex<&mut [u8]>> =
+        out.chunks_mut(segment).map(std::sync::Mutex::new).collect();
+    let done = parallel(count, threads_available(), |k| {
         let (cursor, layout, body) = parts[k];
-        decode_segment(
-            base,
-            body,
-            layout,
-            segment.min(new_len - k * segment),
-            cursor,
-        )
+        let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
+        let part = decode_segment(base, body, layout, place.len(), cursor)?;
+        if part.len() != place.len() {
+            return Err(Error::Corrupt);
+        }
+        place.copy_from_slice(&part);
+        Ok(())
     });
-    let mut out = Vec::with_capacity(new_len);
-    for part in decoded {
-        out.extend_from_slice(&part?);
-    }
+    drop(places);
+    done.into_iter().collect::<Result<(), Error>>()?;
     Ok(out)
 }
 
