@@ -1617,8 +1617,9 @@ impl Parser<'_> {
         // Base and output position of the last long base copy: the alignment the parse
         // returns to after changed bytes and short copies from elsewhere.
         let mut anchor: Option<(usize, usize)> = None;
-        // The search at the next position, made while looking ahead.
-        let mut carried: Option<(usize, Found)> = None;
+        // The search at the next position after the literals from the same position on, made
+        // while looking ahead.
+        let mut carried: Option<(usize, usize, Found)> = None;
         'outer: while i + 8 <= n {
             let aligned = |i: usize| anchor.map(|(p, o)| p + (i - o));
             if i + 16 <= n {
@@ -1628,7 +1629,7 @@ impl Parser<'_> {
                 }
             }
             let found = match carried.take() {
-                Some((at, found)) if at == i => found,
+                Some((at, from, found)) if at == i && from == pending => found,
                 _ => {
                     let cheap = self.scan_cheap(i, pending, aligned(i));
                     if let Some(c) = cheap
@@ -1667,7 +1668,7 @@ impl Parser<'_> {
                     if k <= SCAN_LAZY_SEARCH {
                         next = self.scan_search(i + k, pending, aligned(i + k), next);
                         if k == 1 {
-                            carried = Some((i + 1, next));
+                            carried = Some((i + 1, pending, next));
                         }
                     }
                     #[allow(clippy::cast_possible_wrap)]
