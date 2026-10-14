@@ -81,7 +81,9 @@ first 2 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observa
 The byte the last base copy would have continued with, `base[last_end]`, steers the first
 bits (matched literal).
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
-plus 4 modeled mantissa bits plus raw bits), length the same way.
+plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy first codes
+whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
+distance follows.
 
 ## Separated layout
 

@@ -253,6 +253,7 @@ struct OpProbs {
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
     is_target_rep: [Prob; STATES],
+    is_delta_rep: [Prob; STATES],
     rep_index: [BitTree<4>; CLASSES],
     sign: [Prob; 2],
     base_dist: NumCoder,
@@ -269,6 +270,7 @@ impl OpProbs {
             is_rep: [0; STATES],
             is_target: [0; STATES],
             is_target_rep: [0; STATES],
+            is_delta_rep: [0; STATES],
             rep_index: std::array::from_fn(|_| BitTree::new()),
             sign: [0; 2],
             base_dist: NumCoder::new(),
@@ -298,6 +300,7 @@ impl OpProbs {
             coder.visit(f);
         }
         self.is_target_rep.iter_mut().for_each(&mut *f);
+        self.is_delta_rep.iter_mut().for_each(&mut *f);
     }
 
     /// The probabilities the trained priors start from.
@@ -428,6 +431,15 @@ impl Model {
                 enc.bit(&mut self.p.is_rep0[s], false);
                 enc.bit(&mut self.p.is_rep[s], false);
                 enc.bit(&mut self.p.is_target[s], false);
+                if let Some(repeat) = st.repeat_delta() {
+                    enc.bit(&mut self.p.is_delta_rep[s], offset == repeat);
+                    if offset == repeat {
+                        self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                        st.apply(copy, len);
+                        self.after_copy();
+                        return;
+                    }
+                }
                 let cursor = st.reps[0];
                 let back = offset < cursor;
                 enc.bit(
@@ -516,8 +528,14 @@ impl Model {
                 };
                 total += price(self.p.is_rep0[s], false)
                     + price(self.p.is_rep[s], false)
-                    + price(self.p.is_target[s], false)
-                    + price(self.p.sign[usize::from(last == Class::Lit as usize)], back)
+                    + price(self.p.is_target[s], false);
+                if let Some(repeat) = st.repeat_delta() {
+                    if offset == repeat {
+                        return total + price(self.p.is_delta_rep[s], true);
+                    }
+                    total += price(self.p.is_delta_rep[s], false);
+                }
+                total += price(self.p.sign[usize::from(last == Class::Lit as usize)], back)
                     + self.p.base_dist.price(dist as u64 - 1);
             }
             Src::Target(dist) => {
@@ -669,6 +687,11 @@ fn decode_copy(
         st.apply(Src::Target(dist), len);
         model.after_copy();
         return Ok(None);
+    } else if let Some(repeat) = st.repeat_delta()
+        && dec.bit(&mut p.is_delta_rep[s])
+    {
+        let len = p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64);
+        (Src::Base(repeat), len)
     } else {
         let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
         let dist = p.base_dist.decode(dec).saturating_add(1);
