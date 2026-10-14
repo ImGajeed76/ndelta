@@ -1468,14 +1468,7 @@ impl Parser<'_> {
     /// Scores a copy from `raw` of `len` bytes, `back` of them before position `i`, for
     /// [`Parser::scan`] after `run` literals, and keeps it in `best` if it scores higher.
     #[inline(always)]
-    fn scan_consider(
-        &self,
-        best: &mut Found,
-        (run, aligned): (usize, Option<usize>),
-        raw: Src,
-        back: usize,
-        len: usize,
-    ) {
+    fn scan_consider(&self, best: &mut Found, run: usize, raw: Src, back: usize, len: usize) {
         let st = &self.st;
         let src = match raw {
             Src::Base(offset) => match st.reps.iter().position(|&r| r == offset) {
@@ -1492,11 +1485,8 @@ impl Parser<'_> {
         }
         let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
         let bits = Self::source_bits(st, src);
-        // Leaving the anchored alignment for a far source costs coming back too.
-        let leave = match (src, aligned) {
-            (Src::Base(p), Some(a)) if p.abs_diff(a) > ANCHOR_NEAR => bits,
-            _ => 0,
-        };
+        // Leaving the alignment for a new one costs coming back too.
+        let leave = if matches!(src, Src::Base(_)) { bits } else { 0 };
         #[allow(clippy::cast_possible_wrap)]
         let score = 8 * len as i64 - bits - len_bits - leave;
         if score > 8 && best.is_none_or(|b| score > b.0) {
@@ -1505,9 +1495,8 @@ impl Parser<'_> {
     }
 
     /// The best copy [`Parser::scan`] finds at `i` without a search, after the literals from
-    /// `pending` on: along the last copy's diagonal, the anchored alignment `aligned`, or at
-    /// the last target distance.
-    fn scan_cheap(&self, i: usize, pending: usize, aligned: Option<usize>) -> Found {
+    /// `pending` on: along the last copy's diagonal or at the last target distance.
+    fn scan_cheap(&self, i: usize, pending: usize) -> Found {
         let (base, new) = (self.base, self.new);
         let run = i - pending;
         let here = read_u64(new, i);
@@ -1515,26 +1504,19 @@ impl Parser<'_> {
         let mut best = None;
         if diag < base.len() {
             let len = word_match(base, diag, new, i, here, new.len() - i);
-            self.scan_consider(&mut best, (run, aligned), Src::Base(diag), 0, len);
-        }
-        if let Some(a) = aligned
-            && a != diag
-            && a < base.len()
-        {
-            let len = word_match(base, a, new, i, here, new.len() - i);
-            self.scan_consider(&mut best, (run, aligned), Src::Base(a), 0, len);
+            self.scan_consider(&mut best, run, Src::Base(diag), 0, len);
         }
         let dist = self.st.target_dist();
         if dist != 0 && dist <= i {
             let len = word_match(new, i - dist, new, i, here, new.len() - i);
-            self.scan_consider(&mut best, (run, aligned), Src::Target(dist), 0, len);
+            self.scan_consider(&mut best, run, Src::Target(dist), 0, len);
         }
         best
     }
 
     /// `best` or a better copy from the indexes at `i`, each match grown back into the
     /// literals from `pending` on.
-    fn scan_search(&self, i: usize, pending: usize, aligned: Option<usize>, best: Found) -> Found {
+    fn scan_search(&self, i: usize, pending: usize, best: Found) -> Found {
         let (base, new) = (self.base, self.new);
         let run = i - pending;
         let here = read_u64(new, i);
@@ -1545,13 +1527,7 @@ impl Parser<'_> {
                 if len >= MIN_TARGET_COPY {
                     let k = run.min(p);
                     let back = common_suffix(&new[p - k..p], &new[i - k..i]);
-                    self.scan_consider(
-                        &mut best,
-                        (run, aligned),
-                        Src::Target(i - p),
-                        back,
-                        len + back,
-                    );
+                    self.scan_consider(&mut best, run, Src::Target(i - p), back, len + back);
                 }
             }
         }
@@ -1560,13 +1536,7 @@ impl Parser<'_> {
             if len >= BASE_HASH_LEN {
                 let k = run.min(p);
                 let back = common_suffix(&base[p - k..p], &new[i - k..i]);
-                self.scan_consider(
-                    &mut best,
-                    (run, aligned),
-                    Src::Base(p - back),
-                    back,
-                    len + back,
-                );
+                self.scan_consider(&mut best, run, Src::Base(p - back), back, len + back);
             }
         }
         best
@@ -1579,15 +1549,9 @@ impl Parser<'_> {
         pending: usize,
         i: usize,
         (_, src, back, len): (i64, Src, usize, usize),
-        anchor: &mut Option<(usize, usize)>,
     ) -> usize {
         let new = self.new;
         let from = i - back;
-        if len >= ANCHOR_LEN
-            && let Src::Base(p) = src
-        {
-            *anchor = Some((p, from));
-        }
         if from > pending {
             self.ops.push((None, from - pending));
             self.st.push_literals(from - pending);
@@ -1604,24 +1568,19 @@ impl Parser<'_> {
     }
 
     /// The fastest parse, for binary data. At each position it tries the diagonal of the last
-    /// copy, the anchored alignment and the last target distance; a match there is taken
-    /// at once. Where none matches but the diagonal resumes within a few bytes (a changed
-    /// field), the byte is a literal. Otherwise one look into each index finds the
-    /// best-scoring match, taken unless the next positions offer a clearly better one.
-    /// Unmatched stretches are crossed in growing steps.
+    /// copy and the last target distance; a match there is taken at once. Where none matches
+    /// but the diagonal resumes within a few bytes (a changed field), the byte is a literal.
+    /// Otherwise one look into each index finds the best-scoring match, taken unless the next
+    /// positions offer a clearly better one. Unmatched stretches are crossed in growing steps.
     fn scan(&mut self) {
         let new = self.new;
         let n = new.len();
         let mut pending = 0;
         let mut i = 0;
-        // Base and output position of the last long base copy: the alignment the parse
-        // returns to after changed bytes and short copies from elsewhere.
-        let mut anchor: Option<(usize, usize)> = None;
         // The search at the next position after the literals from the same position on, made
         // while looking ahead.
         let mut carried: Option<(usize, usize, Found)> = None;
         'outer: while i + 8 <= n {
-            let aligned = |i: usize| anchor.map(|(p, o)| p + (i - o));
             if i + 16 <= n {
                 for k in 1..=2 {
                     self.base_index.prefetch(new, i + k);
@@ -1631,11 +1590,11 @@ impl Parser<'_> {
             let found = match carried.take() {
                 Some((at, from, found)) if at == i && from == pending => found,
                 _ => {
-                    let cheap = self.scan_cheap(i, pending, aligned(i));
+                    let cheap = self.scan_cheap(i, pending);
                     if let Some(c) = cheap
                         && c.3 >= SCAN_EARLY
                     {
-                        i = self.scan_take(pending, i, c, &mut anchor);
+                        i = self.scan_take(pending, i, c);
                         pending = i;
                         continue;
                     }
@@ -1650,7 +1609,7 @@ impl Parser<'_> {
                         i += 1;
                         continue;
                     }
-                    self.scan_search(i, pending, aligned(i), cheap)
+                    self.scan_search(i, pending, cheap)
                 }
             };
             self.target_index.insert(new, i);
@@ -1664,9 +1623,9 @@ impl Parser<'_> {
                     if i + k + 8 > n {
                         break;
                     }
-                    let mut next = self.scan_cheap(i + k, pending, aligned(i + k));
+                    let mut next = self.scan_cheap(i + k, pending);
                     if k <= SCAN_LAZY_SEARCH {
-                        next = self.scan_search(i + k, pending, aligned(i + k), next);
+                        next = self.scan_search(i + k, pending, next);
                         if k == 1 {
                             carried = Some((i + 1, pending, next));
                         }
@@ -1678,7 +1637,7 @@ impl Parser<'_> {
                     }
                 }
             }
-            i = self.scan_take(pending, i, found, &mut anchor);
+            i = self.scan_take(pending, i, found);
             pending = i;
         }
         if n > pending {
