@@ -1,5 +1,5 @@
 use crate::codec::{
-    DIAGONAL, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, REPS, Src, State,
+    DIAGONAL, InlineModels, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, REPS, Src, State,
 };
 use crate::rc::Encoder;
 
@@ -655,9 +655,11 @@ const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 const UNMATCHED_SAMPLES: usize = 1024;
 const UNMATCHED_LEN: usize = 8;
 
-/// The mixed literal model prices the parse where at least this percentage of samples is
-/// unmatched.
-const MIX_PARSE_UNMATCHED: usize = 40;
+/// Binary segments where at least this percentage of samples is unmatched count as heavily
+/// changed: there the parse prices literals with the mixed model, and copy flags are in the
+/// contexts of binary bytes. Elsewhere either reshaped the parse at a loss (fewer copies to
+/// chain into approximate ones).
+const HEAVY_CHANGE_UNMATCHED: usize = 40;
 
 /// A repeat, diagonal or proportional candidate this long skips the index search.
 const REP_ENOUGH: usize = 16;
@@ -1541,11 +1543,8 @@ impl Parser<'_> {
                     offer(costs, links, len, head + price, link);
                 }
             } else {
-                let before = crate::codec::before_byte(crate::codec::lit_context(
-                    self.new,
-                    self.block_start + from,
-                ));
-                let head = head + self.model.src_price(origin_st, src, before);
+                let ctx = crate::codec::lit_pair(self.new, self.block_start + from);
+                let head = head + self.model.src_price(origin_st, src, ctx);
                 let (coder, min) = Model::len_coder(origin_st, src);
                 let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {
@@ -1655,9 +1654,9 @@ impl Parser<'_> {
                     if std::env::var_os("NDTRACE").is_some() {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
-                    let before = crate::codec::before_byte(self.prev(i));
+                    let ctx = self.prev(i);
                     self.model
-                        .encode_copy(&mut self.enc, &mut self.st, src, len, before);
+                        .encode_copy(&mut self.enc, &mut self.st, src, len, ctx);
                     self.ops.push((Some(src), len));
                 }
             }
@@ -2230,7 +2229,27 @@ impl<'a> Shared<'a> {
     /// literals cost more in the approximate copies chained from the parse than they save.
     fn parses_mixed(&self, cfg: Config, new: &[u8]) -> bool {
         cfg.mixes_literals(new)
-            && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", MIX_PARSE_UNMATCHED)
+            && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)
+    }
+
+    /// The models the parse of `new` prices and codes with.
+    fn parse_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
+        InlineModels {
+            mixed: self.parses_mixed(cfg, new),
+            ..self.inline_models(cfg, new)
+        }
+    }
+
+    /// The models inline codings of the segment `new` use: in heavily changed binary data,
+    /// copy flags in contexts of binary bytes (not at the fastest level, whose coding is
+    /// apart), and where the level allows, mixed literals in any binary data.
+    fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
+        let binary = !cfg.greedy && !looks_textual(new);
+        InlineModels {
+            mixed: binary && cfg.mixed_literals,
+            binary: binary
+                && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
+        }
     }
 
     /// Percentage of `UNMATCHED_SAMPLES` positions spread over `new` whose next
@@ -2299,11 +2318,9 @@ impl<'a> Shared<'a> {
         let base = self.base;
         let target_span = self.target_span(cfg, new.len());
         let mut model = Model::new();
-        let mixed = self.parses_mixed(cfg, new);
-        let enc = Encoder::new(inline_header(mixed, 16 + new.len() / 8));
-        if mixed {
-            model.mix_binary_literals();
-        }
+        let models = self.parse_models(cfg, new);
+        let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
+        model.set_up(models);
         if !cfg.greedy {
             model.seed_literals(base);
         }
@@ -2387,7 +2404,7 @@ impl<'a> Shared<'a> {
             stats::dump_ops(new, &ops, cursor);
         }
         // The greedy parser does not code as it goes.
-        let header = inline_header(self.parses_mixed(cfg, new), 0).len();
+        let header = inline_header(self.parse_models(cfg, new), 0).len();
         let inline = (!cfg.greedy).then(|| parser.enc.finish(header));
         (ops, cfg, inline)
     }
@@ -2448,17 +2465,21 @@ impl<'a> Shared<'a> {
         inline: Option<Vec<u8>>,
         try_approximate: bool,
     ) -> (Vec<u8>, Layout) {
-        let mixed = cfg.mixes_literals(new);
-        if !mixed {
-            return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, false);
+        let models = self.inline_models(cfg, new);
+        if !models.mixed {
+            return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
         }
+        let unmixed = InlineModels {
+            mixed: false,
+            ..models
+        };
         let (for_mixed, for_plain) = if self.parses_mixed(cfg, new) {
             (inline, None)
         } else {
             (None, inline)
         };
-        let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, true);
-        let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, false);
+        let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
+        let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
         if plain.0.len() <= first.0.len() {
             plain
         } else {
@@ -2466,7 +2487,7 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// [`Shared::code_ops`] with the mixed literal model for inline literals or without.
+    /// [`Shared::code_ops`] with the inline models `models`.
     #[allow(clippy::too_many_arguments)]
     fn code_ops_with(
         &self,
@@ -2476,22 +2497,22 @@ impl<'a> Shared<'a> {
         cfg: Config,
         inline: Option<Vec<u8>>,
         try_approximate: bool,
-        mixed: bool,
+        models: InlineModels,
     ) -> (Vec<u8>, Layout) {
         let base = self.base;
         let approximate = |best: (Vec<u8>, Layout), quick: bool| {
             if try_approximate {
-                approximate(base, new, ops, cursor, best, (quick, cfg.approx_search), mixed)
+                approximate(base, new, ops, cursor, best, (quick, cfg.approx_search), models)
             } else {
                 best
             }
         };
-        let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor, mixed));
-        // A mixed inline coding is a separated layout of inline mode.
-        let inline_layout = if mixed {
-            Layout::Separated
-        } else {
+        let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor, models));
+        // An inline coding with other models is a separated layout of inline mode.
+        let inline_layout = if models.plain() {
             Layout::Inline
+        } else {
+            Layout::Separated
         };
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.scan {
@@ -2859,13 +2880,15 @@ const EXTEND_STEPS: [(i8, i8, u8); 256] = {
     table
 };
 
-/// The start of an inline coding with `capacity` bytes reserved: nothing, or with the mixed
-/// literal model, the separated layout's header of mode [`LiteralMode::Inline`] (literal
-/// count 1 for "mixed").
-fn inline_header(mixed: bool, capacity: usize) -> Vec<u8> {
+/// The start of an inline coding with `capacity` bytes reserved: nothing for the plain
+/// models, else the separated layout's header of mode [`LiteralMode::Inline`] naming them.
+fn inline_header(models: InlineModels, capacity: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(capacity);
-    if mixed {
-        crate::write_varint(&mut out, (1 << crate::codec::MODE_BITS) | LiteralMode::Inline as u64);
+    if !models.plain() {
+        crate::write_varint(
+            &mut out,
+            (models.bits() << crate::codec::MODE_BITS) | LiteralMode::Inline as u64,
+        );
     }
     out
 }
@@ -2922,7 +2945,7 @@ fn approximate(
     cursor: usize,
     best: (Vec<u8>, Layout),
     (quick, search): (bool, bool),
-    mixed: bool,
+    models: InlineModels,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
     if quick && ops.len() < QUICK_MIN_OPS {
@@ -2979,7 +3002,7 @@ fn approximate(
     if machine && !search {
         return clearly_smaller(
             best,
-            machine_copies(base, new, &chained, cursor, close, mixed),
+            machine_copies(base, new, &chained, cursor, close, models),
             margin,
         );
     }
@@ -2989,7 +3012,7 @@ fn approximate(
     } else {
         LiteralMode::InlineApproximateAhead
     };
-    let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, mixed);
+    let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, models);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     if records_family
         && share < PURE_TEXT_SHARE
@@ -3006,7 +3029,7 @@ fn approximate(
         let machine = canonical_ops(&extend_forward(base, new, &machine), cursor);
         let limit = smallest.as_ref().map_or(close, Vec::len);
         if let Some(candidate) =
-            encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, mixed)
+            encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models)
         {
             smallest = Some(candidate);
         }
@@ -3032,7 +3055,7 @@ fn approximate(
             continue;
         }
         if let Some(candidate) =
-            encode_approximate(base, new, variant, cursor, *mode, smallest.len(), mixed)
+            encode_approximate(base, new, variant, cursor, *mode, smallest.len(), models)
         {
             smallest = candidate;
         }
@@ -3065,14 +3088,14 @@ fn machine_copies(
     chained: &[(Option<Src>, usize)],
     cursor: usize,
     limit: usize,
-    mixed: bool,
+    models: InlineModels,
 ) -> Option<Vec<u8>> {
     let mut smallest: Option<Vec<u8>> = None;
     for ops in [chained.to_vec(), extend_forward(base, new, chained)] {
         let limit = smallest.as_ref().map_or(limit, Vec::len);
         let mode = inline_flags(base, new, &ops);
         if let Some(coded) =
-            encode_approximate(base, new, &canonical_ops(&ops, cursor), cursor, mode, limit, mixed)
+            encode_approximate(base, new, &canonical_ops(&ops, cursor), cursor, mode, limit, models)
             && coded.len() < limit
         {
             smallest = Some(coded);
@@ -3167,7 +3190,7 @@ fn machine_approximate(
         };
     let coded = |ops: &[(Option<Src>, usize)], limit| {
         let mode = inline_flags(base, new, ops);
-        encode_approximate(base, new, &canonical_ops(ops, cursor), cursor, mode, limit, false)
+        encode_approximate(base, new, &canonical_ops(ops, cursor), cursor, mode, limit, InlineModels::PLAIN)
     };
     let best = coded(&first, usize::MAX)?;
     if both && second != first {
@@ -3257,7 +3280,7 @@ fn text_in_binary_coding(
             cursor,
             LiteralMode::ApproximateClusters,
             limit,
-            false,
+            InlineModels::PLAIN,
         )
     }) && coded.len() < limit
     {
@@ -3425,10 +3448,10 @@ fn encode_inline(
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    mixed: bool,
+    models: InlineModels,
 ) -> Vec<u8> {
-    let enc = Encoder::new(inline_header(mixed, 16 + new.len() / 8));
-    write_inline(base, new, ops, cursor, enc, None, usize::MAX, mixed).unwrap_or_default()
+    let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
+    write_inline(base, new, ops, cursor, enc, None, usize::MAX, models).unwrap_or_default()
 }
 
 /// The inline coding of `ops` after what `enc` holds, with approximate base copies if
@@ -3442,13 +3465,11 @@ fn write_inline(
     mut enc: Encoder,
     mut approx: Option<crate::approx::Approx>,
     limit: usize,
-    mixed: bool,
+    models: InlineModels,
 ) -> Option<Vec<u8>> {
     let start = enc.len();
     let mut model = Model::new();
-    if mixed {
-        model.mix_binary_literals();
-    }
+    model.set_up(models);
     model.seed_literals(base);
     let mut st = State::at(cursor);
     let mut i = 0;
@@ -3468,8 +3489,8 @@ fn write_inline(
             }
             Some(src) => {
                 let offset = st.base_offset(src);
-                let before = crate::codec::before_byte(crate::codec::lit_context(new, i));
-                model.encode_copy(&mut enc, &mut st, src, len, before);
+                let ctx = crate::codec::lit_pair(new, i);
+                model.encode_copy(&mut enc, &mut st, src, len, ctx);
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
@@ -3525,10 +3546,10 @@ fn encode_separated(
             LiteralMode::Diffs,
             cursor,
             usize::MAX,
-            false,
+            InlineModels::PLAIN,
         )
     } else {
-        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor, usize::MAX, false)
+        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor, usize::MAX, InlineModels::PLAIN)
     }
     .unwrap_or_default()
 }
@@ -3542,7 +3563,7 @@ fn encode_approximate(
     cursor: usize,
     mode: LiteralMode,
     limit: usize,
-    mixed: bool,
+    models: InlineModels,
 ) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut i = 0;
@@ -3552,7 +3573,7 @@ fn encode_approximate(
         }
         i += len;
     }
-    write_separated(base, new, ops, &bytes, mode, cursor, limit, mixed)
+    write_separated(base, new, ops, &bytes, mode, cursor, limit, models)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3564,19 +3585,20 @@ fn write_separated(
     mode: LiteralMode,
     cursor: usize,
     limit: usize,
-    mixed: bool,
+    models: InlineModels,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(16 + literals.len());
     crate::write_varint(
         &mut out,
-        ((literals.len() as u64 + u64::from(mixed && mode.inline())) << crate::codec::MODE_BITS)
+        ((literals.len() as u64 + if mode.inline() { models.bits() } else { 0 })
+            << crate::codec::MODE_BITS)
             | mode as u64,
     );
     crate::rans::encode(literals, &mut out);
     let start = out.len();
     let mut enc = Encoder::new(out);
     if mode.inline() {
-        return write_inline(base, new, ops, cursor, enc, mode.approximate(), limit, mixed);
+        return write_inline(base, new, ops, cursor, enc, mode.approximate(), limit, models);
     }
     let mut model = Model::new();
     let mut approx = mode.approximate();

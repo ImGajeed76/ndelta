@@ -49,6 +49,35 @@ const CLASSES: usize = 5;
 const STATES: usize = CLASSES * CLASSES;
 const FLAG_CLASSES: usize = 4;
 
+/// Classes of a byte in binary data, for the copy flag: zero, `FF`, below `10`, other ASCII,
+/// other high.
+const BINARY_CLASSES: usize = 5;
+
+/// [`BINARY_CLASSES`] of each byte value.
+const BINARY_CLASS: [u8; 256] = {
+    let mut classes = [4; 256];
+    let mut b = 0;
+    while b < 256 {
+        classes[b] = match b {
+            0 => 0,
+            0xff => 1,
+            1..=0x0f => 2,
+            0x10..=0x7f => 3,
+            _ => 4,
+        };
+        b += 1;
+    }
+    classes
+};
+
+/// The copy-flag context of binary data from a [`lit_pair`]: the classes of the two bytes
+/// before.
+#[inline]
+const fn binary_flag_class(ctx: u16) -> usize {
+    BINARY_CLASS[(ctx & 0xff) as usize] as usize * BINARY_CLASSES
+        + BINARY_CLASS[(ctx >> 8) as usize] as usize
+}
+
 /// Class of the byte before a position, for the copy flag: letters, digits, white space,
 /// other. Literal runs tend to end at word boundaries.
 const fn flag_class(before: u8) -> usize {
@@ -320,6 +349,10 @@ struct OpProbs {
     /// The copy flag after a letter; `is_copy_by` after the other byte classes.
     is_copy: [Prob; STATES],
     is_copy_by: [[Prob; STATES]; FLAG_CLASSES - 1],
+    /// The copy flag in binary data, by [`binary_flag_class`].
+    is_copy_binary: [[Prob; STATES]; BINARY_CLASSES * BINARY_CLASSES],
+    /// Whether the copy flag is in the context of binary data.
+    binary: bool,
     is_rep0: [Prob; STATES],
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
@@ -342,6 +375,8 @@ impl OpProbs {
         Self {
             is_copy: [0; STATES],
             is_copy_by: [[0; STATES]; FLAG_CLASSES - 1],
+            is_copy_binary: [[0; STATES]; BINARY_CLASSES * BINARY_CLASSES],
+            binary: false,
             is_rep0: [0; STATES],
             is_rep: [0; STATES],
             is_target: [0; STATES],
@@ -388,16 +423,24 @@ impl OpProbs {
         self.len_target_rep.visit(f);
     }
 
-    /// The copy flag in operation context `context` after byte `before`.
-    fn copy_flag(&mut self, context: usize, before: u8) -> &mut Prob {
-        match flag_class(before) {
+    /// The copy flag in operation context `context` after the bytes `ctx` ([`lit_pair`]).
+    #[inline]
+    fn copy_flag(&mut self, context: usize, ctx: u16) -> &mut Prob {
+        if self.binary {
+            return &mut self.is_copy_binary[binary_flag_class(ctx)][context];
+        }
+        match flag_class(before_byte(ctx)) {
             0 => &mut self.is_copy[context],
             c => &mut self.is_copy_by[c - 1][context],
         }
     }
 
-    fn copy_flag_ref(&self, context: usize, before: u8) -> &Prob {
-        match flag_class(before) {
+    #[inline]
+    fn copy_flag_ref(&self, context: usize, ctx: u16) -> &Prob {
+        if self.binary {
+            return &self.is_copy_binary[binary_flag_class(ctx)][context];
+        }
+        match flag_class(before_byte(ctx)) {
             0 => &self.is_copy[context],
             c => &self.is_copy_by[c - 1][context],
         }
@@ -409,6 +452,7 @@ impl OpProbs {
         TRAINED.get_or_init(|| {
             let mut probs = Self::cold();
             let mut i = 0;
+            // (The binary copy flags start from the trained flags after "other" bytes, below.)
             probs.visit(&mut |p| {
                 if let Some(&prior) = crate::priors::PRIORS.get(i)
                     && prior != 0
@@ -417,6 +461,7 @@ impl OpProbs {
                 }
                 i += 1;
             });
+            probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs
         })
     }
@@ -453,9 +498,12 @@ impl Model {
         }
     }
 
-    /// Codes literals with the second model of binary literals mixed in.
-    pub(crate) fn mix_binary_literals(&mut self) {
-        self.lit.mix_binary();
+    /// Uses the models `models` names.
+    pub(crate) fn set_up(&mut self, models: InlineModels) {
+        self.p.binary = models.binary;
+        if models.mixed {
+            self.lit.mix_binary();
+        }
     }
 
     /// Learns literal statistics from `base`. Must happen before the first literal is coded;
@@ -480,7 +528,7 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) {
-        enc.bit(self.p.copy_flag(st.ctx(), before_byte(ctx)), false);
+        enc.bit(self.p.copy_flag(st.ctx(), ctx), false);
         if self.lit.mixes() {
             self.lit
                 .encode_mixed(enc, before_byte(ctx), earlier_byte(ctx), byte, matched);
@@ -513,7 +561,7 @@ impl Model {
         } else {
             self.lit.price(before_byte(ctx), byte, matched)
         };
-        price(*self.p.copy_flag_ref(st.ctx(), before_byte(ctx)), false) + literal
+        price(*self.p.copy_flag_ref(st.ctx(), ctx), false) + literal
     }
 
     pub(crate) fn encode_copy(
@@ -522,9 +570,9 @@ impl Model {
         st: &mut State,
         copy: Src,
         len: usize,
-        before: u8,
+        ctx: u16,
     ) {
-        enc.bit(self.p.copy_flag(st.ctx(), before), true);
+        enc.bit(self.p.copy_flag(st.ctx(), ctx), true);
         self.encode_copy_body(enc, st, copy, len);
     }
 
@@ -654,10 +702,10 @@ impl Model {
     }
 
     /// Price of announcing a copy and its source, without the length.
-    pub(crate) fn src_price(&self, st: &State, copy: Src, before: u8) -> u32 {
+    pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16) -> u32 {
         let s = st.ctx();
         let last = st.last();
-        let mut total = price(*self.p.copy_flag_ref(s, before), true);
+        let mut total = price(*self.p.copy_flag_ref(s, ctx), true);
         match copy {
             Src::Rep(0) => {
                 total += price(self.p.is_rep0[s], true);
@@ -1016,32 +1064,36 @@ pub(crate) fn decode(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
-    decode_inline(base, stream, new_len, cursor, None, false)
+    decode_inline(base, stream, new_len, cursor, None, InlineModels::PLAIN)
 }
 
 /// Decodes inline-coded operations whose base copies are approximate if `approx` is given,
-/// with the second model of binary literals if `mixed`.
+/// with the models `models` says.
 fn decode_inline(
     base: &[u8],
     stream: &[u8],
     new_len: usize,
     cursor: usize,
     mut approx: Option<crate::approx::Approx>,
-    mixed: bool,
+    models: InlineModels,
 ) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
-    if mixed {
-        model.mix_binary_literals();
-    }
+    model.set_up(models);
     let mut st = State::at(cursor);
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
         }
         let before = out.last().copied().unwrap_or(0);
-        if dec.bit(model.p.copy_flag(st.ctx(), before)) {
+        // The byte two back only matters to binary contexts.
+        let ctx = if models.binary {
+            lit_pair(&out, out.len())
+        } else {
+            u16::from(before)
+        };
+        if dec.bit(model.p.copy_flag(st.ctx(), ctx)) {
             let at = out.len();
             let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
@@ -1061,6 +1113,42 @@ fn decode_inline(
         }
     }
     Ok(out)
+}
+
+/// Models of an inline-coded stream beyond the plain ones, named by the literal count of the
+/// separated layout's inline modes (bit 0 `mixed`, bit 1 `binary`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineModels {
+    /// Literals mix in the second model of binary literals ([`LitCoder::mix_binary`]).
+    pub(crate) mixed: bool,
+    /// Copy flags are in the contexts of binary data ([`binary_flag_class`]).
+    pub(crate) binary: bool,
+}
+
+impl InlineModels {
+    pub(crate) const PLAIN: Self = Self {
+        mixed: false,
+        binary: false,
+    };
+
+    pub(crate) const fn bits(self) -> u64 {
+        self.mixed as u64 | (self.binary as u64) << 1
+    }
+
+    const fn from_bits(bits: usize) -> Option<Self> {
+        if bits > 3 {
+            return None;
+        }
+        Some(Self {
+            mixed: bits & 1 == 1,
+            binary: bits & 2 == 2,
+        })
+    }
+
+    /// Whether these are only the plain models.
+    pub(crate) const fn plain(self) -> bool {
+        !self.mixed && !self.binary
+    }
 }
 
 /// How the separated layout stores its literals and copies.
@@ -1140,20 +1228,15 @@ pub(crate) fn decode_separated(
         return Err(Error::Corrupt);
     }
     if mode.inline() {
-        // Inline modes code no separate literals; their count says whether the literals mix
-        // in the second model of binary literals.
-        let mixed = match count {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::Corrupt),
-        };
+        // Inline modes code no separate literals; their count says which models they use.
+        let models = InlineModels::from_bits(count).ok_or(Error::Corrupt)?;
         return decode_inline(
             base,
             &data[used..],
             new_len,
             cursor,
             mode.approximate(),
-            mixed,
+            models,
         );
     }
     let mut pos = used;

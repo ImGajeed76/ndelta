@@ -78,7 +78,8 @@ carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1
 operation probabilities start from trained priors (`priors.rs`).
 
 Per position: a copy flag in a context of the last two operation classes and the class of
-the byte before (letter or `_`, digit, space/tab/newline, other). Literals use an order-1
+the byte before (letter or `_`, digit, space/tab/newline, other). (Inline modes of the separated layout may
+use other models; see there.) Literals use an order-1
 bit tree whose first visit to each node is seeded from a sample of the base (byte
 frequencies over four spread 1 KiB chunks as 128 observations, what followed the byte
 before in the first 1 KiB of them) and a trained order-1 prior (`lit_prior.bin`) as 256
@@ -170,9 +171,15 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count must be 0 or 1. With 1, literals are
-coded with the **mixed binary literal model** (levels 5+ use it for binary segments where it
-is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 3):
+
+- bit 1, **binary copy-flag contexts**: the copy flag's byte class (above) is replaced by the
+  pair of classes of the byte before and the byte two before (0 before the start), each one
+  of 0; `FF`; `01`–`0F`; `10`–`7F`; `80`–`FE` (25 classes × 25 operation contexts). These
+  flags start from the trained flags after "other" bytes. Encoders use it in heavily changed
+  binary segments.
+- bit 0, the **mixed binary literal model** (levels 5+ use it for binary segments where it
+  is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
 (12-bit, as above): `p1` from the order-1 tree, and `p2` from a second tree of the same shape
 (plain and matched cells, the same node indices) in the context of the byte two before and the
 class of the byte before (0; `FF`; `01`–`0F`; `10`–`7F`; `80`–`FE`), 1280 contexts. A
