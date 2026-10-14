@@ -96,8 +96,10 @@ const MODE_CODED: u64 = 0b0;
 const MODE_SPLICE: u64 = 0b01;
 const MODE_INSERT_OR_REMOVE: u64 = 0b11;
 
-/// Inserted bytes up to this length are always sent as a splice without trying the coder.
-const SPLICE_ALWAYS: usize = 2;
+/// Inserted bytes up to this length are always sent as a splice without trying the coder: on
+/// the text sample and deltabench text pairs the coder never beat the splice there.
+const SPLICE_ALWAYS: usize = 8;
+
 /// A coded delta this much larger than the changed region falls back to a plain splice.
 const STORED_MARGIN: usize = 16;
 /// Above this length a splice is not even considered.
