@@ -123,6 +123,9 @@ const LAYOUT_FAST: u64 = 3;
 /// layout, which suits files that mix code, data and text.
 const MIN_SEGMENT_LOG: u32 = 21;
 
+/// The same for binary data, whose parse is slower and gains from more threads.
+const MIN_BINARY_SEGMENT_LOG: u32 = 20;
+
 fn size_diff(base: &[u8], new: &[u8]) -> u64 {
     size_diff_of(base.len() as u64, new.len() as u64)
 }
@@ -364,7 +367,11 @@ fn code(
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
         .ilog2()
-        .max(MIN_SEGMENT_LOG);
+        .max(if encode::looks_textual(new) {
+            MIN_SEGMENT_LOG
+        } else {
+            MIN_BINARY_SEGMENT_LOG
+        });
     let segment = 1usize << segment_log;
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     if threads > 1 && new.len() >= 2 * segment {

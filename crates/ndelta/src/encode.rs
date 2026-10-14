@@ -1524,7 +1524,7 @@ fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops 
 /// Whether `data` looks like text, ignoring zero bytes (archive headers are mostly
 /// padding): at least `TEXT_SHARE`% of the other bytes, sampled across the data, are
 /// printable ASCII or line breaks.
-fn looks_textual(data: &[u8]) -> bool {
+pub(crate) fn looks_textual(data: &[u8]) -> bool {
     let chunks = data.chunks(TEXT_SAMPLE_CHUNK);
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
     let (mut printable, mut other) = (0usize, 0usize);
