@@ -6,6 +6,7 @@ fn main() {
     let mut total = [0u64; 32];
     let mut bytes = 0;
     let mut approx = [(0.0, 0); 4];
+    ndelta::approx_stats::enable();
     for path in std::env::args().skip(1) {
         let base = std::fs::read(format!("{path}.base")).unwrap();
         let new = std::fs::read(format!("{path}.new")).unwrap();

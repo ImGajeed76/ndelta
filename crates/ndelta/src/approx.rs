@@ -273,18 +273,16 @@ impl Approx {
             let diff = new[k].wrapping_sub(source[k]);
             let c = self.context(base, src + k, at + k);
             #[cfg(feature = "research")]
-            stats::add(
-                usize::from(diff != 0),
-                crate::rc::fine_cost(self.changed[c], diff != 0),
-            );
+            stats::add(usize::from(diff != 0), || {
+                crate::rc::fine_cost(self.changed[c], diff != 0)
+            });
             enc.fine_bit(&mut self.changed[c], diff != 0);
             if diff != 0 && !self.prev_changed {
                 let hit = self
                     .find_word(base, src, at, new, k)
                     .filter(|&hit| self.hit_pays(base, src, at, new, k, hit));
                 #[cfg(feature = "research")]
-                stats::add(
-                    3,
+                stats::add(3, || {
                     crate::rc::fine_cost(self.word_hit[usize::from(self.last_hit)], hit.is_some())
                         + hit.map_or(0.0, |(a, i, r)| {
                             tree_cost(&self.word_align, a, 2)
@@ -293,8 +291,8 @@ impl Approx {
                                     r,
                                 )
                                 + tree_cost(&self.word_index[usize::from(r)], i, WORD_BITS)
-                        }),
-                );
+                        })
+                });
                 enc.fine_bit(
                     &mut self.word_hit[usize::from(self.last_hit)],
                     hit.is_some(),
@@ -324,7 +322,7 @@ impl Approx {
                 for i in (0..8).rev() {
                     let bit = (diff >> i) & 1;
                     #[cfg(feature = "research")]
-                    stats::add(2, crate::rc::fine_cost(tree[node], bit != 0));
+                    stats::add(2, || crate::rc::fine_cost(tree[node], bit != 0));
                     enc.fine_bit(&mut tree[node], bit != 0);
                     node = (node << 1) | usize::from(bit);
                 }
@@ -571,7 +569,7 @@ impl Approx {
         for k in k..end {
             let c = context(k);
             #[cfg(feature = "research")]
-            stats::add(0, crate::rc::fine_cost(self.changed[c], false));
+            stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
             enc.fine_bit(&mut self.changed[c], false);
         }
     }
@@ -891,9 +889,20 @@ pub mod stats {
         static COUNTS: RefCell<[u64; 4]> = const { RefCell::new([0; 4]) };
     }
 
-    pub(crate) fn add(kind: usize, bits: f64) {
-        BITS.with(|b| b.borrow_mut()[kind] += bits);
-        COUNTS.with(|c| c.borrow_mut()[kind] += 1);
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Starts counting; until then counting costs nothing.
+    pub fn enable() {
+        ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn add(kind: usize, bits: impl FnOnce() -> f64) {
+        if ON.load(std::sync::atomic::Ordering::Relaxed) {
+            let bits = bits();
+            BITS.with(|b| b.borrow_mut()[kind] += bits);
+            COUNTS.with(|c| c.borrow_mut()[kind] += 1);
+        }
     }
 
     /// Bytes and events per kind since the last call: unchanged flags, changed flags,
