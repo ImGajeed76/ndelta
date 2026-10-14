@@ -387,7 +387,7 @@ fn code(
     let min_log = if textual {
         MIN_SEGMENT_LOG
     } else {
-        MIN_BINARY_SEGMENT_LOG
+        shared.min_binary_segment_log(MIN_BINARY_SEGMENT_LOG)
     };
     let segment_log = (new.len() / (2 * threads).max(1))
         .max(1)

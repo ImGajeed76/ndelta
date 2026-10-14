@@ -339,6 +339,15 @@ impl<const LEN: usize> Index<LEN> {
         });
     }
 
+    /// Starts loading the bucket of `pos` into the cache.
+    #[inline]
+    fn prefetch(&self, data: &[u8], pos: usize) {
+        prefetch(
+            &self.slots,
+            slot_hash::<LEN>(data, pos, self.bits) * self.ways,
+        );
+    }
+
     #[inline]
     fn bucket(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
         self.bucket_at(slot_hash::<LEN>(data, pos, self.bits))
@@ -509,6 +518,8 @@ pub(crate) struct Config {
     /// The base index has `1 << index_shrink` times fewer buckets than indexed positions
     /// would suggest: smaller tables stay in cache while filling.
     index_shrink: u32,
+    /// Whether binary data is parsed by [`Parser::scan`] and coded by [`scan_coding`].
+    scan: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -592,8 +603,10 @@ impl Config {
                 long_target: false,
                 older_targets: false,
                 index_shrink: 0,
+                scan: true,
             },
             2 => Self {
+                scan: false,
                 far_stride: 8,
                 greedy: false,
                 fast: true,
@@ -635,6 +648,7 @@ impl Config {
                 long_target: true,
                 older_targets: true,
                 index_shrink: 1,
+                scan: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -682,9 +696,43 @@ impl Config {
         c.index_shrink = u32::try_from(t("SHRINK", c.index_shrink as usize)).unwrap_or(0);
         c.long = t("LONG", usize::from(c.long)) == 1;
         c.long_target = t("LONG_TARGET", usize::from(c.long_target)) == 1;
+        c.scan = t("SCAN", usize::from(c.scan)) == 1;
         c
     }
+
+    /// Segments of binary data cover at least `1 << log` bytes: at the fastest level, a
+    /// quarter of the usual, which balances the threads better and lets each segment choose
+    /// its coding.
+    const fn min_binary_segment_log(self, log: u32) -> u32 {
+        if self.scan {
+            log - SCAN_SEGMENT_SHRINK
+        } else {
+            log
+        }
+    }
 }
+
+/// Binary segments at the fastest level are this many powers of two smaller.
+const SCAN_SEGMENT_SHRINK: u32 = 2;
+
+/// A match on a cheap candidate this long is taken by [`Parser::scan`] without a search.
+const SCAN_EARLY: usize = 16;
+
+/// Positions [`Parser::scan`] looks ahead before taking a match, and of those how many with
+/// a search.
+const SCAN_LAZY: usize = 2;
+const SCAN_LAZY_SEARCH: usize = 1;
+
+/// Bytes after a position where the diagonal resuming makes [`Parser::scan`] take the
+/// position as a literal without a search: a changed field.
+const SCAN_RESUME: usize = 4;
+
+/// Positions at each end of a copy [`Parser::scan`] adds to the target index.
+const SCAN_TARGET_EDGE: usize = 4;
+
+/// A copy [`Parser::scan`] found: score, source, bytes taken back from the literals and
+/// length including them.
+type Found = Option<(i64, Src, usize, usize)>;
 
 const WINDOW: usize = 1 << 12;
 /// Literals [`Parser::diagonal_detour`] may spend to get back on the diagonal.
@@ -1417,7 +1465,232 @@ impl Parser<'_> {
         }
     }
 
+    /// Scores a copy from `raw` of `len` bytes, `back` of them before position `i`, for
+    /// [`Parser::scan`] after `run` literals, and keeps it in `best` if it scores higher.
+    #[inline(always)]
+    fn scan_consider(
+        &self,
+        best: &mut Found,
+        (run, aligned): (usize, Option<usize>),
+        raw: Src,
+        back: usize,
+        len: usize,
+    ) {
+        let st = &self.st;
+        let src = match raw {
+            Src::Base(offset) => match st.reps.iter().position(|&r| r == offset) {
+                Some(k) => Src::Rep(k),
+                None if run > back && offset + back == st.diagonal_start() + run => {
+                    Src::Rep(DIAGONAL)
+                }
+                None => raw,
+            },
+            Src::Target(_) | Src::Rep(_) => raw,
+        };
+        if len < st.min_len(src) {
+            return;
+        }
+        let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
+        let bits = Self::source_bits(st, src);
+        // Leaving the anchored alignment for a far source costs coming back too.
+        let leave = match (src, aligned) {
+            (Src::Base(p), Some(a)) if p.abs_diff(a) > ANCHOR_NEAR => bits,
+            _ => 0,
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let score = 8 * len as i64 - bits - len_bits - leave;
+        if score > 8 && best.is_none_or(|b| score > b.0) {
+            *best = Some((score, raw, back, len));
+        }
+    }
+
+    /// The best copy [`Parser::scan`] finds at `i` without a search, after the literals from
+    /// `pending` on: along the last copy's diagonal, the anchored alignment `aligned`, or at
+    /// the last target distance.
+    fn scan_cheap(&self, i: usize, pending: usize, aligned: Option<usize>) -> Found {
+        let (base, new) = (self.base, self.new);
+        let run = i - pending;
+        let here = read_u64(new, i);
+        let diag = self.st.diagonal_start() + run;
+        let mut best = None;
+        if diag < base.len() {
+            let len = word_match(base, diag, new, i, here, new.len() - i);
+            self.scan_consider(&mut best, (run, aligned), Src::Base(diag), 0, len);
+        }
+        if let Some(a) = aligned
+            && a != diag
+            && a < base.len()
+        {
+            let len = word_match(base, a, new, i, here, new.len() - i);
+            self.scan_consider(&mut best, (run, aligned), Src::Base(a), 0, len);
+        }
+        let dist = self.st.target_dist();
+        if dist != 0 && dist <= i {
+            let len = word_match(new, i - dist, new, i, here, new.len() - i);
+            self.scan_consider(&mut best, (run, aligned), Src::Target(dist), 0, len);
+        }
+        best
+    }
+
+    /// `best` or a better copy from the indexes at `i`, each match grown back into the
+    /// literals from `pending` on.
+    fn scan_search(&self, i: usize, pending: usize, aligned: Option<usize>, best: Found) -> Found {
+        let (base, new) = (self.base, self.new);
+        let run = i - pending;
+        let here = read_u64(new, i);
+        let mut best = best;
+        for p in self.target_index.bucket(new, i) {
+            if p < i {
+                let len = word_match(new, p, new, i, here, new.len() - i);
+                if len >= MIN_TARGET_COPY {
+                    let k = run.min(p);
+                    let back = common_suffix(&new[p - k..p], &new[i - k..i]);
+                    self.scan_consider(
+                        &mut best,
+                        (run, aligned),
+                        Src::Target(i - p),
+                        back,
+                        len + back,
+                    );
+                }
+            }
+        }
+        for p in self.base_index.bucket(new, i) {
+            let len = word_match(base, p, new, i, here, new.len() - i);
+            if len >= BASE_HASH_LEN {
+                let k = run.min(p);
+                let back = common_suffix(&base[p - k..p], &new[i - k..i]);
+                self.scan_consider(
+                    &mut best,
+                    (run, aligned),
+                    Src::Base(p - back),
+                    back,
+                    len + back,
+                );
+            }
+        }
+        best
+    }
+
+    /// Takes the copy `found` at `i` after the literals from `pending` on; returns where the
+    /// parse goes on.
+    fn scan_take(
+        &mut self,
+        pending: usize,
+        i: usize,
+        (_, src, back, len): (i64, Src, usize, usize),
+        anchor: &mut Option<usize>,
+    ) -> usize {
+        let new = self.new;
+        let from = i - back;
+        if len >= ANCHOR_LEN
+            && let Src::Base(p) = src
+        {
+            *anchor = Some(from + new.len() - p);
+        }
+        if from > pending {
+            self.ops.push((None, from - pending));
+            self.st.push_literals(from - pending);
+        }
+        let src = self.st.canonical(src);
+        self.st.apply(src, len);
+        self.ops.push((Some(src), len));
+        let edge = SCAN_TARGET_EDGE;
+        let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
+        for p in (from + 1..from + len).take(edge).chain(tail..from + len) {
+            self.target_index.insert(new, p);
+        }
+        from + len
+    }
+
+    /// The fastest parse, for binary data. At each position it tries the diagonal of the last
+    /// copy, the anchored alignment and the last target distance; a long match there is taken
+    /// at once. Where none matches but the diagonal resumes within a few bytes (a changed
+    /// field), the byte is a literal. Otherwise one look into each index finds the
+    /// best-scoring match, taken unless the next positions offer a clearly better one.
+    /// Unmatched stretches are crossed in growing steps.
+    fn scan(&mut self) {
+        let new = self.new;
+        let n = new.len();
+        let mut pending = 0;
+        let mut i = 0;
+        // Output minus base position of the last long base copy: the alignment the parse
+        // returns to after changed bytes and short copies from elsewhere.
+        let mut anchor: Option<usize> = None;
+        // The search at the next position, made while looking ahead.
+        let mut carried: Option<(usize, Found)> = None;
+        'outer: while i + 8 <= n {
+            let aligned = |i: usize| anchor.and_then(|a| (i + a).checked_sub(n));
+            if i + 16 <= n {
+                for k in 1..=2 {
+                    self.base_index.prefetch(new, i + k);
+                    self.target_index.prefetch(new, i + k);
+                }
+            }
+            let found = match carried.take() {
+                Some((at, found)) if at == i => found,
+                _ => {
+                    let cheap = self.scan_cheap(i, pending, aligned(i));
+                    if let Some(c) = cheap
+                        && c.3 >= SCAN_EARLY
+                    {
+                        i = self.scan_take(pending, i, c, &mut anchor);
+                        pending = i;
+                        continue;
+                    }
+                    let diag = self.st.diagonal_start() + (i - pending);
+                    if cheap.is_none()
+                        && (1..=SCAN_RESUME).any(|k| {
+                            i + k + 8 <= n
+                                && diag + k + 8 <= self.base.len()
+                                && read_u64(self.base, diag + k) == read_u64(new, i + k)
+                        })
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    self.scan_search(i, pending, aligned(i), cheap)
+                }
+            };
+            self.target_index.insert(new, i);
+            let Some(found) = found else {
+                let run = i - pending;
+                i += 1 + (run.saturating_sub(self.cfg.skip_after) >> SKIP_SHIFT);
+                continue;
+            };
+            if found.3 < self.cfg.nice {
+                for k in 1..=SCAN_LAZY {
+                    if i + k + 8 > n {
+                        break;
+                    }
+                    let mut next = self.scan_cheap(i + k, pending, aligned(i + k));
+                    if k <= SCAN_LAZY_SEARCH {
+                        next = self.scan_search(i + k, pending, aligned(i + k), next);
+                        if k == 1 {
+                            carried = Some((i + 1, next));
+                        }
+                    }
+                    #[allow(clippy::cast_possible_wrap)]
+                    if next.is_some_and(|(s, ..)| s > found.0 + LAZY_MARGIN * k as i64) {
+                        i += 1;
+                        continue 'outer;
+                    }
+                }
+            }
+            i = self.scan_take(pending, i, found, &mut anchor);
+            pending = i;
+        }
+        if n > pending {
+            self.ops.push((None, n - pending));
+            self.st.push_literals(n - pending);
+        }
+    }
+
     fn run(&mut self) {
+        if self.cfg.scan {
+            self.scan();
+            return;
+        }
         if self.cfg.greedy {
             self.greedy();
             return;
@@ -1537,6 +1810,11 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// The smallest segment size of binary data, from the usual `1 << log`.
+    pub(crate) const fn min_binary_segment_log(&self, log: u32) -> u32 {
+        self.cfg.min_binary_segment_log(log)
+    }
+
     /// A base position to start the cursor at for the segment `window`, which begins at
     /// `start` in the new data: where its first bytes occur in the base, or the proportional
     /// position.
@@ -1587,7 +1865,12 @@ impl<'a> Shared<'a> {
             enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
             base_index: &self.base_index,
             long_index: self.long_index.as_ref(),
-            target_index: TargetIndex::new(target_span, cfg.target_ways, new.len()),
+            // Machine code repeats few strings at many places: one way finds as much.
+            target_index: TargetIndex::new(
+                target_span,
+                if cfg.scan { 1 } else { cfg.target_ways },
+                new.len(),
+            ),
             long_target: cfg
                 .long_target
                 .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len())),
@@ -1627,6 +1910,7 @@ impl<'a> Shared<'a> {
             // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
             cfg.long_target = false;
         }
+        cfg.scan = cfg.scan && !looks_textual(new);
         cfg
     }
 
@@ -1715,6 +1999,9 @@ impl<'a> Shared<'a> {
         };
         let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor));
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+        if cfg.scan {
+            return scan_coding(base, new, ops, cursor, literals, cfg.fast_slack);
+        }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
@@ -2155,6 +2442,112 @@ fn difference_literals(
         .map(|op| op.1)
         .sum();
     Some(encode_separated(base, new, &merged, literals, cursor))
+}
+
+/// The coding of the fastest level's binary parse: the fast layout, or approximate copies
+/// chained along diagonals (inline literals, flags that look ahead) if they are smaller by the
+/// slack that pays for their slower decoding. How much chaining shrinks the operations
+/// predicts the outcome, so only unclear cases are coded both ways.
+fn scan_coding(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    literals: usize,
+    fast_slack: usize,
+) -> (Vec<u8>, Layout) {
+    let chained = (ops.len() >= QUICK_MIN_OPS)
+        .then(|| {
+            merge_diagonals(
+                base,
+                new,
+                &absolute_ops(ops, cursor),
+                true,
+                MIN_JOINS,
+                MERGE_RECENT,
+                MERGE_SIMILAR,
+            )
+        })
+        .flatten();
+    let share = chained.as_ref().map_or(100, |c| c.len() * 100 / ops.len());
+    let fast = || (crate::fast::encode(new, ops, cursor), Layout::Fast);
+    let Some(chained) = chained.filter(|_| share < FAST_ONLY_SHARE) else {
+        return fast();
+    };
+    // Extending copies along their diagonals pays where it turns literals into few changed
+    // bytes; where it overrides exact copies with a worse diagonal, it costs.
+    let extended = extend_forward(base, new, &chained);
+    let (before, after) = (
+        mismatches(base, new, &chained),
+        mismatches(base, new, &extended),
+    );
+    let chained = if after.0.saturating_sub(before.0) * EXTEND_CHANGED
+        < before.1.saturating_sub(after.1) * EXTEND_LITERALS
+    {
+        extended
+    } else {
+        chained
+    };
+    let chained = canonical_ops(&chained, cursor);
+    let approximate = |limit| {
+        encode_approximate(
+            base,
+            new,
+            &chained,
+            cursor,
+            LiteralMode::InlineApproximateAhead,
+            limit,
+        )
+    };
+    if share < APPROXIMATE_ONLY_SHARE
+        && let Some(coded) = approximate(usize::MAX)
+    {
+        return (coded, Layout::Separated);
+    }
+    let (fast, _) = fast();
+    // With few literals, the margin of the other levels' quick check.
+    let slack = if literals * (1 << 20) < SEPARATE_ONLY_LITERALS * new.len() {
+        100 / QUICK_APPROXIMATE_MARGIN
+    } else {
+        fast_slack
+    };
+    match approximate(fast.len() * 100 / (100 + slack)) {
+        Some(coded) if coded.len() * (100 + slack) < fast.len() * 100 => (coded, Layout::Separated),
+        _ => (fast, Layout::Fast),
+    }
+}
+
+/// Chaining that leaves at least this percentage of the operations keeps the fast layout;
+/// below `APPROXIMATE_ONLY_SHARE` it takes approximate copies without trying the fast layout.
+const FAST_ONLY_SHARE: usize = 75;
+const APPROXIMATE_ONLY_SHARE: usize = 45;
+
+/// The extension is taken if the bytes it newly changes, times `EXTEND_CHANGED`, are fewer
+/// than the literals it removes, times `EXTEND_LITERALS`.
+const EXTEND_CHANGED: usize = 2;
+const EXTEND_LITERALS: usize = 5;
+
+/// Bytes of absolute operations' base copies that differ from the base, and literals.
+fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, usize) {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let (mut changed, mut literals, mut o) = (0, 0, 0);
+    for &(src, len) in ops {
+        match src {
+            None => literals += len,
+            Some(Src::Base(offset)) => {
+                let (wa, ra) = base[offset..offset + len].as_chunks::<8>();
+                let (wb, rb) = new[o..o + len].as_chunks::<8>();
+                for (x, y) in wa.iter().zip(wb) {
+                    let d = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+                    changed += ((((d & LOW) + LOW) | d) & !LOW).count_ones() as usize;
+                }
+                changed += ra.iter().zip(rb).filter(|(x, y)| x != y).count();
+            }
+            Some(_) => {}
+        }
+        o += len;
+    }
+    (changed, literals)
 }
 
 /// The approximate candidates tried after the first (`first`, from `chained`): the
