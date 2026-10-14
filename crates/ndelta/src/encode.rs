@@ -3072,7 +3072,8 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
 /// threshold), plus on machine code the variants [`machine_copies`] picks from. Only the
 /// levels that `search` every variant try the extended records, which never won over the
 /// others on the text sets, and the inline variants of machine code; the fastest level
-/// (`quick`) also leaves out the look-ahead and forward-extended variants on archives.
+/// (`quick`) also leaves out the look-ahead and forward-extended variants on archives, and
+/// the look-ahead one on text segments of `QUICK_AHEAD_MAX` bytes or more.
 #[allow(clippy::too_many_arguments)]
 fn later_variants(
     base: &[u8],
@@ -3088,7 +3089,10 @@ fn later_variants(
     // The look-ahead flags and forward extension pay off on plain text and tables, hardly
     // on archives (zero padding).
     let archive = quick && similar == TEXT_MERGE_SIMILAR && padded(new);
-    if !archive {
+    // On large text at the fastest level the look-ahead flags took up to four times as long
+    // as the clusters, and never ended up the smallest on the text sets.
+    let large = quick && similar == TEXT_MERGE_SIMILAR && new.len() >= QUICK_AHEAD_MAX;
+    if !archive && !large {
         variants.push((first.to_vec(), LiteralMode::ApproximateAhead));
     }
     if similar != TEXT_MERGE_SIMILAR {
@@ -3130,6 +3134,10 @@ fn later_variants(
     ));
     variants
 }
+
+/// Text segments from this size on skip the look-ahead approximate variant at the fastest
+/// level.
+const QUICK_AHEAD_MAX: usize = 1 << 20;
 
 /// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`, or
 /// `1/QUICK_APPROXIMATE_MARGIN` at the fastest level.
