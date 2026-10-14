@@ -59,6 +59,10 @@ fn main() {
             println!("{t:>12?} new {n:>8} delta {d:>7} {name}");
         }
     }
+    if let Ok(path) = std::env::var("PERFILE") {
+        let sizes: Vec<String> = deltas.iter().map(|d| d.len().to_string()).collect();
+        std::fs::write(path, sizes.join("\n") + "\n").unwrap();
+    }
     let bytes: usize = pairs.iter().map(|p| p.1.len()).sum();
     println!(
         "delta {total} enc {enc:?} ({:.0} MB/s) dec {dec:?} ({:.0} MB/s)",
