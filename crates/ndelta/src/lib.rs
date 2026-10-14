@@ -113,6 +113,9 @@ const LAZY_INDEX_MIN_BASE: usize = 64 << 10;
 /// at most these few bytes.
 const LAZY_INDEX_ACCEPT: usize = 64;
 
+/// Edits inserting more than this rarely code that small, so they skip the near index.
+const LAZY_INDEX_MAX_INSERTED: usize = 1024;
+
 /// Layouts of a coded delta.
 const LAYOUT_INLINE: u64 = 0;
 const LAYOUT_SEPARATED: u64 = 1;
@@ -315,11 +318,15 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     }
     let threads = options.thread_count();
     let cfg = options.config().for_changed(inserted);
-    // Most edits need only the base around them: try that first, and index all of the
+    // Small edits mostly need only the base around them: try that first, and index all of the
     // base only when the result is big enough for distant matches to matter.
     let changed = base.len().saturating_sub(prefix + suffix);
-    if base.len() >= LAZY_INDEX_MIN_BASE && changed * 8 <= base.len() {
-        let near = encode::Shared::build(
+    let mut near = None;
+    if base.len() >= LAZY_INDEX_MIN_BASE
+        && changed * 8 <= base.len()
+        && inserted <= LAZY_INDEX_MAX_INSERTED
+    {
+        let index = encode::Shared::build(
             base,
             Some(new),
             Some((prefix, suffix)),
@@ -330,7 +337,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         let coded = code(
             base,
             new,
-            &near,
+            &index,
             threads,
             simple.as_deref(),
             (prefix, suffix),
@@ -338,6 +345,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         if coded.len() <= LAZY_INDEX_ACCEPT {
             return coded;
         }
+        near = Some(coded);
     }
     let shared = encode::Shared::build(
         base,
@@ -347,14 +355,19 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         cfg,
         threads,
     );
-    code(
+    let coded = code(
         base,
         new,
         &shared,
         threads,
         simple.as_deref(),
         (prefix, suffix),
-    )
+    );
+    // Distant candidates can also mislead the parse: keep whichever came out smaller.
+    match near {
+        Some(near) if near.len() < coded.len() => near,
+        _ => coded,
+    }
 }
 
 /// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
