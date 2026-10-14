@@ -119,9 +119,9 @@ const LAYOUT_SEGMENTED: u64 = 2;
 const LAYOUT_FAST: u64 = 3;
 
 /// Segments of a large delta cover at least `1 << MIN_SEGMENT_LOG` bytes of new data each:
-/// small enough to keep all threads busy from 16 MiB up, and each segment picks its own
+/// small enough to keep all threads busy from 4 MiB up, and each segment picks its own
 /// layout, which suits files that mix code, data and text.
-const MIN_SEGMENT_LOG: u32 = 23;
+const MIN_SEGMENT_LOG: u32 = 21;
 
 fn size_diff(base: &[u8], new: &[u8]) -> u64 {
     size_diff_of(base.len() as u64, new.len() as u64)
