@@ -166,30 +166,24 @@ impl<const LEN: usize> Index<LEN> {
         threads: usize,
     ) {
         let parts = threads.next_power_of_two().min(1 << self.bits);
+        let (ways, bits) = (self.ways, self.bits);
+        let hashed = move |pos: usize| {
+            (pos + LEN <= data.len() && pos < MAX_INDEXED)
+                .then(|| (slot_hash::<LEN>(data, pos, bits), pos))
+        };
         if parts <= 1 {
-            for pos in positions {
-                self.insert(data, pos);
-            }
+            fill_slots(&mut self.slots, ways, positions.filter_map(hashed));
             return;
         }
-        let shift = self.bits - parts.ilog2();
-        let ways = self.ways;
-        let bits = self.bits;
+        let shift = bits - parts.ilog2();
         std::thread::scope(|scope| {
             for (part, slots) in self.slots.chunks_mut(ways << shift).enumerate() {
-                let positions = positions.clone();
-                scope.spawn(move || {
-                    for pos in positions {
-                        if pos + LEN > data.len() || pos >= MAX_INDEXED {
-                            continue;
-                        }
-                        let h = slot_hash::<LEN>(data, pos, bits);
-                        if h >> shift == part {
-                            let local = h - (part << shift);
-                            push_front(&mut slots[local * ways..(local + 1) * ways], pos);
-                        }
-                    }
-                });
+                let mine = positions
+                    .clone()
+                    .filter_map(hashed)
+                    .filter(move |&(h, _)| h >> shift == part)
+                    .map(move |(h, pos)| (h - (part << shift), pos));
+                scope.spawn(move || fill_slots(slots, ways, mine));
             }
         });
     }
@@ -201,6 +195,56 @@ impl<const LEN: usize> Index<LEN> {
             .iter()
             .map_while(|&slot| (slot as usize).checked_sub(1))
     }
+}
+
+/// Insertions [`fill_slots`] looks ahead: about the latency of a memory access.
+const FILL_AHEAD: usize = 64;
+
+/// Tables smaller than this many slots (1 MiB) stay in cache and are filled directly.
+const PREFETCH_MIN_SLOTS: usize = 1 << 18;
+
+/// Puts each position first in its bucket (`(bucket, position)` pairs, in order), asking for
+/// every bucket `FILL_AHEAD` insertions before writing it: index tables are mostly larger than
+/// the cache, and waiting for one bucket at a time made filling them memory-bound.
+fn fill_slots(slots: &mut [u32], ways: usize, hashed: impl Iterator<Item = (usize, usize)>) {
+    if slots.len() < PREFETCH_MIN_SLOTS {
+        for (h, pos) in hashed {
+            push_front(&mut slots[h * ways..(h + 1) * ways], pos);
+        }
+        return;
+    }
+    let mut ring = [(0, 0); FILL_AHEAD];
+    let mut n = 0;
+    for (h, pos) in hashed {
+        prefetch(slots, h * ways);
+        let (old_h, old_pos) = std::mem::replace(&mut ring[n % FILL_AHEAD], (h, pos));
+        if n >= FILL_AHEAD {
+            push_front(&mut slots[old_h * ways..(old_h + 1) * ways], old_pos);
+        }
+        n += 1;
+    }
+    for k in n.saturating_sub(FILL_AHEAD)..n {
+        let (h, pos) = ring[k % FILL_AHEAD];
+        push_front(&mut slots[h * ways..(h + 1) * ways], pos);
+    }
+}
+
+/// Starts loading `slots[at]` into the cache without waiting for it.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn prefetch(slots: &[u32], at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(slot) = slots.get(at) {
+        // SAFETY: a prefetch only hints the cache; it neither reads into the program nor
+        // faults, and the address is that of a live element anyway.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                std::ptr::from_ref(slot).cast(),
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (slots, at);
 }
 
 /// Puts `pos` first in `bucket`, shifting older entries down and dropping the oldest.
