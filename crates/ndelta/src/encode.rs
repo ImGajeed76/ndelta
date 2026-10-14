@@ -256,7 +256,10 @@ impl<const LEN: usize> Index<LEN> {
                 .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos)))
         };
         if parts <= 1 {
-            fill_slots(&mut self.slots, ways, positions(runs).filter_map(hashed));
+            for &(start, step, count) in runs {
+                let run = (0..count).map(|k| start + k * step);
+                fill_slots(&mut self.slots, ways, run.filter_map(hashed));
+            }
             return;
         }
         let shift = bits - parts.ilog2();
@@ -265,11 +268,15 @@ impl<const LEN: usize> Index<LEN> {
         #[allow(clippy::cast_possible_truncation)]
         let sorted: Vec<Vec<Vec<(u32, u32)>>> = crate::parallel(threads, threads, |t| {
             let mut out = vec![Vec::with_capacity(share / parts + 64); parts];
-            for (h, value) in positions_from(runs, t * share)
-                .take(share)
-                .filter_map(hashed)
-            {
-                out[h >> shift].push(((h & ((1 << shift) - 1)) as u32, value));
+            let (mut skip, mut left) = (t * share, share);
+            for &(start, step, count) in runs {
+                let from = skip.min(count);
+                let to = count.min(from + left);
+                skip -= from;
+                left -= to - from;
+                for (h, value) in (from..to).filter_map(|k| hashed(start + k * step)) {
+                    out[h >> shift].push(((h & ((1 << shift) - 1)) as u32, value));
+                }
             }
             out
         });
@@ -297,21 +304,6 @@ impl<const LEN: usize> Index<LEN> {
 
 /// Evenly spaced positions: first, step and count.
 type Run = (usize, usize, usize);
-
-fn positions(runs: &[Run]) -> impl Iterator<Item = usize> + Clone + '_ {
-    runs.iter()
-        .flat_map(|&(start, step, count)| (0..count).map(move |k| start + k * step))
-}
-
-/// The positions of `runs` from the `skip`th on.
-fn positions_from(runs: &[Run], skip: usize) -> impl Iterator<Item = usize> + '_ {
-    let mut left = skip;
-    runs.iter().flat_map(move |&(start, step, count)| {
-        let from = left.min(count);
-        left -= from;
-        (from..count).map(move |k| start + k * step)
-    })
-}
 
 /// The positions from `first` up to `last` that step by `dense` within `lo..hi` and by `far`
 /// elsewhere, as runs.

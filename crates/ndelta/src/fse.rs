@@ -100,12 +100,12 @@ fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
     debug_assert_eq!(freq.iter().map(|&f| usize::from(f)).sum::<usize>(), SIZE);
     let mut spread = Box::new([0u16; SIZE]);
     let step = (SIZE >> 1) + (SIZE >> 3) + 3;
-    let mut pos = 0;
+    let mut k = 0;
     for (s, &f) in freq.iter().enumerate() {
-        for _ in 0..f {
-            spread[pos] = s as u16;
-            pos = (pos + step) & (SIZE - 1);
+        for c in k..k + usize::from(f) {
+            spread[(c * step) & (SIZE - 1)] = s as u16;
         }
+        k += usize::from(f);
     }
     spread
 }
@@ -113,17 +113,20 @@ fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
 #[allow(clippy::cast_possible_truncation)]
 fn decode_states(freq: &[u16], spread: &[u16; SIZE]) -> Vec<u32> {
-    let mut next_state: Vec<u32> = freq.iter().map(|&f| u32::from(f)).collect();
-    let mut states = vec![0u32; SIZE];
-    for (slot, &s) in states.iter_mut().zip(spread.iter()) {
-        let Some(x) = next_state.get_mut(usize::from(s)) else {
-            continue;
-        };
-        let bits = LOG - x.ilog2();
-        *slot = u32::from(s) | (bits << 16) | (((*x << bits) - SIZE as u32) << 20);
-        *x += 1;
+    let mut next_state = [0u32; 512];
+    for (x, &f) in next_state.iter_mut().zip(freq) {
+        *x = u32::from(f);
     }
-    states
+    spread
+        .iter()
+        .map(|&s| {
+            let x = &mut next_state[usize::from(s) & 511];
+            let bits = LOG - x.ilog2();
+            let entry = u32::from(s) | (bits << 16) | (((*x << bits) - SIZE as u32) << 20);
+            *x += 1;
+            entry
+        })
+        .collect()
 }
 
 /// Bits appended least significant first; finished with a marker bit.
