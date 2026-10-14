@@ -1682,10 +1682,11 @@ fn later_variants(
 ) -> Vec<(Ops, LiteralMode)> {
     let records_family = similar == TEXT_MERGE_SIMILAR;
     let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-    let mut variants = vec![(first, LiteralMode::ApproximateAhead)];
+    let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
     if !records_family {
         variants.push((extended.clone(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+        variants.push((first, LiteralMode::InlineApproximateAhead));
     }
     if records_family {
         variants.push((extended, LiteralMode::ApproximateClusters));
@@ -1763,7 +1764,22 @@ const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
 
 /// Codes recorded `ops` with literals inline, as the decoder's default layout expects.
 fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
-    let mut enc = Encoder::new(Vec::with_capacity(16 + new.len() / 8));
+    let enc = Encoder::new(Vec::with_capacity(16 + new.len() / 8));
+    write_inline(base, new, ops, cursor, enc, None, usize::MAX).unwrap_or_default()
+}
+
+/// The inline coding of `ops` after what `enc` holds, with approximate base copies if
+/// `approx` is given; `None` as soon as it would exceed `limit` bytes.
+fn write_inline(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    mut enc: Encoder,
+    mut approx: Option<crate::approx::Approx>,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let start = enc.len();
     let mut model = Model::new();
     model.seed_literals(base);
     let mut st = State::at(cursor);
@@ -1782,11 +1798,20 @@ fn encode_inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: 
                     );
                 }
             }
-            Some(src) => model.encode_copy(&mut enc, &mut st, src, len),
+            Some(src) => {
+                let offset = st.base_offset(src);
+                model.encode_copy(&mut enc, &mut st, src, len);
+                if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
+                    approx.encode(&mut enc, base, offset, &new[i..i + len], i);
+                }
+            }
+        }
+        if enc.len() > limit {
+            return None;
         }
         i += len;
     }
-    enc.finish(0)
+    Some(enc.finish(start))
 }
 
 /// Literal deltas smaller than this always stay inline; their decode speed does not matter.
@@ -1851,7 +1876,7 @@ fn encode_approximate(
     let mut bytes = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {
-        if src.is_none() {
+        if src.is_none() && !mode.inline() {
             bytes.extend_from_slice(&new[i..i + len]);
         }
         i += len;
@@ -1876,6 +1901,9 @@ fn write_separated(
     crate::rans::encode(literals, &mut out);
     let start = out.len();
     let mut enc = Encoder::new(out);
+    if mode.inline() {
+        return write_inline(base, new, ops, cursor, enc, mode.approximate(), limit);
+    }
     let mut model = Model::new();
     let mut approx = mode.approximate();
     let mut st = State::at(cursor);

@@ -686,6 +686,17 @@ pub(crate) fn decode(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
+    decode_inline(base, stream, new_len, cursor, None)
+}
+
+/// Decodes inline-coded operations whose base copies are approximate if `approx` is given.
+fn decode_inline(
+    base: &[u8],
+    stream: &[u8],
+    new_len: usize,
+    cursor: usize,
+    mut approx: Option<crate::approx::Approx>,
+) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
@@ -695,7 +706,11 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
         if dec.bit(&mut model.p.is_copy[st.context]) {
-            decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+            let at = out.len();
+            let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+            if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
+                approx.decode(&mut dec, base, offset, &mut out, at)?;
+            }
         } else {
             model.seed_literals(base);
             let ctx = lit_context(&out, out.len());
@@ -721,6 +736,11 @@ pub(crate) enum LiteralMode {
     /// As `Approximate`, with change flags and differences also predicted from the previous
     /// cluster of changes (records of a fixed layout, such as archive headers).
     ApproximateClusters = 4,
+    /// Approximate copies as in `Approximate`, with the literals coded inline as in the
+    /// inline layout (none in the separate stream).
+    InlineApproximate = 5,
+    /// The same with `ApproximateAhead`'s flags.
+    InlineApproximateAhead = 6,
 }
 
 /// Bits of the separated layout's header that hold the literal mode.
@@ -734,16 +754,23 @@ impl LiteralMode {
             2 => Ok(Self::Approximate),
             3 => Ok(Self::ApproximateAhead),
             4 => Ok(Self::ApproximateClusters),
+            5 => Ok(Self::InlineApproximate),
+            6 => Ok(Self::InlineApproximateAhead),
             _ => Err(Error::Corrupt),
         }
+    }
+
+    /// Whether literals are coded inline with the operations.
+    pub(crate) fn inline(self) -> bool {
+        matches!(self, Self::InlineApproximate | Self::InlineApproximateAhead)
     }
 
     /// For approximate copies, the model that codes their differences.
     pub(crate) fn approximate(self) -> Option<crate::approx::Approx> {
         use crate::approx::Approx;
         match self {
-            Self::Approximate => Some(Approx::new(false, false)),
-            Self::ApproximateAhead => Some(Approx::new(true, false)),
+            Self::Approximate | Self::InlineApproximate => Some(Approx::new(false, false)),
+            Self::ApproximateAhead | Self::InlineApproximateAhead => Some(Approx::new(true, false)),
             Self::ApproximateClusters => Some(Approx::new(false, true)),
             Self::Raw | Self::Diffs => None,
         }
@@ -763,6 +790,12 @@ pub(crate) fn decode_separated(
     let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
     if count > new_len {
         return Err(Error::Corrupt);
+    }
+    if mode.inline() {
+        if count != 0 {
+            return Err(Error::Corrupt);
+        }
+        return decode_inline(base, &data[used..], new_len, cursor, mode.approximate());
     }
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;

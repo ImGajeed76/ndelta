@@ -140,6 +140,11 @@ literal run before it. Modes:
     whether the previous byte changed); otherwise, or if that bit is 0, the 8-bit tree of
     mode 2.
 
+- `5` and `6`: approximate copies as in `2` and `3`, but the literal count is 0 and the
+  rest is coded like the inline layout (copy flags, literals in their order-1 model), with each
+  base copy's approximate part (exact bit, flags, differences, words) right after it. For
+  heavily changed code, whose many literals the separate order-0 stream codes poorly.
+
 ## Fast layout (static tables)
 
 One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit.
