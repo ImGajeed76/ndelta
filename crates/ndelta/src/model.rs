@@ -247,6 +247,119 @@ pub(crate) struct LitCoder {
     own: Vec<[u16; 257]>,
     prior_shift: u32,
     seeded: bool,
+    /// The second model of binary literals, if this coder mixes one in.
+    mix: Option<Box<Mix>>,
+}
+
+/// Classes of the byte before for [`Mix`]: zero, `FF`, below `10`, other ASCII, other high.
+const MIX_CLASSES: usize = 5;
+
+/// [`MIX_CLASSES`] of each byte value.
+const MIX_CLASS: [u8; 256] = {
+    let mut classes = [4; 256];
+    let mut b = 0;
+    while b < 256 {
+        classes[b] = match b {
+            0 => 0,
+            0xff => 1,
+            1..=0x0f => 2,
+            0x10..=0x7f => 3,
+            _ => 4,
+        };
+        b += 1;
+    }
+    classes
+};
+
+/// Quantization of each probability for the [`Mix`] table: `PROB_BITS - MIX_SHIFT` bits.
+const MIX_SHIFT: u32 = crate::rc::PROB_BITS - 4;
+/// Cells of the [`Mix`] table: matched or not, by both quantized probabilities.
+const MIX_CELLS: usize = 2 << (2 * (crate::rc::PROB_BITS - MIX_SHIFT));
+/// Adaptation rate of the [`Mix`] table, as a shift.
+const MIX_RATE: u32 = 6;
+
+/// Second model for literals of machine code and other binary data: bit trees in the context
+/// of the byte two before and the class of the byte before, whose nodes start from the
+/// order-1 model's probability when first visited. Each bit's probability is half the average
+/// of both models and half an adaptive table indexed by the two (quantized): the byte two
+/// back says much about x86 code and tables of fixed-size records, and the table learns how
+/// far to trust each.
+#[derive(Clone, Debug)]
+struct Mix {
+    slot: Vec<u16>,
+    probs: Vec<Prob>,
+    table: Vec<u16>,
+}
+
+impl Mix {
+    fn new() -> Self {
+        let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
+        let half = 1u32 << (MIX_SHIFT - 1);
+        #[allow(clippy::cast_possible_truncation)]
+        let table = (0..MIX_CELLS)
+            .map(|cell| {
+                let (a, b) = ((cell / q) % q, cell % q);
+                let a = ((a as u32) << MIX_SHIFT) + half;
+                let b = ((b as u32) << MIX_SHIFT) + half;
+                (u32::midpoint(a, b) << (16 - crate::rc::PROB_BITS)) as u16
+            })
+            .collect();
+        // All tables there can be, as for the order-1 model.
+        Self {
+            slot: vec![0; 256 * MIX_CLASSES],
+            probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
+            table,
+        }
+    }
+
+    /// Start of the table for the bytes `before` and `earlier` (two before), allocating it on
+    /// first use.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn table_index(&mut self, before: u8, earlier: u8) -> usize {
+        let ctx = usize::from(earlier) * MIX_CLASSES + usize::from(MIX_CLASS[usize::from(before)]);
+        let slot = usize::from(self.slot[ctx]);
+        if slot != 0 {
+            return (slot - 1) * LIT_TABLE;
+        }
+        let start = self.probs.len();
+        self.probs.resize(start + LIT_TABLE, 0);
+        self.slot[ctx] = (start / LIT_TABLE + 1) as u16;
+        start
+    }
+
+    /// The cell of the table for the two quantized probabilities `p1`, `p2` (out of
+    /// `PROB_ONE`) of a bit, matched or not.
+    #[inline(always)]
+    fn cell(matched: bool, p1: u32, p2: u32) -> usize {
+        let q = crate::rc::PROB_BITS - MIX_SHIFT;
+        ((usize::from(matched) << q | (p1 >> MIX_SHIFT) as usize) << q) | (p2 >> MIX_SHIFT) as usize
+    }
+
+    /// The probability of a zero from `p1` and `p2` and the table's `cell`.
+    #[inline(always)]
+    fn mixed(p1: u32, p2: u32, cell: u16) -> u32 {
+        let table = u32::from(cell) >> (16 - crate::rc::PROB_BITS);
+        u32::midpoint(table, u32::midpoint(p1, p2)).clamp(1, (1 << crate::rc::PROB_BITS) - 1)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn learn(cell: &mut u16, bit: bool) {
+        // Without a branch: the bits of binary literals are hard to predict.
+        let c = u32::from(*cell);
+        let mask = u32::from(bit).wrapping_neg();
+        let up = (0xffff - c) >> MIX_RATE;
+        let down = c >> MIX_RATE;
+        *cell = c.wrapping_add(up & !mask).wrapping_sub(down & mask) as u16;
+    }
+}
+
+/// A second-model node's first value: the order-1 node's probability, as if never updated.
+#[inline(always)]
+fn mix_seed(p1: u32) -> Prob {
+    #[allow(clippy::cast_possible_truncation)]
+    crate::rc::make_prob(p1 as u16, 0)
 }
 
 /// The cumulative seed weights of one context.
@@ -279,7 +392,19 @@ impl LitCoder {
             own: Vec::new(),
             prior_shift: PRIOR_SHIFT,
             seeded: false,
+            mix: None,
         }
+    }
+
+    /// Mixes in the second model of binary literals ([`Mix`]).
+    pub(crate) fn mix_binary(&mut self) {
+        self.mix = Some(Box::new(Mix::new()));
+    }
+
+    /// Whether literals are coded with the second model of binary literals.
+    #[inline]
+    pub(crate) fn mixes(&self) -> bool {
+        self.mix.is_some()
     }
 
     pub(crate) fn is_seeded(&self) -> bool {
@@ -570,6 +695,186 @@ impl LitCoder {
         }
     }
 
+    /// [`LitCoder::encode`] with the second model mixed in (`earlier` is the byte two before).
+    #[inline]
+    pub(crate) fn encode_mixed(
+        &mut self,
+        enc: &mut Encoder,
+        before: u8,
+        earlier: u8,
+        byte: u8,
+        matched: Option<u8>,
+    ) {
+        let t = self.table_index(before);
+        let Some(mut mix) = self.mix.take() else {
+            return self.encode(enc, before, byte, matched);
+        };
+        let t2 = mix.table_index(before, earlier);
+        let mut node = 1usize;
+        let mut matching = matched.map(usize::from);
+        for i in (0..8).rev() {
+            let bit = (usize::from(byte) >> i) & 1;
+            let index = match matching {
+                Some(m) => {
+                    let mb = (m >> i) & 1;
+                    if mb != bit {
+                        matching = None;
+                    }
+                    0x100 + (mb << 8) + node
+                }
+                None => node,
+            };
+            let first = self.prob(t, index);
+            let p1 = crate::rc::get(*first);
+            crate::rc::update(first, bit != 0);
+            let second = &mut mix.probs[t2 + index];
+            if *second == 0 {
+                *second = mix_seed(p1);
+            }
+            let p2 = crate::rc::get(*second);
+            crate::rc::update(second, bit != 0);
+            let cell = &mut mix.table[Mix::cell(index >= 0x100, p1, p2)];
+            enc.bit_at(Mix::mixed(p1, p2, *cell), bit != 0);
+            Mix::learn(cell, bit != 0);
+            node = (node << 1) | bit;
+        }
+        self.mix = Some(mix);
+    }
+
+    /// [`LitCoder::decode`] with the second model mixed in (`earlier` is the byte two before).
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn decode_mixed(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        before: u8,
+        earlier: u8,
+        matched: Option<u8>,
+    ) -> u8 {
+        let t = self.table_index(before);
+        let Some(mix) = self.mix.as_deref_mut() else {
+            return self.decode(dec, before, matched);
+        };
+        let t2 = mix.table_index(before, earlier);
+        let ctx = self.contexts[t];
+        let sums = Weights {
+            own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
+            o0: &self.o0,
+            prior: crate::lit_prior::row(usize::from(ctx)),
+            prior_shift: self.prior_shift,
+        };
+        let (Some(probs), Some(probs2)) = (
+            self.probs
+                .get_mut(t * LIT_TABLE..)
+                .and_then(<[Prob]>::first_chunk_mut::<LIT_TABLE>),
+            mix.probs
+                .get_mut(t2..)
+                .and_then(<[Prob]>::first_chunk_mut::<LIT_TABLE>),
+        ) else {
+            return 0;
+        };
+        let table = &mut mix.table;
+        let mut node = 1usize;
+        if let Some(m) = matched.map(usize::from) {
+            for i in (0..8).rev() {
+                let mb = (m >> i) & 1;
+                let index = 0x100 + (mb << 8) + node;
+                let mut first = probs[index];
+                if first == 0 {
+                    first = Self::seed(&sums, index);
+                }
+                let p1 = crate::rc::get(first);
+                let mut second = probs2[index];
+                if second == 0 {
+                    second = mix_seed(p1);
+                }
+                let p2 = crate::rc::get(second);
+                let cell = Mix::cell(true, p1, p2);
+                let bit = dec.bit_at(Mix::mixed(p1, p2, table[cell]));
+                Mix::learn(&mut table[cell], bit);
+                crate::rc::update(&mut first, bit);
+                crate::rc::update(&mut second, bit);
+                probs[index] = first;
+                probs2[index] = second;
+                node = (node << 1) | usize::from(bit);
+                if usize::from(bit) != mb {
+                    break;
+                }
+            }
+            if node >= 0x100 {
+                return node as u8;
+            }
+        }
+        // Both trees' children are loaded before the bit that chooses between them is known.
+        let mut first = probs[node];
+        let mut second = probs2[node];
+        loop {
+            let children = [probs[(2 * node) & 0xff], probs[(2 * node + 1) & 0xff]];
+            let children2 = [probs2[(2 * node) & 0xff], probs2[(2 * node + 1) & 0xff]];
+            if first == 0 {
+                first = Self::node_seed(&sums, node);
+            }
+            let p1 = crate::rc::get(first);
+            if second == 0 {
+                second = mix_seed(p1);
+            }
+            let p2 = crate::rc::get(second);
+            let cell = Mix::cell(false, p1, p2);
+            let bit = dec.bit_at(Mix::mixed(p1, p2, table[cell]));
+            Mix::learn(&mut table[cell], bit);
+            crate::rc::update(&mut first, bit);
+            crate::rc::update(&mut second, bit);
+            probs[node] = first;
+            probs2[node] = second;
+            node = (node << 1) | usize::from(bit);
+            if node >= 0x100 {
+                return node as u8;
+            }
+            first = children[usize::from(bit)];
+            second = children2[usize::from(bit)];
+        }
+    }
+
+    /// [`LitCoder::price`] with the second model mixed in.
+    #[inline]
+    pub(crate) fn price_mixed(
+        &mut self,
+        before: u8,
+        earlier: u8,
+        byte: u8,
+        matched: Option<u8>,
+    ) -> u32 {
+        let t = self.table_index(before);
+        let Some(mut mix) = self.mix.take() else {
+            return self.price(before, byte, matched);
+        };
+        let t2 = mix.table_index(before, earlier);
+        let mut node = 1usize;
+        let mut matching = matched.map(usize::from);
+        let mut total = 0;
+        for i in (0..8).rev() {
+            let bit = (usize::from(byte) >> i) & 1;
+            let index = match matching {
+                Some(m) => {
+                    let mb = (m >> i) & 1;
+                    if mb != bit {
+                        matching = None;
+                    }
+                    0x100 + (mb << 8) + node
+                }
+                None => node,
+            };
+            let p1 = crate::rc::get(*self.prob(t, index));
+            let second = mix.probs[t2 + index];
+            let p2 = if second == 0 { p1 } else { crate::rc::get(second) };
+            let cell = mix.table[Mix::cell(index >= 0x100, p1, p2)];
+            total += crate::rc::price_of(Mix::mixed(p1, p2, cell), bit != 0);
+            node = (node << 1) | bit;
+        }
+        self.mix = Some(mix);
+        total
+    }
+
     /// Price of coding `byte` after `before`. Seeds the cells it reads, as coding them
     /// would: their seeds do not depend on what was coded before.
     #[inline]
@@ -594,5 +899,70 @@ impl LitCoder {
             node = (node << 1) | bit;
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out: Vec<u8> = Vec::with_capacity(len);
+        for i in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Every third byte follows from the one two before it, as operands follow opcodes.
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = if i % 3 == 2 {
+                out[i - 2].wrapping_mul(7) ^ (state as u8 & 3)
+            } else {
+                (state >> 8) as u8 & 0x3f
+            };
+            out.push(byte);
+        }
+        out
+    }
+
+    #[test]
+    fn mixed_literals_roundtrip_and_price_their_size() {
+        let base = sample(4096, 99);
+        let data = sample(20_000, 7);
+        let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
+        let mut coder = LitCoder::new();
+        coder.seed_from([&base[..]].into_iter());
+        coder.mix_binary();
+        let mut plain = coder.clone();
+        plain.mix = None;
+        let mut enc = Encoder::new(Vec::new());
+        let mut plain_enc = Encoder::new(Vec::new());
+        let mut priced = 0u64;
+        for (i, &b) in data.iter().enumerate() {
+            let before = if i > 0 { data[i - 1] } else { 0 };
+            let earlier = if i > 1 { data[i - 2] } else { 0 };
+            priced += u64::from(coder.price_mixed(before, earlier, b, matched(i)));
+            coder.encode_mixed(&mut enc, before, earlier, b, matched(i));
+            plain.encode(&mut plain_enc, before, b, matched(i));
+        }
+        let out = enc.finish(0);
+        let plain_out = plain_enc.finish(0);
+        assert!(out.len() < plain_out.len() * 9 / 10, "{} vs {}", out.len(), plain_out.len());
+        // Prices round near-certain bits up (the price table drops two bits of probability).
+        let priced_bytes = priced >> (PRICE_FRAC + 3);
+        assert!(
+            priced_bytes.abs_diff(out.len() as u64) < out.len() as u64 / 10,
+            "priced {priced_bytes} coded {}",
+            out.len()
+        );
+        let mut coder = LitCoder::new();
+        coder.seed_from([&base[..]].into_iter());
+        coder.mix_binary();
+        let mut dec = Decoder::new(&out);
+        for (i, &b) in data.iter().enumerate() {
+            let before = if i > 0 { data[i - 1] } else { 0 };
+            let earlier = if i > 1 { data[i - 2] } else { 0 };
+            assert_eq!(coder.decode_mixed(&mut dec, before, earlier, matched(i)), b, "byte {i}");
+        }
     }
 }

@@ -208,6 +208,37 @@ fn literal_heavy_substitutions() {
     }
 }
 
+/// Literal-heavy binary data whose bytes follow from the ones two before (operands after
+/// opcodes): the levels that mix in the second literal model code it smaller.
+#[test]
+fn binary_literals_follow_the_byte_two_before() {
+    let mut rng = Rng(5);
+    let base = bytes(&mut rng, 50_000);
+    let mut new = Vec::with_capacity(120_000);
+    while new.len() < 120_000 {
+        #[allow(clippy::cast_possible_truncation)]
+        let op = 0x80 | (rng.below(24) as u8);
+        #[allow(clippy::cast_possible_truncation)]
+        let arg = rng.next() as u8;
+        new.extend_from_slice(&[op, arg, op.wrapping_mul(13) ^ (arg & 1)]);
+    }
+    let mut sizes = Vec::new();
+    for level in 3..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        sizes.push(delta.len());
+    }
+    assert!(sizes[2] < sizes[1] * 97 / 100, "level 5 {} vs level 4 {}", sizes[2], sizes[1]);
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
+    for _ in 0..500 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
 /// Recompiled code: the same instructions with many addresses moved by one offset.
 #[test]
 fn relocated_addresses_become_small_differences() {

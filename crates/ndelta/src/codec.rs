@@ -453,6 +453,11 @@ impl Model {
         }
     }
 
+    /// Codes literals with the second model of binary literals mixed in.
+    pub(crate) fn mix_binary_literals(&mut self) {
+        self.lit.mix_binary();
+    }
+
     /// Learns literal statistics from `base`. Must happen before the first literal is coded;
     /// the decoder does it lazily, so deltas without literals skip it.
     pub(crate) fn seed_literals(&mut self, base: &[u8]) {
@@ -476,7 +481,12 @@ impl Model {
         matched: Option<u8>,
     ) {
         enc.bit(self.p.copy_flag(st.ctx(), before_byte(ctx)), false);
-        self.lit.encode(enc, before_byte(ctx), byte, matched);
+        if self.lit.mixes() {
+            self.lit
+                .encode_mixed(enc, before_byte(ctx), earlier_byte(ctx), byte, matched);
+        } else {
+            self.lit.encode(enc, before_byte(ctx), byte, matched);
+        }
         st.push_literal();
     }
 
@@ -497,8 +507,13 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
-        price(*self.p.copy_flag_ref(st.ctx(), before_byte(ctx)), false)
-            + self.lit.price(before_byte(ctx), byte, matched)
+        let literal = if self.lit.mixes() {
+            self.lit
+                .price_mixed(before_byte(ctx), earlier_byte(ctx), byte, matched)
+        } else {
+            self.lit.price(before_byte(ctx), byte, matched)
+        };
+        price(*self.p.copy_flag_ref(st.ctx(), before_byte(ctx)), false) + literal
     }
 
     pub(crate) fn encode_copy(
@@ -791,6 +806,22 @@ fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
     base.chunks(step).map(move |c| &c[..len.min(c.len())])
 }
 
+/// Context of the adaptive literal model: the byte before position `i` and in the high byte
+/// the one before that (0 before the start).
+#[inline]
+pub(crate) fn lit_pair(data: &[u8], i: usize) -> u16 {
+    let before = if i == 0 { 0 } else { data[i - 1] };
+    let earlier = if i < 2 { 0 } else { data[i - 2] };
+    u16::from(earlier) << 8 | u16::from(before)
+}
+
+/// The byte two before a position, from its [`lit_pair`].
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const fn earlier_byte(ctx: u16) -> u8 {
+    (ctx >> 8) as u8
+}
+
 /// Literal context: the byte before position `i`, and the class of the byte before that.
 /// The fast layout uses both; the adaptive literal coder only the byte before.
 #[inline]
@@ -985,20 +1016,25 @@ pub(crate) fn decode(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
-    decode_inline(base, stream, new_len, cursor, None)
+    decode_inline(base, stream, new_len, cursor, None, false)
 }
 
-/// Decodes inline-coded operations whose base copies are approximate if `approx` is given.
+/// Decodes inline-coded operations whose base copies are approximate if `approx` is given,
+/// with the second model of binary literals if `mixed`.
 fn decode_inline(
     base: &[u8],
     stream: &[u8],
     new_len: usize,
     cursor: usize,
     mut approx: Option<crate::approx::Approx>,
+    mixed: bool,
 ) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
+    if mixed {
+        model.mix_binary_literals();
+    }
     let mut st = State::at(cursor);
     while out.len() < new_len {
         if dec.overrun() {
@@ -1014,7 +1050,13 @@ fn decode_inline(
         } else {
             model.seed_literals(base);
             let matched = st.match_byte(base, &out);
-            out.push(model.lit.decode(&mut dec, before, matched));
+            let byte = if model.lit.mixes() {
+                let earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
+                model.lit.decode_mixed(&mut dec, before, earlier, matched)
+            } else {
+                model.lit.decode(&mut dec, before, matched)
+            };
+            out.push(byte);
             st.push_literal();
         }
     }
@@ -1040,6 +1082,9 @@ pub(crate) enum LiteralMode {
     InlineApproximate = 5,
     /// The same with `ApproximateAhead`'s flags.
     InlineApproximateAhead = 6,
+    /// The inline layout, behind this header for its literal count, which says (as for the
+    /// other inline modes) whether literals mix in the second model of binary literals.
+    Inline = 7,
 }
 
 /// Bits of the separated layout's header that hold the literal mode.
@@ -1055,13 +1100,17 @@ impl LiteralMode {
             4 => Ok(Self::ApproximateClusters),
             5 => Ok(Self::InlineApproximate),
             6 => Ok(Self::InlineApproximateAhead),
+            7 => Ok(Self::Inline),
             _ => Err(Error::Corrupt),
         }
     }
 
     /// Whether literals are coded inline with the operations.
     pub(crate) fn inline(self) -> bool {
-        matches!(self, Self::InlineApproximate | Self::InlineApproximateAhead)
+        matches!(
+            self,
+            Self::InlineApproximate | Self::InlineApproximateAhead | Self::Inline
+        )
     }
 
     /// For approximate copies, the model that codes their differences.
@@ -1071,7 +1120,7 @@ impl LiteralMode {
             Self::Approximate | Self::InlineApproximate => Some(Approx::new(false, false)),
             Self::ApproximateAhead | Self::InlineApproximateAhead => Some(Approx::new(true, false)),
             Self::ApproximateClusters => Some(Approx::new(false, true)),
-            Self::Raw | Self::Diffs => None,
+            Self::Raw | Self::Diffs | Self::Inline => None,
         }
     }
 }
@@ -1091,10 +1140,21 @@ pub(crate) fn decode_separated(
         return Err(Error::Corrupt);
     }
     if mode.inline() {
-        if count != 0 {
-            return Err(Error::Corrupt);
-        }
-        return decode_inline(base, &data[used..], new_len, cursor, mode.approximate());
+        // Inline modes code no separate literals; their count says whether the literals mix
+        // in the second model of binary literals.
+        let mixed = match count {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Corrupt),
+        };
+        return decode_inline(
+            base,
+            &data[used..],
+            new_len,
+            cursor,
+            mode.approximate(),
+            mixed,
+        );
     }
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;

@@ -36,14 +36,15 @@ pub(crate) fn make_prob(p: u16, count: u16) -> Prob {
     (u32::from(p) ^ HALF | (u32::from(count.min(MAX_COUNT as u16)) << PROB_BITS)) as u16
 }
 
+/// The probability of a zero bit in `prob`, out of `PROB_ONE`.
 #[inline(always)]
-fn get(prob: Prob) -> u32 {
+pub(crate) fn get(prob: Prob) -> u32 {
     (u32::from(prob) & PROB_MASK) ^ HALF
 }
 
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation)]
-fn update(prob: &mut Prob, bit: bool) {
+pub(crate) fn update(prob: &mut Prob, bit: bool) {
     let count = u32::from(*prob) >> PROB_BITS;
     let rate = RATES[count as usize];
     let p = get(*prob);
@@ -98,6 +99,13 @@ fn fine_update(prob: &mut FineProb, bit: bool) {
 #[inline(always)]
 pub(crate) fn price(prob: Prob, bit: bool) -> u32 {
     let p = get(prob);
+    let p = if bit { PROB_ONE - p } else { p };
+    PRICES[(p >> PRICE_SHIFT) as usize]
+}
+
+/// [`price`] for a bare probability of a zero bit `p` (1 to `PROB_ONE - 1`).
+#[inline(always)]
+pub(crate) fn price_of(p: u32, bit: bool) -> u32 {
     let p = if bit { PROB_ONE - p } else { p };
     PRICES[(p >> PRICE_SHIFT) as usize]
 }
@@ -175,6 +183,23 @@ impl Encoder {
             self.range = bound;
         }
         fine_update(prob, bit);
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
+    /// Codes `bit` with a probability of a zero `p` (1 to `PROB_ONE - 1`) that adapts
+    /// elsewhere.
+    #[inline(always)]
+    pub(crate) fn bit_at(&mut self, p: u32, bit: bool) {
+        let bound = (self.range >> PROB_BITS) * p;
+        if bit {
+            self.low += u64::from(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
         while self.range < TOP {
             self.range <<= 8;
             self.shift_low();
@@ -365,6 +390,21 @@ impl<'a> Decoder<'a> {
         let mut prob = prob;
         let bit = self.bit(&mut prob);
         (bit, prob)
+    }
+
+    /// Decodes a bit coded by [`Encoder::bit_at`].
+    #[inline(always)]
+    pub(crate) fn bit_at(&mut self, p: u32) -> bool {
+        let bound = (self.range >> PROB_BITS) * p;
+        let bit = self.code >= bound;
+        let mask = u32::from(bit).wrapping_neg();
+        self.code -= bound & mask;
+        self.range = ((self.range - bound) & mask) | (bound & !mask);
+        while self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
+        bit
     }
 
     #[inline(always)]

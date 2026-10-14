@@ -164,10 +164,24 @@ literal run before it. Modes:
     whether the previous byte changed); otherwise, or if that bit is 0, the 8-bit tree of
     mode 2.
 
-- `5` and `6`: approximate copies as in `2` and `3`, but the literal count is 0 and the
-  rest is coded like the inline layout (copy flags, literals in their order-1 model), with each
-  base copy's approximate part (exact bit, flags, differences, words) right after it. For
-  heavily changed code, whose many literals the separate order-0 stream codes poorly.
+- `5` and `6`: approximate copies as in `2` and `3`, but no literals are stored separately
+  and the rest is coded like the inline layout (copy flags, literals in their order-1 model),
+  with each base copy's approximate part (exact bit, flags, differences, words) right after
+  it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
+- `7`: the inline layout as it is, behind this header.
+
+In the inline modes (`5`, `6`, `7`) the literal count must be 0 or 1. With 1, literals are
+coded with the **mixed binary literal model** (levels 5+ use it for binary segments where it
+is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
+(12-bit, as above): `p1` from the order-1 tree, and `p2` from a second tree of the same shape
+(plain and matched cells, the same node indices) in the context of the byte two before and the
+class of the byte before (0; `FF`; `01`–`0F`; `10`–`7F`; `80`–`FE`), 1280 contexts. A
+second-tree node visited for the first time starts at `p1` with update count 0. A table of
+2 × 16 × 16 16-bit cells, indexed by whether the bit is a matched-literal node, `p1 >> 8` and
+`p2 >> 8`, starts at `((i1·256 + 128) + (i2·256 + 128)) / 2 << 4` and moves 1/64 of the way to
+0 (bit 1) or 65535 (bit 0) after each bit. The bit is coded at `p = ((t >> 4) + ((p1 + p2) >> 1))
+>> 1`, clamped to 1..4095, with no update of `p` itself; both trees' nodes update as usual.
+Bytes before the start of the segment count as 0.
 
 ## Fast layout (static tables)
 
