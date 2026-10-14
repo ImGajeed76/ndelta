@@ -1916,7 +1916,7 @@ fn inline_or_separated(
 }
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
-const FAST_SLACK_BYTES: usize = 3;
+const FAST_SLACK_BYTES: usize = 2;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
