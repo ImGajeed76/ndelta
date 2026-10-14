@@ -74,7 +74,8 @@ stream trimmed after the last needed byte, missing bytes read as zero). Each pro
 carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1/16. All
 operation probabilities start from trained priors (`priors.rs`).
 
-Per position: a copy flag in a context of the last two operation classes. Literals use an
+Per position: a copy flag in a context of the last two operation classes and the class of
+the byte before (letter or `_`, digit, space/tab/newline, other). Literals use an
 order-1 bit tree whose first visit to each node is seeded from a sample of the base
 (byte frequencies over four spread 1 KiB chunks as 128 observations, byte pairs over the
 first 2 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observations.

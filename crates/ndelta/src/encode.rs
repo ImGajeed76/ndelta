@@ -562,6 +562,8 @@ struct Parser<'a> {
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
     misses: usize,
+    /// Position of the block the optimal parser is working on.
+    block_start: usize,
     ops: Vec<(Option<Src>, usize)>,
     /// Where this parser's part of the new data starts within all of it.
     offset: usize,
@@ -725,6 +727,7 @@ impl Parser<'_> {
     #[inline(never)]
     fn optimal_block(&mut self, start: usize) -> usize {
         let n = self.new.len();
+        self.block_start = start;
         let limit = WINDOW.min(n - start);
         self.nodes.clear();
         self.nodes.push(Node { cost: 0, ..EMPTY });
@@ -855,11 +858,12 @@ impl Parser<'_> {
             return from;
         }
         let origin_st = self.states[from];
+        let from_i = self.block_start + from;
         let src = origin_st.canonical(c.src);
         let fast = self.cfg.fast.then(crate::fast::prices);
         let head = self.nodes[from].cost
             + fast.map_or_else(
-                || self.model.src_price(&origin_st, src),
+                || self.model.src_price(&origin_st, src, self.prev(from_i)),
                 |p| p.head(&origin_st, src),
             );
         if self.nodes.len() < from + len + 1 {
@@ -973,8 +977,9 @@ impl Parser<'_> {
                     if std::env::var_os("NDTRACE").is_some() {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
+                    let before = self.prev(i);
                     self.model
-                        .encode_copy(&mut self.enc, &mut self.st, src, len);
+                        .encode_copy(&mut self.enc, &mut self.st, src, len, before);
                     self.ops.push((Some(src), len));
                 }
             }
@@ -1346,6 +1351,7 @@ impl<'a> Shared<'a> {
             sa_buf: std::cell::RefCell::new(Vec::new()),
             cfg,
             misses: 0,
+            block_start: 0,
             ops: Vec::new(),
             offset: start,
             full_len: self.new_len,
@@ -1916,7 +1922,8 @@ fn write_inline(
             }
             Some(src) => {
                 let offset = st.base_offset(src);
-                model.encode_copy(&mut enc, &mut st, src, len);
+                let before = crate::codec::lit_context(new, i);
+                model.encode_copy(&mut enc, &mut st, src, len, before);
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }

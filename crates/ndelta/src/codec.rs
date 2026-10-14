@@ -45,6 +45,18 @@ enum Class {
 
 const CLASSES: usize = 5;
 const STATES: usize = CLASSES * CLASSES;
+const FLAG_CLASSES: usize = 4;
+
+/// Class of the byte before a position, for the copy flag: letters, digits, white space,
+/// other. Literal runs tend to end at word boundaries.
+const fn flag_class(before: u8) -> usize {
+    match before {
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => 0,
+        b'0'..=b'9' => 1,
+        b' ' | b'\t' | b'\n' => 2,
+        _ => 3,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
@@ -248,7 +260,9 @@ impl State {
 /// Every adaptive probability outside the literal model.
 #[derive(Clone, Debug)]
 struct OpProbs {
+    /// The copy flag after a letter; `is_copy_by` after the other byte classes.
     is_copy: [Prob; STATES],
+    is_copy_by: [[Prob; STATES]; FLAG_CLASSES - 1],
     is_rep0: [Prob; STATES],
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
@@ -266,6 +280,7 @@ impl OpProbs {
     fn cold() -> Self {
         Self {
             is_copy: [0; STATES],
+            is_copy_by: [[0; STATES]; FLAG_CLASSES - 1],
             is_rep0: [0; STATES],
             is_rep: [0; STATES],
             is_target: [0; STATES],
@@ -301,6 +316,24 @@ impl OpProbs {
         }
         self.is_target_rep.iter_mut().for_each(&mut *f);
         self.is_delta_rep.iter_mut().for_each(&mut *f);
+        for table in &mut self.is_copy_by {
+            table.iter_mut().for_each(&mut *f);
+        }
+    }
+
+    /// The copy flag in operation context `context` after byte `before`.
+    fn copy_flag(&mut self, context: usize, before: u8) -> &mut Prob {
+        match flag_class(before) {
+            0 => &mut self.is_copy[context],
+            c => &mut self.is_copy_by[c - 1][context],
+        }
+    }
+
+    fn copy_flag_ref(&self, context: usize, before: u8) -> &Prob {
+        match flag_class(before) {
+            0 => &self.is_copy[context],
+            c => &self.is_copy_by[c - 1][context],
+        }
     }
 
     /// The probabilities the trained priors start from.
@@ -366,7 +399,7 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) {
-        enc.bit(&mut self.p.is_copy[st.context], false);
+        enc.bit(self.p.copy_flag(st.context, ctx), false);
         self.lit.encode(enc, ctx, byte, matched);
         st.push_literal();
     }
@@ -382,11 +415,18 @@ impl Model {
     }
 
     pub(crate) fn literal_price(&self, st: &State, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {
-        price(self.p.is_copy[st.context], false) + self.lit.price(ctx, byte, matched)
+        price(*self.p.copy_flag_ref(st.context, ctx), false) + self.lit.price(ctx, byte, matched)
     }
 
-    pub(crate) fn encode_copy(&mut self, enc: &mut Encoder, st: &mut State, copy: Src, len: usize) {
-        enc.bit(&mut self.p.is_copy[st.context], true);
+    pub(crate) fn encode_copy(
+        &mut self,
+        enc: &mut Encoder,
+        st: &mut State,
+        copy: Src,
+        len: usize,
+        before: u8,
+    ) {
+        enc.bit(self.p.copy_flag(st.context, before), true);
         self.encode_copy_body(enc, st, copy, len);
     }
 
@@ -501,14 +541,14 @@ impl Model {
 
     #[cfg(feature = "research")]
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
-        self.src_price(st, copy) + self.len_price(copy, len)
+        self.src_price(st, copy, 0) + self.len_price(copy, len)
     }
 
     /// Price of announcing a copy and its source, without the length.
-    pub(crate) fn src_price(&self, st: &State, copy: Src) -> u32 {
+    pub(crate) fn src_price(&self, st: &State, copy: Src, before: u8) -> u32 {
         let s = st.context;
         let last = st.last();
-        let mut total = price(self.p.is_copy[s], true);
+        let mut total = price(*self.p.copy_flag_ref(s, before), true);
         match copy {
             Src::Rep(0) => {
                 total += price(self.p.is_rep0[s], true);
@@ -747,7 +787,8 @@ fn decode_inline(
         if dec.overrun() {
             return Err(Error::Truncated);
         }
-        if dec.bit(&mut model.p.is_copy[st.context]) {
+        let before = out.last().copied().unwrap_or(0);
+        if dec.bit(model.p.copy_flag(st.context, before)) {
             let at = out.len();
             let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
