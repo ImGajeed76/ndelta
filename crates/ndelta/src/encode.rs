@@ -1206,7 +1206,7 @@ impl Parser<'_> {
     /// A length is skipped where another candidate from the same node, priced by the same
     /// length table, already offers it at a lower cost, or at the same cost and earlier: it
     /// could not have replaced that offer.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::needless_bitwise_bool)]
     fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
         let mut edges = std::mem::take(&mut self.edges);
         edges.clear();
@@ -1250,16 +1250,18 @@ impl Parser<'_> {
             let mut first = e.first;
             let mut full = e.len > e.last;
             for (a, d) in edges.iter().enumerate() {
-                if a != b
-                    && d.from == e.from
-                    && d.table == e.table
-                    && (d.head < e.head || (d.head == e.head && a < b))
-                {
-                    if d.first <= e.first {
-                        first = first.max(d.last + 1);
-                    }
-                    full &= d.len != e.len;
-                }
+                // Without branches: the outcomes are hard to predict.
+                let dominates = (a != b)
+                    & (d.from == e.from)
+                    & (d.table == e.table)
+                    & ((d.head < e.head) | ((d.head == e.head) & (a < b)));
+                let covered = if dominates & (d.first <= e.first) {
+                    d.last + 1
+                } else {
+                    0
+                };
+                first = first.max(covered);
+                full &= !dominates | (d.len != e.len);
             }
             let (from, src, head) = (e.from, e.src, e.head);
             let node = |cost: u32, l: usize| Node {
