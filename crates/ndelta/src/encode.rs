@@ -1610,7 +1610,7 @@ fn approximate(
         }
     }
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
-    // where decode speed matters most, a lot.
+    // where decode speed matters most, twice as clearly.
     let margin = if quick {
         QUICK_APPROXIMATE_MARGIN
     } else {
@@ -1714,7 +1714,7 @@ fn later_variants(
 /// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`, or
 /// `1/QUICK_APPROXIMATE_MARGIN` at the fastest level.
 const APPROXIMATE_MARGIN: usize = 32;
-const QUICK_APPROXIMATE_MARGIN: usize = 4;
+const QUICK_APPROXIMATE_MARGIN: usize = 16;
 
 /// Order-0 entropy of `data` in bits.
 #[allow(clippy::cast_precision_loss)]
