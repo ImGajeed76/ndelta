@@ -1165,12 +1165,8 @@ impl Parser<'_> {
             }
             let len = match_len(&self.base[p..], rest);
             if len >= MIN_BASE_COPY {
-                let back = self.base[..p]
-                    .iter()
-                    .rev()
-                    .zip(self.new[floor..i].iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
+                let k = (i - floor).min(p);
+                let back = common_suffix(&self.base[p - k..p], &self.new[i - k..i]);
                 runs.put(floor, p, i, back, len);
                 Self::push_cand(cands, Src::Base(p - back), len + back, back);
             }
