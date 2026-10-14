@@ -1103,7 +1103,12 @@ impl<'a> Shared<'a> {
         start: usize,
         cursor: usize,
     ) -> (Vec<u8>, Layout) {
-        let (base, cfg) = (self.base, self.cfg);
+        let (base, mut cfg) = (self.base, self.cfg);
+        // The static tables were fitted to text; on machine code and other binary data they
+        // misprice the parse, so that is priced with the adaptive model instead.
+        if cfg.fast && !cfg.greedy && !looks_textual(new) {
+            cfg.fast = false;
+        }
         let target_span = if cfg.target_edge > new.len() {
             new.len()
         } else {
@@ -1430,8 +1435,8 @@ fn looks_textual(data: &[u8]) -> bool {
     printable * 100 >= (printable + other) * TEXT_SHARE
 }
 
-const TEXT_SAMPLE_CHUNK: usize = 4096;
-const TEXT_SAMPLE_CHUNKS: usize = 64;
+const TEXT_SAMPLE_CHUNK: usize = 1024;
+const TEXT_SAMPLE_CHUNKS: usize = 16;
 const TEXT_SHARE: usize = 70;
 
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
