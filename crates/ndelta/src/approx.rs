@@ -789,7 +789,6 @@ impl Approx {
     }
 }
 
-/// The position of the first `byte` in `hay`, eight bytes at a time.
 /// Byte frequencies over up to 64 spread 1 KiB chunks of `data`.
 fn sample_byte_counts(data: &[u8]) -> [u32; 256] {
     let mut counts = [0u32; 256];
@@ -802,19 +801,22 @@ fn sample_byte_counts(data: &[u8]) -> [u32; 256] {
     counts
 }
 
+/// The position of the first `byte` in `hay`, 32 bytes at a time.
 fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
-    const LOW: u64 = 0x0101_0101_0101_0101;
-    let pattern = LOW * u64::from(byte);
-    let (words, rest) = hay.as_chunks::<8>();
-    for (i, word) in words.iter().enumerate() {
-        let x = u64::from_le_bytes(*word) ^ pattern;
-        if x.wrapping_sub(LOW) & !x & (LOW << 7) != 0 {
-            return word.iter().position(|&b| b == byte).map(|j| i * 8 + j);
+    // Compares of fixed-size chunks folded into a mask become vector compares.
+    let (chunks, rest) = hay.as_chunks::<32>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mut mask = 0u32;
+        for (j, &b) in chunk.iter().enumerate() {
+            mask |= u32::from(b == byte) << j;
+        }
+        if mask != 0 {
+            return Some(i * 32 + mask.trailing_zeros() as usize);
         }
     }
     rest.iter()
         .position(|&b| b == byte)
-        .map(|j| words.len() * 8 + j)
+        .map(|j| chunks.len() * 32 + j)
 }
 
 /// The first index of `value` in `words`, compared 16 at a time (vector compares): this
