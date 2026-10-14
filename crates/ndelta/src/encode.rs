@@ -311,6 +311,11 @@ const LONG_STRIDE: usize = 8;
 /// Changed regions of the base from this size on get the long index.
 const LONG_MIN_REGION: usize = 1 << 20;
 type TargetIndex = Index<{ MIN_TARGET_COPY + 1 }>;
+/// Long strings of the new data, for repeats the short target index loses among recent
+/// occurrences of common strings (records of structured data, repeated blocks of code).
+type LongTargetIndex = Index<LONG_TARGET_LEN>;
+const LONG_TARGET_LEN: usize = 12;
+const LONG_TARGET_WAYS: usize = 2;
 
 /// Encoder effort settings derived from a compression level.
 #[derive(Clone, Copy, Debug)]
@@ -344,6 +349,8 @@ pub(crate) struct Config {
     far: bool,
     /// Whether long strings of the base are indexed too.
     long: bool,
+    /// Whether long strings of the new data are indexed too, for target copies.
+    long_target: bool,
     /// The base index has `1 << index_shrink` times fewer buckets than indexed positions
     /// would suggest: smaller tables stay in cache while filling.
     index_shrink: u32,
@@ -427,6 +434,7 @@ impl Config {
                 separate_slack: 3,
                 far: true,
                 long: false,
+                long_target: false,
                 index_shrink: 0,
             },
             2 => Self {
@@ -467,6 +475,7 @@ impl Config {
                 separate_slack: 0,
                 far: true,
                 long: true,
+                long_target: true,
                 index_shrink: 1,
             },
             5 => Self {
@@ -514,6 +523,7 @@ impl Config {
         c.separate_slack = t("SLACK", c.separate_slack);
         c.index_shrink = u32::try_from(t("SHRINK", c.index_shrink as usize)).unwrap_or(0);
         c.long = t("LONG", usize::from(c.long)) == 1;
+        c.long_target = t("LONG_TARGET", usize::from(c.long_target)) == 1;
         c
     }
 }
@@ -554,6 +564,7 @@ struct Parser<'a> {
     base_index: &'a BaseIndex,
     long_index: Option<&'a LongIndex>,
     target_index: TargetIndex,
+    long_target: Option<LongTargetIndex>,
     nodes: Vec<Node>,
     states: Vec<State>,
     cands: Vec<Cand>,
@@ -700,6 +711,19 @@ impl Parser<'_> {
                 }
             }
         }
+        if let Some(t) = self.long_target.as_ref()
+            && rest.len() >= LONG_TARGET_LEN
+        {
+            for p in t.bucket(self.new, i) {
+                if p >= i {
+                    continue;
+                }
+                let len = match_len(&self.new[p..], rest);
+                if len >= MIN_TARGET_COPY {
+                    Self::push_cand(cands, Src::Target(i - p), len, 0);
+                }
+            }
+        }
     }
 
     /// How much further a copy that already matched `done` bytes up to `at` keeps matching.
@@ -747,6 +771,9 @@ impl Parser<'_> {
             stats::add(20, 1 << crate::rc::PRICE_FRAC);
             if self.nodes[j].cost != INF {
                 self.target_index.insert(self.new, i);
+                if let Some(t) = self.long_target.as_mut() {
+                    t.insert(self.new, i);
+                }
                 let st = self.node_state(j);
                 self.relax_literal(j, i, &st);
                 furthest = furthest.max(j + 1);
@@ -958,6 +985,9 @@ impl Parser<'_> {
                         .max(i + 1 + edge)..i + len;
                     for p in head.chain(tail) {
                         self.target_index.insert(self.new, p);
+                        if let Some(t) = self.long_target.as_mut() {
+                            t.insert(self.new, p);
+                        }
                     }
                     #[cfg(feature = "research")]
                     {
@@ -1310,6 +1340,44 @@ impl<'a> Shared<'a> {
         indexed.min(self.changed + TARGET_SPAN_SLACK)
     }
 
+    /// The optimal or greedy parser for the segment `new`, which begins at `start` in the new
+    /// data, with the base cursor starting at `cursor`.
+    fn parser<'s>(&'s self, new: &'s [u8], start: usize, cursor: usize, cfg: Config) -> Parser<'s> {
+        let base = self.base;
+        let target_span = self.target_span(cfg, new.len());
+        Parser {
+            base,
+            new,
+            model: {
+                let mut model = Model::new();
+                if !cfg.greedy {
+                    model.seed_literals(base);
+                }
+                model
+            },
+            st: State::at(cursor),
+            enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
+            base_index: &self.base_index,
+            long_index: self.long_index.as_ref(),
+            target_index: TargetIndex::new(target_span, cfg.target_ways, new.len()),
+            long_target: cfg
+                .long_target
+                .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len())),
+            nodes: Vec::new(),
+            states: Vec::new(),
+            cands: Vec::new(),
+            path: Vec::new(),
+            sa: self.sa.as_ref(),
+            sa_buf: std::cell::RefCell::new(Vec::new()),
+            cfg,
+            misses: 0,
+            block_start: 0,
+            ops: Vec::new(),
+            offset: start,
+            full_len: self.new_len,
+        }
+    }
+
     /// Encodes the segment `new`, which begins at `start` in the new data, on its own, with
     /// the base cursor starting at `cursor`.
     pub(crate) fn encode_segment(
@@ -1324,38 +1392,7 @@ impl<'a> Shared<'a> {
         if cfg.fast && !cfg.greedy && !looks_textual(new) {
             cfg.fast = false;
         }
-        let mut parser = Parser {
-            base,
-            new,
-            model: {
-                let mut model = Model::new();
-                if !cfg.greedy {
-                    model.seed_literals(base);
-                }
-                model
-            },
-            st: State::at(cursor),
-            enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
-            base_index: &self.base_index,
-            long_index: self.long_index.as_ref(),
-            target_index: TargetIndex::new(
-                self.target_span(cfg, new.len()),
-                cfg.target_ways,
-                new.len(),
-            ),
-            nodes: Vec::new(),
-            states: Vec::new(),
-            cands: Vec::new(),
-            path: Vec::new(),
-            sa: self.sa.as_ref(),
-            sa_buf: std::cell::RefCell::new(Vec::new()),
-            cfg,
-            misses: 0,
-            block_start: 0,
-            ops: Vec::new(),
-            offset: start,
-            full_len: self.new_len,
-        };
+        let mut parser = self.parser(new, start, cursor, cfg);
         parser.run();
         #[cfg(feature = "research")]
         if std::env::var_os("NDTRAIN").is_some() {
@@ -2112,8 +2149,9 @@ pub mod stats {
     }
 
     /// Records the chosen operations as text lines: `L <run> <byte before> <hex bytes>` for literal runs,
-    /// `C <kind> <len> <signed distance>` for copies, kind being r0..r3, d (diagonal),
-    /// b (base, distance from the cursor) or t (target, distance back).
+    /// `C <kind> <len> <signed distance> <base offset> <byte before>` for copies, kind being
+    /// r0..r3, d (diagonal), b (base, distance from the cursor) or t (target, distance back),
+    /// and `E <last byte>` at the end.
     pub(crate) fn dump_ops(new: &[u8], ops: &[(Option<crate::codec::Src>, usize)], cursor: usize) {
         use crate::codec::{DIAGONAL, Src, State};
         use std::fmt::Write;
@@ -2138,13 +2176,14 @@ pub mod stats {
                         Src::Target(d) => ("t".to_owned(), d as i64),
                     };
                     let at = st.base_offset(src).map_or(-1, |o| o as i64);
-                    let _ = writeln!(text, "C {kind} {len} {dist} {at}");
+                    let before = if i == 0 { 0 } else { new[i - 1] };
+                    let _ = writeln!(text, "C {kind} {len} {dist} {at} {before:02x}");
                     st.apply(src, len);
                 }
             }
             i += len;
         }
-        text.push_str("E\n");
+        let _ = writeln!(text, "E {:02x}", new.last().copied().unwrap_or(0));
         OPS.with(|o| o.borrow_mut().push_str(&text));
     }
 
