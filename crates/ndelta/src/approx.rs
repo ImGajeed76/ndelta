@@ -83,6 +83,8 @@ pub(crate) struct Approx {
     key: Option<[u8; 2 * KEY_SIDE]>,
     /// Whether the next change is where the base next has those bytes.
     as_predicted: FineProb,
+    /// Byte frequencies in a sample of the base, to search for a record's rarest byte.
+    byte_counts: Option<[u32; 256]>,
     /// Recent differences, and recent target shifts of relative references.
     words: [[u32; WORDS]; 2],
     /// Whether a field's word difference is a recent one, after a field that was or not.
@@ -119,6 +121,7 @@ impl Approx {
             gaps: NumCoder::new(),
             key: None,
             as_predicted: 0,
+            byte_counts: None,
             words: [[0; WORDS]; 2],
             word_hit: [0; 2],
             last_hit: false,
@@ -155,12 +158,20 @@ impl Approx {
 
     /// The distance from base position `q` to where the base next holds the bytes around the
     /// last cluster's first change: records of a fixed layout repeat there. At most `limit`.
-    fn predicted_gap(&self, base: &[u8], q: usize, limit: usize) -> Option<usize> {
+    fn predicted_gap(&mut self, base: &[u8], q: usize, limit: usize) -> Option<usize> {
         let key = self.key?;
+        let counts = self
+            .byte_counts
+            .get_or_insert_with(|| sample_byte_counts(base));
+        // Searching for the key's rarest byte stops least often; any byte finds the same match.
+        let pivot = (0..2 * KEY_SIDE)
+            .min_by_key(|&j| counts[usize::from(key[j])])
+            .unwrap_or(KEY_SIDE);
         let mut m = q.max(KEY_SIDE);
         let end = (q + limit.min(RECORD_SEARCH)).min(base.len().saturating_sub(KEY_SIDE));
         while m < end {
-            m += find_byte(&base[m..end], key[KEY_SIDE])?;
+            let from = m - KEY_SIDE + pivot;
+            m += find_byte(&base[from..end - KEY_SIDE + pivot], key[pivot])?;
             if base[m - KEY_SIDE..m + KEY_SIDE] == key {
                 return Some(m - q);
             }
@@ -743,6 +754,18 @@ impl Approx {
 }
 
 /// The position of the first `byte` in `hay`, eight bytes at a time.
+/// Byte frequencies over up to 64 spread 1 KiB chunks of `data`.
+fn sample_byte_counts(data: &[u8]) -> [u32; 256] {
+    let mut counts = [0u32; 256];
+    let step = (data.len() / 1024 / 64).max(1);
+    for chunk in data.chunks(1024).step_by(step) {
+        for &b in chunk {
+            counts[usize::from(b)] += 1;
+        }
+    }
+    counts
+}
+
 fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
     const LOW: u64 = 0x0101_0101_0101_0101;
     let pattern = LOW * u64::from(byte);
