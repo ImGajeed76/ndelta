@@ -535,10 +535,14 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         parts.push((cursor, word & 3, body));
     }
     // Each segment is copied into place by the thread that decoded it: copying them all
-    // afterwards, on one thread, took as long as decoding on several.
-    let mut out = vec![0; new_len];
-    let places: Vec<std::sync::Mutex<&mut [u8]>> =
-        out.chunks_mut(segment).map(std::sync::Mutex::new).collect();
+    // afterwards, on one thread, took as long as decoding on several. The places are not
+    // zeroed first: that was a pass over all of the output for nothing.
+    let mut out: Vec<u8> = Vec::with_capacity(new_len);
+    let places: Vec<std::sync::Mutex<&mut [std::mem::MaybeUninit<u8>]>> = out.spare_capacity_mut()
+        [..new_len]
+        .chunks_mut(segment)
+        .map(std::sync::Mutex::new)
+        .collect();
     let done = parallel(count, threads_available(), |k| {
         let (cursor, layout, body) = parts[k];
         let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
@@ -546,11 +550,19 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         if part.len() != place.len() {
             return Err(Error::Corrupt);
         }
-        place.copy_from_slice(&part);
+        for (to, &byte) in place.iter_mut().zip(&part) {
+            to.write(byte);
+        }
         Ok(())
     });
     drop(places);
     done.into_iter().collect::<Result<(), Error>>()?;
+    // SAFETY: the places cover the first `new_len` bytes of the capacity, and every one of
+    // them was written in full: an error or a part of another length returned above.
+    #[allow(unsafe_code)]
+    unsafe {
+        out.set_len(new_len);
+    }
     Ok(out)
 }
 
