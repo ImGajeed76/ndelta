@@ -176,7 +176,8 @@ Its first bits:
 Then per sequence:
 
 - literal-run code in context `kind`, then each literal in the context the table set assigns
-  to the byte before it (32 clusters of byte values, `literal_context` in `fast_tables.rs`);
+  to its `codec::lit_context` value (byte before, class of the byte two before): 48
+  clusters, `literal_context` in `fast_tables.rs`;
 - unless the output is complete: source code, in context `0` if `run > 0`, else
   `1 + kind`; then a length code in context of the copy's kind. Source codes: 0–3 the
   repeats, 4 the diagonal, 5 a base copy at the repeat delta position (valid when

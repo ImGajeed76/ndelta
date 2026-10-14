@@ -859,7 +859,7 @@ impl Parser<'_> {
     #[allow(clippy::cast_possible_truncation)]
     fn relax_literal(&mut self, j: usize, i: usize, st: &State) {
         let price = if self.cfg.fast {
-            crate::fast::prices().literal(crate::codec::before_byte(self.prev(i)), self.new[i])
+            crate::fast::prices().literal(self.prev(i), self.new[i])
         } else {
             self.model.prepare_literal(self.prev(i));
             let matched = st.match_byte(self.base, &self.new[..i]);

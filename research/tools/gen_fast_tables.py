@@ -2,12 +2,13 @@
 
 Usage: python3 -I gen_fast_tables.py OUT.rs DUMPS_SET0 [-- DUMPS_SET1 ...]
 Symbol and context definitions must match crates/ndelta/src/fast.rs. Literal contexts are
-clusters of the byte before, per set: starting from one per byte value, the two whose merged
-statistics lose the fewest bits are merged until LITERAL_CONTEXTS remain.
+clusters of codec::lit_context values (byte before, class of the byte two before), per set:
+the two whose merged statistics lose the fewest bits are merged until LITERAL_CONTEXTS
+remain.
 """
 import sys, collections, math
 
-LITERAL_CONTEXTS = 32
+LITERAL_CONTEXTS = 48
 
 SCALE = 1 << 12
 ESC_FREQ = 4
@@ -44,27 +45,57 @@ def entropy(v):
     n = sum(v)
     return n * math.log2(n) - sum(x * math.log2(x) for x in v if x) if n else 0.0
 
+EARLIER_CLASSES = 5
+# Literal contexts of the byte before with its earlier byte's class kept apart need this many
+# training literals; the others share one statistic per byte before.
+MIN_SPLIT = 64
+
+def earlier_class(b):
+    c = chr(b)
+    if "a" <= c <= "z" or "A" <= c <= "Z": return 0
+    if c in " \t": return 1
+    if c == "\n": return 3
+    if "0" <= c <= "9": return 4
+    return 2
+
 def literal_contexts(followers):
-    """Maps each byte value to a literal context by agglomerating `followers[b]`, the counts
-    of the literal bytes that followed byte b."""
-    groups = {b: (list(followers[b]), [b]) for b in range(256)}
+    """Maps each codec::lit_context value (class of the byte two before * 256 + byte before)
+    to a literal context by agglomerating `followers`, the counts of the literal bytes that
+    followed each."""
+    units = {}
+    for p in range(256):
+        shared = [0] * 256
+        for e in range(EARLIER_CLASSES):
+            counts = followers[e * 256 + p]
+            if sum(counts) >= MIN_SPLIT:
+                units[e * 256 + p] = (list(counts), [e * 256 + p])
+            else:
+                shared = [x + y for x, y in zip(shared, counts)]
+        members = [e * 256 + p for e in range(EARLIER_CLASSES) if e * 256 + p not in units]
+        if sum(shared) or p == 0:
+            units[-1 - p] = (shared, members)
+    groups = units
+    ent = {k: entropy(v[0]) for k, v in groups.items()}
     def merge_cost(a, b):
         m = [x + y for x, y in zip(groups[a][0], groups[b][0])]
-        return entropy(m) - entropy(groups[a][0]) - entropy(groups[b][0])
-    cost = {(a, b): merge_cost(a, b) for a in groups for b in groups if a < b}
+        return entropy(m) - ent[a] - ent[b]
+    keys = sorted(groups)
+    cost = {(a, b): merge_cost(a, b) for i, a in enumerate(keys) for b in keys[i + 1:]}
     while len(groups) > LITERAL_CONTEXTS:
         a, b = min(cost, key=lambda k: (cost[k], k))
         groups[a] = ([x + y for x, y in zip(groups[a][0], groups[b][0])], groups[a][1] + groups[b][1])
+        ent[a] = entropy(groups[a][0])
         del groups[b]
         cost = {k: v for k, v in cost.items() if a not in k and b not in k}
         for c in groups:
             if c != a:
                 cost[(min(a, c), max(a, c))] = merge_cost(min(a, c), max(a, c))
-    ctx = [0] * 256
+    ctx = [None] * (EARLIER_CLASSES * 256)
     for i, a in enumerate(sorted(groups)):
-        for b in groups[a][1]:
-            ctx[b] = i
-    return ctx
+        for k in groups[a][1]:
+            ctx[k] = i
+    fallback = ctx[0]
+    return [fallback if c is None else c for c in ctx]
 
 def count(paths, lit_ctx):
     runs = collections.defaultdict(collections.Counter)    # by previous kind
@@ -85,10 +116,10 @@ def count(paths, lit_ctx):
             if f[0] == "L":
                 run += int(f[1])
                 before = int(f[2], 16)
-                data = bytes.fromhex(f[3]) if len(f) > 3 else b""
-                for b in data:
-                    lits[lit_ctx[before]][b] += 1
-                    before = b
+                earlier = int(f[4], 16)
+                for b in bytes.fromhex(f[3]):
+                    lits[lit_ctx[earlier_class(earlier) * 256 + before]][b] += 1
+                    earlier, before = before, b
                 continue
             kind, ln, dist = f[1], int(f[2]), int(f[3])
             runs[prev][len_code(run)] += 1
@@ -157,15 +188,16 @@ for arg in sys.argv[2:]:
 sets.append(current)
 
 def literal_followers(paths):
-    followers = [[0] * 256 for _ in range(256)]
+    followers = [[0] * 256 for _ in range(EARLIER_CLASSES * 256)]
     for path in paths:
         for line in open(path):
             f = line.split()
-            if f and f[0] == "L" and len(f) > 3:
+            if f and f[0] == "L":
                 before = int(f[2], 16)
+                earlier = int(f[4], 16)
                 for b in bytes.fromhex(f[3]):
-                    followers[before][b] += 1
-                    before = b
+                    followers[earlier_class(earlier) * 256 + before][b] += 1
+                    earlier, before = before, b
     return followers
 
 with open(sys.argv[1], "w") as fh:
@@ -179,7 +211,7 @@ with open(sys.argv[1], "w") as fh:
         runs, srcs, lens, lits = count(paths, lit_ctx)
         fh.write("    TableSet {\n")
         fh.write("        literal_context: [\n")
-        for r in range(0, 256, 16):
+        for r in range(0, len(lit_ctx), 16):
             fh.write("            " + ", ".join(str(c) for c in lit_ctx[r:r + 16]) + ",\n")
         fh.write("        ],\n")
         fh.write("        runs: " + emit_tables(runs, 6) + ",\n")

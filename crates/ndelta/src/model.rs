@@ -431,7 +431,13 @@ impl LitCoder {
         // The rest of the tree, with both children's probabilities loaded before the bit
         // that chooses between them is known.
         let mut prob = *self.prob(t, node);
-        let (probs, sums) = (&mut self.probs[t * LIT_TABLE..], &self.cumulative[t]);
+        let ctx = self.contexts[t];
+        let sums = Weights {
+            own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
+            o0: &self.o0,
+            prior: crate::lit_prior::row(usize::from(ctx)),
+        };
+        let probs = &mut self.probs[t * LIT_TABLE..];
         let Some(probs) = probs.first_chunk_mut::<0x100>() else {
             return 0;
         };
@@ -447,7 +453,7 @@ impl LitCoder {
             }
             prob = children[usize::from(bit)];
             if prob == 0 {
-                prob = Self::node_seed(sums, node);
+                prob = Self::node_seed(&sums, node);
                 probs[node] = prob;
             }
         }

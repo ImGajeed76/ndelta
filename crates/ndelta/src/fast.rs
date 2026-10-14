@@ -10,15 +10,18 @@
 use std::sync::OnceLock;
 
 use crate::Error;
-use crate::codec::{DIAGONAL, REPS, Src, State};
+use crate::codec::{DIAGONAL, EARLIER_CLASSES, REPS, Src, State, lit_context};
+
+/// Values of [`lit_context`].
+const LIT_CONTEXT_VALUES: usize = 256 * EARLIER_CLASSES;
 use crate::fast_tables::{LITERAL_CONTEXTS, SETS};
 
 /// One set of trained frequencies (symbol, frequency) per context of each group.
 #[derive(Debug)]
 pub(crate) struct TableSet {
-    /// Literal context of each byte value, for the literal after it: clusters of byte values
-    /// that tend to be followed by the same bytes.
-    pub(crate) literal_context: [u8; 256],
+    /// Literal context of each [`lit_context`] value (byte before, class of the byte two
+    /// before): clusters of values that tend to be followed by the same bytes.
+    pub(crate) literal_context: [u8; LIT_CONTEXT_VALUES],
     pub(crate) runs: &'static [&'static [(u16, u16)]],
     pub(crate) sources: &'static [&'static [(u16, u16)]],
     pub(crate) lengths: &'static [&'static [(u16, u16)]],
@@ -93,20 +96,25 @@ struct Table {
     escape: usize,
 }
 
-impl Table {
-    #[allow(clippy::cast_possible_truncation)]
-    fn new(trained: &[(u16, u16)], alphabet: usize) -> Self {
-        let mut freq = vec![0u16; alphabet + 1];
-        if trained.is_empty() {
-            freq[alphabet] = SCALE as u16;
-        } else {
-            for &(symbol, f) in trained {
-                freq[usize::from(symbol)] = f;
-            }
-            freq[alphabet] = ESC_FREQ;
+/// Frequencies of a trained table over `alphabet` symbols plus the escape.
+#[allow(clippy::cast_possible_truncation)]
+fn trained_freq(trained: &[(u16, u16)], alphabet: usize) -> Vec<u16> {
+    let mut freq = vec![0u16; alphabet + 1];
+    if trained.is_empty() {
+        freq[alphabet] = SCALE as u16;
+    } else {
+        for &(symbol, f) in trained {
+            freq[usize::from(symbol)] = f;
         }
+        freq[alphabet] = ESC_FREQ;
+    }
+    freq
+}
+
+impl Table {
+    fn new(trained: &[(u16, u16)], alphabet: usize) -> Self {
         Self {
-            fse: crate::fse::Table::new(&freq),
+            fse: crate::fse::Table::new(&trained_freq(trained, alphabet)),
             escape: alphabet,
         }
     }
@@ -117,7 +125,7 @@ impl Table {
 }
 
 struct Tables {
-    literal_context: &'static [u8; 256],
+    literal_context: &'static [u8; LIT_CONTEXT_VALUES],
     runs: Vec<Table>,
     sources: Vec<Table>,
     lengths: Vec<Table>,
@@ -136,26 +144,33 @@ impl Tables {
     }
 }
 
-fn all_tables() -> &'static [Tables] {
-    static TABLES: OnceLock<Vec<Tables>> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        SETS.iter()
-            .map(|set| Tables {
-                literal_context: &set.literal_context,
-                runs: set.runs.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
-                sources: set
-                    .sources
-                    .iter()
-                    .map(|t| Table::new(t, SRC_CODES))
-                    .collect(),
-                lengths: set
-                    .lengths
-                    .iter()
-                    .map(|t| Table::new(t, LEN_CODES))
-                    .collect(),
-                literals: set.literals.iter().map(|t| Table::new(t, 256)).collect(),
-            })
-            .collect()
+/// The coding tables of table set `set` (below `SETS.len()`), built on first use: a delta
+/// needs only one set.
+fn set_tables(set: usize) -> &'static Tables {
+    static TABLES: [OnceLock<Tables>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
+    let trained = &SETS[set];
+    TABLES[set].get_or_init(|| Tables {
+        literal_context: &trained.literal_context,
+        runs: trained
+            .runs
+            .iter()
+            .map(|t| Table::new(t, LEN_CODES))
+            .collect(),
+        sources: trained
+            .sources
+            .iter()
+            .map(|t| Table::new(t, SRC_CODES))
+            .collect(),
+        lengths: trained
+            .lengths
+            .iter()
+            .map(|t| Table::new(t, LEN_CODES))
+            .collect(),
+        literals: trained
+            .literals
+            .iter()
+            .map(|t| Table::new(t, 256))
+            .collect(),
     })
 }
 
@@ -171,7 +186,7 @@ const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LI
 /// A symbol or raw bits, before tables are chosen.
 #[derive(Clone, Copy)]
 enum Item {
-    Symbol { group: u8, ctx: u8, symbol: u16 },
+    Symbol { group: u8, ctx: u16, symbol: u16 },
     Bits(u64, u32),
 }
 
@@ -200,7 +215,7 @@ impl Writer {
     fn symbol(&mut self, group: usize, ctx: usize, symbol: usize) {
         self.items.push(Item::Symbol {
             group: group as u8,
-            ctx: ctx as u8,
+            ctx: ctx as u16,
             symbol: symbol as u16,
         });
     }
@@ -357,7 +372,7 @@ fn choose_set(items: &[Item]) -> usize {
 
 fn finish(items: &[Item], out: &mut Vec<u8>) {
     let set = choose_set(items);
-    let static_tables = &all_tables()[set];
+    let static_tables = set_tables(set);
     let static_prices = &all_prices()[set];
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
         .map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]])
@@ -472,8 +487,11 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
         }
         w.length(RUNS_GROUP, st.kind(), run as u64);
         for p in i..i + run {
-            let before = if p == 0 { 0 } else { new[p - 1] };
-            w.symbol(LITERALS_GROUP, usize::from(before), usize::from(new[p]));
+            w.symbol(
+                LITERALS_GROUP,
+                usize::from(lit_context(new, p)),
+                usize::from(new[p]),
+            );
         }
         i += run;
         if run > 0 {
@@ -522,15 +540,15 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
 
 /// Exact static prices, in `1 / 2^PRICE_FRAC` bits, for parsing towards the fast layout.
 pub(crate) struct Prices {
-    literal_context: &'static [u8; 256],
+    literal_context: &'static [u8; LIT_CONTEXT_VALUES],
     runs: Vec<Vec<u32>>,
     sources: Vec<Vec<u32>>,
     lengths: Vec<Vec<u32>>,
     literals: Vec<Vec<u32>>,
 }
 
-/// Price of each symbol of `table`, escaped ones including their raw bits.
-fn symbol_prices(table: &Table, escape_bits: u32) -> Vec<u32> {
+/// Price of each symbol of a trained table, escaped ones including their raw bits.
+fn symbol_prices(trained: &[(u16, u16)], alphabet: usize, escape_bits: u32) -> Vec<u32> {
     let frac = crate::rc::PRICE_FRAC;
     let cost = |f: u16| -> u32 {
         let bits = f64::from(SCALE_BITS) - f64::from(f).log2();
@@ -538,42 +556,30 @@ fn symbol_prices(table: &Table, escape_bits: u32) -> Vec<u32> {
         let scaled = (bits * f64::from(1u32 << frac)).round() as u32;
         scaled
     };
-    let escape = cost(table.freq(table.escape)) + (escape_bits << frac);
-    (0..table.escape)
-        .map(|s| match table.freq(s) {
-            0 => escape,
-            f => cost(f),
-        })
+    let freq = trained_freq(trained, alphabet);
+    let escape = cost(freq[alphabet]) + (escape_bits << frac);
+    freq[..alphabet]
+        .iter()
+        .map(|&f| if f == 0 { escape } else { cost(f) })
         .collect()
 }
 
 fn all_prices() -> &'static [Prices] {
     static PRICES: OnceLock<Vec<Prices>> = OnceLock::new();
     PRICES.get_or_init(|| {
-        all_tables()
-            .iter()
+        let group = |tables: &[&[(u16, u16)]], alphabet: usize, escape_bits: u32| {
+            tables
+                .iter()
+                .map(|t| symbol_prices(t, alphabet, escape_bits))
+                .collect()
+        };
+        SETS.iter()
             .map(|t| Prices {
-                literal_context: t.literal_context,
-                runs: t
-                    .runs
-                    .iter()
-                    .map(|x| symbol_prices(x, LEN_ESC_BITS))
-                    .collect(),
-                sources: t
-                    .sources
-                    .iter()
-                    .map(|x| symbol_prices(x, SRC_ESC_BITS))
-                    .collect(),
-                lengths: t
-                    .lengths
-                    .iter()
-                    .map(|x| symbol_prices(x, LEN_ESC_BITS))
-                    .collect(),
-                literals: t
-                    .literals
-                    .iter()
-                    .map(|x| symbol_prices(x, LIT_ESC_BITS))
-                    .collect(),
+                literal_context: &t.literal_context,
+                runs: group(t.runs, LEN_CODES, LEN_ESC_BITS),
+                sources: group(t.sources, SRC_CODES, SRC_ESC_BITS),
+                lengths: group(t.lengths, LEN_CODES, LEN_ESC_BITS),
+                literals: group(t.literals, 256, LIT_ESC_BITS),
             })
             .collect()
     })
@@ -604,8 +610,8 @@ impl Prices {
 
     /// A literal `byte` following `before`.
     #[inline]
-    pub(crate) fn literal(&self, before: u8, byte: u8) -> u32 {
-        self.literals[usize::from(self.literal_context[usize::from(before)])][usize::from(byte)]
+    pub(crate) fn literal(&self, ctx: u16, byte: u8) -> u32 {
+        self.literals[usize::from(self.literal_context[usize::from(ctx)])][usize::from(byte)]
     }
 
     /// Everything a copy from `src` costs except its length: the literal run before it and
@@ -738,9 +744,6 @@ impl Reader<'_> {
     }
 }
 
-/// Outputs from this size on look literal tables up by the byte before.
-const BY_BYTE_MIN: usize = 1 << 16;
-
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(
     base: &[u8],
@@ -755,7 +758,10 @@ pub(crate) fn decode(
         inner: crate::fse::Reader::new(data)?,
     };
     let set = usize::try_from(r.bits(SET_BITS)?).map_err(|_| Error::Corrupt)?;
-    let t = all_tables().get(set).ok_or(Error::Corrupt)?;
+    if set >= SETS.len() {
+        return Err(Error::Corrupt);
+    }
+    let t = set_tables(set);
     let fitted = r.read_tables()?;
     let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
@@ -763,19 +769,8 @@ pub(crate) fn decode(
         std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
     let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
-    // Literal tables by the byte before: the class lookup off the path from one literal to
-    // the next.
-    // For larger outputs, literal tables by the byte before: the class lookup off the path
-    // from one literal to the next.
-    let by_class: [&[u32]; CONTEXTS[LITERALS_GROUP]] =
+    let by_context: [&[u32]; CONTEXTS[LITERALS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx).fse.states());
-    let by_byte = (new_len >= BY_BYTE_MIN).then(|| {
-        let mut by_byte = [by_class[0]; 256];
-        for (states, &class) in by_byte.iter_mut().zip(t.literal_context) {
-            *states = by_class[usize::from(class)];
-        }
-        by_byte
-    });
     let mut out = Vec::with_capacity(
         new_len.min(
             base.len()
@@ -789,18 +784,13 @@ pub(crate) fn decode(
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
-        let mut before = out.last().copied().unwrap_or(0);
         for _ in 0..run {
-            let states = match &by_byte {
-                Some(by_byte) => by_byte[usize::from(before)],
-                None => by_class[usize::from(t.literal_context[usize::from(before)])],
-            };
-            let b = match r.inner.symbol_in(states)? {
+            let ctx = usize::from(t.literal_context[usize::from(lit_context(&out, out.len()))]);
+            let b = match r.inner.symbol_in(by_context[ctx])? {
                 256 => r.bits(LIT_ESC_BITS)?,
                 b => b as u64,
             };
-            before = u8::try_from(b).map_err(|_| Error::Corrupt)?;
-            out.push(before);
+            out.push(u8::try_from(b).map_err(|_| Error::Corrupt)?);
         }
         if run > 0 {
             st.push_literals(run);
@@ -865,7 +855,7 @@ mod tests {
 
     #[test]
     fn tables_cover_the_scale() {
-        for t in all_tables() {
+        for t in (0..SETS.len()).map(set_tables) {
             for table in t
                 .runs
                 .iter()
