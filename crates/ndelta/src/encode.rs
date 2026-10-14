@@ -1311,7 +1311,7 @@ const MERGE_SIMILAR_GAP: usize = 1 << 16;
 
 /// Percent of a stretch that must match along the diagonal for [`merge_diagonals`] to bridge
 /// it beyond `MERGE_GAP`: in binary data, and in text.
-const MERGE_SIMILAR: usize = 50;
+const MERGE_SIMILAR: usize = 70;
 const TEXT_MERGE_SIMILAR: usize = 90;
 
 /// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
