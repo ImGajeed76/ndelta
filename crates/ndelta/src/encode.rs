@@ -1612,7 +1612,7 @@ fn approximate(
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
     // where decode speed matters most, a lot.
     let margin = if quick {
-        crate::tune::get("QMARGIN", QUICK_APPROXIMATE_MARGIN)
+        QUICK_APPROXIMATE_MARGIN
     } else {
         APPROXIMATE_MARGIN
     };
@@ -1654,33 +1654,7 @@ fn approximate(
     let Some(mut smallest) = smallest else {
         return best;
     };
-    let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
-    let mut variants = vec![(first, LiteralMode::ApproximateAhead)];
-    if !records_family {
-        variants.push((extended.clone(), LiteralMode::Approximate));
-        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
-    }
-    if records_family {
-        variants.push((extended, LiteralMode::ApproximateClusters));
-        let records = merge_diagonals(
-            base,
-            new,
-            &absolute,
-            true,
-            MIN_JOINS,
-            MERGE_RECENT_RECORDS,
-            similar,
-        )
-        .unwrap_or_else(|| chained.clone());
-        variants.push((
-            canonical_ops(&extend_forward(base, new, &records), cursor),
-            LiteralMode::ApproximateClusters,
-        ));
-        variants.push((
-            canonical_ops(&records, cursor),
-            LiteralMode::ApproximateClusters,
-        ));
-    }
+    let variants = later_variants(base, new, &absolute, &chained, first, cursor, similar);
     for (variant, mode) in &variants {
         if let Some(candidate) =
             encode_approximate(base, new, variant, cursor, *mode, smallest.len())
@@ -1692,6 +1666,49 @@ fn approximate(
         best = (smallest, Layout::Separated);
     }
     best
+}
+
+/// The approximate candidates tried after the first (`first`, from `chained`): the
+/// look-ahead variant of it, and the rest of its family (records when `similar` is the text
+/// threshold).
+fn later_variants(
+    base: &[u8],
+    new: &[u8],
+    absolute: &[(Option<Src>, usize)],
+    chained: &[(Option<Src>, usize)],
+    first: Ops,
+    cursor: usize,
+    similar: usize,
+) -> Vec<(Ops, LiteralMode)> {
+    let records_family = similar == TEXT_MERGE_SIMILAR;
+    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+    let mut variants = vec![(first, LiteralMode::ApproximateAhead)];
+    if !records_family {
+        variants.push((extended.clone(), LiteralMode::Approximate));
+        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+    }
+    if records_family {
+        variants.push((extended, LiteralMode::ApproximateClusters));
+        let records = merge_diagonals(
+            base,
+            new,
+            absolute,
+            true,
+            MIN_JOINS,
+            MERGE_RECENT_RECORDS,
+            similar,
+        )
+        .unwrap_or_else(|| chained.to_vec());
+        variants.push((
+            canonical_ops(&extend_forward(base, new, &records), cursor),
+            LiteralMode::ApproximateClusters,
+        ));
+        variants.push((
+            canonical_ops(&records, cursor),
+            LiteralMode::ApproximateClusters,
+        ));
+    }
+    variants
 }
 
 /// Approximate copies must make the delta smaller by at least `1/APPROXIMATE_MARGIN`, or
