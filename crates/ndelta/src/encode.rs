@@ -1559,10 +1559,9 @@ fn approximate(
     }
     // Clusters pay off on archives of text, merged across their headers; the look-ahead and
     // plain modes on machine code. The first candidate is from the family that fits the data;
-    // besides the look-ahead variant of it, only that family is tried, and the fastest level
-    // never tries clusters. In text, a stretch is bridged only where nearly all of it matches:
+    // besides the look-ahead variant of it, only that family is tried. In text, a stretch is bridged only where nearly all of it matches:
     // half-matching text is an edit, not a moved field.
-    let records_family = !quick && looks_textual(new);
+    let records_family = looks_textual(new);
     let similar = if records_family {
         TEXT_MERGE_SIMILAR
     } else {
