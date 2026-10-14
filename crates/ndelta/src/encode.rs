@@ -2430,7 +2430,7 @@ fn difference_literals(
 }
 
 /// The coding of the fastest level's binary parse: approximate copies chained along
-/// diagonals (inline literals, flags that look ahead) where chaining shrinks the operations
+/// diagonals (inline literals) where chaining shrinks the operations
 /// enough for them to be clearly smaller, else the fast layout. Measured on the binary sets,
 /// where chaining leaves under `APPROXIMATE_SHARE`% of the operations, approximate copies
 /// were 0.7 to 0.9 times the fast layout's size; above it, 0.8 to 1.
@@ -2481,15 +2481,54 @@ fn machine_approximate(
     } else {
         chained
     };
+    let mode = if plain_flags_fit(base, new, &chained) {
+        LiteralMode::InlineApproximate
+    } else {
+        LiteralMode::InlineApproximateAhead
+    };
     let chained = canonical_ops(&chained, cursor);
-    encode_approximate(
-        base,
-        new,
-        &chained,
-        cursor,
-        LiteralMode::InlineApproximateAhead,
-        usize::MAX,
-    )
+    encode_approximate(base, new, &chained, cursor, mode, usize::MAX)
+}
+
+/// [`plain_flags_fit`] looks at every this many copies.
+const FLAG_SAMPLE: usize = 8;
+
+/// Whether the change flags of approximate copies cost less in the context of the whole
+/// base byte before than in that of the high halves of the bytes before and after (machine
+/// code differs in which predicts its changed addresses better), estimated from the entropy
+/// of the flags per context over the copied bytes of every `FLAG_SAMPLE`th of the absolute
+/// operations.
+#[allow(clippy::cast_precision_loss)]
+fn plain_flags_fit(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> bool {
+    let mut plain = [[0u32; 2]; 256];
+    let mut ahead = [[0u32; 2]; 256];
+    let mut o = 0;
+    for (n, &(src, len)) in ops.iter().enumerate() {
+        if let Some(Src::Base(offset)) = src
+            && n % FLAG_SAMPLE == 0
+        {
+            for k in 1..len.saturating_sub(1) {
+                let q = offset + k;
+                let changed = usize::from(new[o + k] != base[q]);
+                let before = base[q - 1];
+                plain[usize::from(before)][changed] += 1;
+                ahead[usize::from((before & 0xf0) | (base[q + 1] >> 4))][changed] += 1;
+            }
+        }
+        o += len;
+    }
+    let bits = |table: &[[u32; 2]; 256]| -> f64 {
+        table
+            .iter()
+            .map(|&[same, changed]| {
+                let (same, changed) = (f64::from(same), f64::from(changed));
+                let total = same + changed;
+                let bits = |x: f64| if x > 0.0 { x * (total / x).log2() } else { 0.0 };
+                bits(same) + bits(changed)
+            })
+            .sum()
+    };
+    bits(&plain) < bits(&ahead)
 }
 
 /// The coding of a segment that looks like text in binary data at the fastest level (string
