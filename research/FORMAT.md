@@ -166,8 +166,8 @@ Its first bits:
 
 Then per sequence:
 
-- literal-run code in context `kind`, then each literal in the context of the byte class of
-  the byte before it;
+- literal-run code in context `kind`, then each literal in the context the table set assigns
+  to the byte before it (32 clusters of byte values, `literal_context` in `fast_tables.rs`);
 - unless the output is complete: source code, in context `0` if `run > 0`, else
   `1 + kind`; then a length code in context of the copy's kind.
 

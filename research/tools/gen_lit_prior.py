@@ -2,7 +2,7 @@
 
 Usage: python3 -I gen_lit_prior.py OUT.rs K DUMP...
 Each previous byte's followers are smoothed towards its byte class (K pseudo-observations),
-the class towards the overall frequencies. lit_class must match crates/ndelta/src/fast.rs.
+the class towards the overall frequencies.
 """
 import sys, collections
 def lit_class(b):

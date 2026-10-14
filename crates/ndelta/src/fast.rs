@@ -2,7 +2,7 @@
 //!
 //! A copy becomes a literal-run code, a source code and a length code (zstd-style: exact
 //! below 16, then two codes per power of two, the rest as raw bits), and literals are coded
-//! by the class of the byte before them. All symbols share one rANS stream whose
+//! in a context chosen by the byte before them. All symbols share one rANS stream whose
 //! frequencies are fixed, learned from real file histories (`fast_tables.rs`), so decoding
 //! needs no model setup and one table lookup per symbol. Symbols a table has never seen
 //! are sent as an escape followed by raw bits.
@@ -11,11 +11,14 @@ use std::sync::OnceLock;
 
 use crate::Error;
 use crate::codec::{DIAGONAL, REPS, Src, State};
-use crate::fast_tables::SETS;
+use crate::fast_tables::{LITERAL_CONTEXTS, SETS};
 
 /// One set of trained frequencies (symbol, frequency) per context of each group.
 #[derive(Debug)]
 pub(crate) struct TableSet {
+    /// Literal context of each byte value, for the literal after it: clusters of byte values
+    /// that tend to be followed by the same bytes.
+    pub(crate) literal_context: [u8; 256],
     pub(crate) runs: &'static [&'static [(u16, u16)]],
     pub(crate) sources: &'static [&'static [(u16, u16)]],
     pub(crate) lengths: &'static [&'static [(u16, u16)]],
@@ -79,40 +82,6 @@ const fn kind_of(src: Src) -> usize {
     }
 }
 
-/// Class of the byte before a literal, the literal's context.
-pub(crate) const fn lit_class(b: u8) -> usize {
-    match b {
-        b'a'..=b'z' => 0,
-        b'A'..=b'Z' => 1,
-        b'0'..=b'9' => 2,
-        b' ' => 3,
-        b'\n' => 4,
-        b'\t' | b'\r' => 5,
-        b'(' | b'[' | b'{' | b'<' => 6,
-        b')' | b']' | b'}' | b'>' => 7,
-        b'.' | b',' | b';' | b':' => 8,
-        b'"' | b'\'' | b'`' => 9,
-        b'_' | b'-' => 10,
-        b'=' | b'+' | b'*' | b'/' | b'%' | b'&' | b'|' | b'!' | b'^' | b'~' => 11,
-        b'#' | b'@' | b'$' | b'\\' => 12,
-        128..=255 => 13,
-        0 => 14,
-        _ => 15,
-    }
-}
-
-/// [`lit_class`] of every byte.
-#[allow(clippy::cast_possible_truncation)]
-const LIT_CLASSES: [u8; 256] = {
-    let mut classes = [0; 256];
-    let mut b = 0;
-    while b < 256 {
-        classes[b] = lit_class(b as u8) as u8;
-        b += 1;
-    }
-    classes
-};
-
 /// One context's static distribution: a tANS table over the alphabet plus an escape.
 struct Table {
     fse: crate::fse::Table,
@@ -143,10 +112,23 @@ impl Table {
 }
 
 struct Tables {
+    literal_context: &'static [u8; 256],
     runs: Vec<Table>,
     sources: Vec<Table>,
     lengths: Vec<Table>,
     literals: Vec<Table>,
+}
+
+impl Tables {
+    /// Context index within `group` of a symbol recorded with `ctx` (for literals, the byte
+    /// before).
+    fn context(&self, group: usize, ctx: usize) -> usize {
+        if group == LITERALS_GROUP {
+            usize::from(self.literal_context[ctx])
+        } else {
+            ctx
+        }
+    }
 }
 
 fn all_tables() -> &'static [Tables] {
@@ -154,6 +136,7 @@ fn all_tables() -> &'static [Tables] {
     TABLES.get_or_init(|| {
         SETS.iter()
             .map(|set| Tables {
+                literal_context: &set.literal_context,
                 runs: set.runs.iter().map(|t| Table::new(t, LEN_CODES)).collect(),
                 sources: set
                     .sources
@@ -293,7 +276,7 @@ fn description_bits(freq: &[u16]) -> u64 {
 }
 
 /// Contexts per group.
-const CONTEXTS: [usize; GROUPS] = [6, 7, 6, 16];
+const CONTEXTS: [usize; GROUPS] = [6, 7, 6, LITERAL_CONTEXTS];
 
 /// Tables a delta brings for itself: one for a whole group, or some for single contexts.
 #[derive(Default)]
@@ -378,8 +361,10 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
     for item in items {
         if let Item::Symbol { group, ctx, symbol } = *item {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+            let cost = u64::from(static_prices.symbol(g, c, s));
+            let c = static_tables.context(g, c);
             counts[g][c][s] += 1;
-            static_cost[g][c] += u64::from(static_prices.symbol(g, c, s));
+            static_cost[g][c] += cost;
         }
     }
     let flag = 1u64 << crate::rc::PRICE_FRAC;
@@ -446,7 +431,8 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
             Item::Bits(value, count) => events.push(Event::Bits(value, count)),
             Item::Symbol { group, ctx, symbol } => {
                 let g = usize::from(group);
-                let table = fitted.table(static_tables, g, usize::from(ctx));
+                let table =
+                    fitted.table(static_tables, g, static_tables.context(g, usize::from(ctx)));
                 if table.freq(usize::from(symbol)) == 0 {
                     #[allow(clippy::cast_possible_truncation)]
                     events.push(Event::Symbol(&table.fse, table.escape as u16));
@@ -482,7 +468,7 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
         w.length(RUNS_GROUP, st.kind(), run as u64);
         for p in i..i + run {
             let before = if p == 0 { 0 } else { new[p - 1] };
-            w.symbol(LITERALS_GROUP, lit_class(before), usize::from(new[p]));
+            w.symbol(LITERALS_GROUP, usize::from(before), usize::from(new[p]));
         }
         i += run;
         if run > 0 {
@@ -529,6 +515,7 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
 
 /// Exact static prices, in `1 / 2^PRICE_FRAC` bits, for parsing towards the fast layout.
 pub(crate) struct Prices {
+    literal_context: &'static [u8; 256],
     runs: Vec<Vec<u32>>,
     sources: Vec<Vec<u32>>,
     lengths: Vec<Vec<u32>>,
@@ -559,6 +546,7 @@ fn all_prices() -> &'static [Prices] {
         all_tables()
             .iter()
             .map(|t| Prices {
+                literal_context: t.literal_context,
                 runs: t
                     .runs
                     .iter()
@@ -590,13 +578,14 @@ pub(crate) fn prices() -> &'static Prices {
 }
 
 impl Prices {
-    /// Static price of `symbol` in context `ctx` of `group`, escape bits included.
+    /// Static price of `symbol` in context `ctx` of `group` (for literals, the byte before),
+    /// escape bits included.
     fn symbol(&self, group: usize, ctx: usize, symbol: usize) -> u32 {
         let table = match group {
             RUNS_GROUP => &self.runs[ctx],
             SOURCES_GROUP => &self.sources[ctx],
             LENGTHS_GROUP => &self.lengths[ctx],
-            _ => &self.literals[ctx],
+            _ => &self.literals[usize::from(self.literal_context[ctx])],
         };
         table[symbol]
     }
@@ -609,7 +598,7 @@ impl Prices {
     /// A literal `byte` following `before`.
     #[inline]
     pub(crate) fn literal(&self, before: u8, byte: u8) -> u32 {
-        self.literals[lit_class(before)][usize::from(byte)]
+        self.literals[usize::from(self.literal_context[usize::from(before)])][usize::from(byte)]
     }
 
     /// Everything a copy from `src` costs except its length: the literal run before it and
@@ -771,7 +760,7 @@ pub(crate) fn decode(
         std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx).fse.states());
     let by_byte = (new_len >= BY_BYTE_MIN).then(|| {
         let mut by_byte = [by_class[0]; 256];
-        for (states, &class) in by_byte.iter_mut().zip(&LIT_CLASSES) {
+        for (states, &class) in by_byte.iter_mut().zip(t.literal_context) {
             *states = by_class[usize::from(class)];
         }
         by_byte
@@ -793,7 +782,7 @@ pub(crate) fn decode(
         for _ in 0..run {
             let states = match &by_byte {
                 Some(by_byte) => by_byte[usize::from(before)],
-                None => by_class[usize::from(LIT_CLASSES[usize::from(before)])],
+                None => by_class[usize::from(t.literal_context[usize::from(before)])],
             };
             let b = match r.inner.symbol_in(states)? {
                 256 => r.bits(LIT_ESC_BITS)?,
