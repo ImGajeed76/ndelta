@@ -359,13 +359,9 @@ impl Approx {
         (0..WORD.min(k + 1)).find_map(|align| {
             let s = k - align;
             let d = word_diff(base, src + s, new.get(s..s + WORD)?);
-            let raw = self.words[0]
-                .iter()
-                .position(|&w| w == d)
-                .map(|i| (align, i, false));
+            let raw = find_word_in(&self.words[0], d).map(|i| (align, i, false));
             raw.or_else(|| {
-                let target = d.wrapping_add(shift);
-                let i = self.words[1].iter().position(|&w| w == target)?;
+                let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
                 Some((align, i, true))
             })
         })
@@ -442,7 +438,7 @@ impl Approx {
 
     fn push_word(&mut self, kind: usize, value: u32) {
         let words = &mut self.words[kind];
-        let i = words.iter().position(|&w| w == value).unwrap_or(WORDS - 1);
+        let i = find_word_in(words, value).unwrap_or(WORDS - 1);
         words[..=i].rotate_right(1);
         words[0] = value;
     }
@@ -586,7 +582,42 @@ impl Approx {
             }
             return;
         }
-        enc.fine_zeros(&mut self.changed, (k..end).map(context));
+        // Only two positions can have a gap context: between them the context is the base
+        // byte(s) around alone, read straight from the base.
+        let [c0, c1, c2] = self.changes;
+        let repeats = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at));
+        let mut k = k;
+        while k < end {
+            let next = repeats
+                .into_iter()
+                .filter(|&r| (k..end).contains(&r))
+                .min()
+                .unwrap_or(end);
+            let (from, to) = (src + k, src + next);
+            if from < to {
+                // The first byte may have none before it.
+                let lead = usize::from(from == 0);
+                if lead == 1 {
+                    enc.fine_zeros(&mut self.changed, std::iter::once(context(k)));
+                }
+                let before = &base[from + lead - 1..to - 1];
+                if self.ahead {
+                    let after = base.get(from + lead + 1..).unwrap_or_default();
+                    let after = after.iter().copied().chain(std::iter::repeat(0));
+                    let contexts = before.iter().zip(after).map(|(&b, a)| {
+                        usize::from((b & 0xf0) | (a >> 4)) * 2 * PERIODS
+                    });
+                    enc.fine_zeros(&mut self.changed, contexts);
+                } else {
+                    let contexts = before.iter().map(|&b| usize::from(b) * 2 * PERIODS);
+                    enc.fine_zeros(&mut self.changed, contexts);
+                }
+            }
+            if next < end {
+                enc.fine_zeros(&mut self.changed, std::iter::once(context(next)));
+            }
+            k = next + 1;
+        }
     }
 
     /// Decodes the flags of copy offsets from `k` on while they say unchanged, after an
@@ -784,6 +815,22 @@ fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
     rest.iter()
         .position(|&b| b == byte)
         .map(|j| words.len() * 8 + j)
+}
+
+/// The first index of `value` in `words`, compared 16 at a time (vector compares): this
+/// runs for every changed field of an approximate copy, twice per alignment tried.
+fn find_word_in(words: &[u32; WORDS], value: u32) -> Option<usize> {
+    let (chunks, _) = words.as_chunks::<16>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        let mut mask = 0u32;
+        for (j, &w) in chunk.iter().enumerate() {
+            mask |= u32::from(w == value) << j;
+        }
+        if mask != 0 {
+            return Some(c * 16 + mask.trailing_zeros() as usize);
+        }
+    }
+    None
 }
 
 /// Output position minus base position along a copy, as a 32-bit integer: a relative

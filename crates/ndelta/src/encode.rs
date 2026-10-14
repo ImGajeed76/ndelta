@@ -2621,15 +2621,38 @@ fn best_extension(new: &[u8], base: &[u8]) -> usize {
     let (mut score, mut best, mut best_len) = (0i64, 0i64, 0usize);
     let mut k = 0;
     while k < limit {
-        // Equal words only raise the score, so only their end can be a new best.
-        if k + 8 <= limit && new[k..k + 8] == base[k..k + 8] {
-            score += 8;
-            if score > best {
-                best = score;
-                best_len = k + 8;
+        if k + 8 <= limit {
+            let a: [u8; 8] = new[k..k + 8].try_into().unwrap_or_default();
+            let b: [u8; 8] = base[k..k + 8].try_into().unwrap_or_default();
+            // Equal words only raise the score, so only their end can be a new best.
+            if a == b {
+                score += 8;
+                if score > best {
+                    best = score;
+                    best_len = k + 8;
+                }
+                k += 8;
+                continue;
             }
-            k += 8;
-            continue;
+            // Away from the cutoff no byte of the word can stop the search, and a new best
+            // within it is where its running score first peaks: a table gives both.
+            if score - 8 >= best - EXTEND_SLACK {
+                let mut same = 0usize;
+                for j in 0..8 {
+                    same |= usize::from(a[j] == b[j]) << j;
+                }
+                let (total, peak, at) = EXTEND_STEPS[same];
+                if score + i64::from(peak) > best {
+                    best = score + i64::from(peak);
+                    best_len = k + usize::from(at);
+                }
+                score += i64::from(total);
+                if score < best - EXTEND_SLACK {
+                    break;
+                }
+                k += 8;
+                continue;
+            }
         }
         score += if new[k] == base[k] { 1 } else { -1 };
         if score > best {
@@ -2642,6 +2665,29 @@ fn best_extension(new: &[u8], base: &[u8]) -> usize {
     }
     best_len
 }
+
+/// For each set of equal bytes in a word (bit j: byte j equal), the score change over the
+/// word (+1 per equal byte, -1 per other), its highest running value, and the first length
+/// reaching that.
+const EXTEND_STEPS: [(i8, i8, u8); 256] = {
+    let mut table = [(0i8, 0i8, 0u8); 256];
+    let mut mask = 0;
+    while mask < 256 {
+        let (mut score, mut peak, mut at) = (0i8, i8::MIN, 0u8);
+        let mut j = 0u8;
+        while j < 8 {
+            score += if mask >> j & 1 == 1 { 1 } else { -1 };
+            if score > peak {
+                peak = score;
+                at = j + 1;
+            }
+            j += 1;
+        }
+        table[mask] = (score, peak, at);
+        mask += 1;
+    }
+    table
+};
 
 /// Whether `data` looks like text, ignoring zero bytes (archive headers are mostly
 /// padding): at least `TEXT_SHARE`% of the other bytes, sampled across the data, are
