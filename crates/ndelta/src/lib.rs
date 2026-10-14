@@ -502,7 +502,10 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     let count = new_len.div_ceil(segment);
     let mut parts = Vec::with_capacity(count.min(data.len()));
     for _ in 0..count {
-        let cursor = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+        let cursor = usize::try_from(next(&mut pos)?)
+            .ok()
+            .filter(|&c| c <= base.len())
+            .ok_or(Error::Corrupt)?;
         let word = next(&mut pos)?;
         let len = usize::try_from(word >> 2).map_err(|_| Error::Corrupt)?;
         let body = data
