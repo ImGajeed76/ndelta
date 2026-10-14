@@ -409,10 +409,15 @@ fn code(
     } else {
         shared.min_binary_segment_log(MIN_BINARY_SEGMENT_LOG)
     };
-    let segment_log = (new.len() / (2 * threads).max(1))
+    let mut segment_log = (new.len() / (2 * threads).max(1))
         .max(1)
         .ilog2()
         .max(min_log);
+    // At the fastest level (smaller binary segments), large binaries get segments of at least
+    // 2 MiB that keep the threads evenly busy.
+    if !textual && min_log < MIN_BINARY_SEGMENT_LOG {
+        segment_log = balanced_log(new.len(), threads, MIN_BINARY_SEGMENT_LOG + 1, segment_log);
+    }
     let segment = 1usize << segment_log;
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     if threads > 1 && new.len() >= 2 * segment && textual {
@@ -481,6 +486,22 @@ fn code(
         _ => coded,
     }
 }
+
+/// The largest segment size from `1 << lo` up to `1 << hi` with which `threads` threads
+/// finish coding `len` bytes of binary data nearly as soon as with any other: with about
+/// two segments per thread, the last round of segments often kept one thread busy while the
+/// others waited (52 MB on 3 threads: 7 segments of 8 MiB).
+fn balanced_log(len: usize, threads: usize, lo: u32, hi: u32) -> u32 {
+    let span = |log: u32| len.div_ceil(1 << log).div_ceil(threads.max(1)) << log;
+    let best = (lo..=hi).map(span).min().unwrap_or(usize::MAX);
+    (lo..=hi)
+        .rev()
+        .find(|&log| span(log) * BALANCE_SLACK <= best * (BALANCE_SLACK + 1))
+        .unwrap_or(hi)
+}
+
+/// [`balanced_log`] accepts a span this many parts in one longer than the shortest.
+const BALANCE_SLACK: usize = 10;
 
 fn layout_code(layout: encode::Layout) -> u64 {
     match layout {
