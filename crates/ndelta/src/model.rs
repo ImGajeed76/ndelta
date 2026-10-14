@@ -466,6 +466,7 @@ impl LitCoder {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
             o0: &self.o0,
             prior: crate::lit_prior::row(usize::from(ctx)),
+            prior_shift: self.prior_shift,
         };
         let probs = &mut self.probs[t * LIT_TABLE..];
         let Some(probs) = probs.first_chunk_mut::<0x100>() else {
