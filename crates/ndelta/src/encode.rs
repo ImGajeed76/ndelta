@@ -520,6 +520,9 @@ pub(crate) struct Config {
     index_shrink: u32,
     /// Whether binary data is parsed by [`Parser::scan`] and coded by [`scan_coding`].
     scan: bool,
+    /// Whether approximate copies of machine code are tried in every variant, rather than
+    /// the two that estimates pick.
+    approx_search: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -604,6 +607,7 @@ impl Config {
                 older_targets: false,
                 index_shrink: 0,
                 scan: true,
+                approx_search: false,
             },
             2 => Self {
                 scan: false,
@@ -622,6 +626,7 @@ impl Config {
                 fast: true,
                 fast_slack: 3,
                 older_targets: false,
+                approx_search: false,
                 ..Self::level(4)
             },
             4 => Self {
@@ -649,6 +654,7 @@ impl Config {
                 older_targets: true,
                 index_shrink: 1,
                 scan: false,
+                approx_search: true,
             },
             5 => Self {
                 suffix_array: true,
@@ -2156,7 +2162,7 @@ impl<'a> Shared<'a> {
         let base = self.base;
         let approximate = |best: (Vec<u8>, Layout), quick: bool| {
             if try_approximate {
-                approximate(base, new, ops, cursor, best, quick)
+                approximate(base, new, ops, cursor, best, (quick, cfg.approx_search))
             } else {
                 best
             }
@@ -2506,7 +2512,7 @@ fn approximate(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     best: (Vec<u8>, Layout),
-    quick: bool,
+    (quick, search): (bool, bool),
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
     if quick && ops.len() < QUICK_MIN_OPS {
@@ -2559,6 +2565,14 @@ fn approximate(
     } else {
         best.0.len() + best.0.len() / 10
     };
+    let machine = !records_family && !quick;
+    if machine && !search {
+        return clearly_smaller(
+            best,
+            machine_copies(base, new, &chained, cursor, close),
+            margin,
+        );
+    }
     // On machine code the inline coding usually wins: heavily changed code has many literals.
     let first_mode = if records_family {
         LiteralMode::ApproximateClusters
@@ -2591,8 +2605,16 @@ fn approximate(
         return best;
     };
     let variants = later_variants(
-        base, new, &absolute, &chained, &first, cursor, similar, quick,
+        base,
+        new,
+        &absolute,
+        &chained,
+        &first,
+        cursor,
+        similar,
+        (quick, search),
     );
+
     for (k, (variant, mode)) in variants.iter().enumerate() {
         // Merges often find nothing more, leaving variants that were tried already.
         let tried = |(ops, m): &(Ops, LiteralMode)| m == mode && ops == variant;
@@ -2605,10 +2627,57 @@ fn approximate(
             smallest = candidate;
         }
     }
-    if smallest.len() + best.0.len() / margin < best.0.len() {
-        best = (smallest, Layout::Separated);
+    clearly_smaller(best, Some(smallest), margin)
+}
+
+/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it, else
+/// `best`.
+fn clearly_smaller(
+    best: (Vec<u8>, Layout),
+    candidate: Option<Vec<u8>>,
+    margin: usize,
+) -> (Vec<u8>, Layout) {
+    match candidate {
+        Some(candidate) if candidate.len() + best.0.len() / margin < best.0.len() => {
+            (candidate, Layout::Separated)
+        }
+        _ => best,
     }
-    best
+}
+
+/// Approximate copies of machine code (`chained`, absolute operations), as they are and
+/// extended along their diagonals, each coded with inline literals and the change flags
+/// [`inline_flags`] picks: the smaller one, if below `limit` bytes. On the binary sets the
+/// smaller of the two came within 0.3% of the smallest of every variant.
+fn machine_copies(
+    base: &[u8],
+    new: &[u8],
+    chained: &[(Option<Src>, usize)],
+    cursor: usize,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    let mut smallest: Option<Vec<u8>> = None;
+    for ops in [chained.to_vec(), extend_forward(base, new, chained)] {
+        let limit = smallest.as_ref().map_or(limit, Vec::len);
+        let mode = inline_flags(base, new, &ops);
+        if let Some(coded) =
+            encode_approximate(base, new, &canonical_ops(&ops, cursor), cursor, mode, limit)
+            && coded.len() < limit
+        {
+            smallest = Some(coded);
+        }
+    }
+    smallest
+}
+
+/// The inline approximate mode whose change flags [`plain_flags_fit`] finds cheaper for the
+/// absolute operations `ops`.
+fn inline_flags(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> LiteralMode {
+    if plain_flags_fit(base, new, ops) {
+        LiteralMode::InlineApproximate
+    } else {
+        LiteralMode::InlineApproximateAhead
+    }
 }
 
 /// Base copies on one diagonal with a few bytes between them merged, those bytes coded as
@@ -2686,11 +2755,7 @@ fn machine_approximate(
             (chained, extended)
         };
     let coded = |ops: &[(Option<Src>, usize)], limit| {
-        let mode = if plain_flags_fit(base, new, ops) {
-            LiteralMode::InlineApproximate
-        } else {
-            LiteralMode::InlineApproximateAhead
-        };
+        let mode = inline_flags(base, new, ops);
         encode_approximate(base, new, &canonical_ops(ops, cursor), cursor, mode, limit)
     };
     let best = coded(&first, usize::MAX)?;
@@ -2829,9 +2894,10 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
 
 /// The approximate candidates tried after the first (`first`, from `chained`): the
 /// look-ahead variant of it, and the rest of its family (records when `similar` is the text
-/// threshold). The fastest level (`quick`) leaves out the extended records, which never won
-/// over the others on archives of text and tables, and on archives the look-ahead and
-/// forward-extended variants.
+/// threshold), plus on machine code the variants [`machine_copies`] picks from. Only the
+/// levels that `search` every variant try the extended records, which never won over the
+/// others on the text sets, and the inline variants of machine code; the fastest level
+/// (`quick`) also leaves out the look-ahead and forward-extended variants on archives.
 #[allow(clippy::too_many_arguments)]
 fn later_variants(
     base: &[u8],
@@ -2841,7 +2907,7 @@ fn later_variants(
     first: &[(Option<Src>, usize)],
     cursor: usize,
     similar: usize,
-    quick: bool,
+    (quick, search): (bool, bool),
 ) -> Vec<(Ops, LiteralMode)> {
     let mut variants = Vec::with_capacity(4);
     // The look-ahead flags and forward extension pay off on plain text and tables, hardly
@@ -2851,10 +2917,16 @@ fn later_variants(
         variants.push((first.to_vec(), LiteralMode::ApproximateAhead));
     }
     if similar != TEXT_MERGE_SIMILAR {
-        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+        let absolute_extended = extend_forward(base, new, chained);
+        let extended = canonical_ops(&absolute_extended, cursor);
         variants.push((first.to_vec(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::Approximate));
-        variants.push((extended, LiteralMode::ApproximateAhead));
+        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+        if search && !quick {
+            variants.push((first.to_vec(), LiteralMode::InlineApproximate));
+            let mode = inline_flags(base, new, &absolute_extended);
+            variants.push((extended, mode));
+        }
         return variants;
     }
     let records = merge_diagonals(
@@ -2871,7 +2943,7 @@ fn later_variants(
         let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
         variants.push((extended, LiteralMode::ApproximateClusters));
     }
-    if !quick {
+    if search {
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
             LiteralMode::ApproximateClusters,
