@@ -238,6 +238,7 @@ impl State {
         self.kind as usize
     }
 
+    #[inline]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
         self.kind = match copy {
             Src::Rep(0) => 1,
@@ -743,7 +744,7 @@ pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
 pub(crate) const EARLIER_CLASSES: usize = 5;
 
 /// Class of the byte two before a literal: letter, space or tab, other, newline, digit.
-const fn earlier_class(b: u8) -> u16 {
+pub(crate) const fn earlier_class(b: u8) -> u16 {
     match b {
         b'a'..=b'z' | b'A'..=b'Z' => 0,
         b' ' | b'\t' => 1,
@@ -769,6 +770,7 @@ fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
 }
 
 /// Appends the `len` bytes copy `src` names, checking every bound.
+#[inline]
 pub(crate) fn copy_into(
     out: &mut Vec<u8>,
     base: &[u8],

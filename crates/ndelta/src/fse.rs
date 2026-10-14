@@ -9,7 +9,7 @@
 use crate::Error;
 
 pub(crate) const LOG: u32 = 12;
-const SIZE: usize = 1 << LOG;
+pub(crate) const SIZE: usize = 1 << LOG;
 
 /// One static distribution, ready for coding.
 #[derive(Debug)]
@@ -27,14 +27,14 @@ impl Table {
     /// Builds a table from frequencies that sum to `1 << LOG`, for coding and decoding.
     pub(crate) fn new(freq: &[u16]) -> Self {
         let spread = spread(freq);
-        let mut table = Self::encoder(freq, &spread);
+        let mut table = Self::encoder(freq, &spread[..]);
         table.decode = decode_states(freq, &spread);
         table
     }
 
     /// A table that can only code.
     pub(crate) fn for_encoding(freq: &[u16]) -> Self {
-        Self::encoder(freq, &spread(freq))
+        Self::encoder(freq, &spread(freq)[..])
     }
 
     /// A table that can only decode.
@@ -88,17 +88,17 @@ impl Table {
         self.freq[symbol]
     }
 
-    /// The decoding table, for [`Reader::symbol_in`].
-    pub(crate) fn states(&self) -> &[u32] {
-        &self.decode
+    /// The decoding table, for [`Reader::symbol_in`]; `None` for a table built only for coding.
+    pub(crate) fn states(&self) -> Option<&[u32; SIZE]> {
+        self.decode.first_chunk()
     }
 }
 
 /// The symbol of each state: symbols in order, each spread over its share of the states.
 #[allow(clippy::cast_possible_truncation)]
-fn spread(freq: &[u16]) -> Vec<u16> {
+fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
     debug_assert_eq!(freq.iter().map(|&f| usize::from(f)).sum::<usize>(), SIZE);
-    let mut spread = vec![0u16; SIZE];
+    let mut spread = Box::new([0u16; SIZE]);
     let step = (SIZE >> 1) + (SIZE >> 3) + 3;
     let mut pos = 0;
     for (s, &f) in freq.iter().enumerate() {
@@ -112,18 +112,18 @@ fn spread(freq: &[u16]) -> Vec<u16> {
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
 #[allow(clippy::cast_possible_truncation)]
-fn decode_states(freq: &[u16], spread: &[u16]) -> Vec<u32> {
+fn decode_states(freq: &[u16], spread: &[u16; SIZE]) -> Vec<u32> {
     let mut next_state: Vec<u32> = freq.iter().map(|&f| u32::from(f)).collect();
-    spread
-        .iter()
-        .map(|&s| {
-            let x = next_state[usize::from(s)];
-            next_state[usize::from(s)] += 1;
-            let bits = LOG - x.ilog2();
-            let base = (x << bits) - SIZE as u32;
-            u32::from(s) | (bits << 16) | (base << 20)
-        })
-        .collect()
+    let mut states = vec![0u32; SIZE];
+    for (slot, &s) in states.iter_mut().zip(spread.iter()) {
+        let Some(x) = next_state.get_mut(usize::from(s)) else {
+            continue;
+        };
+        let bits = LOG - x.ilog2();
+        *slot = u32::from(s) | (bits << 16) | (((*x << bits) - SIZE as u32) << 20);
+        *x += 1;
+    }
+    states
 }
 
 /// Bits appended least significant first; finished with a marker bit.
@@ -224,16 +224,18 @@ impl Encoder {
     }
 }
 
-/// Reads the bitstream backwards from its marker bit.
+/// Reads the bitstream backwards from its marker bit. Reading past its start yields zero
+/// bits and is reported by [`Reader::overrun`].
 #[derive(Debug)]
 pub(crate) struct Reader<'a> {
     data: &'a [u8],
     /// Bits not yet read: they are `data`'s bits `0..remaining`.
     remaining: usize,
-    /// 64 bits of `data` starting at bit `window_start`.
+    /// 64 bits of `data` starting at bit `window_start`, which is at most `remaining`.
     window: u64,
     window_start: usize,
     state: usize,
+    overrun: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -247,15 +249,20 @@ impl<'a> Reader<'a> {
             data,
             remaining,
             window: 0,
-            window_start: usize::MAX,
+            window_start: 0,
             state: 0,
+            overrun: false,
         };
-        r.state = usize::try_from(r.bits(LOG)?).map_err(|_| Error::Corrupt)?;
+        r.refill();
+        r.state = usize::try_from(r.bits(LOG)).map_err(|_| Error::Corrupt)?;
+        if r.overrun {
+            return Err(Error::Truncated);
+        }
         Ok(r)
     }
 
     /// Loads the 8 bytes ending at the byte holding the next unread bit.
-    #[cold]
+    #[inline(always)]
     fn refill(&mut self) {
         let end = self.remaining.div_ceil(8).min(self.data.len());
         let start = end.saturating_sub(8);
@@ -265,46 +272,59 @@ impl<'a> Reader<'a> {
         self.window_start = start * 8;
     }
 
-    /// The next `count` (at most 32) bits.
-    #[inline]
-    pub(crate) fn bits(&mut self, count: u32) -> Result<u64, Error> {
-        let count_usize = count as usize;
-        if count_usize > self.remaining {
-            return Err(Error::Truncated);
-        }
-        let low = self.remaining - count_usize;
-        if low < self.window_start || self.window_start == usize::MAX {
-            self.refill();
-        }
-        self.remaining = low;
-        let value = self.window >> (low - self.window_start);
-        Ok(value & ((1u64 << count) - 1))
+    /// Makes `count` bits available as zeros: the stream holds fewer.
+    #[cold]
+    #[inline(never)]
+    fn run_over(&mut self, count: usize) {
+        self.overrun = true;
+        self.remaining = count;
+        self.window = 0;
+        self.window_start = 0;
     }
 
-    pub(crate) fn bits_long(&mut self, count: u32) -> Result<u64, Error> {
+    /// Whether more bits were read than the stream holds.
+    pub(crate) fn overrun(&self) -> bool {
+        self.overrun
+    }
+
+    /// The next `count` (at most 32) bits.
+    #[inline(always)]
+    pub(crate) fn bits(&mut self, count: u32) -> u64 {
+        let count = count as usize;
+        if count > self.remaining - self.window_start {
+            if count > self.remaining {
+                self.run_over(count);
+            } else {
+                self.refill();
+            }
+        }
+        self.remaining -= count;
+        (self.window >> (self.remaining - self.window_start)) & ((1u64 << count) - 1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn bits_long(&mut self, count: u32) -> u64 {
         if count <= 32 {
             return self.bits(count);
         }
-        let high = self.bits(count - 32)?;
-        let low = self.bits(32)?;
-        Ok((high << 32) | low)
+        let high = self.bits(count - 32);
+        (high << 32) | self.bits(32)
     }
 
-    #[inline]
-    pub(crate) fn symbol(&mut self, table: &Table) -> Result<usize, Error> {
-        self.symbol_in(&table.decode)
+    #[cfg(test)]
+    pub(crate) fn symbol(&mut self, table: &Table) -> usize {
+        self.symbol_in(table.states().unwrap_or(&[0; SIZE]))
     }
 
-    /// [`Reader::symbol`] with the table's decoding states at hand: one load fewer between
-    /// a symbol and the next when the next table depends on it.
-    #[inline]
-    pub(crate) fn symbol_in(&mut self, states: &[u32]) -> Result<usize, Error> {
-        let entry = *states.get(self.state).ok_or(Error::Corrupt)?;
-        let symbol = (entry & 0xffff) as usize;
+    /// The next symbol of the table whose decoding states are `states`.
+    #[inline(always)]
+    pub(crate) fn symbol_in(&mut self, states: &[u32; SIZE]) -> usize {
+        let entry = states[self.state & (SIZE - 1)];
         let bits = (entry >> 16) & 0xf;
-        let base = (entry >> 20) as usize;
-        self.state = base + usize::try_from(self.bits(bits)?).map_err(|_| Error::Corrupt)?;
-        Ok(symbol)
+        #[allow(clippy::cast_possible_truncation)]
+        let read = self.bits(bits) as usize;
+        self.state = (entry >> 20) as usize + read;
+        (entry & 0xffff) as usize
     }
 }
 
@@ -367,11 +387,12 @@ mod tests {
         let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
         for e in &events {
             match *e {
-                Event::Symbol(t, s) => assert_eq!(r.symbol(t).ok(), Some(usize::from(s))),
-                Event::Bits(v, c) => assert_eq!(r.bits_long(c).ok(), Some(v)),
+                Event::Symbol(t, s) => assert_eq!(r.symbol(t), usize::from(s)),
+                Event::Bits(v, c) => assert_eq!(r.bits_long(c), v),
             }
         }
         assert_eq!(r.remaining, 0);
+        assert!(!r.overrun());
     }
 
     #[test]
@@ -383,7 +404,7 @@ mod tests {
         assert!(out.len() <= 3);
         let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
         for _ in 0..5 {
-            assert_eq!(r.symbol(&only).ok(), Some(1));
+            assert_eq!(r.symbol(&only), 1);
         }
     }
 
@@ -400,9 +421,8 @@ mod tests {
                 .collect();
             if let Ok(mut r) = Reader::new(&data) {
                 for _ in 0..300 {
-                    if r.symbol(&t).is_err() || r.bits_long(40).is_err() {
-                        break;
-                    }
+                    r.symbol(&t);
+                    r.bits_long(40);
                 }
             }
         }

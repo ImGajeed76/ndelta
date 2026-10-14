@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use crate::Error;
-use crate::codec::{DIAGONAL, EARLIER_CLASSES, REPS, Src, State, lit_context};
+use crate::codec::{DIAGONAL, EARLIER_CLASSES, REPS, Src, State, earlier_class, lit_context};
 
 /// Values of [`lit_context`].
 const LIT_CONTEXT_VALUES: usize = 256 * EARLIER_CLASSES;
@@ -665,107 +665,143 @@ impl Prices {
     }
 }
 
-/// Reads symbols and raw bits in coding order.
-struct Reader<'a> {
-    inner: crate::fse::Reader<'a>,
+/// Reads which tables the delta brings for itself, and those tables.
+fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Fitted, Error> {
+    let mut fitted = Fitted::default();
+    if r.bits(1) == 0 {
+        return Ok(fitted);
+    }
+    let mut modes = [0u64; GROUPS];
+    for mode in &mut modes {
+        *mode = r.bits(2);
+    }
+    for (g, &mode) in modes.iter().enumerate() {
+        match mode {
+            GROUP_STATIC => {}
+            GROUP_SINGLE => fitted.single[g] = Some(read_table(r, ALPHABETS[g])?),
+            GROUP_PER_CONTEXT => {
+                let mut tables = Vec::with_capacity(CONTEXTS[g]);
+                for _ in 0..CONTEXTS[g] {
+                    tables.push(if r.bits(1) == 1 {
+                        Some(read_table(r, ALPHABETS[g])?)
+                    } else {
+                        None
+                    });
+                }
+                fitted.per_context[g] = tables;
+            }
+            _ => return Err(Error::Corrupt),
+        }
+    }
+    Ok(fitted)
 }
 
-impl Reader<'_> {
-    #[inline]
-    fn bits(&mut self, count: u32) -> Result<u64, Error> {
-        self.inner.bits_long(count)
+fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
+    let mut value = 0u64;
+    for shift in (0..63).step_by(7) {
+        let byte = r.bits(8);
+        value |= (byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return usize::try_from(value).map_err(|_| Error::Corrupt);
+        }
     }
+    Err(Error::Corrupt)
+}
 
-    #[inline]
-    /// Reads which tables the delta brings for itself, and those tables.
-    fn read_tables(&mut self) -> Result<Fitted, Error> {
-        let mut fitted = Fitted::default();
-        if self.bits(1)? == 0 {
-            return Ok(fitted);
-        }
-        let mut modes = [0u64; GROUPS];
-        for mode in &mut modes {
-            *mode = self.bits(2)?;
-        }
-        for (g, &mode) in modes.iter().enumerate() {
-            match mode {
-                GROUP_STATIC => {}
-                GROUP_SINGLE => fitted.single[g] = Some(self.read_table(ALPHABETS[g])?),
-                GROUP_PER_CONTEXT => {
-                    let mut tables = Vec::with_capacity(CONTEXTS[g]);
-                    for _ in 0..CONTEXTS[g] {
-                        tables.push(if self.bits(1)? == 1 {
-                            Some(self.read_table(ALPHABETS[g])?)
-                        } else {
-                            None
-                        });
-                    }
-                    fitted.per_context[g] = tables;
-                }
-                _ => return Err(Error::Corrupt),
-            }
-        }
-        Ok(fitted)
+#[allow(clippy::cast_possible_truncation)]
+fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
+    let entries = read_number(r)?;
+    if entries == 0 || entries > alphabet {
+        return Err(Error::Corrupt);
     }
-
-    fn number(&mut self) -> Result<usize, Error> {
-        let mut value = 0u64;
-        for shift in (0..63).step_by(7) {
-            let byte = self.bits(8)?;
-            value |= (byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return usize::try_from(value).map_err(|_| Error::Corrupt);
-            }
-        }
-        Err(Error::Corrupt)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    fn read_table(&mut self, alphabet: usize) -> Result<Table, Error> {
-        let entries = self.number()?;
-        if entries == 0 || entries > alphabet {
+    let mut freq = vec![0u16; alphabet + 1];
+    let mut next = 0;
+    let mut sum = 0usize;
+    for _ in 0..entries {
+        let symbol = next + read_number(r)?;
+        let f = read_number(r)? + 1;
+        if symbol >= alphabet || f > SCALE as usize {
             return Err(Error::Corrupt);
         }
-        let mut freq = vec![0u16; alphabet + 1];
-        let mut next = 0;
-        let mut sum = 0usize;
-        for _ in 0..entries {
-            let symbol = next + self.number()?;
-            let f = self.number()? + 1;
-            if symbol >= alphabet || f > SCALE as usize {
+        freq[symbol] = f as u16;
+        sum += f;
+        next = symbol + 1;
+    }
+    if sum != SCALE as usize || r.overrun() {
+        return Err(Error::Corrupt);
+    }
+    Ok(Table {
+        fse: crate::fse::Table::for_decoding(&freq),
+        escape: alphabet,
+    })
+}
+
+/// A table's decoding states and its escape symbol.
+type Decoding<'t> = (&'t [u32; crate::fse::SIZE], usize);
+
+fn decoding(table: &Table) -> Result<Decoding<'_>, Error> {
+    Ok((table.fse.states().ok_or(Error::Corrupt)?, table.escape))
+}
+
+/// A symbol, or the raw value that follows its escape.
+#[inline(always)]
+fn escaped(r: &mut crate::fse::Reader<'_>, (states, escape): Decoding<'_>, bits: u32) -> usize {
+    let s = r.symbol_in(states);
+    if s == escape {
+        #[allow(clippy::cast_possible_truncation)]
+        let raw = r.bits(bits) as usize;
+        raw
+    } else {
+        s
+    }
+}
+
+/// A length-like value: its code, then the code's raw bits.
+#[inline(always)]
+fn read_length(r: &mut crate::fse::Reader<'_>, table: Decoding<'_>) -> Result<u64, Error> {
+    let code = escaped(r, table, LEN_ESC_BITS);
+    if code >= LEN_CODES {
+        return Err(Error::Corrupt);
+    }
+    Ok(len_value(code, r.bits_long(extra_bits(code))))
+}
+
+/// A copy's source, from its code and raw bits.
+#[inline(always)]
+fn read_source(
+    r: &mut crate::fse::Reader<'_>,
+    table: Decoding<'_>,
+    st: &State,
+) -> Result<Src, Error> {
+    let code = escaped(r, table, SRC_ESC_BITS);
+    Ok(match code {
+        0..REPS => Src::Rep(code),
+        4 => {
+            if st.diagonal().is_none() {
                 return Err(Error::Corrupt);
             }
-            freq[symbol] = f as u16;
-            sum += f;
-            next = symbol + 1;
+            Src::Rep(DIAGONAL)
         }
-        if sum != SCALE as usize {
-            return Err(Error::Corrupt);
+        SRC_REPEAT_DELTA => Src::Base(st.repeat_delta().ok_or(Error::Corrupt)?),
+        SRC_REPEAT_TARGET => {
+            if st.target_dist() == 0 {
+                return Err(Error::Corrupt);
+            }
+            Src::Target(st.target_dist())
         }
-        Ok(Table {
-            fse: crate::fse::Table::for_decoding(&freq),
-            escape: alphabet,
-        })
-    }
-
-    #[inline]
-    fn escaped(&mut self, table: &Table, bits: u32) -> Result<usize, Error> {
-        let s = self.inner.symbol(&table.fse)?;
-        if s == table.escape {
-            usize::try_from(self.bits(bits)?).map_err(|_| Error::Corrupt)
-        } else {
-            Ok(s)
+        _ if code < SRC_CODES => {
+            let rel = code - SRC_DISTANCES;
+            let (group, lc) = (rel / LEN_CODES, rel % LEN_CODES);
+            let value = len_value(lc, r.bits_long(extra_bits(lc))) + 1;
+            let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
+            match group {
+                0 => Src::Base(st.reps[0].checked_add(value).ok_or(Error::Corrupt)?),
+                1 => Src::Base(st.reps[0].checked_sub(value).ok_or(Error::Corrupt)?),
+                _ => Src::Target(value),
+            }
         }
-    }
-
-    #[inline]
-    fn length(&mut self, table: &Table) -> Result<u64, Error> {
-        let code = self.escaped(table, LEN_ESC_BITS)?;
-        if code >= LEN_CODES {
-            return Err(Error::Corrupt);
-        }
-        Ok(len_value(code, self.bits(extra_bits(code))?))
-    }
+        _ => return Err(Error::Corrupt),
+    })
 }
 
 /// Decodes a delta written by [`encode`].
@@ -778,23 +814,33 @@ pub(crate) fn decode(
     if new_len == 0 {
         return Ok(Vec::new());
     }
-    let mut r = Reader {
-        inner: crate::fse::Reader::new(data)?,
-    };
-    let set = usize::try_from(r.bits(SET_BITS)?).map_err(|_| Error::Corrupt)?;
+    let mut r = crate::fse::Reader::new(data)?;
+    let set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
     if set >= SETS.len() {
         return Err(Error::Corrupt);
     }
     let t = set_tables(set);
-    let fitted = r.read_tables()?;
-    let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
-    let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
-    let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
-    let by_context: [&[u32]; CONTEXTS[LITERALS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx).fse.states());
+    let fitted = read_tables(&mut r)?;
+    let group = |g: usize, ctx: usize| decoding(fitted.table(t, g, ctx));
+    let runs = (0..CONTEXTS[RUNS_GROUP])
+        .map(|ctx| group(RUNS_GROUP, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let sources = (0..CONTEXTS[SOURCES_GROUP])
+        .map(|ctx| group(SOURCES_GROUP, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lengths = (0..CONTEXTS[LENGTHS_GROUP])
+        .map(|ctx| group(LENGTHS_GROUP, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let by_context = (0..CONTEXTS[LITERALS_GROUP])
+        .map(|ctx| Ok(group(LITERALS_GROUP, ctx)?.0))
+        .collect::<Result<Vec<_>, Error>>()?;
+    // The literal table of every literal context value, so that the next table is one load
+    // from the byte just decoded.
+    let literals: Vec<&[u32; crate::fse::SIZE]> = t
+        .literal_context
+        .iter()
+        .map(|&c| by_context[usize::from(c)])
+        .collect();
     let mut out = Vec::with_capacity(
         new_len.min(
             base.len()
@@ -804,61 +850,48 @@ pub(crate) fn decode(
     );
     let mut st = State::at(cursor);
     while out.len() < new_len {
-        let run = usize::try_from(r.length(runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
+        if r.overrun() {
+            return Err(Error::Truncated);
+        }
+        let run =
+            usize::try_from(read_length(&mut r, runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
-        for _ in 0..run {
-            let ctx = usize::from(t.literal_context[usize::from(lit_context(&out, out.len()))]);
-            let b = match r.inner.symbol_in(by_context[ctx])? {
-                256 => r.bits(LIT_ESC_BITS)?,
-                b => b as u64,
-            };
-            out.push(u8::try_from(b).map_err(|_| Error::Corrupt)?);
-        }
         if run > 0 {
+            let at = out.len();
+            let mut before = if at == 0 { 0 } else { out[at - 1] };
+            let mut class = earlier_class(if at < 2 { 0 } else { out[at - 2] });
+            for _ in 0..run {
+                let states = literals[usize::from(class << 8 | u16::from(before))];
+                let symbol = r.symbol_in(states);
+                #[allow(clippy::cast_possible_truncation)]
+                let byte = if symbol < 256 {
+                    symbol as u8
+                } else {
+                    r.bits(LIT_ESC_BITS) as u8
+                };
+                out.push(byte);
+                class = earlier_class(before);
+                before = byte;
+            }
             st.push_literals(run);
         }
         if out.len() == new_len {
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let code = r.escaped(sources[ctx], SRC_ESC_BITS)?;
-        let src = match code {
-            0..REPS => Src::Rep(code),
-            4 => {
-                if st.diagonal().is_none() {
-                    return Err(Error::Corrupt);
-                }
-                Src::Rep(DIAGONAL)
-            }
-            SRC_REPEAT_DELTA => Src::Base(st.repeat_delta().ok_or(Error::Corrupt)?),
-            SRC_REPEAT_TARGET => {
-                if st.target_dist() == 0 {
-                    return Err(Error::Corrupt);
-                }
-                Src::Target(st.target_dist())
-            }
-            _ if code < SRC_CODES => {
-                let rel = code - SRC_DISTANCES;
-                let (group, lc) = (rel / LEN_CODES, rel % LEN_CODES);
-                let value = len_value(lc, r.bits(extra_bits(lc))?) + 1;
-                let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
-                match group {
-                    0 => Src::Base(st.reps[0].checked_add(value).ok_or(Error::Corrupt)?),
-                    1 => Src::Base(st.reps[0].checked_sub(value).ok_or(Error::Corrupt)?),
-                    _ => Src::Target(value),
-                }
-            }
-            _ => return Err(Error::Corrupt),
-        };
-        let len = r.length(lengths[kind_of(src)])?.saturating_add(1);
+        let src = read_source(&mut r, sources[ctx], &st)?;
+        let len = read_length(&mut r, lengths[kind_of(src)])?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }
         crate::codec::copy_into(&mut out, base, &st, src, len)?;
         st.apply(src, len);
+    }
+    if r.overrun() {
+        return Err(Error::Truncated);
     }
     Ok(out)
 }
