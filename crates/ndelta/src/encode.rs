@@ -1782,9 +1782,11 @@ fn later_variants(
     let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
     let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
     if !records_family {
+        // The inline variant usually wins on machine code; tried early, it lets the others
+        // stop sooner.
+        variants.insert(0, (first, LiteralMode::InlineApproximateAhead));
         variants.push((extended.clone(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::ApproximateAhead));
-        variants.push((first, LiteralMode::InlineApproximateAhead));
     }
     if records_family {
         variants.push((extended, LiteralMode::ApproximateClusters));
