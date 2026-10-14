@@ -329,6 +329,29 @@ impl<const LEN: usize> Index<LEN> {
         }
     }
 
+    /// Inserts up to `NEAR_BATCH` `positions` in order, as `insert` would, asking for all
+    /// their buckets first: a parser's dense index is larger than the cache.
+    #[inline]
+    fn insert_prefetched(&mut self, data: &[u8], positions: impl Iterator<Item = usize>) {
+        let mut batch = [(0u32, 0u32); NEAR_BATCH];
+        let mut n = 0;
+        for pos in positions.take(NEAR_BATCH) {
+            if pos + LEN <= data.len() && pos < MAX_INDEXED {
+                let h = slot_hash::<LEN>(data, pos, self.bits);
+                prefetch(&self.slots, h * self.ways);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    batch[n] = (h as u32, Self::value(self.floor, pos));
+                }
+                n += 1;
+            }
+        }
+        for &(h, value) in &batch[..n] {
+            let at = h as usize * self.ways;
+            push_front(&mut self.slots[at..at + self.ways], value);
+        }
+    }
+
     /// Inserts every position of `runs` in order, as repeated `insert` calls would. With
     /// several threads, each hashes a share of the positions, sorted out by the range of
     /// buckets they fall in, and each range is then filled by one thread.
@@ -1020,6 +1043,9 @@ const BINARY_TOUCH_RATIO: usize = 2;
 const NEAR_BLOCK_LOG: u32 = 9;
 const NEAR_SIDE: usize = 1;
 
+/// Positions of one block a parser indexes at once (all of them at the dense stride of 4).
+const NEAR_BATCH: usize = 1 << (NEAR_BLOCK_LOG - 2);
+
 /// A parser's dense index holds at most `1 << NEAR_SPAN_LOG` positions' worth of buckets,
 /// and no more than `NEAR_SPAN_CHANGED` times the changed bytes would fill.
 const NEAR_SPAN_LOG: u32 = 17;
@@ -1063,11 +1089,10 @@ impl Near {
             }
             self.touched[word] |= bit;
             let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
-            for q in (start.next_multiple_of(self.dense)..end).step_by(self.dense) {
-                if !q.is_multiple_of(self.far) {
-                    self.index.insert(base, q);
-                }
-            }
+            let positions = (start.next_multiple_of(self.dense)..end)
+                .step_by(self.dense)
+                .filter(|q| !q.is_multiple_of(self.far));
+            self.index.insert_prefetched(base, positions);
         }
     }
 }
