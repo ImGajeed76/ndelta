@@ -262,10 +262,15 @@ impl Options {
         }
     }
 
-    fn config(self) -> encode::Config {
+    /// The options with the research level override applied.
+    fn tuned(self) -> Self {
         let level =
             u8::try_from(tune::get("LEVEL", usize::from(self.level))).unwrap_or(DEFAULT_LEVEL);
-        encode::Config::level(level)
+        Self { level, ..self }
+    }
+
+    fn config(self) -> encode::Config {
+        encode::Config::level(self.level)
     }
 }
 
@@ -299,11 +304,26 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    let body = encode_body(base, new, options);
+    let body = encode_at_least_as_small(base, new, options.tuned());
     let mut delta = Vec::with_capacity(1 + body.len());
     delta.push(VERSION_BYTE);
     delta.extend_from_slice(&body);
     delta
+}
+
+/// A delta without its version byte, no larger than the next lower level's: the levels above
+/// the default parse differently, not strictly better, so each also tries the one below.
+fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let body = encode_body(base, new, options);
+    if options.level.min(Options::MAX_LEVEL) <= DEFAULT_LEVEL {
+        return body;
+    }
+    let lower = Options {
+        level: options.level.min(Options::MAX_LEVEL) - 1,
+        ..options
+    };
+    let below = encode_at_least_as_small(base, new, lower);
+    if below.len() < body.len() { below } else { body }
 }
 
 /// A delta without its version byte.

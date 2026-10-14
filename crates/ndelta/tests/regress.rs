@@ -48,3 +48,17 @@ fn overflowing_literal_run() {
         assert!(ndelta::decode_with_limit(base, &delta, 1 << 24).is_err());
     }
 }
+
+/// A higher level is never larger than a lower one from the default up.
+#[test]
+fn levels_above_the_default_are_never_larger() {
+    let base: Vec<u8> = (0..60_000u32)
+        .flat_map(|i| format!("line {} of {}\n", i * 7 % 1013, i % 97).into_bytes())
+        .collect();
+    let mut new = base.clone();
+    new.splice(20_000..20_500, b"inserted text ".repeat(40));
+    new.truncate(new.len() - 3_000);
+    let size = |level| ndelta::encode_with(&base, &new, ndelta::Options::level(level)).len();
+    let sizes: Vec<usize> = (3..=ndelta::Options::MAX_LEVEL).map(size).collect();
+    assert!(sizes.windows(2).all(|w| w[1] <= w[0]), "{sizes:?}");
+}

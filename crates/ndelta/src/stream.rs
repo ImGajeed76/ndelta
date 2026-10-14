@@ -55,7 +55,7 @@ pub fn encode_stream(
         return Ok(delta.len() as u64);
     }
     let threads = options.thread_count();
-    let shared = encode::Shared::build(base, None, None, total, options.config(), threads);
+    let shared = encode::Shared::build(base, None, None, total, options.tuned().config(), threads);
     let mut head = vec![crate::VERSION_BYTE];
     segmented_header(&mut head, base.len() as u64, new_len);
     write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
