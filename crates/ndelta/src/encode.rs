@@ -316,6 +316,11 @@ pub(crate) const MAX_LEVEL: u8 = 6;
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
 const SKIP_SHIFT: u32 = 5;
 
+/// Positions outside the changed region the target index is sized for: the parser indexes
+/// those only at the edges of copies. Clearing a table sized for all of the new data took
+/// longer than the rest of a single edit's encode.
+const TARGET_SPAN_SLACK: usize = 1 << 18;
+
 /// From this many changed bytes on, the optimal parser prices and codes adaptively even at
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
@@ -1129,6 +1134,8 @@ pub(crate) enum Layout {
 pub(crate) struct Shared<'a> {
     base: &'a [u8],
     new_len: usize,
+    /// New bytes between the common prefix and suffix, all of them if not known.
+    changed: usize,
     base_index: BaseIndex,
     long_index: Option<LongIndex>,
     sa: Option<crate::sa::SaIndex>,
@@ -1201,6 +1208,9 @@ impl<'a> Shared<'a> {
         Self {
             base,
             new_len,
+            changed: edges.map_or(new_len, |(prefix, suffix)| {
+                new_len.saturating_sub(prefix + suffix)
+            }),
             base_index,
             long_index,
             sa,
@@ -1233,6 +1243,12 @@ impl<'a> Shared<'a> {
         })
     }
 
+    /// Positions the target index of a segment of `len` bytes is sized for.
+    fn target_span(&self, cfg: Config, len: usize) -> usize {
+        let indexed = if cfg.target_edge > len { len } else { len / 4 };
+        indexed.min(self.changed + TARGET_SPAN_SLACK)
+    }
+
     /// Encodes the segment `new`, which begins at `start` in the new data, on its own, with
     /// the base cursor starting at `cursor`.
     pub(crate) fn encode_segment(
@@ -1247,11 +1263,6 @@ impl<'a> Shared<'a> {
         if cfg.fast && !cfg.greedy && !looks_textual(new) {
             cfg.fast = false;
         }
-        let target_span = if cfg.target_edge > new.len() {
-            new.len()
-        } else {
-            new.len() / 4
-        };
         let mut parser = Parser {
             base,
             new,
@@ -1266,7 +1277,7 @@ impl<'a> Shared<'a> {
             enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
             base_index: &self.base_index,
             long_index: self.long_index.as_ref(),
-            target_index: TargetIndex::new(target_span, cfg.target_ways),
+            target_index: TargetIndex::new(self.target_span(cfg, new.len()), cfg.target_ways),
             nodes: Vec::new(),
             states: Vec::new(),
             cands: Vec::new(),
