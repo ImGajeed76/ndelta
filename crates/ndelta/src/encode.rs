@@ -971,6 +971,10 @@ struct Near {
 /// levels that ask for that.
 const TOUCH_MIN: usize = 1 << 14;
 
+/// Binary data gets the parser-own indexes only where the base between the edits is this
+/// many times larger than the new data.
+const BINARY_TOUCH_RATIO: usize = 2;
+
 /// Blocks of the base a parser indexes densely, and how many on each side of the one
 /// around the position that needs it.
 const NEAR_BLOCK_LOG: u32 = 9;
@@ -2061,7 +2065,14 @@ impl<'a> Shared<'a> {
                 (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
             )
         });
-        let touch = cfg.touch && cfg.far && base.len() >= TOUCH_MIN;
+        let binary = cfg.scan && new.is_some_and(|new| !looks_textual(new));
+        // Binary data changes all over: unless the base around the edits is much larger
+        // than the new data (a slice of a large file), the scan's parsers would index most
+        // of it anyway, and looking into two indexes made them slower (hb +11% time).
+        let touch = cfg.touch
+            && cfg.far
+            && base.len() >= TOUCH_MIN
+            && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len);
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
@@ -2114,7 +2125,7 @@ impl<'a> Shared<'a> {
             long_index,
             sa,
             cfg,
-            binary: cfg.scan && new.is_some_and(|new| !looks_textual(new)),
+            binary,
             touch: touch.then_some((dense, far)),
         }
     }
