@@ -62,13 +62,13 @@ const fn flag_class(before: u8) -> usize {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
-    context: usize,
+    context: u8,
     pub(crate) reps: [usize; REPS],
     /// Where the last base copy ended, anchored or not.
     last_end: usize,
     target_dist: usize,
     /// Target distances used before `target_dist`, most recent first (0: none).
-    older_targets: [usize; OLDER_TARGETS],
+    older_targets: [u32; OLDER_TARGETS],
     /// Offset of the last base copy from the cursor it was coded against.
     base_delta: isize,
     run: usize,
@@ -101,7 +101,10 @@ impl State {
         if class != Class::Lit {
             self.run = 0;
         }
-        self.context = (self.context % CLASSES) * CLASSES + class as usize;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.context = ((usize::from(self.context) % CLASSES) * CLASSES + class as usize) as u8;
+        }
     }
 
     /// Whether a copy is long or close enough to become the new alignment cursor.
@@ -132,8 +135,13 @@ impl State {
         self.last_end + self.run
     }
 
+    /// The operation context: the last two operation classes.
+    const fn ctx(&self) -> usize {
+        self.context as usize
+    }
+
     fn last(&self) -> usize {
-        self.context % CLASSES
+        usize::from(self.context) % CLASSES
     }
 
     /// The byte a literal right after a copy is predicted to resemble: the one the copy
@@ -184,8 +192,8 @@ impl State {
     }
 
     /// Target distances used before the last one, most recent first (0: none).
-    pub(crate) const fn older_targets(&self) -> [usize; OLDER_TARGETS] {
-        self.older_targets
+    pub(crate) fn older_targets(&self) -> [usize; OLDER_TARGETS] {
+        self.older_targets.map(|d| d as usize)
     }
 
     /// Whether a target copy at `dist` repeats one of the last four target distances. Such a
@@ -208,7 +216,7 @@ impl State {
     fn older_target(&self, dist: usize) -> Option<usize> {
         self.older_targets
             .iter()
-            .position(|&d| d == dist)
+            .position(|&d| d as usize == dist)
             .filter(|_| dist != 0)
     }
 
@@ -285,7 +293,8 @@ impl State {
                 if dist != self.target_dist {
                     let k = self.older_target(dist).unwrap_or(OLDER_TARGETS - 1);
                     self.older_targets.copy_within(0..k, 1);
-                    self.older_targets[0] = self.target_dist;
+                    // Distances beyond 32 bits are not remembered.
+                    self.older_targets[0] = u32::try_from(self.target_dist).unwrap_or(0);
                 }
                 self.target_dist = dist;
                 // A target copy counts as a substitution on the diagonal, like literals.
@@ -448,7 +457,7 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) {
-        enc.bit(self.p.copy_flag(st.context, before_byte(ctx)), false);
+        enc.bit(self.p.copy_flag(st.ctx(), before_byte(ctx)), false);
         self.lit.encode(enc, before_byte(ctx), byte, matched);
         st.push_literal();
     }
@@ -460,7 +469,7 @@ impl Model {
 
     #[cfg(feature = "research")]
     pub(crate) fn literal_flag_price(&self, st: &State) -> u32 {
-        price(self.p.is_copy[st.context], false)
+        price(self.p.is_copy[st.ctx()], false)
     }
 
     pub(crate) fn literal_price(
@@ -470,7 +479,7 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
-        price(*self.p.copy_flag_ref(st.context, before_byte(ctx)), false)
+        price(*self.p.copy_flag_ref(st.ctx(), before_byte(ctx)), false)
             + self.lit.price(before_byte(ctx), byte, matched)
     }
 
@@ -482,7 +491,7 @@ impl Model {
         len: usize,
         before: u8,
     ) {
-        enc.bit(self.p.copy_flag(st.context, before), true);
+        enc.bit(self.p.copy_flag(st.ctx(), before), true);
         self.encode_copy_body(enc, st, copy, len);
     }
 
@@ -510,7 +519,7 @@ impl Model {
         copy: Src,
         len: usize,
     ) {
-        let s = st.context;
+        let s = st.ctx();
         let last = st.last();
         match copy {
             Src::Rep(0) => {
@@ -613,7 +622,7 @@ impl Model {
 
     /// Price of announcing a copy and its source, without the length.
     pub(crate) fn src_price(&self, st: &State, copy: Src, before: u8) -> u32 {
-        let s = st.context;
+        let s = st.ctx();
         let last = st.last();
         let mut total = price(*self.p.copy_flag_ref(s, before), true);
         match copy {
@@ -800,7 +809,7 @@ fn decode_copy(
     out: &mut Vec<u8>,
     new_len: usize,
 ) -> Result<Option<usize>, Error> {
-    let s = st.context;
+    let s = st.ctx();
     let last = st.last();
     let remaining = (new_len - out.len()) as u64;
     let p = &mut model.p;
@@ -818,7 +827,7 @@ fn decode_copy(
         } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
             let k = p.target_old_index.decode(dec);
             match st.older_targets.get(k) {
-                Some(&d) if d != 0 => d as u64,
+                Some(&d) if d != 0 => u64::from(d),
                 _ => return Err(Error::Corrupt),
             }
         } else {
@@ -908,7 +917,7 @@ fn decode_inline(
             return Err(Error::Truncated);
         }
         let before = out.last().copied().unwrap_or(0);
-        if dec.bit(model.p.copy_flag(st.context, before)) {
+        if dec.bit(model.p.copy_flag(st.ctx(), before)) {
             let at = out.len();
             let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {

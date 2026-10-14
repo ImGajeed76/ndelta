@@ -1,5 +1,5 @@
 use crate::codec::{
-    DIAGONAL, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, REPS, Src, State,
+    DIAGONAL, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, REPS, Src, State,
 };
 use crate::rc::Encoder;
 
@@ -351,6 +351,8 @@ pub(crate) struct Config {
     long: bool,
     /// Whether long strings of the new data are indexed too, for target copies.
     long_target: bool,
+    /// Whether the parser tries the older repeated target distances.
+    older_targets: bool,
     /// The base index has `1 << index_shrink` times fewer buckets than indexed positions
     /// would suggest: smaller tables stay in cache while filling.
     index_shrink: u32,
@@ -372,7 +374,7 @@ const TARGET_SPAN_SLACK: usize = 1 << 18;
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 
 /// A repeat, diagonal or proportional candidate this long skips the index search.
-const REP_ENOUGH: usize = 32;
+const REP_ENOUGH: usize = 16;
 
 /// Base copies at least this long anchor the greedy parser: the position aligned with them
 /// stays a candidate after it wanders off to short matches elsewhere.
@@ -435,6 +437,7 @@ impl Config {
                 far: true,
                 long: false,
                 long_target: false,
+                older_targets: false,
                 index_shrink: 0,
             },
             2 => Self {
@@ -452,6 +455,7 @@ impl Config {
             3 => Self {
                 fast: true,
                 fast_slack: 3,
+                older_targets: false,
                 ..Self::level(4)
             },
             4 => Self {
@@ -476,6 +480,7 @@ impl Config {
                 far: true,
                 long: true,
                 long_target: true,
+                older_targets: true,
                 index_shrink: 1,
             },
             5 => Self {
@@ -625,7 +630,15 @@ impl Parser<'_> {
                 });
             }
         }
-        for dist in std::iter::once(st.target_dist()).chain(st.older_targets()) {
+        // Only the adaptive layout names older target distances cheaply.
+        let older = if self.cfg.fast || !self.cfg.older_targets {
+            0
+        } else {
+            OLDER_TARGETS
+        };
+        for dist in
+            std::iter::once(st.target_dist()).chain(st.older_targets().into_iter().take(older))
+        {
             if dist != 0 && dist <= i {
                 let len = match_len(&self.new[i - dist..], rest);
                 if len >= st.min_len(Src::Target(dist)) {
@@ -1399,8 +1412,10 @@ impl<'a> Shared<'a> {
         let (base, mut cfg) = (self.base, self.cfg);
         // The static tables were fitted to text; on machine code and other binary data they
         // misprice the parse, so that is priced with the adaptive model instead.
-        if cfg.fast && !cfg.greedy && !looks_textual(new) {
+        if (cfg.fast || cfg.long_target) && !cfg.greedy && !looks_textual(new) {
             cfg.fast = false;
+            // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
+            cfg.long_target = false;
         }
         let mut parser = self.parser(new, start, cursor, cfg);
         parser.run();
