@@ -1579,14 +1579,14 @@ impl Parser<'_> {
         pending: usize,
         i: usize,
         (_, src, back, len): (i64, Src, usize, usize),
-        anchor: &mut Option<usize>,
+        anchor: &mut Option<(usize, usize)>,
     ) -> usize {
         let new = self.new;
         let from = i - back;
         if len >= ANCHOR_LEN
             && let Src::Base(p) = src
         {
-            *anchor = Some(from + new.len() - p);
+            *anchor = Some((p, from));
         }
         if from > pending {
             self.ops.push((None, from - pending));
@@ -1614,13 +1614,13 @@ impl Parser<'_> {
         let n = new.len();
         let mut pending = 0;
         let mut i = 0;
-        // Output minus base position of the last long base copy: the alignment the parse
+        // Base and output position of the last long base copy: the alignment the parse
         // returns to after changed bytes and short copies from elsewhere.
-        let mut anchor: Option<usize> = None;
+        let mut anchor: Option<(usize, usize)> = None;
         // The search at the next position, made while looking ahead.
         let mut carried: Option<(usize, Found)> = None;
         'outer: while i + 8 <= n {
-            let aligned = |i: usize| anchor.and_then(|a| (i + a).checked_sub(n));
+            let aligned = |i: usize| anchor.map(|(p, o)| p + (i - o));
             if i + 16 <= n {
                 for k in 1..=2 {
                     self.base_index.prefetch(new, i + k);
