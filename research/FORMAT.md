@@ -78,7 +78,7 @@ Per position: a copy flag in a context of the last two operation classes and the
 the byte before (letter or `_`, digit, space/tab/newline, other). Literals use an
 order-1 bit tree whose first visit to each node is seeded from a sample of the base
 (byte frequencies over four spread 1 KiB chunks as 128 observations, byte pairs over the
-first 2 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observations.
+first 1 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observations.
 The byte the last base copy would have continued with, `base[last_end]`, steers the first
 bits (matched literal); a matched node is seeded like the plain node at the same position,
 except at the eighth bit after seven matching ones, where the matching value starts at

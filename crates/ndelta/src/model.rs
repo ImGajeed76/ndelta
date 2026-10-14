@@ -152,7 +152,7 @@ impl NumCoder {
 const LIT_TABLE: usize = 0x300;
 const LIT_CONTEXTS: usize = 256;
 /// Bytes of the base sampled for byte-pair statistics.
-const O1_SAMPLE: usize = 2 << 10;
+const O1_SAMPLE: usize = 1 << 10;
 /// Context tables allocated up front; text deltas rarely need more.
 const RESERVED_CONTEXTS: usize = 32;
 /// Update count seeded probabilities start with.
