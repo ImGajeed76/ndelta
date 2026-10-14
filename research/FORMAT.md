@@ -130,8 +130,11 @@ literal run before it. Modes:
     changed. That change opens a cluster
     (`s` = its position; the current cluster becomes the previous one). Its difference is
     coded as below with guess = the last cluster's difference at offset 0.
-  - inside a cluster: a changed flag in mode 2's context times 2, plus 1 if the previous
-    cluster changed offset `p - s`. If changed, its difference with guess = the previous
+  - inside a cluster: a changed flag in mode 2's context times 16, plus 2 times the
+    history of offset `p - s`, plus 1 if the previous cluster changed it. The history holds
+    3 bits, whether each of the three clusters before the previous one changed the offset
+    (newest lowest); when a cluster opens, each offset's history shifts up by one and takes
+    whether the cluster that now becomes the previous-but-one changed it. If changed, its difference with guess = the previous
     cluster's difference at `p - s`.
   - a difference with a nonzero guess `g` first codes a fine bit "equals `g`" (context:
     whether the previous byte changed); otherwise, or if that bit is 0, the 8-bit tree of

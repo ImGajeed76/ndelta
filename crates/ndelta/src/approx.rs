@@ -32,7 +32,7 @@ use crate::rc::{Decoder, Encoder, FineProb, Prob};
 const PERIODS: usize = 4;
 const FLAG_CONTEXTS: usize = 256 * 2 * PERIODS;
 /// Within a cluster, whether the previous cluster changed the byte at the same offset.
-const CLUSTER_STATES: usize = 2;
+const CLUSTER_STATES: usize = 16;
 /// Changes further apart than this start a new cluster; clusters span at most this many
 /// bytes.
 const CLUSTER_SPAN: usize = 256;
@@ -70,6 +70,8 @@ pub(crate) struct Approx {
     /// Differences at each offset of the current and the previous cluster (0: unchanged).
     cluster: [u8; CLUSTER_SPAN],
     prev_cluster: [u8; CLUSTER_SPAN],
+    /// Per offset, whether the two clusters before the previous one changed it.
+    history: [u8; CLUSTER_SPAN],
     /// Whether a change repeats the previous cluster's difference, after a change or not.
     same: [FineProb; 2],
     /// Distances from the end of a cluster's span to the next change.
@@ -104,6 +106,7 @@ impl Approx {
             cluster_start: usize::MAX,
             cluster: [0; CLUSTER_SPAN],
             prev_cluster: [0; CLUSTER_SPAN],
+            history: [0; CLUSTER_SPAN],
             same: [0; 2],
             gaps: NumCoder::new(),
             key: None,
@@ -134,7 +137,10 @@ impl Approx {
 
     #[inline]
     fn cluster_context(&self, base: &[u8], q: usize, p: usize, predicted: u8) -> usize {
-        self.context(base, q, p) * CLUSTER_STATES + usize::from(predicted != 0)
+        let older = self
+            .cluster_offset(p)
+            .map_or(0, |offset| usize::from(self.history[offset]) << 1);
+        self.context(base, q, p) * CLUSTER_STATES + older + usize::from(predicted != 0)
     }
 
     /// The distance from base position `q` to where the base next holds the bytes around the
@@ -168,6 +174,9 @@ impl Approx {
     fn record_cluster(&mut self, p: usize, diff: u8) {
         if diff != 0 {
             let offset = self.cluster_offset(p).unwrap_or_else(|| {
+                for (h, &d) in self.history.iter_mut().zip(&self.prev_cluster) {
+                    *h = ((*h << 1) | u8::from(d != 0)) & 7;
+                }
                 self.prev_cluster = self.cluster;
                 self.cluster = [0; CLUSTER_SPAN];
                 self.cluster_start = p;
