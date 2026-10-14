@@ -1411,6 +1411,29 @@ fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops 
     out
 }
 
+/// Whether `data` looks like text, ignoring zero bytes (archive headers are mostly
+/// padding): at least `TEXT_SHARE`% of the other bytes, sampled across the data, are
+/// printable ASCII or line breaks.
+fn looks_textual(data: &[u8]) -> bool {
+    let chunks = data.chunks(TEXT_SAMPLE_CHUNK);
+    let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
+    let (mut printable, mut other) = (0usize, 0usize);
+    for chunk in chunks.step_by(step) {
+        for &b in chunk {
+            match b {
+                0 => {}
+                b'\t' | b'\n' | b'\r' | 0x20..=0x7e => printable += 1,
+                _ => other += 1,
+            }
+        }
+    }
+    printable * 100 >= (printable + other) * TEXT_SHARE
+}
+
+const TEXT_SAMPLE_CHUNK: usize = 4096;
+const TEXT_SAMPLE_CHUNKS: usize = 64;
+const TEXT_SHARE: usize = 70;
+
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
 fn approximate(
     base: &[u8],
@@ -1466,15 +1489,18 @@ fn approximate(
         return best;
     };
     let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
+    // Clusters pay off on archives of text, merged across their headers; the look-ahead and
+    // plain modes on machine code. Besides the look-ahead variant of the first, only the
+    // family that fits the data is tried, and the fastest level never tries clusters.
+    let records_family = !quick && looks_textual(new);
     let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
-    if !quick {
+    if records_family {
         variants.push((first, LiteralMode::ApproximateClusters));
+    } else {
+        variants.push((extended.clone(), LiteralMode::Approximate));
+        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
     }
-    variants.push((extended.clone(), LiteralMode::Approximate));
-    variants.push((extended.clone(), LiteralMode::ApproximateAhead));
-    // Clusters pay off on archives, merged across their headers; the fastest level does not
-    // try them.
-    if !quick {
+    if records_family {
         variants.push((extended, LiteralMode::ApproximateClusters));
         let records = merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT_RECORDS)
             .unwrap_or_else(|| chained.clone());
