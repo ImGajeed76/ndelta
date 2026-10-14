@@ -2025,8 +2025,15 @@ fn approximate(
     let Some(mut smallest) = smallest else {
         return best;
     };
-    let variants = later_variants(base, new, &absolute, &chained, first, cursor, similar);
-    for (variant, mode) in &variants {
+    let variants = later_variants(
+        base, new, &absolute, &chained, &first, cursor, similar, quick,
+    );
+    for (k, (variant, mode)) in variants.iter().enumerate() {
+        // Merges often find nothing more, leaving variants that were tried already.
+        let tried = |(ops, m): &(Ops, LiteralMode)| m == mode && ops == variant;
+        if (*mode == first_mode && *variant == first) || variants[..k].iter().any(tried) {
+            continue;
+        }
         if let Some(candidate) =
             encode_approximate(base, new, variant, cursor, *mode, smallest.len())
         {
@@ -2041,45 +2048,49 @@ fn approximate(
 
 /// The approximate candidates tried after the first (`first`, from `chained`): the
 /// look-ahead variant of it, and the rest of its family (records when `similar` is the text
-/// threshold).
+/// threshold). The fastest level (`quick`) leaves out the extended records: on archives of
+/// text they never won over the others.
+#[allow(clippy::too_many_arguments)]
 fn later_variants(
     base: &[u8],
     new: &[u8],
     absolute: &[(Option<Src>, usize)],
     chained: &[(Option<Src>, usize)],
-    first: Ops,
+    first: &[(Option<Src>, usize)],
     cursor: usize,
     similar: usize,
+    quick: bool,
 ) -> Vec<(Ops, LiteralMode)> {
-    let records_family = similar == TEXT_MERGE_SIMILAR;
-    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-    let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
-    if !records_family {
-        variants.push((first, LiteralMode::Approximate));
+    let mut variants = vec![(first.to_vec(), LiteralMode::ApproximateAhead)];
+    if similar != TEXT_MERGE_SIMILAR {
+        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+        variants.push((first.to_vec(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::Approximate));
-        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+        variants.push((extended, LiteralMode::ApproximateAhead));
+        return variants;
     }
-    if records_family {
+    let records = merge_diagonals(
+        base,
+        new,
+        absolute,
+        true,
+        MIN_JOINS,
+        MERGE_RECENT_RECORDS,
+        similar,
+    )
+    .unwrap_or_else(|| chained.to_vec());
+    if !quick {
+        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
         variants.push((extended, LiteralMode::ApproximateClusters));
-        let records = merge_diagonals(
-            base,
-            new,
-            absolute,
-            true,
-            MIN_JOINS,
-            MERGE_RECENT_RECORDS,
-            similar,
-        )
-        .unwrap_or_else(|| chained.to_vec());
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
             LiteralMode::ApproximateClusters,
         ));
-        variants.push((
-            canonical_ops(&records, cursor),
-            LiteralMode::ApproximateClusters,
-        ));
     }
+    variants.push((
+        canonical_ops(&records, cursor),
+        LiteralMode::ApproximateClusters,
+    ));
     variants
 }
 
