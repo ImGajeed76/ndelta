@@ -789,7 +789,13 @@ impl Parser<'_> {
                 if let Some(c) = cands
                     .iter()
                     .filter(|c| c.len - c.back >= self.cfg.nice)
-                    .max_by_key(|c| c.len - c.back)
+                    .max_by_key(|c| {
+                        // Matches are cut at `nice`, so this mostly picks the cheapest source;
+                        // taking the last of equals sent the cursor to arbitrary far copies.
+                        let st = &self.states[j - c.back];
+                        i64::try_from(c.len - c.back).unwrap_or(i64::MAX)
+                            - Self::source_bits(st, st.canonical(c.src))
+                    })
                 {
                     let c = *c;
                     self.path_to(j - c.back);
