@@ -583,7 +583,7 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    fn prev(&self, i: usize) -> u8 {
+    fn prev(&self, i: usize) -> u16 {
         crate::codec::lit_context(self.new, i)
     }
 
@@ -859,7 +859,7 @@ impl Parser<'_> {
     #[allow(clippy::cast_possible_truncation)]
     fn relax_literal(&mut self, j: usize, i: usize, st: &State) {
         let price = if self.cfg.fast {
-            crate::fast::prices().literal(self.prev(i), self.new[i])
+            crate::fast::prices().literal(crate::codec::before_byte(self.prev(i)), self.new[i])
         } else {
             self.model.prepare_literal(self.prev(i));
             let matched = st.match_byte(self.base, &self.new[..i]);
@@ -896,7 +896,10 @@ impl Parser<'_> {
         let fast = self.cfg.fast.then(crate::fast::prices);
         let head = self.nodes[from].cost
             + fast.map_or_else(
-                || self.model.src_price(&origin_st, src, self.prev(from_i)),
+                || {
+                    let before = crate::codec::before_byte(self.prev(from_i));
+                    self.model.src_price(&origin_st, src, before)
+                },
                 |p| p.head(&origin_st, src),
             );
         if self.nodes.len() < from + len + 1 {
@@ -1013,7 +1016,7 @@ impl Parser<'_> {
                     if std::env::var_os("NDTRACE").is_some() {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
-                    let before = self.prev(i);
+                    let before = crate::codec::before_byte(self.prev(i));
                     self.model
                         .encode_copy(&mut self.enc, &mut self.st, src, len, before);
                     self.ops.push((Some(src), len));
@@ -1965,7 +1968,7 @@ fn write_inline(
             }
             Some(src) => {
                 let offset = st.base_offset(src);
-                let before = crate::codec::lit_context(new, i);
+                let before = crate::codec::before_byte(crate::codec::lit_context(new, i));
                 model.encode_copy(&mut enc, &mut st, src, len, before);
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
@@ -2154,7 +2157,8 @@ pub mod stats {
         static OPS: RefCell<String> = const { RefCell::new(String::new()) };
     }
 
-    /// Records the chosen operations as text lines: `L <run> <byte before> <hex bytes>` for literal runs,
+    /// Records the chosen operations as text lines: `L <run> <byte before> <hex bytes> <byte
+    /// before that>` for literal runs,
     /// `C <kind> <len> <signed distance> <base offset> <byte before>` for copies, kind being
     /// r0..r3, d (diagonal), b (base, distance from the cursor) or t (target, distance back),
     /// and `E <last byte>` at the end.
@@ -2169,7 +2173,8 @@ pub mod stats {
                 None => {
                     let hex: String = new[i..i + len].iter().map(|b| format!("{b:02x}")).collect();
                     let before = if i == 0 { 0 } else { new[i - 1] };
-                    let _ = writeln!(text, "L {len} {before:02x} {hex}");
+                    let earlier = if i < 2 { 0 } else { new[i - 2] };
+                    let _ = writeln!(text, "L {len} {before:02x} {hex} {earlier:02x}");
                     for _ in 0..len {
                         st.push_literal();
                     }

@@ -75,10 +75,12 @@ carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1
 operation probabilities start from trained priors (`priors.rs`).
 
 Per position: a copy flag in a context of the last two operation classes and the class of
-the byte before (letter or `_`, digit, space/tab/newline, other). Literals use an
-order-1 bit tree whose first visit to each node is seeded from a sample of the base
-(byte frequencies over four spread 1 KiB chunks as 128 observations, byte pairs over the
-first 1 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observations.
+the byte before (letter or `_`, digit, space/tab/newline, other). Literals use a bit tree
+per context: the byte before and the class of the byte two before (letter, space/tab, other,
+newline, digit; `codec::lit_context`). Its first visit to each node is seeded from a sample
+of the base (byte frequencies over four spread 1 KiB chunks as 128 observations, what
+followed the byte before in the first 1 KiB of them) and a trained prior per context
+(`lit_prior.bin`) as 256 observations.
 The byte the last base copy would have continued with, `base[last_end]`, steers the first
 bits (matched literal); a matched node is seeded like the plain node at the same position,
 except at the eighth bit after seven matching ones, where the matching value starts at

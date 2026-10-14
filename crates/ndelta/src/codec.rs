@@ -395,17 +395,17 @@ impl Model {
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
-        ctx: u8,
+        ctx: u16,
         byte: u8,
         matched: Option<u8>,
     ) {
-        enc.bit(self.p.copy_flag(st.context, ctx), false);
+        enc.bit(self.p.copy_flag(st.context, before_byte(ctx)), false);
         self.lit.encode(enc, ctx, byte, matched);
         st.push_literal();
     }
 
     /// Allocates the literal table for context `ctx` ahead of pricing it.
-    pub(crate) fn prepare_literal(&mut self, ctx: u8) {
+    pub(crate) fn prepare_literal(&mut self, ctx: u16) {
         self.lit.prepare(ctx);
     }
 
@@ -414,8 +414,9 @@ impl Model {
         price(self.p.is_copy[st.context], false)
     }
 
-    pub(crate) fn literal_price(&self, st: &State, ctx: u8, byte: u8, matched: Option<u8>) -> u32 {
-        price(*self.p.copy_flag_ref(st.context, ctx), false) + self.lit.price(ctx, byte, matched)
+    pub(crate) fn literal_price(&self, st: &State, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
+        price(*self.p.copy_flag_ref(st.context, before_byte(ctx)), false)
+            + self.lit.price(ctx, byte, matched)
     }
 
     pub(crate) fn encode_copy(
@@ -636,10 +637,33 @@ fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
     base.chunks(step).map(move |c| &c[..len.min(c.len())])
 }
 
-/// Literal context: the byte before position `i`.
+/// Literal context: the byte before position `i`, and the class of the byte before that.
 #[inline]
-pub(crate) fn lit_context(data: &[u8], i: usize) -> u8 {
-    if i == 0 { 0 } else { data[i - 1] }
+pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
+    let before = if i == 0 { 0 } else { data[i - 1] };
+    let earlier = if i < 2 { 0 } else { data[i - 2] };
+    (earlier_class(earlier) << 8) | u16::from(before)
+}
+
+/// Classes of the byte two before a literal, in its context.
+pub(crate) const EARLIER_CLASSES: usize = 5;
+
+/// Class of the byte two before a literal: letter, white space, other.
+const fn earlier_class(b: u8) -> u16 {
+    match b {
+        b'a'..=b'z' | b'A'..=b'Z' => 0,
+        b' ' | b'\t' => 1,
+        _ if b == b'\n' => 3,
+        b'0'..=b'9' => 4,
+        _ => 2,
+    }
+}
+
+/// The byte before a position, from its literal context.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const fn before_byte(ctx: u16) -> u8 {
+    ctx as u8
 }
 
 fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
