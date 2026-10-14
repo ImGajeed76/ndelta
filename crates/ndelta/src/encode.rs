@@ -1525,6 +1525,11 @@ fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops 
 /// padding): at least `TEXT_SHARE`% of the other bytes, sampled across the data, are
 /// printable ASCII or line breaks.
 pub(crate) fn looks_textual(data: &[u8]) -> bool {
+    printable_share(data) >= TEXT_SHARE
+}
+
+/// Percentage of printable bytes among the non-zero ones, over a sample.
+fn printable_share(data: &[u8]) -> usize {
     let chunks = data.chunks(TEXT_SAMPLE_CHUNK);
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
     let (mut printable, mut other) = (0usize, 0usize);
@@ -1537,12 +1542,17 @@ pub(crate) fn looks_textual(data: &[u8]) -> bool {
             }
         }
     }
-    printable * 100 >= (printable + other) * TEXT_SHARE
+    match printable + other {
+        0 => 100,
+        all => printable * 100 / all,
+    }
 }
 
 const TEXT_SAMPLE_CHUNK: usize = 1024;
 const TEXT_SAMPLE_CHUNKS: usize = 16;
 const TEXT_SHARE: usize = 70;
+/// Below this share, text-like data may be machine code with strings in it.
+const PURE_TEXT_SHARE: usize = 90;
 
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
 fn approximate(
@@ -1561,7 +1571,8 @@ fn approximate(
     // plain modes on machine code. The first candidate is from the family that fits the data;
     // besides the look-ahead variant of it, only that family is tried. In text, a stretch is bridged only where nearly all of it matches:
     // half-matching text is an edit, not a moved field.
-    let records_family = looks_textual(new);
+    let share = printable_share(new);
+    let records_family = share >= TEXT_SHARE;
     let similar = if records_family {
         TEXT_MERGE_SIMILAR
     } else {
@@ -1601,7 +1612,7 @@ fn approximate(
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
     // where decode speed matters most, a lot.
     let margin = if quick {
-        QUICK_APPROXIMATE_MARGIN
+        crate::tune::get("QMARGIN", QUICK_APPROXIMATE_MARGIN)
     } else {
         APPROXIMATE_MARGIN
     };
@@ -1618,8 +1629,29 @@ fn approximate(
     } else {
         LiteralMode::Approximate
     };
-    let Some(mut smallest) = encode_approximate(base, new, &first, cursor, first_mode, close)
-    else {
+    let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close);
+    // Machine code with text in it (scripts, string tables) may still be best coded as code.
+    if records_family
+        && share < PURE_TEXT_SHARE
+        && let Some(machine) = merge_diagonals(
+            base,
+            new,
+            &absolute,
+            true,
+            MIN_JOINS,
+            MERGE_RECENT,
+            MERGE_SIMILAR,
+        )
+    {
+        let machine = canonical_ops(&extend_forward(base, new, &machine), cursor);
+        let limit = smallest.as_ref().map_or(close, Vec::len);
+        if let Some(candidate) =
+            encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit)
+        {
+            smallest = Some(candidate);
+        }
+    }
+    let Some(mut smallest) = smallest else {
         return best;
     };
     let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
