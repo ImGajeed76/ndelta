@@ -113,8 +113,10 @@ const LAZY_INDEX_MIN_BASE: usize = 64 << 10;
 /// at most these few bytes.
 const LAZY_INDEX_ACCEPT: usize = 64;
 
-/// Edits inserting more than this rarely code that small, so they skip the near index.
-const LAZY_INDEX_MAX_INSERTED: usize = 1024;
+/// Edits inserting more than this skip the near index: changelogs that prepend 100 KB of
+/// new text parsed twice for nothing, while moves of a few KB still often code as nearby
+/// copies.
+const LAZY_INDEX_MAX_INSERTED: usize = 32 << 10;
 
 /// Layouts of a coded delta.
 const LAYOUT_INLINE: u64 = 0;
