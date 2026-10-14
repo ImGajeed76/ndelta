@@ -17,6 +17,8 @@ const PRIOR_COUNT: u16 = 2;
 pub(crate) const REPS: usize = 4;
 /// Whether a target copy may repeat the previous target distance with a single flag.
 const TARGET_REP: bool = true;
+/// How many target distances before the last one a target copy may name by index.
+pub(crate) const OLDER_TARGETS: usize = 3;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
 /// the last copy replaced base bytes one for one: the cheap way back after a substitution.
 pub(crate) const DIAGONAL: usize = REPS;
@@ -65,6 +67,8 @@ pub(crate) struct State {
     /// Where the last base copy ended, anchored or not.
     last_end: usize,
     target_dist: usize,
+    /// Target distances used before `target_dist`, most recent first (0: none).
+    older_targets: [usize; OLDER_TARGETS],
     /// Offset of the last base copy from the cursor it was coded against.
     base_delta: isize,
     run: usize,
@@ -86,6 +90,7 @@ impl State {
             reps: [0; REPS],
             last_end: 0,
             target_dist: 0,
+            older_targets: [0; OLDER_TARGETS],
             base_delta: 0,
             run: 0,
             kind: 0,
@@ -178,6 +183,19 @@ impl State {
         self.target_dist
     }
 
+    /// Target distances used before the last one, most recent first (0: none).
+    pub(crate) const fn older_targets(&self) -> [usize; OLDER_TARGETS] {
+        self.older_targets
+    }
+
+    /// Which of the older target distances `dist` is.
+    fn older_target(&self, dist: usize) -> Option<usize> {
+        self.older_targets
+            .iter()
+            .position(|&d| d == dist)
+            .filter(|_| dist != 0)
+    }
+
     /// The base position at the same offset from the cursor as the last base copy had.
     pub(crate) fn repeat_delta(&self) -> Option<usize> {
         self.reps[0]
@@ -248,6 +266,11 @@ impl State {
                 self.push(Class::Base);
             }
             Src::Target(dist) => {
+                if dist != self.target_dist {
+                    let k = self.older_target(dist).unwrap_or(OLDER_TARGETS - 1);
+                    self.older_targets.copy_within(0..k, 1);
+                    self.older_targets[0] = self.target_dist;
+                }
                 self.target_dist = dist;
                 // A target copy counts as a substitution on the diagonal, like literals.
                 self.last_end += self.run + len;
@@ -267,6 +290,8 @@ struct OpProbs {
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
     is_target_rep: [Prob; STATES],
+    is_target_old: [Prob; STATES],
+    target_old_index: BitTree<4>,
     is_delta_rep: [Prob; STATES],
     rep_index: [BitTree<4>; CLASSES],
     sign: [Prob; 2],
@@ -285,6 +310,8 @@ impl OpProbs {
             is_rep: [0; STATES],
             is_target: [0; STATES],
             is_target_rep: [0; STATES],
+            is_target_old: [0; STATES],
+            target_old_index: BitTree::new(),
             is_delta_rep: [0; STATES],
             rep_index: std::array::from_fn(|_| BitTree::new()),
             sign: [0; 2],
@@ -319,6 +346,8 @@ impl OpProbs {
         for table in &mut self.is_copy_by {
             table.iter_mut().for_each(&mut *f);
         }
+        self.is_target_old.iter_mut().for_each(&mut *f);
+        self.target_old_index.visit(f);
     }
 
     /// The copy flag in operation context `context` after byte `before`.
@@ -510,7 +539,14 @@ impl Model {
                     enc.bit(&mut self.p.is_target_rep[s], repeat);
                 }
                 if !(TARGET_REP && repeat) {
-                    self.p.target_dist.encode(enc, dist as u64 - 1);
+                    let older = st.older_target(dist);
+                    if st.older_targets[0] != 0 {
+                        enc.bit(&mut self.p.is_target_old[s], older.is_some());
+                    }
+                    match older {
+                        Some(k) => self.p.target_old_index.encode(enc, k),
+                        None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                    }
                 }
                 self.p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
             }
@@ -595,7 +631,17 @@ impl Model {
                         price(self.p.is_target_rep[s], true)
                     } else {
                         price(self.p.is_target_rep[s], false)
-                            + self.p.target_dist.price(dist as u64 - 1)
+                            + match st.older_target(dist) {
+                                Some(k) => {
+                                    price(self.p.is_target_old[s], true)
+                                        + self.p.target_old_index.price(k)
+                                }
+                                None if st.older_targets[0] != 0 => {
+                                    price(self.p.is_target_old[s], false)
+                                        + self.p.target_dist.price(dist as u64 - 1)
+                                }
+                                None => self.p.target_dist.price(dist as u64 - 1),
+                            }
                     };
             }
         }
@@ -736,6 +782,12 @@ fn decode_copy(
     } else if dec.bit(&mut p.is_target[s]) {
         let dist = if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
             st.target_dist as u64
+        } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
+            let k = p.target_old_index.decode(dec);
+            match st.older_targets.get(k) {
+                Some(&d) if d != 0 => d as u64,
+                _ => return Err(Error::Corrupt),
+            }
         } else {
             p.target_dist.decode(dec) + 1
         };

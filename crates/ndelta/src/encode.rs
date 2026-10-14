@@ -625,11 +625,12 @@ impl Parser<'_> {
                 });
             }
         }
-        let dist = st.target_dist();
-        if dist != 0 && dist <= i {
-            let len = match_len(&self.new[i - dist..], rest);
-            if len >= MIN_TARGET_COPY {
-                Self::push_cand(cands, Src::Target(dist), len, 0);
+        for dist in std::iter::once(st.target_dist()).chain(st.older_targets()) {
+            if dist != 0 && dist <= i {
+                let len = match_len(&self.new[i - dist..], rest);
+                if len >= MIN_TARGET_COPY {
+                    Self::push_cand(cands, Src::Target(dist), len, 0);
+                }
             }
         }
     }

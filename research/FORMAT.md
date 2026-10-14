@@ -39,7 +39,10 @@ state:
 - `last_end`: where the last base copy ended, aligned or not (starts at the cursor).
 - `run`: literals since the last copy; `kind`: kind of the last copy (0 none, 1 cursor,
   2 other repeat, 3 diagonal, 4 base, 5 target).
-- the previous target distance (0 before the first).
+- the previous target distance (0 before the first), and the three distinct target
+  distances used before it, most recent first (0: none). A target copy at another
+  distance moves the previous one to the front of the three; one at an older distance is
+  taken out of them first.
 - `delta`: the last `Base(d)` copy's signed offset from the cursor it was coded against
   (0 before the first); `reps[0] + delta` is the *repeat delta* position.
 
@@ -89,7 +92,9 @@ probability 1/64.
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
 plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy first codes
 whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
-distance follows.
+distance follows. A target copy that does not repeat the previous distance codes, if an
+older target distance exists, whether it is one of them, and then a 2-bit index into them
+instead of a distance.
 
 ## Separated layout
 
