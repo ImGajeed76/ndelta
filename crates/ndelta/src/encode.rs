@@ -1694,8 +1694,9 @@ const MIN_JOINS: usize = 8;
 const QUICK_MIN_OPS: usize = 1024;
 
 /// Approximate copies are tried only if chaining along diagonals removes at least one
-/// operation in this many.
+/// operation in this many; at the fastest level, in `QUICK_CHAINED_SHARE`.
 const CHAINED_SHARE: usize = 16;
+const QUICK_CHAINED_SHARE: usize = 12;
 
 /// How far [`extend_forward`] looks past the best extension found so far.
 const EXTEND_SLACK: i64 = 512;
@@ -1956,28 +1957,18 @@ fn approximate(
     };
     // In recompiled code a good share of the operations line up along diagonals; in text
     // few do, and approximate copies would only cost time.
-    if (absolute.len() - chained.len()) * CHAINED_SHARE < absolute.len() {
+    let needed = if quick {
+        QUICK_CHAINED_SHARE
+    } else {
+        CHAINED_SHARE
+    };
+    if (absolute.len() - chained.len()) * needed < absolute.len() {
         return best;
     }
-    if let Some(merged) = merge_diagonals(
-        base,
-        new,
-        &absolute,
-        false,
-        MIN_JOINS,
-        MERGE_RECENT,
-        similar,
-    ) {
-        let merged = canonical_ops(&merged, cursor);
-        let literals = merged
-            .iter()
-            .filter(|op| op.0.is_none())
-            .map(|op| op.1)
-            .sum();
-        let separated = encode_separated(base, new, &merged, literals, cursor);
-        if separated.len() < best.0.len() {
-            best = (separated, Layout::Separated);
-        }
+    if let Some(separated) = difference_literals(base, new, &absolute, cursor, similar)
+        && separated.len() < best.0.len()
+    {
+        best = (separated, Layout::Separated);
     }
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
     // where decode speed matters most, twice as clearly.
@@ -2044,6 +2035,25 @@ fn approximate(
         best = (smallest, Layout::Separated);
     }
     best
+}
+
+/// Base copies on one diagonal with a few bytes between them merged, those bytes coded as
+/// literals (differences from the base when that is smaller): `None` if few merge.
+fn difference_literals(
+    base: &[u8],
+    new: &[u8],
+    absolute: &[(Option<Src>, usize)],
+    cursor: usize,
+    similar: usize,
+) -> Option<Vec<u8>> {
+    let merged = merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?;
+    let merged = canonical_ops(&merged, cursor);
+    let literals = merged
+        .iter()
+        .filter(|op| op.0.is_none())
+        .map(|op| op.1)
+        .sum();
+    Some(encode_separated(base, new, &merged, literals, cursor))
 }
 
 /// The approximate candidates tried after the first (`first`, from `chained`): the
