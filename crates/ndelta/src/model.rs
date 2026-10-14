@@ -158,15 +158,19 @@ const RESERVED_CONTEXTS: usize = 32;
 /// Update count seeded probabilities start with.
 const SEED_COUNT: u16 = 4;
 /// How many pseudo-observations the overall byte frequencies add to a context's own.
-const SEED_STRENGTH: u64 = 64;
+const SEED_STRENGTH: u64 = 16;
+/// The trained prior counts as 256 observations: its frequencies sum to 4096.
+const PRIOR_SHIFT: u32 = O0_SCALE - 12 + 8;
 /// Fixed-point scale of the overall byte frequencies.
 const O0_SCALE: u32 = 20;
 
 /// Order-1 literal model with an optional "match byte" that steers the first bits.
 ///
 /// A context starts from what followed its byte in the base, blended with the base's overall
-/// byte frequencies. Tables are allocated on first use and each node is seeded the first time
-/// it is visited, so a context that codes a couple of literals costs a couple of divisions.
+/// byte frequencies and with what followed it in the literals of real deltas: a delta codes
+/// too few literals to learn much, and the base sample is small. Tables are allocated on first
+/// use and each node is seeded the first time it is visited, so a context that codes a couple
+/// of literals costs a couple of divisions.
 #[derive(Clone, Debug)]
 pub(crate) struct LitCoder {
     slot: Vec<u16>,
@@ -244,7 +248,7 @@ impl LitCoder {
         }
         let total: u64 = o0.iter().sum();
         let scale = (1u64 << (O0_SCALE + 32)) / (2 * total + 256);
-        self.o0 = std::array::from_fn(|b| ((o0[b] * 2 + 1) * scale) >> 32);
+        self.o0 = std::array::from_fn(|b| SEED_STRENGTH * (((o0[b] * 2 + 1) * scale) >> 32));
         self.o1_next = next;
         self.o1_start = start;
         self.seeded = true;
@@ -263,9 +267,10 @@ impl LitCoder {
         for &b in followers {
             own[usize::from(b)] += 1 << O0_SCALE;
         }
+        let prior = &crate::lit_prior::LITERAL_PRIOR[c];
         let mut sums = [0u64; 257];
         for b in 0..256 {
-            sums[b + 1] = sums[b] + own[b] + SEED_STRENGTH * self.o0[b];
+            sums[b + 1] = sums[b] + own[b] + self.o0[b] + (u64::from(prior[b]) << PRIOR_SHIFT);
         }
         sums
     }

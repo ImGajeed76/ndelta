@@ -19,6 +19,7 @@ pub use approx::stats as approx_stats;
 #[doc(hidden)]
 pub use encode::stats;
 pub use stream::{decode_stream, encode_stream};
+mod lit_prior;
 mod model;
 mod priors;
 mod rans;
