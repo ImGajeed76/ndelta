@@ -58,6 +58,22 @@ pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
         .count()
 }
 
+/// The bucket of the `LEN` bytes at `pos`: up to 8 bytes hashed directly, longer keys (up to 16)
+/// folded from two words.
+#[inline]
+fn slot_hash<const LEN: usize>(data: &[u8], pos: usize, bits: u32) -> usize {
+    if LEN <= 8 {
+        hash(read_u64(data, pos), LEN, bits)
+    } else {
+        let tail = read_u64(data, pos + LEN - 8).rotate_left(23);
+        hash(
+            read_u64(data, pos) ^ tail.wrapping_mul(0xFF51_AFD7_ED55_8CCD),
+            8,
+            bits,
+        )
+    }
+}
+
 /// Hash values are below `1 << bits`, at most 28 bits, so the casts cannot truncate.
 #[allow(clippy::cast_possible_truncation)]
 fn hash(word: u64, len: usize, bits: u32) -> usize {
@@ -135,7 +151,7 @@ impl<const LEN: usize> Index<LEN> {
     #[inline]
     fn insert(&mut self, data: &[u8], pos: usize) {
         if pos + LEN <= data.len() && pos < MAX_INDEXED {
-            let h = hash(read_u64(data, pos), LEN, self.bits);
+            let h = slot_hash::<LEN>(data, pos, self.bits);
             let at = h * self.ways;
             push_front(&mut self.slots[at..at + self.ways], pos);
         }
@@ -167,7 +183,7 @@ impl<const LEN: usize> Index<LEN> {
                         if pos + LEN > data.len() || pos >= MAX_INDEXED {
                             continue;
                         }
-                        let h = hash(read_u64(data, pos), LEN, bits);
+                        let h = slot_hash::<LEN>(data, pos, bits);
                         if h >> shift == part {
                             let local = h - (part << shift);
                             push_front(&mut slots[local * ways..(local + 1) * ways], pos);
@@ -180,7 +196,7 @@ impl<const LEN: usize> Index<LEN> {
 
     #[inline]
     fn bucket(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
-        let h = hash(read_u64(data, pos), LEN, self.bits);
+        let h = slot_hash::<LEN>(data, pos, self.bits);
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
             .map_while(|&slot| (slot as usize).checked_sub(1))
@@ -204,6 +220,13 @@ fn push_front(bucket: &mut [u32], pos: usize) {
 }
 
 type BaseIndex = Index<BASE_HASH_LEN>;
+/// Long strings of the base at every `LONG_STRIDE`th position: matches that the short index
+/// loses among many repeats of common strings.
+type LongIndex = Index<LONG_HASH_LEN>;
+const LONG_HASH_LEN: usize = 16;
+const LONG_STRIDE: usize = 8;
+/// Changed regions of the base from this size on get the long index.
+const LONG_MIN_REGION: usize = 1 << 20;
 type TargetIndex = Index<{ MIN_TARGET_COPY + 1 }>;
 
 /// Encoder effort settings derived from a compression level.
@@ -236,6 +259,8 @@ pub(crate) struct Config {
     separate_slack: usize,
     /// Whether the base away from the edits is indexed too.
     far: bool,
+    /// Whether long strings of the base are indexed too.
+    long: bool,
     /// The base index has `1 << index_shrink` times fewer buckets than indexed positions
     /// would suggest: smaller tables stay in cache while filling.
     index_shrink: u32,
@@ -290,6 +315,7 @@ impl Config {
                 lazy: true,
                 separate_slack: 3,
                 far: true,
+                long: false,
                 index_shrink: 0,
             },
             2 => Self {
@@ -329,6 +355,7 @@ impl Config {
                 lazy: false,
                 separate_slack: 0,
                 far: true,
+                long: true,
                 index_shrink: 1,
             },
             5 => Self {
@@ -375,6 +402,7 @@ impl Config {
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
         c.index_shrink = u32::try_from(t("SHRINK", c.index_shrink as usize)).unwrap_or(0);
+        c.long = t("LONG", usize::from(c.long)) == 1;
         c
     }
 }
@@ -413,6 +441,7 @@ struct Parser<'a> {
     st: State,
     enc: Encoder,
     base_index: &'a BaseIndex,
+    long_index: Option<&'a LongIndex>,
     target_index: TargetIndex,
     nodes: Vec<Node>,
     states: Vec<State>,
@@ -520,6 +549,13 @@ impl Parser<'_> {
         }
         if rest.len() >= BASE_HASH_LEN {
             for p in self.base_index.bucket(self.new, i) {
+                base_cand(p, cands);
+            }
+        }
+        if let Some(long) = self.long_index
+            && rest.len() >= LONG_HASH_LEN
+        {
+            for p in long.bucket(self.new, i) {
                 base_cand(p, cands);
             }
         }
@@ -1026,6 +1062,7 @@ pub(crate) struct Shared<'a> {
     base: &'a [u8],
     new_len: usize,
     base_index: BaseIndex,
+    long_index: Option<LongIndex>,
     sa: Option<crate::sa::SaIndex>,
     cfg: Config,
 }
@@ -1075,6 +1112,21 @@ impl<'a> Shared<'a> {
             1
         };
         base_index.fill(base, positions, threads);
+        // Small edits rarely need it; large changed regions do.
+        let long_index = (cfg.long
+            && base.len() >= LONG_HASH_LEN
+            && (edges.is_none() || hi - lo >= LONG_MIN_REGION))
+            .then(|| {
+                let (lo, hi) = if cfg.far {
+                    (0, base.len())
+                } else {
+                    (first, last)
+                };
+                let mut index = LongIndex::new((hi - lo) / LONG_STRIDE, 2);
+                let end = hi.min(base.len() - LONG_HASH_LEN);
+                index.fill(base, (lo..=end).step_by(LONG_STRIDE), threads);
+                index
+            });
         let sa = new
             .filter(|_| cfg.suffix_array)
             .and_then(|new| crate::sa::SaIndex::build(base, new));
@@ -1082,6 +1134,7 @@ impl<'a> Shared<'a> {
             base,
             new_len,
             base_index,
+            long_index,
             sa,
             cfg,
         }
@@ -1144,6 +1197,7 @@ impl<'a> Shared<'a> {
             st: State::at(cursor),
             enc: Encoder::new(Vec::with_capacity(16 + new.len() / 8)),
             base_index: &self.base_index,
+            long_index: self.long_index.as_ref(),
             target_index: TargetIndex::new(target_span, cfg.target_ways),
             nodes: Vec::new(),
             states: Vec::new(),
