@@ -2507,18 +2507,21 @@ pub(crate) fn looks_textual(data: &[u8]) -> bool {
 }
 
 /// Percentage of printable bytes among the non-zero ones, over a sample.
+#[allow(clippy::needless_bitwise_bool)]
 fn printable_share(data: &[u8]) -> usize {
     let chunks = data.chunks(TEXT_SAMPLE_CHUNK);
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
     let (mut printable, mut other) = (0usize, 0usize);
     for chunk in chunks.step_by(step) {
+        // Counted without branches, which the compiler turns into vector compares.
+        let (mut text, mut zero) = (0u32, 0u32);
         for &b in chunk {
-            match b {
-                0 => {}
-                b'\t' | b'\n' | b'\r' | 0x20..=0x7e => printable += 1,
-                _ => other += 1,
-            }
+            let shown = b.wrapping_sub(0x20) < 0x5f;
+            text += u32::from(shown | (b == b'\t') | (b == b'\n') | (b == b'\r'));
+            zero += u32::from(b == 0);
         }
+        printable += text as usize;
+        other += chunk.len() - text as usize - zero as usize;
     }
     match printable + other {
         0 => 100,
