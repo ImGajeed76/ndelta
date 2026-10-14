@@ -558,6 +558,9 @@ pub(crate) struct Config {
     /// Whether approximate copies of machine code are tried in every variant, rather than
     /// the two that estimates pick.
     approx_search: bool,
+    /// Whether the shared base index is sparse (`far_stride`) everywhere and each parser
+    /// indexes the base densely only around where its parse leaves a diagonal.
+    touch: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -643,9 +646,11 @@ impl Config {
                 index_shrink: 0,
                 scan: true,
                 approx_search: false,
+                touch: true,
             },
             2 => Self {
                 scan: false,
+                touch: false,
                 far_stride: 8,
                 greedy: false,
                 fast: true,
@@ -690,6 +695,7 @@ impl Config {
                 index_shrink: 1,
                 scan: false,
                 approx_search: true,
+                touch: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -738,6 +744,7 @@ impl Config {
         c.long = t("LONG", usize::from(c.long)) == 1;
         c.long_target = t("LONG_TARGET", usize::from(c.long_target)) == 1;
         c.scan = t("SCAN", usize::from(c.scan)) == 1;
+        c.touch = t("TOUCH", usize::from(c.touch)) == 1;
         c
     }
 
@@ -940,6 +947,85 @@ struct Parser<'a> {
     offset: usize,
     /// Length of all of the new data.
     full_len: usize,
+    /// Dense index of the base around where this parse left diagonals.
+    near: Option<Near>,
+}
+
+/// A parser's dense index of the parts of the base it needed: the blocks around each base
+/// position where its parse left a diagonal, indexed when first needed. With it the shared
+/// index can be sparse everywhere: a dense index over all of the base between the first and
+/// the last edit cost most of the encode on large files with edits throughout, and its
+/// short matches far from the diagonal led the greedy parser astray (L1 sizes: data -16%,
+/// tarballs -11%, curl -13%, sample -0.8%).
+struct Near {
+    index: BaseIndex,
+    /// One bit per block of `1 << NEAR_BLOCK_LOG` base bytes: whether it is indexed.
+    touched: Vec<u64>,
+    /// The blocks around the last two blocks asked for are indexed.
+    last: [usize; 2],
+    dense: usize,
+    far: usize,
+}
+
+/// Bases from this size on get a sparse shared index and dense parser-own ones, at the
+/// levels that ask for that.
+const TOUCH_MIN: usize = 1 << 14;
+
+/// Blocks of the base a parser indexes densely, and how many on each side of the one
+/// around the position that needs it.
+const NEAR_BLOCK_LOG: u32 = 9;
+const NEAR_SIDE: usize = 1;
+
+/// A parser's dense index holds at most `1 << NEAR_SPAN_LOG` positions' worth of buckets,
+/// and no more than `NEAR_SPAN_CHANGED` times the changed bytes would fill.
+const NEAR_SPAN_LOG: u32 = 17;
+const NEAR_SPAN_CHANGED: usize = 2;
+const NEAR_SPAN_MIN: usize = 1 << 12;
+
+impl Near {
+    /// An empty index for a parser over `changed` new bytes, with the shared index holding
+    /// every `far`th position and this one every `dense`th of the others.
+    fn new(base: &[u8], dense: usize, far: usize, changed: usize) -> Self {
+        let span = (base.len() / dense)
+            .min(1 << NEAR_SPAN_LOG)
+            .min((changed * NEAR_SPAN_CHANGED / dense).max(NEAR_SPAN_MIN));
+        Self {
+            index: BaseIndex::new(span, 4, base.len()),
+            touched: vec![0; (base.len() >> NEAR_BLOCK_LOG) / 64 + 1],
+            last: [usize::MAX; 2],
+            dense,
+            far,
+        }
+    }
+
+    /// Indexes the blocks around base position `p` not indexed yet.
+    #[inline]
+    fn touch(&mut self, base: &[u8], p: usize) {
+        let b = p >> NEAR_BLOCK_LOG;
+        if self.last.contains(&b) {
+            return;
+        }
+        self.last = [b, self.last[0]];
+        self.touch_blocks(base, b);
+    }
+
+    #[inline(never)]
+    fn touch_blocks(&mut self, base: &[u8], b: usize) {
+        for block in b.saturating_sub(NEAR_SIDE)..=b + NEAR_SIDE {
+            let start = block << NEAR_BLOCK_LOG;
+            let (word, bit) = (block / 64, 1u64 << (block % 64));
+            if start >= base.len() || self.touched[word] & bit != 0 {
+                continue;
+            }
+            self.touched[word] |= bit;
+            let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
+            for q in (start.next_multiple_of(self.dense)..end).step_by(self.dense) {
+                if !q.is_multiple_of(self.far) {
+                    self.index.insert(base, q);
+                }
+            }
+        }
+    }
 }
 
 impl Parser<'_> {
@@ -1588,6 +1674,11 @@ impl Parser<'_> {
                 for p in self.base_index.bucket_of(pick.here) {
                     pick.base_at(p);
                 }
+                if let Some(near) = &self.near {
+                    for p in near.index.bucket_of(pick.here) {
+                        pick.base_at(p);
+                    }
+                }
             }
             if limit > MIN_TARGET_COPY {
                 for p in self.target_index.bucket_of(pick.here) {
@@ -1627,6 +1718,12 @@ impl Parser<'_> {
             let search = self.misses < self.cfg.skip_after
                 || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
             let aligned = anchor.map(|(b, o)| b + (i - o));
+            if search && let Some(near) = self.near.as_mut() {
+                near.touch(self.base, self.st.diagonal_start() + (i - pending));
+                if let Some(a) = aligned {
+                    near.touch(self.base, a);
+                }
+            }
             // Looked-ahead results were found with a search, which is on again at once.
             let at = |parser: &Self, ahead: &[(usize, Option<(i64, Cand)>)], j: usize| match ahead
                 .iter()
@@ -1771,7 +1868,8 @@ impl Parser<'_> {
                 }
             }
         }
-        for p in self.base_index.bucket(new, i) {
+        let near = self.near.as_ref().map(|near| near.index.bucket(new, i));
+        for p in self.base_index.bucket(new, i).chain(near.into_iter().flatten()) {
             let len = word_match(base, p, new, i, here, new.len() - i);
             if len >= BASE_HASH_LEN {
                 let k = run.min(p);
@@ -1848,6 +1946,9 @@ impl Parser<'_> {
                     {
                         i += 1;
                         continue;
+                    }
+                    if let Some(near) = self.near.as_mut() {
+                        near.touch(self.base, diag);
                     }
                     self.scan_search(i, pending, cheap)
                 }
@@ -1935,6 +2036,8 @@ pub(crate) struct Shared<'a> {
     cfg: Config,
     /// Whether the new data as a whole looks binary, at a level that scans binary data.
     binary: bool,
+    /// With a sparse shared index, the dense and sparse strides for the parsers' own.
+    touch: Option<(usize, usize)>,
 }
 
 impl<'a> Shared<'a> {
@@ -1958,6 +2061,8 @@ impl<'a> Shared<'a> {
                 (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
             )
         });
+        let touch = cfg.touch && cfg.far && base.len() >= TOUCH_MIN;
+        let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         let (span, first, last) = if cfg.far {
@@ -2010,6 +2115,7 @@ impl<'a> Shared<'a> {
             sa,
             cfg,
             binary: cfg.scan && new.is_some_and(|new| !looks_textual(new)),
+            touch: touch.then_some((dense, far)),
         }
     }
 
@@ -2091,6 +2197,9 @@ impl<'a> Shared<'a> {
             ops: Vec::new(),
             offset: start,
             full_len: self.new_len,
+            near: self
+                .touch
+                .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()))),
         }
     }
 
