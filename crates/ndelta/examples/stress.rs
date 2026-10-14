@@ -39,7 +39,7 @@ fn code(rng: &mut Rng, len: usize) -> Vec<u8> {
 }
 
 fn recompile(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
-    let deltas: Vec<u32> = (0..1 + rng.below(40))
+    let deltas: Vec<u32> = (0..=rng.below(40))
         .map(|_| rng.next() as u32 >> rng.below(32))
         .collect();
     let mut new = base.to_vec();
@@ -78,7 +78,7 @@ fn recompile(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
 
 fn main() {
     let cases: usize = std::env::args().nth(1).map_or(200, |n| n.parse().unwrap());
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ std::process::id() as u64);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(std::process::id()));
     for case in 0..cases {
         let max = if rng.below(8) == 0 {
             6 << 20
