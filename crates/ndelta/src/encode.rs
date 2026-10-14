@@ -1194,7 +1194,8 @@ impl<'a> Shared<'a> {
         cfg: Config,
         threads: usize,
     ) -> Self {
-        let (lo, hi) = edges.map_or((0, 0), |(prefix, suffix)| {
+        // Without the edits' location (streaming), all of the base may have changed.
+        let (lo, hi) = edges.map_or((0, base.len()), |(prefix, suffix)| {
             let lo = prefix.saturating_sub(cfg.margin);
             (
                 lo,
