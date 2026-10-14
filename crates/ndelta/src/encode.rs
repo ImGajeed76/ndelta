@@ -1176,6 +1176,10 @@ const MERGE_SIMILAR_GAP: usize = 1 << 16;
 /// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
 const MERGE_RECENT: usize = 4;
 
+/// The same for the cluster variants: an archive member's header may be built from several
+/// copies from elsewhere before the member's content returns to the diagonal.
+const MERGE_RECENT_RECORDS: usize = 32;
+
 /// Merges that make [`merge_diagonals`] worth trying as a separate candidate.
 const MIN_JOINS: usize = 8;
 
@@ -1246,12 +1250,13 @@ fn merge_diagonals(
     absolute: &[(Option<Src>, usize)],
     chain: bool,
     min_joins: usize,
+    depth: usize,
 ) -> Option<Ops> {
     let mut merged: Ops = Vec::with_capacity(absolute.len());
     let mut joins = 0;
     // Output and base end of the last few base copies (extended over chained copies), their
     // indices in `merged`, and where their literals start.
-    let mut recent: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(MERGE_RECENT + 1);
+    let mut recent: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(depth + 1);
     let mut o = 0;
     for &(src, len) in absolute {
         if let Some(Src::Base(offset)) = src {
@@ -1286,7 +1291,7 @@ fn merge_diagonals(
                 merged.push((None, o - copy_end));
             }
             merged.push((src, len));
-            if recent.len() == MERGE_RECENT {
+            if recent.len() == depth {
                 recent.remove(0);
             }
             recent.push((o + len, offset + len, merged.len() - 1, o + len));
@@ -1384,7 +1389,7 @@ fn approximate(
         return best;
     }
     let absolute = absolute_ops(ops, cursor);
-    let Some(chained) = merge_diagonals(base, new, &absolute, true, MIN_JOINS) else {
+    let Some(chained) = merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT) else {
         return best;
     };
     // In recompiled code a good share of the operations line up along diagonals; in text
@@ -1392,7 +1397,7 @@ fn approximate(
     if (absolute.len() - chained.len()) * CHAINED_SHARE < absolute.len() {
         return best;
     }
-    if let Some(merged) = merge_diagonals(base, new, &absolute, false, MIN_JOINS) {
+    if let Some(merged) = merge_diagonals(base, new, &absolute, false, MIN_JOINS, MERGE_RECENT) {
         let merged = canonical_ops(&merged, cursor);
         let literals = merged
             .iter()
@@ -1424,24 +1429,33 @@ fn approximate(
     else {
         return best;
     };
-    {
-        let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
-        for (variant, mode) in [
-            (&first, LiteralMode::ApproximateAhead),
-            (&first, LiteralMode::ApproximateClusters),
-            (&extended, LiteralMode::Approximate),
-            (&extended, LiteralMode::ApproximateAhead),
-            (&extended, LiteralMode::ApproximateClusters),
-        ] {
-            // Clusters pay off on archives; the fastest level does not try them.
-            if quick && mode == LiteralMode::ApproximateClusters {
-                continue;
-            }
-            if let Some(candidate) =
-                encode_approximate(base, new, variant, cursor, mode, smallest.len())
-            {
-                smallest = candidate;
-            }
+    let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
+    let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
+    if !quick {
+        variants.push((first, LiteralMode::ApproximateClusters));
+    }
+    variants.push((extended.clone(), LiteralMode::Approximate));
+    variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+    // Clusters pay off on archives, merged across their headers; the fastest level does not
+    // try them.
+    if !quick {
+        variants.push((extended, LiteralMode::ApproximateClusters));
+        let records = merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT_RECORDS)
+            .unwrap_or_else(|| chained.clone());
+        variants.push((
+            canonical_ops(&extend_forward(base, new, &records), cursor),
+            LiteralMode::ApproximateClusters,
+        ));
+        variants.push((
+            canonical_ops(&records, cursor),
+            LiteralMode::ApproximateClusters,
+        ));
+    }
+    for (variant, mode) in &variants {
+        if let Some(candidate) =
+            encode_approximate(base, new, variant, cursor, *mode, smallest.len())
+        {
+            smallest = candidate;
         }
     }
     if smallest.len() + best.0.len() / margin < best.0.len() {
