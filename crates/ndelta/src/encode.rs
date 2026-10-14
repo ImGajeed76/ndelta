@@ -1733,6 +1733,8 @@ pub(crate) struct Shared<'a> {
     long_index: Option<LongIndex>,
     sa: Option<crate::sa::SaIndex>,
     cfg: Config,
+    /// Whether the new data as a whole looks binary, at a level that scans binary data.
+    binary: bool,
 }
 
 impl<'a> Shared<'a> {
@@ -1807,6 +1809,7 @@ impl<'a> Shared<'a> {
             long_index,
             sa,
             cfg,
+            binary: cfg.scan && new.is_some_and(|new| !looks_textual(new)),
         }
     }
 
@@ -2001,6 +2004,9 @@ impl<'a> Shared<'a> {
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.scan {
             return scan_coding(base, new, ops, cursor);
+        }
+        if self.binary {
+            return text_in_binary_coding(base, new, ops, cursor);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
@@ -2474,6 +2480,19 @@ fn scan_coding(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
 ) -> (Vec<u8>, Layout) {
+    match machine_approximate(base, new, ops, cursor) {
+        Some(coded) => (coded, Layout::Separated),
+        None => (crate::fast::encode(new, ops, cursor), Layout::Fast),
+    }
+}
+
+/// [`scan_coding`]'s approximate copies, if chaining shrinks the operations enough.
+fn machine_approximate(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> Option<Vec<u8>> {
     let chained = (ops.len() >= QUICK_MIN_OPS)
         .then(|| {
             merge_diagonals(
@@ -2487,10 +2506,7 @@ fn scan_coding(
             )
         })
         .flatten()
-        .filter(|chained| chained.len() * 100 < ops.len() * APPROXIMATE_SHARE);
-    let Some(chained) = chained else {
-        return (crate::fast::encode(new, ops, cursor), Layout::Fast);
-    };
+        .filter(|chained| chained.len() * 100 < ops.len() * APPROXIMATE_SHARE)?;
     // Extending copies along their diagonals pays where it turns literals into few changed
     // bytes; where it overrides exact copies with a worse diagonal, it costs.
     let extended = extend_forward(base, new, &chained);
@@ -2506,7 +2522,7 @@ fn scan_coding(
         chained
     };
     let chained = canonical_ops(&chained, cursor);
-    let coded = encode_approximate(
+    encode_approximate(
         base,
         new,
         &chained,
@@ -2514,8 +2530,55 @@ fn scan_coding(
         LiteralMode::InlineApproximateAhead,
         usize::MAX,
     )
-    .unwrap_or_default();
-    (coded, Layout::Separated)
+}
+
+/// The coding of a segment that looks like text in binary data at the fastest level (string
+/// tables, embedded scripts): the smallest of the fast layout, cluster copies as for text
+/// records, and [`scan_coding`]'s approximate copies, which suit machine code with strings in
+/// it. Approximate copies must save `1/QUICK_APPROXIMATE_MARGIN` to be taken.
+fn text_in_binary_coding(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> (Vec<u8>, Layout) {
+    let fast = crate::fast::encode(new, ops, cursor);
+    let mut limit = fast.len() - fast.len() / QUICK_APPROXIMATE_MARGIN;
+    let mut best = (fast, Layout::Fast);
+    let records = (ops.len() >= QUICK_MIN_OPS)
+        .then(|| {
+            merge_diagonals(
+                base,
+                new,
+                &absolute_ops(ops, cursor),
+                true,
+                MIN_JOINS,
+                MERGE_RECENT,
+                TEXT_MERGE_SIMILAR,
+            )
+        })
+        .flatten();
+    if let Some(coded) = records.and_then(|records| {
+        let records = canonical_ops(&records, cursor);
+        encode_approximate(
+            base,
+            new,
+            &records,
+            cursor,
+            LiteralMode::ApproximateClusters,
+            limit,
+        )
+    }) && coded.len() < limit
+    {
+        limit = coded.len();
+        best = (coded, Layout::Separated);
+    }
+    if let Some(coded) = machine_approximate(base, new, ops, cursor)
+        && coded.len() < limit
+    {
+        best = (coded, Layout::Separated);
+    }
+    best
 }
 
 /// Chaining along diagonals must leave fewer than this percentage of the operations for
