@@ -261,6 +261,15 @@ impl Approx {
         let mut k = 0;
         while k < new.len() {
             self.learn_word(base, src, at, new, k);
+            if !self.prev_changed {
+                let change = k + crate::encode::match_len(&new[k..], &source[k..]);
+                self.encode_unchanged(enc, base, (src, at), k, change);
+                if change == new.len() {
+                    break;
+                }
+                k = change;
+                self.learn_word(base, src, at, new, k);
+            }
             let diff = new[k].wrapping_sub(source[k]);
             let c = self.context(base, src + k, at + k);
             #[cfg(feature = "research")]
@@ -451,9 +460,21 @@ impl Approx {
         let mut k = 0;
         while k < len {
             self.learn_word(base, src, at, &out[at..], k);
-            let c = self.context(base, src + k, at + k);
+            let changed = if self.prev_changed {
+                let c = self.context(base, src + k, at + k);
+                dec.fine_bit(&mut self.changed[c])
+            } else {
+                match self.unchanged_run(dec, base, (src, at), k, len) {
+                    Some(change) => {
+                        k = change;
+                        self.learn_word(base, src, at, &out[at..], k);
+                        true
+                    }
+                    None => break,
+                }
+            };
             let mut diff = 0;
-            if dec.fine_bit(&mut self.changed[c]) {
+            if changed {
                 if !self.prev_changed {
                     let hit = dec.fine_bit(&mut self.word_hit[usize::from(self.last_hit)]);
                     self.last_hit = hit;
@@ -510,6 +531,67 @@ impl Approx {
         self.learn_word(base, src, at, &out[at..], len);
         Ok(())
     }
+
+    /// [`Approx::context`] at copy offset `k` for the stretch of unchanged bytes that
+    /// follows an unchanged byte, with what stays fixed over the stretch worked out once.
+    fn run_context<'b>(
+        &self,
+        base: &'b [u8],
+        src: usize,
+        at: usize,
+    ) -> impl Fn(usize) -> usize + 'b {
+        let [c0, c1, c2] = self.changes;
+        // Output positions where the gap since the last change repeats one of the last two.
+        let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
+        let ahead = self.ahead;
+        move |k| {
+            let (q, p) = (src + k, at + k);
+            let before = if q > 0 { base[q - 1] } else { 0 };
+            let around = if ahead {
+                (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
+            } else {
+                before
+            };
+            let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
+            usize::from(around) * 2 * PERIODS + period
+        }
+    }
+
+    /// Codes the flags of copy offsets `k..end`, all unchanged, after an unchanged byte.
+    #[inline(never)]
+    fn encode_unchanged(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        (src, at): (usize, usize),
+        k: usize,
+        end: usize,
+    ) {
+        let context = self.run_context(base, src, at);
+        for k in k..end {
+            let c = context(k);
+            #[cfg(feature = "research")]
+            stats::add(0, crate::rc::fine_cost(self.changed[c], false));
+            enc.fine_bit(&mut self.changed[c], false);
+        }
+    }
+
+    /// Decodes the flags of copy offsets from `k` on while they say unchanged, after an
+    /// unchanged byte; returns the offset of the first changed byte. Unchanged bytes need
+    /// none of the per-byte state updates.
+    #[inline(never)]
+    fn unchanged_run(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        (src, at): (usize, usize),
+        k: usize,
+        len: usize,
+    ) -> Option<usize> {
+        let context = self.run_context(base, src, at);
+        (k..len).find(|&k| dec.fine_bit_rare(&mut self.changed[context(k)]))
+    }
+
     fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
         let dc = self.diff_context(base, q);
         let tree = &mut self.diff[dc];

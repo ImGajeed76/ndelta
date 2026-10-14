@@ -307,6 +307,32 @@ impl<'a> Decoder<'a> {
         bit
     }
 
+    /// As [`Decoder::fine_bit`], for bits that are nearly always zero: there a branch is
+    /// predicted well and costs less than selecting both outcomes by mask.
+    #[inline(always)]
+    pub(crate) fn fine_bit_rare(&mut self, prob: &mut FineProb) -> bool {
+        let bound = (self.range >> 16) * fine_get(*prob);
+        let bit = self.code >= bound;
+        if bit {
+            self.code -= bound;
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        // A probability that has settled stays as it is: not storing it again spares the
+        // next use of it the wait for the store.
+        let mut updated = *prob;
+        fine_update(&mut updated, bit);
+        if updated != *prob {
+            *prob = updated;
+        }
+        while self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
+        bit
+    }
+
     #[inline(always)]
     pub(crate) fn bit(&mut self, prob: &mut Prob) -> bool {
         let bound = (self.range >> PROB_BITS) * get(*prob);
