@@ -33,7 +33,7 @@ const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
 
 const SCALE_BITS: u32 = crate::fse::LOG;
 const SCALE: u32 = 1 << SCALE_BITS;
-const ESC_FREQ: u16 = 4;
+const ESC_FREQ: u16 = 1;
 
 /// Each power of two above 16 is split into `1 << SUB_BITS` codes.
 const SUB_BITS: u32 = 1;
@@ -238,17 +238,27 @@ fn mask(count: u32) -> u64 {
 #[allow(clippy::cast_possible_truncation)]
 fn normalize(counts: &[u32]) -> Vec<u16> {
     let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+    let scaled = |c: u32| u64::from(c) * u64::from(SCALE);
     let mut freq: Vec<u16> = counts
         .iter()
         .map(|&c| {
             if c == 0 {
                 0
             } else {
-                (u64::from(c) * u64::from(SCALE) / total).max(1) as u16
+                (scaled(c) / total).max(1) as u16
             }
         })
         .collect();
     let mut sum: i64 = freq.iter().map(|&f| i64::from(f)).sum();
+    if let Ok(left) = usize::try_from(i64::from(SCALE) - sum) {
+        // The units left go to the largest remainders.
+        let mut order: Vec<usize> = (0..freq.len()).filter(|&i| counts[i] > 0).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(scaled(counts[i]) % total));
+        for &i in order.iter().cycle().take(left) {
+            freq[i] += 1;
+        }
+        sum = i64::from(SCALE);
+    }
     while sum != i64::from(SCALE) {
         let big = (0..freq.len()).max_by_key(|&i| freq[i]).unwrap_or(0);
         let fix = (i64::from(SCALE) - sum).max(1 - i64::from(freq[big]));

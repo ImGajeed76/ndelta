@@ -171,8 +171,9 @@ literal run before it. Modes:
 
 ## Fast layout (static tables)
 
-One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit.
-Its first bits:
+One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit,
+with 1024 states (10 bits; every table's frequencies sum to 1024). It starts with the final
+state, then:
 
 1. the table set (2 bits; sets trained on source code, documents and structured data);
 2. a flag; if set, a 2-bit mode per symbol group (runs, sources, lengths, literals): static

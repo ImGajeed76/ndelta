@@ -744,15 +744,29 @@ pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
 pub(crate) const EARLIER_CLASSES: usize = 5;
 
 /// Class of the byte two before a literal: letter, space or tab, other, newline, digit.
+#[inline]
 pub(crate) const fn earlier_class(b: u8) -> u16 {
-    match b {
-        b'a'..=b'z' | b'A'..=b'Z' => 0,
-        b' ' | b'\t' => 1,
-        _ if b == b'\n' => 3,
-        b'0'..=b'9' => 4,
-        _ => 2,
-    }
+    EARLIER_CLASS[b as usize]
 }
+
+/// [`earlier_class`] of every byte: a lookup, as branches on text bytes are mispredicted.
+const EARLIER_CLASS: [u16; 256] = {
+    let mut classes = [2; 256];
+    let mut b = 0;
+    while b < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let byte = b as u8;
+        classes[b] = match byte {
+            b'a'..=b'z' | b'A'..=b'Z' => 0,
+            b' ' | b'\t' => 1,
+            b'\n' => 3,
+            b'0'..=b'9' => 4,
+            _ => 2,
+        };
+        b += 1;
+    }
+    classes
+};
 
 /// The byte before a position, from its literal context.
 #[inline]

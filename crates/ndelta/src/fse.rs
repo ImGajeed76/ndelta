@@ -8,7 +8,7 @@
 
 use crate::Error;
 
-pub(crate) const LOG: u32 = 12;
+pub(crate) const LOG: u32 = 10;
 pub(crate) const SIZE: usize = 1 << LOG;
 
 /// One static distribution, ready for coding.
@@ -268,11 +268,26 @@ impl<'a> Reader<'a> {
     #[inline(always)]
     fn refill(&mut self) {
         let end = self.remaining.div_ceil(8).min(self.data.len());
-        let start = end.saturating_sub(8);
+        if let Some(word) = end
+            .checked_sub(8)
+            .and_then(|start| self.data.get(start..end))
+            .and_then(|word| word.first_chunk::<8>())
+        {
+            self.window = u64::from_le_bytes(*word);
+            self.window_start = end * 8 - 64;
+        } else {
+            self.refill_start(end);
+        }
+    }
+
+    /// [`Reader::refill`] within the first 8 bytes.
+    #[cold]
+    #[inline(never)]
+    fn refill_start(&mut self, end: usize) {
         let mut word = [0u8; 8];
-        word[..end - start].copy_from_slice(&self.data[start..end]);
+        word[..end].copy_from_slice(&self.data[..end]);
         self.window = u64::from_le_bytes(word);
-        self.window_start = start * 8;
+        self.window_start = 0;
     }
 
     /// Makes `count` bits available as zeros: the stream holds fewer.
