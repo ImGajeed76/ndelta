@@ -453,21 +453,14 @@ impl LitCoder {
         }
     }
 
+    /// Price of coding `byte` in context `ctx`. Seeds the cells it reads, as coding them
+    /// would: their seeds do not depend on what was coded before.
     #[inline]
-    pub(crate) fn price(&self, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
-        let slot = usize::from(self.slot[usize::from(ctx)]);
+    pub(crate) fn price(&mut self, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
+        let t = self.table_index(ctx);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;
-        let fresh;
-        let own_slot = usize::from(self.own_slot[usize::from(ctx & 0xff)]);
-        let own = if own_slot == 0 {
-            fresh = self.own_counts(usize::from(ctx & 0xff));
-            &fresh
-        } else {
-            &self.own[own_slot - 1]
-        };
-        let sums = self.weights(ctx, own);
         for i in (0..8).rev() {
             let bit = (usize::from(byte) >> i) & 1;
             let index = match matching {
@@ -480,15 +473,7 @@ impl LitCoder {
                 }
                 None => node,
             };
-            let mut prob = if slot == 0 {
-                0
-            } else {
-                self.probs[(slot - 1) * LIT_TABLE + index]
-            };
-            if prob == 0 {
-                prob = Self::seed(&sums, index);
-            }
-            total += price(prob, bit != 0);
+            total += price(*self.prob(t, index), bit != 0);
             node = (node << 1) | bit;
         }
         total

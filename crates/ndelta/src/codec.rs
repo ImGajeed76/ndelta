@@ -414,7 +414,13 @@ impl Model {
         price(self.p.is_copy[st.context], false)
     }
 
-    pub(crate) fn literal_price(&self, st: &State, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
+    pub(crate) fn literal_price(
+        &mut self,
+        st: &State,
+        ctx: u16,
+        byte: u8,
+        matched: Option<u8>,
+    ) -> u32 {
         price(*self.p.copy_flag_ref(st.context, before_byte(ctx)), false)
             + self.lit.price(ctx, byte, matched)
     }
