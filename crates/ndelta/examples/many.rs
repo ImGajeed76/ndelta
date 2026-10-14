@@ -21,6 +21,11 @@ fn main() {
     } else {
         rounds
     };
+    // LOAD=<dir>: decode the deltas SAVE=<dir> wrote, for profiles of decoding alone.
+    if let Ok(dir) = std::env::var("LOAD") {
+        decode_saved(&pairs, &dir, rounds);
+        return;
+    }
     let t = std::time::Instant::now();
     let mut total = 0;
     for _ in 0..enc_rounds {
@@ -35,6 +40,7 @@ fn main() {
         return;
     }
     let deltas: Vec<Vec<u8>> = pairs.iter().map(|(b, n)| ndelta::encode(b, n)).collect();
+    save_deltas(&deltas);
     let dec = if std::env::var_os("COLD").is_some() {
         // Each decode right after encoding its pair, as deltabench times it: caches hold the
         // encoder's data, not the decoder's.
@@ -101,6 +107,32 @@ fn main() {
         bytes as f64 / enc.as_secs_f64() / 1e6,
         bytes as f64 / dec.as_secs_f64() / 1e6
     );
+}
+
+/// SAVE=<dir>: writes the deltas there for LOAD.
+fn save_deltas(deltas: &[Vec<u8>]) {
+    let Ok(dir) = std::env::var("SAVE") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, delta) in deltas.iter().enumerate() {
+        std::fs::write(format!("{dir}/{i}.d"), delta).unwrap();
+    }
+}
+
+fn decode_saved(pairs: &[(Vec<u8>, Vec<u8>)], dir: &str, rounds: u32) {
+    let deltas: Vec<Vec<u8>> = (0..pairs.len())
+        .map(|i| std::fs::read(format!("{dir}/{i}.d")).unwrap())
+        .collect();
+    let t = std::time::Instant::now();
+    for _ in 0..rounds {
+        for ((base, _), delta) in pairs.iter().zip(&deltas) {
+            std::hint::black_box(ndelta::decode(base, delta).unwrap());
+        }
+    }
+    let dec = t.elapsed() / rounds;
+    let total: usize = deltas.iter().map(Vec::len).sum();
+    println!("delta {total} dec {dec:?}");
 }
 
 fn varint(data: &[u8], pos: &mut usize) -> u64 {
