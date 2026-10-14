@@ -1038,6 +1038,11 @@ const TOUCH_MIN: usize = 1 << 14;
 /// many times larger than the new data.
 const BINARY_TOUCH_RATIO: usize = 2;
 
+/// Binary bases from this size on get the parser-own indexes anyway: the serial build of a
+/// dense shared index took longer than the parsers' own (fresh3 binaries 3 threads: -1.7%,
+/// 1.04x faster; 10 MB executables were 5% slower).
+const BINARY_TOUCH_MIN: usize = 16 << 20;
+
 /// Blocks of the base a parser indexes densely, and how many on each side of the one
 /// around the position that needs it.
 const NEAR_BLOCK_LOG: u32 = 9;
@@ -2129,11 +2134,12 @@ impl<'a> Shared<'a> {
         let binary = cfg.scan && new.is_some_and(|new| !looks_textual(new));
         // Binary data changes all over: unless the base around the edits is much larger
         // than the new data (a slice of a large file), the scan's parsers would index most
-        // of it anyway, and looking into two indexes made them slower (hb +11% time).
+        // of it anyway, and looking into two indexes made them slower (hb +11% time). Only
+        // large bases gain, from building the dense parts on all threads.
         let touch = cfg.touch
             && cfg.far
             && base.len() >= TOUCH_MIN
-            && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len);
+            && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
