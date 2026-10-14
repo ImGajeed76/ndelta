@@ -2479,14 +2479,9 @@ fn merge_diagonals(
                 gap > 0
                     && offset.checked_sub(b_end) == Some(gap)
                     && (gap <= MERGE_GAP
-                        || (chain && gap <= MERGE_SIMILAR_GAP && {
-                            let same = new[o_end..o]
-                                .iter()
-                                .zip(&base[b_end..offset])
-                                .filter(|(a, b)| a == b)
-                                .count();
-                            same * 100 >= gap * similar
-                        }))
+                        || (chain
+                            && gap <= MERGE_SIMILAR_GAP
+                            && similar_enough(&new[o_end..o], &base[b_end..offset], similar)))
             });
             if let Some((_, _, at, copy_end)) = on_diagonal
                 && (chain || merged[at + 1..].iter().any(|op| op.0.is_some()))
@@ -2515,6 +2510,35 @@ fn merge_diagonals(
         o += len;
     }
     (joins >= min_joins).then_some(merged)
+}
+
+/// How many bytes of `a` differ from those of `b` at the same place (equal lengths), eight
+/// at a time.
+fn differing_bytes(a: &[u8], b: &[u8]) -> usize {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let (wa, ra) = a.as_chunks::<8>();
+    let (wb, rb) = b.as_chunks::<8>();
+    let mut changed = 0;
+    for (x, y) in wa.iter().zip(wb) {
+        let d = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
+        changed += ((((d & LOW) + LOW) | d) & !LOW).count_ones() as usize;
+    }
+    changed + ra.iter().zip(rb).filter(|(x, y)| x != y).count()
+}
+
+/// Whether at least `similar` percent of the bytes of `a` and `b` (equal lengths) are the
+/// same, compared in blocks that stop early once too many differ.
+fn similar_enough(a: &[u8], b: &[u8], similar: usize) -> bool {
+    const BLOCK: usize = 256;
+    let allowed = a.len() * (100 - similar) / 100;
+    let mut changed = 0;
+    for (x, y) in a.chunks(BLOCK).zip(b.chunks(BLOCK)) {
+        changed += differing_bytes(x, y);
+        if changed > allowed {
+            return false;
+        }
+    }
+    true
 }
 
 /// bsdiff's forward extension: each base copy grows along its diagonal to the length that
@@ -3018,19 +3042,12 @@ const EXTEND_REMOVED: usize = 17;
 
 /// Bytes of absolute operations' base copies that differ from the base, and literals.
 fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, usize) {
-    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     let (mut changed, mut literals, mut o) = (0, 0, 0);
     for &(src, len) in ops {
         match src {
             None => literals += len,
             Some(Src::Base(offset)) => {
-                let (wa, ra) = base[offset..offset + len].as_chunks::<8>();
-                let (wb, rb) = new[o..o + len].as_chunks::<8>();
-                for (x, y) in wa.iter().zip(wb) {
-                    let d = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
-                    changed += ((((d & LOW) + LOW) | d) & !LOW).count_ones() as usize;
-                }
-                changed += ra.iter().zip(rb).filter(|(x, y)| x != y).count();
+                changed += differing_bytes(&base[offset..offset + len], &new[o..o + len]);
             }
             Some(_) => {}
         }
