@@ -6,7 +6,7 @@
 //! as a signed distance from the cursor rather than as absolute positions.
 
 use crate::Error;
-use crate::model::{BitTree, LitCoder, NumCoder};
+use crate::model::{BitTree, LitCoder, NumCoder, NumPrices};
 use crate::rc::{Decoder, Encoder, Prob, price};
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -419,6 +419,11 @@ pub(crate) struct Model {
     p: OpProbs,
     lit: LitCoder,
     len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 5],
+    /// The same prices as plain rows, each valid for a prefix of values in one epoch.
+    len_rows: [[u32; LEN_CACHE]; 5],
+    len_rows_valid: [(u32, usize); 5],
+    base_dist_prices: NumPrices,
+    target_dist_prices: NumPrices,
     epoch: u32,
     copies: u32,
 }
@@ -431,6 +436,10 @@ impl Model {
             p: OpProbs::trained().clone(),
             lit: LitCoder::new(),
             len_cache: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new((0, u32::MAX)))),
+            len_rows: [[0; LEN_CACHE]; 5],
+            len_rows_valid: [(u32::MAX, 0); 5],
+            base_dist_prices: NumPrices::new(),
+            target_dist_prices: NumPrices::new(),
             epoch: 0,
             copies: 0,
         }
@@ -653,14 +662,22 @@ impl Model {
                     total += price(self.p.is_delta_rep[s], false);
                 }
                 total += price(self.p.sign[usize::from(last == Class::Lit as usize)], back)
-                    + self.p.base_dist.price(dist as u64 - 1);
+                    + self.p.base_dist.cached_price(
+                        dist as u64 - 1,
+                        &self.base_dist_prices,
+                        self.epoch,
+                    );
             }
             Src::Target(dist) => {
                 total += price(self.p.is_rep0[s], false)
                     + price(self.p.is_rep[s], false)
                     + price(self.p.is_target[s], true)
                     + if !TARGET_REP {
-                        self.p.target_dist.price(dist as u64 - 1)
+                        self.p.target_dist.cached_price(
+                            dist as u64 - 1,
+                            &self.target_dist_prices,
+                            self.epoch,
+                        )
                     } else if dist == st.target_dist {
                         price(self.p.is_target_rep[s], true)
                     } else {
@@ -672,9 +689,17 @@ impl Model {
                                 }
                                 None if st.older_targets[0] != 0 => {
                                     price(self.p.is_target_old[s], false)
-                                        + self.p.target_dist.price(dist as u64 - 1)
+                                        + self.p.target_dist.cached_price(
+                                            dist as u64 - 1,
+                                            &self.target_dist_prices,
+                                            self.epoch,
+                                        )
                                 }
-                                None => self.p.target_dist.price(dist as u64 - 1),
+                                None => self.p.target_dist.cached_price(
+                                    dist as u64 - 1,
+                                    &self.target_dist_prices,
+                                    self.epoch,
+                                ),
                             }
                     };
             }
@@ -682,34 +707,61 @@ impl Model {
         total
     }
 
-    /// Price of a copy length, cached for short lengths and refreshed as the model adapts.
+    /// The length coder a copy from `copy` uses, and the shortest length it codes (as 0).
     #[inline]
+    pub(crate) fn len_coder(st: &State, copy: Src) -> (usize, usize) {
+        match copy {
+            Src::Rep(0) => (0, 1),
+            Src::Rep(_) => (1, 1),
+            Src::Base(_) => (2, MIN_BASE_COPY),
+            Src::Target(dist) if st.repeats_target(dist) => (4, 1),
+            Src::Target(_) => (3, MIN_TARGET_COPY),
+        }
+    }
+
+    fn len_coder_ref(&self, coder: usize) -> &NumCoder {
+        if coder == 4 {
+            &self.p.len_target_rep
+        } else {
+            &self.p.len[coder]
+        }
+    }
+
+    /// Price of a copy length.
+    #[cfg(feature = "research")]
     pub(crate) fn len_price(&self, st: &State, copy: Src, len: usize) -> u32 {
-        let (coder, value) = match copy {
-            Src::Rep(0) => (0, len - 1),
-            Src::Rep(_) => (1, len - 1),
-            Src::Base(_) => (2, len - MIN_BASE_COPY),
-            Src::Target(dist) if st.repeats_target(dist) => (4, len - 1),
-            Src::Target(_) => (3, len - MIN_TARGET_COPY),
-        };
-        let coder_of = |k: usize| {
-            if k == 4 {
-                &self.p.len_target_rep
-            } else {
-                &self.p.len[k]
-            }
-        };
+        let (coder, min) = Self::len_coder(st, copy);
+        self.coded_len_price(coder, len - min)
+    }
+
+    /// Price of length value `value` in length coder `coder`.
+    #[inline]
+    pub(crate) fn coded_len_price(&self, coder: usize, value: usize) -> u32 {
         if value >= LEN_CACHE {
-            return coder_of(coder).price(value as u64);
+            return self.len_coder_ref(coder).price(value as u64);
         }
         let slot = &self.len_cache[coder][value];
         let (cached, epoch) = slot.get();
         if epoch == self.epoch {
             return cached;
         }
-        let fresh = coder_of(coder).price(value as u64);
+        let fresh = self.len_coder_ref(coder).price(value as u64);
         slot.set((fresh, self.epoch));
         fresh
+    }
+
+    /// Prices of the length values below `count` (at most `LEN_CACHE`) in coder `coder`.
+    #[inline]
+    pub(crate) fn len_prices(&mut self, coder: usize, count: usize) -> &[u32] {
+        let (epoch, valid) = self.len_rows_valid[coder];
+        let from = if epoch == self.epoch { valid } else { 0 };
+        if from < count {
+            for value in from..count {
+                self.len_rows[coder][value] = self.coded_len_price(coder, value);
+            }
+            self.len_rows_valid[coder] = (self.epoch, count);
+        }
+        &self.len_rows[coder][..count]
     }
 }
 

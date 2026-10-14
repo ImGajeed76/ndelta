@@ -130,6 +130,42 @@ impl NumCoder {
         n - 1
     }
 
+    /// [`NumCoder::price`] from prices of its parts cached in `cache` for epoch `epoch`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn cached_price(&self, value: u64, cache: &NumPrices, epoch: u32) -> u32 {
+        let (slot, bits, mantissa) = split(value);
+        let modeled = bits.min(MODELED_BITS);
+        let raw = bits - modeled;
+        let top = (mantissa >> raw) as usize;
+        let slot_cell = &cache.slot[slot];
+        let slot_price = match slot_cell.get() {
+            (price, e) if e == epoch => price,
+            _ => {
+                let fresh = self.slot.price(slot);
+                slot_cell.set((fresh, epoch));
+                fresh
+            }
+        };
+        let top_cell = &cache.top[slot][top];
+        let top_price = match top_cell.get() {
+            (price, e) if e == epoch => price,
+            _ => {
+                let tree = &self.mantissa[slot];
+                let mut node = 1;
+                let mut fresh = 0;
+                for i in (0..modeled).rev() {
+                    let bit = (top >> i) & 1;
+                    fresh += price(tree.probs[node], bit != 0);
+                    node = (node << 1) | bit;
+                }
+                top_cell.set((fresh, epoch));
+                fresh
+            }
+        };
+        slot_price + top_price + (raw << PRICE_FRAC)
+    }
+
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn price(&self, value: u64) -> u32 {
@@ -146,6 +182,24 @@ impl NumCoder {
             node = (node << 1) | bit;
         }
         total
+    }
+}
+
+/// Prices of a [`NumCoder`]'s bit lengths and modeled mantissa bits, each with the epoch it
+/// was computed in.
+#[derive(Debug)]
+pub(crate) struct NumPrices {
+    slot: [std::cell::Cell<(u32, u32)>; SLOTS],
+    top: [[std::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; SLOTS],
+}
+
+impl NumPrices {
+    pub(crate) fn new() -> Self {
+        let stale = || std::cell::Cell::new((0, u32::MAX));
+        Self {
+            slot: std::array::from_fn(|_| stale()),
+            top: std::array::from_fn(|_| std::array::from_fn(|_| stale())),
+        }
     }
 }
 

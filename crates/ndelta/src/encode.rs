@@ -738,12 +738,68 @@ const WINDOW: usize = 1 << 12;
 /// Literals [`Parser::diagonal_detour`] may spend to get back on the diagonal.
 const DETOUR_LITERALS: usize = 4;
 const INF: u32 = u32::MAX;
+/// Length values whose prices the parser keeps as rows.
+const LEN_ROW: usize = 64;
+/// Positions ahead of the optimal parser whose index buckets it prefetches.
+const PREFETCH_AHEAD: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct Cand {
     src: Src,
     len: usize,
     back: usize,
+}
+
+/// Base matches found in the optimal parser's current block, by diagonal: where each
+/// starts in the new data (extended back as far as it matches) and ends.
+#[derive(Default)]
+struct Runs {
+    /// Block start, base position minus new position, start and end.
+    slots: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Slots of [`Runs`].
+const RUNS: usize = 64;
+
+impl Runs {
+    fn slot(diagonal: usize) -> usize {
+        diagonal.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - RUNS.ilog2())
+    }
+
+    /// Start and end of the run found in block `block` that base position `p` continues at
+    /// new position `i`, if any.
+    #[inline]
+    fn get(&self, block: usize, p: usize, i: usize) -> Option<(usize, usize)> {
+        let diagonal = p.wrapping_sub(i);
+        let &(b, d, from, end) = self.slots.get(Self::slot(diagonal))?;
+        (b == block && d == diagonal && from <= i && i < end).then_some((from, end))
+    }
+
+    /// Notes the match of `len` bytes at base position `p` and new position `i`, extended back
+    /// by `back`.
+    #[inline]
+    fn put(&mut self, block: usize, p: usize, i: usize, back: usize, len: usize) {
+        if self.slots.is_empty() {
+            self.slots = vec![(usize::MAX, 0, 0, 0); RUNS];
+        }
+        let diagonal = p.wrapping_sub(i);
+        self.slots[Self::slot(diagonal)] = (block, diagonal, i - back, i + len);
+    }
+}
+
+/// A copy candidate as [`Parser::relax_copies`] offers it: start node, source, cost up to
+/// its length, the length table pricing it (a coder or a static table) with the length that
+/// table codes as 0, and the lengths offered: `first..=last` and `len`.
+#[derive(Clone, Copy)]
+struct Edge {
+    from: usize,
+    src: Src,
+    head: u32,
+    table: usize,
+    min: usize,
+    first: usize,
+    last: usize,
+    len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -774,6 +830,8 @@ struct Parser<'a> {
     nodes: Vec<Node>,
     states: Vec<State>,
     cands: Vec<Cand>,
+    edges: Vec<Edge>,
+    runs: Runs,
     path: Vec<(Option<Src>, usize)>,
     sa: Option<&'a crate::sa::SaIndex>,
     sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
@@ -849,14 +907,34 @@ impl Parser<'_> {
         }
     }
 
-    /// Collects copy candidates at `i`, longest per source.
+    /// Collects copy candidates at `i`, longest per source. Base matches the block found
+    /// before, further along the same run, are left out: extended back as far as they match,
+    /// they start at the same node with the same source and end at the same place, so their
+    /// relaxations were all made already. Returns whether any candidate was found, left out
+    /// or not.
     #[inline(never)]
-    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
+    fn candidates(
+        &self,
+        st: &State,
+        i: usize,
+        floor: usize,
+        search: bool,
+        cands: &mut Vec<Cand>,
+        runs: &mut Runs,
+    ) -> bool {
         cands.clear();
+        // The longest left-out candidate, counting the bytes taken back.
+        let known = std::cell::Cell::new(0);
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         self.repeat_candidates(st, i, rest, cands);
-        let base_cand = |p: usize, cands: &mut Vec<Cand>| {
+        let mut base_cand = |p: usize, cands: &mut Vec<Cand>| {
             if p >= self.base.len() || st.reps.contains(&p) {
+                return;
+            }
+            if let Some((from, end)) = runs.get(floor, p, i) {
+                if end - i >= MIN_BASE_COPY {
+                    known.set(known.get().max(end - from));
+                }
                 return;
             }
             let len = match_len(&self.base[p..], rest);
@@ -867,6 +945,7 @@ impl Parser<'_> {
                     .zip(self.new[floor..i].iter().rev())
                     .take_while(|(a, b)| a == b)
                     .count();
+                runs.put(floor, p, i, back, len);
                 Self::push_cand(cands, Src::Base(p - back), len + back, back);
             }
         };
@@ -877,8 +956,8 @@ impl Parser<'_> {
             base_cand(p, cands);
         }
         // A long repeat or diagonal match is rarely beaten by anything the indexes find.
-        if !search || cands.iter().any(|c| c.len >= REP_ENOUGH) {
-            return;
+        if !search || known.get() >= REP_ENOUGH || cands.iter().any(|c| c.len >= REP_ENOUGH) {
+            return known.get() > 0 || !cands.is_empty();
         }
         if let Some(sa) = self.sa {
             let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
@@ -939,6 +1018,7 @@ impl Parser<'_> {
                 }
             }
         }
+        known.get() > 0 || !cands.is_empty()
     }
 
     /// How much further a copy that already matched `done` bytes up to `at` keeps matching.
@@ -972,6 +1052,7 @@ impl Parser<'_> {
         self.nodes.push(Node { cost: 0, ..EMPTY });
         self.states.clear();
         let mut cands = std::mem::take(&mut self.cands);
+        let mut runs = std::mem::take(&mut self.runs);
         let mut furthest = 0;
         let mut end = limit;
         let mut j = 0;
@@ -981,24 +1062,26 @@ impl Parser<'_> {
                 break;
             }
             let i = start + j;
-            self.states.push(self.st);
+            self.prefetch(i);
             #[cfg(feature = "research")]
             stats::add(20, 1 << crate::rc::PRICE_FRAC);
-            if self.nodes[j].cost != INF {
+            if self.nodes[j].cost == INF {
+                self.states.push(self.st);
+            } else {
                 self.target_index.insert(self.new, i);
                 if let Some(t) = self.long_target.as_mut() {
                     t.insert(self.new, i);
                 }
                 let st = self.node_state(j);
+                self.states.push(st);
                 self.relax_literal(j, i, &st);
                 furthest = furthest.max(j + 1);
                 let search = self.misses < self.cfg.skip_after
                     || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
-                self.candidates(&st, i, start, search, &mut cands);
-                if cands.is_empty() {
-                    self.misses += 1;
-                } else {
+                if self.candidates(&st, i, start, search, &mut cands, &mut runs) {
                     self.misses = 0;
+                } else {
+                    self.misses += 1;
                 }
                 cands.retain(|c| c.back == 0 || self.nodes[j - c.back].cost != INF);
                 if let Some(c) = cands
@@ -1022,6 +1105,7 @@ impl Parser<'_> {
                         self.path.extend(std::iter::repeat_n((None, 1), skip));
                         self.path.push((Some(Src::Rep(DIAGONAL)), len));
                         self.cands = cands;
+                        self.runs = runs;
                         self.emit_path(start);
                         return i + skip + len;
                     }
@@ -1029,6 +1113,7 @@ impl Parser<'_> {
                     let len = c.len + self.extend(&st, src, from + c.len, c.len);
                     self.path.push((Some(src), len));
                     self.cands = cands;
+                    self.runs = runs;
                     self.emit_path(start);
                     return from + len;
                 }
@@ -1037,13 +1122,12 @@ impl Parser<'_> {
                     21,
                     u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC,
                 );
-                for &c in &cands {
-                    furthest = furthest.max(self.relax_copy(c, j, limit));
-                }
+                furthest = furthest.max(self.relax_copies(&cands, j, limit));
             }
             j += 1;
         }
         self.cands = cands;
+        self.runs = runs;
         self.path_to(end);
         self.emit_path(start);
         start + end
@@ -1057,22 +1141,46 @@ impl Parser<'_> {
         }
     }
 
-    /// The coder state at node `j`, derived from its best predecessor.
-    fn node_state(&mut self, j: usize) -> State {
-        if j > 0 {
-            let node = self.nodes[j];
-            let mut st = self.states[node.from as usize];
-            match node.src {
-                Some(src) => st.apply(src, node.len as usize),
-                None => st.push_literal(),
+    /// Starts loading the index buckets the candidate search will read `PREFETCH_AHEAD`
+    /// positions after `i`: on large inputs the parse waited for them.
+    #[inline]
+    fn prefetch(&self, i: usize) {
+        let at = i + PREFETCH_AHEAD;
+        if at + LONG_HASH_LEN <= self.new.len() {
+            self.base_index.prefetch(self.new, at);
+            self.target_index.prefetch(self.new, at);
+            if let Some(long) = self.long_index {
+                long.prefetch(self.new, at);
             }
-            self.states[j] = st;
+            if let Some(t) = self.long_target.as_ref() {
+                t.prefetch(self.new, at);
+            }
         }
-        self.states[j]
+    }
+
+    /// The coder state at node `j`, derived from its best predecessor.
+    fn node_state(&self, j: usize) -> State {
+        if j == 0 {
+            return self.st;
+        }
+        let node = self.nodes[j];
+        let mut st = self.states[node.from as usize];
+        match node.src {
+            Some(src) => st.apply(src, node.len as usize),
+            None => st.push_literal(),
+        }
+        st
     }
 
     #[allow(clippy::cast_possible_truncation)]
     fn relax_literal(&mut self, j: usize, i: usize, st: &State) {
+        if self.nodes.len() < j + 2 {
+            self.nodes.push(EMPTY);
+        }
+        // No price is negative: a node already reached as cheaply needs no pricing.
+        if self.nodes[j].cost >= self.nodes[j + 1].cost {
+            return;
+        }
         let price = if self.cfg.fast {
             crate::fast::prices().literal(self.prev(i), self.new[i])
         } else {
@@ -1082,9 +1190,6 @@ impl Parser<'_> {
                 .literal_price(st, self.prev(i), self.new[i], matched)
         };
         let cost = self.nodes[j].cost + price;
-        if self.nodes.len() < j + 2 {
-            self.nodes.push(EMPTY);
-        }
         if cost < self.nodes[j + 1].cost {
             self.nodes[j + 1] = Node {
                 cost,
@@ -1095,50 +1200,108 @@ impl Parser<'_> {
         }
     }
 
-    /// Offers every useful length of copy candidate `c`, found at node `j`, to the nodes it
-    /// reaches. Returns the furthest node reached.
+    /// Offers every useful length of the copy candidates `cands`, found at node `j`, to the
+    /// nodes they reach. Returns the furthest node reached.
+    ///
+    /// A length is skipped where another candidate from the same node, priced by the same
+    /// length table, already offers it at a lower cost, or at the same cost and earlier: it
+    /// could not have replaced that offer.
     #[allow(clippy::cast_possible_truncation)]
-    fn relax_copy(&mut self, c: Cand, j: usize, limit: usize) -> usize {
-        let from = j - c.back;
-        let len = c.len.min(limit - from);
-        let lo = self.states[j - c.back].min_len(c.src);
-        if len < lo {
-            return from;
-        }
-        let origin_st = self.states[from];
-        let from_i = self.block_start + from;
-        let src = origin_st.canonical(c.src);
+    fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
+        let mut edges = std::mem::take(&mut self.edges);
+        edges.clear();
+        let mut furthest = 0;
         let fast = self.cfg.fast.then(crate::fast::prices);
-        let head = self.nodes[from].cost
-            + fast.map_or_else(
-                || {
-                    let before = crate::codec::before_byte(self.prev(from_i));
-                    self.model.src_price(&origin_st, src, before)
-                },
-                |p| p.head(&origin_st, src),
-            );
-        if self.nodes.len() < from + len + 1 {
-            self.nodes.resize(from + len + 1, EMPTY);
-        }
         let all = self.cfg.all_lengths;
-        let lengths = (lo.max(c.back + 1)..=len.min(all)).chain((len > all).then_some(len));
-        let fast_lengths = fast.map(|p| p.lengths_for(src));
-        for l in lengths {
-            let cost = head
-                + fast_lengths.map_or_else(
-                    || self.model.len_price(&origin_st, src, l),
-                    |table| crate::fast::Prices::length_in(table, l),
-                );
-            if cost < self.nodes[from + l].cost {
-                self.nodes[from + l] = Node {
-                    cost,
-                    from: from as u32,
-                    src: Some(src),
-                    len: l as u32,
-                };
+        for &c in cands {
+            let from = j - c.back;
+            let len = c.len.min(limit - from);
+            let origin_st = &self.states[from];
+            let lo = origin_st.min_len(c.src);
+            if len < lo {
+                furthest = furthest.max(from);
+                continue;
+            }
+            furthest = furthest.max(from + len);
+            let src = origin_st.canonical(c.src);
+            let (price, table, min) = if let Some(p) = fast {
+                let table = p.lengths_for(src);
+                (p.head(origin_st, src), table.as_ptr() as usize, 0)
+            } else {
+                let before = crate::codec::before_byte(self.prev(self.block_start + from));
+                let (coder, min) = Model::len_coder(origin_st, src);
+                (self.model.src_price(origin_st, src, before), coder, min)
+            };
+            edges.push(Edge {
+                from,
+                src,
+                head: self.nodes[from].cost + price,
+                table,
+                min,
+                first: lo.max(c.back + 1),
+                last: len.min(all),
+                len,
+            });
+        }
+        if self.nodes.len() < furthest + 1 {
+            self.nodes.resize(furthest + 1, EMPTY);
+        }
+        for (b, e) in edges.iter().enumerate() {
+            let mut first = e.first;
+            let mut full = e.len > e.last;
+            for (a, d) in edges.iter().enumerate() {
+                if a != b
+                    && d.from == e.from
+                    && d.table == e.table
+                    && (d.head < e.head || (d.head == e.head && a < b))
+                {
+                    if d.first <= e.first {
+                        first = first.max(d.last + 1);
+                    }
+                    full &= d.len != e.len;
+                }
+            }
+            let (from, src, head) = (e.from, e.src, e.head);
+            let node = |cost: u32, l: usize| Node {
+                cost,
+                from: from as u32,
+                src: Some(src),
+                len: l as u32,
+            };
+            let nodes = &mut self.nodes[from..=from + e.len];
+            let mut offer = |l: usize, price: u32| {
+                let cost = head + price;
+                if cost < nodes[l].cost {
+                    nodes[l] = node(cost, l);
+                }
+            };
+            if let Some(p) = fast {
+                let table = p.lengths_for(src);
+                for l in first..=e.last {
+                    offer(l, crate::fast::Prices::length_in(table, l));
+                }
+                if full {
+                    offer(e.len, crate::fast::Prices::length_in(table, e.len));
+                }
+            } else {
+                let (coder, min) = (e.table, e.min);
+                let rowed = e.last.min(min + LEN_ROW - 1);
+                if first <= rowed {
+                    let row = self.model.len_prices(coder, rowed + 1 - min);
+                    for l in first..=rowed {
+                        offer(l, row[l - min]);
+                    }
+                }
+                for l in first.max(rowed + 1)..=e.last {
+                    offer(l, self.model.coded_len_price(coder, l - min));
+                }
+                if full {
+                    offer(e.len, self.model.coded_len_price(coder, e.len - min));
+                }
             }
         }
-        from + len
+        self.edges = edges;
+        furthest
     }
 
     fn path_to(&mut self, end: usize) {
@@ -1840,6 +2003,8 @@ impl<'a> Shared<'a> {
             nodes: Vec::new(),
             states: Vec::new(),
             cands: Vec::new(),
+            edges: Vec::new(),
+            runs: Runs::default(),
             path: Vec::new(),
             sa: self.sa.as_ref(),
             sa_buf: std::cell::RefCell::new(Vec::new()),
