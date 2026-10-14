@@ -102,15 +102,22 @@ literal run before it. Modes:
     the high nibble of the first difference of the last changed field (a run of adjacent
     changes) and the high nibble of `base[q-1]`.
   - at the first changed byte of a field (the previous byte unchanged), before its
-    difference: a fine bit "word" (context: the previous such bit). The model keeps 64
-    recent 32-bit differences `w`, most recent first (initially 0). If set, a 2-bit tree
-    gives an alignment `a` and a 6-bit tree an index `i`: the 4 bytes at copy offset
-    `s = k - a` (`k` the current offset; `s + 4` at most the copy's length) are the
-    little-endian `base word + w[i]` (wrapping); bytes `s..k` must come out unchanged and
-    byte `k` changed. `w[i]` moves to the front, and coding resumes at offset `s + 4`.
+    difference: a fine bit "word" (context: the previous such bit). The model keeps two
+    lists of 128 32-bit values, most recent first (initially 0): recent differences and
+    recent target shifts. If set: a 2-bit tree gives an alignment `a` (the word starts at
+    copy offset `s = k - a`, `k` the current offset, `s + 4` at most the copy's length); a
+    fine bit "relative" (context: the base byte before the word, `base[src + s - 1]` or 0,
+    and the previous relative bit); a 7-bit tree (one per list) an index `i` into list
+    `relative`. The difference is `w = list[i]` for a plain hit; for a relative one
+    `w = list[i] - (at - src)` (32-bit wrapping; `at` and `src` the copy's output and base
+    starts), since a relative reference changes by its target's shift minus its own. The 4
+    bytes at `s` are the little-endian `base word + w`; bytes `s..k` must come out
+    unchanged and byte `k` changed. The entry moves to the front of its list, and coding
+    resumes at offset `s + 4`.
     If clear, the field's difference is coded as above, and once the copy's bytes up to
-    `k + 4` are known (within this copy), the 32-bit difference at `k` is put in front
-    (the last one drops out).
+    `k + 4` are known (within this copy), the 32-bit difference `d` at `k` goes to the front
+    of the first list and `d + (at - src)` to the front of the second (each removed first
+    if already there, else the last entry drops out).
   Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
   rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
 - `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive

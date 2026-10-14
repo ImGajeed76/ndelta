@@ -103,6 +103,14 @@ pub(crate) fn price(prob: Prob, bit: bool) -> u32 {
     PRICES[(p >> PRICE_SHIFT) as usize]
 }
 
+/// [`price`] for a fine probability.
+#[inline]
+pub(crate) fn fine_price(prob: FineProb, bit: bool) -> u32 {
+    let p = fine_get(prob);
+    let p = if bit { 0x1_0000 - p } else { p };
+    PRICES[(p >> (16 - PROB_BITS + PRICE_SHIFT)) as usize]
+}
+
 pub(crate) const PRICE_FRAC: u32 = 4;
 const PRICE_SHIFT: u32 = 2;
 const PRICE_ENTRIES: usize = (PROB_ONE >> PRICE_SHIFT) as usize;

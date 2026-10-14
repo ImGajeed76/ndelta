@@ -5,7 +5,7 @@
 fn main() {
     let mut total = [0u64; 32];
     let mut bytes = 0;
-    let mut approx = [(0.0, 0); 3];
+    let mut approx = [(0.0, 0); 4];
     for path in std::env::args().skip(1) {
         let base = std::fs::read(format!("{path}.base")).unwrap();
         let new = std::fs::read(format!("{path}.new")).unwrap();
@@ -48,11 +48,13 @@ fn main() {
         );
     }
     println!(
-        "approx: unchanged flags {:.1} KiB / {}, changed flags {:.1} KiB / {}, diff bits {:.1} KiB",
+        "approx: unchanged flags {:.1} KiB / {}, changed flags {:.1} KiB / {}, diff bits {:.1} KiB, word bits {:.1} KiB / {} fields",
         approx[0].0 / 1024.0,
         approx[0].1,
         approx[1].0 / 1024.0,
         approx[1].1,
-        approx[2].0 / 1024.0
+        approx[2].0 / 1024.0,
+        approx[3].0 / 1024.0,
+        approx[3].1
     );
 }
