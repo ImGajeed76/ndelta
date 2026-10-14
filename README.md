@@ -26,38 +26,37 @@ ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```
 
-## Results so far
+## Results
 
-Real file histories: 643 held-out (old, new) pairs from tokio, rust-analyzer and mdn/content,
-7.5 MB of new data. Total delta size (smaller is better); speeds are single-threaded on this
-machine, and decode is the average time per pair:
+Held-out benchmark: 48 (old, new) pairs from 16 projects that were never used while developing
+ndelta (dust, bottom, lazygit, helm; git, haproxy and openssl source tarballs; matplotlib,
+Prometheus and Godot source files; Wikipedia France and Japan, the ESLint changelog; the GitHub
+REST API description, a Cargo.lock and a CSV time series), run with
+[deltabench](https://github.com/ImGajeed76/deltabench) on an idle AMD Ryzen AI Max+ 395 pinned to
+8 cores, every delta verified. Size is the total delta as a share of the new data; "vs best" is
+that size divided by the smallest any other tool achieved; speeds are MB/s of new data
+(ndelta 0.1, commit `00c966b`).
 
-| tool | bytes | encode | decode / pair |
-|---|---|---|---|
-| gdelta | 136,882 | ~5.7 GB/s | — |
-| xpatch | 92,626 | ~1.0 GB/s | — |
-| zstd --patch-from -3 | 78,945 | ~0.8 GB/s | ~2.5 µs |
-| zstd --patch-from -19 | 65,136 | ~25 MB/s | ~2.5 µs |
-| **ndelta -1** | **61,149** | ~0.5 GB/s | **2.0 µs** |
-| **ndelta -2** | **55,762** | ~180 MB/s | 3.8 µs |
-| **ndelta -3 (default)** | **49,142** | ~70 MB/s | 3.5 µs |
-| **ndelta -4** | **48,208** | ~70 MB/s | 11.6 µs |
-| **ndelta -5** | **47,285** | ~12 MB/s | 11.0 µs |
+| group | ndelta -1 | ndelta -3 (default) | ndelta -5 | best other tool | zstd --patch-from (library, level 3) |
+|---|---|---|---|---|---|
+| binaries, 278 MB | 1.14× best, 254 / 771 MB/s | **0.85×**, 19 / 802 MB/s | **0.83×** | Zucchini + zstd -19, 5.7 / 236 MB/s | 3.34×, 478 / 1,716 MB/s |
+| data, 56 MB | 1.32×, 727 / 6,250 | **0.82×**, 112 / 5,496 | **0.77×** | brotli -q11 -D, 13 / 1,061 | 1.91×, 1,174 / 9,346 |
+| documents, 5 MB | 1.10×, 525 / 2,302 | **0.94×**, 137 / 4,800 | **0.90×** | brotli -q11 -D, 29 / 509 | 1.34×, 1,081 / 11,049 |
+| source files, 3 MB | 1.17×, 221 / 863 | **0.92×**, 40 / 1,757 | **0.89×** | brotli -q11 -D, 9.7 / 319 | 1.38×, 774 / 5,931 |
+| source tarballs, 426 MB | 1.11×, 692 / 8,430 | **0.78×**, 184 / 8,794 | **0.79×** | Zucchini + zstd -19, 3.8 / 273 | 2.93×, 978 / 2,835 |
 
-On [deltabench](https://github.com/ImGajeed76/deltabench), ndelta has the smallest deltas
-in every text group, typically 5–35% below `zstd -19`. Examples:
+(encode / decode)
 
-- WordPress 5.3.1→5.3.2 (46 MB, the zstd patch-from benchmark pair): 4,583 bytes, against
-  11,260 for `zstd -19 --long`.
-- Recompiled binaries, where bsdiff used to be the tool to beat: Go toolchain 1.22.0→1.22.1
-  (233 MB) 1.09 MB at level 5 (bsdiff 1.39 MB, `zstd -19` 4.40 MB), decoded in 0.25 s; jq
-  1.7→1.7.1 32 KB (bsdiff 49 KB); node 20.11→20.12 6.9 MB (bsdiff 8.1 MB). bsdiff stays
-  ahead on node 20.11.0→20.11.1 by about 1%.
-- ripgrep binary (6.6 MB): 1.15 MB at level 5, against 1.19 MB for `zstd -19` and 1.69 MB
-  for bsdiff.
-- Linux 5.8→5.9-rc7 tarball (1 GB): 4.1 MB, encoded in 8 s on 8 threads, decoded in 0.2 s.
+- **Level 3 makes the smallest deltas of every tool in every group** (6–22% below the best other
+  tool), encodes 3–48× faster than the tools closest to it in size, and decodes several times
+  faster than all of them.
+- **Level 1** is smaller than zstd's library everywhere (1.2–2.9× smaller) at 0.3–0.7 of its encode
+  speed. Closing that speed gap is the current work.
+- Higher levels are never larger than lower ones from level 3 up: each also tries the level below.
+- Runs on other Linux x86-64 machines give byte-identical sizes.
 
-See `research/LOG.md` for every experiment, including the ones that failed.
+`research/LOG.md` has every experiment, including the ones that failed; `research/tools/` has the
+scripts and the deltabench patch used for these numbers.
 
 ## How it works
 
@@ -95,19 +94,29 @@ decodes much faster.
 **Optimal parsing.** The encoder finds matches with hash buckets and, from level 4, a suffix
 array over base and new. It chooses operations by dynamic programming over the live model
 prices. Unchanged stretches are taken as one long copy, so the expensive search only
-happens around edits. Level 1 uses a greedy parser instead.
+happens around edits. Level 1 uses a greedy parser instead, and for binaries a leaner scan
+that codes one approximate-copy variant chosen by estimate rather than trying several.
 
-**Large inputs and streaming.** Inputs of 64 MiB or more are split into independent segments,
-encoded and decoded in parallel against one shared index of the whole base. `encode_stream` /
-`decode_stream` index the base first and then stream the new data window by window, so memory
-stays bounded while matches can still come from anywhere in the base.
+**Large inputs and streaming.** Inputs larger than a few MiB are split into windows (2 MiB and up
+for text, 1 MiB for binaries) that are parsed in parallel against one shared index of the whole
+base. Binary windows are coded as independent segments, which also decode in parallel; text
+windows are additionally coded as one stream whose model keeps learning across them, and that
+stream is kept when it is smaller. `encode_stream` / `decode_stream` index all of the base first
+and then stream the new data window by window, so memory stays bounded while matches can still
+come from anywhere in the base.
 
 **Approximate copies for binaries.** Recompiled code moves addresses, so long stretches
 match the old file except for scattered bytes. As in bsdiff, such a stretch is one copy
 plus byte differences. Unlike bsdiff, the differences are not left to a generic
 compressor: a context model codes per byte whether it changed. It looks at the surrounding
 old bytes, at whether changes repeat at a fixed stride, and at the carry when an address
-moved by a constant.
+moved by a constant. A changed field can also name one of the last 128 differences of a whole
+32-bit word, or one of the last 128 *target shifts*: a relative call changes by how far its
+target moved minus how far the call itself moved, and the second part is known from the copy's
+position, so calls into one moved function match from any caller (after Zucchini's reference
+deltas, without parsing the machine code). Archives get a variant for records that change in the
+same places, such as tar headers: each byte's change flag also knows which of the last four
+headers changed it.
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
@@ -128,10 +137,13 @@ is not yet frozen.
 
 ## Safety
 
-The library has no `unsafe` code (`unsafe_code = "deny"`) and is lint-clean under
-`clippy::pedantic`. Decoding validates every operation against the base and the output
-size. Randomized roundtrip tests and corruption tests (bit flips, truncation, random
-garbage) run with `cargo test`, and the decoder returns an error rather than panicking.
+`unsafe_code` is denied crate-wide, with one exception: a cache prefetch hint in the encoder's
+index fill (`_mm_prefetch` on an element that is in bounds; it reads nothing). The code is
+lint-clean under `clippy::pedantic`. Decoding validates every operation against the base and
+the output size. Randomized roundtrip tests, corruption tests (bit flips, truncation, random
+garbage) and a synthetic recompiled-binary stress test run with `cargo test` and the examples,
+and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes and for roundtrips at every
+level; the decoder returns an error rather than panicking.
 
 ## License
 
