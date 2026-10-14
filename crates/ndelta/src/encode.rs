@@ -272,6 +272,10 @@ pub(crate) const MAX_LEVEL: u8 = 6;
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
 const SKIP_SHIFT: u32 = 5;
 
+/// From this many changed bytes on, the optimal parser prices and codes adaptively even at
+/// the levels that use the static tables for small edits.
+const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
+
 /// Base copies at least this long anchor the greedy parser: the position aligned with them
 /// stays a candidate after it wanders off to short matches elsewhere.
 const ANCHOR_LEN: usize = 32;
@@ -284,6 +288,22 @@ const ANCHOR_NEAR: usize = 64;
 const LAZY_MARGIN: i64 = 12;
 
 impl Config {
+    /// The settings for `changed` bytes of new data between the common prefix and suffix:
+    /// the static tables price small edits well and quickly, large ones badly.
+    pub(crate) fn for_changed(self, changed: usize) -> Self {
+        if self.fast
+            && !self.greedy
+            && changed >= crate::tune::get("ADAPTMIN", ADAPTIVE_MIN_CHANGED)
+        {
+            Self {
+                fast: false,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// The same settings with only the base around the edits indexed.
     pub(crate) const fn near_only(self) -> Self {
         Self {

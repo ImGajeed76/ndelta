@@ -307,7 +307,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return simple.clone();
     }
     let threads = options.thread_count();
-    let cfg = options.config();
+    let cfg = options.config().for_changed(inserted);
     // Most edits need only the base around them: try that first, and index all of the
     // base only when the result is big enough for distant matches to matter.
     let changed = base.len().saturating_sub(prefix + suffix);
