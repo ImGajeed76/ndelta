@@ -12,8 +12,9 @@ use crate::{
     threads_available, write_varint,
 };
 
-/// Each streamed segment covers `1 << STREAM_SEGMENT_LOG` bytes of new data.
-const STREAM_SEGMENT_LOG: u32 = 25;
+/// Each streamed segment covers `1 << STREAM_SEGMENT_LOG` bytes of new data: as in memory,
+/// enough windows to keep every thread busy, and each picks its own layout.
+const STREAM_SEGMENT_LOG: u32 = 23;
 
 fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
