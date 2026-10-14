@@ -142,10 +142,10 @@ impl State {
     pub(crate) fn match_byte(&self, base: &[u8], history: &[u8]) -> Option<u8> {
         match self.last() {
             l if l == Class::Lit as usize => None,
-            l if l == Class::Target as usize => {
-                let _ = history;
-                None
-            }
+            l if l == Class::Target as usize => history
+                .len()
+                .checked_sub(self.target_dist)
+                .map(|p| history[p]),
             _ => base.get(self.last_end).copied(),
         }
     }

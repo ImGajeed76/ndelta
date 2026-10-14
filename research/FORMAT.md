@@ -85,8 +85,9 @@ of the base (byte frequencies over four spread 1 KiB chunks as 128 observations,
 followed the byte before in the first 1 KiB of them) and a trained prior per context
 (`lit_prior.bin`) as 256 observations, or 64 when fewer than 92% of the first 256 byte
 pairs of that sample are common in the prior (`lit_prior_common.bin`; base64, binaries).
-The byte the last base copy would have continued with, `base[last_end]`, steers the first
-bits (matched literal); a matched node is seeded like the plain node at the same position,
+The byte the last copy would have continued with steers the first bits (matched literal):
+`base[last_end]` after a base copy, the output byte at the target distance after a target
+copy; a matched node is seeded like the plain node at the same position,
 except at the eighth bit after seven matching ones, where the matching value starts at
 probability 1/64.
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
