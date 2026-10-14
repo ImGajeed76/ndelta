@@ -1722,10 +1722,11 @@ fn approximate(
     } else {
         best.0.len() + best.0.len() / 10
     };
+    // On machine code the inline coding usually wins: heavily changed code has many literals.
     let first_mode = if records_family {
         LiteralMode::ApproximateClusters
     } else {
-        LiteralMode::Approximate
+        LiteralMode::InlineApproximateAhead
     };
     let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
@@ -1782,9 +1783,7 @@ fn later_variants(
     let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
     let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
     if !records_family {
-        // The inline variant usually wins on machine code; tried early, it lets the others
-        // stop sooner.
-        variants.insert(0, (first, LiteralMode::InlineApproximateAhead));
+        variants.push((first, LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::ApproximateAhead));
     }
