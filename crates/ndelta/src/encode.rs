@@ -716,7 +716,7 @@ impl Config {
 const SCAN_SEGMENT_SHRINK: u32 = 2;
 
 /// A match on a cheap candidate this long is taken by [`Parser::scan`] without a search.
-const SCAN_EARLY: usize = 16;
+const SCAN_EARLY: usize = 4;
 
 /// Positions [`Parser::scan`] looks ahead before taking a match, and of those how many with
 /// a search.
@@ -1604,7 +1604,7 @@ impl Parser<'_> {
     }
 
     /// The fastest parse, for binary data. At each position it tries the diagonal of the last
-    /// copy, the anchored alignment and the last target distance; a long match there is taken
+    /// copy, the anchored alignment and the last target distance; a match there is taken
     /// at once. Where none matches but the diagonal resumes within a few bytes (a changed
     /// field), the byte is a literal. Otherwise one look into each index finds the
     /// best-scoring match, taken unless the next positions offer a clearly better one.
