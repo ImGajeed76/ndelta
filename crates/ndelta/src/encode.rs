@@ -637,6 +637,13 @@ const SKIP_SHIFT: u32 = 5;
 /// longer than the rest of a single edit's encode.
 const TARGET_SPAN_SLACK: usize = 1 << 18;
 
+/// The levels that index the new data only at the edges of copies size the target index for
+/// this fraction of it: a quarter made a table larger than the cache for no gain (L1 sizes
+/// within +-0.05%, tarballs 1.07x faster with a sixteenth). Small data keeps a quarter, up
+/// to `TARGET_SPAN_SMALL` positions.
+const TARGET_SPAN_DIV: usize = 16;
+const TARGET_SPAN_SMALL: usize = 1 << 16;
+
 /// From this many changed bytes on, the optimal parser prices and codes adaptively even at
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
@@ -2229,7 +2236,11 @@ impl<'a> Shared<'a> {
 
     /// Positions the target index of a segment of `len` bytes is sized for.
     fn target_span(&self, cfg: Config, len: usize) -> usize {
-        let indexed = if cfg.target_edge > len { len } else { len / 4 };
+        let indexed = if cfg.target_edge > len {
+            len
+        } else {
+            (len / TARGET_SPAN_DIV).max((len / 4).min(TARGET_SPAN_SMALL))
+        };
         indexed.min(self.changed + TARGET_SPAN_SLACK)
     }
 
