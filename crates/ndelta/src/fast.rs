@@ -357,6 +357,31 @@ fn fit(counts: &[u32]) -> (Vec<u16>, u64) {
     (freq, cost)
 }
 
+/// A cost no fitted table for `counts` can come below, in [`fit`]'s units, at least: the
+/// counts' own entropy (no table codes them in fewer bits) plus a byte for the entry count
+/// and two per present symbol in the description. Fitting costs time for every context of
+/// every delta; where this bound already loses to the static tables, it is not tried.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn fit_lower_bound(counts: &[u32]) -> u64 {
+    let (mut n, mut present, mut sum) = (0u64, 0u64, 0.0f64);
+    for &c in counts.iter().filter(|&&c| c > 0) {
+        n += u64::from(c);
+        present += 1;
+        sum += f64::from(c) * f64::from(c).log2();
+    }
+    if n == 0 {
+        return 0;
+    }
+    let entropy = n as f64 * (n as f64).log2() - sum;
+    let bits = entropy.max(0.0) + ((1 + 2 * present) * 8) as f64;
+    // Rounding in the bound's favour: it must never exceed the fitted cost.
+    (bits * f64::from(1u32 << crate::rc::PRICE_FRAC) * (1.0 - 1e-9)) as u64
+}
+
 /// A fitted table, for coding with.
 fn table_from(freq: &[u16], alphabet: usize) -> Table {
     let mut with_escape = freq.to_vec();
@@ -425,13 +450,19 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
                 *m += c;
             }
         }
-        let (single_freq, single_cost) = fit(&merged);
+        // A single table that cannot beat the static ones is never chosen: its cost only
+        // matters when it is below them.
+        let (single_freq, single_cost) = if fit_lower_bound(&merged) >= whole_static {
+            (Vec::new(), u64::MAX)
+        } else {
+            fit(&merged)
+        };
         let per: Vec<Option<(Vec<u16>, u64)>> = counts[g]
             .iter()
             .zip(&static_cost[g])
             .map(|(row, &stat)| {
                 let n: u64 = row.iter().map(|&c| u64::from(c)).sum();
-                (n >= FIT_MIN_SYMBOLS)
+                (n >= FIT_MIN_SYMBOLS && fit_lower_bound(row) < stat)
                     .then(|| fit(row))
                     .filter(|&(_, cost)| cost < stat)
             })
