@@ -2000,7 +2000,7 @@ impl<'a> Shared<'a> {
         let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor));
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.scan {
-            return scan_coding(base, new, ops, cursor, literals, cfg.fast_slack);
+            return scan_coding(base, new, ops, cursor);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
@@ -2463,17 +2463,16 @@ fn difference_literals(
     Some(encode_separated(base, new, &merged, literals, cursor))
 }
 
-/// The coding of the fastest level's binary parse: the fast layout, or approximate copies
-/// chained along diagonals (inline literals, flags that look ahead) if they are smaller by the
-/// slack that pays for their slower decoding. How much chaining shrinks the operations
-/// predicts the outcome, so only unclear cases are coded both ways.
+/// The coding of the fastest level's binary parse: approximate copies chained along
+/// diagonals (inline literals, flags that look ahead) where chaining shrinks the operations
+/// enough for them to be clearly smaller, else the fast layout. Measured on the binary sets,
+/// where chaining leaves under `APPROXIMATE_SHARE`% of the operations, approximate copies
+/// were 0.7 to 0.9 times the fast layout's size; above it, 0.8 to 1.
 fn scan_coding(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    literals: usize,
-    fast_slack: usize,
 ) -> (Vec<u8>, Layout) {
     let chained = (ops.len() >= QUICK_MIN_OPS)
         .then(|| {
@@ -2487,11 +2486,10 @@ fn scan_coding(
                 MERGE_SIMILAR,
             )
         })
-        .flatten();
-    let share = chained.as_ref().map_or(100, |c| c.len() * 100 / ops.len());
-    let fast = || (crate::fast::encode(new, ops, cursor), Layout::Fast);
-    let Some(chained) = chained.filter(|_| share < FAST_ONLY_SHARE) else {
-        return fast();
+        .flatten()
+        .filter(|chained| chained.len() * 100 < ops.len() * APPROXIMATE_SHARE);
+    let Some(chained) = chained else {
+        return (crate::fast::encode(new, ops, cursor), Layout::Fast);
     };
     // Extending copies along their diagonals pays where it turns literals into few changed
     // bytes; where it overrides exact copies with a worse diagonal, it costs.
@@ -2508,38 +2506,21 @@ fn scan_coding(
         chained
     };
     let chained = canonical_ops(&chained, cursor);
-    let approximate = |limit| {
-        encode_approximate(
-            base,
-            new,
-            &chained,
-            cursor,
-            LiteralMode::InlineApproximateAhead,
-            limit,
-        )
-    };
-    if share < APPROXIMATE_ONLY_SHARE
-        && let Some(coded) = approximate(usize::MAX)
-    {
-        return (coded, Layout::Separated);
-    }
-    let (fast, _) = fast();
-    // With few literals, the margin of the other levels' quick check.
-    let slack = if literals * (1 << 20) < SEPARATE_ONLY_LITERALS * new.len() {
-        100 / QUICK_APPROXIMATE_MARGIN
-    } else {
-        fast_slack
-    };
-    match approximate(fast.len() * 100 / (100 + slack)) {
-        Some(coded) if coded.len() * (100 + slack) < fast.len() * 100 => (coded, Layout::Separated),
-        _ => (fast, Layout::Fast),
-    }
+    let coded = encode_approximate(
+        base,
+        new,
+        &chained,
+        cursor,
+        LiteralMode::InlineApproximateAhead,
+        usize::MAX,
+    )
+    .unwrap_or_default();
+    (coded, Layout::Separated)
 }
 
-/// Chaining that leaves at least this percentage of the operations keeps the fast layout;
-/// below `APPROXIMATE_ONLY_SHARE` it takes approximate copies without trying the fast layout.
-const FAST_ONLY_SHARE: usize = 65;
-const APPROXIMATE_ONLY_SHARE: usize = 45;
+/// Chaining along diagonals must leave fewer than this percentage of the operations for
+/// [`scan_coding`] to take approximate copies.
+const APPROXIMATE_SHARE: usize = 65;
 
 /// The extension is taken if the bytes it newly changes, times `EXTEND_CHANGED`, are fewer
 /// than the literals it removes, times `EXTEND_LITERALS`.
