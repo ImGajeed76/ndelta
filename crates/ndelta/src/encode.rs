@@ -107,8 +107,16 @@ thread_local! {
 const SPARE_MAX_SLOTS: usize = 4 << 20;
 const SPARE_TABLES: usize = 4;
 
-/// The greedy parser's choice among the candidates offered at one position.
+/// The greedy parser's choice among the candidates offered at one position `i`.
 struct Pick<'s> {
+    base: &'s [u8],
+    new: &'s [u8],
+    i: usize,
+    /// The first eight bytes at `i`, and how many bytes a match may count.
+    here: u64,
+    limit: usize,
+    /// Literals before `i` that a base match may extend back over.
+    room: usize,
     st: &'s State,
     anchor: Option<usize>,
     /// The best score so far (`i64::MIN` before the first) and its candidate.
@@ -119,15 +127,20 @@ struct Pick<'s> {
 }
 
 impl Pick<'_> {
+    #[inline(always)]
     fn offer(&mut self, src: Src, len: usize, back: usize) {
         self.longest = self.longest.max(len);
         if len < Parser::min_len(src) {
             return;
         }
-        let st = self.st;
         let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
         #[allow(clippy::cast_possible_wrap)]
         let gain = len as i64 * 8;
+        // No source costs less than the cursor's three bits.
+        if gain - len_bits - 3 < self.score {
+            return;
+        }
+        let st = self.st;
         let named = st.canonical(src);
         // Leaving the anchored alignment for a far source costs coming back too.
         let leave = match named {
@@ -140,6 +153,35 @@ impl Pick<'_> {
         if score >= self.score {
             self.score = score;
             self.best = Cand { src, len, back };
+        }
+    }
+
+    /// Offers the base at `p`, if it is no repeat, extended back over the literals before.
+    #[inline(always)]
+    fn base_at(&mut self, p: usize) {
+        if p < self.base.len() && !self.st.reps.contains(&p) {
+            let len = word_match(self.base, p, self.new, self.i, self.here, self.limit);
+            if len >= MIN_BASE_COPY {
+                let k = p.min(self.room);
+                let back = common_suffix(&self.base[p - k..p], &self.new[self.i - k..self.i]);
+                self.offer(Src::Base(p - back), len + back, back);
+            }
+        }
+    }
+
+    /// Offers the output `dist` bytes back if it matches at least `min` bytes.
+    #[inline(always)]
+    fn target_at(&mut self, dist: usize, min: usize) {
+        let len = word_match(
+            self.new,
+            self.i - dist,
+            self.new,
+            self.i,
+            self.here,
+            self.limit,
+        );
+        if len >= min {
+            self.offer(Src::Target(dist), len, 0);
         }
     }
 }
@@ -294,7 +336,18 @@ impl<const LEN: usize> Index<LEN> {
 
     #[inline]
     fn bucket(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
-        let h = slot_hash::<LEN>(data, pos, self.bits);
+        self.bucket_at(slot_hash::<LEN>(data, pos, self.bits))
+    }
+
+    /// The bucket of the bytes whose first eight (zero past the end) are `word`.
+    #[inline]
+    fn bucket_of(&self, word: u64) -> impl Iterator<Item = usize> + '_ {
+        const { assert!(LEN <= 8) };
+        self.bucket_at(hash(word, LEN, self.bits))
+    }
+
+    #[inline]
+    fn bucket_at(&self, h: usize) -> impl Iterator<Item = usize> + '_ {
         let floor = self.floor as usize + 1;
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
@@ -1191,8 +1244,14 @@ impl Parser<'_> {
             st.push_literals(i - pending);
         }
         let limit = self.cfg.nice.min(new.len() - i);
-        let here = read_u64(new, i);
+        let diagonal = st.diagonal();
         let mut pick = Pick {
+            base,
+            new,
+            i,
+            here: read_u64(new, i),
+            limit,
+            room: i - pending,
             st: &st,
             anchor,
             score: i64::MIN,
@@ -1206,57 +1265,41 @@ impl Parser<'_> {
         for k in 0..REPS {
             let p = st.reps[k];
             if p < base.len() && !st.reps[..k].contains(&p) {
-                let len = word_match(base, p, new, i, here, limit);
+                let len = word_match(base, p, new, i, pick.here, limit);
                 if len > 0 {
                     pick.offer(Src::Rep(k), len, 0);
                 }
             }
         }
-        if let Some(p) = st.diagonal()
+        if let Some(p) = diagonal
             && p < base.len()
             && !st.reps.contains(&p)
         {
-            let len = word_match(base, p, new, i, here, limit);
+            let len = word_match(base, p, new, i, pick.here, limit);
             if len > 0 {
                 pick.offer(Src::Rep(DIAGONAL), len, 0);
             }
         }
         let dist = st.target_dist();
         if dist != 0 && dist <= i {
-            let len = word_match(new, i - dist, new, i, here, limit);
-            if len >= st.min_len(Src::Target(dist)) {
-                pick.offer(Src::Target(dist), len, 0);
-            }
+            pick.target_at(dist, st.min_len(Src::Target(dist)));
         }
-        let base_cand = |p: usize, pick: &mut Pick<'_>| {
-            if p < base.len() && !st.reps.contains(&p) {
-                let len = word_match(base, p, new, i, here, limit);
-                if len >= MIN_BASE_COPY {
-                    let k = p.min(i - pending);
-                    let back = common_suffix(&base[p - k..p], &new[i - k..i]);
-                    pick.offer(Src::Base(p - back), len + back, back);
-                }
-            }
-        };
         if let Some(p) = (i + self.offset + base.len()).checked_sub(self.full_len) {
-            base_cand(p, &mut pick);
+            pick.base_at(p);
         }
         if let Some(p) = st.repeat_delta() {
-            base_cand(p, &mut pick);
+            pick.base_at(p);
         }
         if search && pick.longest < REP_ENOUGH {
             if limit >= BASE_HASH_LEN {
-                for p in self.base_index.bucket(new, i) {
-                    base_cand(p, &mut pick);
+                for p in self.base_index.bucket_of(pick.here) {
+                    pick.base_at(p);
                 }
             }
             if limit > MIN_TARGET_COPY {
-                for p in self.target_index.bucket(new, i) {
+                for p in self.target_index.bucket_of(pick.here) {
                     if p < i {
-                        let len = word_match(new, p, new, i, here, limit);
-                        if len >= MIN_TARGET_COPY {
-                            pick.offer(Src::Target(i - p), len, 0);
-                        }
+                        pick.target_at(i - p, MIN_TARGET_COPY);
                     }
                 }
             }
@@ -1264,9 +1307,9 @@ impl Parser<'_> {
         if let Some(p) = anchor
             && p < base.len()
             && !st.reps.contains(&p)
-            && st.diagonal() != Some(p)
+            && diagonal != Some(p)
         {
-            let len = word_match(base, p, new, i, here, limit);
+            let len = word_match(base, p, new, i, pick.here, limit);
             if len >= MIN_BASE_COPY {
                 pick.offer(Src::Base(p), len, 0);
             }
