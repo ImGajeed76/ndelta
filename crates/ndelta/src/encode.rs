@@ -1214,6 +1214,11 @@ const MERGE_GAP: usize = 32;
 /// Longest stretch it bridges when at least half of the bytes along the diagonal match.
 const MERGE_SIMILAR_GAP: usize = 1 << 16;
 
+/// Percent of a stretch that must match along the diagonal for [`merge_diagonals`] to bridge
+/// it beyond `MERGE_GAP`: in binary data, and in text.
+const MERGE_SIMILAR: usize = 50;
+const TEXT_MERGE_SIMILAR: usize = 90;
+
 /// Base copies back [`merge_diagonals`] looks for one on the same diagonal.
 const MERGE_RECENT: usize = 4;
 
@@ -1292,6 +1297,7 @@ fn merge_diagonals(
     chain: bool,
     min_joins: usize,
     depth: usize,
+    similar: usize,
 ) -> Option<Ops> {
     let mut merged: Ops = Vec::with_capacity(absolute.len());
     let mut joins = 0;
@@ -1312,7 +1318,7 @@ fn merge_diagonals(
                                 .zip(&base[b_end..offset])
                                 .filter(|(a, b)| a == b)
                                 .count();
-                            same * 2 >= gap
+                            same * 100 >= gap * similar
                         }))
             });
             if let Some((_, _, at, copy_end)) = on_diagonal
@@ -1452,8 +1458,21 @@ fn approximate(
     if quick && ops.len() < QUICK_MIN_OPS {
         return best;
     }
+    // Clusters pay off on archives of text, merged across their headers; the look-ahead and
+    // plain modes on machine code. The first candidate is from the family that fits the data;
+    // besides the look-ahead variant of it, only that family is tried, and the fastest level
+    // never tries clusters. In text, a stretch is bridged only where nearly all of it matches:
+    // half-matching text is an edit, not a moved field.
+    let records_family = !quick && looks_textual(new);
+    let similar = if records_family {
+        TEXT_MERGE_SIMILAR
+    } else {
+        MERGE_SIMILAR
+    };
     let absolute = absolute_ops(ops, cursor);
-    let Some(chained) = merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT) else {
+    let Some(chained) =
+        merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT, similar)
+    else {
         return best;
     };
     // In recompiled code a good share of the operations line up along diagonals; in text
@@ -1461,7 +1480,15 @@ fn approximate(
     if (absolute.len() - chained.len()) * CHAINED_SHARE < absolute.len() {
         return best;
     }
-    if let Some(merged) = merge_diagonals(base, new, &absolute, false, MIN_JOINS, MERGE_RECENT) {
+    if let Some(merged) = merge_diagonals(
+        base,
+        new,
+        &absolute,
+        false,
+        MIN_JOINS,
+        MERGE_RECENT,
+        similar,
+    ) {
         let merged = canonical_ops(&merged, cursor);
         let literals = merged
             .iter()
@@ -1488,27 +1515,33 @@ fn approximate(
     } else {
         best.0.len() + best.0.len() / 10
     };
-    let Some(mut smallest) =
-        encode_approximate(base, new, &first, cursor, LiteralMode::Approximate, close)
+    let first_mode = if records_family {
+        LiteralMode::ApproximateClusters
+    } else {
+        LiteralMode::Approximate
+    };
+    let Some(mut smallest) = encode_approximate(base, new, &first, cursor, first_mode, close)
     else {
         return best;
     };
     let extended = canonical_ops(&extend_forward(base, new, &chained), cursor);
-    // Clusters pay off on archives of text, merged across their headers; the look-ahead and
-    // plain modes on machine code. Besides the look-ahead variant of the first, only the
-    // family that fits the data is tried, and the fastest level never tries clusters.
-    let records_family = !quick && looks_textual(new);
-    let mut variants = vec![(first.clone(), LiteralMode::ApproximateAhead)];
-    if records_family {
-        variants.push((first, LiteralMode::ApproximateClusters));
-    } else {
+    let mut variants = vec![(first, LiteralMode::ApproximateAhead)];
+    if !records_family {
         variants.push((extended.clone(), LiteralMode::Approximate));
         variants.push((extended.clone(), LiteralMode::ApproximateAhead));
     }
     if records_family {
         variants.push((extended, LiteralMode::ApproximateClusters));
-        let records = merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT_RECORDS)
-            .unwrap_or_else(|| chained.clone());
+        let records = merge_diagonals(
+            base,
+            new,
+            &absolute,
+            true,
+            MIN_JOINS,
+            MERGE_RECENT_RECORDS,
+            similar,
+        )
+        .unwrap_or_else(|| chained.clone());
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
             LiteralMode::ApproximateClusters,
