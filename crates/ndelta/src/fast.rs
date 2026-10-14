@@ -101,6 +101,18 @@ pub(crate) const fn lit_class(b: u8) -> usize {
     }
 }
 
+/// [`lit_class`] of every byte.
+#[allow(clippy::cast_possible_truncation)]
+const LIT_CLASSES: [u8; 256] = {
+    let mut classes = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        classes[b] = lit_class(b as u8) as u8;
+        b += 1;
+    }
+    classes
+};
+
 /// One context's static distribution: a tANS table over the alphabet plus an escape.
 struct Table {
     fse: crate::fse::Table,
@@ -726,6 +738,9 @@ impl Reader<'_> {
     }
 }
 
+/// Outputs from this size on look literal tables up by the byte before.
+const BY_BYTE_MIN: usize = 1 << 16;
+
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(
     base: &[u8],
@@ -748,8 +763,19 @@ pub(crate) fn decode(
         std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
     let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
-    let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
+    // Literal tables by the byte before: the class lookup off the path from one literal to
+    // the next.
+    // For larger outputs, literal tables by the byte before: the class lookup off the path
+    // from one literal to the next.
+    let by_class: [&[u32]; CONTEXTS[LITERALS_GROUP]] =
+        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx).fse.states());
+    let by_byte = (new_len >= BY_BYTE_MIN).then(|| {
+        let mut by_byte = [by_class[0]; 256];
+        for (states, &class) in by_byte.iter_mut().zip(&LIT_CLASSES) {
+            *states = by_class[usize::from(class)];
+        }
+        by_byte
+    });
     let mut out = Vec::with_capacity(
         new_len.min(
             base.len()
@@ -765,7 +791,14 @@ pub(crate) fn decode(
         }
         let mut before = out.last().copied().unwrap_or(0);
         for _ in 0..run {
-            let b = r.escaped(literals[lit_class(before)], LIT_ESC_BITS)?;
+            let states = match &by_byte {
+                Some(by_byte) => by_byte[usize::from(before)],
+                None => by_class[usize::from(LIT_CLASSES[usize::from(before)])],
+            };
+            let b = match r.inner.symbol_in(states)? {
+                256 => r.bits(LIT_ESC_BITS)?,
+                b => b as u64,
+            };
             before = u8::try_from(b).map_err(|_| Error::Corrupt)?;
             out.push(before);
         }

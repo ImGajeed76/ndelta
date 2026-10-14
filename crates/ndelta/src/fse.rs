@@ -85,6 +85,11 @@ impl Table {
     pub(crate) fn freq(&self, symbol: usize) -> u16 {
         self.freq[symbol]
     }
+
+    /// The decoding table, for [`Reader::symbol_in`].
+    pub(crate) fn states(&self) -> &[u32] {
+        &self.decode
+    }
 }
 
 /// Bits appended least significant first; finished with a marker bit.
@@ -225,7 +230,14 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub(crate) fn symbol(&mut self, table: &Table) -> Result<usize, Error> {
-        let entry = table.decode[self.state];
+        self.symbol_in(&table.decode)
+    }
+
+    /// [`Reader::symbol`] with the table's decoding states at hand: one load fewer between
+    /// a symbol and the next when the next table depends on it.
+    #[inline]
+    pub(crate) fn symbol_in(&mut self, states: &[u32]) -> Result<usize, Error> {
+        let entry = *states.get(self.state).ok_or(Error::Corrupt)?;
         let symbol = (entry & 0xffff) as usize;
         let bits = (entry >> 16) & 0xf;
         let base = (entry >> 20) as usize;
