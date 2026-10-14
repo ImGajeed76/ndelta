@@ -449,13 +449,13 @@ impl Model {
         matched: Option<u8>,
     ) {
         enc.bit(self.p.copy_flag(st.context, before_byte(ctx)), false);
-        self.lit.encode(enc, ctx, byte, matched);
+        self.lit.encode(enc, before_byte(ctx), byte, matched);
         st.push_literal();
     }
 
     /// Allocates the literal table for context `ctx` ahead of pricing it.
     pub(crate) fn prepare_literal(&mut self, ctx: u16) {
-        self.lit.prepare(ctx);
+        self.lit.prepare(before_byte(ctx));
     }
 
     #[cfg(feature = "research")]
@@ -471,7 +471,7 @@ impl Model {
         matched: Option<u8>,
     ) -> u32 {
         price(*self.p.copy_flag_ref(st.context, before_byte(ctx)), false)
-            + self.lit.price(ctx, byte, matched)
+            + self.lit.price(before_byte(ctx), byte, matched)
     }
 
     pub(crate) fn encode_copy(
@@ -722,6 +722,7 @@ fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
 }
 
 /// Literal context: the byte before position `i`, and the class of the byte before that.
+/// The fast layout uses both; the adaptive literal coder only the byte before.
 #[inline]
 pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
     let before = if i == 0 { 0 } else { data[i - 1] };
@@ -732,7 +733,7 @@ pub(crate) fn lit_context(data: &[u8], i: usize) -> u16 {
 /// Classes of the byte two before a literal, in its context.
 pub(crate) const EARLIER_CLASSES: usize = 5;
 
-/// Class of the byte two before a literal: letter, white space, other.
+/// Class of the byte two before a literal: letter, space or tab, other, newline, digit.
 const fn earlier_class(b: u8) -> u16 {
     match b {
         b'a'..=b'z' | b'A'..=b'Z' => 0,
@@ -917,7 +918,7 @@ fn decode_inline(
             model.seed_literals(base);
             let ctx = lit_context(&out, out.len());
             let matched = st.match_byte(base, &out);
-            out.push(model.lit.decode(&mut dec, ctx, matched));
+            out.push(model.lit.decode(&mut dec, before_byte(ctx), matched));
             st.push_literal();
         }
     }

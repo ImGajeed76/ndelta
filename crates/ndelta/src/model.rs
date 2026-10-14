@@ -150,7 +150,6 @@ impl NumCoder {
 }
 
 const LIT_TABLE: usize = 0x300;
-const LIT_CONTEXTS: usize = 256 * crate::codec::EARLIER_CLASSES;
 /// Bytes of the base sampled for byte-pair statistics.
 const O1_SAMPLE: usize = 1 << 10;
 /// Context tables allocated up front; text deltas rarely need more.
@@ -213,7 +212,7 @@ impl Weights<'_> {
 impl LitCoder {
     pub(crate) fn new() -> Self {
         Self {
-            slot: vec![0; LIT_CONTEXTS],
+            slot: vec![0; 256],
             probs: Vec::new(),
             contexts: Vec::new(),
             o0: [0; 257],
@@ -324,7 +323,7 @@ impl LitCoder {
     }
 
     /// Index in `own` of the follower counts of the byte in context `ctx`, computing them on
-    /// first use. Contexts that differ only in the byte two before share them.
+    /// first use.
     #[allow(clippy::cast_possible_truncation)]
     fn own_index(&mut self, ctx: u16) -> usize {
         let c = usize::from(ctx & 0xff);
@@ -381,14 +380,15 @@ impl LitCoder {
         crate::rc::make_prob(zero, SEED_COUNT)
     }
 
-    pub(crate) fn prepare(&mut self, ctx: u16) {
-        self.table_index(ctx);
+    pub(crate) fn prepare(&mut self, before: u8) {
+        self.table_index(before);
     }
 
     /// Start of the table for `ctx`, allocating it on first use.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn table_index(&mut self, ctx: u16) -> usize {
+    fn table_index(&mut self, before: u8) -> usize {
+        let ctx = u16::from(before);
         let slot = usize::from(self.slot[usize::from(ctx)]);
         if slot != 0 {
             return slot - 1;
@@ -419,8 +419,8 @@ impl LitCoder {
     }
 
     #[inline]
-    pub(crate) fn encode(&mut self, enc: &mut Encoder, ctx: u16, byte: u8, matched: Option<u8>) {
-        let t = self.table_index(ctx);
+    pub(crate) fn encode(&mut self, enc: &mut Encoder, before: u8, byte: u8, matched: Option<u8>) {
+        let t = self.table_index(before);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -442,8 +442,8 @@ impl LitCoder {
 
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, ctx: u16, matched: Option<u8>) -> u8 {
-        let t = self.table_index(ctx);
+    pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>, before: u8, matched: Option<u8>) -> u8 {
+        let t = self.table_index(before);
         let mut node = 1usize;
         if let Some(m) = matched.map(usize::from) {
             for i in (0..8).rev() {
@@ -489,11 +489,11 @@ impl LitCoder {
         }
     }
 
-    /// Price of coding `byte` in context `ctx`. Seeds the cells it reads, as coding them
+    /// Price of coding `byte` after `before`. Seeds the cells it reads, as coding them
     /// would: their seeds do not depend on what was coded before.
     #[inline]
-    pub(crate) fn price(&mut self, ctx: u16, byte: u8, matched: Option<u8>) -> u32 {
-        let t = self.table_index(ctx);
+    pub(crate) fn price(&mut self, before: u8, byte: u8, matched: Option<u8>) -> u32 {
+        let t = self.table_index(before);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;

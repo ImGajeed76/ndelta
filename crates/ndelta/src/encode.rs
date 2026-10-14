@@ -596,7 +596,7 @@ impl Parser<'_> {
     }
 
     /// Candidates the state names without a search: the repeats, the diagonal and the last
-    /// target distance.
+    /// four target distances.
     fn repeat_candidates(&self, st: &State, i: usize, rest: &[u8], cands: &mut Vec<Cand>) {
         for k in 0..REPS {
             let p = st.reps[k];
@@ -635,21 +635,9 @@ impl Parser<'_> {
         }
     }
 
-    /// Collects copy candidates at `i`, longest per source. Copies shorter than a target copy
-    /// can otherwise be (repeated target distances) only compete with literals.
-    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
-        self.collect_candidates(st, i, floor, search, cands);
-    }
-
+    /// Collects copy candidates at `i`, longest per source.
     #[inline(never)]
-    fn collect_candidates(
-        &self,
-        st: &State,
-        i: usize,
-        floor: usize,
-        search: bool,
-        cands: &mut Vec<Cand>,
-    ) {
+    fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
         cands.clear();
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         self.repeat_candidates(st, i, rest, cands);
@@ -1934,7 +1922,7 @@ fn inline_or_separated(
 }
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
-const FAST_SLACK_BYTES: usize = 4;
+const FAST_SLACK_BYTES: usize = 2;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
