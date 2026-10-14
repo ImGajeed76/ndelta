@@ -227,6 +227,21 @@ impl Encoder {
     }
 }
 
+/// The first `end` (at most 8) bytes of `data` as a little-endian word. A function of its own,
+/// taking no reader, so that a reader's fields can stay in registers.
+#[cold]
+#[inline(never)]
+fn first_word(data: &[u8], end: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word[..end].copy_from_slice(&data[..end]);
+    u64::from_le_bytes(word)
+}
+
+/// Marks the path that calls it as rarely taken.
+#[cold]
+#[inline(never)]
+fn cold() {}
+
 /// Reads the bitstream backwards from its marker bit. Reading past its start yields zero
 /// bits and is reported by [`Reader::overrun`].
 #[derive(Debug)]
@@ -276,24 +291,15 @@ impl<'a> Reader<'a> {
             self.window = u64::from_le_bytes(*word);
             self.window_start = end * 8 - 64;
         } else {
-            self.refill_start(end);
+            self.window = first_word(self.data, end);
+            self.window_start = 0;
         }
     }
 
-    /// [`Reader::refill`] within the first 8 bytes.
-    #[cold]
-    #[inline(never)]
-    fn refill_start(&mut self, end: usize) {
-        let mut word = [0u8; 8];
-        word[..end].copy_from_slice(&self.data[..end]);
-        self.window = u64::from_le_bytes(word);
-        self.window_start = 0;
-    }
-
     /// Makes `count` bits available as zeros: the stream holds fewer.
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     fn run_over(&mut self, count: usize) {
+        cold();
         self.overrun = true;
         self.remaining = count;
         self.window = 0;

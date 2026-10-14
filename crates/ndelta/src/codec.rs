@@ -238,7 +238,7 @@ impl State {
         self.kind as usize
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
         self.kind = match copy {
             Src::Rep(0) => 1,
@@ -266,13 +266,18 @@ impl State {
             Src::Rep(i) => {
                 let cursor = self.reps[i] + len;
                 self.last_end = cursor;
-                if self.anchors(self.reps[i], len) {
-                    self.reps.copy_within(0..i, 1);
-                    self.reps[0] = cursor;
+                let r = self.reps;
+                let (a, b) = if self.anchors(r[i], len) {
+                    (cursor, r[0])
                 } else {
-                    self.reps.copy_within(1..i, 2);
-                    self.reps[1] = cursor;
-                }
+                    (r[0], cursor)
+                };
+                self.reps = [
+                    a,
+                    b,
+                    if i >= 2 { r[1] } else { r[2] },
+                    if i >= 3 { r[2] } else { r[3] },
+                ];
                 self.push(Class::Rep);
             }
             Src::Base(offset) => {
@@ -281,21 +286,24 @@ impl State {
                     self.base_delta = offset.wrapping_sub(self.reps[0]) as isize;
                 }
                 self.last_end = offset + len;
-                if self.anchors(offset, len) {
-                    self.reps.copy_within(0..REPS - 1, 1);
-                    self.reps[0] = offset + len;
+                let r = self.reps;
+                self.reps = if self.anchors(offset, len) {
+                    [offset + len, r[0], r[1], r[2]]
                 } else {
-                    self.reps.copy_within(1..REPS - 1, 2);
-                    self.reps[1] = offset + len;
-                }
+                    [r[0], offset + len, r[1], r[2]]
+                };
                 self.push(Class::Base);
             }
             Src::Target(dist) => {
                 if dist != self.target_dist {
                     let k = self.older_target(dist).unwrap_or(OLDER_TARGETS - 1);
-                    self.older_targets.copy_within(0..k, 1);
-                    // Distances beyond 32 bits are not remembered.
-                    self.older_targets[0] = u32::try_from(self.target_dist).unwrap_or(0);
+                    let o = self.older_targets;
+                    self.older_targets = [
+                        // Distances beyond 32 bits are not remembered.
+                        u32::try_from(self.target_dist).unwrap_or(0),
+                        if k >= 1 { o[0] } else { o[1] },
+                        if k >= 2 { o[1] } else { o[2] },
+                    ];
                 }
                 self.target_dist = dist;
                 // A target copy counts as a substitution on the diagonal, like literals.
@@ -864,9 +872,21 @@ pub(crate) fn copy_into(
         .checked_add(len)
         .and_then(|end| base.get(offset..end))
         .ok_or(Error::Corrupt)?;
-    out.extend_from_slice(source);
+    // Short copies move a fixed 16 bytes, without a call, and drop the excess.
+    if len <= SHORT_COPY
+        && let Some(chunk) = base.get(offset..offset + SHORT_COPY)
+    {
+        let at = out.len();
+        out.extend_from_slice(chunk);
+        out.truncate(at + len);
+    } else {
+        out.extend_from_slice(source);
+    }
     Ok(())
 }
+
+/// Copies up to this long are made as one fixed-size move.
+const SHORT_COPY: usize = 16;
 
 /// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
 fn decode_copy(

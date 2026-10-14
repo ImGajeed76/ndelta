@@ -855,6 +855,32 @@ fn static_literals(set: usize) -> Result<&'static [&'static [u32; crate::fse::SI
     Ok(STATES[set].get_or_init(|| states))
 }
 
+/// Decodes literals into `out`, each in the context of the two bytes before it, the first
+/// one's being `before` and `earlier`. A function of its own, so that the decoder's state
+/// stays in registers.
+#[inline(never)]
+fn decode_literals(
+    r: &mut crate::fse::Reader<'_>,
+    literals: &[&[u32; crate::fse::SIZE]],
+    out: &mut [u8],
+    mut before: u8,
+    mut earlier: u8,
+) {
+    for slot in out {
+        let states = literals[usize::from(earlier_class(earlier) << 8 | u16::from(before))];
+        let symbol = r.symbol_in(states);
+        #[allow(clippy::cast_possible_truncation)]
+        let byte = if symbol < 256 {
+            symbol as u8
+        } else {
+            r.bits(LIT_ESC_BITS) as u8
+        };
+        *slot = byte;
+        earlier = before;
+        before = byte;
+    }
+}
+
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(
     base: &[u8],
@@ -906,21 +932,10 @@ pub(crate) fn decode(
         }
         if run > 0 {
             let at = out.len();
-            let mut before = if at == 0 { 0 } else { out[at - 1] };
-            let mut class = earlier_class(if at < 2 { 0 } else { out[at - 2] });
-            for _ in 0..run {
-                let states = literals[usize::from(class << 8 | u16::from(before))];
-                let symbol = r.symbol_in(states);
-                #[allow(clippy::cast_possible_truncation)]
-                let byte = if symbol < 256 {
-                    symbol as u8
-                } else {
-                    r.bits(LIT_ESC_BITS) as u8
-                };
-                out.push(byte);
-                class = earlier_class(before);
-                before = byte;
-            }
+            let before = if at == 0 { 0 } else { out[at - 1] };
+            let earlier = if at < 2 { 0 } else { out[at - 2] };
+            out.resize(at + run, 0);
+            decode_literals(&mut r, literals, &mut out[at..], before, earlier);
             st.push_literals(run);
         }
         if out.len() == new_len {
