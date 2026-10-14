@@ -95,7 +95,8 @@ plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy fi
 whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
 distance follows. A target copy that does not repeat the previous distance codes, if an
 older target distance exists, whether it is one of them, and then a 2-bit index into them
-instead of a distance.
+instead of a distance. A target copy at the previous target distance may be 1 or 2 bytes
+long; its length minus one has its own number coder (other target copies: length minus 3).
 
 ## Separated layout
 

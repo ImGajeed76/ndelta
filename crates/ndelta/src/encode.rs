@@ -628,16 +628,28 @@ impl Parser<'_> {
         for dist in std::iter::once(st.target_dist()).chain(st.older_targets()) {
             if dist != 0 && dist <= i {
                 let len = match_len(&self.new[i - dist..], rest);
-                if len >= MIN_TARGET_COPY {
+                if len >= st.min_len(Src::Target(dist)) {
                     Self::push_cand(cands, Src::Target(dist), len, 0);
                 }
             }
         }
     }
 
-    /// Collects copy candidates at `i`, longest per source.
-    #[inline(never)]
+    /// Collects copy candidates at `i`, longest per source. Copies shorter than a target copy
+    /// can otherwise be (repeated target distances) only compete with literals.
     fn candidates(&self, st: &State, i: usize, floor: usize, search: bool, cands: &mut Vec<Cand>) {
+        self.collect_candidates(st, i, floor, search, cands);
+    }
+
+    #[inline(never)]
+    fn collect_candidates(
+        &self,
+        st: &State,
+        i: usize,
+        floor: usize,
+        search: bool,
+        cands: &mut Vec<Cand>,
+    ) {
         cands.clear();
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         self.repeat_candidates(st, i, rest, cands);
@@ -887,7 +899,7 @@ impl Parser<'_> {
     fn relax_copy(&mut self, c: Cand, j: usize, limit: usize) -> usize {
         let from = j - c.back;
         let len = c.len.min(limit - from);
-        let lo = Self::min_len(c.src);
+        let lo = self.states[j - c.back].min_len(c.src);
         if len < lo {
             return from;
         }
@@ -912,7 +924,7 @@ impl Parser<'_> {
         for l in lengths {
             let cost = head
                 + fast_lengths.map_or_else(
-                    || self.model.len_price(src, l),
+                    || self.model.len_price(&origin_st, src, l),
                     |table| crate::fast::Prices::length_in(table, l),
                 );
             if cost < self.nodes[from + l].cost {
@@ -1529,11 +1541,7 @@ fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
     for &(src, len) in absolute {
         let src = src.map(|src| st.canonical(src));
         // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
-        let src = src.filter(|&src| match src {
-            Src::Base(_) => len >= MIN_BASE_COPY,
-            Src::Target(_) => len >= MIN_TARGET_COPY,
-            Src::Rep(_) => true,
-        });
+        let src = src.filter(|&src| len >= st.min_len(src));
         match src {
             None => {
                 st.push_literals(len);

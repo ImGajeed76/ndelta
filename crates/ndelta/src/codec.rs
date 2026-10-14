@@ -188,6 +188,22 @@ impl State {
         self.older_targets
     }
 
+    /// Whether a target copy at `dist` repeats one of the last four target distances. Such a
+    /// copy may be as short as one byte.
+    pub(crate) fn repeats_target(&self, dist: usize) -> bool {
+        dist != 0 && dist == self.target_dist
+    }
+
+    /// The shortest copy from `src` the coder can express.
+    pub(crate) fn min_len(&self, src: Src) -> usize {
+        match src {
+            Src::Rep(_) => 1,
+            Src::Base(_) => MIN_BASE_COPY,
+            Src::Target(dist) if self.repeats_target(dist) => 1,
+            Src::Target(_) => MIN_TARGET_COPY,
+        }
+    }
+
     /// Which of the older target distances `dist` is.
     fn older_target(&self, dist: usize) -> Option<usize> {
         self.older_targets
@@ -292,6 +308,8 @@ struct OpProbs {
     is_target_rep: [Prob; STATES],
     is_target_old: [Prob; STATES],
     target_old_index: BitTree<4>,
+    /// Lengths of target copies at a repeated distance, from 1.
+    len_target_rep: NumCoder,
     is_delta_rep: [Prob; STATES],
     rep_index: [BitTree<4>; CLASSES],
     sign: [Prob; 2],
@@ -312,6 +330,7 @@ impl OpProbs {
             is_target_rep: [0; STATES],
             is_target_old: [0; STATES],
             target_old_index: BitTree::new(),
+            len_target_rep: NumCoder::new(),
             is_delta_rep: [0; STATES],
             rep_index: std::array::from_fn(|_| BitTree::new()),
             sign: [0; 2],
@@ -348,6 +367,7 @@ impl OpProbs {
         }
         self.is_target_old.iter_mut().for_each(&mut *f);
         self.target_old_index.visit(f);
+        self.len_target_rep.visit(f);
     }
 
     /// The copy flag in operation context `context` after byte `before`.
@@ -388,7 +408,7 @@ impl OpProbs {
 pub(crate) struct Model {
     p: OpProbs,
     lit: LitCoder,
-    len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 4],
+    len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 5],
     epoch: u32,
     copies: u32,
 }
@@ -548,7 +568,11 @@ impl Model {
                         None => self.p.target_dist.encode(enc, dist as u64 - 1),
                     }
                 }
-                self.p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
+                if st.repeats_target(dist) {
+                    self.p.len_target_rep.encode(enc, len as u64 - 1);
+                } else {
+                    self.p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
+                }
             }
         }
         st.apply(copy, len);
@@ -576,7 +600,7 @@ impl Model {
             }
             Src::Target(d) => (
                 self.p.target_dist.price(d as u64 - 1),
-                self.p.len[3].price((len - MIN_TARGET_COPY) as u64),
+                self.len_price(st, copy, len),
             ),
         };
         [self.copy_price(st, copy, len) - dist - length, dist, length]
@@ -584,7 +608,7 @@ impl Model {
 
     #[cfg(feature = "research")]
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
-        self.src_price(st, copy, 0) + self.len_price(copy, len)
+        self.src_price(st, copy, 0) + self.len_price(st, copy, len)
     }
 
     /// Price of announcing a copy and its source, without the length.
@@ -650,22 +674,30 @@ impl Model {
 
     /// Price of a copy length, cached for short lengths and refreshed as the model adapts.
     #[inline]
-    pub(crate) fn len_price(&self, copy: Src, len: usize) -> u32 {
+    pub(crate) fn len_price(&self, st: &State, copy: Src, len: usize) -> u32 {
         let (coder, value) = match copy {
             Src::Rep(0) => (0, len - 1),
             Src::Rep(_) => (1, len - 1),
             Src::Base(_) => (2, len - MIN_BASE_COPY),
+            Src::Target(dist) if st.repeats_target(dist) => (4, len - 1),
             Src::Target(_) => (3, len - MIN_TARGET_COPY),
         };
+        let coder_of = |k: usize| {
+            if k == 4 {
+                &self.p.len_target_rep
+            } else {
+                &self.p.len[k]
+            }
+        };
         if value >= LEN_CACHE {
-            return self.p.len[coder].price(value as u64);
+            return coder_of(coder).price(value as u64);
         }
         let slot = &self.len_cache[coder][value];
         let (cached, epoch) = slot.get();
         if epoch == self.epoch {
             return cached;
         }
-        let fresh = self.p.len[coder].price(value as u64);
+        let fresh = coder_of(coder).price(value as u64);
         slot.set((fresh, self.epoch));
         fresh
     }
@@ -791,7 +823,12 @@ fn decode_copy(
         } else {
             p.target_dist.decode(dec) + 1
         };
-        let len = p.len[3].decode(dec).saturating_add(MIN_TARGET_COPY as u64);
+        #[allow(clippy::cast_possible_truncation)]
+        let len = if st.repeats_target(dist as usize) {
+            p.len_target_rep.decode(dec).saturating_add(1)
+        } else {
+            p.len[3].decode(dec).saturating_add(MIN_TARGET_COPY as u64)
+        };
         if dist == 0 || dist > out.len() as u64 || len > remaining {
             return Err(Error::Corrupt);
         }
