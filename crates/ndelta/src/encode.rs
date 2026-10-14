@@ -85,8 +85,8 @@ fn hash(word: u64, len: usize, bits: u32) -> usize {
 /// inputs overwrite older entries instead of growing memory further.
 const MAX_SLOTS_LOG2: u32 = 26;
 
-/// Bases at least this large are indexed by several threads.
-const PARALLEL_INDEX_MIN: usize = 1 << 20;
+/// Indexes of at least this many positions are filled by several threads.
+const PARALLEL_INDEX_MIN: usize = 1 << 21;
 
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
@@ -291,6 +291,12 @@ impl<const LEN: usize> Index<LEN> {
     /// several threads, each hashes a share of the positions, sorted out by the range of
     /// buckets they fall in, and each range is then filled by one thread.
     fn fill(&mut self, data: &[u8], runs: &[Run], threads: usize) {
+        let total: usize = runs.iter().map(|r| r.2).sum();
+        let threads = if total >= PARALLEL_INDEX_MIN {
+            threads
+        } else {
+            1
+        };
         let parts = threads.next_power_of_two().min(1 << self.bits);
         let (ways, bits, floor) = (self.ways, self.bits, self.floor);
         let hashed = move |pos: usize| {
@@ -305,7 +311,6 @@ impl<const LEN: usize> Index<LEN> {
             return;
         }
         let shift = bits - parts.ilog2();
-        let total: usize = runs.iter().map(|r| r.2).sum();
         let share = total.div_ceil(threads);
         #[allow(clippy::cast_possible_truncation)]
         let sorted: Vec<Vec<Vec<(u32, u32)>>> = crate::parallel(threads, threads, |t| {
@@ -1494,11 +1499,6 @@ impl<'a> Shared<'a> {
             stepped_runs(first, last, (lo, hi), dense, far)
         } else {
             Vec::new()
-        };
-        let threads = if base.len() >= PARALLEL_INDEX_MIN {
-            threads
-        } else {
-            1
         };
         base_index.fill(base, &runs, threads);
         // Small edits rarely need it; large changed regions do.

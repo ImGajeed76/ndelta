@@ -361,54 +361,59 @@ const GROUP_STATIC: u64 = 0;
 const GROUP_SINGLE: u64 = 1;
 const GROUP_PER_CONTEXT: u64 = 2;
 
-/// The static table set under which `items` cost least.
-fn choose_set(items: &[Item]) -> usize {
+/// The static table set under which `items` cost least, and the symbols per group.
+fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
     let prices = all_prices();
     let mut cost = [0u64; SETS.len()];
+    let mut used = [0u64; GROUPS];
     for item in items {
         if let Item::Symbol { group, ctx, symbol } = *item {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+            used[g] += 1;
             for (total, p) in cost.iter_mut().zip(prices) {
                 *total += u64::from(p.symbol(g, c, s));
             }
         }
     }
-    (0..SETS.len()).min_by_key(|&k| (cost[k], k)).unwrap_or(0)
+    let set = (0..SETS.len()).min_by_key(|&k| (cost[k], k)).unwrap_or(0);
+    (set, used)
 }
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
 fn finish(items: &[Item], out: &mut Vec<u8>) {
-    let set = choose_set(items);
+    let (set, used) = choose_set(items);
     let static_tables = set_tables(set);
     let static_prices = &all_prices()[set];
+    // Only groups with enough symbols may get tables of their own.
+    let fits = used.map(|n| n >= FIT_MIN_GROUP);
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
-        .map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]])
+        .map(|g| vec![vec![0; ALPHABETS[g]]; if fits[g] { CONTEXTS[g] } else { 0 }])
         .collect();
     let mut static_cost: Vec<Vec<u64>> = CONTEXTS.iter().map(|&n| vec![0; n]).collect();
-    for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item {
-            let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
-            let cost = u64::from(static_prices.symbol(g, c, s));
-            let c = static_tables.context(g, c);
-            counts[g][c][s] += 1;
-            static_cost[g][c] += cost;
+    if fits.contains(&true) {
+        for item in items {
+            if let Item::Symbol { group, ctx, symbol } = *item {
+                let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+                if fits[g] {
+                    let cost = u64::from(static_prices.symbol(g, c, s));
+                    let c = static_tables.context(g, c);
+                    counts[g][c][s] += 1;
+                    static_cost[g][c] += cost;
+                }
+            }
         }
     }
     let flag = 1u64 << crate::rc::PRICE_FRAC;
     let mut modes = [GROUP_STATIC; GROUPS];
     let mut descriptions = Vec::new();
     let mut fitted = Fitted::default();
-    for g in 0..GROUPS {
+    for g in (0..GROUPS).filter(|&g| fits[g]) {
         let whole_static: u64 = static_cost[g].iter().sum();
         let mut merged = vec![0u32; ALPHABETS[g]];
         for row in &counts[g] {
             for (m, &c) in merged.iter_mut().zip(row) {
                 *m += c;
             }
-        }
-        let used: u64 = merged.iter().map(|&c| u64::from(c)).sum();
-        if used < FIT_MIN_GROUP {
-            continue;
         }
         let (single_freq, single_cost) = fit(&merged);
         let per: Vec<Option<(Vec<u16>, u64)>> = counts[g]
@@ -804,6 +809,42 @@ fn read_source(
     })
 }
 
+/// `f` of every index of an array, or its first error.
+fn try_array<T: Copy, const N: usize>(
+    f: impl Fn(usize) -> Result<T, Error>,
+) -> Result<[T; N], Error> {
+    let mut out = [f(0)?; N];
+    for (k, slot) in out.iter_mut().enumerate().skip(1) {
+        *slot = f(k)?;
+    }
+    Ok(out)
+}
+
+/// The literal decoding states of every literal context value, so that the next table is
+/// one load from the byte just decoded.
+fn literal_states<'t>(
+    t: &Tables,
+    table: impl Fn(usize) -> Result<Decoding<'t>, Error>,
+) -> Result<Vec<&'t [u32; crate::fse::SIZE]>, Error> {
+    let by_context: [Decoding<'t>; CONTEXTS[LITERALS_GROUP]] = try_array(table)?;
+    Ok(t.literal_context
+        .iter()
+        .map(|&c| by_context[usize::from(c)].0)
+        .collect())
+}
+
+/// [`literal_states`] of the static tables of set `set`, built once.
+fn static_literals(set: usize) -> Result<&'static [&'static [u32; crate::fse::SIZE]], Error> {
+    static STATES: [OnceLock<Vec<&'static [u32; crate::fse::SIZE]>>; SETS.len()] =
+        [const { OnceLock::new() }; SETS.len()];
+    let t = set_tables(set);
+    if let Some(states) = STATES[set].get() {
+        return Ok(states);
+    }
+    let states = literal_states(t, |ctx| decoding(&t.literals[ctx]))?;
+    Ok(STATES[set].get_or_init(|| states))
+}
+
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(
     base: &[u8],
@@ -822,25 +863,20 @@ pub(crate) fn decode(
     let t = set_tables(set);
     let fitted = read_tables(&mut r)?;
     let group = |g: usize, ctx: usize| decoding(fitted.table(t, g, ctx));
-    let runs = (0..CONTEXTS[RUNS_GROUP])
-        .map(|ctx| group(RUNS_GROUP, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
-    let sources = (0..CONTEXTS[SOURCES_GROUP])
-        .map(|ctx| group(SOURCES_GROUP, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
-    let lengths = (0..CONTEXTS[LENGTHS_GROUP])
-        .map(|ctx| group(LENGTHS_GROUP, ctx))
-        .collect::<Result<Vec<_>, _>>()?;
-    let by_context = (0..CONTEXTS[LITERALS_GROUP])
-        .map(|ctx| Ok(group(LITERALS_GROUP, ctx)?.0))
-        .collect::<Result<Vec<_>, Error>>()?;
-    // The literal table of every literal context value, so that the next table is one load
-    // from the byte just decoded.
-    let literals: Vec<&[u32; crate::fse::SIZE]> = t
-        .literal_context
-        .iter()
-        .map(|&c| by_context[usize::from(c)])
-        .collect();
+    let runs: [Decoding<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
+    let sources: [Decoding<'_>; CONTEXTS[SOURCES_GROUP]] =
+        try_array(|ctx| group(SOURCES_GROUP, ctx))?;
+    let lengths: [Decoding<'_>; CONTEXTS[LENGTHS_GROUP]] =
+        try_array(|ctx| group(LENGTHS_GROUP, ctx))?;
+    let own_literals;
+    let literals: &[&[u32; crate::fse::SIZE]] = if fitted.single[LITERALS_GROUP].is_none()
+        && fitted.per_context[LITERALS_GROUP].is_empty()
+    {
+        static_literals(set)?
+    } else {
+        own_literals = literal_states(t, |ctx| group(LITERALS_GROUP, ctx))?;
+        &own_literals
+    };
     let mut out = Vec::with_capacity(
         new_len.min(
             base.len()
