@@ -292,6 +292,24 @@ impl LitCoder {
         crate::rc::make_prob(p as u16, SEED_COUNT)
     }
 
+    /// Seed of cell `index`. A matched-literal node starts like the plain node it shadows,
+    /// except at the last bit of a byte that has matched so far: the literal almost never
+    /// equals the match byte, which would have extended the copy.
+    fn seed(sums: &[u64; 257], index: usize) -> Prob {
+        let node = index & 0xff;
+        if index < 0x100 || node < 0x80 {
+            return Self::node_seed(sums, node);
+        }
+        let match_bit = (index - 0x100) >> 8;
+        let agree = 1 << (crate::rc::PROB_BITS - 6);
+        let zero = if match_bit == 0 {
+            agree
+        } else {
+            (1 << crate::rc::PROB_BITS) - agree
+        };
+        crate::rc::make_prob(zero, SEED_COUNT)
+    }
+
     pub(crate) fn prepare(&mut self, ctx: u8) {
         self.table_index(ctx);
     }
@@ -315,8 +333,8 @@ impl LitCoder {
     #[inline]
     fn prob(&mut self, t: usize, index: usize) -> &mut Prob {
         let cell = t * LIT_TABLE + index;
-        if self.probs[cell] == 0 && index < 0x100 {
-            self.probs[cell] = Self::node_seed(&self.cumulative[t], index);
+        if self.probs[cell] == 0 {
+            self.probs[cell] = Self::seed(&self.cumulative[t], index);
         }
         &mut self.probs[cell]
     }
@@ -410,12 +428,12 @@ impl LitCoder {
             } else {
                 self.probs[(slot - 1) * LIT_TABLE + index]
             };
-            if prob == 0 && index < 0x100 {
+            if prob == 0 {
                 let sums = match slot {
                     0 => fresh.get_or_insert_with(|| self.cumulative_for(ctx)),
                     s => &self.cumulative[s - 1],
                 };
-                prob = Self::node_seed(sums, index);
+                prob = Self::seed(sums, index);
             }
             total += price(prob, bit != 0);
             node = (node << 1) | bit;

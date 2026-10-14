@@ -79,7 +79,9 @@ order-1 bit tree whose first visit to each node is seeded from a sample of the b
 (byte frequencies over four spread 1 KiB chunks as 128 observations, byte pairs over the
 first 2 KiB of them) and a trained order-1 prior (`lit_prior.rs`) as 256 observations.
 The byte the last base copy would have continued with, `base[last_end]`, steers the first
-bits (matched literal).
+bits (matched literal); a matched node is seeded like the plain node at the same position,
+except at the eighth bit after seven matching ones, where the matching value starts at
+probability 1/64.
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
 plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy first codes
 whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
