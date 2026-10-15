@@ -94,6 +94,11 @@ pub(crate) struct Model {
     relative: Vec<u64>,
     /// Absolute pointer targets: (page + 1, difference); a page 0 entry is empty.
     absolute: Vec<(u32, u32)>,
+    /// Whether the base is ARM64 code, whose relative references are instruction fields
+    /// (`relative` then follows `crate::approx`'s layout for them).
+    arm: bool,
+    /// The base position and new word of the last ADRP reference learned from.
+    adrp: (usize, u32),
     /// Output positions where the last three changed fields started, newest first.
     changes: [usize; REPEATS + 1],
     last_exact: bool,
@@ -156,9 +161,30 @@ impl Model {
             filter: None,
             relative: vec![0; (base_len >> PAGE_BITS) + 1],
             absolute: vec![(0, 0); 1 << ABS_BITS],
+            arm: false,
+            adrp: (usize::MAX, 0),
             changes: [0; REPEATS + 1],
             last_exact: false,
         }
+    }
+
+    /// Treats relative references as ARM64 instruction fields, for a base of ARM64 code.
+    pub(crate) fn arm64(mut self, on: bool) -> Self {
+        if on {
+            self.arm = true;
+            let pages = self.relative.len() - 1;
+            self.relative = vec![0; 2 * (pages + 2)];
+        }
+        self
+    }
+
+    /// The difference the maps predict for an ARM64 relative reference at `q`, if a change.
+    #[inline]
+    fn arm_predicted(&self, base: &[u8], q: usize, shift: u32) -> Option<u32> {
+        if q + WORD > base.len() {
+            return None;
+        }
+        crate::approx::arm_predict(&self.relative, base, q, word_at(base, q), shift)
     }
 
     /// Decision contexts in use: those of the hot bytes and of the other candidates.
@@ -269,12 +295,24 @@ impl Model {
         if q + WORD > base.len() {
             return;
         }
-        self.learn_word(base.len(), q, word_at(base, q), d, shift);
+        self.learn_word(base, q, word_at(base, q), d, shift);
     }
 
     /// [`Model::learn`] with the base word `v` at `q` known.
     #[inline]
-    fn learn_word(&mut self, base_len: usize, q: usize, v: u32, d: u32, shift: u32) {
+    fn learn_word(&mut self, base: &[u8], q: usize, v: u32, d: u32, shift: u32) {
+        if self.arm {
+            let adrp = self.adrp;
+            if let Some(learned) =
+                crate::approx::arm_learn(&mut self.relative, base, q, (v, d, shift), adrp)
+            {
+                self.adrp = learned;
+            }
+            let page = (v >> PAGE_BITS) + 1;
+            self.absolute[Self::absolute_slot(page)] = (page, d);
+            return;
+        }
+        let base_len = base.len();
         #[allow(clippy::cast_possible_wrap)]
         if let Some(target) = (q + WORD).checked_add_signed(v as i32 as isize)
             && target < base_len
@@ -371,7 +409,12 @@ impl Model {
             self.hot_count
         };
         let period = repeats.iter().position(|&r| r == c).map_or(0, |k| k + 1);
-        let predicted = c + WORD <= len && self.relative_shift(base, q).is_some_and(|s| s != shift);
+        let predicted = c + WORD <= len
+            && if self.arm {
+                self.arm_predicted(base, q, shift).is_some()
+            } else {
+                self.relative_shift(base, q).is_some_and(|s| s != shift)
+            };
         (
             HERE + index * HERE_STATES + period * 2 + usize::from(predicted),
             predicted,
@@ -558,7 +601,13 @@ impl Model {
         let d = word_at(new, s).wrapping_sub(word_at(base, src + s));
         self.learn(base, src + s, d, shift);
         self.push_word(0, d);
-        self.push_word(1, d.wrapping_add(shift));
+        if self.arm {
+            if let Some(target) = crate::approx::arm_target_shift(base, src + s, d, shift) {
+                self.push_word(1, target);
+            }
+        } else {
+            self.push_word(1, d.wrapping_add(shift));
+        }
     }
 
     /// Codes the field that starts with the changed byte at copy offset `f`; returns the copy
@@ -624,7 +673,12 @@ impl Model {
         let diff = |s: usize| word_at(new, s).wrapping_sub(word_at(base, src + s));
         for align in aligns() {
             let (s, d) = (f - align, diff(f - align));
-            if self.relative_shift(base, src + s) == Some(d.wrapping_add(shift)) {
+            let relative = if self.arm {
+                self.arm_predicted(base, src + s, shift) == Some(d)
+            } else {
+                self.relative_shift(base, src + s) == Some(d.wrapping_add(shift))
+            };
+            if relative {
                 return Some((PREDICTED + 2 * align, 0));
             }
             if self.absolute_diff(base, src + s) == Some(d) {
@@ -633,8 +687,13 @@ impl Model {
         }
         for align in aligns() {
             let d = diff(f - align);
-            for (list, value) in [d, d.wrapping_add(shift)].into_iter().enumerate() {
-                if let Some(i) = self.find_recent(list, value) {
+            let target = if self.arm {
+                crate::approx::arm_target_shift(base, src + f - align, d, shift)
+            } else {
+                Some(d.wrapping_add(shift))
+            };
+            for (list, value) in [Some(d), target].into_iter().enumerate() {
+                if let Some(i) = value.and_then(|value| self.find_recent(list, value)) {
                     return Some((1 + 2 * align + list, i));
                 }
             }
@@ -762,9 +821,13 @@ impl Model {
             let v = word_at(base, q);
             let d = if symbol >= PREDICTED {
                 if (symbol - PREDICTED).is_multiple_of(2) {
-                    self.relative_shift_of(base.len(), q, v)
-                        .ok_or(Error::Corrupt)?
-                        .wrapping_sub(shift)
+                    if self.arm {
+                        self.arm_predicted(base, q, shift).ok_or(Error::Corrupt)?
+                    } else {
+                        self.relative_shift_of(base.len(), q, v)
+                            .ok_or(Error::Corrupt)?
+                            .wrapping_sub(shift)
+                    }
                 } else {
                     self.absolute_diff(base, q).ok_or(Error::Corrupt)?
                 }
@@ -776,10 +839,13 @@ impl Model {
                 }
                 let value = self.word(list, index);
                 self.move_to_front(list, index);
-                if list == 1 {
-                    value.wrapping_sub(shift)
-                } else {
+                if list == 0 {
                     value
+                } else if self.arm {
+                    // A shift no branch here can take leaves the word unchanged: rejected.
+                    crate::approx::arm_shift_word(base, q, value, shift).unwrap_or(0)
+                } else {
+                    value.wrapping_sub(shift)
                 }
             };
             let word = v.wrapping_add(d);
@@ -794,7 +860,7 @@ impl Model {
             }
             place.copy_from_slice(&word.to_le_bytes());
             self.record(at + f);
-            self.learn_word(base.len(), q, v, d, shift);
+            self.learn_word(base, q, v, d, shift);
             return Ok(s + WORD);
         }
         let first = fields.symbol(2, 0)?;

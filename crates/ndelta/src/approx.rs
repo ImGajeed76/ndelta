@@ -119,8 +119,14 @@ pub(crate) struct Approx {
     /// Copy offset of the last field's word that missed, to learn its difference once known.
     pending: Option<usize>,
     /// Per base page, the last shift of a relative reference's target in it, plus one (0:
-    /// none).
+    /// none). For ARM64 code, followed by as many entries for ADRP references: per target
+    /// page, the last shift of its page number, plus one.
     relative_map: Vec<u64>,
+    /// Whether the base is ARM64 code (ELF or Mach-O): relative references are the
+    /// instructions' immediate fields rather than 32-bit displacements.
+    arm: bool,
+    /// The base position and new word of the last ADRP reference learned from.
+    adrp_new: (usize, u32),
     /// Absolute pointer targets: (page + 1, difference); page 0 is an empty slot.
     absolute_map: Vec<(u32, u32)>,
     /// Whether a hit is predicted by a map, by which maps predict a change and the last hit.
@@ -172,6 +178,8 @@ impl Approx {
             last_relative: false,
             pending: None,
             relative_map: Vec::new(),
+            arm: false,
+            adrp_new: (usize::MAX, 0),
             absolute_map: Vec::new(),
             word_mapped: [0; 8],
             last_mapped: false,
@@ -194,9 +202,30 @@ impl Approx {
 
     fn size_maps(&mut self, base: &[u8]) {
         let pages = (base.len() >> PAGE_BITS) + 2;
-        if self.relative_map.len() != pages {
-            self.relative_map = vec![0; pages];
+        if self.relative_map.len() != pages * if self.arm { 2 } else { 1 } {
+            self.arm = is_arm64(base);
+            self.relative_map = vec![0; pages * if self.arm { 2 } else { 1 }];
             self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
+        }
+    }
+
+    /// The target shift a relative reference at base position `q` names when the word there
+    /// changes by `d` on a copy with `shift`.
+    fn target_shift(&self, base: &[u8], q: usize, d: u32, shift: u32) -> Option<u32> {
+        if self.arm {
+            arm_target_shift(base, q, d, shift)
+        } else {
+            Some(d.wrapping_add(shift))
+        }
+    }
+
+    /// The difference of the word at base position `q` whose reference's target moved by
+    /// `target` on a copy with `shift` (none if no such word).
+    fn shift_word(&self, base: &[u8], q: usize, target: u32, shift: u32) -> Option<u32> {
+        if self.arm {
+            arm_shift_word(base, q, target, shift)
+        } else {
+            Some(target.wrapping_sub(shift))
         }
     }
 
@@ -208,14 +237,18 @@ impl Approx {
         }
         let v = read_word(base, q);
         #[allow(clippy::cast_possible_wrap)]
-        let relative = (q + WORD)
-            .checked_add_signed(v as i32 as isize)
-            .and_then(|target| self.relative_map.get(target >> PAGE_BITS))
-            .filter(|&&entry| entry != 0)
-            .map(|&entry| {
-                #[allow(clippy::cast_possible_truncation)]
-                ((entry - 1) as u32).wrapping_sub(shift)
-            });
+        let relative = if self.arm {
+            arm_predict(&self.relative_map, base, q, v, shift)
+        } else {
+            (q + WORD)
+                .checked_add_signed(v as i32 as isize)
+                .and_then(|target| self.relative_map.get(target >> PAGE_BITS))
+                .filter(|&&entry| entry != 0)
+                .map(|&entry| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    ((entry - 1) as u32).wrapping_sub(shift)
+                })
+        };
         let page = (v >> PAGE_BITS) + 1;
         let (tag, diff) = self.absolute_map[absolute_slot(page)];
         let absolute = (tag == page).then_some(diff);
@@ -228,6 +261,15 @@ impl Approx {
             return;
         }
         let v = read_word(base, q);
+        if self.arm {
+            let adrp = self.adrp_new;
+            if let Some(learned) = arm_learn(&mut self.relative_map, base, q, (v, d, shift), adrp) {
+                self.adrp_new = learned;
+            }
+            let page = (v >> PAGE_BITS) + 1;
+            self.absolute_map[absolute_slot(page)] = (page, d);
+            return;
+        }
         // The last entry stays unset: it stands for all targets outside.
         let pages = self.relative_map.len() - 1;
         #[allow(clippy::cast_possible_wrap)]
@@ -336,7 +378,12 @@ impl Approx {
         let period = usize::from(gap == self.changes[0] - self.changes[1]) * 2
             + usize::from(gap == self.changes[1] - self.changes[2]);
         let predicted = self.predicting
-            && predicts(&self.relative_map, &self.absolute_map, base, q, diagonal_shift(q, p));
+            && predicts(
+                (&self.relative_map, &self.absolute_map, self.arm),
+                base,
+                q,
+                diagonal_shift(q, p),
+            );
         (usize::from(around) * 2 + usize::from(self.prev_changed)) * PERIODS
             + period
             + usize::from(predicted) * PLAIN_CONTEXTS
@@ -583,7 +630,8 @@ impl Approx {
                     let raw =
                         find_word_in(&self.words[0], d).map(|i| (align, Named::Listed(i, false)));
                     raw.or_else(|| {
-                        let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
+                        let target = self.target_shift(base, src + k - align, d, shift)?;
+                        let i = find_word_in(&self.words[1], target)?;
                         Some((align, Named::Listed(i, true)))
                     })
                 })
@@ -619,7 +667,9 @@ impl Approx {
             let d = word_diff(base, src + s, &new[s..s + WORD]);
             let shift = diagonal_shift(src, at);
             self.push_word(0, d);
-            self.push_word(1, d.wrapping_add(shift));
+            if let Some(target) = self.target_shift(base, src + s, d, shift) {
+                self.push_word(1, target);
+            }
             self.learn_maps(base, src + s, d, shift);
         }
     }
@@ -627,7 +677,14 @@ impl Approx {
     /// The base byte before the word at base position `q` (an opcode, for references in
     /// code) and the kind of the last hit.
     fn relative_context(&self, base: &[u8], q: usize) -> usize {
-        let before = if q > 0 { base[q - 1] } else { 0 };
+        // An ARM64 instruction's opcode is in its own last byte.
+        let before = if self.arm {
+            base.get(q + WORD - 1).copied().unwrap_or(0)
+        } else if q > 0 {
+            base[q - 1]
+        } else {
+            0
+        };
         usize::from(before) * 2 + usize::from(self.last_relative)
     }
 
@@ -835,8 +892,11 @@ impl Approx {
         self.last_relative = relative;
         let kind = usize::from(relative);
         let index = decode_tree(dec, &mut self.word_index[kind], WORD_BITS);
+        // A target shift no reference at `q` can name leaves the word unchanged, which the
+        // caller rejects.
         let d = if relative {
-            self.words[kind][index].wrapping_sub(shift)
+            self.shift_word(base, q, self.words[kind][index], shift)
+                .unwrap_or(0)
         } else {
             self.words[kind][index]
         };
@@ -854,6 +914,7 @@ impl Approx {
         at: usize,
     ) -> impl Fn(usize) -> usize + 'b {
         let predicting = self.predicting;
+        let arm = self.arm;
         let [c0, c1, c2] = self.changes;
         // Output positions where the gap since the last change repeats one of the last two.
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
@@ -867,7 +928,8 @@ impl Approx {
                 before
             };
             let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
-            let predicted = predicting && predicts(&maps.0, &maps.1, base, q, diagonal_shift(q, p));
+            let predicted =
+                predicting && predicts((&maps.0, &maps.1, arm), base, q, diagonal_shift(q, p));
             usize::from(around) * 2 * PERIODS + period + usize::from(predicted) * PLAIN_CONTEXTS
         }
     }
@@ -989,7 +1051,7 @@ impl Approx {
         let [c0, c1, c2] = self.changes;
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
         let shift = diagonal_shift(src, at);
-        let (relative, absolute) = (&self.relative_map, &self.absolute_map);
+        let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
         let changed = &mut self.changed;
         for k in k..len {
             let (q, p) = (src + k, at + k);
@@ -1000,7 +1062,7 @@ impl Approx {
                 before
             };
             let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
-            let predicted = PREDICTING && predicts(relative, absolute, base, q, shift);
+            let predicted = PREDICTING && predicts(maps, base, q, shift);
             let c = usize::from(around) * 2 * PERIODS
                 + period
                 + usize::from(predicted) * PLAIN_CONTEXTS;
@@ -1168,11 +1230,21 @@ impl Approx {
 /// Without branches: `relative` ends with an entry that is never set, for targets outside.
 #[inline(always)]
 #[allow(clippy::needless_bitwise_bool)]
-fn predicts(relative: &[u64], absolute: &[(u32, u32)], base: &[u8], q: usize, shift: u32) -> bool {
+fn predicts(
+    (relative, absolute, arm): (&[u64], &[(u32, u32)], bool),
+    base: &[u8],
+    q: usize,
+    shift: u32,
+) -> bool {
     let Some(word) = base.get(q..).and_then(<[u8]>::first_chunk::<WORD>) else {
         return false;
     };
     let v = u32::from_le_bytes(*word);
+    if arm {
+        let page = (v >> PAGE_BITS) + 1;
+        let (tag, diff) = absolute.get(absolute_slot(page)).copied().unwrap_or_default();
+        return arm_predict(relative, base, q, v, shift).is_some() | ((tag == page) & (diff != 0));
+    }
     #[allow(clippy::cast_possible_wrap)]
     let target = (q + WORD).wrapping_add_signed(v as i32 as isize);
     let outside = relative.len().saturating_sub(1);
@@ -1185,6 +1257,286 @@ fn predicts(relative: &[u64], absolute: &[(u32, u32)], base: &[u8], q: usize, sh
 }
 
 /// Whether a nonzero correction is negative, and its magnitude.
+/// ARM64 PC-relative reference fields: B/BL imm26, B.cond/CBZ/CBNZ imm19, TBZ/TBNZ imm14
+/// (in words), ADRP imm21 (in pages).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArmRef {
+    Imm26,
+    Imm19,
+    Imm14,
+    Adrp,
+}
+
+/// The low 32 bits of `x`, as two's complement.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+const fn low32(x: i64) -> u32 {
+    x as u32
+}
+
+/// The shift of the target of the ARM64 branch at base position `q` whose word changes by
+/// `d` on a copy with `shift` (none for other words).
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn arm_target_shift(base: &[u8], q: usize, d: u32, shift: u32) -> Option<u32> {
+    let v = read_word(base, q);
+    let (kind, delta) = arm_delta(q, v, v.wrapping_add(d))?;
+    (kind != ArmRef::Adrp).then(|| low32(delta.wrapping_mul(4)).wrapping_add(shift))
+}
+
+/// The difference of the ARM64 branch word at base position `q` whose target moved by
+/// `target` on a copy with `shift` (none if no branch there can).
+pub(crate) fn arm_shift_word(base: &[u8], q: usize, target: u32, shift: u32) -> Option<u32> {
+    let v = read_word(base, q);
+    let kind = arm_ref(q, v).filter(|&k| k != ArmRef::Adrp)?;
+    let moved = target.wrapping_sub(shift).cast_signed();
+    (moved % 4 == 0).then(|| arm_with(kind, v, i64::from(moved / 4)).wrapping_sub(v))
+}
+
+/// Whether `base` holds ARM64 code: an ELF or Mach-O header for that machine.
+pub(crate) fn is_arm64(base: &[u8]) -> bool {
+    let elf = base.len() >= 20
+        && base[..4] == *b"\x7fELF"
+        && base[4] == 2
+        && base[5] == 1
+        && u16::from_le_bytes([base[18], base[19]]) == 183;
+    let macho = base.len() >= 8
+        && base[..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        && base[4..8] == [0x0c, 0x00, 0x00, 0x01];
+    elf || macho
+}
+
+/// The reference kind of the instruction word `v` at base position `q`, if any.
+fn arm_ref(q: usize, v: u32) -> Option<ArmRef> {
+    if !q.is_multiple_of(WORD) {
+        None
+    } else if v & 0x7c00_0000 == 0x1400_0000 {
+        Some(ArmRef::Imm26)
+    } else if v & 0xff00_0010 == 0x5400_0000 || v & 0x7e00_0000 == 0x3400_0000 {
+        Some(ArmRef::Imm19)
+    } else if v & 0x7e00_0000 == 0x3600_0000 {
+        Some(ArmRef::Imm14)
+    } else if v & 0x9f00_0000 == 0x9000_0000 {
+        Some(ArmRef::Adrp)
+    } else {
+        None
+    }
+}
+
+/// The field's bit width and its mask in the word.
+const fn arm_field(kind: ArmRef) -> (u32, u32) {
+    match kind {
+        ArmRef::Imm26 => (26, 0x03ff_ffff),
+        ArmRef::Imm19 => (19, 0x7ffff << 5),
+        ArmRef::Imm14 => (14, 0x3fff << 5),
+        ArmRef::Adrp => (21, (0x7ffff << 5) | (3 << 29)),
+    }
+}
+
+/// The signed immediate of the reference word `v`.
+fn arm_imm(kind: ArmRef, v: u32) -> i64 {
+    let (bits, _) = arm_field(kind);
+    let raw = match kind {
+        ArmRef::Imm26 => v & 0x03ff_ffff,
+        ArmRef::Imm19 => (v >> 5) & 0x7ffff,
+        ArmRef::Imm14 => (v >> 5) & 0x3fff,
+        ArmRef::Adrp => (((v >> 5) & 0x7ffff) << 2) | ((v >> 29) & 3),
+    };
+    i64::from((raw << (32 - bits)).cast_signed() >> (32 - bits))
+}
+
+/// `v` with its immediate moved by `delta`, wrapping within the field.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn arm_with(kind: ArmRef, v: u32, delta: i64) -> u32 {
+    let (bits, mask) = arm_field(kind);
+    let raw = (arm_imm(kind, v) + delta) as u32 & ((1u32 << bits) - 1);
+    let field = match kind {
+        ArmRef::Imm26 => raw,
+        ArmRef::Imm19 | ArmRef::Imm14 => raw << 5,
+        ArmRef::Adrp => ((raw >> 2) << 5) | ((raw & 3) << 29),
+    };
+    (v & !mask) | field
+}
+
+/// The kind of reference whose immediate alone changes from `v` (at base position `q`) to
+/// `w`, and by how much (wrapping within the field).
+fn arm_delta(q: usize, v: u32, w: u32) -> Option<(ArmRef, i64)> {
+    let kind = arm_ref(q, v)?;
+    let (bits, mask) = arm_field(kind);
+    if v & !mask != w & !mask {
+        return None;
+    }
+    let delta = arm_imm(kind, w) - arm_imm(kind, v);
+    let half = 1i64 << (bits - 1);
+    Some((kind, (delta + half).rem_euclid(1 << bits) - half))
+}
+
+/// The base page `q` lies in once moved by `shift` (wrapping), minus the one it lies in.
+#[allow(clippy::cast_possible_wrap)]
+fn page_moved(q: usize, shift: u32) -> i64 {
+    let moved = (q as i64).wrapping_add(i64::from(shift.cast_signed()));
+    (moved >> PAGE_BITS) - ((q as i64) >> PAGE_BITS)
+}
+
+/// The target of the reference word `v` at `q` and the map entry index for it: a byte
+/// position's page, or (ADRP) a page in the second half of the map.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn arm_slot(map_len: usize, q: usize, v: u32) -> Option<(ArmRef, usize)> {
+    let kind = arm_ref(q, v)?;
+    let pages = map_len / 2;
+    let imm = arm_imm(kind, v);
+    let page = if kind == ArmRef::Adrp {
+        ((q >> PAGE_BITS) as i64).checked_add(imm)?
+    } else {
+        (q as i64).checked_add(imm * 4)? >> PAGE_BITS
+    };
+    // The last entry of each half stays unset: it stands for all targets outside.
+    let page = usize::try_from(page).ok().filter(|&p| p < pages - 1)?;
+    Some((kind, if kind == ArmRef::Adrp { pages + page } else { page }))
+}
+
+/// Words an ADRP's page offset may follow it by.
+const ADRP_REACH: usize = 4;
+
+/// The page offset the word `v` at `q` adds to an ADRP's page (an ADD or a load or store
+/// with an unsigned offset), its scale, and the register it reads.
+fn arm_lo12(q: usize, v: u32) -> Option<(u32, u32, u32)> {
+    if !q.is_multiple_of(WORD) {
+        return None;
+    }
+    let scale = if v & 0xffc0_0000 == 0x9100_0000 {
+        0
+    } else if v & 0x3f00_0000 == 0x3900_0000 {
+        v >> 30
+    } else {
+        return None;
+    };
+    Some(((v >> 10) & 0xfff, scale, (v >> 5) & 31))
+}
+
+/// For the page-offset word `v` at `q`: the ADRP before it that sets its register, and the
+/// target they form in the base.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn arm_pair_before(base: &[u8], q: usize, v: u32) -> Option<(usize, i64)> {
+    let (imm12, scale, rn) = arm_lo12(q, v)?;
+    (1..=ADRP_REACH).find_map(|j| {
+        let q1 = q.checked_sub(j * WORD)?;
+        let w = read_word(base, q1);
+        (arm_ref(q1, w) == Some(ArmRef::Adrp) && w & 31 == rn).then(|| {
+            let page = ((q1 >> PAGE_BITS) as i64) + arm_imm(ArmRef::Adrp, w);
+            (q1, (page << PAGE_BITS) + i64::from(imm12 << scale))
+        })
+    })
+}
+
+/// For the ADRP word `v` at `q`: the target it forms with the page-offset word after it.
+fn arm_pair_after(base: &[u8], q: usize, v: u32) -> Option<i64> {
+    let rd = v & 31;
+    (1..=ADRP_REACH).find_map(|j| {
+        let q2 = q + j * WORD;
+        let w = base.get(q2..q2 + WORD).map(|_| read_word(base, q2))?;
+        arm_lo12(q2, w)
+            .filter(|&(_, _, rn)| rn == rd)
+            .and_then(|_| arm_pair_before(base, q2, w))
+            .filter(|&(q1, _)| q1 == q)
+            .map(|(_, target)| target)
+    })
+}
+
+/// The byte-shift entry of the map for target `target`, if any.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn byte_shift(map: &[u64], target: i64) -> Option<u32> {
+    let pages = map.len() / 2;
+    let page = usize::try_from(target >> PAGE_BITS).ok().filter(|&p| p < pages - 1)?;
+    let entry = map[page];
+    (entry != 0).then(|| (entry - 1) as u32)
+}
+
+/// The difference the map predicts for the ARM64 reference word `v` at `q` on a copy with
+/// `shift`, if it predicts a change.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+pub(crate) fn arm_predict(map: &[u64], base: &[u8], q: usize, v: u32, shift: u32) -> Option<u32> {
+    let w = if let Some((imm12, scale, _)) = arm_lo12(q, v) {
+        let (_, target) = arm_pair_before(base, q, v)?;
+        let moved = target + i64::from(byte_shift(map, target)?.cast_signed());
+        let lo12 = (moved & 0xfff) as u32;
+        if lo12 & ((1 << scale) - 1) != 0 {
+            return None;
+        }
+        let _ = imm12;
+        (v & !(0xfff << 10)) | ((lo12 >> scale) << 10)
+    } else {
+        let (kind, slot) = arm_slot(map.len(), q, v)?;
+        let delta = if kind == ArmRef::Adrp {
+            let exact = arm_pair_after(base, q, v).and_then(|target| {
+                let moved = target + i64::from(byte_shift(map, target)?.cast_signed());
+                let here = (q as i64 + i64::from(shift.cast_signed())) >> PAGE_BITS;
+                Some((moved >> PAGE_BITS) - here - arm_imm(kind, v))
+            });
+            if let Some(delta) = exact {
+                delta
+            } else {
+                let entry = map[slot];
+                if entry == 0 {
+                    return None;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let moved = (entry - 1) as u32;
+                i64::from(moved.cast_signed()) - page_moved(q, shift)
+            }
+        } else {
+            let entry = map[slot];
+            if entry == 0 {
+                return None;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let moved = (entry - 1) as u32;
+            let bytes = moved.wrapping_sub(shift).cast_signed();
+            if bytes % 4 != 0 {
+                return None;
+            }
+            i64::from(bytes / 4)
+        };
+        arm_with(kind, v, delta)
+    };
+    let d = w.wrapping_sub(v);
+    (d != 0).then_some(d)
+}
+
+/// Learns from the ARM64 word `v` at `q` that changed by `d` on a copy with `shift`; `adrp`
+/// is the last ADRP learned from (base position, new word). Returns this one if it is an
+/// ADRP.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+pub(crate) fn arm_learn(
+    map: &mut [u64],
+    base: &[u8],
+    q: usize,
+    (v, d, shift): (u32, u32, u32),
+    adrp: (usize, u32),
+) -> Option<(usize, u32)> {
+    let w = v.wrapping_add(d);
+    if let Some((_, scale, _)) = arm_lo12(q, v) {
+        let (q1, target) = arm_pair_before(base, q, v)?;
+        if v & !(0xfff << 10) != w & !(0xfff << 10) {
+            return None;
+        }
+        let new_adrp = if adrp.0 == q1 { adrp.1 } else { read_word(base, q1) };
+        let here = (q1 as i64 + i64::from(shift.cast_signed())) >> PAGE_BITS;
+        let page = here + arm_imm(ArmRef::Adrp, new_adrp);
+        let moved = (page << PAGE_BITS) + i64::from(((w >> 10) & 0xfff) << scale);
+        let pages = map.len() / 2;
+        let slot = usize::try_from(target >> PAGE_BITS).ok().filter(|&p| p < pages - 1)?;
+        map[slot] = u64::from(low32(moved - target)) + 1;
+        return None;
+    }
+    let (kind, delta) = arm_delta(q, v, w)?;
+    let (_, slot) = arm_slot(map.len(), q, v)?;
+    if kind == ArmRef::Adrp {
+        map[slot] = u64::from(low32(delta + page_moved(q, shift))) + 1;
+        return Some((q, w));
+    }
+    map[slot] = u64::from(low32(delta * 4).wrapping_add(shift)) + 1;
+    None
+}
+
 fn split_correction(correction: u32) -> (bool, u32) {
     let signed = correction.cast_signed();
     (signed < 0, signed.unsigned_abs())

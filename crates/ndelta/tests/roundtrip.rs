@@ -281,6 +281,75 @@ fn relocated_addresses_become_small_differences() {
     }
 }
 
+/// ARM64 code (an ELF header for the machine, then instruction words) where a block is
+/// inserted: branches across it change their immediate fields by the block's size in words.
+#[test]
+fn arm64_branches_across_an_insertion() {
+    const WORDS_N: usize = 60_000;
+    const FUNCTION: usize = 64;
+    const INSERTED: usize = 1024;
+    const AT: usize = 20_000;
+    let mut rng = Rng(83);
+    let mut header = vec![0u8; 64];
+    header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    header[18] = 183;
+    let other: Vec<u32> = (0..WORDS_N)
+        .map(|_| {
+            #[allow(clippy::cast_possible_truncation)]
+            let w = rng.next() as u32;
+            // Data-processing words: never a branch or an ADRP.
+            (w & 0x00ff_ffff) | 0x8b00_0000
+        })
+        .collect();
+    let targets: Vec<usize> = (0..WORDS_N)
+        .map(|_| rng.below(WORDS_N / FUNCTION) * FUNCTION)
+        .collect();
+    let fill: Vec<u32> = (0..INSERTED)
+        .map(|_| {
+            #[allow(clippy::cast_possible_truncation)]
+            let w = rng.next() as u32;
+            0x8b00_0000 | (w & 0x00ff_ffff)
+        })
+        .collect();
+    let layout = |moved: bool| {
+        let place = |i: usize| if moved && i >= AT { i + INSERTED } else { i };
+        let mut words = vec![0u32; WORDS_N + if moved { INSERTED } else { 0 }];
+        for i in 0..WORDS_N {
+            words[place(i)] = if i % 5 == 0 {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    clippy::cast_sign_loss
+                )]
+                let imm = (place(targets[i]) as i64 - place(i) as i64) as u32 & 0x03ff_ffff;
+                0x9400_0000 | imm
+            } else {
+                other[i]
+            };
+        }
+        if moved {
+            words[AT..AT + INSERTED].copy_from_slice(&fill);
+        }
+        let mut out = header.clone();
+        out.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        out
+    };
+    let (base, new) = (layout(false), layout(true));
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        assert!(delta.len() < 4 * INSERTED + 16_000, "level {level}: {}", delta.len());
+    }
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
+    for _ in 0..1000 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

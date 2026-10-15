@@ -330,6 +330,54 @@ target copy), from base position `src` to output position `at`, `len` bytes, wit
   `(page * 0x9E3779B1 mod 2^32) >> 20` for `page = (v >> 12) + 1`, keeps `(page, d)` (a
   lookup needs the same page).
 
+### ARM64 bases (both approximate-copy codings)
+
+If the base starts with an ELF header for AArch64 (`7f 45 4c 46`, class 2, little-endian,
+`e_machine` 183 at offset 18) or a 64-bit Mach-O header for ARM64 (`cf fa ed fe`, CPU type
+`0x0100000c`), relative references are ARM64 instruction fields instead of 32-bit
+displacements. Nothing in the delta says so. The coding is as above with these changes,
+for a base word `v` (little-endian) at base position `q`:
+
+- Reference words, only at `q` a multiple of 4: B/BL (`v & 0x7c000000 = 0x14000000`, a
+  26-bit field in bits 0..26), B.cond (`v & 0xff000010 = 0x54000000`) and CBZ/CBNZ
+  (`v & 0x7e000000 = 0x34000000`, both a 19-bit field in bits 5..24), TBZ/TBNZ
+  (`v & 0x7e000000 = 0x36000000`, 14 bits in 5..19): signed immediates `imm` in words,
+  target `T = q + 4 * imm`; ADRP (`v & 0x9f000000 = 0x90000000`, a 21-bit field from bits
+  5..24 as the high 19 bits and 29..31 as the low 2): `imm` in pages, target page
+  `P = (q >> 12) + imm`. Page-offset words: ADD immediate (`v & 0xffc00000 =
+  0x91000000`, scale 0) and loads and stores with an unsigned offset
+  (`v & 0x3f000000 = 0x39000000`, scale `v >> 30`), with offset `imm12 << scale`
+  (`imm12` bits 10..22) and base register bits 5..10; such a word is *paired* with the
+  nearest ADRP among the 4 words before it whose destination register (bits 0..5) is
+  that register, forming the target `T = P * 4096 + offset`.
+- The relative map has two halves of `(base length >> 12) + 2` entries each (the last of
+  each unused): byte targets `T >> 12`, and ADRP target pages `P`. An entry holds a target
+  shift plus one (the first half: the target's new position minus its old one; the
+  second: its new page minus its old one).
+- Prediction for `v` (a difference of 0 counts as none): a branch, if `rel[T >> 12]` is set
+  with value `t` and `t - shift` is a multiple of 4: `imm` grows by `(t - shift) / 4`
+  (wrapping within the field, the other bits kept). An ADRP: if it pairs with a
+  page-offset word after it (the first of the 4 after it reading its destination register
+  whose own pairing finds it) and `rel` holds a shift `t` for that target's byte page: the
+  new page is `(T + t) >> 12` and `imm` becomes it minus `(q + shift) >> 12`; otherwise, if
+  the ADRP half holds `t` for `P`: `imm` grows by `t - ((q + shift) >> 12 - q >> 12)`. A
+  paired page-offset word: if `rel` holds `t` for `T >> 12`, the new offset is
+  `(T + t) mod 4096`, which must be a multiple of `1 << scale`; `imm12` becomes it shifted
+  down. The absolute map is unchanged. In the fast layout, `pred` and symbol `9 + 2a`
+  use this prediction.
+- Learning `d` for `v` at `q` (`w = v + d`): a branch or ADRP whose bits outside its field
+  are unchanged sets its entry: for a branch `4 * delta + shift`, for an ADRP
+  `delta + ((q + shift) >> 12) - (q >> 12)`, `delta` the field's change taken as a signed
+  number of the field's width; the ADRP's position and `w` are remembered. A paired
+  page-offset word with only `imm12` changed sets `rel[T >> 12]` to its new target minus
+  `T`, the new target formed with the remembered ADRP word if it is the paired one (else the
+  base word there) and the new page counted from `(paired position + shift) >> 12`. The
+  absolute map learns as before.
+- The target-shift list: a branch word's entry is `4 * delta + shift` (other words push
+  none); naming entry `t` gives the branch's difference for `t` (none if `t - shift` is not
+  a multiple of 4: then the word is left unchanged, which is invalid). The "relative"
+  context's byte is the word's own last byte, `base[q + 3]`.
+
 ## Segmented layout
 
 A varint `log`; the new data is split into segments of `1 << log` bytes. Then per segment:

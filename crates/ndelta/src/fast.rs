@@ -614,7 +614,9 @@ pub(crate) fn encode_approx(
     cursor: usize,
 ) -> Vec<u8> {
     let (hot, repeats) = crate::fast_approx::candidates(base, base_copies(new, ops, cursor));
-    let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats).with_filter();
+    let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats)
+        .arm64(crate::approx::is_arm64(base))
+        .with_filter();
     let mut decisions = Vec::new();
     let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)));
     let mut header = Vec::new();
@@ -1161,7 +1163,7 @@ pub(crate) fn decode(
         return Ok(Vec::new());
     }
     let mut r = crate::fse::Reader::new(data)?;
-    let (set, fitted, mut approx) = read_header(&mut r, base.len())?;
+    let (set, fitted, mut approx) = read_header(&mut r, base)?;
     let t = set_tables(set);
     let field_tables = approx
         .as_mut()
@@ -1343,7 +1345,7 @@ struct ApproxDecoder<'a> {
 /// The table set, the fitted tables and, in the approximate layout, its decoding state.
 fn read_header<'a>(
     r: &mut crate::fse::Reader<'a>,
-    base_len: usize,
+    base: &[u8],
 ) -> Result<(usize, Fitted, Option<ApproxDecoder<'a>>), Error> {
     let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
     let approx_layout = set == APPROX_SET;
@@ -1355,7 +1357,7 @@ fn read_header<'a>(
     }
     let fitted = read_tables(r)?;
     let approx = if approx_layout {
-        Some(read_approx(r, base_len)?)
+        Some(read_approx(r, base)?)
     } else {
         None
     };
@@ -1393,7 +1395,7 @@ fn field_states(tables: &[Vec<Option<Table>>]) -> Vec<&[u32; crate::fse::SIZE]> 
 /// Reads the approximate layout's header and splits its range-coded stream off the front.
 fn read_approx<'a>(
     r: &mut crate::fse::Reader<'a>,
-    base_len: usize,
+    base: &[u8],
 ) -> Result<ApproxDecoder<'a>, Error> {
     let repeats = read_gamma(r)?;
     if repeats > crate::fast_approx::REPEATS {
@@ -1407,7 +1409,8 @@ fn read_approx<'a>(
         *hot.get_mut(b).ok_or(Error::Corrupt)? = true;
         next = b + 1;
     }
-    let model = crate::fast_approx::Model::new(base_len, hot, repeats);
+    let model = crate::fast_approx::Model::new(base.len(), hot, repeats)
+        .arm64(crate::approx::is_arm64(base));
     let mut probs = Vec::with_capacity(model.decisions());
     for _ in 0..model.decisions() {
         probs.push(if r.bits(1) == 1 {
