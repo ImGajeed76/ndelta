@@ -63,6 +63,9 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
 | `.tgz`, `.tar.gz`, `.jar` (6 pairs, 5.4 MB new) | 234 KB | brotli -q11 -D, 3.46 MB (every other tool 3.46–3.54 MB) |
 | ARM64 Linux binaries (3 pairs) | 2.35 MB (level 5: 1.92 MB) | Zucchini + zstd -19, 2.95 MB |
 | Windows x86-64 executables (3 pairs) | 2.21 MB | measured on the tuning set only: Zucchini 12.06 MB vs ndelta 10.74 MB over 10 pairs |
+| Android `.dex` files (8 pairs) | 2.64 MB | measured on the tuning set only: Zucchini + zstd 15.18 MB vs ndelta 6.85 MB over 29 pairs |
+| Android `.apk` (3 pairs) | 3.23 MB | tuning set: Zucchini 71.6 MB vs ndelta 9.64 MB over 13 pairs |
+| Linux kernel 6.6.50 → 6.6.51 `.tar.xz` (140 MB) | level 4: 116 KB | every other tool about 140 MB |
 
 Archives decode more slowly than plain deltas: the changed entries are compressed again,
 byte for byte, at about the speed of `gzip -9`.
@@ -137,12 +140,24 @@ the code with branch targets made absolute (an xz-style BCJ filter), which lets 
 match exactly. Windows x86-64 executables get their exception table (`.pdata`) rewritten as gaps
 and lengths, so functions that only moved read the same.
 
+**Renumbered tables: Android DEX and Java classes.** A recompiled `.dex` or `.class` file
+renumbers its string, type, field and method tables (or its constant pool), so every reference
+after an insertion changes. The encoder matches the table entries of both versions by content
+and sends where each base entry went, as runs of equal shifts. Both sides then rewrite the base's
+references into the new numbering before the delta, which then finds unchanged code unchanged.
+This applies to bare `.dex` files and to the `.dex` and `.class` files inside `.apk` and `.jar`
+archives.
+
 **Compressed archives.** A small change inside a `.tar.gz`, `.jar`, `.apk` or `.docx` changes
 the compressed bytes from that point on. Both sides inflate the gzip members and zip entries of
 the base; changed entries of the new file are delta-coded as plain text, plus the corrections
 that [preflate](https://github.com/microsoft/preflate-rs) needs to compress them again to exactly
 the original bytes. Entries the base holds verbatim stay as they are. Streams preflate cannot
-model are left compressed.
+model are left compressed. From level 4, `.xz` streams are expanded too: the encoder finds the
+xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
+`xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
+update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute
+and a half on 8 cores).
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
@@ -158,9 +173,9 @@ holds the size difference and the mode:
 - **splice**, which is prefix length, removed length and inserted bytes;
 - **insert-or-remove**.
 
-Two optional layers wrap an ordinary delta: `0x43` for compressed archives (which streams of the
-new file were expanded, and their corrections) and `0x44` for executable filters (ARM64
-branches, PE exception tables).
+Optional layers wrap an ordinary delta: `0x43` and `0x45` for compressed archives (which streams
+of the new file were expanded, and how to rebuild them; `0x45` adds xz) and `0x44` for filters
+(ARM64 branches, PE exception tables, DEX and Java class renumbering).
 
 The range-coded body has no further framing and is trimmed to the bytes it needs. The format
 is not yet frozen.
@@ -180,6 +195,7 @@ default `panic = "unwind"`).
 ## License
 
 MIT. See [LICENSE](LICENSE). Dependencies: `divsufsort` (MIT), and with the default
-`containers` feature `preflate-rs` (Apache-2.0), `miniz_oxide` and `memchr` (MIT). The compiled
-library is about 1.3 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+`containers` feature `preflate-rs` (Apache-2.0, vendored in `vendor/` with one fix), `miniz_oxide`
+and `memchr` (MIT), and with the default `xz` feature the `liblzma` crate (MIT/Apache-2.0, which
+builds liblzma from source). The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).
