@@ -10,6 +10,7 @@
 mod approx;
 mod codec;
 mod dex;
+#[cfg(feature = "containers")]
 mod jclass;
 #[cfg(feature = "containers")]
 mod container;

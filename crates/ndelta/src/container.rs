@@ -575,6 +575,36 @@ fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], versio
     }
 }
 
+/// Filter 5 in front of a container delta: the maps of `pairs`, whose base streams (at `ranges`
+/// in `base_plain`) are remapped in place.
+fn write_remaps(
+    out: &mut Vec<u8>,
+    pairs: &[(usize, Maps)],
+    base_plain: &mut [u8],
+    ranges: &[std::ops::Range<usize>],
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push(crate::filter::FILTER_BYTE);
+    write_varint(out, crate::filter::CONTAINER_REMAPS);
+    write_varint(out, pairs.len() as u64);
+    let mut last = 0;
+    let mut table = Vec::new();
+    for (k, maps) in pairs {
+        let range = ranges[*k].clone();
+        let remapped = maps.remap(&base_plain[range.clone()]);
+        base_plain[range].copy_from_slice(&remapped);
+        table.clear();
+        maps.write(&mut table);
+        write_varint(out, (k - last) as u64);
+        out.push(maps.kind());
+        write_varint(out, table.len() as u64);
+        out.extend_from_slice(&table);
+        last = k + 1;
+    }
+}
+
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
 /// expanding.
 pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
@@ -670,25 +700,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
         pairs
     };
     let mut out = Vec::new();
-    if !pairs.is_empty() {
-        out.push(crate::filter::FILTER_BYTE);
-        write_varint(&mut out, crate::filter::CONTAINER_REMAPS);
-        write_varint(&mut out, pairs.len() as u64);
-        let mut last = 0;
-        let mut table = Vec::new();
-        for (k, maps) in &pairs {
-            let range = ranges[*k].clone();
-            let remapped = maps.remap(&base_plain[range.clone()]);
-            base_plain[range].copy_from_slice(&remapped);
-            table.clear();
-            maps.write(&mut table);
-            write_varint(&mut out, (k - last) as u64);
-            out.push(maps.kind());
-            write_varint(&mut out, table.len() as u64);
-            out.extend_from_slice(&table);
-            last = k + 1;
-        }
-    }
+    write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
     write_header(&mut out, new.len(), &manifest, version2);
     out.extend_from_slice(&inner);

@@ -489,6 +489,36 @@ base. The encoder pairs each expanded new stream that is a DEX file with a base 
 the largest new ones first, each taking the unpaired base one closest in size, and lists
 the pairs whose maps are not all identity.
 
+**Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
+naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class. The
+container delta may start with `0x43` or `0x45`. Encoders write filter 5; filter 4 still
+decodes.
+
+*Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
+class file (`ca fe ba be`): a varint count of runs, then per run a varint length and a varint
+value, covering the constant pool's entries 1..count−1 (long and double take two slots). The
+value is 0 for an entry without a counterpart, else the zigzagged shift (new index minus base
+index) plus one. Rewriting a base class keeps its length. Every constant-pool index whose entry
+has a counterpart is replaced by the new index (an `ldc` operand only if the new index fits in
+8 bits):
+- in the pool's own references;
+- in the class header (this, super, interfaces);
+- in the names and descriptors of fields and methods;
+- in bytecode operands (ldc, ldc_w, ldc2_w, field and method instructions, invokeinterface,
+  invokedynamic, new, anewarray, checkcast, instanceof, multianewarray);
+- in these attributes: ConstantValue, Code, StackMapTable, Exceptions, InnerClasses,
+  EnclosingMethod, Signature, SourceFile, LocalVariableTable, LocalVariableTypeTable, the
+  Runtime(In)Visible(Parameter|Type)Annotations, AnnotationDefault, BootstrapMethods,
+  MethodParameters, NestHost, NestMembers, PermittedSubclasses, Record, ModulePackages and
+  ModuleMainClass, including their nested attributes (annotation values to a fixed depth).
+
+Unknown attributes, and anything malformed, stay as they are.
+
+Pairing: class entries pair by zip entry name (the name in each local header), and DEX streams
+as in filter 4. Entries are matched by content: UTF-8 strings by bytes, numbers by value, and the
+other kinds by their tag and the contents of the entries they name.
+
+
 **Filter 2 (`.pdata`)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
 u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and
 at least 4 data directories, the count a u32 at optional header + 108): the exception

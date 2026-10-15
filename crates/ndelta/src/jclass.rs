@@ -75,11 +75,10 @@ impl Pool {
             offsets[k] = i;
             let len = match tag {
                 UTF8 => 3 + u16_at(data, i + 1)?,
-                INTEGER | FLOAT => 5,
                 LONG | DOUBLE => 9,
                 CLASS | STRING | METHOD_TYPE | MODULE | PACKAGE => 3,
-                FIELD_REF | METHOD_REF | INTERFACE_METHOD_REF | NAME_AND_TYPE | DYNAMIC
-                | INVOKE_DYNAMIC => 5,
+                INTEGER | FLOAT | FIELD_REF | METHOD_REF | INTERFACE_METHOD_REF
+                | NAME_AND_TYPE | DYNAMIC | INVOKE_DYNAMIC => 5,
                 METHOD_HANDLE => 4,
                 _ => return None,
             };
@@ -116,7 +115,7 @@ impl Pool {
     fn key(&self, data: &[u8], k: usize, depth: usize, out: &mut Vec<u8>) -> Option<()> {
         let (tag, off) = self.entry(data, k)?;
         out.push(tag);
-        let mut sub = |index: usize, want: &[u8], out: &mut Vec<u8>| -> Option<()> {
+        let sub = |index: usize, want: &[u8], out: &mut Vec<u8>| -> Option<()> {
             let (t, _) = self.entry(data, index)?;
             if depth == 0 || !want.contains(&t) {
                 return None;

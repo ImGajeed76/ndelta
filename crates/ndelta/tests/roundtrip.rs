@@ -588,7 +588,7 @@ fn dex_files_in_zip_archives_are_remapped() {
     .concat();
     for level in [1, 3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(&delta[..2], &[0x44, 4], "level {level}: DEX maps in a container");
+        assert_eq!(&delta[..2], &[0x44, 5], "level {level}: DEX maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         let unmapped = ndelta::encode_with(
@@ -784,5 +784,33 @@ fn records_changing_in_the_same_places() {
     for level in 1..=6 {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+    }
+}
+
+/// Two versions of a recompiled Java class in jars: the base class's constant pool is remapped
+/// into the new numbering (filter 5), and damaged deltas fail cleanly.
+#[cfg(feature = "containers")]
+#[test]
+fn java_classes_in_jars_are_remapped() {
+    let old = include_bytes!("data/DefaultLoggingEventBuilder-2.0.12.class");
+    let new_class = include_bytes!("data/DefaultLoggingEventBuilder-2.0.13.class");
+    let name = "org/slf4j/spi/DefaultLoggingEventBuilder.class";
+    let base = [zip_entry(name, old), b"tail".to_vec()].concat();
+    let new = [zip_entry(name, new_class), b"tail".to_vec()].concat();
+    for level in [1, 3, 5] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(&delta[..2], &[0x44, 5], "level {level}: class maps in a container");
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        let unmapped = ndelta::encode_with(
+            &base,
+            &new,
+            ndelta::Options::level(level).containers(false),
+        );
+        assert!(delta.len() < unmapped.len(), "level {level}");
+        for i in (0..delta.len()).step_by(3) {
+            let mut bad = delta.clone();
+            bad[i] ^= 0x41;
+            let _ = ndelta::decode(&base, &bad);
+        }
     }
 }
