@@ -212,6 +212,17 @@ fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> R
     let mut step = |x: &mut u32| -> Result<u8, Error> {
         let entry = entries[(*x & (SCALE - 1)) as usize];
         *x = (entry >> 20) * (*x >> SCALE_BITS) + ((entry >> 8) & (SCALE - 1));
+        // At most two bytes renormalize: the state stays at least 2^11. Where two are left,
+        // taken without branches (how many a symbol takes is close to random).
+        if let Some(&[b0, b1]) = stream.get(read..read + 2) {
+            for b in [b0, b1] {
+                let take = *x < LOWER;
+                *x = if take { (*x << 8) | u32::from(b) } else { *x };
+                read += usize::from(take);
+            }
+            // A second byte is taken only after the first.
+            return Ok(entry as u8);
+        }
         while *x < LOWER {
             let byte = *stream.get(read).ok_or(Error::Truncated)?;
             *x = (*x << 8) | u32::from(byte);
