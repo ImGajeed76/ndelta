@@ -1350,12 +1350,16 @@ pub(crate) struct InlineModels {
     pub(crate) mixed: bool,
     /// Copy flags are in the contexts of binary data ([`binary_flag_class`]).
     pub(crate) binary: bool,
+    /// Encoder only (approximate copies code it themselves): whether their flags know the
+    /// maps' predictions ([`crate::approx::Approx::predicting`]).
+    pub(crate) predicted: bool,
 }
 
 impl InlineModels {
     pub(crate) const PLAIN: Self = Self {
         mixed: false,
         binary: false,
+        predicted: false,
     };
 
     pub(crate) const fn bits(self) -> u64 {
@@ -1369,6 +1373,7 @@ impl InlineModels {
         Some(Self {
             mixed: bits & 1 == 1,
             binary: bits & 2 == 2,
+            predicted: false,
         })
     }
 

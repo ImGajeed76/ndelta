@@ -109,12 +109,17 @@ literal run before it. Modes:
 - `1`: the k-th literal of a run is stored as `byte - base[last_end + run + k]` (wrapping; 0
   past the end of the base): bsdiff's add bytes, for recompiled code whose addresses moved.
 - `2` and `3`: raw literals, and base copies are *approximate* (`approx.rs`). After each
-  base copy's operation: an "exact" bit (context: the previous copy's bit). If not exact,
-  per copied byte at base position `q` and output position `p`:
+  base copy's operation: before the first base copy's, a bit "predicting" (its own
+  context); then an "exact" bit (context: the previous copy's bit). If not exact, per
+  copied byte at base position `q` and output position `p`:
   - a changed flag. Context: a byte `a` (mode 2: `base[q-1]`; mode 3: the high nibble of
-    `base[q-1]` and the high nibble of `base[q+1]`), whether the previous byte changed, and
+    `base[q-1]` and the high nibble of `base[q+1]`), whether the previous byte changed,
     two bits saying whether `p - c0` equals `c0 - c1` and whether it equals `c1 - c2`,
-    where `c0, c1, c2` are the output positions of the last three changes (initially 0).
+    where `c0, c1, c2` are the output positions of the last three changes (initially 0),
+    and, if "predicting" was set, whether the page maps (below) predict a change of the
+    base word at `q` with `shift = p - q`: the relative map's entry for it is set and
+    differs from `shift`, or the absolute map holds a nonzero difference for it (0 if
+    `q + 4` exceeds the base).
   - if changed, the nonzero difference `new - base` as an 8-bit bit tree. Context: if the
     previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
     the high nibble of the first difference of the last changed field (a run of adjacent
@@ -128,9 +133,13 @@ literal run before it. Modes:
     `shift = at - src` (32-bit wrapping; `at` and `src` the copy's output and base starts):
     each gives a predicted difference or none, and a prediction of 0 counts as none. If
     either predicts, a fine bit "mapped" (context: whether the relative map predicts,
-    whether the absolute map predicts, the previous mapped bit; initially clear). If set,
-    the difference `w` is the prediction, and when both predict, a fine bit "which"
-    (context: the previous relative bit) picks the absolute map's. If not set (or neither
+    whether the absolute map predicts, the previous mapped bit; initially clear). If set:
+    when both predict, a fine bit "which" (context: the previous relative bit) picks the
+    absolute map's; then, per map, a fine bit "exact". The difference `w` is the
+    prediction, plus a correction if not exact: a fine sign bit (per map), a 4-bit tree
+    (per map) giving a length `n`, and `n` fine bits, most significant first (context:
+    map, `n` and the bit's position), below a leading 1: magnitude `m` in `2^n..2^(n+1)`,
+    and the correction is `m` or `-m` (32-bit wrapping). If not set (or neither
     predicts): a fine bit "relative" (context: the base byte before the word,
     `base[src + s - 1]` or 0, and the previous relative bit); a 7-bit tree (one per list)
     an index `i` into list `relative`. The difference is `w = list[i]` for a plain hit; for
@@ -146,15 +155,16 @@ literal run before it. Modes:
     `src + k`.
   - Page maps (after Zucchini's reference tables): for the base word `v` at base position
     `q` (none if `q + 4` exceeds the base), the relative map predicts `rel[T >> 12] - shift`
-    where `T = q + 4 + v` (`v` as signed 32-bit) lies in the base and that entry is set; the
+    where `T = q + 4 + v` (`v` as signed 32-bit) is at least 0, `T >> 12` at most
+    `base length >> 12`, and that entry is set; the
     absolute map predicts `d` from slot `(page * 0x9E3779B1 mod 2^32) >> 20` of 4096, for
     `page = (v >> 12) + 1` (unsigned), if the slot holds `(page, d)`. Learning `d` for the
-    word at `q`: if `T` lies in the base, `rel[T >> 12] = d + shift`; the slot of `page`
+    word at `q`: if `T` is in that range, `rel[T >> 12] = d + shift`; the slot of `page`
     becomes `(page, d)`. Both maps start empty.
   Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
   rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
 - `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive
-  headers). State: the output position `s` where the current cluster started (initially
+  headers), without the "predicting" bit, page maps or words. State: the output position `s` where the current cluster started (initially
   none) and the differences per offset `0..256` of the current and the previous cluster
   (0 = unchanged). After a copy's "exact" bit, for its bytes in order, at output position
   `p`:

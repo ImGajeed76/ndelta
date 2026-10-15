@@ -35,7 +35,8 @@ use crate::model::NumCoder;
 use crate::rc::{Decoder, Encoder, FineProb, Prob, fine_price};
 
 const PERIODS: usize = 4;
-const FLAG_CONTEXTS: usize = 256 * 2 * PERIODS;
+const PLAIN_CONTEXTS: usize = 256 * 2 * PERIODS;
+const FLAG_CONTEXTS: usize = PLAIN_CONTEXTS * 2;
 /// Within a cluster, whether the previous cluster changed the byte at the same offset.
 const CLUSTER_STATES: usize = 16;
 /// Changes further apart than this start a new cluster; clusters span at most this many
@@ -57,12 +58,15 @@ const WORD: usize = 4;
 const PAGE_BITS: u32 = 12;
 /// Slots of the hash table of absolute pointer targets.
 const ABS_BITS: u32 = 12;
+/// Corrections of a map's prediction are below this in magnitude.
+const CORRECTION_BITS: u32 = 16;
 
 /// How a field names its 32-bit difference.
 #[derive(Clone, Copy)]
 enum Named {
-    /// Predicted from the page of the word's target: relative (a call's target) or absolute.
-    Mapped(bool),
+    /// Predicted from the page of the word's target: relative (a call's target) or absolute,
+    /// and what to add to the prediction (32-bit wrapping, below `CORRECTION` either way).
+    Mapped(bool, u32),
     /// An entry of a recent-difference list: its index, and whether it is a target shift.
     Listed(usize, bool),
 }
@@ -124,6 +128,17 @@ pub(crate) struct Approx {
     last_mapped: bool,
     /// Which map, when both predict a change.
     word_which: [FineProb; 2],
+    /// Per map: whether its prediction is exact; else the correction's sign, bit length and
+    /// lower bits (by bit length and position).
+    word_exact: [FineProb; 2],
+    correction_sign: [FineProb; 2],
+    correction_length: [[FineProb; 16]; 2],
+    correction_bits: Vec<FineProb>,
+    /// Whether flags also know if the maps predict a change of the word they start (slower
+    /// to decode), and whether the first copy said so yet.
+    predicting: bool,
+    started: bool,
+    predicting_bit: Prob,
 }
 
 impl Approx {
@@ -161,11 +176,24 @@ impl Approx {
             word_mapped: [0; 8],
             last_mapped: false,
             word_which: [0; 2],
+            word_exact: [0; 2],
+            correction_sign: [0; 2],
+            correction_length: [[0; 16]; 2],
+            correction_bits: vec![0; 2 * 16 * 16],
+            predicting: false,
+            started: false,
+            predicting_bit: 0,
         }
     }
 
+    /// Lets flags know whether the maps predict a change (not with clusters).
+    pub(crate) fn predicting(mut self, on: bool) -> Self {
+        self.predicting = on && !self.clusters;
+        self
+    }
+
     fn size_maps(&mut self, base: &[u8]) {
-        let pages = (base.len() >> PAGE_BITS) + 1;
+        let pages = (base.len() >> PAGE_BITS) + 2;
         if self.relative_map.len() != pages {
             self.relative_map = vec![0; pages];
             self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
@@ -200,10 +228,14 @@ impl Approx {
             return;
         }
         let v = read_word(base, q);
+        // The last entry stays unset: it stands for all targets outside.
+        let pages = self.relative_map.len() - 1;
         #[allow(clippy::cast_possible_wrap)]
         if let Some(entry) = (q + WORD)
             .checked_add_signed(v as i32 as isize)
-            .and_then(|target| self.relative_map.get_mut(target >> PAGE_BITS))
+            .map(|target| target >> PAGE_BITS)
+            .filter(|&page| page < pages)
+            .and_then(|page| self.relative_map.get_mut(page))
         {
             *entry = u64::from(d.wrapping_add(shift)) + 1;
         }
@@ -303,7 +335,11 @@ impl Approx {
         let gap = p - self.changes[0];
         let period = usize::from(gap == self.changes[0] - self.changes[1]) * 2
             + usize::from(gap == self.changes[1] - self.changes[2]);
-        (usize::from(around) * 2 + usize::from(self.prev_changed)) * PERIODS + period
+        let predicted = self.predicting
+            && predicts(&self.relative_map, &self.absolute_map, base, q, diagonal_shift(q, p));
+        (usize::from(around) * 2 + usize::from(self.prev_changed)) * PERIODS
+            + period
+            + usize::from(predicted) * PLAIN_CONTEXTS
     }
 
     /// Inside a changing field, the previous difference and whether adding it carried into
@@ -341,6 +377,10 @@ impl Approx {
         new: &[u8],
         at: usize,
     ) {
+        if !self.started && !self.clusters {
+            self.started = true;
+            enc.bit(&mut self.predicting_bit, self.predicting);
+        }
         let source = &base[src..src + new.len()];
         let exact = source == new;
         enc.bit(&mut self.exact[usize::from(self.last_exact)], exact);
@@ -357,17 +397,22 @@ impl Approx {
         let mut k = 0;
         while k < new.len() {
             self.learn_word(base, src, at, new, k);
-            if !self.prev_changed {
+            // The decoder finds a change after unchanged bytes before it learns what the
+            // field before completed.
+            let c = if self.prev_changed {
+                self.context(base, src + k, at + k)
+            } else {
                 let change = k + crate::encode::match_len(&new[k..], &source[k..]);
                 self.encode_unchanged(enc, base, (src, at), k, change);
                 if change == new.len() {
                     break;
                 }
                 k = change;
+                let c = self.context(base, src + k, at + k);
                 self.learn_word(base, src, at, new, k);
-            }
+                c
+            };
             let diff = new[k].wrapping_sub(source[k]);
-            let c = self.context(base, src + k, at + k);
             #[cfg(feature = "research")]
             stats::add(usize::from(diff != 0), || {
                 crate::rc::fine_cost(self.changed[c], diff != 0)
@@ -434,10 +479,10 @@ impl Approx {
         let mapped = self.mapped(base, src + s, shift);
         if mapped.iter().any(Option::is_some) {
             let mc = self.mapped_context(mapped);
-            enc.fine_bit(&mut self.word_mapped[mc], matches!(named, Named::Mapped(_)));
+            enc.fine_bit(&mut self.word_mapped[mc], matches!(named, Named::Mapped(..)));
         }
         match named {
-            Named::Mapped(absolute) => {
+            Named::Mapped(absolute, correction) => {
                 self.last_mapped = true;
                 if mapped.iter().all(Option::is_some) {
                     enc.fine_bit(
@@ -445,6 +490,7 @@ impl Approx {
                         absolute,
                     );
                 }
+                self.encode_correction(enc, usize::from(absolute), correction);
             }
             Named::Listed(index, relative) => {
                 self.last_mapped = false;
@@ -458,6 +504,51 @@ impl Approx {
         }
         let d = word_diff(base, src + s, &new[s..s + WORD]);
         self.learn_maps(base, src + s, d, shift);
+    }
+
+    fn encode_correction(&mut self, enc: &mut Encoder, map: usize, correction: u32) {
+        enc.fine_bit(&mut self.word_exact[map], correction == 0);
+        if correction == 0 {
+            return;
+        }
+        let (negative, magnitude) = split_correction(correction);
+        enc.fine_bit(&mut self.correction_sign[map], negative);
+        let length = magnitude.ilog2();
+        code_tree(enc, &mut self.correction_length[map], length as usize, 4);
+        let bits = &mut self.correction_bits[(map * 16 + length as usize) * 16..][..16];
+        for i in (0..length).rev() {
+            enc.fine_bit(&mut bits[i as usize], (magnitude >> i) & 1 != 0);
+        }
+    }
+
+    fn correction_price(&self, map: usize, correction: u32) -> u32 {
+        let exact = fine_price(self.word_exact[map], correction == 0);
+        if correction == 0 {
+            return exact;
+        }
+        let (negative, magnitude) = split_correction(correction);
+        let length = magnitude.ilog2();
+        let bits = &self.correction_bits[(map * 16 + length as usize) * 16..][..16];
+        exact
+            + fine_price(self.correction_sign[map], negative)
+            + tree_price(&self.correction_length[map], length as usize, 4)
+            + (0..length)
+                .map(|i| fine_price(bits[i as usize], (magnitude >> i) & 1 != 0))
+                .sum::<u32>()
+    }
+
+    fn decode_correction(&mut self, dec: &mut Decoder<'_>, map: usize) -> u32 {
+        if dec.fine_bit(&mut self.word_exact[map]) {
+            return 0;
+        }
+        let negative = dec.fine_bit(&mut self.correction_sign[map]);
+        let length = decode_tree(dec, &mut self.correction_length[map], 4);
+        let bits = &mut self.correction_bits[(map * 16 + length) * 16..][..16];
+        let mut magnitude = 1u32;
+        for i in (0..length).rev() {
+            magnitude = (magnitude << 1) | u32::from(dec.fine_bit(&mut bits[i]));
+        }
+        if negative { magnitude.wrapping_neg() } else { magnitude }
     }
 
     /// The alignment, cache index and kind of a recent difference that turns the base word
@@ -480,21 +571,42 @@ impl Approx {
             let d = diff(align)?;
             let [relative, absolute] = self.mapped(base, src + k - align, shift);
             if relative == Some(d) {
-                Some((align, Named::Mapped(false)))
+                Some((align, Named::Mapped(false, 0)))
             } else {
-                (absolute == Some(d)).then_some((align, Named::Mapped(true)))
+                (absolute == Some(d)).then_some((align, Named::Mapped(true, 0)))
             }
         });
-        mapped.or_else(|| {
-            (0..WORD.min(k + 1)).find_map(|align| {
-                let d = diff(align)?;
-                let raw = find_word_in(&self.words[0], d).map(|i| (align, Named::Listed(i, false)));
-                raw.or_else(|| {
-                    let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
-                    Some((align, Named::Listed(i, true)))
+        mapped
+            .or_else(|| {
+                (0..WORD.min(k + 1)).find_map(|align| {
+                    let d = diff(align)?;
+                    let raw =
+                        find_word_in(&self.words[0], d).map(|i| (align, Named::Listed(i, false)));
+                    raw.or_else(|| {
+                        let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
+                        Some((align, Named::Listed(i, true)))
+                    })
                 })
             })
-        })
+            .or_else(|| {
+                // The nearest prediction, if near enough to correct.
+                (0..WORD.min(k + 1))
+                    .filter_map(|align| {
+                        let d = diff(align)?;
+                        let predictions = self.mapped(base, src + k - align, shift);
+                        let (map, correction) = predictions
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(map, p)| Some((map, d.wrapping_sub((*p)?))))
+                            .min_by_key(|&(_, c)| split_correction(c).1)?;
+                        (split_correction(correction).1 < 1 << CORRECTION_BITS)
+                            .then_some((align, Named::Mapped(map == 1, correction)))
+                    })
+                    .min_by_key(|&(_, named)| match named {
+                        Named::Mapped(_, c) => split_correction(c).1,
+                        Named::Listed(..) => u32::MAX,
+                    })
+            })
     }
 
     /// Once the word of the last missed field is complete (`k` bytes of the copy known),
@@ -580,15 +692,19 @@ impl Approx {
         if mapped.iter().any(Option::is_some) {
             price += fine_price(
                 self.word_mapped[self.mapped_context(mapped)],
-                matches!(named, Named::Mapped(_)),
+                matches!(named, Named::Mapped(..)),
             );
         }
         price
             + match named {
-                Named::Mapped(absolute) if mapped.iter().all(Option::is_some) => {
-                    fine_price(self.word_which[usize::from(self.last_relative)], absolute)
+                Named::Mapped(absolute, correction) => {
+                    let which = if mapped.iter().all(Option::is_some) {
+                        fine_price(self.word_which[usize::from(self.last_relative)], absolute)
+                    } else {
+                        0
+                    };
+                    which + self.correction_price(usize::from(absolute), correction)
                 }
-                Named::Mapped(_) => 0,
                 Named::Listed(index, relative) => {
                     fine_price(
                         self.word_relative[self.relative_context(base, src + s)],
@@ -614,6 +730,10 @@ impl Approx {
         out: &mut [u8],
         at: usize,
     ) -> Result<(), Error> {
+        if !self.started && !self.clusters {
+            self.started = true;
+            self.predicting = dec.bit(&mut self.predicting_bit);
+        }
         let exact = dec.bit(&mut self.exact[usize::from(self.last_exact)]);
         self.last_exact = exact;
         if exact {
@@ -704,7 +824,10 @@ impl Approx {
             } else {
                 mapped[1].is_some()
             };
-            return mapped[usize::from(absolute)].unwrap_or_default();
+            let correction = self.decode_correction(dec, usize::from(absolute));
+            return mapped[usize::from(absolute)]
+                .unwrap_or_default()
+                .wrapping_add(correction);
         }
         self.last_mapped = false;
         let context = self.relative_context(base, q);
@@ -725,10 +848,12 @@ impl Approx {
     /// follows an unchanged byte, with what stays fixed over the stretch worked out once.
     fn run_context<'b>(
         &self,
+        maps: &'b (Vec<u64>, Vec<(u32, u32)>),
         base: &'b [u8],
         src: usize,
         at: usize,
     ) -> impl Fn(usize) -> usize + 'b {
+        let predicting = self.predicting;
         let [c0, c1, c2] = self.changes;
         // Output positions where the gap since the last change repeats one of the last two.
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
@@ -742,7 +867,8 @@ impl Approx {
                 before
             };
             let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
-            usize::from(around) * 2 * PERIODS + period
+            let predicted = predicting && predicts(&maps.0, &maps.1, base, q, diagonal_shift(q, p));
+            usize::from(around) * 2 * PERIODS + period + usize::from(predicted) * PLAIN_CONTEXTS
         }
     }
 
@@ -756,18 +882,43 @@ impl Approx {
         k: usize,
         end: usize,
     ) {
-        let context = self.run_context(base, src, at);
-        #[cfg(feature = "research")]
-        if stats::enabled() {
-            for k in k..end {
-                let c = context(k);
-                stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
-                enc.fine_bit(&mut self.changed[c], false);
+        let maps = (
+            std::mem::take(&mut self.relative_map),
+            std::mem::take(&mut self.absolute_map),
+        );
+        let predicting = self.predicting;
+        {
+            let context = self.run_context(&maps, base, src, at);
+            #[cfg(feature = "research")]
+            let counting = stats::enabled();
+            #[cfg(not(feature = "research"))]
+            let counting = false;
+            if counting {
+                #[cfg(feature = "research")]
+                for k in k..end {
+                    let c = context(k);
+                    stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
+                    enc.fine_bit(&mut self.changed[c], false);
+                }
+            } else if predicting {
+                enc.fine_zeros(&mut self.changed, (k..end).map(context));
+            } else {
+                self.encode_unpredicted(enc, base, (src, at), (k, end), context);
             }
-            return;
         }
-        // Only two positions can have a gap context: between them the context is the base
-        // byte(s) around alone, read straight from the base.
+        (self.relative_map, self.absolute_map) = maps;
+    }
+
+    /// [`Approx::encode_unchanged`] without predicted flags: between the two positions that
+    /// can have a gap context, the context is the base byte(s) around alone.
+    fn encode_unpredicted(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        (src, at): (usize, usize),
+        (k, end): (usize, usize),
+        context: impl Fn(usize) -> usize,
+    ) {
         let [c0, c1, c2] = self.changes;
         let repeats = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at));
         let mut k = k;
@@ -805,6 +956,7 @@ impl Approx {
         }
     }
 
+
     /// Decodes the flags of copy offsets from `k` on while they say unchanged, after an
     /// unchanged byte; returns the offset of the first changed byte. Unchanged bytes need
     /// none of the per-byte state updates.
@@ -817,8 +969,46 @@ impl Approx {
         k: usize,
         len: usize,
     ) -> Option<usize> {
-        let context = self.run_context(base, src, at);
-        (k..len).find(|&k| dec.fine_bit_rare(&mut self.changed[context(k)]))
+        if self.predicting {
+            self.run_until_change::<true>(dec, base, (src, at), k, len)
+        } else {
+            self.run_until_change::<false>(dec, base, (src, at), k, len)
+        }
+    }
+
+    /// [`Approx::unchanged_run`], compiled apart with and without predicted flags.
+    #[inline(always)]
+    fn run_until_change<const PREDICTING: bool>(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        (src, at): (usize, usize),
+        k: usize,
+        len: usize,
+    ) -> Option<usize> {
+        let [c0, c1, c2] = self.changes;
+        let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
+        let shift = diagonal_shift(src, at);
+        let (relative, absolute) = (&self.relative_map, &self.absolute_map);
+        let changed = &mut self.changed;
+        for k in k..len {
+            let (q, p) = (src + k, at + k);
+            let before = if q > 0 { base[q - 1] } else { 0 };
+            let around = if self.ahead {
+                (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
+            } else {
+                before
+            };
+            let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
+            let predicted = PREDICTING && predicts(relative, absolute, base, q, shift);
+            let c = usize::from(around) * 2 * PERIODS
+                + period
+                + usize::from(predicted) * PLAIN_CONTEXTS;
+            if dec.fine_bit_rare(&mut changed[c]) {
+                return Some(k);
+            }
+        }
+        None
     }
 
     fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
@@ -972,6 +1162,32 @@ impl Approx {
         }
         Ok(())
     }
+}
+
+/// Whether the maps predict a change of the base word at `q` on a copy with `shift`.
+/// Without branches: `relative` ends with an entry that is never set, for targets outside.
+#[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
+fn predicts(relative: &[u64], absolute: &[(u32, u32)], base: &[u8], q: usize, shift: u32) -> bool {
+    let Some(word) = base.get(q..).and_then(<[u8]>::first_chunk::<WORD>) else {
+        return false;
+    };
+    let v = u32::from_le_bytes(*word);
+    #[allow(clippy::cast_possible_wrap)]
+    let target = (q + WORD).wrapping_add_signed(v as i32 as isize);
+    let outside = relative.len().saturating_sub(1);
+    let entry = relative.get((target >> PAGE_BITS).min(outside)).copied().unwrap_or(0);
+    #[allow(clippy::cast_possible_truncation)]
+    let rel = (entry != 0) & ((entry.wrapping_sub(1)) as u32 != shift);
+    let page = (v >> PAGE_BITS) + 1;
+    let (tag, diff) = absolute.get(absolute_slot(page)).copied().unwrap_or_default();
+    rel | ((tag == page) & (diff != 0))
+}
+
+/// Whether a nonzero correction is negative, and its magnitude.
+fn split_correction(correction: u32) -> (bool, u32) {
+    let signed = correction.cast_signed();
+    (signed < 0, signed.unsigned_abs())
 }
 
 fn absolute_slot(page: u32) -> usize {

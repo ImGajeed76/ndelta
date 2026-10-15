@@ -639,6 +639,9 @@ pub(crate) struct Config {
     /// Whether segments of binary data may code their literals with the second, slower to
     /// decode model ([`crate::model::LitCoder::mix_binary`]), where that is smaller.
     mixed_literals: bool,
+    /// Whether approximate copies' change flags also know whether the maps of reference
+    /// targets predict a change there (smaller, slower to decode).
+    predicted_flags: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -753,6 +756,7 @@ impl Config {
                 approx_search: false,
                 touch: true,
                 mixed_literals: false,
+                predicted_flags: false,
                 follow: FOLLOW,
             },
             2 => Self {
@@ -804,6 +808,7 @@ impl Config {
                 approx_search: true,
                 touch: false,
                 mixed_literals: false,
+                predicted_flags: false,
                 follow: 0,
             },
             5 => Self {
@@ -815,6 +820,7 @@ impl Config {
                 skip_after: 1024,
                 index_shrink: 0,
                 mixed_literals: true,
+                predicted_flags: true,
                 ..Self::level(4)
             },
             _ => Self {
@@ -856,6 +862,7 @@ impl Config {
         c.scan = t("SCAN", usize::from(c.scan)) == 1;
         c.touch = t("TOUCH", usize::from(c.touch)) == 1;
         c.mixed_literals = t("MIXLIT", usize::from(c.mixed_literals)) == 1;
+        c.predicted_flags = t("PREDFLAGS", usize::from(c.predicted_flags)) == 1;
         c.follow = t("FOLLOW", c.follow);
         c
     }
@@ -2363,6 +2370,7 @@ impl<'a> Shared<'a> {
             mixed: binary && cfg.mixed_literals,
             binary: binary
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
+            predicted: cfg.predicted_flags,
         }
     }
 
@@ -3718,13 +3726,13 @@ fn write_separated(
             ops,
             cursor,
             enc,
-            mode.approximate(),
+            mode.approximate().map(|a| a.predicting(models.predicted)),
             limit,
             models,
         );
     }
     let mut model = Model::new();
-    let mut approx = mode.approximate();
+    let mut approx = mode.approximate().map(|a| a.predicting(models.predicted));
     let mut st = State::at(cursor);
     let mut run = 0;
     let mut i = 0;
