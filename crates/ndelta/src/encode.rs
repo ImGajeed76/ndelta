@@ -892,8 +892,8 @@ const SCAN_TARGET_EDGE: usize = 4;
 
 /// A parse that may give up does so beyond this many operations or literals: no fast-layout
 /// delta that large comes out at `LAZY_INDEX_ACCEPT` bytes.
-const ABANDON_OPS: usize = 256;
-const ABANDON_LITERALS: usize = 1024;
+const ABANDON_OPS: usize = 128;
+const ABANDON_LITERALS: usize = 256;
 
 /// Block of [`Parser::approximate_extension`].
 const FOLLOW_BLOCK: usize = 16;
@@ -1074,6 +1074,9 @@ struct Parser<'a> {
     /// Set when this parse gives up: it already holds too much to be the small delta it was
     /// tried for (see [`Shared::with_abandon`]).
     abandon: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Bytes at the start and at the end of the whole new data that equal those of the base.
+    prefix: usize,
+    suffix: usize,
     /// Dense index of the base around where this parse left diagonals.
     near: Option<Near>,
 }
@@ -1341,7 +1344,29 @@ impl Parser<'_> {
             match_len(&self.new[at - dist..], rest)
         } else {
             let offset = st.base_offset(src).unwrap_or(usize::MAX) + done;
-            self.base.get(offset..).map_or(0, |b| match_len(b, rest))
+            let Some(b) = self.base.get(offset..) else {
+                return 0;
+            };
+            // On the diagonal of the common suffix, everything from its start matches: only
+            // the bytes before it need comparing (a small edit in a large file).
+            let start = self.offset + at;
+            let suffix_from = self.full_len - self.suffix;
+            if self.suffix > 0
+                && offset.wrapping_sub(start) == (self.base.len()).wrapping_sub(self.full_len)
+            {
+                let before = suffix_from.saturating_sub(start).min(rest.len());
+                let len = match_len(b, &rest[..before]);
+                if len == before {
+                    return rest.len().min(b.len());
+                }
+                return len;
+            }
+            // Likewise on the diagonal of the common prefix, up to its end.
+            if offset == start && start < self.prefix {
+                let known = (self.prefix - start).min(rest.len()).min(b.len());
+                return known + match_len(&b[known..], &rest[known..]);
+            }
+            match_len(b, rest)
         }
     }
 
@@ -2215,6 +2240,10 @@ pub(crate) struct Shared<'a> {
     /// If set, parses give up once they are clearly larger than `LAZY_INDEX_ACCEPT` bytes
     /// would allow, and set it.
     abandon: Option<std::sync::atomic::AtomicBool>,
+    /// Bytes at the start and at the end of the new data that equal those of the base (0 if
+    /// unknown).
+    prefix: usize,
+    suffix: usize,
 }
 
 impl<'a> Shared<'a> {
@@ -2304,6 +2333,8 @@ impl<'a> Shared<'a> {
             textual,
             touch: touch.then_some((dense, far)),
             abandon: None,
+            prefix: edges.map_or(0, |(prefix, _)| prefix),
+            suffix: edges.map_or(0, |(_, suffix)| suffix),
         }
     }
 
@@ -2439,6 +2470,8 @@ impl<'a> Shared<'a> {
             offset: start,
             full_len: self.new_len,
             abandon: self.abandon.as_ref(),
+            prefix: self.prefix,
+            suffix: self.suffix,
             near: self
                 .touch
                 .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()))),
