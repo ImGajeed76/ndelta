@@ -300,6 +300,10 @@ impl Default for Options {
 
 const DEFAULT_LEVEL: u8 = 3;
 
+/// A container delta at most `1 / CONTAINER_SURE` of the new data's size is kept without
+/// computing the plain delta.
+const CONTAINER_SURE: usize = 16;
+
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
 ///
 /// # Errors
@@ -329,17 +333,27 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    let body = encode_at_least_as_small(base, new, options.tuned());
-    let mut delta = Vec::with_capacity(1 + body.len());
-    delta.push(VERSION_BYTE);
-    delta.extend_from_slice(&body);
     #[cfg(feature = "containers")]
-    if options.containers
-        && let Some(expanded) = container::encode(base, new, options)
-        && expanded.len() < delta.len()
-    {
-        delta = expanded;
-    }
+    let expanded = options
+        .containers
+        .then(|| container::encode(base, new, options))
+        .flatten();
+    #[cfg(not(feature = "containers"))]
+    let expanded: Option<Vec<u8>> = None;
+    // A container delta this much smaller than the data leaves the plain delta no chance.
+    let mut delta = match expanded {
+        Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
+        expanded => {
+            let body = encode_at_least_as_small(base, new, options.tuned());
+            let mut delta = Vec::with_capacity(1 + body.len());
+            delta.push(VERSION_BYTE);
+            delta.extend_from_slice(&body);
+            match expanded {
+                Some(expanded) if expanded.len() < delta.len() => expanded,
+                _ => delta,
+            }
+        }
+    };
     // The levels above the default also try ARM64 code with branch targets made absolute.
     if options.tuned().level > DEFAULT_LEVEL && filter::applies(base, new) {
         let (base, new) = (filter::filtered(base), filter::filtered(new));

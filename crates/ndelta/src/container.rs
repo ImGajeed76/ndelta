@@ -185,28 +185,30 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
         plain_text_limit: MAX_STREAM_PLAIN,
         ..PreflateConfig::default()
     };
+    let changed: Vec<&Stream> = found
+        .iter()
+        .filter(|s| !verbatim.contains(&(s.len, hash(&new[s.start..s.start + s.len]))))
+        .collect();
+    let analysed = parallel_map(&changed, options.thread_count(), |s| {
+        let compressed = &new[s.start..s.start + s.len];
+        // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
+        let (result, plain) =
+            std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, &config))
+                .ok()?
+                .ok()?;
+        (result.compressed_size == s.len && plain.text() == s.plain.as_slice())
+            .then_some(result.corrections)
+    });
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
     let mut raw_from = 0;
-    for s in &found {
-        let compressed = &new[s.start..s.start + s.len];
-        if verbatim.contains(&(s.len, hash(compressed))) {
-            continue;
-        }
-        // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
-        let Ok(Ok((result, plain))) =
-            std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, &config))
-        else {
-            continue;
-        };
-        if result.compressed_size != s.len || plain.text() != s.plain.as_slice() {
-            continue;
-        }
+    for (s, these) in changed.iter().zip(analysed) {
+        let Some(these) = these else { continue };
         body.extend_from_slice(&new[raw_from..s.start]);
         body.extend_from_slice(&s.plain);
-        manifest.push((s.start - raw_from, s.plain.len(), result.corrections.len()));
-        corrections.extend_from_slice(&result.corrections);
+        manifest.push((s.start - raw_from, s.plain.len(), these.len()));
+        corrections.extend_from_slice(&these);
         raw_from = s.start + s.len;
     }
     if manifest.is_empty() {
@@ -230,6 +232,41 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     }
     out.extend_from_slice(&inner);
     Some(out)
+}
+
+/// `f` of each item, in order, on up to `threads` threads taking the next item as they finish
+/// one (the items' costs differ a lot).
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let threads = threads.min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        mine.push((i, f(item)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    });
+    done.sort_unstable_by_key(|&(i, _)| i);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
@@ -276,13 +313,12 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         .checked_sub(corrections_len)
         .ok_or(Error::Corrupt)?;
     let (text, mut corrections) = body.split_at(split);
-    let mut out = Vec::with_capacity(new_len);
+    let mut pieces = Vec::with_capacity(manifest.len());
     let mut at = 0usize;
     for (gap, plain, correction) in manifest {
         let raw = text
             .get(at..at.checked_add(gap).ok_or(Error::Corrupt)?)
             .ok_or(Error::Corrupt)?;
-        out.extend_from_slice(raw);
         at += gap;
         let plain = text
             .get(at..at.checked_add(plain).ok_or(Error::Corrupt)?)
@@ -290,11 +326,18 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         at += plain.len();
         let (these, rest) = corrections.split_at(correction);
         corrections = rest;
+        pieces.push((raw, plain, these));
+    }
+    let streams = parallel_map(&pieces, crate::threads_available(), |&(_, plain, these)| {
         // Damaged corrections can trip preflate's assertions: a corrupt delta, not a crash.
-        let stream = std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))
-            .map_err(|_| Error::Corrupt)?
-            .map_err(|_| Error::Corrupt)?;
-        out.extend_from_slice(&stream);
+        std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))
+            .ok()
+            .and_then(Result::ok)
+    });
+    let mut out = Vec::with_capacity(new_len);
+    for ((raw, _, _), stream) in pieces.iter().zip(streams) {
+        out.extend_from_slice(raw);
+        out.extend_from_slice(&stream.ok_or(Error::Corrupt)?);
         if out.len() > new_len {
             return Err(Error::Corrupt);
         }
