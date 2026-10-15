@@ -15,7 +15,10 @@
 //! target's shift minus their own, and their own is the copy's diagonal, so a second list
 //! keeps target shifts: calls into a moved function match from any caller. A reference then
 //! costs a few bits instead of a byte or two (after Zucchini's reference deltas, without
-//! parsing the code). The encoder names a word only where that is cheaper.
+//! parsing the code). Better still, the targets in one page of the base mostly moved
+//! together: maps from a word's target page to the last shift seen for it (relative
+//! references) or to the last difference of a pointer into it (absolute ones) predict most
+//! words outright. The encoder names a word only where that is cheaper.
 //!
 //! The cluster variant is for records of a fixed layout that change in the same places,
 //! such as the headers of an archive's members (name, modification time, checksum). A change
@@ -50,6 +53,19 @@ const DIFF_CONTEXTS: usize = 512 + 256;
 const WORD_BITS: u32 = 7;
 const WORDS: usize = 1 << WORD_BITS;
 const WORD: usize = 4;
+/// Base pages whose references move together.
+const PAGE_BITS: u32 = 12;
+/// Slots of the hash table of absolute pointer targets.
+const ABS_BITS: u32 = 12;
+
+/// How a field names its 32-bit difference.
+#[derive(Clone, Copy)]
+enum Named {
+    /// Predicted from the page of the word's target: relative (a call's target) or absolute.
+    Mapped(bool),
+    /// An entry of a recent-difference list: its index, and whether it is a target shift.
+    Listed(usize, bool),
+}
 
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -98,6 +114,16 @@ pub(crate) struct Approx {
     last_relative: bool,
     /// Copy offset of the last field's word that missed, to learn its difference once known.
     pending: Option<usize>,
+    /// Per base page, the last shift of a relative reference's target in it, plus one (0:
+    /// none).
+    relative_map: Vec<u64>,
+    /// Absolute pointer targets: (page + 1, difference); page 0 is an empty slot.
+    absolute_map: Vec<(u32, u32)>,
+    /// Whether a hit is predicted by a map, by which maps predict a change and the last hit.
+    word_mapped: [FineProb; 8],
+    last_mapped: bool,
+    /// Which map, when both predict a change.
+    word_which: [FineProb; 2],
 }
 
 impl Approx {
@@ -130,7 +156,65 @@ impl Approx {
             word_relative: vec![0; 512],
             last_relative: false,
             pending: None,
+            relative_map: Vec::new(),
+            absolute_map: Vec::new(),
+            word_mapped: [0; 8],
+            last_mapped: false,
+            word_which: [0; 2],
         }
+    }
+
+    fn size_maps(&mut self, base: &[u8]) {
+        let pages = (base.len() >> PAGE_BITS) + 1;
+        if self.relative_map.len() != pages {
+            self.relative_map = vec![0; pages];
+            self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
+        }
+    }
+
+    /// The differences the maps predict for the base word at `q` on a copy with `shift`, if
+    /// they predict a change: relative, absolute.
+    fn mapped(&self, base: &[u8], q: usize, shift: u32) -> [Option<u32>; 2] {
+        if q + WORD > base.len() {
+            return [None; 2];
+        }
+        let v = read_word(base, q);
+        #[allow(clippy::cast_possible_wrap)]
+        let relative = (q + WORD)
+            .checked_add_signed(v as i32 as isize)
+            .and_then(|target| self.relative_map.get(target >> PAGE_BITS))
+            .filter(|&&entry| entry != 0)
+            .map(|&entry| {
+                #[allow(clippy::cast_possible_truncation)]
+                ((entry - 1) as u32).wrapping_sub(shift)
+            });
+        let page = (v >> PAGE_BITS) + 1;
+        let (tag, diff) = self.absolute_map[absolute_slot(page)];
+        let absolute = (tag == page).then_some(diff);
+        [relative.filter(|&d| d != 0), absolute.filter(|&d| d != 0)]
+    }
+
+    /// Learns from the base word at `q` that changed by `d` on a copy with `shift`.
+    fn learn_maps(&mut self, base: &[u8], q: usize, d: u32, shift: u32) {
+        if q + WORD > base.len() {
+            return;
+        }
+        let v = read_word(base, q);
+        #[allow(clippy::cast_possible_wrap)]
+        if let Some(entry) = (q + WORD)
+            .checked_add_signed(v as i32 as isize)
+            .and_then(|target| self.relative_map.get_mut(target >> PAGE_BITS))
+        {
+            *entry = u64::from(d.wrapping_add(shift)) + 1;
+        }
+        let page = (v >> PAGE_BITS) + 1;
+        self.absolute_map[absolute_slot(page)] = (page, d);
+    }
+
+    fn mapped_context(&self, mapped: [Option<u32>; 2]) -> usize {
+        usize::from(mapped[0].is_some()) * 4
+            + usize::from(mapped[1].is_some()) * 2
+            + usize::from(self.last_mapped)
     }
 
     /// The previous cluster's difference at this offset of the current one, if `p` lies
@@ -269,6 +353,7 @@ impl Approx {
             return;
         }
         self.pending = None;
+        self.size_maps(base);
         let mut k = 0;
         while k < new.len() {
             self.learn_word(base, src, at, new, k);
@@ -294,30 +379,18 @@ impl Approx {
                     .filter(|&hit| self.hit_pays(base, src, at, new, k, hit));
                 #[cfg(feature = "research")]
                 stats::add(3, || {
-                    crate::rc::fine_cost(self.word_hit[usize::from(self.last_hit)], hit.is_some())
-                        + hit.map_or(0.0, |(a, i, r)| {
-                            tree_cost(&self.word_align, a, 2)
-                                + crate::rc::fine_cost(
-                                    self.word_relative[self.relative_context(base, src + k - a)],
-                                    r,
-                                )
-                                + tree_cost(&self.word_index[usize::from(r)], i, WORD_BITS)
-                        })
+                    f64::from(self.word_price(base, (src, at), k, hit))
+                        / f64::from(1u32 << crate::rc::PRICE_FRAC)
                 });
                 enc.fine_bit(
                     &mut self.word_hit[usize::from(self.last_hit)],
                     hit.is_some(),
                 );
                 self.last_hit = hit.is_some();
-                if let Some((align, index, relative)) = hit {
-                    code_tree(enc, &mut self.word_align, align, 2);
-                    let rc = self.relative_context(base, src + k - align);
-                    enc.fine_bit(&mut self.word_relative[rc], relative);
-                    self.last_relative = relative;
-                    let r = usize::from(relative);
-                    code_tree(enc, &mut self.word_index[r], index, WORD_BITS);
-                    self.words[r][..=index].rotate_right(1);
-                    let end = k - align + WORD;
+                if let Some((align, named)) = hit {
+                    self.encode_word(enc, base, (src, at), new, k, (align, named));
+                    let s = k - align;
+                    let end = s + WORD;
                     for j in k..end {
                         self.record(at + j, new[j].wrapping_sub(source[j]));
                     }
@@ -344,6 +417,49 @@ impl Approx {
         self.learn_word(base, src, at, new, new.len());
     }
 
+    /// Codes which word difference names the field at copy offset `k`, and learns it.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_word(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        (src, at): (usize, usize),
+        new: &[u8],
+        k: usize,
+        (align, named): (usize, Named),
+    ) {
+        code_tree(enc, &mut self.word_align, align, 2);
+        let s = k - align;
+        let shift = diagonal_shift(src, at);
+        let mapped = self.mapped(base, src + s, shift);
+        if mapped.iter().any(Option::is_some) {
+            let mc = self.mapped_context(mapped);
+            enc.fine_bit(&mut self.word_mapped[mc], matches!(named, Named::Mapped(_)));
+        }
+        match named {
+            Named::Mapped(absolute) => {
+                self.last_mapped = true;
+                if mapped.iter().all(Option::is_some) {
+                    enc.fine_bit(
+                        &mut self.word_which[usize::from(self.last_relative)],
+                        absolute,
+                    );
+                }
+            }
+            Named::Listed(index, relative) => {
+                self.last_mapped = false;
+                let rc = self.relative_context(base, src + s);
+                enc.fine_bit(&mut self.word_relative[rc], relative);
+                self.last_relative = relative;
+                let r = usize::from(relative);
+                code_tree(enc, &mut self.word_index[r], index, WORD_BITS);
+                self.words[r][..=index].rotate_right(1);
+            }
+        }
+        let d = word_diff(base, src + s, &new[s..s + WORD]);
+        self.learn_maps(base, src + s, d, shift);
+    }
+
     /// The alignment, cache index and kind of a recent difference that turns the base word
     /// at copy offset `k - align` into the new one, for a field starting at `k`. The copy
     /// starts at base position `src` and output position `at`.
@@ -354,15 +470,29 @@ impl Approx {
         at: usize,
         new: &[u8],
         k: usize,
-    ) -> Option<(usize, usize, bool)> {
+    ) -> Option<(usize, Named)> {
         let shift = diagonal_shift(src, at);
-        (0..WORD.min(k + 1)).find_map(|align| {
+        let diff = |align: usize| {
             let s = k - align;
-            let d = word_diff(base, src + s, new.get(s..s + WORD)?);
-            let raw = find_word_in(&self.words[0], d).map(|i| (align, i, false));
-            raw.or_else(|| {
-                let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
-                Some((align, i, true))
+            Some(word_diff(base, src + s, new.get(s..s + WORD)?))
+        };
+        let mapped = (0..WORD.min(k + 1)).find_map(|align| {
+            let d = diff(align)?;
+            let [relative, absolute] = self.mapped(base, src + k - align, shift);
+            if relative == Some(d) {
+                Some((align, Named::Mapped(false)))
+            } else {
+                (absolute == Some(d)).then_some((align, Named::Mapped(true)))
+            }
+        });
+        mapped.or_else(|| {
+            (0..WORD.min(k + 1)).find_map(|align| {
+                let d = diff(align)?;
+                let raw = find_word_in(&self.words[0], d).map(|i| (align, Named::Listed(i, false)));
+                raw.or_else(|| {
+                    let i = find_word_in(&self.words[1], d.wrapping_add(shift))?;
+                    Some((align, Named::Listed(i, true)))
+                })
             })
         })
     }
@@ -375,8 +505,10 @@ impl Approx {
         {
             self.pending = None;
             let d = word_diff(base, src + s, &new[s..s + WORD]);
+            let shift = diagonal_shift(src, at);
             self.push_word(0, d);
-            self.push_word(1, d.wrapping_add(diagonal_shift(src, at)));
+            self.push_word(1, d.wrapping_add(shift));
+            self.learn_maps(base, src + s, d, shift);
         }
     }
 
@@ -395,17 +527,10 @@ impl Approx {
         at: usize,
         new: &[u8],
         k: usize,
-        (align, index, relative): (usize, usize, bool),
+        (align, named): (usize, Named),
     ) -> bool {
-        let last = usize::from(self.last_hit);
-        let hit = fine_price(self.word_hit[last], true)
-            + tree_price(&self.word_align, align, 2)
-            + fine_price(
-                self.word_relative[self.relative_context(base, src + k - align)],
-                relative,
-            )
-            + tree_price(&self.word_index[usize::from(relative)], index, WORD_BITS);
-        let mut bytes = fine_price(self.word_hit[last], false);
+        let hit = self.word_price(base, (src, at), k, Some((align, named)));
+        let mut bytes = self.word_price(base, (src, at), k, None);
         let saved = (
             self.changes,
             self.prev_changed,
@@ -436,6 +561,43 @@ impl Approx {
         hit < bytes
     }
 
+    /// The price of saying, for the field at copy offset `k`, that it names no word or which.
+    fn word_price(
+        &self,
+        base: &[u8],
+        (src, at): (usize, usize),
+        k: usize,
+        hit: Option<(usize, Named)>,
+    ) -> u32 {
+        let last = usize::from(self.last_hit);
+        let Some((align, named)) = hit else {
+            return fine_price(self.word_hit[last], false);
+        };
+        let s = k - align;
+        let mapped = self.mapped(base, src + s, diagonal_shift(src, at));
+        let mut price =
+            fine_price(self.word_hit[last], true) + tree_price(&self.word_align, align, 2);
+        if mapped.iter().any(Option::is_some) {
+            price += fine_price(
+                self.word_mapped[self.mapped_context(mapped)],
+                matches!(named, Named::Mapped(_)),
+            );
+        }
+        price
+            + match named {
+                Named::Mapped(absolute) if mapped.iter().all(Option::is_some) => {
+                    fine_price(self.word_which[usize::from(self.last_relative)], absolute)
+                }
+                Named::Mapped(_) => 0,
+                Named::Listed(index, relative) => {
+                    fine_price(
+                        self.word_relative[self.relative_context(base, src + s)],
+                        relative,
+                    ) + tree_price(&self.word_index[usize::from(relative)], index, WORD_BITS)
+                }
+            }
+    }
+
     fn push_word(&mut self, kind: usize, value: u32) {
         let words = &mut self.words[kind];
         let i = find_word_in(words, value).unwrap_or(WORDS - 1);
@@ -461,6 +623,7 @@ impl Approx {
             return self.decode_clusters(dec, base, src, out, at);
         }
         self.pending = None;
+        self.size_maps(base);
         let len = out.len() - at;
         let mut k = 0;
         while k < len {
@@ -486,21 +649,13 @@ impl Approx {
                     if hit {
                         let align = decode_tree(dec, &mut self.word_align, 2);
                         let start = k.checked_sub(align).ok_or(Error::Corrupt)?;
-                        let context = self.relative_context(base, src + start);
-                        let relative = dec.fine_bit(&mut self.word_relative[context]);
-                        self.last_relative = relative;
-                        let kind = usize::from(relative);
-                        let index = decode_tree(dec, &mut self.word_index[kind], WORD_BITS);
                         let end = start + WORD;
                         if end > len {
                             return Err(Error::Corrupt);
                         }
-                        let d = if relative {
-                            self.words[kind][index].wrapping_sub(diagonal_shift(src, at))
-                        } else {
-                            self.words[kind][index]
-                        };
-                        self.words[kind][..=index].rotate_right(1);
+                        let shift = diagonal_shift(src, at);
+                        let d = self.decode_word(dec, base, src + start, shift);
+                        self.learn_maps(base, src + start, d, shift);
                         let word = read_word(base, src + start).wrapping_add(d).to_le_bytes();
                         let copy = &mut out[at + start..at + end];
                         if copy[..align] != word[..align] || copy[align] == word[align] {
@@ -535,6 +690,35 @@ impl Approx {
         }
         self.learn_word(base, src, at, &out[at..], len);
         Ok(())
+    }
+
+    /// Decodes which word difference a field names, for the base word at `q`.
+    fn decode_word(&mut self, dec: &mut Decoder<'_>, base: &[u8], q: usize, shift: u32) -> u32 {
+        let mapped = self.mapped(base, q, shift);
+        if mapped.iter().any(Option::is_some)
+            && dec.fine_bit(&mut self.word_mapped[self.mapped_context(mapped)])
+        {
+            self.last_mapped = true;
+            let absolute = if mapped.iter().all(Option::is_some) {
+                dec.fine_bit(&mut self.word_which[usize::from(self.last_relative)])
+            } else {
+                mapped[1].is_some()
+            };
+            return mapped[usize::from(absolute)].unwrap_or_default();
+        }
+        self.last_mapped = false;
+        let context = self.relative_context(base, q);
+        let relative = dec.fine_bit(&mut self.word_relative[context]);
+        self.last_relative = relative;
+        let kind = usize::from(relative);
+        let index = decode_tree(dec, &mut self.word_index[kind], WORD_BITS);
+        let d = if relative {
+            self.words[kind][index].wrapping_sub(shift)
+        } else {
+            self.words[kind][index]
+        };
+        self.words[kind][..=index].rotate_right(1);
+        d
     }
 
     /// [`Approx::context`] at copy offset `k` for the stretch of unchanged bytes that
@@ -604,9 +788,10 @@ impl Approx {
                 if self.ahead {
                     let after = base.get(from + lead + 1..).unwrap_or_default();
                     let after = after.iter().copied().chain(std::iter::repeat(0));
-                    let contexts = before.iter().zip(after).map(|(&b, a)| {
-                        usize::from((b & 0xf0) | (a >> 4)) * 2 * PERIODS
-                    });
+                    let contexts = before
+                        .iter()
+                        .zip(after)
+                        .map(|(&b, a)| usize::from((b & 0xf0) | (a >> 4)) * 2 * PERIODS);
                     enc.fine_zeros(&mut self.changed, contexts);
                 } else {
                     let contexts = before.iter().map(|&b| usize::from(b) * 2 * PERIODS);
@@ -789,6 +974,10 @@ impl Approx {
     }
 }
 
+fn absolute_slot(page: u32) -> usize {
+    (page.wrapping_mul(0x9E37_79B1) >> (32 - ABS_BITS)) as usize
+}
+
 /// Byte frequencies over up to 64 spread 1 KiB chunks of `data`.
 fn sample_byte_counts(data: &[u8]) -> [u32; 256] {
     let mut counts = [0u32; 256];
@@ -849,18 +1038,6 @@ fn read_word(base: &[u8], q: usize) -> u32 {
 /// The difference between the new word and the base word at `q`, as 32-bit integers.
 fn word_diff(base: &[u8], q: usize, new: &[u8]) -> u32 {
     u32::from_le_bytes(new.try_into().unwrap_or_default()).wrapping_sub(read_word(base, q))
-}
-
-#[cfg(feature = "research")]
-fn tree_cost(tree: &[FineProb], value: usize, bits: u32) -> f64 {
-    let mut node = 1;
-    let mut cost = 0.0;
-    for i in (0..bits).rev() {
-        let bit = (value >> i) & 1;
-        cost += crate::rc::fine_cost(tree[node], bit != 0);
-        node = (node << 1) | bit;
-    }
-    cost
 }
 
 fn tree_price(tree: &[FineProb], value: usize, bits: u32) -> u32 {
