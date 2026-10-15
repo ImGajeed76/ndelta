@@ -2431,7 +2431,9 @@ impl<'a> Shared<'a> {
             // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
             cfg.long_target = false;
         }
-        cfg.scan = cfg.scan && !looks_textual(new);
+        // In binary data, text-like segments (string tables, scripts) are scanned too: the
+        // text parse took twice as long, for 1% less.
+        cfg.scan = cfg.scan && (self.binary || !looks_textual(new));
         cfg
     }
 
@@ -2574,9 +2576,6 @@ impl<'a> Shared<'a> {
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         if cfg.scan {
             return scan_coding(base, new, ops, cursor);
-        }
-        if self.binary {
-            return text_in_binary_coding(base, new, ops, cursor);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
@@ -3299,24 +3298,6 @@ fn plain_flags_fit(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> boo
     bits(&plain) < bits(&ahead)
 }
 
-/// The coding of a segment that looks like text in binary data at the fastest level (string
-/// tables, embedded scripts): the fast layout, or [`scan_coding`]'s approximate copies where
-/// smaller, which suit machine code with strings in it.
-fn text_in_binary_coding(
-    base: &[u8],
-    new: &[u8],
-    ops: &[(Option<Src>, usize)],
-    cursor: usize,
-) -> (Vec<u8>, Layout) {
-    let fast = crate::fast::encode(new, ops, cursor);
-    if let Some((first, _)) = machine_ops(base, new, ops, cursor) {
-        let coded = crate::fast::encode_approx(base, new, &canonical_ops(&first, cursor), cursor);
-        if coded.len() < fast.len() {
-            return (coded, Layout::Fast);
-        }
-    }
-    (fast, Layout::Fast)
-}
 
 /// Chaining along diagonals must leave fewer than this percentage of the operations for
 /// [`scan_coding`] to take approximate copies.
