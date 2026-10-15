@@ -453,6 +453,37 @@ fn large_inputs_use_parallel_segments() {
     }
 }
 
+/// Text with a window of changed binary data, parsed in windows on two threads: the
+/// binary window's copies follow its diagonal approximately (level 1) or are approximate
+/// runs (level 3), and the stream joined from all windows, much smaller than segments since
+/// later windows repeat the first, must code them as approximate copies too.
+#[test]
+fn joined_windows_keep_approximate_copies() {
+    let mut rng = Rng(0x0901_2210);
+    let window = 2 << 20;
+    let first = text(&mut rng, window);
+    let binary = bytes(&mut rng, window);
+    let mut changed = binary.clone();
+    let mut at = rng.below(24);
+    while at < window {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            changed[at] ^= 1 + (rng.next() % 255) as u8;
+        }
+        at += 12 + rng.below(24);
+    }
+    let base = [text(&mut rng, window), binary].concat();
+    let new = [&first[..], &first, &changed, &first].concat();
+    for level in 1..=3 {
+        let options = ndelta::Options::level(level).threads(2);
+        let delta = ndelta::encode_with(&base, &new, options);
+        assert!(
+            ndelta::decode(&base, &delta).unwrap() == new,
+            "level {level}"
+        );
+    }
+}
+
 #[test]
 fn streaming_matches_in_memory_decoding() {
     let mut rng = Rng(777);

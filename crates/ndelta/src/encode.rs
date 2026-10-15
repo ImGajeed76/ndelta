@@ -657,6 +657,9 @@ pub(crate) struct Config {
     approximate_runs: usize,
     /// Set on a parse that took approximate copies: it can only be coded as such.
     approx_parse: bool,
+    /// Set on a scan parse that followed a diagonal approximately (`follow`): only the fast
+    /// layout's approximate variant ([`scan_coding`]) codes its copies.
+    approx_copies: bool,
     /// Copy candidates of this length end the optimal parser's block a few nodes later,
     /// with the one of them that reaches furthest for its source (0: never; see
     /// `GOOD_MAX_LEN`).
@@ -828,6 +831,7 @@ impl Config {
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
+                approx_copies: false,
                 text_touch: false,
                 good: 0,
             },
@@ -890,6 +894,7 @@ impl Config {
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
+                approx_copies: false,
                 text_touch: false,
                 good: 0,
             },
@@ -1199,6 +1204,8 @@ struct Parser<'a> {
     approx_min: usize,
     /// Whether the parse took an approximate copy.
     inexact: bool,
+    /// Whether the scan parse extended a copy approximately along its diagonal.
+    followed: bool,
     /// Diagonal and position before which no approximate run starts on it.
     approx_checked: (usize, usize),
     /// Copies this long end the block `GOOD_AHEAD` nodes after the first is found (0: only
@@ -2341,7 +2348,10 @@ impl Parser<'_> {
         if self.cfg.follow > 0
             && let Src::Base(offset) = src
         {
-            len += self.approximate_extension(offset + len, from + len);
+            let more = self.approximate_extension(offset + len, from + len);
+            let (q, i) = (offset + len, from + len);
+            self.followed |= self.base[q..q + more] != self.new[i..i + more];
+            len += more;
         }
         let src = self.st.canonical(src);
         self.st.apply(src, len);
@@ -2777,6 +2787,7 @@ impl<'a> Shared<'a> {
                 .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()))),
             approx_min: 0,
             inexact: false,
+            followed: false,
             approx_checked: (usize::MAX, 0),
             good: if self.new_len <= GOOD_MAX_LEN && self.looks_textual(new) {
                 cfg.good
@@ -2874,6 +2885,7 @@ impl<'a> Shared<'a> {
         }
         parser.run();
         cfg.approx_parse = parser.inexact;
+        cfg.approx_copies = parser.followed;
         #[cfg(feature = "research")]
         if std::env::var_os("NDTRAIN").is_some() {
             let mut probs = Vec::new();
@@ -2917,6 +2929,10 @@ impl<'a> Shared<'a> {
             .zip(cursors)
             .flat_map(|((ops, _, _), &cursor)| absolute_ops(ops, cursor))
             .collect();
+        // Approximate copies in any window can only be coded as such.
+        let mut joined_cfg = self.config_for(new);
+        joined_cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
+        joined_cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
         let parsed: Vec<_> = parsed
             .into_iter()
             .map(|p| std::sync::Mutex::new(Some(p)))
@@ -2925,7 +2941,7 @@ impl<'a> Shared<'a> {
         let mut codings = crate::parallel(starts.len() + 1, threads, |k| {
             if k == 0 {
                 let ops = canonical_ops(&absolute, 0);
-                return self.code_ops(new, &ops, 0, self.config_for(new), None, false);
+                return self.code_ops(new, &ops, 0, joined_cfg, None, false);
             }
             let taken = parsed[k - 1]
                 .lock()
@@ -2989,6 +3005,7 @@ impl<'a> Shared<'a> {
                 .collect();
             let mut cfg = self.config_for(window(k, g));
             cfg.approx_parse = range.clone().any(|j| parsed[j].1.approx_parse);
+            cfg.approx_copies = range.clone().any(|j| parsed[j].1.approx_copies);
             let cursor = cursors[range.start];
             let ops = canonical_ops(&absolute, cursor);
             self.code_ops(window(k, g), &ops, cursor, cfg, None, true)
@@ -3088,7 +3105,7 @@ impl<'a> Shared<'a> {
                     });
             return (merged.unwrap_or(plain), Layout::Separated);
         }
-        if cfg.scan {
+        if cfg.scan || cfg.approx_copies {
             return scan_coding(base, new, ops, cursor);
         }
         if cfg.fast {
