@@ -13,7 +13,9 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **zstd `--patch-from`**: Yann Collet, Nick Terrell, Bimal Kumar Dhakal (Meta). Reference
   prefix plus long-distance matching; the main baseline.
 - **Bit-optimal LZ77**: P. Ferragina, I. Nitto, R. Venturini (SODA 2009).
-- **Zucchini/Courgette** (Google Chrome): reference and label correction for executables.
+- **Zucchini/Courgette** (Google Chrome): reference and label correction for executables; the
+  target-shift lists and the page maps of reference targets are reference deltas without
+  disassembly, and the ARM64 and PE work followed Zucchini's choice of reference types.
 - **Asymmetric numeral systems (rANS)**: Jarek Duda. Interleaved rANS as popularized by
   Fabian Giesen (ryg_rans). Used for the separated literal stream.
 - **divsufsort**: Yuta Mori (suffix array construction); Rust port by Amos Wenger.
@@ -23,7 +25,8 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **Repeat offsets**: LZMA rep0–rep3 and zstd repcodes. The diagonal rep here is the delta
   analogue of zstd's offset repeat.
 - **Skip acceleration over incompressible data**: LZ4 (Yann Collet).
-- **BCJ x86 filter** (tried; negative here): xz/LZMA SDK (Igor Pavlov, Lasse Collin).
+- **BCJ filters** (xz/LZMA SDK, Igor Pavlov and Lasse Collin): the ARM64 filter layer (`0x44`,
+  BL and ADRP made absolute) follows xz's ARM64 BCJ; the x86 BCJ was tried and was negative here.
 - **deltabench** corpus and harness: Oliver Seifert.
 - **tANS / FSE**: Jarek Duda (ANS); Yann Collet (FSE, the table construction and the
   backward bitstream used by the fast layout).
@@ -32,3 +35,12 @@ Ideas this work builds on, and who they come from. Details and links are in
   ndelta's fast layout follows that structure with its own source alphabet and contexts.
 - **Training corpora**: tokio, rust-analyzer, mdn/content, React, pandas, Rails and
   PostgreSQL histories (their respective authors and licences).
+- **preflate**: Dirk Steinke (original C++ preflate); Microsoft's Rust port `preflate-rs`
+  (Kristof Roomp), used by the container layer to recreate deflate streams bit-exactly. The
+  idea of delta-coding inside compressed containers also appears in precomp (Christian
+  Schneider) and in Google's archive-patcher for APKs.
+- **miniz_oxide** (Frommi, oyvindln and contributors): inflating the base's streams.
+- **memchr** (Andrew Gallant): signature search for the container scan.
+- **Windows exception tables (.pdata) as deltas of starts and lengths**: the idea of coding
+  tables of sorted addresses by differences is old (e.g. delta-coding of relocation tables in
+  Courgette and in executable packers); this is the helper's application to RUNTIME_FUNCTION.

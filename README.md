@@ -55,6 +55,18 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
 - Higher levels are never larger than lower ones from level 3 up: each also tries the level below.
 - Runs on other Linux x86-64 machines give byte-identical sizes.
 
+**Compressed archives and other machine code** (held-out pairs, all tools, Linux x86-64,
+8 cores, level 3; later than the table above):
+
+| group | ndelta -3 | best other tool |
+|---|---|---|
+| `.tgz`, `.tar.gz`, `.jar` (6 pairs, 5.4 MB new) | 234 KB | brotli -q11 -D, 3.46 MB (every other tool 3.46–3.54 MB) |
+| ARM64 Linux binaries (3 pairs) | 2.35 MB (level 5: 1.92 MB) | Zucchini + zstd -19, 2.95 MB |
+| Windows x86-64 executables (3 pairs) | 2.21 MB | measured on the tuning set only: Zucchini 12.06 MB vs ndelta 10.74 MB over 10 pairs |
+
+Archives decode more slowly than plain deltas: the changed entries are compressed again,
+byte for byte, at about the speed of `gzip -9`.
+
 `research/LOG.md` has every experiment, including the ones that failed; `research/tools/` has the
 scripts and the deltabench patch used for these numbers.
 
@@ -118,6 +130,20 @@ deltas, without parsing the machine code). Archives get a variant for records th
 same places, such as tar headers: each byte's change flag also knows which of the last four
 headers changed it.
 
+**Machine code beyond x86 ELF.** Bases that are ARM64 images (ELF or Mach-O) use ARM64
+instruction fields as references (BL/B, conditional branches, ADRP with the ADD or load that
+completes it), so the same target-page maps predict them; from level 4, the encoder also tries
+the code with branch targets made absolute (an xz-style BCJ filter), which lets moved functions
+match exactly. Windows x86-64 executables get their exception table (`.pdata`) rewritten as gaps
+and lengths, so functions that only moved read the same.
+
+**Compressed archives.** A small change inside a `.tar.gz`, `.jar`, `.apk` or `.docx` changes
+the compressed bytes from that point on. Both sides inflate the gzip members and zip entries of
+the base; changed entries of the new file are delta-coded as plain text, plus the corrections
+that [preflate](https://github.com/microsoft/preflate-rs) needs to compress them again to exactly
+the original bytes. Entries the base holds verbatim stay as they are. Streams preflate cannot
+model are left compressed.
+
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
 region, so a delta never grows past the input by more than a few bytes.
@@ -132,6 +158,10 @@ holds the size difference and the mode:
 - **splice**, which is prefix length, removed length and inserted bytes;
 - **insert-or-remove**.
 
+Two optional layers wrap an ordinary delta: `0x43` for compressed archives (which streams of the
+new file were expanded, and their corrections) and `0x44` for executable filters (ARM64
+branches, PE exception tables).
+
 The range-coded body has no further framing and is trimmed to the bytes it needs. The format
 is not yet frozen.
 
@@ -143,9 +173,13 @@ lint-clean under `clippy::pedantic`. Decoding validates every operation against 
 the output size. Randomized roundtrip tests, corruption tests (bit flips, truncation, random
 garbage) and a synthetic recompiled-binary stress test run with `cargo test` and the examples,
 and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes and for roundtrips at every
-level; the decoder returns an error rather than panicking.
+level; the decoder returns an error rather than panicking. preflate asserts on some malformed
+corrections; the archive layer catches those panics and reports a corrupt delta (this needs the
+default `panic = "unwind"`).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+MIT. See [LICENSE](LICENSE). Dependencies: `divsufsort` (MIT), and with the default
+`containers` feature `preflate-rs` (Apache-2.0), `miniz_oxide` and `memchr` (MIT). The compiled
+library is about 1.3 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).
