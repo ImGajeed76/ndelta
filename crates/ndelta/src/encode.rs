@@ -1116,7 +1116,8 @@ fn offer_row(
 struct Parser<'a> {
     base: &'a [u8],
     new: &'a [u8],
-    model: Model,
+    /// Boxed: the parser is moved around, and the model is most of its size.
+    model: Box<Model>,
     st: State,
     enc: Encoder,
     base_index: &'a BaseIndex,
@@ -1908,7 +1909,10 @@ impl Parser<'_> {
                         "bad copy at {i}: {src:?} len {len} reps {:?}",
                         self.st.reps
                     );
-                    let edge = if matches!(src, Src::Target(_)) {
+                    // Nothing after the last copy looks into the target indexes.
+                    let edge = if i + len == self.new.len() {
+                        0
+                    } else if matches!(src, Src::Target(_)) {
                         self.cfg.target_edge
                     } else {
                         self.cfg.base_copy_edge
@@ -2681,7 +2685,7 @@ impl<'a> Shared<'a> {
     fn parser<'s>(&'s self, new: &'s [u8], start: usize, cursor: usize, cfg: Config) -> Parser<'s> {
         let base = self.base;
         let target_span = self.target_span(cfg, new.len());
-        let mut model = Model::new();
+        let mut model = Box::new(Model::new());
         let models = self.parse_models(cfg, new);
         let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
         model.set_up(models);
@@ -2764,6 +2768,11 @@ impl<'a> Shared<'a> {
         self.abandon
             .as_ref()
             .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`looks_textual`] for `new` if known already.
+    fn known_textual(&self, new: &[u8]) -> Option<bool> {
+        self.textual.filter(|_| new.len() == self.new_len)
     }
 
     /// [`looks_textual`] for `new`, a segment of the new data, known already if it is all
@@ -2929,7 +2938,7 @@ impl<'a> Shared<'a> {
                     ops,
                     cursor,
                     best,
-                    (quick, cfg.approx_search),
+                    (quick, cfg.approx_search, self.known_textual(new)),
                     models,
                 )
             } else {
@@ -3348,12 +3357,18 @@ fn printable_share(data: &[u8]) -> usize {
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
     let (mut printable, mut other) = (0usize, 0usize);
     for chunk in chunks.step_by(step) {
-        // Counted without branches, which the compiler turns into vector compares.
+        // Counted without branches, which the compiler turns into vector compares, in byte
+        // lanes up to 255 at a time.
         let (mut text, mut zero) = (0u32, 0u32);
-        for &b in chunk {
-            let shown = b.wrapping_sub(0x20) < 0x5f;
-            text += u32::from(shown | (b == b'\t') | (b == b'\n') | (b == b'\r'));
-            zero += u32::from(b == 0);
+        for part in chunk.chunks(255) {
+            let (mut t, mut z) = (0u8, 0u8);
+            for &b in part {
+                let shown = b.wrapping_sub(0x20) < 0x5f;
+                t += u8::from(shown | (b == b'\t') | (b == b'\n') | (b == b'\r'));
+                z += u8::from(b == 0);
+            }
+            text += u32::from(t);
+            zero += u32::from(z);
         }
         printable += text as usize;
         other += chunk.len() - text as usize - zero as usize;
@@ -3379,13 +3394,14 @@ const TEXT_SHARE: usize = 70;
 const PURE_TEXT_SHARE: usize = 90;
 
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
+/// `textual` is [`looks_textual`] for `new` if known.
 fn approximate(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     best: (Vec<u8>, Layout),
-    (quick, search): (bool, bool),
+    (quick, search, textual): (bool, bool, Option<bool>),
     models: InlineModels,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
@@ -3396,8 +3412,7 @@ fn approximate(
     // plain modes on machine code. The first candidate is from the family that fits the data;
     // besides the look-ahead variant of it, only that family is tried. In text, a stretch is bridged only where nearly all of it matches:
     // half-matching text is an edit, not a moved field.
-    let share = printable_share(new);
-    let records_family = share >= TEXT_SHARE;
+    let records_family = textual.unwrap_or_else(|| looks_textual(new));
     let similar = if records_family {
         TEXT_MERGE_SIMILAR
     } else {
@@ -3456,7 +3471,7 @@ fn approximate(
     let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, models);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     if records_family
-        && share < PURE_TEXT_SHARE
+        && printable_share(new) < PURE_TEXT_SHARE
         && let Some(machine) = merge_diagonals(
             base,
             new,
