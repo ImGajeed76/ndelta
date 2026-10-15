@@ -14,6 +14,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 |---|---|
 | 1 (this document) | `0x42` (42) |
 | container layer, version 1 (below) | `0x43` (43) |
+| ARM64 filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
 
@@ -421,3 +422,31 @@ uses) from its corrections, and the compressed stream takes its place. The resul
 The encoder expands only the streams of the new data whose compressed bytes the base does not
 hold as one of its own streams, and only those preflate reproduces exactly; it keeps the plain
 delta if that is smaller.
+
+## ARM64 filter layer (`0x44`)
+
+ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
+moved functions match their old bytes. The encoder of the levels above the default tries it
+when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smaller.
+
+**Delta:** `0x44`, varint filter (1, the only one), then an ordinary delta (starting with
+`0x42`) of the filtered new data against the filtered base. Decoding: filter the base,
+decode the inner delta against it, and undo the filter on the result, which has the
+length the inner delta gives.
+
+**Filter**, for data that is an ARM64 image: its code ranges are the executable segments,
+each starting no earlier than the end of the headers:
+- ELF: program headers at `e_phoff` (u64 at 0x20), `e_phnum` (u16 at 0x38) entries of
+  `e_phentsize` (u16 at 0x36) bytes; segments of type 1 (`PT_LOAD`) with flag bit 0
+  (`PF_X`): file range `p_offset` (u64 at +8), length `p_filesz` (u64 at +32). The headers
+  end at `max(64, e_phoff + e_phnum * e_phentsize)`.
+- Mach-O: `ncmds` (u32 at 16) load commands of `sizeofcmds` (u32 at 20) bytes from offset
+  32 (at most 4096 commands, stopping at one shorter than 8 bytes); `LC_SEGMENT_64` (0x19)
+  commands with bit 2 of `initprot` (u32 at +60): file range `fileoff` (u64 at +40), length
+  `filesize` (u64 at +48). The headers end at `32 + sizeofcmds`.
+Ranges are clipped to the data; within each, every 4-byte little-endian word at a file
+offset `pc` that is a multiple of 4 (with the whole word in the range): a BL (`v >> 26 =
+0x25`) gets `imm26 + (pc >> 2)` (forward) or `imm26 - (pc >> 2)` (back), modulo `2^26`; an
+ADRP (`v & 0x9f000000 = 0x90000000`) gets its 21-bit page field (low 2 bits at 29..31,
+high 19 at 5..24) plus or minus `pc >> 12`, modulo `2^21`. Other bits are kept, so the
+headers and the code ranges read the same before and after.

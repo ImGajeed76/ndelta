@@ -290,9 +290,16 @@ fn arm64_branches_across_an_insertion() {
     const INSERTED: usize = 1024;
     const AT: usize = 20_000;
     let mut rng = Rng(83);
-    let mut header = vec![0u8; 64];
+    // An ELF header for AArch64 and one executable loadable segment over the whole file.
+    let mut header = vec![0u8; 128];
     header[..6].copy_from_slice(b"\x7fELF\x02\x01");
     header[18] = 183;
+    header[0x20] = 64;
+    header[0x36] = 56;
+    header[0x38] = 1;
+    header[64] = 1;
+    header[68] = 5;
+    header[96..104].copy_from_slice(&u64::MAX.to_le_bytes()[..8]);
     let other: Vec<u32> = (0..WORDS_N)
         .map(|_| {
             #[allow(clippy::cast_possible_truncation)]
@@ -339,6 +346,16 @@ fn arm64_branches_across_an_insertion() {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         assert!(delta.len() < 4 * INSERTED + 16_000, "level {level}: {}", delta.len());
+    }
+    for level in [3, 5] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        for _ in 0..500 {
+            let mut bad = delta.clone();
+            let i = rng.below(bad.len());
+            bad[i] ^= 1 << (rng.next() % 8);
+            let _ = ndelta::decode(&base, &bad);
+            let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        }
     }
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
     for _ in 0..1000 {

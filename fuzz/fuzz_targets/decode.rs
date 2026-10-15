@@ -42,6 +42,24 @@ fn arm64_base() -> &'static [u8] {
     })
 }
 
+/// [`arm64_base`] with a program header that makes all of it executable code, for the
+/// ARM64 filter (`0x44` deltas).
+fn arm64_exec_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut base = arm64_base().to_vec();
+        let mut header = vec![0u8; 64];
+        header[..8].copy_from_slice(&1u32.to_le_bytes().repeat(2));
+        header[4] = 5;
+        header[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        base.splice(64..64, header);
+        base[0x20] = 64;
+        base[0x36] = 56;
+        base[0x38] = 1;
+        base
+    })
+}
+
 // Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
 // that the container layer catches inside preflate are not ours: they turn into errors, so
 // the hook stays quiet and only panics that escape fail the run.
@@ -54,4 +72,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(&[], data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
 });

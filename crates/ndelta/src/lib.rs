@@ -15,6 +15,7 @@ mod encode;
 mod fast;
 mod fast_approx;
 mod fast_tables;
+mod filter;
 mod fse;
 #[cfg(feature = "research")]
 pub use approx::stats as approx_stats;
@@ -305,6 +306,9 @@ const DEFAULT_LEVEL: u8 = 3;
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
+        return decoded_len(base_len, filter::split(rest)?);
+    }
     #[cfg(feature = "containers")]
     if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
         return container::decoded_len(rest);
@@ -334,7 +338,18 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         && let Some(expanded) = container::encode(base, new, options)
         && expanded.len() < delta.len()
     {
-        return expanded;
+        delta = expanded;
+    }
+    // The levels above the default also try ARM64 code with branch targets made absolute.
+    if options.tuned().level > DEFAULT_LEVEL && filter::applies(base, new) {
+        let (base, new) = (filter::filtered(base), filter::filtered(new));
+        let inner = encode_at_least_as_small(&base, &new, options.tuned());
+        if inner.len() + 3 < delta.len() {
+            delta = vec![filter::FILTER_BYTE];
+            write_varint(&mut delta, filter::ARM64);
+            delta.push(VERSION_BYTE);
+            delta.extend_from_slice(&inner);
+        }
     }
     delta
 }
@@ -636,6 +651,15 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
+        let inner = filter::split(rest)?;
+        if inner.first() != Some(&VERSION_BYTE) {
+            return Err(Error::Corrupt);
+        }
+        let mut out = decode_with_limit(&filter::filtered(base), inner, limit)?;
+        filter::arm64(&mut out, false);
+        return Ok(out);
+    }
     #[cfg(feature = "containers")]
     if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
         return container::decode(base, rest, limit);
