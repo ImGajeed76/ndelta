@@ -1,0 +1,864 @@
+//! Approximate copies in the fast layout (its table set 3), for machine code at the fastest
+//! level: decoding needs no adaptive model, only table lookups and a few bit decisions per
+//! changed field.
+//!
+//! A base copy first says whether it is exact. Otherwise its changes are found as follows.
+//! Positions whose base byte before is *hot* (a byte after which, in this delta, at least one
+//! position in ten changes: call opcodes, `ModRM` bytes of addresses) and positions that
+//! repeat the distance between the last changes (fields at a fixed stride) are *candidates*.
+//! Walking a copy, the decoder finds the next candidate; one decision says whether a change
+//! lies in the stretch of other positions before it (then its place in the stretch follows,
+//! uniformly), another whether the candidate itself changed. Their probabilities are fixed
+//! for the delta and depend on the hot byte, the stride and on whether the position holds a
+//! relative reference into a page whose shift is known and differs from the copy's own. Only
+//! candidates, about one position in sixteen, cost a decision; finding them is a scan.
+//!
+//! A changed field is coded with fitted tables: most are 32-bit references whose new value is
+//! predicted. A relative reference (a call) changes by its target's shift minus its own, and
+//! targets in one page of the base usually moved together, so the last shift learned for the
+//! target's page predicts it; an absolute pointer changes by what the last pointer into the
+//! same page changed by. Otherwise a field names a recent difference (as in `approx.rs`) or
+//! codes its bytes. These predictions after Zucchini's reference tables, without parsing code.
+
+use crate::Error;
+
+/// Base pages whose references move together.
+const PAGE_BITS: u32 = 12;
+/// Recent differences per list.
+const WORD_BITS: u32 = 7;
+const WORDS: usize = 1 << WORD_BITS;
+const WORD: usize = 4;
+/// Slots of the encoder's filter of list entries.
+const FILTER: usize = 4096;
+
+#[inline]
+fn filter_slot(value: u32) -> usize {
+    (value.wrapping_mul(0x9E37_79B1) >> 20) as usize
+}
+/// A byte is hot if at least one in `HOT_SHARE` positions after it starts a changed field;
+/// `SPARSE_HOT_SHARE` where fields are sparse (fewer than one per `SPARSE` copied bytes).
+const HOT_SHARE: u32 = 5;
+const SPARSE_HOT_SHARE: u32 = 10;
+const SPARSE: u64 = 64;
+/// Where fields are sparse, further hot bytes while there is at most one candidate per
+/// `CHECK_SHARE` copied bytes.
+const CHECK_SHARE: u64 = 16;
+/// Stride repeats where fields are dense.
+const DENSE_REPEATS: usize = 2;
+/// Distances between the last changed fields that the next field may repeat.
+pub(crate) const REPEATS: usize = 4;
+/// The longest stretch between candidates.
+const MAX_STRETCH: usize = 256;
+/// Slots of the hash table of absolute pointer targets.
+const ABS_BITS: u32 = 12;
+
+/// Decision contexts of the range-coded stream: exact copies, a change in the stretch before a
+/// candidate (by the stretch's length class), the same at a copy's end, then per candidate.
+const EXACT: usize = 0;
+const STRETCH: usize = 2;
+const END: usize = STRETCH + LENGTH_CLASSES;
+const HERE: usize = END + LENGTH_CLASSES;
+const LENGTH_CLASSES: usize = 16;
+/// Candidate contexts per hot byte (and one more for the other candidates): the stride's two
+/// bits and whether a reference predicts a change.
+const HERE_STATES: usize = (REPEATS + 1) * 2;
+
+/// Field symbols: 0 bytes follow, `1 + 2 * align + list` a recent difference,
+/// `9 + 2 * align + map` a predicted one (map 0 relative, 1 absolute).
+pub(crate) const FIELD_SYMBOLS: usize = 17;
+const PREDICTED: usize = 9;
+/// Field contexts: a change in a stretch, at a candidate, at a candidate with a prediction.
+pub(crate) const FIELD_CONTEXTS: usize = 3;
+pub(crate) const INDEX_CONTEXTS: usize = 2;
+/// Difference contexts: a field's first byte, then by the previous difference (1, 255, other)
+/// and its carry.
+pub(crate) const DIFF_CONTEXTS: usize = 7;
+
+/// What the scan and the reference maps know, the same for encoder and decoder.
+pub(crate) struct Model {
+    hot: [bool; 256],
+    /// Context index of each byte: its rank among the hot bytes, the number of hot bytes for
+    /// the others.
+    hot_index: [u16; 256],
+    hot_count: usize,
+    used_repeats: usize,
+    /// A base position and whether each of the 64 bytes from it is hot.
+    hot_window: std::cell::Cell<(usize, u64)>,
+    /// Recent differences and recent target shifts, as rings with their newest entries.
+    words: [[u32; WORDS]; 2],
+    heads: [usize; 2],
+    /// Per list, how many entries hash to each slot (encoder only).
+    filter: Option<Box<[[u8; FILTER]; 2]>>,
+    /// Per base page, the shift of the targets of relative references into it (plus one; 0:
+    /// none).
+    relative: Vec<u64>,
+    /// Absolute pointer targets: (page + 1, difference); a page 0 entry is empty.
+    absolute: Vec<(u32, u32)>,
+    /// Output positions where the last three changed fields started, newest first.
+    changes: [usize; REPEATS + 1],
+    last_exact: bool,
+}
+
+#[inline]
+fn word_at(data: &[u8], at: usize) -> u32 {
+    data.get(at..at + WORD)
+        .and_then(|w| w.first_chunk::<WORD>())
+        .map_or(0, |w| u32::from_le_bytes(*w))
+}
+
+#[inline]
+fn length_class(n: usize) -> usize {
+    (n.max(1).ilog2() as usize).min(LENGTH_CLASSES - 1)
+}
+
+/// Output position minus base position along a copy, as a 32-bit integer.
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+fn diagonal_shift(src: usize, at: usize) -> u32 {
+    at.wrapping_sub(src) as u32
+}
+
+/// Difference context of a byte after a changed one: the previous difference and its carry.
+#[inline]
+fn next_context(prev: u8, before: u8) -> usize {
+    let carry = u16::from(before) + u16::from(prev) > 255;
+    let class = match prev {
+        1 => 0,
+        0xff => 1,
+        _ => 2,
+    };
+    1 + class * 2 + usize::from(carry)
+}
+
+impl Model {
+    pub(crate) fn new(base_len: usize, hot: [bool; 256], repeats: usize) -> Self {
+        let mut hot_index = [0u16; 256];
+        let mut n = 0;
+        for (b, &h) in hot.iter().enumerate() {
+            if h {
+                hot_index[b] = n;
+                n += 1;
+            }
+        }
+        for (b, &h) in hot.iter().enumerate() {
+            if !h {
+                hot_index[b] = n;
+            }
+        }
+        Self {
+            hot,
+            hot_index,
+            hot_count: usize::from(n),
+            used_repeats: repeats,
+            hot_window: std::cell::Cell::new((usize::MAX / 2, 0)),
+            words: [[0; WORDS]; 2],
+            heads: [0; 2],
+            filter: None,
+            relative: vec![0; (base_len >> PAGE_BITS) + 1],
+            absolute: vec![(0, 0); 1 << ABS_BITS],
+            changes: [0; REPEATS + 1],
+            last_exact: false,
+        }
+    }
+
+    /// Decision contexts in use: those of the hot bytes and of the other candidates.
+    pub(crate) fn decisions(&self) -> usize {
+        HERE + (self.hot_count + 1) * HERE_STATES
+    }
+
+    /// The next candidate at or after copy offset `from` of the copy of `base[src..src +
+    /// len]` to output position `at`, or `len`.
+    #[inline]
+    fn next_candidate(
+        &self,
+        base: &[u8],
+        src: usize,
+        from: usize,
+        len: usize,
+        repeats: [usize; REPEATS],
+    ) -> usize {
+        // Every `MAX_STRETCH`th position is a candidate too: stretches stay short to scan and
+        // to place a change in.
+        let mut next = (from + MAX_STRETCH).min(len);
+        for k in repeats {
+            if k >= from && k < next {
+                next = k;
+            }
+        }
+        // Position `k` is hot if `base[src + k - 1]` is.
+        let first = (src + from).max(1) - 1;
+        let last = (src + next).saturating_sub(1);
+        if self.hot_count > 0
+            && let Some(at) = self.next_hot(base, first, last)
+        {
+            return at + 1 - src;
+        }
+        next
+    }
+
+    /// The first base position from `first` on, below `last`, of a hot byte. A mask of the
+    /// hot bytes among 64 base positions is kept: consecutive searches mostly stay in it.
+    #[inline]
+    fn next_hot(&self, base: &[u8], first: usize, last: usize) -> Option<usize> {
+        let mut p = first;
+        while p < last {
+            let (start, mut mask) = self.hot_window.get();
+            if p < start || p >= start + 64 {
+                mask = 0;
+                let end = (p + 64).min(base.len());
+                for (j, &b) in base[p..end].iter().enumerate() {
+                    mask |= u64::from(self.hot[usize::from(b)]) << j;
+                }
+                self.hot_window.set((p, mask));
+                let found = p + mask.trailing_zeros() as usize;
+                if mask != 0 {
+                    return (found < last).then_some(found);
+                }
+                p += 64;
+                continue;
+            }
+            let m = mask >> (p - start);
+            if m != 0 {
+                let found = p + m.trailing_zeros() as usize;
+                return (found < last).then_some(found);
+            }
+            p = start + 64;
+        }
+        None
+    }
+
+    /// The shift a relative reference at base position `q` predicts for its target, if known.
+    #[inline]
+    fn relative_shift(&self, base: &[u8], q: usize) -> Option<u32> {
+        if q + WORD > base.len() {
+            return None;
+        }
+        self.relative_shift_of(base.len(), q, word_at(base, q))
+    }
+
+    /// [`Model::relative_shift`] of the word `v` read at `q` from a base of `base_len` bytes.
+    #[inline]
+    fn relative_shift_of(&self, base_len: usize, q: usize, v: u32) -> Option<u32> {
+        #[allow(clippy::cast_possible_wrap)]
+        let target = (q + WORD).checked_add_signed(v as i32 as isize)?;
+        if target >= base_len {
+            return None;
+        }
+        let entry = self.relative[target >> PAGE_BITS];
+        #[allow(clippy::cast_possible_truncation)]
+        (entry != 0).then(|| (entry - 1) as u32)
+    }
+
+    #[inline]
+    fn absolute_slot(page: u32) -> usize {
+        (page.wrapping_mul(0x9E37_79B1) >> (32 - ABS_BITS)) as usize
+    }
+
+    #[inline]
+    fn absolute_diff(&self, base: &[u8], q: usize) -> Option<u32> {
+        if q + WORD > base.len() {
+            return None;
+        }
+        let page = (word_at(base, q) >> PAGE_BITS) + 1;
+        let (tag, diff) = self.absolute[Self::absolute_slot(page)];
+        (tag == page).then_some(diff)
+    }
+
+    /// Learns from the word at base position `q` that changed by `d` on a copy with `shift`.
+    fn learn(&mut self, base: &[u8], q: usize, d: u32, shift: u32) {
+        if q + WORD > base.len() {
+            return;
+        }
+        self.learn_word(base.len(), q, word_at(base, q), d, shift);
+    }
+
+    /// [`Model::learn`] with the base word `v` at `q` known.
+    #[inline]
+    fn learn_word(&mut self, base_len: usize, q: usize, v: u32, d: u32, shift: u32) {
+        #[allow(clippy::cast_possible_wrap)]
+        if let Some(target) = (q + WORD).checked_add_signed(v as i32 as isize)
+            && target < base_len
+        {
+            self.relative[target >> PAGE_BITS] = u64::from(d.wrapping_add(shift)) + 1;
+        }
+        let page = (v >> PAGE_BITS) + 1;
+        self.absolute[Self::absolute_slot(page)] = (page, d);
+    }
+
+    /// Makes `value` the most recent entry of list `list` (a ring: the oldest drops out).
+    #[inline]
+    fn push_word(&mut self, list: usize, value: u32) {
+        self.heads[list] = (self.heads[list] + 1) % WORDS;
+        let slot = &mut self.words[list][self.heads[list]];
+        if let Some(filter) = self.filter.as_mut() {
+            filter[list][filter_slot(*slot)] -= 1;
+            filter[list][filter_slot(value)] += 1;
+        }
+        *slot = value;
+    }
+
+    /// Lets [`Model::find_recent`] rule out most absent values at once (for encoding).
+    pub(crate) fn with_filter(mut self) -> Self {
+        let mut filter = Box::new([[0u8; FILTER]; 2]);
+        // Every list starts as `WORDS` zeros.
+        for f in filter.iter_mut().take(2) {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                f[filter_slot(0)] = WORDS as u8;
+            }
+        }
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Makes the entry `index` entries old the newest, the newer ones one older.
+    #[inline]
+    fn move_to_front(&mut self, list: usize, index: usize) {
+        let head = self.heads[list];
+        let words = &mut self.words[list];
+        let value = words[(head + WORDS - index) % WORDS];
+        for i in (1..=index).rev() {
+            words[(head + WORDS - i) % WORDS] = words[(head + WORDS + 1 - i) % WORDS];
+        }
+        words[head] = value;
+    }
+
+    /// The entry of list `list` that `index` entries came after it.
+    #[inline]
+    fn word(&self, list: usize, index: usize) -> u32 {
+        self.words[list][(self.heads[list] + WORDS - index % WORDS) % WORDS]
+    }
+
+    /// The index of the most recent entry `value` of list `list`, compared 16 at a time.
+    fn find_recent(&self, list: usize, value: u32) -> Option<usize> {
+        if self
+            .filter
+            .as_ref()
+            .is_some_and(|f| f[list][filter_slot(value)] == 0)
+        {
+            return None;
+        }
+        let mut mask = 0u128;
+        let (chunks, _) = self.words[list].as_chunks::<16>();
+        for (c, chunk) in chunks.iter().enumerate() {
+            let mut m = 0u32;
+            for (j, &w) in chunk.iter().enumerate() {
+                m |= u32::from(w == value) << j;
+            }
+            mask |= u128::from(m) << (16 * c);
+        }
+        // Entry `head - i` is bit `WORDS - 1 - i` after the rotation.
+        #[allow(clippy::cast_possible_truncation)]
+        let rotated = mask.rotate_left((WORDS - 1 - self.heads[list]) as u32);
+        (rotated != 0).then(|| rotated.leading_zeros() as usize)
+    }
+
+    /// The decision context of the candidate at copy offset `c`, and whether a reference
+    /// there predicts a change.
+    #[inline]
+    fn here_context(
+        &self,
+        base: &[u8],
+        src: usize,
+        c: usize,
+        len: usize,
+        (repeats, shift): ([usize; REPEATS], u32),
+    ) -> (usize, bool) {
+        let q = src + c;
+        let index = if q > 0 {
+            usize::from(self.hot_index[usize::from(base[q - 1])])
+        } else {
+            self.hot_count
+        };
+        let period = repeats.iter().position(|&r| r == c).map_or(0, |k| k + 1);
+        let predicted = c + WORD <= len && self.relative_shift(base, q).is_some_and(|s| s != shift);
+        (
+            HERE + index * HERE_STATES + period * 2 + usize::from(predicted),
+            predicted,
+        )
+    }
+
+    /// The copy offsets (of a copy to output position `at`) where the distance since the last
+    /// change repeats one of the last two distances between changes.
+    #[inline]
+    fn repeats(&self, at: usize) -> [usize; REPEATS] {
+        let c = self.changes;
+        let used = self.used_repeats;
+        std::array::from_fn(|k| {
+            if k < used {
+                (c[0] + c[k]).wrapping_sub(c[k + 1]).wrapping_sub(at)
+            } else {
+                usize::MAX
+            }
+        })
+    }
+
+    #[inline]
+    fn record(&mut self, p: usize) {
+        self.changes.copy_within(..REPEATS, 1);
+        self.changes[0] = p;
+    }
+}
+
+/// A decision of the range-coded stream.
+#[derive(Clone, Copy)]
+pub(crate) enum Decision {
+    Bit(u16, bool),
+    /// A value below the second.
+    Uniform(u32, u32),
+}
+
+/// What the encoder emits for the fse stream: (group offset from the field group, context,
+/// symbol).
+pub(crate) type Symbol = (usize, usize, usize);
+
+/// The hot bytes of approximate copies `copies` (base position, new bytes).
+/// The hot bytes and the number of stride repeats for approximate copies `copies` (base
+/// position, new bytes): where changes are sparse, more candidates cost little decoding time
+/// and save their placing in stretches; where they are dense, fewer keep decoding fast.
+pub(crate) fn candidates<'a>(
+    base: &[u8],
+    copies: impl Iterator<Item = (usize, &'a [u8])>,
+) -> ([bool; 256], usize) {
+    let mut seen = [[0u32; 256]; 2];
+    let mut changed = [0u32; 256];
+    for (src, new) in copies {
+        let source = &base[src..src + new.len()];
+        if source == new || src == 0 {
+            continue;
+        }
+        let before = &base[src - 1..src - 1 + new.len()];
+        // Every fourth position, in two tables (counted 4 times): enough to rank the bytes.
+        for (i, &b) in before.iter().step_by(4).enumerate() {
+            seen[i & 1][usize::from(b)] += 4;
+        }
+        // Only the first byte of a changed field counts: the rest are coded with the field.
+        let mut k = 0;
+        while k < new.len() {
+            k += crate::encode::match_len(&new[k..], &source[k..]);
+            if k < new.len() {
+                changed[usize::from(before[k])] += 1;
+                k += WORD;
+            }
+        }
+    }
+    let positions: u64 = seen.iter().flatten().map(|&n| u64::from(n)).sum();
+    let fields: u64 = changed.iter().map(|&c| u64::from(c)).sum();
+    let sparse = fields * SPARSE <= positions;
+    let share = if sparse { SPARSE_HOT_SHARE } else { HOT_SHARE };
+    let mut hot: [bool; 256] = std::array::from_fn(|b| {
+        let n = seen[0][b] + seen[1][b];
+        changed[b] > 0 && changed[b] * share >= n
+    });
+    if !sparse {
+        return (hot, DENSE_REPEATS);
+    }
+    // Further hot bytes where checking their positions costs less than placing their
+    // changes in stretches (8 bits), best first, while the checks stay few: at most one per
+    // `CHECK_SHARE` copied bytes.
+    let mut checks: u64 = (0..256)
+        .filter(|&b| hot[b])
+        .map(|b| u64::from(seen[0][b] + seen[1][b]))
+        .sum();
+    let mut gains: Vec<(f64, usize)> = (0..256)
+        .filter(|&b| !hot[b] && changed[b] > 0)
+        .map(|b| {
+            let (n, c) = (f64::from(seen[0][b] + seen[1][b]), f64::from(changed[b]));
+            let p = c / n;
+            let h = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
+            (c * 8.0 - n * h, b)
+        })
+        .filter(|&(gain, _)| gain > 0.0)
+        .collect();
+    gains.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, b) in gains {
+        let n = u64::from(seen[0][b] + seen[1][b]);
+        if (checks + n) * CHECK_SHARE > positions {
+            break;
+        }
+        checks += n;
+        hot[b] = true;
+    }
+    (hot, REPEATS)
+}
+
+impl Model {
+    /// Codes the copy of `base[src..]` that produced `new` at output position `at`.
+    pub(crate) fn encode(
+        &mut self,
+        base: &[u8],
+        src: usize,
+        new: &[u8],
+        at: usize,
+        decisions: &mut Vec<Decision>,
+        symbols: &mut Vec<Symbol>,
+    ) {
+        let len = new.len();
+        let source = &base[src..src + len];
+        let exact = source == new;
+        decisions.push(bit(EXACT + usize::from(self.last_exact), !exact));
+        self.last_exact = exact;
+        if exact {
+            return;
+        }
+        let shift = diagonal_shift(src, at);
+        let mut pending: Option<usize> = None;
+        let mut k = 0;
+        while k < len {
+            if let Some(s) = pending
+                && s + WORD <= k
+            {
+                pending = None;
+                self.learn_missed(base, src, new, s, shift);
+            }
+            let f = k + crate::encode::match_len(&new[k..], &source[k..]);
+            let repeats = self.repeats(at);
+            let mut from = k;
+            let field_context = loop {
+                let c = self.next_candidate(base, src, from, len, repeats);
+                let n = c - from;
+                if c == len {
+                    if n > 0 {
+                        decisions.push(bit(END + length_class(n), f < len));
+                        if f < len {
+                            push_uniform(decisions, f - from, n);
+                        }
+                    }
+                    break 0;
+                }
+                if f < c {
+                    decisions.push(bit(STRETCH + length_class(n), true));
+                    push_uniform(decisions, f - from, n);
+                    break 0;
+                }
+                if n > 0 {
+                    decisions.push(bit(STRETCH + length_class(n), false));
+                }
+                let (ctx, predicted) = self.here_context(base, src, c, len, (repeats, shift));
+                decisions.push(bit(ctx, c == f));
+                if c == f {
+                    break 1 + usize::from(predicted);
+                }
+                from = c + 1;
+            };
+            if f >= len {
+                break;
+            }
+            k = self.encode_field(base, src, at, new, f, field_context, symbols, &mut pending);
+        }
+        if let Some(s) = pending
+            && s + WORD <= len
+        {
+            self.learn_missed(base, src, new, s, shift);
+        }
+    }
+
+    /// Learns the word of a field coded bytewise at copy offset `s`, now that it is known.
+    fn learn_missed(&mut self, base: &[u8], src: usize, new: &[u8], s: usize, shift: u32) {
+        let d = word_at(new, s).wrapping_sub(word_at(base, src + s));
+        self.learn(base, src + s, d, shift);
+        self.push_word(0, d);
+        self.push_word(1, d.wrapping_add(shift));
+    }
+
+    /// Codes the field that starts with the changed byte at copy offset `f`; returns the copy
+    /// offset after what it covered.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_field(
+        &mut self,
+        base: &[u8],
+        src: usize,
+        at: usize,
+        new: &[u8],
+        f: usize,
+        context: usize,
+        symbols: &mut Vec<Symbol>,
+        pending: &mut Option<usize>,
+    ) -> usize {
+        let len = new.len();
+        let shift = diagonal_shift(src, at);
+        let found = self.find_word(base, src, new, f, shift);
+        if let Some((symbol, index)) = found {
+            let align = (symbol - 1) % 8 / 2;
+            let s = f - align;
+            symbols.push((0, context, symbol));
+            let d = word_at(new, s).wrapping_sub(word_at(base, src + s));
+            if symbol < PREDICTED {
+                let list = (symbol - 1) % 2;
+                symbols.push((1, list, index));
+                self.move_to_front(list, index);
+            }
+            self.learn(base, src + s, d, shift);
+            self.record(at + f);
+            return s + WORD;
+        }
+        symbols.push((0, context, 0));
+        let mut prev = new[f].wrapping_sub(base[src + f]);
+        symbols.push((2, 0, usize::from(prev)));
+        self.record(at + f);
+        let mut j = f + 1;
+        while j < len {
+            let d = new[j].wrapping_sub(base[src + j]);
+            symbols.push((2, next_context(prev, base[src + j - 1]), usize::from(d)));
+            if d == 0 {
+                break;
+            }
+            prev = d;
+            j += 1;
+        }
+        *pending = Some(f);
+        (j + 1).min(len)
+    }
+
+    /// The field symbol (and list index) of a predicted or recent word difference that turns
+    /// the base word at copy offset `f - align` into the new one, for a field starting at `f`.
+    fn find_word(
+        &self,
+        base: &[u8],
+        src: usize,
+        new: &[u8],
+        f: usize,
+        shift: u32,
+    ) -> Option<(usize, usize)> {
+        let aligns = || (0..WORD.min(f + 1)).filter(move |&a| f - a + WORD <= new.len());
+        let diff = |s: usize| word_at(new, s).wrapping_sub(word_at(base, src + s));
+        for align in aligns() {
+            let (s, d) = (f - align, diff(f - align));
+            if self.relative_shift(base, src + s) == Some(d.wrapping_add(shift)) {
+                return Some((PREDICTED + 2 * align, 0));
+            }
+            if self.absolute_diff(base, src + s) == Some(d) {
+                return Some((PREDICTED + 2 * align + 1, 0));
+            }
+        }
+        for align in aligns() {
+            let d = diff(f - align);
+            for (list, value) in [d, d.wrapping_add(shift)].into_iter().enumerate() {
+                if let Some(i) = self.find_recent(list, value) {
+                    return Some((1 + 2 * align + list, i));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A decision in context `ctx` (below 65536: the contexts number at most a few thousand).
+#[allow(clippy::cast_possible_truncation)]
+fn bit(ctx: usize, value: bool) -> Decision {
+    Decision::Bit(ctx as u16, value)
+}
+
+fn push_uniform(decisions: &mut Vec<Decision>, value: usize, n: usize) {
+    #[allow(clippy::cast_possible_truncation)]
+    decisions.push(Decision::Uniform(value as u32, n as u32));
+}
+
+/// Decodes field symbols from the fse stream: (group offset, context) -> symbol.
+pub(crate) trait Symbols {
+    fn symbol(&mut self, group: usize, ctx: usize) -> Result<usize, Error>;
+}
+
+impl Model {
+    /// Applies the differences to `out`, which holds the copied `base[src..]`, at output
+    /// position `at` (`out` is the copy alone).
+    pub(crate) fn decode(
+        &mut self,
+        base: &[u8],
+        src: usize,
+        out: &mut [u8],
+        at: usize,
+        (probs, rc): (&[u32], &mut crate::rc::Decoder<'_>),
+        fields: &mut impl Symbols,
+    ) -> Result<(), Error> {
+        let exact = !rc.static_bit(probs[EXACT + usize::from(self.last_exact)]);
+        self.last_exact = exact;
+        if exact {
+            return Ok(());
+        }
+        let len = out.len();
+        let shift = diagonal_shift(src, at);
+        let mut pending: Option<usize> = None;
+        let mut k = 0;
+        while k < len {
+            if let Some(s) = pending
+                && s + WORD <= k
+            {
+                pending = None;
+                self.learn_missed(base, src, out, s, shift);
+            }
+            let repeats = self.repeats(at);
+            let mut from = k;
+            let (f, context) = loop {
+                let c = self.next_candidate(base, src, from, len, repeats);
+                let n = c - from;
+                if c == len {
+                    if n == 0 || !rc.static_bit(probs[END + length_class(n)]) {
+                        self.finish_copy(base, src, out, pending, shift);
+                        return Ok(());
+                    }
+                    let u = rc.uniform(n as u64);
+                    #[allow(clippy::cast_possible_truncation)]
+                    break (from + u as usize, 0);
+                }
+                if n > 0 && rc.static_bit(probs[STRETCH + length_class(n)]) {
+                    let u = rc.uniform(n as u64);
+                    #[allow(clippy::cast_possible_truncation)]
+                    break (from + u as usize, 0);
+                }
+                let (ctx, predicted) = self.here_context(base, src, c, len, (repeats, shift));
+                if rc.static_bit(probs[ctx]) {
+                    break (c, 1 + usize::from(predicted));
+                }
+                from = c + 1;
+            };
+            k = self.decode_field(base, src, at, out, f, context, fields, &mut pending)?;
+        }
+        self.finish_copy(base, src, out, pending, shift);
+        Ok(())
+    }
+
+    /// Learns the last field coded bytewise, if its word is in the copy.
+    fn finish_copy(
+        &mut self,
+        base: &[u8],
+        src: usize,
+        out: &[u8],
+        pending: Option<usize>,
+        shift: u32,
+    ) {
+        if let Some(s) = pending
+            && s + WORD <= out.len()
+        {
+            self.learn_missed(base, src, out, s, shift);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    fn decode_field(
+        &mut self,
+        base: &[u8],
+        src: usize,
+        at: usize,
+        out: &mut [u8],
+        f: usize,
+        context: usize,
+        fields: &mut impl Symbols,
+        pending: &mut Option<usize>,
+    ) -> Result<usize, Error> {
+        let len = out.len();
+        let shift = diagonal_shift(src, at);
+        let symbol = fields.symbol(0, context)?;
+        if symbol >= FIELD_SYMBOLS {
+            return Err(Error::Corrupt);
+        }
+        if symbol > 0 {
+            let align = (symbol - 1) % 8 / 2;
+            let s = f.checked_sub(align).ok_or(Error::Corrupt)?;
+            if s + WORD > len {
+                return Err(Error::Corrupt);
+            }
+            let q = src + s;
+            let v = word_at(base, q);
+            let d = if symbol >= PREDICTED {
+                if (symbol - PREDICTED).is_multiple_of(2) {
+                    self.relative_shift_of(base.len(), q, v)
+                        .ok_or(Error::Corrupt)?
+                        .wrapping_sub(shift)
+                } else {
+                    self.absolute_diff(base, q).ok_or(Error::Corrupt)?
+                }
+            } else {
+                let list = (symbol - 1) % 2;
+                let index = fields.symbol(1, list)?;
+                if index >= WORDS {
+                    return Err(Error::Corrupt);
+                }
+                let value = self.word(list, index);
+                self.move_to_front(list, index);
+                if list == 1 {
+                    value.wrapping_sub(shift)
+                } else {
+                    value
+                }
+            };
+            let word = v.wrapping_add(d);
+            let place = &mut out[s..s + WORD];
+            let x = word_at(place, 0) ^ word;
+            // The bytes before `f` stay as they are, the one at `f` changes.
+            #[allow(clippy::cast_possible_truncation)]
+            let shift_bits = 8 * align as u32;
+            let first_change = x.trailing_zeros();
+            if first_change < shift_bits || first_change >= shift_bits + 8 {
+                return Err(Error::Corrupt);
+            }
+            place.copy_from_slice(&word.to_le_bytes());
+            self.record(at + f);
+            self.learn_word(base.len(), q, v, d, shift);
+            return Ok(s + WORD);
+        }
+        let first = fields.symbol(2, 0)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut prev = first as u8;
+        if prev == 0 || first > 255 {
+            return Err(Error::Corrupt);
+        }
+        out[f] = out[f].wrapping_add(prev);
+        self.record(at + f);
+        let mut j = f + 1;
+        while j < len {
+            let d = fields.symbol(2, next_context(prev, base[src + j - 1]))?;
+            if d > 255 {
+                return Err(Error::Corrupt);
+            }
+            if d == 0 {
+                break;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                prev = d as u8;
+            }
+            out[j] = out[j].wrapping_add(prev);
+            j += 1;
+        }
+        *pending = Some(f);
+        Ok((j + 1).min(len))
+    }
+}
+
+/// Probability (of a zero, in 16 bits) of each 9-bit decision code: a side bit (which outcome
+/// is rare) and the rare one's probability `2^(-q / 16)` for `q` below 256.
+pub(crate) fn code_probability(code: u32) -> u32 {
+    // 2^(-j / 16) in 16 bits.
+    const FRACTION: [u32; 16] = [
+        65536, 62757, 60097, 57549, 55109, 52773, 50535, 48393, 46341, 44376, 42495, 40693, 38968,
+        37316, 35734, 34219,
+    ];
+    let q = code & 0xff;
+    // q = 0 would be a probability of 1 for the rare side: halve it.
+    let rare = ((FRACTION[(q & 15) as usize] >> (q >> 4)) >> 1).clamp(1, 32768);
+    if code >> 8 == 1 { 65536 - rare } else { rare }
+}
+
+/// The decision code that codes `zeros` zeros and `ones` ones in the fewest bits.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn best_code(zeros: u64, ones: u64) -> u32 {
+    static COSTS: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    let costs = COSTS.get_or_init(|| {
+        (0..512)
+            .map(|code| {
+                let p0 = f64::from(code_probability(code)) / 65536.0;
+                (-p0.log2(), -(1.0 - p0).log2())
+            })
+            .collect()
+    });
+    let (zeros, ones) = (zeros as f64, ones as f64);
+    let mut best = (f64::INFINITY, 0);
+    for (code, &(zero, one)) in (0u32..).zip(costs) {
+        let bits = zeros * zero + ones * one;
+        if bits < best.0 {
+            best = (bits, code);
+        }
+    }
+    best.1
+}

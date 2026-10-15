@@ -627,6 +627,9 @@ pub(crate) struct Config {
     /// Whether segments of binary data may code their literals with the second, slower to
     /// decode model ([`crate::model::LitCoder::mix_binary`]), where that is smaller.
     mixed_literals: bool,
+    /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
+    /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
+    follow: usize,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -707,6 +710,7 @@ impl Config {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // a table of settings
     pub(crate) fn level(level: u8) -> Self {
         let c = match level.clamp(1, MAX_LEVEL) {
             1 => Self {
@@ -737,6 +741,7 @@ impl Config {
                 approx_search: false,
                 touch: true,
                 mixed_literals: false,
+                follow: FOLLOW,
             },
             2 => Self {
                 scan: false,
@@ -787,6 +792,7 @@ impl Config {
                 approx_search: true,
                 touch: false,
                 mixed_literals: false,
+                follow: 0,
             },
             5 => Self {
                 suffix_array: true,
@@ -838,6 +844,7 @@ impl Config {
         c.scan = t("SCAN", usize::from(c.scan)) == 1;
         c.touch = t("TOUCH", usize::from(c.touch)) == 1;
         c.mixed_literals = t("MIXLIT", usize::from(c.mixed_literals)) == 1;
+        c.follow = t("FOLLOW", c.follow);
         c
     }
 
@@ -870,6 +877,13 @@ const SCAN_RESUME: usize = 4;
 
 /// Positions at each end of a copy [`Parser::scan`] adds to the target index.
 const SCAN_TARGET_EDGE: usize = 4;
+
+/// Block of [`Parser::approximate_extension`].
+const FOLLOW_BLOCK: usize = 16;
+
+/// Matching bytes per `FOLLOW_BLOCK` that let the fastest level's scan follow a diagonal
+/// approximately (its coding has approximate copies).
+const FOLLOW: usize = 10;
 
 /// A copy [`Parser::scan`] found: score, source, bytes taken back from the literals and
 /// length including them.
@@ -1997,6 +2011,12 @@ impl Parser<'_> {
             self.ops.push((None, from - pending));
             self.st.push_literals(from - pending);
         }
+        let mut len = len;
+        if self.cfg.follow > 0
+            && let Src::Base(offset) = src
+        {
+            len += self.approximate_extension(offset + len, from + len);
+        }
         let src = self.st.canonical(src);
         self.st.apply(src, len);
         self.ops.push((Some(src), len));
@@ -2006,6 +2026,29 @@ impl Parser<'_> {
             self.target_index.insert(new, p);
         }
         from + len
+    }
+
+    /// How far a base copy ending at base position `q` and new position `i` goes on as an
+    /// approximate copy: while blocks of `FOLLOW_BLOCK` bytes along its diagonal match in at
+    /// least `follow` places, up to the last matching byte.
+    fn approximate_extension(&self, q: usize, i: usize) -> usize {
+        let (base, new) = (self.base, self.new);
+        let mut r = 0;
+        while i + r + FOLLOW_BLOCK <= new.len()
+            && q + r + FOLLOW_BLOCK <= base.len()
+            && FOLLOW_BLOCK
+                - differing_bytes(
+                    &base[q + r..q + r + FOLLOW_BLOCK],
+                    &new[i + r..i + r + FOLLOW_BLOCK],
+                )
+                >= self.cfg.follow
+        {
+            r += FOLLOW_BLOCK;
+        }
+        while r > 0 && base[q + r - 1] != new[i + r - 1] {
+            r -= 1;
+        }
+        r
     }
 
     /// The fastest parse, for binary data. At each position it tries the diagonal of the last
@@ -2508,7 +2551,15 @@ impl<'a> Shared<'a> {
         let base = self.base;
         let approximate = |best: (Vec<u8>, Layout), quick: bool| {
             if try_approximate {
-                approximate(base, new, ops, cursor, best, (quick, cfg.approx_search), models)
+                approximate(
+                    base,
+                    new,
+                    ops,
+                    cursor,
+                    best,
+                    (quick, cfg.approx_search),
+                    models,
+                )
             } else {
                 best
             }
@@ -3100,9 +3151,15 @@ fn machine_copies(
     for ops in [chained.to_vec(), extend_forward(base, new, chained)] {
         let limit = smallest.as_ref().map_or(limit, Vec::len);
         let mode = inline_flags(base, new, &ops);
-        if let Some(coded) =
-            encode_approximate(base, new, &canonical_ops(&ops, cursor), cursor, mode, limit, models)
-            && coded.len() < limit
+        if let Some(coded) = encode_approximate(
+            base,
+            new,
+            &canonical_ops(&ops, cursor),
+            cursor,
+            mode,
+            limit,
+            models,
+        ) && coded.len() < limit
         {
             smallest = Some(coded);
         }
@@ -3143,29 +3200,33 @@ fn difference_literals(
 /// diagonals (inline literals) where chaining shrinks the operations enough for them to be
 /// clearly smaller, else the fast layout. Measured on the binary sets, where chaining leaves
 /// under `APPROXIMATE_SHARE`% of the operations, approximate copies were 0.7 to 0.9 times the
-/// fast layout's size; above it, 0.8 to 1.
+/// The coding of the fastest level's binary parse: the fast layout with approximate copies,
+/// chained along diagonals where that removes enough operations, else as parsed (the parse
+/// itself follows diagonals approximately).
 fn scan_coding(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
 ) -> (Vec<u8>, Layout) {
-    match machine_approximate(base, new, ops, cursor, false) {
-        Some(coded) => (coded, Layout::Separated),
-        None => (crate::fast::encode(new, ops, cursor), Layout::Fast),
-    }
+    let coded = match machine_ops(base, new, ops, cursor) {
+        Some((chained, _)) => {
+            crate::fast::encode_approx(base, new, &canonical_ops(&chained, cursor), cursor)
+        }
+        None => crate::fast::encode_approx(base, new, ops, cursor),
+    };
+    (coded, Layout::Fast)
 }
 
-/// [`scan_coding`]'s approximate copies, if chaining shrinks the operations enough. With
-/// `both`, copies extended along their diagonals and copies not extended are both coded
-/// where they differ, else one of them by estimate.
-fn machine_approximate(
+/// Approximate copies of machine code, if chaining along diagonals removes enough of the
+/// operations (absolute operations), the likelier smaller first: chained, and those extended
+/// along the diagonals.
+fn machine_ops(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    both: bool,
-) -> Option<Vec<u8>> {
+) -> Option<(Ops, Ops)> {
     let chained = (ops.len() >= QUICK_MIN_OPS)
         .then(|| {
             merge_diagonals(
@@ -3194,19 +3255,7 @@ fn machine_approximate(
         } else {
             (chained, extended)
         };
-    let coded = |ops: &[(Option<Src>, usize)], limit| {
-        let mode = inline_flags(base, new, ops);
-        encode_approximate(base, new, &canonical_ops(ops, cursor), cursor, mode, limit, InlineModels::PLAIN)
-    };
-    let best = coded(&first, usize::MAX)?;
-    if both && second != first {
-        return Some(
-            coded(&second, best.len())
-                .filter(|c| c.len() < best.len())
-                .unwrap_or(best),
-        );
-    }
-    Some(best)
+    Some((first, second))
 }
 
 /// [`plain_flags_fit`] looks at every this many copies.
@@ -3251,10 +3300,8 @@ fn plain_flags_fit(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> boo
 }
 
 /// The coding of a segment that looks like text in binary data at the fastest level (string
-/// tables, embedded scripts): the smallest of the fast layout, cluster copies as for text
-/// records, and [`scan_coding`]'s approximate copies with and without extension, which suit
-/// machine code with strings in it. Approximate copies must save `1/QUICK_APPROXIMATE_MARGIN`
-/// to be taken.
+/// tables, embedded scripts): the fast layout, or [`scan_coding`]'s approximate copies where
+/// smaller, which suit machine code with strings in it.
 fn text_in_binary_coding(
     base: &[u8],
     new: &[u8],
@@ -3262,43 +3309,13 @@ fn text_in_binary_coding(
     cursor: usize,
 ) -> (Vec<u8>, Layout) {
     let fast = crate::fast::encode(new, ops, cursor);
-    let mut limit = fast.len() - fast.len() / QUICK_APPROXIMATE_MARGIN;
-    let mut best = (fast, Layout::Fast);
-    let records = (ops.len() >= QUICK_MIN_OPS)
-        .then(|| {
-            merge_diagonals(
-                base,
-                new,
-                &absolute_ops(ops, cursor),
-                true,
-                MIN_JOINS,
-                MERGE_RECENT,
-                TEXT_MERGE_SIMILAR,
-            )
-        })
-        .flatten();
-    if let Some(coded) = records.and_then(|records| {
-        let records = canonical_ops(&records, cursor);
-        encode_approximate(
-            base,
-            new,
-            &records,
-            cursor,
-            LiteralMode::ApproximateClusters,
-            limit,
-            InlineModels::PLAIN,
-        )
-    }) && coded.len() < limit
-    {
-        limit = coded.len();
-        best = (coded, Layout::Separated);
+    if let Some((first, _)) = machine_ops(base, new, ops, cursor) {
+        let coded = crate::fast::encode_approx(base, new, &canonical_ops(&first, cursor), cursor);
+        if coded.len() < fast.len() {
+            return (coded, Layout::Fast);
+        }
     }
-    if let Some(coded) = machine_approximate(base, new, ops, cursor, true)
-        && coded.len() < limit
-    {
-        best = (coded, Layout::Separated);
-    }
-    best
+    (fast, Layout::Fast)
 }
 
 /// Chaining along diagonals must leave fewer than this percentage of the operations for
@@ -3555,7 +3572,16 @@ fn encode_separated(
             InlineModels::PLAIN,
         )
     } else {
-        write_separated(base, new, ops, &bytes, LiteralMode::Raw, cursor, usize::MAX, InlineModels::PLAIN)
+        write_separated(
+            base,
+            new,
+            ops,
+            &bytes,
+            LiteralMode::Raw,
+            cursor,
+            usize::MAX,
+            InlineModels::PLAIN,
+        )
     }
     .unwrap_or_default()
 }
@@ -3604,7 +3630,16 @@ fn write_separated(
     let start = out.len();
     let mut enc = Encoder::new(out);
     if mode.inline() {
-        return write_inline(base, new, ops, cursor, enc, mode.approximate(), limit, models);
+        return write_inline(
+            base,
+            new,
+            ops,
+            cursor,
+            enc,
+            mode.approximate(),
+            limit,
+            models,
+        );
     }
     let mut model = Model::new();
     let mut approx = mode.approximate();

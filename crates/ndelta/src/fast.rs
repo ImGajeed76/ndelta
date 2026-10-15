@@ -402,7 +402,9 @@ fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
     let mut cost = [0u64; SETS.len()];
     let mut used = [0u64; GROUPS];
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item {
+        if let Item::Symbol { group, ctx, symbol } = *item
+            && usize::from(group) < GROUPS
+        {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
             used[g] += 1;
             for (total, p) in cost.iter_mut().zip(prices) {
@@ -416,6 +418,12 @@ fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
 fn finish(items: &[Item], out: &mut Vec<u8>) {
+    finish_with(items, out, None);
+}
+
+/// [`finish`], for the approximate layout when `approx` is given: its header items (after
+/// the groups' tables), its field tables, and the range-coded stream that goes in front.
+fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) {
     let (set, used) = choose_set(items);
     let static_tables = set_tables(set);
     let static_prices = &all_prices()[set];
@@ -427,7 +435,9 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
     let mut static_cost: Vec<Vec<u64>> = CONTEXTS.iter().map(|&n| vec![0; n]).collect();
     if fits.contains(&true) {
         for item in items {
-            if let Item::Symbol { group, ctx, symbol } = *item {
+            if let Item::Symbol { group, ctx, symbol } = *item
+                && usize::from(group) < GROUPS
+            {
                 let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
                 if fits[g] {
                     let cost = u64::from(static_prices.symbol(g, c, s));
@@ -491,6 +501,9 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
         }
     }
     let mut header = Vec::with_capacity(2 + GROUPS);
+    if approx.is_some() {
+        header.push(Item::Bits(APPROX_SET as u64, SET_BITS));
+    }
     header.push(Item::Bits(set as u64, SET_BITS));
     let any = modes.iter().any(|&m| m != GROUP_STATIC);
     header.push(Item::Bits(u64::from(any), 1));
@@ -498,11 +511,47 @@ fn finish(items: &[Item], out: &mut Vec<u8>) {
         header.extend(modes.iter().map(|&m| Item::Bits(m, 2)));
         header.extend(descriptions);
     }
-    write(&header, items, static_tables, &fitted, out);
+    let mut field_tables = Vec::new();
+    if let Some(parts) = approx {
+        header.extend(parts.header);
+        field_tables = parts.tables;
+        out.extend_from_slice(&parts.front);
+    }
+    write(&header, items, static_tables, &fitted, &field_tables, out);
+}
+
+/// The table set value that marks the approximate layout (then the real set follows).
+const APPROX_SET: usize = 3;
+
+/// Field groups of the approximate layout, after the four groups of operations; always
+/// fitted per context.
+const FIELD_GROUP: usize = GROUPS;
+const FIELD_GROUPS: usize = 3;
+const FIELD_ALPHABETS: [usize; FIELD_GROUPS] = [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256];
+const FIELD_CONTEXTS: [usize; FIELD_GROUPS] = [
+    crate::fast_approx::FIELD_CONTEXTS,
+    crate::fast_approx::INDEX_CONTEXTS,
+    crate::fast_approx::DIFF_CONTEXTS,
+];
+
+/// What the approximate layout adds to the fast layout's coding.
+struct ApproxParts {
+    header: Vec<Item>,
+    /// Per field group and context, the fitted table.
+    tables: Vec<Vec<Option<Table>>>,
+    /// The range-coded decisions, in front of the tANS stream.
+    front: Vec<u8>,
 }
 
 /// Codes `header` and `items` with the static tables `t` where `fitted` brings none.
-fn write(header: &[Item], items: &[Item], t: &Tables, fitted: &Fitted, out: &mut Vec<u8>) {
+fn write(
+    header: &[Item],
+    items: &[Item],
+    t: &Tables,
+    fitted: &Fitted,
+    field_tables: &[Vec<Option<Table>>],
+    out: &mut Vec<u8>,
+) {
     let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
     let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
@@ -517,6 +566,13 @@ fn write(header: &[Item], items: &[Item], t: &Tables, fitted: &Fitted, out: &mut
             Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
                 let g = usize::from(group);
+                if g >= FIELD_GROUP {
+                    let table = field_tables[g - FIELD_GROUP][usize::from(ctx)]
+                        .as_ref()
+                        .expect("every field context in use has a table");
+                    enc.symbol(&table.fse, symbol);
+                    continue;
+                }
                 let table = match g {
                     RUNS_GROUP => runs[usize::from(ctx)],
                     SOURCES_GROUP => sources[usize::from(ctx)],
@@ -543,9 +599,182 @@ const FIT_MIN_GROUP: u64 = 256;
 
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
+    let w = write_ops(new, ops, cursor, None);
+    let mut out = Vec::with_capacity(16 + w.items.len());
+    finish(&w.items, &mut out);
+    out
+}
+
+/// Codes `ops` (literal runs as `None`) in the fast layout with approximate base copies: the
+/// copies may differ from `base`, and the differences are coded after each.
+pub(crate) fn encode_approx(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> Vec<u8> {
+    let (hot, repeats) = crate::fast_approx::candidates(base, base_copies(new, ops, cursor));
+    let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats).with_filter();
+    let mut decisions = Vec::new();
+    let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)));
+    let mut header = Vec::new();
+    // The repeats, then the hot bytes: their count, then the gaps between them.
+    put_gamma(&mut header, repeats as u64);
+    let hot_bytes: Vec<usize> = (0..256).filter(|&b| hot[b]).collect();
+    put_gamma(&mut header, hot_bytes.len() as u64 + 1);
+    let mut next = 0;
+    for &b in &hot_bytes {
+        put_gamma(&mut header, (b - next) as u64 + 1);
+        next = b + 1;
+    }
+    let front = code_decisions(&decisions, model.decisions(), &mut header);
+    let tables = field_tables(&w.items, &mut header);
+    // The literals, order-0 rANS coded, after the decisions.
+    let mut literals = Vec::new();
+    let mut i = 0;
+    for &(src, len) in ops {
+        if src.is_none() {
+            literals.extend_from_slice(&new[i..i + len]);
+        }
+        i += len;
+    }
+    put_number(&mut header, front.len() as u64);
+    put_number(&mut header, literals.len() as u64);
+    let mut front = front;
+    let decisions_len = front.len();
+    crate::rans::encode(&literals, &mut front);
+    put_number(&mut header, (front.len() - decisions_len) as u64);
+    let mut out = Vec::with_capacity(16 + front.len() + w.items.len());
+    finish_with(
+        &w.items,
+        &mut out,
+        Some(ApproxParts {
+            header,
+            tables,
+            front,
+        }),
+    );
+    out
+}
+
+/// The range-coded stream of `decisions` with fixed probabilities fitted to them, which go
+/// to `header` (per context whether used, then its 9-bit code).
+fn code_decisions(
+    decisions: &[crate::fast_approx::Decision],
+    contexts: usize,
+    header: &mut Vec<Item>,
+) -> Vec<u8> {
+    let mut counts = vec![[0u64; 2]; contexts];
+    for d in decisions {
+        if let crate::fast_approx::Decision::Bit(ctx, bit) = *d {
+            counts[usize::from(ctx)][usize::from(bit)] += 1;
+        }
+    }
+    let probs: Vec<u32> = counts
+        .iter()
+        .map(|&[zeros, ones]| {
+            let used = zeros + ones > 0;
+            header.push(Item::Bits(u64::from(used), 1));
+            if used {
+                let code = crate::fast_approx::best_code(zeros, ones);
+                header.push(Item::Bits(u64::from(code), 9));
+                crate::fast_approx::code_probability(code)
+            } else {
+                1 << 15
+            }
+        })
+        .collect();
+    let mut rc = crate::rc::Encoder::new(Vec::with_capacity(decisions.len() / 8));
+    for d in decisions {
+        match *d {
+            crate::fast_approx::Decision::Bit(ctx, bit) => {
+                rc.static_bit(probs[usize::from(ctx)], bit);
+            }
+            crate::fast_approx::Decision::Uniform(value, n) => {
+                rc.uniform(u64::from(value), u64::from(n));
+            }
+        }
+    }
+    rc.finish(0)
+}
+
+/// Tables fitted to the field symbols of `items`, per group and context in use, described
+/// in `header`.
+fn field_tables(items: &[Item], header: &mut Vec<Item>) -> Vec<Vec<Option<Table>>> {
+    let mut counts: Vec<Vec<Vec<u32>>> = (0..FIELD_GROUPS)
+        .map(|g| vec![vec![0; FIELD_ALPHABETS[g]]; FIELD_CONTEXTS[g]])
+        .collect();
+    for item in items {
+        if let Item::Symbol { group, ctx, symbol } = *item
+            && usize::from(group) >= FIELD_GROUP
+        {
+            counts[usize::from(group) - FIELD_GROUP][usize::from(ctx)][usize::from(symbol)] += 1;
+        }
+    }
+    counts
+        .iter()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let used = row.iter().any(|&c| c > 0);
+                    header.push(Item::Bits(u64::from(used), 1));
+                    used.then(|| {
+                        let mut freq = normalize(row);
+                        describe_compact(&freq, header);
+                        freq.push(0);
+                        Table {
+                            fse: crate::fse::Table::for_encoding(&freq),
+                            escape: usize::MAX,
+                        }
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The base copies of `ops` (base position, the new bytes they produce).
+fn base_copies<'a>(
+    new: &'a [u8],
+    ops: &'a [(Option<Src>, usize)],
+    cursor: usize,
+) -> impl Iterator<Item = (usize, &'a [u8])> + 'a {
+    let mut st = State::at(cursor);
+    let mut i = 0;
+    ops.iter().filter_map(move |&(src, len)| {
+        let at = i;
+        i += len;
+        match src {
+            None => {
+                st.push_literals(len);
+                None
+            }
+            Some(src) => {
+                let offset = st.base_offset(src);
+                st.apply(src, len);
+                offset.map(|o| (o, &new[at..at + len]))
+            }
+        }
+    })
+}
+
+type ApproxWriter<'w> = (
+    &'w [u8],
+    &'w mut crate::fast_approx::Model,
+    &'w mut Vec<crate::fast_approx::Decision>,
+);
+
+/// The items of `ops`, with each base copy's differences if `approx` is given.
+fn write_ops(
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    mut approx: Option<ApproxWriter<'_>>,
+) -> Writer {
     let mut w = Writer {
         items: Vec::with_capacity(ops.len() * 5),
     };
+    let mut fields = Vec::new();
     let mut st = State::at(cursor);
     let mut i = 0;
     let mut k = 0;
@@ -556,7 +785,8 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
             k += 1;
         }
         w.length(RUNS_GROUP, st.kind(), run as u64);
-        for p in i..i + run {
+        // The approximate layout has its literals in a stream of their own.
+        for p in (i..i + run).filter(|_| approx.is_none()) {
             w.symbol(
                 LITERALS_GROUP,
                 usize::from(lit_context(new, p)),
@@ -578,12 +808,18 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
             w.put_bits(value, len_code(value).1);
         }
         w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
+        if let Some((base, model, decisions)) = approx.as_mut()
+            && let Some(offset) = st.base_offset(src)
+        {
+            model.encode(base, offset, &new[i..i + len], i, decisions, &mut fields);
+            for (g, ctx, symbol) in fields.drain(..) {
+                w.symbol(FIELD_GROUP + g, ctx, symbol);
+            }
+        }
         st.apply(src, len);
         i += len;
     }
-    let mut out = Vec::with_capacity(16 + w.items.len());
-    finish(&w.items, &mut out);
-    out
+    w
 }
 
 /// Source code of a copy and the value its extra bits refine (0 for repeats).
@@ -838,7 +1074,9 @@ fn read_source(
         _ if code < SRC_CODES => {
             let rel = code - SRC_DISTANCES;
             let (group, lc) = (rel / LEN_CODES, rel % LEN_CODES);
-            let value = len_value(lc, r.bits_long(extra_bits(lc))) + 1;
+            let value = len_value(lc, r.bits_long(extra_bits(lc)))
+                .checked_add(1)
+                .ok_or(Error::Corrupt)?;
             let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
             match group {
                 0 => Src::Base(st.reps[0].checked_add(value).ok_or(Error::Corrupt)?),
@@ -923,12 +1161,13 @@ pub(crate) fn decode(
         return Ok(Vec::new());
     }
     let mut r = crate::fse::Reader::new(data)?;
-    let set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
-    if set >= SETS.len() {
-        return Err(Error::Corrupt);
-    }
+    let (set, fitted, mut approx) = read_header(&mut r, base.len())?;
     let t = set_tables(set);
-    let fitted = read_tables(&mut r)?;
+    let field_tables = approx
+        .as_mut()
+        .map(|a| std::mem::take(&mut a.tables))
+        .unwrap_or_default();
+    let field_states = field_states(&field_tables);
     let group = |g: usize, ctx: usize| decoding(fitted.table(t, g, ctx));
     let runs: [Decoding<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
     let sources: [Decoding<'_>; CONTEXTS[SOURCES_GROUP]] =
@@ -962,11 +1201,15 @@ pub(crate) fn decode(
             return Err(Error::Corrupt);
         }
         if run > 0 {
-            let at = out.len();
-            let before = if at == 0 { 0 } else { out[at - 1] };
-            let earlier = if at < 2 { 0 } else { out[at - 2] };
-            out.resize(at + run, 0);
-            decode_literals(&mut r, literals, &mut out[at..], before, earlier);
+            if let Some(a) = approx.as_mut() {
+                a.place_literals(&mut out, run)?;
+            } else {
+                let at = out.len();
+                let before = if at == 0 { 0 } else { out[at - 1] };
+                let earlier = if at < 2 { 0 } else { out[at - 2] };
+                out.resize(at + run, 0);
+                decode_literals(&mut r, literals, &mut out[at..], before, earlier);
+            }
             st.push_literals(run);
         }
         if out.len() == new_len {
@@ -979,18 +1222,359 @@ pub(crate) fn decode(
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }
+        let at = out.len();
         crate::codec::copy_into(&mut out, base, &st, src, len)?;
+        if let Some(a) = approx.as_mut()
+            && let Some(offset) = st.base_offset(src)
+        {
+            let mut fields = FieldReader {
+                r: &mut r,
+                states: &field_states,
+            };
+            a.model.decode(
+                base,
+                offset,
+                &mut out[at..],
+                at,
+                (&a.probs, &mut a.rc),
+                &mut fields,
+            )?;
+        }
         st.apply(src, len);
     }
+    // The range-coded stream's end is not checked: its length is given, and reading past
+    // it yields zeros (the encoder drops the zero bytes it ends with).
     if r.overrun() {
         return Err(Error::Truncated);
     }
     Ok(out)
 }
 
+/// Writes `value` (at least 1) as an Elias gamma code: as many zero bits as it has bits
+/// after its leading one, then all of its bits.
+fn put_gamma(items: &mut Vec<Item>, value: u64) {
+    let n = value.ilog2();
+    if n > 0 {
+        items.push(Item::Bits(0, n));
+    }
+    items.push(Item::Bits(value, n + 1));
+}
+
+/// A value written by [`put_gamma`] (below `2^32`).
+fn read_gamma(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
+    let mut n = 0;
+    while r.bits(1) == 0 {
+        n += 1;
+        if n > 31 || r.overrun() {
+            return Err(Error::Corrupt);
+        }
+    }
+    let value = (1u64 << n) | r.bits(n);
+    usize::try_from(value).map_err(|_| Error::Corrupt)
+}
+
+/// A fitted table's description in gamma codes: the entry count, then per present symbol the
+/// gap to the previous one and its frequency; the last frequency is what the others leave.
+fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
+    let present: Vec<(usize, u16)> = freq
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, f)| f > 0)
+        .collect();
+    put_gamma(items, present.len() as u64);
+    let mut next = 0;
+    for (k, &(symbol, f)) in present.iter().enumerate() {
+        put_gamma(items, (symbol - next) as u64 + 1);
+        if k + 1 < present.len() {
+            put_gamma(items, u64::from(f));
+        }
+        next = symbol + 1;
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
+    let entries = read_gamma(r)?;
+    if entries > alphabet {
+        return Err(Error::Corrupt);
+    }
+    let mut freq = vec![0u16; alphabet + 1];
+    let mut next = 0;
+    let mut sum = 0usize;
+    for k in 0..entries {
+        let symbol = next + read_gamma(r)? - 1;
+        if symbol >= alphabet {
+            return Err(Error::Corrupt);
+        }
+        let f = if k + 1 < entries {
+            read_gamma(r)?
+        } else {
+            (SCALE as usize).checked_sub(sum).ok_or(Error::Corrupt)?
+        };
+        if f == 0 || sum + f > SCALE as usize {
+            return Err(Error::Corrupt);
+        }
+        freq[symbol] = f as u16;
+        sum += f;
+        next = symbol + 1;
+    }
+    if sum != SCALE as usize || r.overrun() {
+        return Err(Error::Corrupt);
+    }
+    Ok(Table {
+        fse: crate::fse::Table::for_decoding(&freq),
+        escape: alphabet,
+    })
+}
+
+/// The approximate layout's decoding state.
+struct ApproxDecoder<'a> {
+    model: crate::fast_approx::Model,
+    /// Probability of each decision context.
+    probs: Vec<u32>,
+    tables: Vec<Vec<Option<Table>>>,
+    rc: crate::rc::Decoder<'a>,
+    /// All literals, and the next to be placed.
+    literals: Vec<u8>,
+    next_literal: usize,
+}
+
+/// The table set, the fitted tables and, in the approximate layout, its decoding state.
+fn read_header<'a>(
+    r: &mut crate::fse::Reader<'a>,
+    base_len: usize,
+) -> Result<(usize, Fitted, Option<ApproxDecoder<'a>>), Error> {
+    let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+    let approx_layout = set == APPROX_SET;
+    if approx_layout {
+        set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+    }
+    if set >= SETS.len() {
+        return Err(Error::Corrupt);
+    }
+    let fitted = read_tables(r)?;
+    let approx = if approx_layout {
+        Some(read_approx(r, base_len)?)
+    } else {
+        None
+    };
+    Ok((set, fitted, approx))
+}
+
+impl ApproxDecoder<'_> {
+    /// Appends the next `run` literals to `out`.
+    fn place_literals(&mut self, out: &mut Vec<u8>, run: usize) -> Result<(), Error> {
+        let from = self.next_literal;
+        let literals = self
+            .literals
+            .get(from..from.saturating_add(run))
+            .ok_or(Error::Corrupt)?;
+        out.extend_from_slice(literals);
+        self.next_literal += run;
+        Ok(())
+    }
+}
+
+/// Decoding states of each field context, flat; contexts without a table decode only
+/// symbols out of range.
+fn field_states(tables: &[Vec<Option<Table>>]) -> Vec<&[u32; crate::fse::SIZE]> {
+    tables
+        .iter()
+        .flatten()
+        .map(|t| {
+            t.as_ref()
+                .and_then(|t| t.fse.states())
+                .unwrap_or(&NO_STATES)
+        })
+        .collect()
+}
+
+/// Reads the approximate layout's header and splits its range-coded stream off the front.
+fn read_approx<'a>(
+    r: &mut crate::fse::Reader<'a>,
+    base_len: usize,
+) -> Result<ApproxDecoder<'a>, Error> {
+    let repeats = read_gamma(r)?;
+    if repeats > crate::fast_approx::REPEATS {
+        return Err(Error::Corrupt);
+    }
+    let mut hot = [false; 256];
+    let count = read_gamma(r)? - 1;
+    let mut next = 0;
+    for _ in 0..count {
+        let b = next + read_gamma(r)? - 1;
+        *hot.get_mut(b).ok_or(Error::Corrupt)? = true;
+        next = b + 1;
+    }
+    let model = crate::fast_approx::Model::new(base_len, hot, repeats);
+    let mut probs = Vec::with_capacity(model.decisions());
+    for _ in 0..model.decisions() {
+        probs.push(if r.bits(1) == 1 {
+            #[allow(clippy::cast_possible_truncation)]
+            crate::fast_approx::code_probability(r.bits(9) as u32)
+        } else {
+            1 << 15
+        });
+    }
+    let mut tables = Vec::with_capacity(FIELD_GROUPS);
+    for g in 0..FIELD_GROUPS {
+        let mut group = Vec::with_capacity(FIELD_CONTEXTS[g]);
+        for _ in 0..FIELD_CONTEXTS[g] {
+            group.push(if r.bits(1) == 1 {
+                Some(read_compact_table(r, FIELD_ALPHABETS[g])?)
+            } else {
+                None
+            });
+        }
+        tables.push(group);
+    }
+    let decisions = read_number(r)?;
+    let count = read_number(r)?;
+    let coded = read_number(r)?;
+    let front = r.split_front(decisions.checked_add(coded).ok_or(Error::Corrupt)?)?;
+    let (decisions, coded) = front.split_at(decisions);
+    let mut pos = 0;
+    // Literals take at least a bit each in any coding.
+    if count > coded.len().saturating_mul(8).saturating_add(64) {
+        return Err(Error::Corrupt);
+    }
+    let literals = crate::rans::decode(coded, &mut pos, count)?;
+    Ok(ApproxDecoder {
+        model,
+        probs,
+        tables,
+        rc: crate::rc::Decoder::new(decisions),
+        literals,
+        next_literal: 0,
+    })
+}
+
+/// Decoding states that yield only an out-of-range symbol, for contexts without a table.
+static NO_STATES: [u32; crate::fse::SIZE] = [0xffff; crate::fse::SIZE];
+
+/// Where each field group's contexts start among the flat decoding states.
+const FIELD_OFFSETS: [usize; FIELD_GROUPS] =
+    [0, FIELD_CONTEXTS[0], FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1]];
+
+/// Field symbols from the tANS stream.
+struct FieldReader<'r, 'a> {
+    r: &'r mut crate::fse::Reader<'a>,
+    states: &'r [&'r [u32; crate::fse::SIZE]],
+}
+
+impl crate::fast_approx::Symbols for FieldReader<'_, '_> {
+    #[inline]
+    fn symbol(&mut self, group: usize, ctx: usize) -> Result<usize, Error> {
+        let states = self.states[FIELD_OFFSETS[group] + ctx];
+        Ok(self.r.symbol_in(states))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Machine-code-like data: random bytes with relative calls (E8 + rel32) and a table of
+    /// absolute pointers, then the same after 100 bytes were inserted in the middle, with
+    /// every reference moved as a linker would.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn recompiled() -> (Vec<u8>, Vec<u8>) {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (len, cut, inserted) = (1usize << 16, 30_000usize, 100usize);
+        let mut base: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        let mut calls = Vec::new();
+        let mut p = 16;
+        while p + 5 < 50_000 {
+            let target = (next() % (len as u64 - 16)) as usize;
+            base[p] = 0xe8;
+            let rel = target as i64 - (p + 5) as i64;
+            base[p + 1..p + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+            calls.push((p, target));
+            p += 8 + (next() % 40) as usize;
+        }
+        for k in 0..1000 {
+            let target = 0x40_0000 + (next() % len as u64) as u32;
+            base[52_000 + 8 * k..52_000 + 8 * k + 4].copy_from_slice(&target.to_le_bytes());
+        }
+        let moved = |x: usize| if x >= cut { x + inserted } else { x };
+        let mut new = base[..cut].to_vec();
+        new.extend((0..inserted).map(|_| next() as u8));
+        new.extend_from_slice(&base[cut..]);
+        for &(p, target) in &calls {
+            let rel = moved(target) as i64 - (moved(p) + 5) as i64;
+            new[moved(p) + 1..moved(p) + 5].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+        for k in 0..1000 {
+            let at = moved(52_000 + 8 * k);
+            let target = u32::from_le_bytes(new[at..at + 4].try_into().unwrap_or_default());
+            let target = moved((target - 0x40_0000) as usize) as u32 + 0x40_0000;
+            new[at..at + 4].copy_from_slice(&target.to_le_bytes());
+        }
+        (base, new)
+    }
+
+    /// Writes approximate-layout deltas against the decode fuzzer's base to the directory
+    /// `NDT_FUZZ_SEEDS` names, as a seed corpus.
+    #[test]
+    #[ignore = "writes files; run by hand"]
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_fuzz_seeds() {
+        let Ok(dir) = std::env::var("NDT_FUZZ_SEEDS") else {
+            return;
+        };
+        let pattern = b"fn main() { let x = 1; }\n";
+        let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
+        for (k, step) in [5usize, 9, 25, 61].into_iter().enumerate() {
+            let mut new = base.clone();
+            for p in (step..4000).step_by(step * 3) {
+                let word = u32::from_le_bytes(new[p..p + 4].try_into().unwrap_or_default());
+                new[p..p + 4]
+                    .copy_from_slice(&word.wrapping_add(0x10 * k as u32 + 1).to_le_bytes());
+            }
+            let ops = [
+                (Some(Src::Rep(0)), 2000),
+                (None, 7),
+                (Some(Src::Rep(DIAGONAL)), 2089),
+            ];
+            let mut delta = vec![crate::VERSION_BYTE];
+            crate::write_varint(&mut delta, 3 << 1);
+            delta.extend(encode_approx(&base, &new, &ops, 0));
+            assert_eq!(crate::decode(&base, &delta).ok(), Some(new));
+            std::fs::write(format!("{dir}/seed-approx-{k}"), &delta).unwrap_or_default();
+        }
+    }
+
+    #[test]
+    fn approximate_copies_roundtrip_and_survive_corruption() {
+        let (base, new) = recompiled();
+        let ops = [
+            (Some(Src::Rep(0)), 30_000),
+            (None, 100),
+            (Some(Src::Rep(0)), base.len() - 30_000),
+        ];
+        let delta = encode_approx(&base, &new, &ops, 0);
+        assert!(delta.len() < 4000, "{}", delta.len());
+        let got = decode(&base, &delta, new.len(), 0);
+        assert!(got.as_ref().is_ok_and(|g| *g == new), "{:?}", got.err());
+        let mut state = 7u64;
+        for _ in 0..2000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let mut bad = delta.clone();
+            let at = (state >> 33) as usize % bad.len();
+            bad[at] ^= 1 << (state >> 61);
+            let _ = decode(&base, &bad, new.len(), 0);
+            let _ = decode(&base, &bad[..at], new.len(), 0);
+        }
+    }
 
     #[test]
     fn length_codes_roundtrip() {

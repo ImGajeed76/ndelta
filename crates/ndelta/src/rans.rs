@@ -183,12 +183,17 @@ fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> 
 #[allow(clippy::cast_possible_truncation)]
 fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let freqs = read_table(data, pos)?;
-    let mut symbol = [0u8; SCALE as usize];
-    let mut base = [0u16; 256];
+    // Per slot: the symbol (bits 0..8), the slot's offset in its symbol's range (8..20) and
+    // the symbol's frequency (20..32); a single symbol of frequency 4096 is coded as one.
+    let mut entries = vec![0u32; SCALE as usize];
     let mut at = 0usize;
     for (b, &f) in freqs.iter().enumerate() {
-        base[b] = at as u16;
-        symbol[at..at + f as usize].fill(b as u8);
+        if f >= SCALE {
+            return Err(Error::Corrupt);
+        }
+        for (k, entry) in entries[at..at + f as usize].iter_mut().enumerate() {
+            *entry = b as u32 | (k as u32) << 8 | f << 20;
+        }
         at += f as usize;
     }
     let mut states = [0u32; LANES];
@@ -202,18 +207,29 @@ fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> R
     }
     let stream = &data[*pos..];
     let mut read = 0usize;
-    out.reserve(len);
-    for i in 0..len {
-        let x = &mut states[i % LANES];
-        let slot = *x & (SCALE - 1);
-        let b = symbol[slot as usize];
-        *x = freqs[usize::from(b)] * (*x >> SCALE_BITS) + slot - u32::from(base[usize::from(b)]);
+    let start = out.len();
+    out.resize(start + len, 0);
+    let mut step = |x: &mut u32| -> Result<u8, Error> {
+        let entry = entries[(*x & (SCALE - 1)) as usize];
+        *x = (entry >> 20) * (*x >> SCALE_BITS) + ((entry >> 8) & (SCALE - 1));
         while *x < LOWER {
             let byte = *stream.get(read).ok_or(Error::Truncated)?;
             *x = (*x << 8) | u32::from(byte);
             read += 1;
         }
-        out.push(b);
+        Ok(entry as u8)
+    };
+    let (groups, rest) = out[start..].as_chunks_mut::<LANES>();
+    let [mut x0, mut x1, mut x2, mut x3] = states;
+    for group in groups {
+        group[0] = step(&mut x0)?;
+        group[1] = step(&mut x1)?;
+        group[2] = step(&mut x2)?;
+        group[3] = step(&mut x3)?;
+    }
+    states = [x0, x1, x2, x3];
+    for (b, x) in rest.iter_mut().zip(&mut states) {
+        *b = step(x)?;
     }
     *pos += read;
     Ok(())

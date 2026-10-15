@@ -11,6 +11,7 @@ mod approx;
 mod codec;
 mod encode;
 mod fast;
+mod fast_approx;
 mod fast_tables;
 mod fse;
 #[cfg(feature = "research")]

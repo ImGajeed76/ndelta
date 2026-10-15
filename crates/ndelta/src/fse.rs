@@ -306,6 +306,21 @@ impl<'a> Reader<'a> {
         self.window_start = 0;
     }
 
+    /// Takes the first `n` bytes away from the stream, which must not reach into them, and
+    /// returns them: another stream may lie in front of this one.
+    pub(crate) fn split_front(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if n > self.data.len() || self.remaining < n * 8 || self.overrun {
+            return Err(Error::Corrupt);
+        }
+        let (front, rest) = self.data.split_at(n);
+        self.data = rest;
+        self.remaining -= n * 8;
+        // An empty window: the next read loads one.
+        self.window = 0;
+        self.window_start = self.remaining;
+        Ok(front)
+    }
+
     /// Whether more bits were read than the stream holds.
     pub(crate) fn overrun(&self) -> bool {
         self.overrun

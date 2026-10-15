@@ -226,6 +226,84 @@ Run, length and distance values use zstd-style codes: exact below 16, then two c
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape
 followed by its raw value.
 
+### Approximate copies in the fast layout (table set 3)
+
+Machine code at the fastest level. The table set value 3 marks this variant; the real table
+set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS stream:
+
+1. the stride repeats `R` (1 to 4) as an Elias gamma code (`n` zero bits, then the value's
+   `n + 1` bits, most significant first);
+2. the hot bytes: their count plus one, then for each, ascending, the gap to the previous
+   one (or to 0) plus one, all gamma codes;
+3. per decision context (`34 + 10 * (H + 1)` of them, `H` the number of hot bytes) a bit
+   "used" and for a used one a 9-bit code `c`: with `q = c & 255`, the rare outcome has
+   probability `rare = clamp((F[q & 15] >> (q >> 4)) >> 1, 1, 32768) / 65536`, where
+   `F[j] = round(65536 * 2^(-j/16))` (65536, 62757, 60097, 57549, 55109, 52773, 50535,
+   48393, 46341, 44376, 42495, 40693, 38968, 37316, 35734, 34219); `P(0) = 65536 - rare`
+   if `c >> 8` is 1, else `rare`. Unused contexts have `P(0) = 32768`;
+4. per field group and context (fields: 3 contexts of 17 symbols; indexes: 2 of 128;
+   differences: 7 of 256) a bit "present" and for a present one its table: the entry count,
+   then per present symbol the gap to the previous one plus one and, except for the last,
+   its frequency, all gamma codes (the last frequency is what the others leave of 1024);
+5. 8-bit varint groups as for table descriptions: `D`, `L`, `C`.
+
+The delta's first `D` bytes are the *decision stream*, the next `C` bytes the `L` literals
+coded as by `rans.rs`, and the tANS stream is the rest. The decision stream is the range
+coder of the inline layout with fixed probabilities (`bound = (range >> 16) * P(0)`) and
+*uniform* values below `n`: with `k = floor(log2 n)` and `u = 2^(k+1) - n`, `k` direct bits
+`x`; if `x >= u`, one more direct bit `b` and the value is `2x + b - u` (nothing for
+`n <= 1`).
+
+Sequences are coded as above except that literals are not in the tANS stream: a run takes
+the next literals of the literal stream. After every copy from the base (any source but a
+target copy), from base position `src` to output position `at`, `len` bytes, with
+`shift = (at - src) mod 2^32`:
+
+- a decision in context 1 if the last such copy was exact, else 0 (also before the first),
+  says whether the copy differs from the base (1) or not.
+- If it differs, the changed *fields* are found walking the copy from offset `k = 0`. Before
+  each step, a field coded bytewise at offset `s` with `s + 4 <= k` is *learned* (see
+  below). The *repeats* are the offsets `c0 + cj - c(j+1) - at` for `j < R`, where `c0, c1,
+  ...` are the output positions where the last five fields started, newest first
+  (initially 0). From `from = k`, the next *candidate* `c` is the first offset at or after
+  `from` that is a repeat, or whose base byte before (`base[src + c - 1]`, `src + c >= 1`)
+  is hot, or `min(from + 256, len)`. With `n = c - from` and `class(n) = min(floor(log2 n),
+  15)`:
+  - if `c = len`: nothing more if `n = 0`; else a decision in context `18 + class(n)`: 0
+    ends the copy, 1 places a field at `from + uniform(n)`, field context 0;
+  - else, if `n > 0`, a decision in context `2 + class(n)`: 1 places a field at
+    `from + uniform(n)`, field context 0; otherwise a decision in context
+    `34 + 10 * idx + 2 * period + pred`: `idx` the hot byte's rank among the hot bytes (`H`
+    if `base[src + c - 1]` is not hot or `src + c = 0`), `period` 0 or `1 + j` for the first
+    repeat `j` equal to `c`, and `pred` 1 if `c + 4 <= len` and the relative map (below)
+    predicts a shift other than `shift` for the word at base position `src + c`. A 1 places
+    a field at `c`, field context `1 + pred`; a 0 continues from `c + 1`.
+- A field at offset `f` starts with a symbol of the field group in its context:
+  - 0: bytes. A difference symbol in context 0 (nonzero) is added to the byte at `f`; then
+    for each next byte `j` of the copy, a difference symbol in context
+    `1 + 2 * cls + carry` (`cls` 0, 1 or 2 for a previous difference of 1, 255 or other;
+    `carry` whether `base[src + j - 1]` plus it exceeds 255): 0 ends the field (byte `j`
+    unchanged, the walk goes on at `j + 1`), anything else is added. The field's word at
+    `f` is learned once the bytes up to `f + 4` are known (or at the copy's end, if within
+    it): its difference `d` (new word minus base word) goes to the front of list 0 and
+    `d + shift` to the front of list 1, and the maps learn it.
+  - `1 + 2a + l`: a word at `s = f - a` whose difference is in list `l`: an index symbol `i`
+    in context `l` names the entry `i` places from the newest, which moves to the front;
+    `d` is it, minus `shift` for list 1.
+  - `9 + 2a + m`: a word at `s = f - a` whose difference the map predicts: relative (`m =
+    0`) `d = rel[T >> 12] - shift`, `T = src + s + 4 + v` (`v` the base word at `src + s` as
+    a signed 32-bit number, `T` within the base); absolute (`m = 1`) the difference stored
+    for page `(v >> 12) + 1` (unsigned `v`).
+  For a word, the output's bytes `s..f` must stay as they are and byte `f` must change;
+  the word becomes the base word plus `d` (32-bit, little-endian), the maps learn it, and
+  the walk goes on at `s + 4`. Every field's start `at + f` becomes `c0`.
+- Words are 4 bytes and must lie within the copy. The two lists hold 128 32-bit values
+  each, initially zeros, the newest first (a new value pushes the oldest out). *Learning*
+  the word at base position `q` with difference `d`: if `T = q + 4 + v` lies in the base,
+  `rel[T >> 12] = d + shift`; the absolute map, 4096 slots indexed by
+  `(page * 0x9E3779B1 mod 2^32) >> 20` for `page = (v >> 12) + 1`, keeps `(page, d)` (a
+  lookup needs the same page).
+
 ## Segmented layout
 
 A varint `log`; the new data is split into segments of `1 << log` bytes. Then per segment:

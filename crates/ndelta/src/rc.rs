@@ -249,6 +249,38 @@ impl Encoder {
         self.range = range;
     }
 
+    /// Codes `bit` with a fixed probability `zero` (of a zero bit, in 16 bits, 1 to 65535).
+    #[inline(always)]
+    pub(crate) fn static_bit(&mut self, zero: u32, bit: bool) {
+        let bound = (self.range >> 16) * zero;
+        if bit {
+            self.low += u64::from(bound);
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
+    /// Codes `value` below `n` in about `log2(n)` bits (a truncated binary code).
+    pub(crate) fn uniform(&mut self, value: u64, n: u64) {
+        if n <= 1 {
+            return;
+        }
+        let k = n.ilog2();
+        let short = (2u64 << k) - n;
+        if value < short {
+            self.direct(value, k);
+        } else {
+            // Read back as `k` bits and then one, so written the same way.
+            self.direct(value.midpoint(short), k);
+            self.direct((value + short) & 1, 1);
+        }
+    }
+
     /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
     pub(crate) fn direct(&mut self, value: u64, count: u32) {
         let mut left = count;
@@ -422,6 +454,39 @@ impl<'a> Decoder<'a> {
         bit
     }
 
+    /// A bit coded with [`Encoder::static_bit`]; zeros are expected to be common.
+    #[inline(always)]
+    pub(crate) fn static_bit(&mut self, zero: u32) -> bool {
+        let bound = (self.range >> 16) * zero;
+        let bit = self.code >= bound;
+        if bit {
+            self.code -= bound;
+            self.range -= bound;
+        } else {
+            self.range = bound;
+        }
+        while self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
+        bit
+    }
+
+    /// A value coded with [`Encoder::uniform`]; at most `n - 1` for any input.
+    pub(crate) fn uniform(&mut self, n: u64) -> u64 {
+        if n <= 1 {
+            return 0;
+        }
+        let k = n.ilog2();
+        let short = (2u64 << k) - n;
+        let x = self.direct(k);
+        if x < short {
+            x
+        } else {
+            (((x << 1) | self.direct(1)) - short).min(n - 1)
+        }
+    }
+
     pub(crate) fn direct(&mut self, count: u32) -> u64 {
         let mut value = 0u64;
         let mut left = count;
@@ -456,6 +521,48 @@ pub(crate) fn fine_cost(prob: FineProb, bit: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_bits_and_uniform_values_roundtrip() {
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut items = Vec::new();
+        for _ in 0..100_000 {
+            let r = next();
+            if r % 3 == 0 {
+                let n = 1 + next() % 1000;
+                items.push((true, next() % n, n));
+            } else {
+                let p = 1 + (next() % 65535);
+                items.push((false, u64::from(next() % 65536 >= p), p));
+            }
+        }
+        let mut enc = Encoder::new(Vec::new());
+        for &(uniform, v, n) in &items {
+            if uniform {
+                enc.uniform(v, n);
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                enc.static_bit(n as u32, v == 1);
+            }
+        }
+        let out = enc.finish(0);
+        let mut dec = Decoder::new(&out);
+        for (i, &(uniform, v, n)) in items.iter().enumerate() {
+            let got = if uniform {
+                dec.uniform(n)
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                u64::from(dec.static_bit(n as u32))
+            };
+            assert_eq!(got, v, "item {i}");
+        }
+    }
 
     #[test]
     fn roundtrip_fine_bits_mixed_with_coarse() {
