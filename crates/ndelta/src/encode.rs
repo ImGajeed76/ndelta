@@ -3867,8 +3867,8 @@ fn later_variants(
     (quick, search): (bool, bool),
 ) -> Vec<(Ops, LiteralMode)> {
     let mut variants = Vec::with_capacity(4);
-    // The look-ahead flags and forward extension pay off on plain text and tables, hardly
-    // on archives (zero padding).
+    // The look-ahead flags pay off on plain text and tables, hardly on archives (zero
+    // padding).
     let archive = quick && similar == TEXT_MERGE_SIMILAR && padded(new);
     // On large text at the fastest level the look-ahead flags took up to four times as long
     // as the clusters, and never ended up the smallest on the text sets.
@@ -3899,10 +3899,10 @@ fn later_variants(
         similar,
     )
     .unwrap_or_else(|| chained.to_vec());
-    if !archive {
-        let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-        variants.push((extended, LiteralMode::ApproximateClusters));
-    }
+    // Forward extension saved nothing on the archive slices it was tuned on, but halves large
+    // source tarballs (llvm, linux) for about 7% of the encode time.
+    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
+    variants.push((extended, LiteralMode::ApproximateClusters));
     if search {
         variants.push((
             canonical_ops(&extend_forward(base, new, &records), cursor),
