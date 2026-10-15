@@ -420,6 +420,9 @@ fn code(
         .max(1)
         .ilog2()
         .max(min_log);
+    if !textual && shared.small_binary_segments() {
+        segment_log = min_log;
+    }
     // At the fastest level (smaller binary segments), large binaries get segments of at least
     // 2 MiB that keep the threads evenly busy.
     if !textual && min_log < MIN_BINARY_SEGMENT_LOG {

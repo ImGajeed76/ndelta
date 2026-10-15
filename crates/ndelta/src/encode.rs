@@ -642,6 +642,12 @@ pub(crate) struct Config {
     /// Whether approximate copies' change flags also know whether the maps of reference
     /// targets predict a change there (smaller, slower to decode).
     predicted_flags: bool,
+    /// Whether large binary data is coded in segments of `1 << MIN_BINARY_SEGMENT_LOG`
+    /// bytes rather than about two per thread: the optimal parse spends most of its time where
+    /// the data changed most, and with large segments the threads waited for the slowest;
+    /// each segment also picks its own coding of approximate copies (fresh3 binaries at level
+    /// 3, 2 threads: -4.3% size, 1.16x faster).
+    small_binary_segments: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -758,10 +764,12 @@ impl Config {
                 mixed_literals: false,
                 predicted_flags: false,
                 follow: FOLLOW,
+                small_binary_segments: false,
             },
             2 => Self {
                 scan: false,
                 touch: false,
+                small_binary_segments: true,
                 far_stride: 8,
                 greedy: false,
                 fast: true,
@@ -778,6 +786,7 @@ impl Config {
                 fast_slack: 3,
                 older_targets: false,
                 approx_search: false,
+                small_binary_segments: true,
                 ..Self::level(4)
             },
             4 => Self {
@@ -810,6 +819,7 @@ impl Config {
                 mixed_literals: false,
                 predicted_flags: false,
                 follow: 0,
+                small_binary_segments: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -864,6 +874,7 @@ impl Config {
         c.mixed_literals = t("MIXLIT", usize::from(c.mixed_literals)) == 1;
         c.predicted_flags = t("PREDFLAGS", usize::from(c.predicted_flags)) == 1;
         c.follow = t("FOLLOW", c.follow);
+        c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
         c
     }
 
@@ -2397,6 +2408,11 @@ impl<'a> Shared<'a> {
     /// The smallest segment size of binary data, from the usual `1 << log`.
     pub(crate) const fn min_binary_segment_log(&self, log: u32) -> u32 {
         self.cfg.min_binary_segment_log(log)
+    }
+
+    /// Whether binary data takes the smallest segments (see `Config::small_binary_segments`).
+    pub(crate) const fn small_binary_segments(&self) -> bool {
+        self.cfg.small_binary_segments
     }
 
     /// A base position to start the cursor at for the segment `window`, which begins at
