@@ -14,6 +14,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 |---|---|
 | 1 (this document) | `0x42` (42) |
 | container layer, version 1 (below) | `0x43` (43) |
+| container layer, version 2: with xz streams (below) | `0x45` (45) |
 | filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
@@ -518,3 +519,25 @@ offset `pc` that is a multiple of 4 (with the whole word in the range): a BL (`v
 ADRP (`v & 0x9f000000 = 0x90000000`) gets its 21-bit page field (low 2 bits at 29..31,
 high 19 at 5..24) plus or minus `pc >> 12`, modulo `2^21`. Other bits are kept, so the
 headers and the code ranges read the same before and after.
+
+### Version 2: xz streams (`0x45`)
+
+As version 1, with these differences:
+
+- **Scan.** At positions holding the xz magic `fd 37 7a 58 5a 00`, a complete xz stream (one
+  stream, decoded by liblzma's stream decoder without concatenation) is a stream too. Its plain
+  text may be up to 2 GiB, and the scan stops at 4 GiB of plain text over all streams instead
+  of 1 GiB. Positions where decoding fails are passed over as with deflate.
+- **Manifest.** Each entry is `(gap, kind, plain, extra)`: varint, one byte, varint, varint.
+  Kind 0 is deflate, and `extra` bytes of preflate corrections follow as before. Kind 1 is xz,
+  and the `extra` bytes are the parameters: a preset byte (bits 0–6 the preset 0–9, bit 7
+  *extreme*), the integrity check ID of the xz format (0 none, 1 CRC32, 4 CRC64, 10 SHA-256),
+  and a varint block size.
+- **Rebuilding an xz stream.** With block size 0, liblzma's easy encoder at the preset and
+  check. Otherwise, liblzma's multithreaded stream encoder at the preset, check and block size;
+  its output doesn't depend on the thread count. This is liblzma 5.8.x as bundled by the
+  `liblzma-sys` crate 0.4.9, pinned, since the rebuilt bytes must match.
+
+Encoders write version 2 only when some stream of either side is an xz stream, and only from
+level 4. The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
+size comes from the stream's index), then verifies a full rebuild.

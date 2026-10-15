@@ -19,22 +19,45 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
 
-/// First byte of a container delta (version 1 of this layer); an ordinary delta follows its
-/// header.
+/// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
+/// delta follows its header.
 pub(crate) const CONTAINER_BYTE: u8 = 0x43;
+/// First byte of a container delta whose scan also expands xz streams (version 2).
+pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x45;
+
+/// Whether `delta` starts with a container layer.
+pub(crate) fn is_layer(delta: &[u8]) -> bool {
+    matches!(delta.first(), Some(&(CONTAINER_BYTE | CONTAINER_XZ_BYTE)))
+}
 /// Deflate streams shorter than this stay as they are.
 const MIN_STREAM: usize = 32;
 /// Inflating stops at this much plain text per stream, and at `MAX_PLAIN` over all of them,
 /// so that a hostile base cannot make the decoder inflate without end.
 const MAX_STREAM_PLAIN: usize = 256 << 20;
 const MAX_PLAIN: usize = 1 << 30;
+/// The same over all streams in version 2, which also expands xz streams.
+const MAX_PLAIN_XZ: usize = 4 << 30;
 
-/// A deflate stream in the data: where its compressed bytes are, and its plain text.
+/// How a stream is compressed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Deflate = 0,
+    Xz = 1,
+}
+
+/// A compressed stream in the data: where its compressed bytes are, and its plain text.
 struct Stream {
     start: usize,
     len: usize,
     plain: Vec<u8>,
+    kind: Kind,
 }
+
+/// An xz stream's magic bytes.
+const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
+/// Plain text of xz streams is limited to this per stream (xz archives of whole source trees
+/// run to gigabytes; their deflate counterparts stay below `MAX_STREAM_PLAIN`).
+const MAX_XZ_PLAIN: usize = 2 << 30;
 
 fn u16_at(data: &[u8], i: usize) -> usize {
     usize::from(data[i]) | usize::from(data[i + 1]) << 8
@@ -73,22 +96,26 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
 /// with a vectorized substring search that runs at most once over every byte.
 struct Signatures<'a> {
     data: &'a [u8],
-    next: [Option<usize>; 2],
+    next: [Option<usize>; 3],
+    /// How many of `SIGNATURES` are searched for: the xz magic only in version 2.
+    kinds: usize,
 }
 
-const SIGNATURES: [&[u8]; 2] = [&[0x1f, 0x8b, 8], b"PK\x03\x04"];
+const SIGNATURES: [&[u8]; 3] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC];
 
 impl<'a> Signatures<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            next: SIGNATURES.map(|s| memchr::memmem::find(data, s)),
+    fn new(data: &'a [u8], xz: bool) -> Self {
+        let kinds = if xz { 3 } else { 2 };
+        let mut next = [None; 3];
+        for (next, signature) in next.iter_mut().zip(SIGNATURES).take(kinds) {
+            *next = memchr::memmem::find(data, signature);
         }
+        Self { data, next, kinds }
     }
 
     /// The first signature at or after `from`.
     fn at_or_after(&mut self, from: usize) -> Option<usize> {
-        for (next, signature) in self.next.iter_mut().zip(SIGNATURES) {
+        for (next, signature) in self.next.iter_mut().zip(SIGNATURES).take(self.kinds) {
             if let Some(at) = *next
                 && at < from
             {
@@ -129,24 +156,47 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
     }
 }
 
-/// The deflate streams of `data`, found by the same scan on both sides.
-fn streams(data: &[u8]) -> Vec<Stream> {
+/// The compressed streams of `data`, found by the same scan on both sides: deflate streams,
+/// and with `xz` (version 2 of the layer) xz streams too.
+fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
     let mut found = Vec::new();
     let mut total = 0;
-    let mut signatures = Signatures::new(data);
+    let max_plain = if xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    let mut signatures = Signatures::new(data, xz);
     let mut i = 0;
-    while i < data.len() && total < MAX_PLAIN {
+    while i < data.len() && total < max_plain {
         let Some(next) = signatures.at_or_after(i) else {
             break;
         };
         i = next;
+        if xz && data[i..].starts_with(XZ_MAGIC) {
+            if let Some((len, plain)) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(max_plain - total))
+            {
+                total += plain.len();
+                found.push(Stream {
+                    start: i,
+                    len,
+                    plain,
+                    kind: Kind::Xz,
+                });
+                i += len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if let Some(start) = deflate_start(data, i)
             && let Some((len, plain)) =
-                inflate(&data[start..], MAX_STREAM_PLAIN.min(MAX_PLAIN - total))
+                inflate(&data[start..], MAX_STREAM_PLAIN.min(max_plain - total))
             && len >= MIN_STREAM
         {
             total += plain.len();
-            found.push(Stream { start, len, plain });
+            found.push(Stream {
+                start,
+                len,
+                plain,
+                kind: Kind::Deflate,
+            });
             i = start + len;
             continue;
         }
@@ -155,16 +205,202 @@ fn streams(data: &[u8]) -> Vec<Stream> {
     found
 }
 
-/// The base with the plain texts of its deflate `streams` appended, and where each one went.
-fn expanded(base: &[u8], streams: &[Stream]) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
+/// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
+/// is a complete stream of at most `limit` bytes of plain text.
+#[cfg(feature = "xz")]
+fn xz_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+    use liblzma::stream::{Action, Status, Stream as Lzma};
+    let mut lzma = Lzma::new_stream_decoder(u64::MAX, 0).ok()?;
+    let mut out: Vec<u8> = Vec::with_capacity((1 << 20).min(limit.max(1)));
+    loop {
+        if out.len() == out.capacity() {
+            if out.len() >= limit {
+                return None;
+            }
+            out.reserve(out.capacity().min(limit - out.len()).max(1 << 16));
+        }
+        let (read, made) = (lzma.total_in(), out.len());
+        let status = lzma
+            .process_vec(
+                data.get(usize::try_from(read).ok()?..)?,
+                &mut out,
+                Action::Finish,
+            )
+            .ok()?;
+        if status == Status::StreamEnd {
+            break;
+        }
+        if lzma.total_in() == read && out.len() == made && out.len() < out.capacity() {
+            return None;
+        }
+    }
+    (out.len() <= limit).then(|| (usize::try_from(lzma.total_in()).unwrap_or(usize::MAX), out))
+}
+
+#[cfg(not(feature = "xz"))]
+fn xz_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
+    None
+}
+
+/// How an xz stream was made: the preset (`0x80` set for extreme) and integrity check of the
+/// xz tools, and the block size of their multithreaded encoder (0: one block, without sizes in
+/// its header, as the single-threaded encoder writes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct XzParams {
+    preset: u8,
+    check: u8,
+    block_size: u64,
+}
+
+impl XzParams {
+    fn write(self, out: &mut Vec<u8>) {
+        out.push(self.preset);
+        out.push(self.check);
+        write_varint(out, self.block_size);
+    }
+
+    fn read(data: &[u8]) -> Result<Self, Error> {
+        let (&preset, rest) = data.split_first().ok_or(Error::Truncated)?;
+        let (&check, rest) = rest.split_first().ok_or(Error::Truncated)?;
+        let (block_size, used) = read_varint(rest)?;
+        if used != rest.len() || preset & 0x7f > 9 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            preset,
+            check,
+            block_size,
+        })
+    }
+}
+
+/// The xz stream of `plain` made with `params`, on `threads` threads (the output of the
+/// multithreaded encoder does not depend on how many).
+#[cfg(feature = "xz")]
+fn xz_deflate(plain: &[u8], params: XzParams, threads: usize) -> Option<Vec<u8>> {
+    use liblzma::stream::{Action, Check, MtStreamBuilder, Status, Stream as Lzma};
+    let check = match params.check {
+        0 => Check::None,
+        1 => Check::Crc32,
+        4 => Check::Crc64,
+        10 => Check::Sha256,
+        _ => return None,
+    };
+    let preset = u32::from(params.preset & 0x7f) | u32::from(params.preset >> 7) << 31;
+    let mut lzma = if params.block_size == 0 {
+        Lzma::new_easy_encoder(preset, check).ok()?
+    } else {
+        MtStreamBuilder::new()
+            .preset(preset)
+            .check(check)
+            .block_size(params.block_size)
+            .threads(u32::try_from(threads.max(1)).unwrap_or(1))
+            // Fewer threads rather than gigabytes at the high presets; the output is the same.
+            .memlimit_threading(XZ_THREADING_MEMORY)
+            .encoder()
+            .ok()?
+    };
+    let mut out = Vec::with_capacity(plain.len() / 4 + (1 << 16));
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(1 << 16));
+        }
+        let read = usize::try_from(lzma.total_in()).ok()?;
+        let status = lzma
+            .process_vec(plain.get(read..)?, &mut out, Action::Finish)
+            .ok()?;
+        if status == Status::StreamEnd {
+            return Some(out);
+        }
+    }
+}
+
+#[cfg(not(feature = "xz"))]
+fn xz_deflate(_: &[u8], _: XzParams, _: usize) -> Option<Vec<u8>> {
+    None
+}
+
+/// Memory the multithreaded xz encoder may use for more threads.
+#[cfg(feature = "xz")]
+const XZ_THREADING_MEMORY: u64 = 1 << 30;
+
+/// Presets to try, the likeliest first (`xz -6e` makes the Linux kernel's tarballs).
+const XZ_PRESETS: [u8; 20] = [
+    0x86, 0x89, 6, 9, 0x87, 0x88, 0x85, 0x84, 7, 8, 5, 4, 3, 2, 1, 0, 0x83, 0x82, 0x81, 0x80,
+];
+/// Candidates are first compared on the stream of this much plain text, in the first bytes of
+/// their compressed data (inside the first LZMA2 chunk, which spans at most 2 MiB).
+const XZ_PROBE: usize = 5 << 19;
+const XZ_PROBE_BYTES: usize = 1 << 14;
+
+/// Where the compressed data of the first block of an xz stream starts.
+fn xz_data_start(stream: &[u8]) -> Option<usize> {
+    Some(12 + (usize::from(*stream.get(12)?) + 1) * 4)
+}
+
+/// The uncompressed size of the first block in the index of the xz `stream`, if it has more
+/// than one block.
+fn xz_first_block(stream: &[u8]) -> Option<u64> {
+    let footer = stream.len().checked_sub(12)?;
+    let backward = u32::from_le_bytes(stream.get(footer + 4..footer + 8)?.try_into().ok()?);
+    let index = footer.checked_sub((usize::try_from(backward).ok()? + 1) * 4)?;
+    let records = stream.get(index + 1..footer)?;
+    let (count, used) = read_varint(records).ok()?;
+    let (_, unpadded) = read_varint(records.get(used..)?).ok()?;
+    let (size, _) = read_varint(records.get(used + unpadded..)?).ok()?;
+    (count > 1).then_some(size)
+}
+
+/// The parameters that make `stream` again from `plain`, if the xz tools' presets do.
+fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
+    let check = *stream.get(7)? & 0x0f;
+    let sizes = *stream.get(13)? & 0x80 != 0;
+    let block_size = if sizes {
+        xz_first_block(stream).unwrap_or(plain.len() as u64).max(1)
+    } else {
+        0
+    };
+    let original = stream.get(xz_data_start(stream)?..)?;
+    let probe_len = plain.len().min(XZ_PROBE);
+    let probe = &plain[..probe_len];
+    let found = XZ_PRESETS.into_iter().find(|&preset| {
+        let params = XzParams {
+            preset,
+            check,
+            block_size,
+        };
+        let Some(made) = xz_deflate(probe, params, 1) else {
+            return false;
+        };
+        if probe_len == plain.len() {
+            return made == stream;
+        }
+        let Some(data) = xz_data_start(&made).and_then(|at| made.get(at..)) else {
+            return false;
+        };
+        let n = XZ_PROBE_BYTES.min(data.len()).min(original.len());
+        n > 0 && data[..n] == original[..n]
+    })?;
+    let params = XzParams {
+        preset: found,
+        check,
+        block_size,
+    };
+    (xz_deflate(plain, params, threads)? == stream).then_some(params)
+}
+
+/// The base with the plain texts of its `streams` appended (taken out of them), and where
+/// each one went.
+fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
     let plain: usize = streams.iter().map(|s| s.plain.len()).sum();
     let mut out = Vec::with_capacity(base.len() + plain);
     out.extend_from_slice(base);
     let ranges = streams
-        .iter()
+        .iter_mut()
         .map(|s| {
             let at = out.len();
-            out.extend_from_slice(&s.plain);
+            // Plain texts can run to gigabytes: each is freed once it is in place.
+            out.extend_from_slice(&std::mem::take(&mut s.plain));
             at..out.len()
         })
         .collect();
@@ -177,12 +413,12 @@ pub(crate) type DexTable<'a> = (usize, &'a [u8]);
 /// A DEX remapping in the expanded base: the index of a base stream and its maps.
 type DexPair = (usize, crate::dex::Maps);
 
-/// Pairs the DEX files among `new` streams with those of the base (`base_streams`), the
+/// Pairs the DEX files among `new` streams with those of the base (`base_plains`), the
 /// closest in size first, and returns the maps of those whose numbering changed, by base
 /// stream index.
-fn dex_pairs(base_streams: &[Stream], new: &[&[u8]], threads: usize) -> Vec<DexPair> {
-    let mut free: Vec<usize> = (0..base_streams.len())
-        .filter(|&k| crate::dex::is_dex(&base_streams[k].plain))
+fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPair> {
+    let mut free: Vec<usize> = (0..base_plains.len())
+        .filter(|&k| crate::dex::is_dex(base_plains[k]))
         .collect();
     let mut wanted: Vec<&[u8]> = new
         .iter()
@@ -194,14 +430,14 @@ fn dex_pairs(base_streams: &[Stream], new: &[&[u8]], threads: usize) -> Vec<DexP
     let mut pairs = Vec::new();
     for plain in wanted {
         let Some(at) = (0..free.len())
-            .min_by_key(|&j| base_streams[free[j]].plain.len().abs_diff(plain.len()))
+            .min_by_key(|&j| base_plains[free[j]].len().abs_diff(plain.len()))
         else {
             break;
         };
         pairs.push((free.swap_remove(at), plain));
     }
     let maps = parallel_map(&pairs, threads, |&(k, plain)| {
-        crate::dex::maps(&base_streams[k].plain, plain).filter(|m| !m.is_identity())
+        crate::dex::maps(base_plains[k], plain).filter(|m| !m.is_identity())
     });
     let mut found: Vec<DexPair> = pairs
         .iter()
@@ -218,14 +454,60 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The streams of `new` and of `base`, and whether version 2 of the layer applies: `xz`
+/// allows it, and some stream of either side is an xz stream.
+fn scan_both(base: &[u8], new: &[u8], xz: bool) -> (Vec<Stream>, Vec<Stream>, bool) {
+    let found = streams(new, xz);
+    let base_streams = streams(base, xz);
+    let version2 = xz
+        && found
+            .iter()
+            .chain(&base_streams)
+            .any(|s| s.kind == Kind::Xz);
+    let total: usize = found
+        .iter()
+        .chain(&base_streams)
+        .map(|s| s.plain.len())
+        .sum();
+    if xz && !version2 && total >= MAX_PLAIN {
+        // Without xz streams the first version applies, whose scan stops at less plain text.
+        return (streams(new, false), streams(base, false), false);
+    }
+    (found, base_streams, version2)
+}
+
+/// A stream the encoder expands: the bytes before it, its kind, its plain text's length and
+/// the length of what rebuilds it.
+type Expanded = (usize, Kind, usize, usize);
+
+fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], version2: bool) {
+    out.push(if version2 {
+        CONTAINER_XZ_BYTE
+    } else {
+        CONTAINER_BYTE
+    });
+    write_varint(out, new_len as u64);
+    write_varint(out, manifest.len() as u64);
+    for &(gap, kind, plain, corrections) in manifest {
+        write_varint(out, gap as u64);
+        if version2 {
+            out.push(kind as u8);
+        }
+        write_varint(out, plain as u64);
+        write_varint(out, corrections as u64);
+    }
+}
+
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
 /// expanding.
 pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    let found = streams(new);
+    // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
+    // from level 4, where encoding is slow anyway.
+    let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
+    let (mut found, mut base_streams, version2) = scan_both(base, new, xz);
     if found.is_empty() {
         return None;
     }
-    let base_streams = streams(base);
     let verbatim: std::collections::HashSet<(usize, u64)> = base_streams
         .iter()
         .map(|s| (s.len, hash(&base[s.start..s.start + s.len])))
@@ -234,12 +516,21 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
         plain_text_limit: MAX_STREAM_PLAIN,
         ..PreflateConfig::default()
     };
-    let changed: Vec<&Stream> = found
-        .iter()
-        .filter(|s| !verbatim.contains(&(s.len, hash(&new[s.start..s.start + s.len]))))
+    let changed: Vec<usize> = (0..found.len())
+        .filter(|&k| {
+            let s = &found[k];
+            !verbatim.contains(&(s.len, hash(&new[s.start..s.start + s.len])))
+        })
         .collect();
-    let analysed = parallel_map(&changed, options.thread_count(), |s| {
+    let threads = options.thread_count();
+    let analysed = parallel_map(&changed, threads, |&k| {
+        let s = &found[k];
         let compressed = &new[s.start..s.start + s.len];
+        if s.kind == Kind::Xz {
+            let mut params = Vec::new();
+            xz_params(compressed, &s.plain, threads)?.write(&mut params);
+            return Some(params);
+        }
         // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
         let (result, plain) =
             std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, &config))
@@ -252,23 +543,32 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
     let mut raw_from = 0;
-    let mut plains: Vec<&[u8]> = Vec::new();
-    for (s, these) in changed.iter().zip(analysed) {
+    let mut plain_ranges = Vec::new();
+    for (&k, these) in changed.iter().zip(analysed) {
         let Some(these) = these else { continue };
-        plains.push(&s.plain);
+        let s = &mut found[k];
         body.extend_from_slice(&new[raw_from..s.start]);
-        body.extend_from_slice(&s.plain);
-        manifest.push((s.start - raw_from, s.plain.len(), these.len()));
+        let at = body.len();
+        // Plain texts can run to gigabytes: each is freed once it is in place.
+        body.extend_from_slice(&std::mem::take(&mut s.plain));
+        plain_ranges.push(at..body.len());
+        manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
         corrections.extend_from_slice(&these);
         raw_from = s.start + s.len;
     }
+    drop(found);
     if manifest.is_empty() {
         return None;
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
-    let (mut base_plain, ranges) = expanded(base, &base_streams);
-    let pairs = dex_pairs(&base_streams, &plains, options.thread_count());
+    let (mut base_plain, ranges) = expanded(base, &mut base_streams);
+    drop(base_streams);
+    let pairs = {
+        let base_plains: Vec<&[u8]> = ranges.iter().map(|r| &base_plain[r.clone()]).collect();
+        let plains: Vec<&[u8]> = plain_ranges.iter().map(|r| &body[r.clone()]).collect();
+        dex_pairs(&base_plains, &plains, options.thread_count())
+    };
     let mut out = Vec::new();
     if !pairs.is_empty() {
         out.push(crate::filter::FILTER_BYTE);
@@ -288,14 +588,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
         }
     }
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
-    out.push(CONTAINER_BYTE);
-    write_varint(&mut out, new.len() as u64);
-    write_varint(&mut out, manifest.len() as u64);
-    for (gap, plain, corrections) in manifest {
-        write_varint(&mut out, gap as u64);
-        write_varint(&mut out, plain as u64);
-        write_varint(&mut out, corrections as u64);
-    }
+    write_header(&mut out, new.len(), &manifest, version2);
     out.extend_from_slice(&inner);
     Some(out)
 }
@@ -341,9 +634,9 @@ fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
     usize::try_from(value).map_err(|_| Error::Corrupt)
 }
 
-/// The length of the data a container delta (after its first byte) rebuilds.
+/// The length of the data a container delta rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    read_usize(delta, &mut 0)
+    read_usize(delta, &mut 1)
 }
 
 /// The DEX maps of filter 4 (after the filter number): the base streams they remap, by index
@@ -364,20 +657,26 @@ pub(crate) fn split_dex(delta: &[u8]) -> Result<(Vec<DexTable<'_>>, &[u8]), Erro
         next = k.checked_add(1).ok_or(Error::Corrupt)?;
     }
     match delta.get(pos..) {
-        Some([CONTAINER_BYTE, rest @ ..]) => Ok((pairs, rest)),
+        Some(rest) if is_layer(rest) => Ok((pairs, rest)),
         _ => Err(Error::Corrupt),
     }
 }
 
-/// Rebuilds the new data from a container delta (after its first byte); `dex` lists the base
-/// streams to remap first, with their maps (filter 4).
+/// Rebuilds the new data from a container delta; `dex` lists the base streams to remap first,
+/// with their maps (filter 4).
 pub(crate) fn decode(
     base: &[u8],
     delta: &[u8],
     limit: usize,
     dex: &[DexTable<'_>],
 ) -> Result<Vec<u8>, Error> {
-    let mut pos = 0;
+    let version2 = match delta.first() {
+        Some(&CONTAINER_BYTE) => false,
+        Some(&CONTAINER_XZ_BYTE) if cfg!(feature = "xz") => true,
+        Some(&CONTAINER_XZ_BYTE) => return Err(Error::UnsupportedVersion),
+        _ => return Err(Error::Corrupt),
+    };
+    let mut pos = 1;
     let new_len = read_usize(delta, &mut pos)?;
     if new_len > limit {
         return Err(Error::TooLarge);
@@ -386,29 +685,42 @@ pub(crate) fn decode(
     let mut manifest = Vec::new();
     for _ in 0..count {
         let gap = read_usize(delta, &mut pos)?;
+        let kind = if version2 {
+            let kind = *delta.get(pos).ok_or(Error::Truncated)?;
+            pos += 1;
+            match kind {
+                0 => Kind::Deflate,
+                1 => Kind::Xz,
+                _ => return Err(Error::Corrupt),
+            }
+        } else {
+            Kind::Deflate
+        };
         let plain = read_usize(delta, &mut pos)?;
         let corrections = read_usize(delta, &mut pos)?;
-        manifest.push((gap, plain, corrections));
+        manifest.push((gap, kind, plain, corrections));
         if pos > delta.len() {
             return Err(Error::Truncated);
         }
     }
-    let base_streams = streams(base);
-    let (mut base_plain, ranges) = expanded(base, &base_streams);
+    let mut base_streams = streams(base, version2);
+    let (mut base_plain, ranges) = expanded(base, &mut base_streams);
+    drop(base_streams);
     for &(k, table) in dex {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
         let maps = crate::dex::read_maps(table, &base_plain[range.clone()])?;
         let remapped = crate::dex::remap(&base_plain[range.clone()], &maps);
         base_plain[range].copy_from_slice(&remapped);
     }
+    let max_plain = if version2 { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let body = crate::decode_with_limit(
         &base_plain,
-        &delta[pos..],
-        MAX_PLAIN.saturating_add(new_len),
+        delta.get(pos..).ok_or(Error::Truncated)?,
+        max_plain.saturating_add(new_len),
     )?;
     let corrections_len = manifest
         .iter()
-        .try_fold(0usize, |sum, m| sum.checked_add(m.2))
+        .try_fold(0usize, |sum, m| sum.checked_add(m.3))
         .ok_or(Error::Corrupt)?;
     let split = body
         .len()
@@ -417,7 +729,7 @@ pub(crate) fn decode(
     let (text, mut corrections) = body.split_at(split);
     let mut pieces = Vec::with_capacity(manifest.len());
     let mut at = 0usize;
-    for (gap, plain, correction) in manifest {
+    for (gap, kind, plain, correction) in manifest {
         let raw = text
             .get(at..at.checked_add(gap).ok_or(Error::Corrupt)?)
             .ok_or(Error::Corrupt)?;
@@ -428,16 +740,20 @@ pub(crate) fn decode(
         at += plain.len();
         let (these, rest) = corrections.split_at(correction);
         corrections = rest;
-        pieces.push((raw, plain, these));
+        pieces.push((raw, kind, plain, these));
     }
-    let streams = parallel_map(&pieces, crate::threads_available(), |&(_, plain, these)| {
+    let threads = crate::threads_available();
+    let streams = parallel_map(&pieces, threads, |&(_, kind, plain, these)| {
+        if kind == Kind::Xz {
+            return xz_deflate(plain, XzParams::read(these).ok()?, threads);
+        }
         // Damaged corrections can trip preflate's assertions: a corrupt delta, not a crash.
         std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))
             .ok()
             .and_then(Result::ok)
     });
     let mut out = Vec::with_capacity(new_len);
-    for ((raw, _, _), stream) in pieces.iter().zip(streams) {
+    for ((raw, _, _, _), stream) in pieces.iter().zip(streams) {
         out.extend_from_slice(raw);
         out.extend_from_slice(&stream.ok_or(Error::Corrupt)?);
         if out.len() > new_len {
@@ -548,6 +864,48 @@ mod tests {
                 }
             }
             let _ = crate::decode(&base, &delta[..i]);
+        }
+    }
+    #[cfg(feature = "xz")]
+    #[test]
+    fn xz_contents_are_delta_coded_from_level_4() {
+        use super::{XzParams, xz_deflate};
+        let old = text(7, 300_000);
+        let mut new = old.clone();
+        new.splice(5_000..5_000, b"an inserted line\n".iter().copied());
+        new[200_000] = b'@';
+        for params in [
+            XzParams {
+                preset: 0x86,
+                check: 4,
+                block_size: 0,
+            },
+            XzParams {
+                preset: 3,
+                check: 1,
+                block_size: 64 << 10,
+            },
+        ] {
+            let base = xz_deflate(&old, params, 2).unwrap();
+            let target = xz_deflate(&new, params, 2).unwrap();
+            let delta = crate::encode_with(&base, &target, crate::Options::level(4));
+            assert_eq!(delta[0], super::CONTAINER_XZ_BYTE, "{params:?}");
+            assert!(delta.len() < 2_000, "{params:?}: {}", delta.len());
+            assert_eq!(crate::decode(&base, &delta).unwrap(), target);
+            assert_eq!(
+                crate::decoded_len(base.len(), &delta).unwrap(),
+                target.len()
+            );
+            // The default level leaves xz streams alone.
+            let quick = crate::encode(&base, &target);
+            assert_ne!(quick[0], super::CONTAINER_XZ_BYTE);
+            assert_eq!(crate::decode(&base, &quick).unwrap(), target);
+            for i in (1..delta.len()).step_by(7) {
+                let mut bad = delta.clone();
+                bad[i] ^= 0x5a;
+                let _ = crate::decode(&base, &bad);
+                let _ = crate::decode(&base, &delta[..i]);
+            }
         }
     }
 }

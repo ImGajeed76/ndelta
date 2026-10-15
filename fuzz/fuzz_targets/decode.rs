@@ -4,6 +4,21 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::OnceLock;
 
 /// A base holding a gzip member, so that container deltas expand it.
+/// A base holding an xz stream (`xz -1`), so that version 2 container deltas expand it.
+fn xz_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let text: Vec<u8> = b"let y = x + 1;\n".iter().copied().cycle().take(8192).collect();
+        let mut stream =
+            liblzma::stream::Stream::new_easy_encoder(1, liblzma::stream::Check::Crc32).unwrap();
+        let mut out = Vec::with_capacity(1 << 16);
+        stream
+            .process_vec(&text, &mut out, liblzma::stream::Action::Finish)
+            .unwrap();
+        out
+    })
+}
+
 fn gzip_base() -> &'static [u8] {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -163,6 +178,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(&base, data, 1 << 24);
     let _ = ndelta::decode_with_limit(&[], data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(pe_base(), data, 1 << 24);

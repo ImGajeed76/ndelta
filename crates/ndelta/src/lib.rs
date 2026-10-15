@@ -329,8 +329,8 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         return decoded_len(base_len, inner);
     }
     #[cfg(feature = "containers")]
-    if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
-        return container::decoded_len(rest);
+    if container::is_layer(delta) {
+        return container::decoded_len(delta);
     }
     let (head, _) = read_varint(versioned(delta)?)?;
     let (_, _, zigzag) = parse_header(head);
@@ -744,8 +744,8 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         return Ok(out);
     }
     #[cfg(feature = "containers")]
-    if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
-        return container::decode(base, rest, limit, &[]);
+    if container::is_layer(delta) {
+        return container::decode(base, delta, limit, &[]);
     }
     let delta = versioned(delta)?;
     let (head, mut used) = read_varint(delta)?;

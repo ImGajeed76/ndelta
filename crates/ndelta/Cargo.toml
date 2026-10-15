@@ -13,11 +13,15 @@ memchr = { version = "2", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 # Pinned: its corrections are part of the container layer's format.
 preflate-rs = { version = "=0.7.6", optional = true }
+# Pinned: rebuilt xz streams must come out of the same encoder.
+liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"], optional = true }
 
 [features]
-default = ["containers"]
+default = ["containers", "xz"]
 # Deltas of the contents of gzip members and zip entries (`container.rs`).
 containers = ["dep:memchr", "dep:miniz_oxide", "dep:preflate-rs"]
+# xz streams in the container layer (version 2), rebuilt with liblzma.
+xz = ["containers", "dep:liblzma"]
 research = []
 
 [[example]]

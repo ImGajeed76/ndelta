@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 ndelta = { path = "../crates/ndelta" }
 miniz_oxide = "0.9"
+liblzma = { version = "=0.4.8", default-features = false, features = ["static"] }
 
 [[bin]]
 name = "decode"
@@ -27,3 +28,6 @@ doc = false
 bench = false
 
 [workspace]
+
+[patch.crates-io]
+preflate-rs = { path = "../vendor/preflate-rs" }
