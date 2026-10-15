@@ -359,7 +359,8 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             new.len(),
             cfg.near_only(),
             threads,
-        );
+        )
+        .with_abandon();
         let coded = code(
             base,
             new,
@@ -368,10 +369,12 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             simple.as_deref(),
             (prefix, suffix),
         );
-        if coded.len() <= LAZY_INDEX_ACCEPT {
-            return coded;
+        if !index.abandoned() {
+            if coded.len() <= LAZY_INDEX_ACCEPT {
+                return coded;
+            }
+            near = Some(coded);
         }
-        near = Some(coded);
     }
     let shared = encode::Shared::build(
         base,
@@ -407,7 +410,7 @@ fn code(
 ) -> Vec<u8> {
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
-    let textual = encode::looks_textual(new);
+    let textual = shared.looks_textual(new);
     let min_log = if textual {
         MIN_SEGMENT_LOG
     } else {

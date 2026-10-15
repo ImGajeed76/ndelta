@@ -329,14 +329,21 @@ impl<const LEN: usize> Index<LEN> {
         }
     }
 
-    /// Inserts up to `NEAR_BATCH` `positions` in order, as `insert` would, asking for all
+    /// Inserts the positions from `start` below `end` that are multiples of `dense` but not
+    /// of `far`, in order, as `insert` would (at most `NEAR_BATCH` of them), asking for all
     /// their buckets first: a parser's dense index is larger than the cache.
     #[inline]
-    fn insert_prefetched(&mut self, data: &[u8], positions: impl Iterator<Item = usize>) {
+    fn insert_block(&mut self, data: &[u8], (start, end): (usize, usize), dense: usize, far: usize) {
         let mut batch = [(0u32, 0u32); NEAR_BATCH];
         let mut n = 0;
-        for pos in positions.take(NEAR_BATCH) {
-            if pos + LEN <= data.len() && pos < MAX_INDEXED {
+        let stop = end
+            .min((data.len() + 1).saturating_sub(LEN))
+            .min(MAX_INDEXED);
+        let mut pos = start.next_multiple_of(dense);
+        // `pos % far`, kept up to date without dividing.
+        let mut rem = pos % far;
+        while pos < stop && n < NEAR_BATCH {
+            if rem != 0 {
                 let h = slot_hash::<LEN>(data, pos, self.bits);
                 prefetch(&self.slots, h * self.ways);
                 #[allow(clippy::cast_possible_truncation)]
@@ -344,6 +351,11 @@ impl<const LEN: usize> Index<LEN> {
                     batch[n] = (h as u32, Self::value(self.floor, pos));
                 }
                 n += 1;
+            }
+            pos += dense;
+            rem += dense;
+            while rem >= far {
+                rem -= far;
             }
         }
         for &(h, value) in &batch[..n] {
@@ -878,6 +890,11 @@ const SCAN_RESUME: usize = 4;
 /// Positions at each end of a copy [`Parser::scan`] adds to the target index.
 const SCAN_TARGET_EDGE: usize = 4;
 
+/// A parse that may give up does so beyond this many operations or literals: no fast-layout
+/// delta that large comes out at `LAZY_INDEX_ACCEPT` bytes.
+const ABANDON_OPS: usize = 256;
+const ABANDON_LITERALS: usize = 1024;
+
 /// Block of [`Parser::approximate_extension`].
 const FOLLOW_BLOCK: usize = 16;
 
@@ -1054,6 +1071,9 @@ struct Parser<'a> {
     offset: usize,
     /// Length of all of the new data.
     full_len: usize,
+    /// Set when this parse gives up: it already holds too much to be the small delta it was
+    /// tried for (see [`Shared::with_abandon`]).
+    abandon: Option<&'a std::sync::atomic::AtomicBool>,
     /// Dense index of the base around where this parse left diagonals.
     near: Option<Near>,
 }
@@ -1138,10 +1158,7 @@ impl Near {
             }
             self.touched[word] |= bit;
             let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
-            let positions = (start.next_multiple_of(self.dense)..end)
-                .step_by(self.dense)
-                .filter(|q| !q.is_multiple_of(self.far));
-            self.index.insert_prefetched(base, positions);
+            self.index.insert_block(base, (start, end), self.dense, self.far);
         }
     }
 }
@@ -1831,7 +1848,15 @@ impl Parser<'_> {
         // The positions up to which the target index is filled.
         let mut indexed = 0;
         let mut i = 0;
+        // Literals in the operations so far, for giving up.
+        let mut literals = 0;
         while i < n {
+            if let Some(flag) = self.abandon
+                && (self.ops.len() > ABANDON_OPS || literals + (i - pending) > ABANDON_LITERALS)
+            {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
             let search = self.misses < self.cfg.skip_after
                 || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
             let aligned = anchor.map(|(b, o)| b + (i - o));
@@ -1891,6 +1916,7 @@ impl Parser<'_> {
             if from > pending {
                 self.ops.push((None, from - pending));
                 self.st.push_literals(from - pending);
+                literals += from - pending;
             }
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
@@ -2182,8 +2208,13 @@ pub(crate) struct Shared<'a> {
     cfg: Config,
     /// Whether the new data as a whole looks binary, at a level that scans binary data.
     binary: bool,
+    /// Whether the new data as a whole looks like text (`None` without the new data).
+    textual: Option<bool>,
     /// With a sparse shared index, the dense and sparse strides for the parsers' own.
     touch: Option<(usize, usize)>,
+    /// If set, parses give up once they are clearly larger than `LAZY_INDEX_ACCEPT` bytes
+    /// would allow, and set it.
+    abandon: Option<std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> Shared<'a> {
@@ -2207,7 +2238,8 @@ impl<'a> Shared<'a> {
                 (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
             )
         });
-        let binary = cfg.scan && new.is_some_and(|new| !looks_textual(new));
+        let textual = new.map(looks_textual);
+        let binary = cfg.scan && textual == Some(false);
         // Binary data changes all over: unless the base around the edits is much larger
         // than the new data (a slice of a large file), the scan's parsers would index most
         // of it anyway, and looking into two indexes made them slower (hb +11% time). Only
@@ -2269,7 +2301,9 @@ impl<'a> Shared<'a> {
             sa,
             cfg,
             binary,
+            textual,
             touch: touch.then_some((dense, far)),
+            abandon: None,
         }
     }
 
@@ -2404,6 +2438,7 @@ impl<'a> Shared<'a> {
             ops: Vec::new(),
             offset: start,
             full_len: self.new_len,
+            abandon: self.abandon.as_ref(),
             near: self
                 .touch
                 .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()))),
@@ -2419,21 +2454,48 @@ impl<'a> Shared<'a> {
         cursor: usize,
     ) -> (Vec<u8>, Layout) {
         let (ops, cfg, inline) = self.parse(new, start, cursor);
+        if self.abandoned() {
+            return (Vec::new(), Layout::Fast);
+        }
         self.code_ops(new, &ops, cursor, cfg, inline, true)
+    }
+
+    /// Makes parses give up once they hold more than `ABANDON_OPS` operations or
+    /// `ABANDON_LITERALS` literals: for a first, near-only try whose result is kept only if
+    /// tiny.
+    pub(crate) fn with_abandon(mut self) -> Self {
+        self.abandon = Some(std::sync::atomic::AtomicBool::new(false));
+        self
+    }
+
+    /// Whether a parse gave up (see [`Shared::with_abandon`]).
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandon
+            .as_ref()
+            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// [`looks_textual`] for `new`, a segment of the new data, known already if it is all
+    /// of it.
+    pub(crate) fn looks_textual(&self, new: &[u8]) -> bool {
+        match self.textual {
+            Some(textual) if new.len() == self.new_len => textual,
+            _ => looks_textual(new),
+        }
     }
 
     /// The settings for `new`: the static tables were fitted to text; on machine code and
     /// other binary data they misprice the parse, so that is priced with the adaptive model.
     fn config_for(&self, new: &[u8]) -> Config {
         let mut cfg = self.cfg;
-        if (cfg.fast || cfg.long_target) && !cfg.greedy && !looks_textual(new) {
+        if (cfg.fast || cfg.long_target) && !cfg.greedy && !self.looks_textual(new) {
             cfg.fast = false;
             // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
             cfg.long_target = false;
         }
         // In binary data, text-like segments (string tables, scripts) are scanned too: the
         // text parse took twice as long, for 1% less.
-        cfg.scan = cfg.scan && (self.binary || !looks_textual(new));
+        cfg.scan = cfg.scan && (self.binary || !self.looks_textual(new));
         cfg
     }
 
@@ -2475,6 +2537,12 @@ impl<'a> Shared<'a> {
         let parsed = crate::parallel(starts.len(), threads, |k| {
             self.parse(window(k), starts[k], cursors[k])
         });
+        if self.abandoned() {
+            return Windows {
+                joined: (Vec::new(), Layout::Fast),
+                segments: Vec::new(),
+            };
+        }
         let absolute: Ops = parsed
             .iter()
             .zip(cursors)
