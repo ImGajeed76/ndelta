@@ -9,6 +9,10 @@
 //! predicts the choices of zlib-like encoders and records where the stream differs. The
 //! expanded new data is then an ordinary delta against the expanded base. Streams preflate
 //! cannot reproduce, and those the base holds verbatim, stay as they are.
+//!
+//! DEX files among the streams (the code of an `.apk`): each expanded new one is paired with a
+//! base one, whose plain text in the expanded base is rewritten into the new one's numbering
+//! ([`crate::dex`]); the maps go in front, in the filter layer (filter 4).
 
 use crate::{Error, Options, read_varint, write_varint};
 use miniz_oxide::inflate::TINFLStatus;
@@ -151,16 +155,61 @@ fn streams(data: &[u8]) -> Vec<Stream> {
     found
 }
 
-/// The base with the plain texts of its deflate streams appended.
-fn expanded_base(base: &[u8]) -> Vec<u8> {
-    let streams = streams(base);
+/// The base with the plain texts of its deflate `streams` appended, and where each one went.
+fn expanded(base: &[u8], streams: &[Stream]) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
     let plain: usize = streams.iter().map(|s| s.plain.len()).sum();
     let mut out = Vec::with_capacity(base.len() + plain);
     out.extend_from_slice(base);
-    for s in &streams {
-        out.extend_from_slice(&s.plain);
+    let ranges = streams
+        .iter()
+        .map(|s| {
+            let at = out.len();
+            out.extend_from_slice(&s.plain);
+            at..out.len()
+        })
+        .collect();
+    (out, ranges)
+}
+
+/// Filter 4's maps of one base stream: its index and the maps' bytes.
+pub(crate) type DexTable<'a> = (usize, &'a [u8]);
+
+/// A DEX remapping in the expanded base: the index of a base stream and its maps.
+type DexPair = (usize, crate::dex::Maps);
+
+/// Pairs the DEX files among `new` streams with those of the base (`base_streams`), the
+/// closest in size first, and returns the maps of those whose numbering changed, by base
+/// stream index.
+fn dex_pairs(base_streams: &[Stream], new: &[&[u8]], threads: usize) -> Vec<DexPair> {
+    let mut free: Vec<usize> = (0..base_streams.len())
+        .filter(|&k| crate::dex::is_dex(&base_streams[k].plain))
+        .collect();
+    let mut wanted: Vec<&[u8]> = new
+        .iter()
+        .copied()
+        .filter(|p| crate::dex::is_dex(p))
+        .collect();
+    // The largest first: they have the most to gain.
+    wanted.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    let mut pairs = Vec::new();
+    for plain in wanted {
+        let Some(at) = (0..free.len())
+            .min_by_key(|&j| base_streams[free[j]].plain.len().abs_diff(plain.len()))
+        else {
+            break;
+        };
+        pairs.push((free.swap_remove(at), plain));
     }
-    out
+    let maps = parallel_map(&pairs, threads, |&(k, plain)| {
+        crate::dex::maps(&base_streams[k].plain, plain).filter(|m| !m.is_identity())
+    });
+    let mut found: Vec<DexPair> = pairs
+        .iter()
+        .zip(maps)
+        .filter_map(|(&(k, _), maps)| Some((k, maps?)))
+        .collect();
+    found.sort_unstable_by_key(|&(k, _)| k);
+    found
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -203,8 +252,10 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
     let mut raw_from = 0;
+    let mut plains: Vec<&[u8]> = Vec::new();
     for (s, these) in changed.iter().zip(analysed) {
         let Some(these) = these else { continue };
+        plains.push(&s.plain);
         body.extend_from_slice(&new[raw_from..s.start]);
         body.extend_from_slice(&s.plain);
         manifest.push((s.start - raw_from, s.plain.len(), these.len()));
@@ -216,13 +267,28 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
-    let mut base_plain = Vec::with_capacity(base.len());
-    base_plain.extend_from_slice(base);
-    for s in &base_streams {
-        base_plain.extend_from_slice(&s.plain);
+    let (mut base_plain, ranges) = expanded(base, &base_streams);
+    let pairs = dex_pairs(&base_streams, &plains, options.thread_count());
+    let mut out = Vec::new();
+    if !pairs.is_empty() {
+        out.push(crate::filter::FILTER_BYTE);
+        write_varint(&mut out, crate::filter::CONTAINER_DEX);
+        write_varint(&mut out, pairs.len() as u64);
+        let mut last = 0;
+        for (k, maps) in &pairs {
+            let range = ranges[*k].clone();
+            let remapped = crate::dex::remap(&base_plain[range.clone()], maps);
+            base_plain[range].copy_from_slice(&remapped);
+            let mut table = Vec::new();
+            crate::dex::write_maps(maps, &mut table);
+            write_varint(&mut out, (k - last) as u64);
+            write_varint(&mut out, table.len() as u64);
+            out.extend_from_slice(&table);
+            last = k + 1;
+        }
     }
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
-    let mut out = vec![CONTAINER_BYTE];
+    out.push(CONTAINER_BYTE);
     write_varint(&mut out, new.len() as u64);
     write_varint(&mut out, manifest.len() as u64);
     for (gap, plain, corrections) in manifest {
@@ -280,8 +346,37 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
     read_usize(delta, &mut 0)
 }
 
-/// Rebuilds the new data from a container delta (after its first byte).
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+/// The DEX maps of filter 4 (after the filter number): the base streams they remap, by index
+/// among the base's streams, with their maps; and the container delta after them.
+pub(crate) fn split_dex(delta: &[u8]) -> Result<(Vec<DexTable<'_>>, &[u8]), Error> {
+    let mut pos = 0;
+    let count = read_usize(delta, &mut pos)?;
+    let mut pairs = Vec::new();
+    let mut next = 0usize;
+    for _ in 0..count {
+        let k = next
+            .checked_add(read_usize(delta, &mut pos)?)
+            .ok_or(Error::Corrupt)?;
+        let len = read_usize(delta, &mut pos)?;
+        let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
+        pairs.push((k, delta.get(pos..end).ok_or(Error::Truncated)?));
+        pos = end;
+        next = k.checked_add(1).ok_or(Error::Corrupt)?;
+    }
+    match delta.get(pos..) {
+        Some([CONTAINER_BYTE, rest @ ..]) => Ok((pairs, rest)),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+/// Rebuilds the new data from a container delta (after its first byte); `dex` lists the base
+/// streams to remap first, with their maps (filter 4).
+pub(crate) fn decode(
+    base: &[u8],
+    delta: &[u8],
+    limit: usize,
+    dex: &[DexTable<'_>],
+) -> Result<Vec<u8>, Error> {
     let mut pos = 0;
     let new_len = read_usize(delta, &mut pos)?;
     if new_len > limit {
@@ -298,7 +393,14 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
             return Err(Error::Truncated);
         }
     }
-    let base_plain = expanded_base(base);
+    let base_streams = streams(base);
+    let (mut base_plain, ranges) = expanded(base, &base_streams);
+    for &(k, table) in dex {
+        let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
+        let maps = crate::dex::read_maps(table, &base_plain[range.clone()])?;
+        let remapped = crate::dex::remap(&base_plain[range.clone()], &maps);
+        base_plain[range].copy_from_slice(&remapped);
+    }
     let body = crate::decode_with_limit(
         &base_plain,
         &delta[pos..],

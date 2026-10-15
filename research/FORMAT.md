@@ -432,9 +432,10 @@ when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smal
 Filter 2: the exception table of x86-64 Windows images; the encoder uses it at every level
 when both base and new have one. Filter 3: DEX files, at every level when both are DEX
 files and their ID tables do not all keep their indices (and, below 4096 bytes, only if
-smaller than the delta without it).
+smaller than the delta without it). Filter 4: DEX files inside compressed containers (see
+"Filter 4" below); decoders built without the container layer refuse it.
 
-**Delta:** `0x44`, varint filter (1, 2 or 3), for filter 3 the maps (below), then an
+**Delta:** `0x44`, varint filter (1, 2, 3 or 4), for filter 3 the maps (below), then an
 ordinary delta (starting with `0x42`)
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
@@ -475,6 +476,17 @@ file.
 - The encoder matches entries by content: strings by their bytes, types by their string,
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
+
+**Filter 4 (DEX in containers)**: `0x44`, varint 4, varint `count`, then per remapped base
+stream a varint gap (its index among the base's deflate streams, as the container layer
+finds them, minus the previous one's index plus one; the first's is its index), a varint
+length and that many bytes of maps (as for filter 3, read against that stream's plain
+text, which must be a DEX file); then a container delta (from its `0x43` byte on). Decoding:
+build the expanded base, rewrite each listed stream's plain text in place as filter 3
+rewrites a base (its length stays), and decode the container delta against that expanded
+base. The encoder pairs each expanded new stream that is a DEX file with a base DEX stream,
+the largest new ones first, each taking the unpaired base one closest in size, and lists
+the pairs whose maps are not all identity.
 
 **Filter 2 (`.pdata`)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
 u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and

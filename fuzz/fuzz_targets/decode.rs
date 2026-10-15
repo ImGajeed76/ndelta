@@ -133,6 +133,25 @@ fn dex_base() -> &'static [u8] {
     })
 }
 
+/// [`dex_base`] deflated in a zip entry (an APK), for DEX maps in the container layer
+/// (filter 4).
+fn zip_dex_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let dex = dex_base();
+        let data = miniz_oxide::deflate::compress_to_vec(dex, 6);
+        let mut out = b"PK\x03\x04".to_vec();
+        out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(dex.len() as u32).to_le_bytes());
+        out.extend_from_slice(&11u16.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(b"classes.dex");
+        out.extend_from_slice(&data);
+        out
+    })
+}
+
 // Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
 // that the container layer catches inside preflate are not ours: they turn into errors, so
 // the hook stays quiet and only panics that escape fail the run.
@@ -148,4 +167,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(pe_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
 });

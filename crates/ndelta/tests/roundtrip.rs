@@ -546,6 +546,70 @@ fn dex_indices_shift_after_insertions() {
     }
 }
 
+/// A deflated zip entry (local header and data).
+#[cfg(feature = "containers")]
+#[allow(clippy::cast_possible_truncation)]
+fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
+    let data = miniz_oxide::deflate::compress_to_vec(plain, 6);
+    let mut out = b"PK\x03\x04".to_vec();
+    out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+/// Zip archives (an APK) of two DEX files that swapped places, with names inserted into
+/// both: the container layer pairs them by size and remaps the base's (filter 4).
+#[cfg(feature = "containers")]
+#[test]
+fn dex_files_in_zip_archives_are_remapped() {
+    let names: Vec<String> = (0..700).map(|i| format!("name{i:05}")).collect();
+    let others: Vec<String> = (0..300).map(|i| format!("other{i:04}")).collect();
+    let insert = |list: &[String], at: &[usize]| {
+        let mut more = list.to_vec();
+        more.extend(at.iter().map(|&k| format!("{}x", list[k])));
+        more.sort();
+        more
+    };
+    let base = [
+        zip_entry("classes.dex", &dex(&names, 7)),
+        zip_entry("classes2.dex", &dex(&others, 8)),
+    ]
+    .concat();
+    let new = [
+        zip_entry("classes.dex", &dex(&insert(&others, &[5, 200]), 8)),
+        zip_entry("classes2.dex", &dex(&insert(&names, &[3, 150, 420]), 7)),
+        b"tail".to_vec(),
+    ]
+    .concat();
+    for level in [1, 3, 5] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(&delta[..2], &[0x44, 4], "level {level}: DEX maps in a container");
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+        let unmapped = ndelta::encode_with(
+            &base,
+            &new,
+            ndelta::Options::level(level).containers(false),
+        );
+        assert!(delta.len() < unmapped.len(), "level {level}");
+    }
+    let delta = ndelta::encode(&base, &new);
+    let mut rng = Rng(6);
+    for _ in 0..300 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decoded_len(base.len(), &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

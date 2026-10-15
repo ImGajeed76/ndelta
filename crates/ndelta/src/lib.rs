@@ -313,6 +313,12 @@ const CONTAINER_SURE: usize = 16;
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
+        if choice == filter::CONTAINER_DEX {
+            #[cfg(feature = "containers")]
+            return container::decoded_len(container::split_dex(inner)?.1);
+            #[cfg(not(feature = "containers"))]
+            return Err(Error::UnsupportedVersion);
+        }
         let inner = if choice == filter::DEX {
             let (len, used) = read_varint(inner)?;
             let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
@@ -708,6 +714,15 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
+        if choice == filter::CONTAINER_DEX {
+            #[cfg(feature = "containers")]
+            {
+                let (dex, inner) = container::split_dex(inner)?;
+                return container::decode(base, inner, limit, &dex);
+            }
+            #[cfg(not(feature = "containers"))]
+            return Err(Error::UnsupportedVersion);
+        }
         if choice == filter::DEX {
             let (len, used) = read_varint(inner)?;
             let end = usize::try_from(len)
@@ -730,7 +745,7 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     }
     #[cfg(feature = "containers")]
     if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
-        return container::decode(base, rest, limit);
+        return container::decode(base, rest, limit, &[]);
     }
     let delta = versioned(delta)?;
     let (head, mut used) = read_varint(delta)?;

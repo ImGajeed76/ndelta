@@ -29,6 +29,7 @@ name = "train"
 required-features = ["research"]
 
 [dev-dependencies]
+miniz_oxide = "0.9"
 
 [lints]
 workspace = true
