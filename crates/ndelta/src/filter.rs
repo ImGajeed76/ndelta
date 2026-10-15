@@ -23,6 +23,9 @@ pub(crate) const PE_PDATA: u64 = 2;
 pub(crate) const DEX: u64 = 3;
 /// DEX files inside compressed containers ([`crate::container`]): maps, then a container delta.
 pub(crate) const CONTAINER_DEX: u64 = 4;
+/// DEX and Java class files inside compressed containers: maps of several kinds, then a
+/// container delta.
+pub(crate) const CONTAINER_REMAPS: u64 = 5;
 
 const PAGE_BITS: u32 = 12;
 
@@ -232,7 +235,7 @@ pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
 /// The filter of a filtered delta and the inner delta after it.
 pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
     let (filter, used) = crate::read_varint(delta)?;
-    if !(ARM64..=CONTAINER_DEX).contains(&filter) {
+    if !(ARM64..=CONTAINER_REMAPS).contains(&filter) {
         return Err(Error::Corrupt);
     }
     Ok((filter, &delta[used..]))

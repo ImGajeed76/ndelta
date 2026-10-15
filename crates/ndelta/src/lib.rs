@@ -10,6 +10,7 @@
 mod approx;
 mod codec;
 mod dex;
+mod jclass;
 #[cfg(feature = "containers")]
 mod container;
 mod encode;
@@ -313,9 +314,11 @@ const CONTAINER_SURE: usize = 16;
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
-        if choice == filter::CONTAINER_DEX {
+        if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
-            return container::decoded_len(container::split_dex(inner)?.1);
+            return container::decoded_len(
+                container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?.1,
+            );
             #[cfg(not(feature = "containers"))]
             return Err(Error::UnsupportedVersion);
         }
@@ -714,11 +717,12 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
-        if choice == filter::CONTAINER_DEX {
+        if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
             {
-                let (dex, inner) = container::split_dex(inner)?;
-                return container::decode(base, inner, limit, &dex);
+                let (remaps, inner) =
+                    container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?;
+                return container::decode(base, inner, limit, &remaps);
             }
             #[cfg(not(feature = "containers"))]
             return Err(Error::UnsupportedVersion);

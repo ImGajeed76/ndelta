@@ -14,6 +14,8 @@
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
 //! ([`crate::dex`]); the maps go in front, in the filter layer (filter 4).
 
+use std::collections::HashMap;
+
 use crate::{Error, Options, read_varint, write_varint};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
@@ -51,6 +53,8 @@ struct Stream {
     len: usize,
     plain: Vec<u8>,
     kind: Kind,
+    /// Where a zip entry's name is in the data.
+    name: Option<std::ops::Range<usize>>,
 }
 
 /// An xz stream's magic bytes.
@@ -178,6 +182,7 @@ fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
                     len,
                     plain,
                     kind: Kind::Xz,
+                    name: None,
                 });
                 i += len;
                 continue;
@@ -196,6 +201,9 @@ fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
                 len,
                 plain,
                 kind: Kind::Deflate,
+                name: data[i..]
+                    .starts_with(b"PK\x03\x04")
+                    .then(|| i + 30..i + 30 + u16_at(data, i + 26)),
             });
             i = start + len;
             continue;
@@ -407,11 +415,80 @@ fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<std::ops::Rang
     (out, ranges)
 }
 
-/// Filter 4's maps of one base stream: its index and the maps' bytes.
-pub(crate) type DexTable<'a> = (usize, &'a [u8]);
+/// The maps of one base stream in filters 4 and 5: its index, their kind and their bytes.
+pub(crate) type RemapTable<'a> = (usize, u8, &'a [u8]);
 
-/// A DEX remapping in the expanded base: the index of a base stream and its maps.
+/// Kinds of maps.
+const DEX_MAPS: u8 = 0;
+const CLASS_MAPS: u8 = 1;
+
+/// Maps of a base stream's references into the numbering of the new stream paired with it.
+enum Maps {
+    Dex(crate::dex::Maps),
+    Class(crate::jclass::Maps),
+}
+
+impl Maps {
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Dex(_) => DEX_MAPS,
+            Self::Class(_) => CLASS_MAPS,
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Dex(maps) => crate::dex::write_maps(maps, out),
+            Self::Class(maps) => crate::jclass::write_maps(maps, out),
+        }
+    }
+
+    fn remap(&self, base: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Dex(maps) => crate::dex::remap(base, maps),
+            Self::Class(maps) => crate::jclass::remap(base, maps),
+        }
+    }
+
+    fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
+        match kind {
+            DEX_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?)),
+            CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
+            _ => Err(Error::Corrupt),
+        }
+    }
+}
+
+/// A remapping in the expanded base: the index of a base stream and its maps.
 type DexPair = (usize, crate::dex::Maps);
+
+/// Pairs the class files among the `new` streams (plain texts and zip entry names) with the
+/// base's of the same name, and returns the maps of those whose numbering changed, by base
+/// stream index.
+fn class_pairs(
+    base: (&[&[u8]], &[Option<&[u8]>]),
+    new: (&[&[u8]], &[Option<&[u8]>]),
+    threads: usize,
+) -> Vec<(usize, Maps)> {
+    let by_name: HashMap<&[u8], usize> = (0..base.0.len())
+        .filter(|&k| crate::jclass::is_class(base.0[k]))
+        .filter_map(|k| Some((base.1[k]?, k)))
+        .collect();
+    let mut pairs: Vec<(usize, &[u8])> = (0..new.0.len())
+        .filter(|&j| crate::jclass::is_class(new.0[j]))
+        .filter_map(|j| Some((*by_name.get(new.1[j]?)?, new.0[j])))
+        .collect();
+    pairs.sort_unstable_by_key(|&(k, _)| k);
+    pairs.dedup_by_key(|&mut (k, _)| k);
+    let maps = parallel_map(&pairs, threads, |&(k, plain)| {
+        crate::jclass::maps(base.0[k], plain).filter(|m| !m.is_identity())
+    });
+    pairs
+        .iter()
+        .zip(maps)
+        .filter_map(|(&(k, _), maps)| Some((k, Maps::Class(maps?))))
+        .collect()
+}
 
 /// Pairs the DEX files among `new` streams with those of the base (`base_plains`), the
 /// closest in size first, and returns the maps of those whose numbering changed, by base
@@ -544,9 +621,11 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     let mut manifest = Vec::new();
     let mut raw_from = 0;
     let mut plain_ranges = Vec::new();
+    let mut new_names = Vec::new();
     for (&k, these) in changed.iter().zip(analysed) {
         let Some(these) = these else { continue };
         let s = &mut found[k];
+        new_names.push(s.name.clone());
         body.extend_from_slice(&new[raw_from..s.start]);
         let at = body.len();
         // Plain texts can run to gigabytes: each is freed once it is in place.
@@ -562,26 +641,49 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
+    let base_names: Vec<Option<std::ops::Range<usize>>> =
+        base_streams.iter().map(|s| s.name.clone()).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     let pairs = {
         let base_plains: Vec<&[u8]> = ranges.iter().map(|r| &base_plain[r.clone()]).collect();
         let plains: Vec<&[u8]> = plain_ranges.iter().map(|r| &body[r.clone()]).collect();
-        dex_pairs(&base_plains, &plains, options.thread_count())
+        let base_names: Vec<Option<&[u8]>> = base_names
+            .iter()
+            .map(|r| r.clone().map(|r| &base[r]))
+            .collect();
+        let names: Vec<Option<&[u8]>> = new_names
+            .iter()
+            .map(|r| r.clone().map(|r| &new[r]))
+            .collect();
+        let mut pairs: Vec<(usize, Maps)> = dex_pairs(&base_plains, &plains, threads)
+            .into_iter()
+            .map(|(k, maps)| (k, Maps::Dex(maps)))
+            .collect();
+        let taken: std::collections::HashSet<usize> = pairs.iter().map(|p| p.0).collect();
+        pairs.extend(
+            class_pairs((&base_plains, &base_names), (&plains, &names), threads)
+                .into_iter()
+                .filter(|p| !taken.contains(&p.0)),
+        );
+        pairs.sort_unstable_by_key(|p| p.0);
+        pairs
     };
     let mut out = Vec::new();
     if !pairs.is_empty() {
         out.push(crate::filter::FILTER_BYTE);
-        write_varint(&mut out, crate::filter::CONTAINER_DEX);
+        write_varint(&mut out, crate::filter::CONTAINER_REMAPS);
         write_varint(&mut out, pairs.len() as u64);
         let mut last = 0;
+        let mut table = Vec::new();
         for (k, maps) in &pairs {
             let range = ranges[*k].clone();
-            let remapped = crate::dex::remap(&base_plain[range.clone()], maps);
+            let remapped = maps.remap(&base_plain[range.clone()]);
             base_plain[range].copy_from_slice(&remapped);
-            let mut table = Vec::new();
-            crate::dex::write_maps(maps, &mut table);
+            table.clear();
+            maps.write(&mut table);
             write_varint(&mut out, (k - last) as u64);
+            out.push(maps.kind());
             write_varint(&mut out, table.len() as u64);
             out.extend_from_slice(&table);
             last = k + 1;
@@ -639,9 +741,13 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
     read_usize(delta, &mut 1)
 }
 
-/// The DEX maps of filter 4 (after the filter number): the base streams they remap, by index
-/// among the base's streams, with their maps; and the container delta after them.
-pub(crate) fn split_dex(delta: &[u8]) -> Result<(Vec<DexTable<'_>>, &[u8]), Error> {
+/// The maps of filter 4 (DEX maps only) or 5 (`kinds`: each with its kind), after the filter
+/// number: the base streams they remap, by index among the base's streams, with the kind
+/// and bytes of their maps; and the container delta after them.
+pub(crate) fn split_remaps(
+    delta: &[u8],
+    kinds: bool,
+) -> Result<(Vec<RemapTable<'_>>, &[u8]), Error> {
     let mut pos = 0;
     let count = read_usize(delta, &mut pos)?;
     let mut pairs = Vec::new();
@@ -650,9 +756,16 @@ pub(crate) fn split_dex(delta: &[u8]) -> Result<(Vec<DexTable<'_>>, &[u8]), Erro
         let k = next
             .checked_add(read_usize(delta, &mut pos)?)
             .ok_or(Error::Corrupt)?;
+        let kind = if kinds {
+            let kind = *delta.get(pos).ok_or(Error::Truncated)?;
+            pos += 1;
+            kind
+        } else {
+            DEX_MAPS
+        };
         let len = read_usize(delta, &mut pos)?;
         let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
-        pairs.push((k, delta.get(pos..end).ok_or(Error::Truncated)?));
+        pairs.push((k, kind, delta.get(pos..end).ok_or(Error::Truncated)?));
         pos = end;
         next = k.checked_add(1).ok_or(Error::Corrupt)?;
     }
@@ -662,13 +775,13 @@ pub(crate) fn split_dex(delta: &[u8]) -> Result<(Vec<DexTable<'_>>, &[u8]), Erro
     }
 }
 
-/// Rebuilds the new data from a container delta; `dex` lists the base streams to remap first,
-/// with their maps (filter 4).
+/// Rebuilds the new data from a container delta; `remaps` lists the base streams to remap
+/// first, with their maps (filters 4 and 5).
 pub(crate) fn decode(
     base: &[u8],
     delta: &[u8],
     limit: usize,
-    dex: &[DexTable<'_>],
+    remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
     let version2 = match delta.first() {
         Some(&CONTAINER_BYTE) => false,
@@ -706,10 +819,10 @@ pub(crate) fn decode(
     let mut base_streams = streams(base, version2);
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
-    for &(k, table) in dex {
+    for &(k, kind, table) in remaps {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
-        let maps = crate::dex::read_maps(table, &base_plain[range.clone()])?;
-        let remapped = crate::dex::remap(&base_plain[range.clone()], &maps);
+        let maps = Maps::read(kind, table, &base_plain[range.clone()])?;
+        let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
     let max_plain = if version2 { MAX_PLAIN_XZ } else { MAX_PLAIN };
