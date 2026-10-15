@@ -700,6 +700,44 @@ const UNMATCHED_LEN: usize = 8;
 /// chain into approximate ones).
 const HEAVY_CHANGE_UNMATCHED: usize = 40;
 
+/// Binary segments that look random and where at least this percentage of samples is
+/// unmatched get the fastest level's scan: no tuning-set segment comes close.
+const UNMATCHED_GREEDY: usize = 99;
+
+/// Whether the byte frequencies over a sample of `data` are nearly uniform: at least
+/// `RANDOM_BITS` bits of order-0 entropy per byte (random 1 MiB: 7.99).
+#[allow(clippy::cast_precision_loss)]
+fn looks_random(data: &[u8]) -> bool {
+    let mut counts = [0u32; 256];
+    let step = (data.len() / TEXT_SAMPLE_CHUNK / RANDOM_SAMPLE_CHUNKS).max(1);
+    let mut n = 0u32;
+    for chunk in data.chunks(TEXT_SAMPLE_CHUNK).step_by(step) {
+        for &b in chunk {
+            counts[usize::from(b)] += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            n += chunk.len() as u32;
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    let total = f64::from(n);
+    let bits: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / total;
+            -p * p.log2()
+        })
+        .sum();
+    bits >= RANDOM_BITS
+}
+
+const RANDOM_SAMPLE_CHUNKS: usize = 64;
+const RANDOM_BITS: f64 = 7.9;
+
 /// A repeat, diagonal or proportional candidate this long skips the index search.
 const REP_ENOUGH: usize = 16;
 
@@ -2796,6 +2834,18 @@ impl<'a> Shared<'a> {
         // In binary data, text-like segments (string tables, scripts) are scanned too: the
         // text parse took twice as long, for 1% less.
         cfg.scan = cfg.scan && (self.binary || !self.looks_textual(new));
+        // Binary data that the base matches nowhere and that looks random (compressed or
+        // encrypted): the optimal parse searched at every position, as chance matches of the
+        // repeats reset its skipping (50 MB of random data at level 3: 2.3 s on 8 threads,
+        // 15.8 s on one).
+        if !cfg.greedy
+            && !cfg.scan
+            && !self.looks_textual(new)
+            && self.unmatched_share(new) >= UNMATCHED_GREEDY
+            && looks_random(new)
+        {
+            cfg.scan = true;
+        }
         cfg
     }
 
