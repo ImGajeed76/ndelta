@@ -467,9 +467,12 @@ fn code(
         let cursors: Vec<usize> = (0..count)
             .map(|k| shared.cursor_for(window(k), k * segment))
             .collect();
-        let parts = parallel(count, threads, |k| {
-            shared.encode_segment(window(k), k * segment, cursors[k])
-        });
+        let (parts, shift, cursors) = shared.encode_segments(new, segment, &cursors, threads);
+        if shift > 0 {
+            coded.clear();
+            coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
+            write_varint(&mut coded, u64::from(segment_log + shift));
+        }
         for ((body, layout), cursor) in parts.iter().zip(&cursors) {
             write_varint(&mut coded, *cursor as u64);
             write_varint(

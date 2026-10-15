@@ -700,6 +700,14 @@ const UNMATCHED_LEN: usize = 8;
 /// chain into approximate ones).
 const HEAVY_CHANGE_UNMATCHED: usize = 40;
 
+/// Segments of binary data coded in fewer than this many bytes on average are joined into
+/// groups coded in about `JOIN_SEGMENTS_TARGET` bytes each: each segment pays for its own
+/// models and tables. Sparse changes (one byte in every 4 KB of 50 MB at level 3, 8 threads):
+/// 22,165 -> 14,212 bytes, decoding on fewer threads (38 -> 68 ms); l1/bin -0.18%, the
+/// other binary tuning sets unchanged.
+const JOIN_SEGMENTS_BELOW: usize = 1024;
+const JOIN_SEGMENTS_TARGET: usize = 4096;
+
 /// Binary segments that look random and where at least this percentage of samples is
 /// unmatched get the fastest level's scan: no tuning-set segment comes close.
 const UNMATCHED_GREEDY: usize = 99;
@@ -2932,6 +2940,68 @@ impl<'a> Shared<'a> {
         Windows { joined, segments }
     }
 
+    /// Codes the segments of `new` that start at `starts` (every `segment` bytes) in
+    /// parallel. If their codings are small on average, consecutive segments are joined into
+    /// groups of `1 << shift` and coded again from the same parse; returns the codings, the
+    /// shift and the cursor each coding starts from.
+    pub(crate) fn encode_segments(
+        &self,
+        new: &[u8],
+        segment: usize,
+        cursors: &[usize],
+        threads: usize,
+    ) -> Segments {
+        let count = cursors.len();
+        let window =
+            |k: usize, g: usize| &new[k * g * segment..((k + 1) * g * segment).min(new.len())];
+        let parsed: Vec<_> = crate::parallel(count, threads, |k| {
+            let (ops, cfg, inline) = self.parse(window(k, 1), k * segment, cursors[k]);
+            (ops, cfg, std::sync::Mutex::new(inline))
+        });
+        if self.abandoned() {
+            return (vec![(Vec::new(), Layout::Fast); count], 0, cursors.to_vec());
+        }
+        let segments = crate::parallel(count, threads, |k| {
+            let (ops, cfg, inline) = &parsed[k];
+            let inline = inline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            self.code_ops(window(k, 1), ops, cursors[k], *cfg, inline, true)
+        });
+        let total: usize = segments.iter().map(|s| s.0.len()).sum();
+        if total >= JOIN_SEGMENTS_BELOW * count || count < 2 {
+            return (segments, 0, cursors.to_vec());
+        }
+        let per = (total / count).max(1);
+        let shift = JOIN_SEGMENTS_TARGET
+            .div_ceil(per)
+            .next_power_of_two()
+            .ilog2()
+            .min(count.next_power_of_two().ilog2());
+        let g = 1usize << shift;
+        let groups = count.div_ceil(g);
+        let joined = crate::parallel(groups, threads, |k| {
+            let range = k * g..((k + 1) * g).min(count);
+            let absolute: Ops = range
+                .clone()
+                .flat_map(|j| absolute_ops(&parsed[j].0, cursors[j]))
+                .collect();
+            let mut cfg = self.config_for(window(k, g));
+            cfg.approx_parse = range.clone().any(|j| parsed[j].1.approx_parse);
+            let cursor = cursors[range.start];
+            let ops = canonical_ops(&absolute, cursor);
+            self.code_ops(window(k, g), &ops, cursor, cfg, None, true)
+        });
+        let joined_total: usize = joined.iter().map(|s| s.0.len()).sum();
+        if joined_total < total {
+            let starts = (0..groups).map(|k| cursors[k * g]).collect();
+            (joined, shift, starts)
+        } else {
+            (segments, 0, cursors.to_vec())
+        }
+    }
+
     /// The smallest coding of `ops` for `new`; `inline` is their inline coding if already made
     /// (by the parser, whose model mixes binary literals if `cfg` lets it for `new`). Binary
     /// data at the levels that allow the mixed literal model is coded both with and without
@@ -3109,6 +3179,10 @@ pub(crate) struct Windows {
     /// Each window's operations as an independent segment.
     pub(crate) segments: Vec<(Vec<u8>, Layout)>,
 }
+
+/// Codings of segments, the shift by which they are larger than asked, and the cursor each
+/// starts from.
+pub(crate) type Segments = (Vec<(Vec<u8>, Layout)>, u32, Vec<usize>);
 
 /// `ops` with every base source as an absolute `Src::Base` offset.
 fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
