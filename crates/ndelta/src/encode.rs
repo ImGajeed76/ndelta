@@ -657,6 +657,11 @@ pub(crate) struct Config {
     approximate_runs: usize,
     /// Set on a parse that took approximate copies: it can only be coded as such.
     approx_parse: bool,
+    /// Whether text gets the parsers' own dense indexes around where they leave diagonals
+    /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
+    /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
+    /// the edits: smaller and faster (level 3, see `TEXT_FAR_STRIDE`).
+    text_touch: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -773,6 +778,7 @@ impl Config {
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
+                text_touch: false,
             },
             2 => Self {
                 scan: false,
@@ -796,6 +802,7 @@ impl Config {
                 approx_search: false,
                 small_binary_segments: true,
                 approximate_runs: APPROXIMATE_RUN,
+                text_touch: true,
                 ..Self::level(4)
             },
             4 => Self {
@@ -831,6 +838,7 @@ impl Config {
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
+                text_touch: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -887,6 +895,7 @@ impl Config {
         c.follow = t("FOLLOW", c.follow);
         c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
         c.approximate_runs = t("APARSE", c.approximate_runs);
+        c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
         c
     }
 
@@ -924,6 +933,11 @@ const SCAN_TARGET_EDGE: usize = 4;
 /// delta that large comes out at `LAZY_INDEX_ACCEPT` bytes.
 const ABANDON_OPS: usize = 128;
 const ABANDON_LITERALS: usize = 256;
+
+/// The same for the optimal parser, which gave up on no near-only try that would have been
+/// kept (fresh3 data 1.2x faster at level 3, wk and curl 1.1x).
+const OPTIMAL_ABANDON_OPS: usize = 32;
+const OPTIMAL_ABANDON_LITERALS: usize = 128;
 
 /// Shortest approximate run the level 3 parse of heavily changed binary data takes as one
 /// copy, the share of matching bytes it maximizes, and exact stretches it ends before.
@@ -1141,6 +1155,15 @@ struct Near {
     far: usize,
 }
 
+/// The shared index stride and the edges of target copies indexed for text at the levels
+/// with `text_touch`. Level 3, 1 thread, vs the dense shared index of the changed region
+/// and all of target copies indexed (size, encode speed): fresh3 source -1.7% 0.9x, documents
+/// +0.2% 1.0x, data -3.2% 1.3x; mdn sample +0.2% 1.0x, hopairs +0.1% 1.7x, db pairs -0.5%
+/// 1.3x, swagger -1.8% 1.2x, curl -1.0% 1.0x, wiktionary -0.6% 1.1x. Binary data lost
+/// (fb +0.2%, 0.9x).
+const TEXT_FAR_STRIDE: usize = 8;
+const TEXT_TARGET_EDGE: usize = 256;
+
 /// Bases from this size on get a sparse shared index and dense parser-own ones, at the
 /// levels that ask for that.
 const TOUCH_MIN: usize = 1 << 14;
@@ -1205,7 +1228,11 @@ impl Near {
             }
             self.touched[word] |= bit;
             let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
-            self.index.insert_block(base, (start, end), self.dense, self.far);
+            // `insert_block` takes at most `NEAR_BATCH` positions at a time.
+            let step = NEAR_BATCH * self.dense;
+            for from in (start..end).step_by(step) {
+                self.index.insert_block(base, (from, (from + step).min(end)), self.dense, self.far);
+            }
         }
     }
 }
@@ -1346,6 +1373,11 @@ impl Parser<'_> {
             for p in self.base_index.bucket(self.new, i) {
                 base_cand(p, cands);
             }
+            if let Some(near) = &self.near {
+                for p in near.index.bucket(self.new, i) {
+                    base_cand(p, cands);
+                }
+            }
         }
         if let Some(long) = self.long_index
             && rest.len() >= LONG_HASH_LEN
@@ -1459,6 +1491,7 @@ impl Parser<'_> {
                 self.push_state(j);
                 self.relax_literal(j, i);
                 furthest = furthest.max(j + 1);
+                self.touch_near(j, i);
                 if self.approx_min > 0
                     && let Some(len) = self.approx_run(j, i)
                 {
@@ -1527,6 +1560,18 @@ impl Parser<'_> {
         self.path_to(end);
         self.emit_path(start);
         start + end
+    }
+
+    /// Has the parser's own index cover the base around node `j`'s diagonal, and around
+    /// where `i` would be in the base if the edits so far kept the sizes in proportion.
+    #[inline]
+    fn touch_near(&mut self, j: usize, i: usize) {
+        if let Some(near) = self.near.as_mut() {
+            near.touch(self.base, self.states[j].diagonal_start());
+            if let Some(p) = (i + self.offset + self.base.len()).checked_sub(self.full_len) {
+                near.touch(self.base, p);
+            }
+        }
     }
 
     /// The length of the approximate copy along the diagonal of node `j`'s state from `i`,
@@ -2319,6 +2364,14 @@ impl Parser<'_> {
         while i < self.new.len() {
             #[cfg(feature = "research")]
             stats::add(22, 1 << crate::rc::PRICE_FRAC);
+            if let Some(flag) = self.abandon {
+                let literals: usize =
+                    self.ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+                if self.ops.len() > OPTIMAL_ABANDON_OPS || literals > OPTIMAL_ABANDON_LITERALS {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
             i = self.optimal_block(i);
         }
         #[cfg(feature = "research")]
@@ -2390,6 +2443,16 @@ impl<'a> Shared<'a> {
             )
         });
         let textual = new.map(looks_textual);
+        let cfg = if cfg.text_touch && textual == Some(true) {
+            Config {
+                touch: true,
+                far_stride: TEXT_FAR_STRIDE,
+                target_edge: TEXT_TARGET_EDGE,
+                ..cfg
+            }
+        } else {
+            cfg
+        };
         let binary = cfg.scan && textual == Some(false);
         // Binary data changes all over: unless the base around the edits is much larger
         // than the new data (a slice of a large file), the scan's parsers would index most
@@ -2399,6 +2462,7 @@ impl<'a> Shared<'a> {
             && cfg.far
             && base.len() >= TOUCH_MIN
             && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
+        let region = hi - lo;
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
@@ -2421,7 +2485,7 @@ impl<'a> Shared<'a> {
         // Small edits rarely need it; large changed regions do.
         let long_index = (cfg.long
             && base.len() >= LONG_HASH_LEN
-            && (edges.is_none() || hi - lo >= LONG_MIN_REGION))
+            && (edges.is_none() || region >= LONG_MIN_REGION))
             .then(|| {
                 let (lo, hi) = if cfg.far {
                     (0, base.len())
@@ -2480,7 +2544,7 @@ impl<'a> Shared<'a> {
     /// copy flags in contexts of binary bytes (not at the fastest level, whose coding is
     /// apart), and where the level allows, mixed literals in any binary data.
     fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
-        let binary = !cfg.greedy && !looks_textual(new);
+        let binary = !cfg.greedy && !self.looks_textual(new);
         InlineModels {
             mixed: binary && cfg.mixed_literals,
             binary: binary
