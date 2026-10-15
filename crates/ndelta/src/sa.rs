@@ -5,12 +5,13 @@
 //! target suffix are its nearest such neighbours in suffix order. Their match lengths are
 //! running minima of the LCP array, found without comparing any bytes.
 
-/// About 12 bytes of memory per input byte are needed; larger inputs use hashing only.
+/// About 10 bytes of memory per input byte are needed; larger inputs use hashing only.
 const MAX_INPUT: usize = 1 << 28;
 
 pub(crate) struct SaIndex {
     sa: Vec<i32>,
-    lcp: Vec<i32>,
+    /// Common prefix lengths, saturated: callers use at most a few hundred bytes of a match.
+    lcp: Vec<u16>,
     rank: Vec<i32>,
     base_len: usize,
 }
@@ -32,23 +33,27 @@ impl SaIndex {
         text.extend_from_slice(new);
         let mut sa = vec![0i32; n];
         divsufsort::sort_in_place(&text, &mut sa);
+        // The bytes are compared where they are: the copy would take as much memory as the
+        // prefix lengths.
+        drop(text);
+        let byte = |p: usize| if p < base.len() { base[p] } else { new[p - base.len()] };
         let mut rank = vec![0i32; n];
         for (r, &p) in sa.iter().enumerate() {
             rank[p as usize] = r as i32;
         }
-        let mut lcp = vec![0i32; n];
+        let mut lcp = vec![0u16; n];
         let mut h = 0usize;
-        for p in 0..n {
-            let r = rank[p] as usize;
+        for (p, &r) in rank.iter().enumerate() {
+            let r = r as usize;
             if r == 0 {
                 h = 0;
                 continue;
             }
             let q = sa[r - 1] as usize;
-            while p + h < n && q + h < n && text[p + h] == text[q + h] {
+            while p + h < n && q + h < n && byte(p + h) == byte(q + h) {
                 h += 1;
             }
-            lcp[r] = h as i32;
+            lcp[r] = u16::try_from(h).unwrap_or(u16::MAX);
             h = h.saturating_sub(1);
         }
         rank.drain(..base.len());
