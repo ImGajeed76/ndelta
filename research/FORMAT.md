@@ -14,7 +14,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 |---|---|
 | 1 (this document) | `0x42` (42) |
 | container layer, version 1 (below) | `0x43` (43) |
-| ARM64 filter layer, version 1 (below) | `0x44` (44) |
+| filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
 
@@ -423,19 +423,37 @@ The encoder expands only the streams of the new data whose compressed bytes the 
 hold as one of its own streams, and only those preflate reproduces exactly; it keeps the plain
 delta if that is smaller.
 
-## ARM64 filter layer (`0x44`)
+## Filter layer (`0x44`)
 
+Base and new rewritten by a reversible filter that makes them diff better. Filter 1:
 ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
-moved functions match their old bytes. The encoder of the levels above the default tries it
+moved functions match their old bytes; the encoder of the levels above the default tries it
 when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smaller.
+Filter 2: the exception table of x86-64 Windows images; the encoder uses it at every level
+when both base and new have one.
 
-**Delta:** `0x44`, varint filter (1, the only one), then an ordinary delta (starting with
-`0x42`) of the filtered new data against the filtered base. Decoding: filter the base,
-decode the inner delta against it, and undo the filter on the result, which has the
-length the inner delta gives.
+**Delta:** `0x44`, varint filter (1 or 2), then an ordinary delta (starting with `0x42`)
+of the filtered new data against the filtered base. Decoding: filter the base, decode the
+inner delta against it, and undo the filter on the result, which has the length the inner
+delta gives. Both filters leave the headers they read unchanged, so the result locates the
+same ranges as the original.
 
-**Filter**, for data that is an ARM64 image: its code ranges are the executable segments,
-each starting no earlier than the end of the headers:
+**Filter 2 (`.pdata`)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
+u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and
+at least 4 data directories, the count a u32 at optional header + 108): the exception
+table is data directory 3 (RVA and size, u32 at optional header + 136 and + 140). Its file
+range: the first section (40-byte entries after the optional header, whose size is the u16
+at PE header + 20; section count the u16 at PE header + 6) whose virtual address (u32 at
++12) is at most the RVA and whose `max(virtual size (+8), raw size (+16))` exceeds the
+difference, at raw offset (+20) plus the difference; it ends at the size, the section's
+raw end or the data's end, whichever comes first, cut to whole 12-byte entries, and starts
+no earlier than the end of the section table. Each entry is three u32 (start, end, unwind
+data); forward, with `e` and `u` the previous entry's end and unwind (0 before the
+first): start becomes `start - e`, end becomes `end - start`, unwind becomes `unwind - u`
+(32-bit wrapping). Back reverses this in order.
+
+**Filter 1 (ARM64)**, for data that is an ARM64 image: its code ranges are the executable
+segments, each starting no earlier than the end of the headers:
 - ELF: program headers at `e_phoff` (u64 at 0x20), `e_phnum` (u16 at 0x38) entries of
   `e_phentsize` (u16 at 0x36) bytes; segments of type 1 (`PT_LOAD`) with flag bit 0
   (`PF_X`): file range `p_offset` (u64 at +8), length `p_filesz` (u64 at +32). The headers

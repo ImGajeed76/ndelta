@@ -60,6 +60,33 @@ fn arm64_exec_base() -> &'static [u8] {
     })
 }
 
+/// An x86-64 Windows image with an exception table, for the `.pdata` filter.
+fn pe_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut data = vec![0u8; 0x400];
+        data[..2].copy_from_slice(b"MZ");
+        data[0x3c] = 0x40;
+        data[0x40..0x44].copy_from_slice(b"PE\0\0");
+        data[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        data[0x46] = 1;
+        data[0x54] = 0xf0;
+        data[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        data[0x58 + 108] = 16;
+        data[0x58 + 136..0x58 + 140].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[0x58 + 140..0x58 + 144].copy_from_slice(&(512u32 * 12).to_le_bytes());
+        let section = 0x58 + 0xf0;
+        for (k, v) in [512u32 * 12, 0x1000, 512 * 12, 0x400].iter().enumerate() {
+            data[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        for k in 0..512u32 {
+            let start = 0x2000 + 0x40 * k;
+            data.extend([start, start + 0x30, 0x9000 + 8 * k].iter().flat_map(|v| v.to_le_bytes()));
+        }
+        data
+    })
+}
+
 // Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
 // that the container layer catches inside preflate are not ours: they turn into errors, so
 // the hook stays quiet and only panics that escape fail the run.
@@ -73,4 +100,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(pe_base(), data, 1 << 24);
 });

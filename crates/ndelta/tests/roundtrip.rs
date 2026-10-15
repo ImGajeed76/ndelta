@@ -367,6 +367,61 @@ fn arm64_branches_across_an_insertion() {
     }
 }
 
+/// An x86-64 Windows image whose exception table (`.pdata`) lists functions that moved
+/// after one was inserted: the filter layer rewrites the table so that they read the same.
+#[test]
+fn pe_exception_table_after_an_insertion() {
+    const ENTRIES: u32 = 4000;
+    const RAW: usize = 0x400;
+    let image = |inserted: bool| {
+        let mut data = vec![0u8; RAW];
+        data[..2].copy_from_slice(b"MZ");
+        data[0x3c] = 0x40;
+        data[0x40..0x44].copy_from_slice(b"PE\0\0");
+        data[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        data[0x46] = 1;
+        data[0x54] = 0xf0;
+        data[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        data[0x58 + 108] = 16;
+        let entries = ENTRIES + u32::from(inserted);
+        data[0x58 + 136..0x58 + 140].copy_from_slice(&0x1000u32.to_le_bytes());
+        data[0x58 + 140..0x58 + 144].copy_from_slice(&(entries * 12).to_le_bytes());
+        let section = 0x58 + 0xf0;
+        let size = entries * 12;
+        for (k, v) in [size, 0x1000, size, 0x400].iter().enumerate() {
+            data[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        let (mut start, mut unwind) = (0x2000u32, 0x9000u32);
+        for k in 0..ENTRIES {
+            if inserted && k == ENTRIES / 3 {
+                data.extend([start, start + 0x55, unwind].iter().flat_map(|v| v.to_le_bytes()));
+                start += 0x60;
+                unwind += 8;
+            }
+            let len = 0x20 + (k * 37) % 0x200;
+            data.extend([start, start + len, unwind].iter().flat_map(|v| v.to_le_bytes()));
+            start += len + 0x10 - len % 0x10;
+            unwind += 8 + 4 * (k % 3);
+        }
+        data
+    };
+    let (base, new) = (image(false), image(true));
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        assert!(delta.len() < 4000, "level {level}: {}", delta.len());
+    }
+    let mut rng = Rng(91);
+    let delta = ndelta::encode(&base, &new);
+    for _ in 0..1000 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

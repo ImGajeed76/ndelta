@@ -298,7 +298,7 @@ impl Default for Options {
     }
 }
 
-const DEFAULT_LEVEL: u8 = 3;
+pub(crate) const DEFAULT_LEVEL: u8 = 3;
 
 /// A container delta at most `1 / CONTAINER_SURE` of the new data's size is kept without
 /// computing the plain delta.
@@ -311,7 +311,7 @@ const CONTAINER_SURE: usize = 16;
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
-        return decoded_len(base_len, filter::split(rest)?);
+        return decoded_len(base_len, filter::split(rest)?.1);
     }
     #[cfg(feature = "containers")]
     if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
@@ -333,34 +333,39 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    #[cfg(feature = "containers")]
-    let expanded = options
-        .containers
-        .then(|| container::encode(base, new, options))
-        .flatten();
-    #[cfg(not(feature = "containers"))]
-    let expanded: Option<Vec<u8>> = None;
-    // A container delta this much smaller than the data leaves the plain delta no chance.
-    let mut delta = match expanded {
-        Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
-        expanded => {
-            let body = encode_at_least_as_small(base, new, options.tuned());
-            let mut delta = Vec::with_capacity(1 + body.len());
-            delta.push(VERSION_BYTE);
-            delta.extend_from_slice(&body);
-            match expanded {
-                Some(expanded) if expanded.len() < delta.len() => expanded,
-                _ => delta,
+    let choice = filter::choice(base, new, options.tuned().level);
+    // The PE filter never lost: no unfiltered delta to compare with.
+    let mut delta = if choice == Some(filter::PE_PDATA) {
+        Vec::new()
+    } else {
+        #[cfg(feature = "containers")]
+        let expanded = options
+            .containers
+            .then(|| container::encode(base, new, options))
+            .flatten();
+        #[cfg(not(feature = "containers"))]
+        let expanded: Option<Vec<u8>> = None;
+        // A container delta this much smaller than the data leaves the plain delta no chance.
+        match expanded {
+            Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
+            expanded => {
+                let body = encode_at_least_as_small(base, new, options.tuned());
+                let mut delta = Vec::with_capacity(1 + body.len());
+                delta.push(VERSION_BYTE);
+                delta.extend_from_slice(&body);
+                match expanded {
+                    Some(expanded) if expanded.len() < delta.len() => expanded,
+                    _ => delta,
+                }
             }
         }
     };
-    // The levels above the default also try ARM64 code with branch targets made absolute.
-    if options.tuned().level > DEFAULT_LEVEL && filter::applies(base, new) {
-        let (base, new) = (filter::filtered(base), filter::filtered(new));
+    if let Some(choice) = choice {
+        let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
         let inner = encode_at_least_as_small(&base, &new, options.tuned());
-        if inner.len() + 3 < delta.len() {
+        if delta.is_empty() || inner.len() + 3 < delta.len() {
             delta = vec![filter::FILTER_BYTE];
-            write_varint(&mut delta, filter::ARM64);
+            write_varint(&mut delta, choice);
             delta.push(VERSION_BYTE);
             delta.extend_from_slice(&inner);
         }
@@ -666,12 +671,12 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
-        let inner = filter::split(rest)?;
+        let (choice, inner) = filter::split(rest)?;
         if inner.first() != Some(&VERSION_BYTE) {
             return Err(Error::Corrupt);
         }
-        let mut out = decode_with_limit(&filter::filtered(base), inner, limit)?;
-        filter::arm64(&mut out, false);
+        let mut out = decode_with_limit(&filter::filtered(choice, base), inner, limit)?;
+        filter::apply(choice, &mut out, false);
         return Ok(out);
     }
     #[cfg(feature = "containers")]

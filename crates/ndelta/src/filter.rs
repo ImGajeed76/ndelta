@@ -1,4 +1,6 @@
-//! Filtered deltas: ARM64 branch and ADRP targets made absolute before diffing.
+//! Filtered deltas: base and new rewritten into a form that diffs better, and back.
+//!
+//! The ARM64 filter: branch and ADRP targets made absolute before diffing.
 //!
 //! In ARM64 code, a BL instruction holds the distance to its target in words and an ADRP the
 //! distance to its target's page. When code moves, every call across the move changes, and a
@@ -15,6 +17,8 @@ use crate::Error;
 pub(crate) const FILTER_BYTE: u8 = 0x44;
 /// The ARM64 filter.
 pub(crate) const ARM64: u64 = 1;
+/// The filter of the exception table of x86-64 Windows images.
+pub(crate) const PE_PDATA: u64 = 2;
 
 const PAGE_BITS: u32 = 12;
 
@@ -117,23 +121,112 @@ pub(crate) fn arm64(data: &mut [u8], forward: bool) {
     }
 }
 
-/// Whether the filter may help `base` and `new`: both ARM64 code.
-pub(crate) fn applies(base: &[u8], new: &[u8]) -> bool {
-    crate::approx::is_arm64(base) && crate::approx::is_arm64(new)
+/// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
+/// of an x86-64 PE image, whole entries only.
+fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
+    if data.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    if data.get(pe..pe + 4)? != b"PE\0\0" || u16_at(data, pe + 4)? != 0x8664 {
+        return None;
+    }
+    let (sections, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
+    let header = pe + 24;
+    // PE32+ with at least four data directories: the fourth is the exception table.
+    if u16_at(data, header)? != 0x20b || u32_at(data, header + 108)? < 4 {
+        return None;
+    }
+    let rva = usize::try_from(u32_at(data, header + 136)?).ok()?;
+    let size = usize::try_from(u32_at(data, header + 140)?).ok()?;
+    let table = header + optional;
+    (0..sections).find_map(|k| {
+        let at = table + 40 * k;
+        let virtual_size = usize::try_from(u32_at(data, at + 8)?).ok()?;
+        let address = usize::try_from(u32_at(data, at + 12)?).ok()?;
+        let raw_size = usize::try_from(u32_at(data, at + 16)?).ok()?;
+        let raw = usize::try_from(u32_at(data, at + 20)?).ok()?;
+        if rva < address || rva - address >= virtual_size.max(raw_size) {
+            return None;
+        }
+        let start = raw.checked_add(rva - address)?;
+        let end = start
+            .checked_add(size)?
+            .min(raw.checked_add(raw_size)?)
+            .min(data.len());
+        // The headers that locate the table must stay as they are.
+        let start = start.max(table + 40 * sections);
+        (start < end).then(|| (start, end - (end - start) % 12))
+    })
 }
 
-/// `data` with the ARM64 filter applied.
-pub(crate) fn filtered(data: &[u8]) -> Vec<u8> {
+/// Rewrites the exception table of an x86-64 PE image: each entry's start as the gap after
+/// the previous entry's end, its end as its length, its unwind data as the step from the
+/// previous one's (`forward`), or back. Functions that only moved then read the same.
+pub(crate) fn pdata(data: &mut [u8], forward: bool) {
+    let Some((start, end)) = pdata_range(data) else {
+        return;
+    };
+    let (mut last_end, mut last_unwind) = (0u32, 0u32);
+    for at in (start..end).step_by(12) {
+        let field = |k: usize| u32_at(data, at + 4 * k).unwrap_or(0);
+        let (a, b, c) = (field(0), field(1), field(2));
+        let (begin, finish, unwind) = if forward {
+            (a, b, c)
+        } else {
+            let begin = a.wrapping_add(last_end);
+            (begin, b.wrapping_add(begin), c.wrapping_add(last_unwind))
+        };
+        let coded = [
+            begin.wrapping_sub(last_end),
+            finish.wrapping_sub(begin),
+            unwind.wrapping_sub(last_unwind),
+        ];
+        let plain = [begin, finish, unwind];
+        let words = if forward { coded } else { plain };
+        for (k, w) in words.iter().enumerate() {
+            data[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        (last_end, last_unwind) = (finish, unwind);
+    }
+}
+
+/// The filter that may help `base` and `new` at `level`, if any: the PE one for x86-64
+/// Windows images (at every level: it never lost), the ARM64 one above the default level.
+pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
+    if pdata_range(base).is_some() && pdata_range(new).is_some() {
+        Some(PE_PDATA)
+    } else if level > crate::DEFAULT_LEVEL
+        && crate::approx::is_arm64(base)
+        && crate::approx::is_arm64(new)
+    {
+        Some(ARM64)
+    } else {
+        None
+    }
+}
+
+/// `data` with filter `filter` applied (`forward`) or undone.
+pub(crate) fn apply(filter: u64, data: &mut [u8], forward: bool) {
+    match filter {
+        ARM64 => arm64(data, forward),
+        PE_PDATA => pdata(data, forward),
+        _ => {}
+    }
+}
+
+/// `data` with filter `filter` applied.
+pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
     let mut out = data.to_vec();
-    arm64(&mut out, true);
+    apply(filter, &mut out, true);
     out
 }
 
 /// The filter of a filtered delta and the inner delta after it.
-pub(crate) fn split(delta: &[u8]) -> Result<&[u8], Error> {
+pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
     let (filter, used) = crate::read_varint(delta)?;
-    if filter != ARM64 {
+    if filter != ARM64 && filter != PE_PDATA {
         return Err(Error::Corrupt);
     }
-    Ok(&delta[used..])
+    Ok((filter, &delta[used..]))
 }
