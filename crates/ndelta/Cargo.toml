@@ -9,8 +9,15 @@ rust-version.workspace = true
 
 [dependencies]
 divsufsort = "2"
+memchr = { version = "2", optional = true }
+miniz_oxide = { version = "0.9", optional = true }
+# Pinned: its corrections are part of the container layer's format.
+preflate-rs = { version = "=0.7.6", optional = true }
 
 [features]
+default = ["containers"]
+# Deltas of the contents of gzip members and zip entries (`container.rs`).
+containers = ["dep:memchr", "dep:miniz_oxide", "dep:preflate-rs"]
 research = []
 
 [[example]]

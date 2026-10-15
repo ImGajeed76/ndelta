@@ -9,6 +9,8 @@
 
 mod approx;
 mod codec;
+#[cfg(feature = "containers")]
+mod container;
 mod encode;
 mod fast;
 mod fast_approx;
@@ -234,6 +236,7 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
 pub struct Options {
     level: u8,
     threads: usize,
+    containers: bool,
 }
 
 impl Options {
@@ -244,7 +247,20 @@ impl Options {
     /// produces the same format, so the decoder does not need to know it.
     #[must_use]
     pub const fn level(level: u8) -> Self {
-        Self { level, threads: 0 }
+        Self {
+            level,
+            threads: 0,
+            containers: true,
+        }
+    }
+
+    /// Whether the contents of compressed containers (gzip members, zip entries such as in
+    /// `.jar`, `.apk` and `.docx` files) are delta-coded instead of their compressed bytes
+    /// (on by default with the `containers` feature). Rebuilding them costs about as much
+    /// time as compressing them again.
+    #[must_use]
+    pub const fn containers(self, containers: bool) -> Self {
+        Self { containers, ..self }
     }
 
     /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
@@ -289,6 +305,10 @@ const DEFAULT_LEVEL: u8 = 3;
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    #[cfg(feature = "containers")]
+    if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
+        return container::decoded_len(rest);
+    }
     let (head, _) = read_varint(versioned(delta)?)?;
     let (_, _, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
@@ -309,6 +329,13 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let mut delta = Vec::with_capacity(1 + body.len());
     delta.push(VERSION_BYTE);
     delta.extend_from_slice(&body);
+    #[cfg(feature = "containers")]
+    if options.containers
+        && let Some(expanded) = container::encode(base, new, options)
+        && expanded.len() < delta.len()
+    {
+        return expanded;
+    }
     delta
 }
 
@@ -609,6 +636,10 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    #[cfg(feature = "containers")]
+    if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
+        return container::decode(base, rest, limit);
+    }
     let delta = versioned(delta)?;
     let (head, mut used) = read_varint(delta)?;
     let (mode, layout, zigzag) = parse_header(head);

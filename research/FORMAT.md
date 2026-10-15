@@ -13,6 +13,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | version | byte |
 |---|---|
 | 1 (this document) | `0x42` (42) |
+| container layer, version 1 (below) | `0x43` (43) |
 
 ## Header
 
@@ -335,3 +336,40 @@ A varint `log`; the new data is split into segments of `1 << log` bytes. Then pe
 varint starting cursor, varint `(body_len << 2) | layout`, and the body in that layout
 (inline, separated or fast). Segments are independent (target copies stay within their
 segment), so they can be decoded in parallel or streamed.
+
+## Container layer (`0x43`)
+
+Deltas of the contents of compressed containers: gzip members and zip entries (as in `.tar.gz`,
+`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x43`.
+
+**Deflate streams of a byte string.** Scanning from position 0, at each position `i` holding
+`1f 8b 08` with flag bits 5–7 clear (gzip), or `PK 03 04` with compression method 8 (zip local
+header), the deflate data starts after the header:
+
+- gzip: 10 bytes, plus `2 + xlen` if `FEXTRA`, a zero-terminated name if `FNAME`, a
+  zero-terminated comment if `FCOMMENT`, 2 bytes if `FHCRC`;
+- zip: `30 + name length + extra length`.
+
+If the raw deflate data there inflates completely, its compressed length is at least 32 bytes,
+and its plain text is at most 256 MiB (and at most what is left of 1 GiB over all streams found
+so far), it is a stream: the scan continues after its last compressed byte. Otherwise the scan
+continues at `i + 1`. Only positions holding `1f` or `P` are tried, and the scan stops once 1
+GiB of plain text has been found.
+
+**Expanded base:** the base followed by the plain texts of its streams, in order.
+
+**Delta:** `0x43`, varint `new_len`, varint `count`, then `count` triples of varints
+`(gap, plain, corrections)`, then an ordinary delta (from its version byte on) whose output is
+the *expanded new data* when applied to the expanded base. The expanded new data is: for each
+triple in order, `gap` bytes copied as they are, then `plain` bytes of plain text; then the
+rest of the bytes as they are; then all corrections, concatenated (their lengths sum to the
+total of the third fields).
+
+**Rebuilding:** each plain text is deflated again with preflate's reconstruction
+(`recreate_whole_deflate_stream` of `preflate-rs` 0.7.6, whose correction data this format
+uses) from its corrections, and the compressed stream takes its place. The result must be
+`new_len` bytes long.
+
+The encoder expands only the streams of the new data whose compressed bytes the base does not
+hold as one of its own streams, and only those preflate reproduces exactly; it keeps the plain
+delta if that is smaller.
