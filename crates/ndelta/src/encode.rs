@@ -651,6 +651,12 @@ pub(crate) struct Config {
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
+    /// The optimal parse of heavily changed binary data takes a stretch along the diagonal
+    /// that matches in most places, at least this long, as one approximate copy instead of
+    /// parsing it (0: never).
+    approximate_runs: usize,
+    /// Set on a parse that took approximate copies: it can only be coded as such.
+    approx_parse: bool,
 }
 
 pub(crate) const MAX_LEVEL: u8 = 6;
@@ -765,6 +771,8 @@ impl Config {
                 predicted_flags: false,
                 follow: FOLLOW,
                 small_binary_segments: false,
+                approximate_runs: 0,
+                approx_parse: false,
             },
             2 => Self {
                 scan: false,
@@ -787,6 +795,7 @@ impl Config {
                 older_targets: false,
                 approx_search: false,
                 small_binary_segments: true,
+                approximate_runs: APPROXIMATE_RUN,
                 ..Self::level(4)
             },
             4 => Self {
@@ -820,6 +829,8 @@ impl Config {
                 predicted_flags: false,
                 follow: 0,
                 small_binary_segments: false,
+                approximate_runs: 0,
+                approx_parse: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -875,6 +886,7 @@ impl Config {
         c.predicted_flags = t("PREDFLAGS", usize::from(c.predicted_flags)) == 1;
         c.follow = t("FOLLOW", c.follow);
         c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
+        c.approximate_runs = t("APARSE", c.approximate_runs);
         c
     }
 
@@ -912,6 +924,14 @@ const SCAN_TARGET_EDGE: usize = 4;
 /// delta that large comes out at `LAZY_INDEX_ACCEPT` bytes.
 const ABANDON_OPS: usize = 128;
 const ABANDON_LITERALS: usize = 256;
+
+/// Shortest approximate run the level 3 parse of heavily changed binary data takes as one
+/// copy, the share of matching bytes it maximizes, and exact stretches it ends before.
+/// fresh3 binaries (2 threads): +0.3% for 1.29x; fb -0.1%, hb -0.8%, bis/r -0.5%, bin
+/// unchanged (too little changed for the gate).
+const APPROXIMATE_RUN: usize = 48;
+const APPROXIMATE_RUN_SHARE: usize = 80;
+const APPROXIMATE_RUN_EXACT: usize = 32;
 
 /// Block of [`Parser::approximate_extension`].
 const FOLLOW_BLOCK: usize = 16;
@@ -1097,6 +1117,12 @@ struct Parser<'a> {
     suffix: usize,
     /// Dense index of the base around where this parse left diagonals.
     near: Option<Near>,
+    /// Shortest approximate run along the diagonal the parser takes as one copy (0: none).
+    approx_min: usize,
+    /// Whether the parse took an approximate copy.
+    inexact: bool,
+    /// Diagonal and position before which no approximate run starts on it.
+    approx_checked: (usize, usize),
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -1433,6 +1459,19 @@ impl Parser<'_> {
                 self.push_state(j);
                 self.relax_literal(j, i);
                 furthest = furthest.max(j + 1);
+                if self.approx_min > 0
+                    && let Some(len) = self.approx_run(j, i)
+                {
+                    self.path_to(j);
+                    let st = self.states[j];
+                    let src = st.canonical(Src::Base(st.diagonal_start()));
+                    self.path.push((Some(src), len));
+                    self.inexact = true;
+                    self.cands = cands;
+                    self.runs = runs;
+                    self.emit_path(start);
+                    return i + len;
+                }
                 let search = self.misses < self.cfg.skip_after
                     || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
                 if self.candidates(&self.states[j], i, start, search, &mut cands, &mut runs) {
@@ -1488,6 +1527,69 @@ impl Parser<'_> {
         self.path_to(end);
         self.emit_path(start);
         start + end
+    }
+
+    /// The length of the approximate copy along the diagonal of node `j`'s state from `i`,
+    /// if it is at least `approx_min` long and not exact: the extension that maximizes
+    /// `APPROXIMATE_RUN_SHARE`% matching bytes, cut before an exact stretch of
+    /// `APPROXIMATE_RUN_EXACT` bytes (those the parse codes better as copies).
+    fn approx_run(&mut self, j: usize, i: usize) -> Option<usize> {
+        const PROBE: usize = 16;
+        let st = &self.states[j];
+        if (st.kind() == 0 || st.kind() == 5) && st.run() == 0 {
+            return None;
+        }
+        let q = st.diagonal_start();
+        let diagonal = q.wrapping_sub(i);
+        if self.approx_checked.0 == diagonal && i < self.approx_checked.1 {
+            return None;
+        }
+        let (new, base) = (self.new.get(i..)?, self.base.get(q..)?);
+        let limit = new.len().min(base.len());
+        if limit < self.approx_min {
+            return None;
+        }
+        let same = new[..PROBE]
+            .iter()
+            .zip(&base[..PROBE])
+            .filter(|(a, b)| a == b)
+            .count();
+        if same * 100 < PROBE * APPROXIMATE_RUN_SHARE {
+            return None;
+        }
+        // Score: 100 per matching byte minus `APPROXIMATE_RUN_SHARE` per byte.
+        #[allow(clippy::cast_possible_wrap)]
+        let share = APPROXIMATE_RUN_SHARE as i64;
+        let (mut score, mut best, mut best_len, mut k) = (0i64, 0i64, 0usize, 0usize);
+        while k < limit {
+            let run = match_len(&new[k..limit], &base[k..limit]);
+            if run >= APPROXIMATE_RUN_EXACT && k > 0 {
+                break;
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            {
+                score += (100 - share) * run as i64;
+            }
+            k += run;
+            if score > best {
+                best = score;
+                best_len = k;
+            }
+            if k >= limit {
+                break;
+            }
+            score -= share;
+            k += 1;
+            if score < best - 100 * 64 {
+                break;
+            }
+        }
+        if best_len < self.approx_min || best_len == match_len(&new[..best_len], &base[..best_len])
+        {
+            self.approx_checked = (diagonal, i + k.max(1));
+            return None;
+        }
+        Some(best_len)
     }
 
     /// Notes one literal in the operation record, merging runs.
@@ -1692,12 +1794,14 @@ impl Parser<'_> {
                 }
                 Some(src) => {
                     debug_assert!(
-                        if let Src::Target(d) = src {
-                            self.new[i - d..i - d + len] == self.new[i..i + len]
-                        } else {
-                            let o = self.st.base_offset(src).unwrap_or(usize::MAX);
-                            self.base.get(o..o.saturating_add(len)) == Some(&self.new[i..i + len])
-                        },
+                        (self.inexact && k + 1 == self.path.len())
+                            || if let Src::Target(d) = src {
+                                self.new[i - d..i - d + len] == self.new[i..i + len]
+                            } else {
+                                let o = self.st.base_offset(src).unwrap_or(usize::MAX);
+                                self.base.get(o..o.saturating_add(len))
+                                    == Some(&self.new[i..i + len])
+                            },
                         "bad copy at {i}: {src:?} len {len} reps {:?}",
                         self.st.reps
                     );
@@ -2499,6 +2603,9 @@ impl<'a> Shared<'a> {
             near: self
                 .touch
                 .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()))),
+            approx_min: 0,
+            inexact: false,
+            approx_checked: (usize::MAX, 0),
         }
     }
 
@@ -2559,9 +2666,20 @@ impl<'a> Shared<'a> {
     /// Parses `new` (output position `start`, starting cursor `cursor`): its operations, the
     /// settings used, and the inline coding of them if the parser produced it as it went.
     fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
-        let cfg = self.config_for(new);
+        let mut cfg = self.config_for(new);
         let mut parser = self.parser(new, start, cursor, cfg);
+        // Heavily changed binary data: approximate runs spare the parse most of the work.
+        if cfg.approximate_runs > 0
+            && !cfg.fast
+            && !cfg.greedy
+            && !cfg.scan
+            && !self.looks_textual(new)
+            && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED
+        {
+            parser.approx_min = cfg.approximate_runs;
+        }
         parser.run();
+        cfg.approx_parse = parser.inexact;
         #[cfg(feature = "research")]
         if std::env::var_os("NDTRAIN").is_some() {
             let mut probs = Vec::new();
@@ -2575,7 +2693,7 @@ impl<'a> Shared<'a> {
         }
         // The greedy parser does not code as it goes.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
-        let inline = (!cfg.greedy).then(|| parser.enc.finish(header));
+        let inline = (!cfg.greedy && !cfg.approx_parse).then(|| parser.enc.finish(header));
         (ops, cfg, inline)
     }
 
@@ -2699,6 +2817,21 @@ impl<'a> Shared<'a> {
             Layout::Separated
         };
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+        if cfg.approx_parse {
+            // Approximate copies are all it can be coded as: as parsed, and chained along
+            // their diagonals.
+            let absolute = absolute_ops(ops, cursor);
+            let mode = inline_flags(base, new, &absolute);
+            // Without a size limit, never `None`.
+            let plain = encode_approximate(base, new, ops, cursor, mode, usize::MAX, models)
+                .unwrap_or_default();
+            let merged =
+                merge_diagonals(base, new, &absolute, true, 1, MERGE_RECENT, MERGE_SIMILAR)
+                    .and_then(|chained| {
+                        machine_copies(base, new, &chained, cursor, plain.len(), models)
+                    });
+            return (merged.unwrap_or(plain), Layout::Separated);
+        }
         if cfg.scan {
             return scan_coding(base, new, ops, cursor);
         }
