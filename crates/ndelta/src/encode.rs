@@ -651,6 +651,9 @@ pub(crate) struct Config {
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
+    /// Whether the scan parse's binary segments are also coded in the separated layout,
+    /// which is kept where the fast layout is `RACE_MARGIN`% larger.
+    race: bool,
     /// The optimal parse of heavily changed binary data takes a stretch along the diagonal
     /// that matches in most places, at least this long, as one approximate copy instead of
     /// parsing it (0: never).
@@ -828,6 +831,7 @@ impl Config {
                 mixed_literals: false,
                 predicted_flags: false,
                 follow: FOLLOW,
+                race: true,
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
@@ -848,6 +852,7 @@ impl Config {
                 all_lengths: 4,
                 skip_after: 64,
                 separate_slack: 2,
+                race: false,
                 ..Self::level(1)
             },
             3 => Self {
@@ -891,6 +896,7 @@ impl Config {
                 mixed_literals: false,
                 predicted_flags: false,
                 follow: 0,
+                race: false,
                 small_binary_segments: false,
                 approximate_runs: 0,
                 approx_parse: false,
@@ -951,6 +957,7 @@ impl Config {
         c.mixed_literals = t("MIXLIT", usize::from(c.mixed_literals)) == 1;
         c.predicted_flags = t("PREDFLAGS", usize::from(c.predicted_flags)) == 1;
         c.follow = t("FOLLOW", c.follow);
+        c.race = t("RACE", usize::from(c.race)) == 1;
         c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
         c.approximate_runs = t("APARSE", c.approximate_runs);
         c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
@@ -2366,7 +2373,7 @@ impl Parser<'_> {
 
     /// How far a base copy ending at base position `q` and new position `i` goes on as an
     /// approximate copy: while blocks of `FOLLOW_BLOCK` bytes along its diagonal match in at
-    /// least `follow` places, up to the last matching byte.
+    /// least `follow` places, not all of them zero bytes, up to the last matching byte.
     fn approximate_extension(&self, q: usize, i: usize) -> usize {
         let (base, new) = (self.base, self.new);
         let mut r = 0;
@@ -2378,6 +2385,11 @@ impl Parser<'_> {
                     &new[i + r..i + r + FOLLOW_BLOCK],
                 )
                 >= self.cfg.follow
+            // Zero bytes alone (the high bytes of pointers) match along wrong diagonals too.
+            && base[q + r..q + r + FOLLOW_BLOCK]
+                .iter()
+                .zip(&new[i + r..i + r + FOLLOW_BLOCK])
+                .any(|(&a, &b)| a == b && a != 0)
         {
             r += FOLLOW_BLOCK;
         }
@@ -3106,7 +3118,8 @@ impl<'a> Shared<'a> {
             return (merged.unwrap_or(plain), Layout::Separated);
         }
         if cfg.scan || cfg.approx_copies {
-            return scan_coding(base, new, ops, cursor);
+            // Not the stream joined from text windows, which one thread codes and decodes.
+            return scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
@@ -3736,27 +3749,41 @@ fn difference_literals(
     Some(encode_separated(base, new, &merged, literals, cursor))
 }
 
-/// The coding of the fastest level's binary parse: approximate copies chained along
-/// diagonals (inline literals) where chaining shrinks the operations enough for them to be
-/// clearly smaller, else the fast layout. Measured on the binary sets, where chaining leaves
-/// under `APPROXIMATE_SHARE`% of the operations, approximate copies were 0.7 to 0.9 times the
 /// The coding of the fastest level's binary parse: the fast layout with approximate copies,
 /// chained along diagonals where that removes enough operations, else as parsed (the parse
-/// itself follows diagonals approximately).
+/// itself follows diagonals approximately). With `race`, the same operations also in the
+/// separated layout (adaptive inline literals and approximate copies), kept if the fast one
+/// is `RACE_MARGIN`% larger: about 10% smaller on binaries (a quarter on Go's), but three
+/// times slower to decode.
 fn scan_coding(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    race: bool,
 ) -> (Vec<u8>, Layout) {
-    let coded = match machine_ops(base, new, ops, cursor) {
-        Some((chained, _)) => {
-            crate::fast::encode_approx(base, new, &canonical_ops(&chained, cursor), cursor)
+    let chained =
+        machine_ops(base, new, ops, cursor).map(|(chained, _)| canonical_ops(&chained, cursor));
+    let ops = chained.as_deref().unwrap_or(ops);
+    let coded = crate::fast::encode_approx(base, new, ops, cursor);
+    if race {
+        let mode = inline_flags(base, new, &absolute_ops(ops, cursor));
+        let limit = coded.len() * 100 / (100 + RACE_MARGIN);
+        if let Some(separated) =
+            encode_approximate(base, new, ops, cursor, mode, limit, InlineModels::PLAIN)
+            && separated.len() < limit
+        {
+            return (separated, Layout::Separated);
         }
-        None => crate::fast::encode_approx(base, new, ops, cursor),
-    };
+    }
     (coded, Layout::Fast)
 }
+
+/// How much larger (percent) the fast layout may be than the separated one and still be kept
+/// in [`scan_coding`]: on binaries at 8 threads, 15% kept two thirds of what the smaller of
+/// both saves (-7% against -12%) at under twice the fast layout's decoding time (three times
+/// for the smaller of both).
+const RACE_MARGIN: usize = 15;
 
 /// Approximate copies of machine code, if chaining along diagonals removes enough of the
 /// operations (absolute operations), the likelier smaller first: chained, and those extended
