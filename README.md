@@ -137,10 +137,8 @@ is not yet frozen.
 
 ## Safety
 
-`unsafe_code` is denied crate-wide, with two exceptions: a cache prefetch hint in the encoder's
-index fill (`_mm_prefetch` on an element that is in bounds; it reads nothing), and one `set_len`
-in the segmented decoder, after every segment has written its whole part of the output (which
-saves zero-filling it first). The code is
+`unsafe_code` is denied crate-wide, with one exception: a cache prefetch hint in the encoder's
+index fill (`_mm_prefetch` on an element that is in bounds; it reads nothing). The code is
 lint-clean under `clippy::pedantic`. Decoding validates every operation against the base and
 the output size. Randomized roundtrip tests, corruption tests (bit flips, truncation, random
 garbage) and a synthetic recompiled-binary stress test run with `cargo test` and the examples,
