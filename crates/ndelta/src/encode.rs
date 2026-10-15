@@ -657,6 +657,10 @@ pub(crate) struct Config {
     approximate_runs: usize,
     /// Set on a parse that took approximate copies: it can only be coded as such.
     approx_parse: bool,
+    /// Copy candidates of this length end the optimal parser's block a few nodes later,
+    /// with the one of them that reaches furthest for its source (0: never; see
+    /// `GOOD_MAX_LEN`).
+    good: usize,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -779,6 +783,7 @@ impl Config {
                 approximate_runs: 0,
                 approx_parse: false,
                 text_touch: false,
+                good: 0,
             },
             2 => Self {
                 scan: false,
@@ -803,6 +808,7 @@ impl Config {
                 small_binary_segments: true,
                 approximate_runs: APPROXIMATE_RUN,
                 text_touch: true,
+                good: GOOD,
                 ..Self::level(4)
             },
             4 => Self {
@@ -839,6 +845,7 @@ impl Config {
                 approximate_runs: 0,
                 approx_parse: false,
                 text_touch: false,
+                good: 0,
             },
             5 => Self {
                 suffix_array: true,
@@ -896,6 +903,7 @@ impl Config {
         c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
         c.approximate_runs = t("APARSE", c.approximate_runs);
         c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
+        c.good = t("GOOD", c.good);
         c
     }
 
@@ -946,6 +954,15 @@ const OPTIMAL_ABANDON_LITERALS: usize = 128;
 const APPROXIMATE_RUN: usize = 48;
 const APPROXIMATE_RUN_SHARE: usize = 80;
 const APPROXIMATE_RUN_EXACT: usize = 32;
+
+/// Level 3 takes copies of `GOOD` bytes `GOOD_AHEAD` nodes after the first is found, in
+/// text of up to `GOOD_MAX_LEN` bytes: the larger inputs (records of JSON and XML) lost up
+/// to 2% with it. Level 3, 1 thread (size, encode speed): fresh3 source +0.59% 1.44x,
+/// documents +0.16% 1.13x, data +0.02%; mdn sample -0.06% 1.13x, hopairs -0.24%, db pairs
+/// +0.04% 1.08x; the larger lists unchanged. (64: source -0.04% 1.31x, documents 1.08x.)
+const GOOD: usize = 48;
+const GOOD_AHEAD: usize = 4;
+const GOOD_MAX_LEN: usize = 1 << 20;
 
 /// Block of [`Parser::approximate_extension`].
 const FOLLOW_BLOCK: usize = 16;
@@ -1137,6 +1154,9 @@ struct Parser<'a> {
     inexact: bool,
     /// Diagonal and position before which no approximate run starts on it.
     approx_checked: (usize, usize),
+    /// Copies this long end the block `GOOD_AHEAD` nodes after the first is found (0: only
+    /// `nice` ones end it, at once).
+    good: usize,
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -1472,10 +1492,18 @@ impl Parser<'_> {
         let mut furthest = 0;
         let mut end = limit;
         let mut j = 0;
+        let mut good: Option<(usize, Cand, i64)> = None;
         while j < limit {
             if j > 0 && j == furthest {
                 end = j;
                 break;
+            }
+            if let Some((at, c, _)) = good
+                && j >= at + GOOD_AHEAD
+            {
+                self.cands = cands;
+                self.runs = runs;
+                return self.take(start, at, c);
             }
             let i = start + j;
             self.prefetch(i);
@@ -1495,15 +1523,9 @@ impl Parser<'_> {
                 if self.approx_min > 0
                     && let Some(len) = self.approx_run(j, i)
                 {
-                    self.path_to(j);
-                    let st = self.states[j];
-                    let src = st.canonical(Src::Base(st.diagonal_start()));
-                    self.path.push((Some(src), len));
-                    self.inexact = true;
                     self.cands = cands;
                     self.runs = runs;
-                    self.emit_path(start);
-                    return i + len;
+                    return self.take_approximate(start, j, len);
                 }
                 let search = self.misses < self.cfg.skip_after
                     || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
@@ -1525,26 +1547,20 @@ impl Parser<'_> {
                     })
                 {
                     let c = *c;
-                    self.path_to(j - c.back);
                     let st = self.states[j - c.back];
                     let src = st.canonical(c.src);
+                    self.cands = cands;
+                    self.runs = runs;
                     if c.back == 0
                         && let Some((skip, len)) = self.diagonal_detour(&st, i, c.len, src)
                     {
+                        self.path_to(j);
                         self.path.extend(std::iter::repeat_n((None, 1), skip));
                         self.path.push((Some(Src::Rep(DIAGONAL)), len));
-                        self.cands = cands;
-                        self.runs = runs;
                         self.emit_path(start);
                         return i + skip + len;
                     }
-                    let from = i - c.back;
-                    let len = c.len + self.extend(&st, src, from + c.len, c.len);
-                    self.path.push((Some(src), len));
-                    self.cands = cands;
-                    self.runs = runs;
-                    self.emit_path(start);
-                    return from + len;
+                    return self.take(start, j, c);
                 }
                 #[cfg(feature = "research")]
                 stats::add(
@@ -1552,6 +1568,7 @@ impl Parser<'_> {
                     u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC,
                 );
                 furthest = furthest.max(self.relax_copies(&cands, j, limit));
+                self.note_good(j, &cands, &mut good);
             }
             j += 1;
         }
@@ -1572,6 +1589,47 @@ impl Parser<'_> {
                 near.touch(self.base, p);
             }
         }
+    }
+
+    /// Keeps in `good` the candidate of at least `self.good` bytes among `cands`, found at
+    /// node `j`, and the ones before, that reaches furthest for its source's cost.
+    fn note_good(&self, j: usize, cands: &[Cand], good: &mut Option<(usize, Cand, i64)>) {
+        if self.good == 0 {
+            return;
+        }
+        for c in cands.iter().filter(|c| c.len - c.back >= self.good) {
+            let st = &self.states[j - c.back];
+            #[allow(clippy::cast_possible_wrap)]
+            let score = (j - c.back + c.len) as i64 - Self::source_bits(st, st.canonical(c.src));
+            if good.is_none_or(|(_, _, s)| score > s) {
+                *good = Some((j, *c, score));
+            }
+        }
+    }
+
+    /// Ends the block that began at `start` with an approximate copy of `len` bytes along
+    /// the diagonal of node `j`. Returns the position reached.
+    fn take_approximate(&mut self, start: usize, j: usize, len: usize) -> usize {
+        self.path_to(j);
+        let st = self.states[j];
+        let src = st.canonical(Src::Base(st.diagonal_start()));
+        self.path.push((Some(src), len));
+        self.inexact = true;
+        self.emit_path(start);
+        start + j + len
+    }
+
+    /// Ends the block that began at `start` with the copy `c` found at node `at`, extended
+    /// as far as it matches. Returns the position reached.
+    fn take(&mut self, start: usize, at: usize, c: Cand) -> usize {
+        self.path_to(at - c.back);
+        let st = self.states[at - c.back];
+        let src = st.canonical(c.src);
+        let from = start + at - c.back;
+        let len = c.len + self.extend(&st, src, from + c.len, c.len);
+        self.path.push((Some(src), len));
+        self.emit_path(start);
+        from + len
     }
 
     /// The length of the approximate copy along the diagonal of node `j`'s state from `i`,
@@ -2670,6 +2728,11 @@ impl<'a> Shared<'a> {
             approx_min: 0,
             inexact: false,
             approx_checked: (usize::MAX, 0),
+            good: if self.new_len <= GOOD_MAX_LEN && self.looks_textual(new) {
+                cfg.good
+            } else {
+                0
+            },
         }
     }
 
