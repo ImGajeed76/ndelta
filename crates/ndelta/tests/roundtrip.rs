@@ -422,6 +422,130 @@ fn pe_exception_table_after_an_insertion() {
     }
 }
 
+/// A small DEX file: `strings` sorted names, a type per name, one proto, a field and a
+/// method per type, one class whose methods run code referencing them all.
+fn dex(strings: &[String], seed: u64) -> Vec<u8> {
+    let n = strings.len();
+    let mut rng = Rng(seed);
+    let (str_off, type_off) = (0x70, 0x70 + 4 * n);
+    let proto_off = type_off + 4 * n;
+    let field_off = proto_off + 12;
+    let method_off = field_off + 8 * n;
+    let class_off = method_off + 8 * n;
+    let data_off = class_off + 32;
+    let mut d = vec![0u8; data_off];
+    d[..8].copy_from_slice(b"dex\n035\0");
+    #[allow(clippy::cast_possible_truncation)]
+    let put = |d: &mut Vec<u8>, at: usize, v: usize| {
+        d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    };
+    let tables = [
+        (n, str_off),
+        (n, type_off),
+        (1, proto_off),
+        (n, field_off),
+        (n, method_off),
+        (1, class_off),
+    ];
+    for (k, (count, off)) in tables.into_iter().enumerate() {
+        put(&mut d, 0x38 + 8 * k, count);
+        put(&mut d, 0x3c + 8 * k, off);
+    }
+    for (i, name) in strings.iter().enumerate() {
+        let at = d.len();
+        put(&mut d, str_off + 4 * i, at);
+        #[allow(clippy::cast_possible_truncation)]
+        d.push(name.len() as u8);
+        d.extend_from_slice(name.as_bytes());
+        d.push(0);
+        put(&mut d, type_off + 4 * i, i);
+        #[allow(clippy::cast_possible_truncation)]
+        let i16 = (i as u16).to_le_bytes();
+        d[field_off + 8 * i..field_off + 8 * i + 2].copy_from_slice(&i16);
+        d[field_off + 8 * i + 2..field_off + 8 * i + 4].copy_from_slice(&i16);
+        put(&mut d, field_off + 8 * i + 4, i);
+        d[method_off + 8 * i..method_off + 8 * i + 2].copy_from_slice(&i16);
+        put(&mut d, method_off + 8 * i + 4, i);
+    }
+    while !d.len().is_multiple_of(4) {
+        d.push(0);
+    }
+    // Code: per method, a few instructions referencing strings, types, fields and methods.
+    let mut codes = Vec::new();
+    for _ in 0..n {
+        let at = d.len();
+        let mut insns: Vec<u16> = Vec::new();
+        for _ in 0..12 {
+            #[allow(clippy::cast_possible_truncation)]
+            let target = rng.below(n) as u16;
+            match rng.below(4) {
+                0 => insns.extend([0x001a, target]),
+                1 => insns.extend([0x0022, target]),
+                2 => insns.extend([0x0152, target]),
+                _ => insns.extend([0x106e, target, 0]),
+            }
+        }
+        insns.push(0x000e);
+        d.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        #[allow(clippy::cast_possible_truncation)]
+        d.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+        d.extend(insns.iter().flat_map(|u| u.to_le_bytes()));
+        while !d.len().is_multiple_of(4) {
+            d.push(0);
+        }
+        codes.push(at);
+    }
+    let class_data = d.len();
+    put(&mut d, class_off + 24, class_data);
+    let uleb = |d: &mut Vec<u8>, mut v: usize| loop {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            d.push(b);
+            break;
+        }
+        d.push(b | 0x80);
+    };
+    for v in [0, 0, n, 0] {
+        uleb(&mut d, v);
+    }
+    for (i, &code) in codes.iter().enumerate() {
+        uleb(&mut d, usize::from(i > 0));
+        uleb(&mut d, 1);
+        uleb(&mut d, code);
+    }
+    d
+}
+
+/// DEX files where new names were inserted into the sorted tables: every later index
+/// shifts, in the code and in the tables, and the maps of the filter layer undo that.
+#[test]
+fn dex_indices_shift_after_insertions() {
+    let names: Vec<String> = (0..600).map(|i| format!("name{i:05}")).collect();
+    let mut more = names.clone();
+    for k in [3, 150, 151, 420] {
+        more.push(format!("name{k:05}x"));
+    }
+    more.sort();
+    let base = dex(&names, 7);
+    let new = dex(&more, 7);
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+    }
+    let delta = ndelta::encode(&base, &new);
+    assert_eq!(delta[0], 0x44, "the filter layer");
+    let mut rng = Rng(5);
+    for _ in 0..1000 {
+        let mut bad = delta.clone();
+        let i = rng.below(bad.len());
+        bad[i] ^= 1 << (rng.next() % 8);
+        let _ = ndelta::decode(&base, &bad);
+        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

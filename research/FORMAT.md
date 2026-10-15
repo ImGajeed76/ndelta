@@ -430,13 +430,51 @@ ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does
 moved functions match their old bytes; the encoder of the levels above the default tries it
 when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smaller.
 Filter 2: the exception table of x86-64 Windows images; the encoder uses it at every level
-when both base and new have one.
+when both base and new have one. Filter 3: DEX files, at every level when both are DEX
+files and their ID tables do not all keep their indices (and, below 4096 bytes, only if
+smaller than the delta without it).
 
-**Delta:** `0x44`, varint filter (1 or 2), then an ordinary delta (starting with `0x42`)
+**Delta:** `0x44`, varint filter (1, 2 or 3), for filter 3 the maps (below), then an
+ordinary delta (starting with `0x42`)
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
 delta gives. Both filters leave the headers they read unchanged, so the result locates the
 same ranges as the original.
+
+**Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
+new file's numbering, given maps, and the inner delta is of the new file against that base;
+nothing is undone after decoding. A DEX file starts with `dex\n`, three ASCII digits and a 0
+byte, and is at least 0x70 bytes long. Its ID tables, as (count, offset) u32 pairs from
+0x38: strings (4-byte entries: data offset), types (4: string index), protos (12: shorty
+string, return type, parameter type list offset), fields (8: u16 class type, u16 type, u32
+name string), methods (8: u16 class type, u16 proto, u32 name string), then class
+definitions (count and offset at 0x60, 32-byte entries); every table must lie within the
+file.
+- Maps: a varint length in bytes, then for strings, types, protos, fields and methods in
+  turn: a varint count of runs, then per run a varint length and a varint value: 0 for
+  entries with no counterpart, else the shift (new index minus base index) zigzagged, plus
+  one. The runs of a table cover exactly its base count; the bytes must be used up.
+- Rewriting (a reference whose map entry is set is replaced by it; a 16-bit field keeps its
+  old value if the new one does not fit): type entries' string; proto entries' shorty
+  (string) and return type; field entries' class and type (types, 16-bit) and name
+  (string); method entries' class (type) and proto (16-bit) and name (string); class
+  definitions' class (u32 at +0) and superclass (at +8, unless `0xffffffff`) types and
+  source file string (at +16, unless `0xffffffff`); every type list (u32 count, then u16
+  types) named by a proto (+8) or a class definition's interfaces (+12), once each; and in
+  every code item named by the class data of a class definition (u32 at +24, if not 0:
+  ULEB128 counts of static fields, instance fields, direct and virtual methods; two ULEB128
+  per field; three per method, the third the code offset, if not 0), once each, the
+  instructions: code units from the item's offset + 16, `insns_size` (u32 at + 12) of them
+  within the file, walked by opcode size (opcode `0` with a high byte 1, 2 or 3 is a switch
+  or array payload: `size * 2 + 4`, `size * 4 + 2` or `(count * width + 1) / 2 + 4` units),
+  rewriting the operand in code unit 1 of: `const-string` (strings), `const-string/jumbo`
+  (strings, 32 bits), `const-class`, `check-cast`, `instance-of`, `new-instance`,
+  `new-array`, `filled-new-array(/range)` (types), `iget`..`sput-short` 0x52..0x6d
+  (fields), `invoke-*` 0x6e..0x72, 0x74..0x78, 0xfa, 0xfb (methods), `const-method-type`
+  (protos). Malformed parts are left as they are.
+- The encoder matches entries by content: strings by their bytes, types by their string,
+  protos by return and parameter types, fields by class, type and name, methods by class,
+  proto and name (the first new entry with the key).
 
 **Filter 2 (`.pdata`)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
 u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and

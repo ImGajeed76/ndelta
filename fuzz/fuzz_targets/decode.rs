@@ -87,6 +87,52 @@ fn pe_base() -> &'static [u8] {
     })
 }
 
+/// A small DEX file: 40 names, a type, field and method per name, one proto and one class
+/// whose methods reference them, for the DEX maps of the filter layer.
+fn dex_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        const N: usize = 40;
+        let (str_off, type_off) = (0x70, 0x70 + 4 * N);
+        let (proto_off, field_off) = (type_off + 4 * N, type_off + 4 * N + 12);
+        let (method_off, class_off) = (field_off + 8 * N, field_off + 16 * N);
+        let mut d = vec![0u8; class_off + 32];
+        d[..8].copy_from_slice(b"dex\n035\0");
+        let put = |d: &mut Vec<u8>, at: usize, v: usize| {
+            d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        };
+        let tables = [(N, str_off), (N, type_off), (1, proto_off), (N, field_off), (N, method_off), (1, class_off)];
+        for (k, (count, off)) in tables.into_iter().enumerate() {
+            put(&mut d, 0x38 + 8 * k, count);
+            put(&mut d, 0x3c + 8 * k, off);
+        }
+        for i in 0..N {
+            let at = d.len();
+            put(&mut d, str_off + 4 * i, at);
+            d.extend_from_slice(format!("\x06name{i:02}\0").as_bytes());
+            put(&mut d, type_off + 4 * i, i);
+            d[field_off + 8 * i..field_off + 8 * i + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            put(&mut d, field_off + 8 * i + 4, i);
+            d[method_off + 8 * i..method_off + 8 * i + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            put(&mut d, method_off + 8 * i + 4, i);
+        }
+        while d.len() % 4 != 0 {
+            d.push(0);
+        }
+        let code = d.len();
+        d.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
+        for unit in [0x001au16, 3, 0x0022, 7, 0x0152, 11, 0x106e, 13, 0, 0x000e] {
+            d.extend_from_slice(&unit.to_le_bytes());
+        }
+        let class_data = d.len();
+        put(&mut d, class_off + 24, class_data);
+        d.extend_from_slice(&[0, 0, 1, 0, 0, 1]);
+        d.push((code & 0x7f) as u8 | 0x80);
+        d.push((code >> 7) as u8);
+        d
+    })
+}
+
 // Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
 // that the container layer catches inside preflate are not ours: they turn into errors, so
 // the hook stays quiet and only panics that escape fail the run.
@@ -101,4 +147,5 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(pe_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
 });

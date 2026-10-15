@@ -19,6 +19,8 @@ pub(crate) const FILTER_BYTE: u8 = 0x44;
 pub(crate) const ARM64: u64 = 1;
 /// The filter of the exception table of x86-64 Windows images.
 pub(crate) const PE_PDATA: u64 = 2;
+/// DEX files: the base's references in the new file's numbering ([`crate::dex`]).
+pub(crate) const DEX: u64 = 3;
 
 const PAGE_BITS: u32 = 12;
 
@@ -191,10 +193,13 @@ pub(crate) fn pdata(data: &mut [u8], forward: bool) {
     }
 }
 
-/// The filter that may help `base` and `new` at `level`, if any: the PE one for x86-64
-/// Windows images (at every level: it never lost), the ARM64 one above the default level.
+/// The filter that may help `base` and `new` at `level`, if any: the DEX one for DEX files
+/// and the PE one for x86-64 Windows images (at every level: they never lost), the ARM64 one
+/// above the default level.
 pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
-    if pdata_range(base).is_some() && pdata_range(new).is_some() {
+    if crate::dex::is_dex(base) && crate::dex::is_dex(new) {
+        Some(DEX)
+    } else if pdata_range(base).is_some() && pdata_range(new).is_some() {
         Some(PE_PDATA)
     } else if level > crate::DEFAULT_LEVEL
         && crate::approx::is_arm64(base)
@@ -225,7 +230,7 @@ pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
 /// The filter of a filtered delta and the inner delta after it.
 pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
     let (filter, used) = crate::read_varint(delta)?;
-    if filter != ARM64 && filter != PE_PDATA {
+    if !(ARM64..=DEX).contains(&filter) {
         return Err(Error::Corrupt);
     }
     Ok((filter, &delta[used..]))

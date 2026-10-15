@@ -9,6 +9,7 @@
 
 mod approx;
 mod codec;
+mod dex;
 #[cfg(feature = "containers")]
 mod container;
 mod encode;
@@ -311,7 +312,15 @@ const CONTAINER_SURE: usize = 16;
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
-        return decoded_len(base_len, filter::split(rest)?.1);
+        let (choice, inner) = filter::split(rest)?;
+        let inner = if choice == filter::DEX {
+            let (len, used) = read_varint(inner)?;
+            let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+            inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
+        } else {
+            inner
+        };
+        return decoded_len(base_len, inner);
     }
     #[cfg(feature = "containers")]
     if let Some((&container::CONTAINER_BYTE, rest)) = delta.split_first() {
@@ -334,7 +343,31 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let choice = filter::choice(base, new, options.tuned().level);
-    // The PE filter never lost: no unfiltered delta to compare with.
+    // The DEX and PE filters never lost: no unfiltered delta to compare with.
+    if choice == Some(filter::DEX)
+        && let Some(maps) = dex::maps(base, new).filter(|maps| !maps.is_identity())
+    {
+        let inner = encode_at_least_as_small(&dex::remap(base, &maps), new, options.tuned());
+        let mut table = Vec::new();
+        dex::write_maps(&maps, &mut table);
+        let mut delta = vec![filter::FILTER_BYTE];
+        write_varint(&mut delta, filter::DEX);
+        write_varint(&mut delta, table.len() as u64);
+        delta.extend_from_slice(&table);
+        delta.push(VERSION_BYTE);
+        delta.extend_from_slice(&inner);
+        // Where little changed, the maps may cost more than they save.
+        if delta.len() < DEX_PLAIN_BELOW {
+            let body = encode_at_least_as_small(base, new, options.tuned());
+            if body.len() < delta.len() {
+                let mut plain = vec![VERSION_BYTE];
+                plain.extend_from_slice(&body);
+                return plain;
+            }
+        }
+        return delta;
+    }
+    let choice = choice.filter(|&c| c != filter::DEX);
     let mut delta = if choice == Some(filter::PE_PDATA) {
         Vec::new()
     } else {
@@ -372,6 +405,9 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     }
     delta
 }
+
+/// DEX deltas smaller than this are also coded without the maps, to keep the smaller.
+const DEX_PLAIN_BELOW: usize = 4096;
 
 /// A delta without its version byte, no larger than the next lower level's: the levels above
 /// the default parse differently, not strictly better, so each also tries the one below. So
@@ -672,6 +708,19 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
+        if choice == filter::DEX {
+            let (len, used) = read_varint(inner)?;
+            let end = usize::try_from(len)
+                .ok()
+                .and_then(|len| used.checked_add(len))
+                .ok_or(Error::Corrupt)?;
+            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
+            let inner = &inner[end..];
+            if inner.first() != Some(&VERSION_BYTE) {
+                return Err(Error::Corrupt);
+            }
+            return decode_with_limit(&dex::remap(base, &maps), inner, limit);
+        }
         if inner.first() != Some(&VERSION_BYTE) {
             return Err(Error::Corrupt);
         }
