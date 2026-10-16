@@ -13,7 +13,7 @@ let new = b"fn main() {\n    println!(\"hello, world\");\n}\n";
 let delta = ndelta::encode(base, new);
 assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 
-// Levels 1 (fastest), 3 (default) and 5 (smallest) produce the same format.
+// Levels: 0 (fastest to decode), 1 (fastest compressed), 3 (default), 5 (smallest).
 let small = ndelta::encode_with(base, new, ndelta::Options::level(5));
 ```
 
@@ -21,12 +21,22 @@ Command line:
 
 ```
 cargo install --path crates/ndelta
-ndelta encode old.txt new.txt -o patch     # -1 fastest, -3 default, -5 smallest
+ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -3 default, -5 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```
 
 ## Results
+
+**End to end** (`research/tools/scenario_report.py`): how long an update takes with each tool —
+encode + transfer + decode for one receiver (1:1), transfer + decode for many receivers (1:many),
+at 1 Mbit/s to 10 Gbit/s — plus storage (size) and reconstructing a version chain (decode time).
+On the held-out corpus ndelta (its best level per scenario) is fastest or smallest in every group
+for storage and at 1–10 Mbit/s, in most groups at 100 Mbit/s, and with level 0 in 1:many at
+1 Gbit/s for text and data. It still loses 1:1 updates of text at 100 Mbit/s and above, where
+encode time dominates (level 0 encodes at about 1.5x gdelta's time), and chain decoding of text is
+about even with gdelta (1.06–1.14x).
+
 
 Held-out benchmark: 48 (old, new) pairs from 16 projects that were never used while developing
 ndelta (dust, bottom, lazygit, helm; git, haproxy and openssl source tarballs; matplotlib,
@@ -86,6 +96,11 @@ Other sources are:
 
 Short phrases borrowed from elsewhere do not move the cursor (the *anchor* rule), so the
 alignment survives them.
+
+**Level 0: raw operations.** Level 1's parse written with literal runs as bytes and copies as a
+varint or two. Decoding only copies, like gdelta's, at about 1.6x the time of a plain memcpy of
+the output, while the delta is about half of gdelta's size (fresh3 small text: 18.4 KB against
+34.6 KB).
 
 **Two coders, one format.** The *fast layout* (levels 1–3) codes each copy as three
 symbols (literal run, source, length) plus raw bits, with static tANS tables trained on real
