@@ -814,3 +814,20 @@ fn java_classes_in_jars_are_remapped() {
         }
     }
 }
+
+/// Container and filter deltas decode through the streaming decoder too (the command line
+/// uses it), not only through `decode`.
+#[cfg(feature = "containers")]
+#[test]
+fn stream_decoder_takes_container_deltas() {
+    let old: Vec<u8> = (0..60_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+    let mut changed = old.clone();
+    changed[1234] ^= 0x55;
+    let base = zip_entry("data.bin", &old);
+    let new = zip_entry("data.bin", &changed);
+    let delta = ndelta::encode(&base, &new);
+    assert_eq!(delta[0], 0x43);
+    let mut out = Vec::new();
+    ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
+    assert_eq!(out, new);
+}

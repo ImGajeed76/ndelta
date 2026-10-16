@@ -116,7 +116,14 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
-    crate::versioned(&version).map_err(invalid)?;
+    if version[0] != crate::VERSION_BYTE {
+        // The container and filter layers are decoded whole.
+        let mut whole = version.to_vec();
+        delta.read_to_end(&mut whole)?;
+        let data = crate::decode(base, &whole).map_err(invalid)?;
+        out.write_all(&data)?;
+        return Ok(data.len() as u64);
+    }
     let head = read_varint_io(&mut delta)?;
     let mut head_bytes = vec![crate::VERSION_BYTE];
     write_varint(&mut head_bytes, head);
