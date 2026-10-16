@@ -13,15 +13,15 @@ let new = b"fn main() {\n    println!(\"hello, world\");\n}\n";
 let delta = ndelta::encode(base, new);
 assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 
-// Levels 1 (fastest) to 6 (smallest) produce the same format.
-let small = ndelta::encode_with(base, new, ndelta::Options::level(4));
+// Levels 1 (fastest), 3 (default) and 5 (smallest) produce the same format.
+let small = ndelta::encode_with(base, new, ndelta::Options::level(5));
 ```
 
 Command line:
 
 ```
 cargo install --path crates/ndelta
-ndelta encode old.txt new.txt -o patch     # -1 (fastest) .. -6 (smallest), default -3
+ndelta encode old.txt new.txt -o patch     # -1 fastest, -3 default, -5 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```
@@ -52,7 +52,7 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
   faster than all of them.
 - **Level 1** is smaller than zstd's library everywhere (1.2–2.9× smaller) at 0.3–0.7 of its encode
   speed. Closing that speed gap is the current work.
-- Higher levels are never larger than lower ones from level 3 up: each also tries the level below.
+- Level 5 is never larger than level 3: it also tries the levels below it.
 - Runs on other Linux x86-64 machines give byte-identical sizes.
 
 **Compressed archives and other machine code** (held-out pairs, all tools, Linux x86-64,
@@ -65,7 +65,7 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
 | Windows x86-64 executables (3 pairs) | 2.21 MB | measured on the tuning set only: Zucchini 12.06 MB vs ndelta 10.74 MB over 10 pairs |
 | Android `.dex` files (8 pairs) | 2.64 MB | measured on the tuning set only: Zucchini + zstd 15.18 MB vs ndelta 6.85 MB over 29 pairs |
 | Android `.apk` (3 pairs) | 3.23 MB | tuning set: Zucchini 71.6 MB vs ndelta 9.64 MB over 13 pairs |
-| Linux kernel 6.6.50 → 6.6.51 `.tar.xz` (140 MB) | level 4: 116 KB | every other tool about 140 MB |
+| Linux kernel 6.6.50 → 6.6.51 `.tar.xz` (140 MB) | level 5: 116 KB | every other tool about 140 MB |
 
 Archives decode more slowly than plain deltas: the changed entries are compressed again,
 byte for byte, at about the speed of `gzip -9`.
@@ -93,7 +93,7 @@ file histories. Decoding needs no setup and one table lookup per symbol. A delta
 fitted tables of its own when that is smaller, which is how data and binaries stay compact. A
 segment falls back to the adaptive coder when that is clearly smaller.
 
-**Adaptive binary range coding with trained priors** (levels 4–6, and the fallback). Every decision is coded with
+**Adaptive binary range coding with trained priors** (level 5, and the fallback). Every decision is coded with
 probabilities that adapt as the delta is decoded, at a rate of about `1/(n+1.5)` for a
 probability updated `n` times, so they learn quickly from a few samples. They start from
 priors trained on real file histories rather than from even odds. Small patches, which are
@@ -106,7 +106,7 @@ have continued with steers the first bits (LZMA's matched literal). Literal-heav
 instead put their literals in a separate block stream coded with interleaved rANS, which
 decodes much faster.
 
-**Optimal parsing.** The encoder finds matches with hash buckets and, from level 4, a suffix
+**Optimal parsing.** The encoder finds matches with hash buckets and, at level 5, a suffix
 array over base and new. It chooses operations by dynamic programming over the live model
 prices. Unchanged stretches are taken as one long copy, so the expensive search only
 happens around edits. Level 1 uses a greedy parser instead, and for binaries a leaner scan
@@ -135,7 +135,7 @@ headers changed it.
 
 **Machine code beyond x86 ELF.** Bases that are ARM64 images (ELF or Mach-O) use ARM64
 instruction fields as references (BL/B, conditional branches, ADRP with the ADD or load that
-completes it), so the same target-page maps predict them; from level 4, the encoder also tries
+completes it), so the same target-page maps predict them; at level 5, the encoder also tries
 the code with branch targets made absolute (an xz-style BCJ filter), which lets moved functions
 match exactly. Windows x86-64 executables get their exception table (`.pdata`) rewritten as gaps
 and lengths, so functions that only moved read the same.
@@ -153,7 +153,7 @@ the compressed bytes from that point on. Both sides inflate the gzip members and
 the base; changed entries of the new file are delta-coded as plain text, plus the corrections
 that [preflate](https://github.com/microsoft/preflate-rs) needs to compress them again to exactly
 the original bytes. Entries the base holds verbatim stay as they are. Streams preflate cannot
-model are left compressed. From level 4, `.xz` streams are expanded too: the encoder finds the
+model are left compressed. At level 5, `.xz` streams are expanded too: the encoder finds the
 xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
 `xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
 update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute

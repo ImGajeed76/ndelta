@@ -244,13 +244,20 @@ pub struct Options {
 }
 
 impl Options {
-    /// Highest supported level.
-    pub const MAX_LEVEL: u8 = encode::MAX_LEVEL;
+    /// Highest level.
+    pub const MAX_LEVEL: u8 = 5;
 
-    /// Effort from 1 (fastest) to [`Options::MAX_LEVEL`] (smallest deltas). Every level
-    /// produces the same format, so the decoder does not need to know it.
+    /// Effort: 1 is the fastest, 3 the default and 5 makes the smallest deltas (it also
+    /// expands xz archives and rewrites ARM64 branches). Other numbers are accepted from
+    /// earlier versions: 2 means 3, and 4 and above mean 5. Every level produces the same
+    /// format, so the decoder does not need to know it.
     #[must_use]
     pub const fn level(level: u8) -> Self {
+        let level = match level {
+            0 | 1 => 1,
+            2 | 3 => DEFAULT_LEVEL,
+            _ => Self::MAX_LEVEL,
+        };
         Self {
             level,
             threads: 0,

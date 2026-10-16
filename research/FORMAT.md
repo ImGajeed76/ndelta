@@ -569,8 +569,8 @@ As version 1, with these differences:
   its output doesn't depend on the thread count. This is liblzma 5.8.x as bundled by the
   `liblzma-sys` crate 0.4.9, pinned, since the rebuilt bytes must match.
 
-Encoders write version 2 only when some stream of either side is an xz stream, and only from
-level 4. The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
+Encoders write version 2 only when some stream of either side is an xz stream, and only at
+level 5 (levels 4 and up before the levels were reduced to 1, 3 and 5). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
 size comes from the stream's index), then verifies a full rebuild.
 
 ### Version 3: a scan named by flags (`0x46`)

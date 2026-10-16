@@ -228,7 +228,8 @@ fn binary_literals_follow_the_byte_two_before() {
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         sizes.push(delta.len());
     }
-    assert!(sizes[2] < sizes[1] * 97 / 100, "level 5 {} vs level 4 {}", sizes[2], sizes[1]);
+    // Levels 3, 4 (= 5) and 5: the mixed literal model of level 5 pays here.
+    assert!(sizes[2] < sizes[0] * 97 / 100, "level 5 {} vs level 3 {}", sizes[2], sizes[0]);
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
     for _ in 0..500 {
         let mut bad = delta.clone();
