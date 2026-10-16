@@ -36,17 +36,42 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 
 ## Results
 
-**End to end** (`research/tools/scenario_report.py`): how long an update takes with each tool —
-encode + transfer + decode for one receiver (1:1), transfer + decode for many receivers (1:many),
-at 1 Mbit/s to 10 Gbit/s — plus storage (size) and reconstructing a version chain (decode time).
-On the held-out corpus ndelta (its best level per scenario) is fastest or smallest in every group
-for storage and at 1–10 Mbit/s, in most groups at 100 Mbit/s, and with level 0 in 1:many at
-1 Gbit/s for text and data. It still loses 1:1 updates of text at 100 Mbit/s and above, where
-encode time dominates (level 0 encodes at about 1.5x gdelta's time), and chain decoding of text is
-about even with gdelta (1.06–1.14x).
+**Command line against command line, broad corpora** (`research/tools/bigcorpus`,
+`research/tools/zucbench`; every tool run as a program on files, all decodes verified; ndelta
+`4a1811a`, CLI built with the static `dist` profile for the text rows; details in
+`research/LOG.md`):
 
+| set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files, 36 files from 24 repositories in 22 languages, real commits | 144 | 0.96 (brotli -q11 -D) | 0.64–0.66 | 0.88–0.91 |
+| documents (MDN, Kubernetes docs, Rust book, Node.js docs) | 24 | 0.94 | 0.87 | 0.94–1.01 |
+| data (YAML, JSON) | 12 | 0.93 | 0.90 | 0.90–0.92 |
+| Linux binaries (Arch packages: Chromium, LLVM, rustc, libxul, GCC, …) | 54 | 0.84 (Zucchini + xz -9e) | 0.34–0.43 | 0.72–1.27 |
 
-Held-out benchmark: 48 (old, new) pairs from 16 projects that were never used while developing
+Scenario columns are ndelta's best level divided by the best other tool (below 1: ndelta is
+faster end to end); 1:1 = encode + transfer + decode, 1:many = transfer + decode, chain = decode.
+ndelta wins every 1:1 cell and storage in every set; the cells it still loses are binaries at
+1:many ≥ 1 Gbit/s and chain decode (1.09–1.27 against `zstd -19 --patch-from`, whose decoder is
+the fastest), and documents tie `hdiffz` there (0.99–1.01).
+
+**Against Zucchini** (Chrome's patcher), 108 pairs of executables (fzf, gh, hugo, uv, ruff,
+starship, just, zellij, k9s, deno, Electron, Chrome 154/155; Linux x64, Linux arm64, Windows
+x64), sizes against Zucchini + xz -9e:
+
+| platform | pairs | ndelta -3 (1 core) | ndelta -5 | ndelta -3 speed (1 core) |
+|---|---|---|---|---|
+| Linux x64 | 30 | 0.86 | 0.78 | 3.4× encode, 1.2× decode |
+| Linux arm64 | 30 | 0.92 | 0.80 | 3.7×, 1.3× |
+| Windows x64 | 27 | 1.04 | 0.94 | 6.0×, 1.5× |
+| Electron | 9 | 1.06 | 0.84 | 5.9×, 2.2× |
+| Chrome | 12 | 1.20 | 1.14 | 5.9×, 2.1× |
+
+Zucchini still makes smaller patches for large C++ x86-64 programs (Chrome by 12–15% against
+level 5): it disassembles the code and matches references between versions, which ndelta does
+not yet do for x86-64. Zucchini needed 150–300 s per Chrome pair to encode; ndelta level 5,
+27–46 s.
+
+Earlier held-out benchmark (library calls through deltabench; 48 pairs, small): 48 (old, new) pairs from 16 projects that were never used while developing
 ndelta (dust, bottom, lazygit, helm; git, haproxy and openssl source tarballs; matplotlib,
 Prometheus and Godot source files; Wikipedia France and Japan, the ESLint changelog; the GitHub
 REST API description, a Cargo.lock and a CSV time series), run with
@@ -65,9 +90,9 @@ that size divided by the smallest any other tool achieved; speeds are MB/s of ne
 
 (encode / decode)
 
-- **Level 3 makes the smallest deltas of every tool in every group** (6–22% below the best other
-  tool), encodes 3–48× faster than the tools closest to it in size, and decodes several times
-  faster than all of them.
+- On these 48 pairs level 3 made the smallest deltas of every tool in every group (6–22% below
+  the best other tool); on the broad corpora above that holds for binaries but not for text,
+  where level 3 is level with brotli -D and level 5 is 4–7% smaller.
 - **Level 1** is smaller than zstd's library everywhere (1.2–2.9× smaller) at 0.3–0.7 of its encode
   speed. Closing that speed gap is the current work.
 - Level 5 is never larger than level 3: it also tries the levels below it.
