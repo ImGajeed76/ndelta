@@ -27,9 +27,61 @@ pub(crate) const CONTAINER_BYTE: u8 = 0x43;
 /// First byte of a container delta whose scan also expands xz streams (version 2).
 pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x45;
 
+/// First byte of a container delta whose scan is named by a varint of flags after it
+/// (version 3): [`Scan::XZ`], [`Scan::PDF`].
+pub(crate) const CONTAINER_SCAN_BYTE: u8 = 0x46;
+
 /// Whether `delta` starts with a container layer.
 pub(crate) fn is_layer(delta: &[u8]) -> bool {
-    matches!(delta.first(), Some(&(CONTAINER_BYTE | CONTAINER_XZ_BYTE)))
+    matches!(
+        delta.first(),
+        Some(&(CONTAINER_BYTE | CONTAINER_XZ_BYTE | CONTAINER_SCAN_BYTE))
+    )
+}
+
+/// What the scan for streams includes besides gzip members and zip entries.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Scan {
+    xz: bool,
+    pdf: bool,
+}
+
+impl Scan {
+    const XZ: u64 = 1;
+    const PDF: u64 = 2;
+
+    fn flags(self) -> u64 {
+        (u64::from(self.xz) * Self::XZ) | (u64::from(self.pdf) * Self::PDF)
+    }
+
+    fn from_flags(flags: u64) -> Result<Self, Error> {
+        if flags & !(Self::XZ | Self::PDF) != 0 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            xz: flags & Self::XZ != 0,
+            pdf: flags & Self::PDF != 0,
+        })
+    }
+}
+
+/// Where the raw deflate data of a PDF stream at `i` starts: the keyword `stream`, an end of
+/// line, and a zlib header without a preset dictionary.
+fn pdf_zlib_start(data: &[u8], i: usize) -> Option<usize> {
+    let rest = data.get(i..)?;
+    let mut p = 6;
+    if !rest.starts_with(b"stream") {
+        return None;
+    }
+    if rest.get(p) == Some(&b'\r') {
+        p += 1;
+    }
+    if rest.get(p) != Some(&b'\n') {
+        return None;
+    }
+    let (cmf, flg) = (*rest.get(p + 1)?, *rest.get(p + 2)?);
+    let header = u16::from(cmf) << 8 | u16::from(flg);
+    (cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0).then_some(i + p + 3)
 }
 /// Deflate streams shorter than this stay as they are.
 const MIN_STREAM: usize = 32;
@@ -55,6 +107,8 @@ struct Stream {
     kind: Kind,
     /// Where a zip entry's name is in the data.
     name: Option<std::ops::Range<usize>>,
+    /// Whether it is a PDF's zlib stream.
+    pdf: bool,
 }
 
 /// An xz stream's magic bytes.
@@ -100,27 +154,31 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
 /// with a vectorized substring search that runs at most once over every byte.
 struct Signatures<'a> {
     data: &'a [u8],
-    next: [Option<usize>; 3],
-    /// How many of `SIGNATURES` are searched for: the xz magic only in version 2.
-    kinds: usize,
+    next: [Option<usize>; 4],
+    /// Which of `SIGNATURES` are searched for: the xz magic and PDF streams only if the scan
+    /// includes them.
+    wanted: [bool; 4],
 }
 
-const SIGNATURES: [&[u8]; 3] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC];
+const SIGNATURES: [&[u8]; 4] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream"];
 
 impl<'a> Signatures<'a> {
-    fn new(data: &'a [u8], xz: bool) -> Self {
-        let kinds = if xz { 3 } else { 2 };
-        let mut next = [None; 3];
-        for (next, signature) in next.iter_mut().zip(SIGNATURES).take(kinds) {
-            *next = memchr::memmem::find(data, signature);
+    fn new(data: &'a [u8], scan: Scan) -> Self {
+        let wanted = [true, true, scan.xz, scan.pdf];
+        let mut next = [None; 4];
+        for ((next, signature), &wanted) in next.iter_mut().zip(SIGNATURES).zip(&wanted) {
+            if wanted {
+                *next = memchr::memmem::find(data, signature);
+            }
         }
-        Self { data, next, kinds }
+        Self { data, next, wanted }
     }
 
     /// The first signature at or after `from`.
     fn at_or_after(&mut self, from: usize) -> Option<usize> {
-        for (next, signature) in self.next.iter_mut().zip(SIGNATURES).take(self.kinds) {
-            if let Some(at) = *next
+        for ((next, signature), &wanted) in self.next.iter_mut().zip(SIGNATURES).zip(&self.wanted) {
+            if wanted
+                && let Some(at) = *next
                 && at < from
             {
                 *next = memchr::memmem::find(self.data.get(from..)?, signature).map(|p| from + p);
@@ -160,13 +218,14 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
     }
 }
 
-/// The compressed streams of `data`, found by the same scan on both sides: deflate streams,
-/// and with `xz` (version 2 of the layer) xz streams too.
-fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
+/// The compressed streams of `data`, found by the same scan on both sides: deflate streams of
+/// gzip members and zip entries, and as `scan` says xz streams and the zlib streams of PDFs.
+fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
+    let xz = scan.xz;
     let mut found = Vec::new();
     let mut total = 0;
     let max_plain = if xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
-    let mut signatures = Signatures::new(data, xz);
+    let mut signatures = Signatures::new(data, scan);
     let mut i = 0;
     while i < data.len() && total < max_plain {
         let Some(next) = signatures.at_or_after(i) else {
@@ -183,6 +242,7 @@ fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
                     plain,
                     kind: Kind::Xz,
                     name: None,
+                    pdf: false,
                 });
                 i += len;
                 continue;
@@ -190,7 +250,13 @@ fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
             i += 1;
             continue;
         }
-        if let Some(start) = deflate_start(data, i)
+        let pdf = scan.pdf && data[i..].starts_with(b"stream");
+        let start = if pdf {
+            pdf_zlib_start(data, i)
+        } else {
+            deflate_start(data, i)
+        };
+        if let Some(start) = start
             && let Some((len, plain)) =
                 inflate(&data[start..], MAX_STREAM_PLAIN.min(max_plain - total))
             && len >= MIN_STREAM
@@ -204,6 +270,7 @@ fn streams(data: &[u8], xz: bool) -> Vec<Stream> {
                 name: data[i..]
                     .starts_with(b"PK\x03\x04")
                     .then(|| i + 30..i + 30 + u16_at(data, i + 26)),
+                pdf,
             });
             i = start + len;
             continue;
@@ -506,8 +573,8 @@ fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPai
     wanted.sort_by_key(|p| std::cmp::Reverse(p.len()));
     let mut pairs = Vec::new();
     for plain in wanted {
-        let Some(at) = (0..free.len())
-            .min_by_key(|&j| base_plains[free[j]].len().abs_diff(plain.len()))
+        let Some(at) =
+            (0..free.len()).min_by_key(|&j| base_plains[free[j]].len().abs_diff(plain.len()))
         else {
             break;
         };
@@ -531,38 +598,38 @@ fn hash(bytes: &[u8]) -> u64 {
     })
 }
 
-/// The streams of `new` and of `base`, and whether version 2 of the layer applies: `xz`
-/// allows it, and some stream of either side is an xz stream.
-fn scan_both(base: &[u8], new: &[u8], xz: bool) -> (Vec<Stream>, Vec<Stream>, bool) {
-    let found = streams(new, xz);
-    let base_streams = streams(base, xz);
-    let version2 = xz
-        && found
-            .iter()
-            .chain(&base_streams)
-            .any(|s| s.kind == Kind::Xz);
-    let total: usize = found
-        .iter()
-        .chain(&base_streams)
-        .map(|s| s.plain.len())
-        .sum();
-    if xz && !version2 && total >= MAX_PLAIN {
-        // Without xz streams the first version applies, whose scan stops at less plain text.
-        return (streams(new, false), streams(base, false), false);
+/// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
+/// either side holds (a scan without a kind finds the same streams of the other kinds).
+fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>, Scan) {
+    let found = streams(new, wanted);
+    let base_streams = streams(base, wanted);
+    let all = || found.iter().chain(&base_streams);
+    let used = Scan {
+        xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
+        pdf: wanted.pdf && all().any(|s| s.pdf),
+    };
+    let total: usize = all().map(|s| s.plain.len()).sum();
+    if wanted.xz && !used.xz && total >= MAX_PLAIN {
+        // Without xz streams the scan stops at less plain text.
+        return (streams(new, used), streams(base, used), used);
     }
-    (found, base_streams, version2)
+    (found, base_streams, used)
 }
 
 /// A stream the encoder expands: the bytes before it, its kind, its plain text's length and
 /// the length of what rebuilds it.
 type Expanded = (usize, Kind, usize, usize);
 
-fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], version2: bool) {
-    out.push(if version2 {
-        CONTAINER_XZ_BYTE
-    } else {
-        CONTAINER_BYTE
-    });
+fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan) {
+    let version2 = scan != Scan::default();
+    match scan.flags() {
+        0 => out.push(CONTAINER_BYTE),
+        Scan::XZ => out.push(CONTAINER_XZ_BYTE),
+        flags => {
+            out.push(CONTAINER_SCAN_BYTE);
+            write_varint(out, flags);
+        }
+    }
     write_varint(out, new_len as u64);
     write_varint(out, manifest.len() as u64);
     for &(gap, kind, plain, corrections) in manifest {
@@ -611,7 +678,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
-    let (mut found, mut base_streams, version2) = scan_both(base, new, xz);
+    let (mut found, mut base_streams, scan) = scan_both(base, new, Scan { xz, pdf: true });
     if found.is_empty() {
         return None;
     }
@@ -702,7 +769,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
-    write_header(&mut out, new.len(), &manifest, version2);
+    write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
     Some(out)
 }
@@ -750,7 +817,35 @@ fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
 
 /// The length of the data a container delta rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    read_usize(delta, &mut 1)
+    let mut pos = 1;
+    if delta.first() == Some(&CONTAINER_SCAN_BYTE) {
+        read_varint_at(delta, &mut pos)?;
+    }
+    read_usize(delta, &mut pos)
+}
+
+/// The scan a container delta names, and where its header goes on.
+fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
+    let mut pos = 1;
+    let scan = match delta.first() {
+        Some(&CONTAINER_BYTE) => Scan::default(),
+        Some(&CONTAINER_XZ_BYTE) => Scan {
+            xz: true,
+            pdf: false,
+        },
+        Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
+        _ => return Err(Error::Corrupt),
+    };
+    if scan.xz && !cfg!(feature = "xz") {
+        return Err(Error::UnsupportedVersion);
+    }
+    Ok((scan, pos))
+}
+
+fn read_varint_at(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
+    *pos += used;
+    Ok(value)
 }
 
 /// The maps of filter 4 (DEX maps only) or 5 (`kinds`: each with its kind), after the filter
@@ -795,13 +890,8 @@ pub(crate) fn decode(
     limit: usize,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
-    let version2 = match delta.first() {
-        Some(&CONTAINER_BYTE) => false,
-        Some(&CONTAINER_XZ_BYTE) if cfg!(feature = "xz") => true,
-        Some(&CONTAINER_XZ_BYTE) => return Err(Error::UnsupportedVersion),
-        _ => return Err(Error::Corrupt),
-    };
-    let mut pos = 1;
+    let (scan, mut pos) = read_scan(delta)?;
+    let version2 = scan != Scan::default();
     let new_len = read_usize(delta, &mut pos)?;
     if new_len > limit {
         return Err(Error::TooLarge);
@@ -828,7 +918,7 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
     }
-    let mut base_streams = streams(base, version2);
+    let mut base_streams = streams(base, scan);
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     for &(k, kind, table) in remaps {
@@ -837,7 +927,7 @@ pub(crate) fn decode(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    let max_plain = if version2 { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    let max_plain = if scan.xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let body = crate::decode_with_limit(
         &base_plain,
         delta.get(pos..).ok_or(Error::Truncated)?,
@@ -1031,6 +1121,46 @@ mod tests {
                 let _ = crate::decode(&base, &bad);
                 let _ = crate::decode(&base, &delta[..i]);
             }
+        }
+    }
+    #[test]
+    fn pdf_streams_are_delta_coded() {
+        let pdf = |pages: &[Vec<u8>]| {
+            let mut out = b"%PDF-1.5\n".to_vec();
+            for (k, page) in pages.iter().enumerate() {
+                let data = miniz_oxide::deflate::compress_to_vec_zlib(page, 6);
+                out.extend_from_slice(
+                    format!(
+                        "{k} 0 obj << /Length {} /Filter /FlateDecode >>\nstream\r\n",
+                        data.len()
+                    )
+                    .as_bytes(),
+                );
+                out.extend_from_slice(&data);
+                out.extend_from_slice(b"\r\nendstream\nendobj\n");
+            }
+            out.extend_from_slice(b"%%EOF\n");
+            out
+        };
+        let pages: Vec<Vec<u8>> = (0..4).map(|k| text(20 + k, 40_000)).collect();
+        let mut changed = pages.clone();
+        changed[2].splice(500..500, b"a new sentence ".iter().copied());
+        let (base, new) = (pdf(&pages), pdf(&changed));
+        let delta = crate::encode(&base, &new);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 2]);
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
+        let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
+        assert!(
+            delta.len() * 5 < plain.len(),
+            "{} vs {}",
+            delta.len(),
+            plain.len()
+        );
+        for i in (1..delta.len()).step_by(3) {
+            let mut bad = delta.clone();
+            bad[i] ^= 0x24;
+            let _ = crate::decode(&base, &bad);
         }
     }
 }

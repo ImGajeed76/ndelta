@@ -15,6 +15,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | 1 (this document) | `0x42` (42) |
 | container layer, version 1 (below) | `0x43` (43) |
 | container layer, version 2: with xz streams (below) | `0x45` (45) |
+| container layer, version 3: scan named by flags (below) | `0x46` (46) |
 | filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
@@ -571,3 +572,13 @@ As version 1, with these differences:
 Encoders write version 2 only when some stream of either side is an xz stream, and only from
 level 4. The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
 size comes from the stream's index), then verifies a full rebuild.
+
+### Version 3: a scan named by flags (`0x46`)
+
+`0x46`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
+entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
+PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
+with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
+deflate data starts after the header. It is a deflate stream as in version 1, with the same
+limits, and its Adler-32 trailer stays as it is. Other bits are invalid. Encoders write
+version 1 or 2 when their flags (0, or xz only) suffice.
