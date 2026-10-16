@@ -145,6 +145,9 @@ pub(crate) struct Approx {
     predicting: bool,
     started: bool,
     predicting_bit: Prob,
+    /// The file ranges of the base's x86-64 code, if any: there flags also know which byte
+    /// of a 32-bit reference field ([`crate::filter::x86_field_at`]) they are on.
+    code: Option<Vec<(usize, usize)>>,
 }
 
 impl Approx {
@@ -191,6 +194,7 @@ impl Approx {
             predicting: false,
             started: false,
             predicting_bit: 0,
+            code: None,
         }
     }
 
@@ -206,6 +210,13 @@ impl Approx {
             self.arm = is_arm64(base);
             self.relative_map = vec![0; pages * if self.arm { 2 } else { 1 }];
             self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
+            if !self.clusters {
+                let code = crate::filter::x86_code_ranges(base);
+                if !code.is_empty() {
+                    self.changed = vec![0; FLAG_CONTEXTS * FIELD_CLASSES];
+                    self.code = Some(code);
+                }
+            }
         }
     }
 
@@ -384,9 +395,11 @@ impl Approx {
                 q,
                 diagonal_shift(q, p),
             );
+        let class = self.code.as_deref().map_or(0, |c| field_class(base, c, q));
         (usize::from(around) * 2 + usize::from(self.prev_changed)) * PERIODS
             + period
             + usize::from(predicted) * PLAIN_CONTEXTS
+            + class * FLAG_CONTEXTS
     }
 
     /// Inside a changing field, the previous difference and whether adding it carried into
@@ -919,6 +932,7 @@ impl Approx {
         // Output positions where the gap since the last change repeats one of the last two.
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
         let ahead = self.ahead;
+        let code = self.code.clone();
         move |k| {
             let (q, p) = (src + k, at + k);
             let before = if q > 0 { base[q - 1] } else { 0 };
@@ -930,7 +944,10 @@ impl Approx {
             let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
             let predicted =
                 predicting && predicts((&maps.0, &maps.1, arm), base, q, diagonal_shift(q, p));
-            usize::from(around) * 2 * PERIODS + period + usize::from(predicted) * PLAIN_CONTEXTS
+            usize::from(around) * 2 * PERIODS
+                + period
+                + usize::from(predicted) * PLAIN_CONTEXTS
+                + code.as_deref().map_or(0, |c| field_class(base, c, q)) * FLAG_CONTEXTS
         }
     }
 
@@ -981,6 +998,11 @@ impl Approx {
         (k, end): (usize, usize),
         context: impl Fn(usize) -> usize,
     ) {
+        if self.code.is_some() {
+            // The field class varies by byte: the full context everywhere.
+            enc.fine_zeros(&mut self.changed, (k..end).map(context));
+            return;
+        }
         let [c0, c1, c2] = self.changes;
         let repeats = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at));
         let mut k = k;
@@ -1052,6 +1074,7 @@ impl Approx {
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
         let shift = diagonal_shift(src, at);
         let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
+        let mut classes = Classes::new(self.code.as_deref());
         let changed = &mut self.changed;
         for k in k..len {
             let (q, p) = (src + k, at + k);
@@ -1065,7 +1088,8 @@ impl Approx {
             let predicted = PREDICTING && predicts(maps, base, q, shift);
             let c = usize::from(around) * 2 * PERIODS
                 + period
-                + usize::from(predicted) * PLAIN_CONTEXTS;
+                + usize::from(predicted) * PLAIN_CONTEXTS
+                + classes.at(base, q) * FLAG_CONTEXTS;
             if dec.fine_bit_rare(&mut changed[c]) {
                 return Some(k);
             }
@@ -1292,6 +1316,99 @@ pub(crate) fn arm_shift_word(base: &[u8], q: usize, target: u32, shift: u32) -> 
 }
 
 /// Whether `base` holds ARM64 code: an ELF or Mach-O header for that machine.
+/// Which byte (1–4) of a 32-bit reference field in the x86-64 code ranges `code` of `base`
+/// position `q` is, or 0.
+#[inline]
+fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usize {
+    let Some(&(start, _)) = code.iter().find(|r| (r.0..r.1).contains(&q)) else {
+        return 0;
+    };
+    class_in(base, start, q)
+}
+
+/// [`field_class`] for `q` inside the code range that starts at `start`.
+#[inline(always)]
+fn class_in(base: &[u8], start: usize, q: usize) -> usize {
+    let mut k = 0;
+    while k < 4 && q > start + k {
+        if FIELD_LEAD[usize::from(base[q - k - 1])] && crate::filter::x86_field_at(base, q - k) {
+            return k + 1;
+        }
+        k += 1;
+    }
+    0
+}
+
+/// The bytes that can come right before a reference field: E8, E9, the second byte of a
+/// conditional jump, and RIP-relative `ModRM` bytes.
+const FIELD_LEAD: [bool; 256] = {
+    let mut lead = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        lead[b] = b == 0xe8 || b == 0xe9 || (b >= 0x80 && b <= 0x8f) || b & 0xc7 == 5;
+        b += 1;
+    }
+    lead
+};
+
+/// [`field_class`] along increasing positions, remembering the code range the last one was in.
+struct Classes<'c> {
+    code: Option<&'c [(usize, usize)]>,
+    range: (usize, usize),
+    /// Bit k: the byte k + 1 before the last position asked for can lead a field.
+    window: u8,
+    last: usize,
+}
+
+impl<'c> Classes<'c> {
+    fn new(code: Option<&'c [(usize, usize)]>) -> Self {
+        Self {
+            code,
+            range: (0, 0),
+            window: 0,
+            last: usize::MAX,
+        }
+    }
+
+    #[inline(always)]
+    fn at(&mut self, base: &[u8], q: usize) -> usize {
+        let Some(code) = self.code else { return 0 };
+        if !(self.range.0..self.range.1).contains(&q) {
+            match code.iter().find(|r| (r.0..r.1).contains(&q)) {
+                Some(&r) => self.range = r,
+                None => return 0,
+            }
+            self.last = usize::MAX;
+        }
+        let start = self.range.0;
+        if self.last.wrapping_add(1) == q {
+            let lead = q > start && FIELD_LEAD[usize::from(base[q - 1])];
+            self.window = ((self.window << 1) | u8::from(lead)) & 0xf;
+        } else {
+            self.window = 0;
+            for k in (0..4).rev() {
+                let lead = q > start + k && FIELD_LEAD[usize::from(base[q - k - 1])];
+                self.window = (self.window << 1) | u8::from(lead);
+            }
+        }
+        self.last = q;
+        if self.window == 0 {
+            return 0;
+        }
+        let mut k = 0;
+        while k < 4 {
+            if self.window >> k & 1 != 0 && crate::filter::x86_field_at(base, q - k) {
+                return k + 1;
+            }
+            k += 1;
+        }
+        0
+    }
+}
+
+/// Flag contexts per field class: outside a field, or on its first to fourth byte.
+const FIELD_CLASSES: usize = 5;
+
 pub(crate) fn is_arm64(base: &[u8]) -> bool {
     let elf = base.len() >= 20
         && base[..4] == *b"\x7fELF"

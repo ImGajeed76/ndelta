@@ -128,6 +128,87 @@ pub(crate) fn arm64(data: &mut [u8], forward: bool) {
     }
 }
 
+/// The file ranges of the code of an x86-64 ELF or PE image.
+pub(crate) fn x86_code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if data.len() >= 20 && data[..4] == *b"\x7fELF" && data[4] == 2 && u16_at(data, 18) == Some(62) {
+        if let Some((headers_end, segments)) = elf_segments(data) {
+            for (start, len) in segments {
+                let start = start.max(headers_end);
+                let end = start.max(start.saturating_add(len)).min(data.len());
+                if start < end {
+                    ranges.push((start, end));
+                }
+            }
+        }
+    } else if let Some(sections) = pe_code_sections(data) {
+        ranges = sections;
+    }
+    ranges
+}
+
+/// The file ranges of the executable sections of an x86-64 PE image.
+fn pe_code_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if data.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    if data.get(pe..pe + 4)? != b"PE\0\0" || u16_at(data, pe + 4)? != 0x8664 {
+        return None;
+    }
+    let (sections, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
+    let table = pe + 24 + optional;
+    let mut ranges = Vec::new();
+    for k in 0..sections {
+        let at = table + 40 * k;
+        // IMAGE_SCN_MEM_EXECUTE.
+        if u32_at(data, at + 36)? & 0x2000_0000 != 0 {
+            let raw_size = usize::try_from(u32_at(data, at + 16)?).ok()?;
+            let raw = usize::try_from(u32_at(data, at + 20)?).ok()?;
+            let end = raw.saturating_add(raw_size).min(data.len());
+            if raw < end {
+                ranges.push((raw, end));
+            }
+        }
+    }
+    Some(ranges)
+}
+
+/// Opcodes taking a `ModRM` byte whose RIP-relative form (`mod` 0, `rm` 5) has a 32-bit
+/// displacement right after it: moves, loads, arithmetic, calls and jumps through memory.
+const RIP_OPS: [u8; 18] = [
+    0x01, 0x03, 0x09, 0x0b, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b, 0x63, 0x85, 0x89,
+    0x8b, 0x8d, 0xff,
+];
+/// The same after 0x0F: SSE moves and widening loads.
+const RIP_OPS_0F: [u8; 10] = [0x10, 0x11, 0x28, 0x29, 0x6f, 0x7f, 0xb6, 0xb7, 0xbe, 0xbf];
+
+/// Whether a 32-bit relative reference starts at `f` in x86-64 code: the field of a
+/// `call`/`jmp` (E8/E9), a conditional jump (0F 80–8F) or a RIP-relative operand, told by the
+/// opcode bytes before it alone (as Zucchini's rel32 finders scan, without decoding) and
+/// kept when its target lies in `data`.
+#[inline(always)]
+pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
+    let Some(word) = data.get(f..f + 4) else {
+        return false;
+    };
+    let opcode = |k: usize| f.checked_sub(k).map(|i| data[i]);
+    let starts = matches!(opcode(1), Some(0xe8 | 0xe9))
+        || (opcode(2) == Some(0x0f) && opcode(1).is_some_and(|b| (0x80..=0x8f).contains(&b)))
+        || (opcode(1).is_some_and(|m| m & 0xc7 == 5)
+            && (opcode(2).is_some_and(|b| RIP_OPS.contains(&b))
+                || (opcode(3) == Some(0x0f) && opcode(2).is_some_and(|b| RIP_OPS_0F.contains(&b)))));
+    if !starts {
+        return false;
+    }
+    let rel = i64::from(i32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+    #[allow(clippy::cast_possible_wrap)]
+    let target = (f + 4) as i64 + rel;
+    #[allow(clippy::cast_possible_wrap)]
+    let inside = (0..data.len() as i64).contains(&target);
+    inside
+}
+
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
 fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
