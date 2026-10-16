@@ -37,6 +37,15 @@ debug = 1
 [profile.bench]
 inherits = "release"
 
+# Distributed binaries: no symbols. Linked statically the CLI starts about 0.3 ms sooner, which
+# decides small-file timings:
+#   RUSTFLAGS="-C target-feature=+crt-static" \
+#     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = true
+
 [patch.crates-io]
 # A bound on a loop that damaged input could keep running; see vendor/preflate-rs/NDELTA-CHANGES.md.
 preflate-rs = { path = "vendor/preflate-rs" }

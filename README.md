@@ -26,6 +26,14 @@ ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```
 
+For a binary to distribute (no symbols, static; starts about 0.3 ms sooner, which matters on
+small files):
+
+```
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
+```
+
 ## Results
 
 **End to end** (`research/tools/scenario_report.py`): how long an update takes with each tool —
