@@ -16,6 +16,12 @@ fn read_u64(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(word)
 }
 
+/// The bits in which two 16-byte blocks differ.
+#[inline(always)]
+fn diff16(a: &[u8], b: &[u8]) -> u128 {
+    u128::from_le_bytes(a.try_into().unwrap_or_default()) ^ u128::from_le_bytes(b.try_into().unwrap_or_default())
+}
+
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn match_len(a: &[u8], b: &[u8]) -> usize {
@@ -32,12 +38,10 @@ pub(crate) fn match_len(a: &[u8], b: &[u8]) -> usize {
         let (wa, _) = a[8..n].as_chunks::<32>();
         let (wb, _) = b[8..n].as_chunks::<32>();
         for (x, y) in wa.iter().zip(wb) {
-            let mut differ = 0u32;
-            for j in 0..32 {
-                differ |= u32::from(x[j] != y[j]) << j;
-            }
-            if differ != 0 {
-                return len + differ.trailing_zeros() as usize;
+            let (lo, hi) = (diff16(&x[..16], &y[..16]), diff16(&x[16..], &y[16..]));
+            if lo | hi != 0 {
+                let at = if lo == 0 { 128 + hi.trailing_zeros() } else { lo.trailing_zeros() };
+                return len + (at / 8) as usize;
             }
             len += 32;
         }
@@ -72,12 +76,10 @@ pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
         let (_, wa) = a[..n - 8].as_rchunks::<32>();
         let (_, wb) = b[..n - 8].as_rchunks::<32>();
         for (x, y) in wa.iter().rev().zip(wb.iter().rev()) {
-            let mut differ = 0u32;
-            for j in 0..32 {
-                differ |= u32::from(x[j] != y[j]) << j;
-            }
-            if differ != 0 {
-                return len + differ.leading_zeros() as usize;
+            let (lo, hi) = (diff16(&x[..16], &y[..16]), diff16(&x[16..], &y[16..]));
+            if lo | hi != 0 {
+                let at = if hi == 0 { 128 + lo.leading_zeros() } else { hi.leading_zeros() };
+                return len + (at / 8) as usize;
             }
             len += 32;
         }
@@ -1252,6 +1254,10 @@ struct Near {
 /// 1.3x, swagger -1.8% 1.2x, curl -1.0% 1.0x, wiktionary -0.6% 1.1x. Binary data lost
 /// (fb +0.2%, 0.9x).
 const TEXT_FAR_STRIDE: usize = 8;
+
+/// At the fast levels the far index holds at most this many positions per byte of the region
+/// around the edits (once its stride is coarser than the level's).
+const FAR_PER_REGION: usize = 1;
 const TEXT_TARGET_EDGE: usize = 256;
 
 /// Bases from this size on get a sparse shared index and dense parser-own ones, at the
@@ -2605,6 +2611,14 @@ impl<'a> Shared<'a> {
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
         let scale = (base.len() >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
+        // At the fast levels, small edits in a large base index the rest of it more sparsely:
+        // the far index cost more than the parse (1 MB changelog, 2 KB edit: level 0 encodes
+        // in 140 µs, not 230, for a delta 5% larger).
+        let far = if cfg.greedy && edges.is_some() {
+            far.max(base.len() / (region.max(1) * crate::tune::get("FARREG", FAR_PER_REGION)))
+        } else {
+            far
+        };
         let (span, first, last) = if cfg.far {
             (
                 (hi - lo) / dense + (base.len() - (hi - lo)) / far,

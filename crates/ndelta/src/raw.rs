@@ -30,7 +30,14 @@ const TARGET: u64 = 3;
 
 /// Writes the delta for `ops`, whose base copies need not be exact: their differing bytes
 /// become literals.
-pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
+/// The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
+pub(crate) fn encode(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    (prefix, suffix): (usize, usize),
+) -> Vec<u8> {
     let mut w = Writer {
         out: vec![RAW_BYTE],
         cursor: 0,
@@ -47,10 +54,34 @@ pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], curs
             }
             Some(src) => {
                 if let Some(from) = st.base_offset(src) {
-                    // Exact stretches become copies, the bytes between them literals.
+                    // Bytes of the common prefix and suffix copied from their own place are
+                    // exact; elsewhere exact stretches become copies, the bytes between them
+                    // literals.
+                    let exact = |k: usize| {
+                        let at = i + k;
+                        if from == i && at < prefix {
+                            (prefix - at).min(len - k)
+                        } else if from + new.len() == i + base.len() && at >= new.len() - suffix {
+                            len - k
+                        } else {
+                            0
+                        }
+                    };
                     let mut k = 0;
                     while k < len {
-                        let same = crate::encode::match_len(&base[from + k..], &new[i + k..i + len]);
+                        let mut same = exact(k);
+                        if same == 0 {
+                            // Up to where the suffix starts, then all of it if reached.
+                            let stop = if from + new.len() == i + base.len() {
+                                (new.len() - suffix).clamp(i + k, i + len)
+                            } else {
+                                i + len
+                            };
+                            same = crate::encode::match_len(&base[from + k..], &new[i + k..stop]);
+                            if i + k + same == stop {
+                                same += exact(stop - i);
+                            }
+                        }
                         if same >= MIN_RAW_COPY || (same > 0 && k + same == len) {
                             w.base_copy(new, from + k, same);
                             k += same;

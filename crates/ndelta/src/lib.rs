@@ -537,7 +537,7 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         options.thread_count(),
     );
     let ops = shared.raw_ops(new, 0);
-    raw::encode(base, new, &ops, 0)
+    raw::encode(base, new, &ops, 0, (prefix, suffix))
 }
 
 /// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
