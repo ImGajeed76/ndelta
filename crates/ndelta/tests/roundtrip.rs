@@ -892,10 +892,15 @@ fn large_raw_deltas_decode_in_parallel() {
             _ => new.extend(bytes(&mut rng, len.min(64))),
         }
     }
-    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(0));
-    let back = ndelta::decode(&base, &delta).unwrap();
-    assert!(back == new, "parallel decode differs");
-    for cut in [1, delta.len() / 3, delta.len() - 1] {
-        assert!(ndelta::decode(&base, &delta[..cut]).is_err());
+    // Encoded on several threads the delta is segmented, on one it is a single stream.
+    for threads in [4, 1] {
+        let options = ndelta::Options::level(0).threads(threads);
+        let delta = ndelta::encode_with(&base, &new, options);
+        assert_eq!(delta[0], if threads > 1 { 0x48 } else { 0x47 });
+        let back = ndelta::decode(&base, &delta).unwrap();
+        assert!(back == new, "parallel decode differs");
+        for cut in [1, delta.len() / 3, delta.len() - 1] {
+            assert!(ndelta::decode(&base, &delta[..cut]).is_err());
+        }
     }
 }

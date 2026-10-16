@@ -24,39 +24,70 @@ use crate::{Error, read_varint, write_varint};
 /// First byte of a level-0 delta.
 pub(crate) const RAW_BYTE: u8 = 0x47;
 
+/// First byte of a level-0 delta in segments: after the new data's length, a varint count and
+/// for each segment varints with the length of the data it rebuilds and of its operations; then
+/// the segments' operations, each as after a [`RAW_BYTE`] header but referring only to the data
+/// it rebuilds itself, with the base cursor starting at 0.
+pub(crate) const SEGMENTED_BYTE: u8 = 0x48;
+
 const LITERALS: u64 = 0;
 const AT_CURSOR: u64 = 1;
 const BASE: u64 = 2;
 const TARGET: u64 = 3;
 
-/// Writes the delta for `ops`, whose base copies need not be exact: their differing bytes
-/// become literals.
-/// `parts` are the parses of consecutive windows of `new`, each with the base cursor it starts
-/// from. The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
+/// Writes the delta for `parts`, the parses of consecutive windows of `new`, each with the base
+/// cursor it starts from. Their base copies need not be exact: differing bytes become literals.
+/// More than one window is written segmented ([`SEGMENTED_BYTE`]), to be decoded in parallel.
+/// The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
     parts: &[(usize, Ops)],
-    (prefix, suffix): (usize, usize),
+    edges: (usize, usize),
 ) -> Vec<u8> {
-    let mut w = Writer {
-        out: vec![RAW_BYTE],
-        cursor: 0,
-        literals: 0..0,
-    };
-    write_varint(&mut w.out, new.len() as u64);
-    let mut st = State::at(0);
     let mut i = 0;
-    let ops = parts.iter().flat_map(|(cursor, ops)| {
-        ops.iter()
-            .enumerate()
-            .map(move |(k, &op)| (op, (k == 0).then_some(*cursor)))
-    });
-    for ((src, len), restart) in ops {
-        // Each window's parse starts from its own state.
-        if let Some(cursor) = restart {
-            st = State::at(cursor);
+    let bodies: Vec<(usize, Vec<u8>)> = parts
+        .iter()
+        .map(|(cursor, ops)| {
+            let start = i;
+            let mut w = Writer {
+                out: Vec::new(),
+                cursor: 0,
+                literals: 0..0,
+            };
+            i = write_ops(&mut w, base, new, start, ops, *cursor, edges);
+            w.flush(new);
+            (i - start, w.out)
+        })
+        .collect();
+    let mut out = vec![if bodies.len() == 1 { RAW_BYTE } else { SEGMENTED_BYTE }];
+    write_varint(&mut out, new.len() as u64);
+    if bodies.len() > 1 {
+        write_varint(&mut out, bodies.len() as u64);
+        for (len, body) in &bodies {
+            write_varint(&mut out, *len as u64);
+            write_varint(&mut out, body.len() as u64);
         }
+    }
+    for (_, body) in &bodies {
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// Writes `ops`, the parse from the base cursor `cursor` of `new` from `i` on, and returns
+/// where they end.
+fn write_ops(
+    w: &mut Writer,
+    base: &[u8],
+    new: &[u8],
+    mut i: usize,
+    ops: &Ops,
+    cursor: usize,
+    (prefix, suffix): (usize, usize),
+) -> usize {
+    let mut st = State::at(cursor);
+    for &(src, len) in ops {
         match src {
             None => {
                 w.literal(new, i, len);
@@ -109,8 +140,7 @@ pub(crate) fn encode(
         }
         i += len;
     }
-    w.flush(new);
-    w.out
+    i
 }
 
 /// Shorter exact stretches of an inexact base copy are written as literals.
@@ -231,6 +261,101 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         }
     }
     Ok(out)
+}
+
+/// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
+pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut pos = 1;
+    let new_len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
+    let count = usize::try_from(read(delta, &mut pos)?)
+        .ok()
+        .filter(|&c| c <= delta.len())
+        .ok_or(Error::Corrupt)?;
+    let mut table = Vec::with_capacity(count);
+    let (mut total, mut bodies) = (0usize, 0usize);
+    for _ in 0..count {
+        let len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+        let body = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+        total = total.checked_add(len).ok_or(Error::Corrupt)?;
+        bodies = bodies.checked_add(body).ok_or(Error::Corrupt)?;
+        table.push((len, body));
+    }
+    if total != new_len || pos.checked_add(bodies) != Some(delta.len()) {
+        return Err(Error::Corrupt);
+    }
+    let mut out = vec![0u8; new_len];
+    let mut parts = Vec::with_capacity(count);
+    let mut rest: &mut [u8] = &mut out;
+    for &(len, body) in &table {
+        let (part, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        parts.push((part, &delta[pos..pos + body]));
+        pos += body;
+        rest = tail;
+    }
+    let per = count.div_ceil(crate::threads_available()).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = parts
+            .chunks_mut(per)
+            .map(|group| {
+                scope.spawn(move || {
+                    group
+                        .iter_mut()
+                        .try_for_each(|(part, body)| decode_into(base, body, part))
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|w| w.join().unwrap_or(Err(Error::Corrupt)))
+    })?;
+    Ok(out)
+}
+
+/// Rebuilds `out` from the operations `ops`, which must fill it exactly.
+fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
+    let (mut pos, mut at, mut cursor) = (0usize, 0usize, 0usize);
+    while at < out.len() {
+        let tag = varint(ops, &mut pos)?;
+        let len = usize::try_from(tag >> 2)
+            .ok()
+            .and_then(|l| l.checked_add(1))
+            .filter(|&l| l <= out.len() - at)
+            .ok_or(Error::Corrupt)?;
+        match tag & 3 {
+            LITERALS => {
+                let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
+                out[at..at + len].copy_from_slice(ops.get(pos..end).ok_or(Error::Truncated)?);
+                pos = end;
+            }
+            AT_CURSOR | BASE => {
+                if tag & 3 == BASE {
+                    let z = varint(ops, &mut pos)?;
+                    let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
+                    let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
+                    cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
+                }
+                let end = cursor.checked_add(len).ok_or(Error::Corrupt)?;
+                out[at..at + len].copy_from_slice(base.get(cursor..end).ok_or(Error::Corrupt)?);
+                cursor = end;
+            }
+            _ => {
+                let dist = usize::try_from(varint(ops, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                let from = at.checked_sub(dist).filter(|_| dist > 0).ok_or(Error::Corrupt)?;
+                if dist >= len {
+                    out.copy_within(from..from + len, at);
+                } else {
+                    for k in 0..len {
+                        out[at + k] = out[from + k];
+                    }
+                }
+            }
+        }
+        at += len;
+    }
+    if pos == ops.len() { Ok(()) } else { Err(Error::Corrupt) }
 }
 
 /// Outputs of at least two such pieces are decoded on several threads, as gdelta's are (a

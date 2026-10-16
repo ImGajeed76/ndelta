@@ -342,7 +342,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         };
         return decoded_len(base_len, inner);
     }
-    if delta.first() == Some(&raw::RAW_BYTE) {
+    if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
         return raw::decoded_len(delta);
     }
     #[cfg(feature = "containers")]
@@ -801,6 +801,9 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     }
     if delta.first() == Some(&raw::RAW_BYTE) {
         return raw::decode(base, delta, limit);
+    }
+    if delta.first() == Some(&raw::SEGMENTED_BYTE) {
+        return raw::decode_segmented(base, delta, limit);
     }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {

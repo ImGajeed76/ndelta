@@ -17,6 +17,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | container layer, version 2: with xz streams (below) | `0x45` (45) |
 | container layer, version 3: scan named by flags (below) | `0x46` (46) |
 | level 0, raw operations (below) | `0x47` (47) |
+| level 0, raw operations in segments (below) | `0x48` (48) |
 | filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
@@ -596,3 +597,13 @@ a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 
 The cursor starts at 0 and moves to the end of every base copy. An operation may not write
 past `new_len`.
+
+### In segments (`0x48`)
+
+`0x48`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
+it rebuilds) and a varint `size` (the bytes of its operations), then the segments' operations
+one after another. The `len`s add up to `new_len` and the `size`s to the rest of the delta.
+Each segment's operations are as above for its own `len` bytes, with its own cursor starting at
+0, and copies from the output reach only within the segment, so segments decode independently
+(in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
+windows on several threads.
