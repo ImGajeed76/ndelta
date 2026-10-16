@@ -1,7 +1,11 @@
 [package]
 name = "ndelta"
 version = "0.1.0"
-description = "Delta compression built for text, usable for anything"
+description = "Delta compression built for text, usable for anything: source, documents, binaries, archives"
+repository = "https://github.com/ImGajeed76/ndelta"
+readme = "../../README.md"
+keywords = ["delta", "diff", "patch", "compression", "binary-diff"]
+categories = ["compression", "encoding"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
