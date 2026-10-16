@@ -71,7 +71,7 @@ level 5): it disassembles the code and matches references between versions, whic
 not yet do for x86-64. Zucchini needed 150–300 s per Chrome pair to encode; ndelta level 5,
 27–46 s.
 
-Earlier held-out benchmark (library calls through deltabench; 48 pairs, small): 48 (old, new) pairs from 16 projects that were never used while developing
+Earlier held-out benchmark (library calls through deltabench): 48 (old, new) pairs from 16 projects that were never used while developing
 ndelta (dust, bottom, lazygit, helm; git, haproxy and openssl source tarballs; matplotlib,
 Prometheus and Godot source files; Wikipedia France and Japan, the ESLint changelog; the GitHub
 REST API description, a Cargo.lock and a CSV time series), run with
