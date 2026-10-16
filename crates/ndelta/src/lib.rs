@@ -527,7 +527,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
-    let cfg = Options::level(1).config();
+    let cfg = Options::level(1).config().raw();
     let shared = encode::Shared::build(
         base,
         Some(new),

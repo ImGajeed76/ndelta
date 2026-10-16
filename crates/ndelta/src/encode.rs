@@ -789,6 +789,15 @@ impl Config {
         self.mixed_literals && !self.greedy && !looks_textual(new)
     }
 
+    /// Level 0's settings: the fastest level's with a one-way base index (encode 15% faster
+    /// for 4% larger raw deltas on the text and data tuning lists).
+    pub(crate) fn raw(self) -> Self {
+        Self {
+            base_ways: crate::tune::get("BWAYS", 1).max(1),
+            ..self
+        }
+    }
+
     /// The same settings with only the base around the edits indexed.
     pub(crate) const fn near_only(self) -> Self {
         Self {
