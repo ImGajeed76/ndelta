@@ -840,3 +840,32 @@ fn stream_decoder_takes_container_deltas() {
     ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
     assert_eq!(out, new);
 }
+
+/// Level 0 writes the fastest level's parse raw: it round-trips text and binaries, including
+/// the inexact copies of the binary parse, and damaged deltas fail cleanly.
+#[test]
+fn level_zero_round_trips() {
+    let mut rng = Rng(77);
+    let text: Vec<u8> = (0..200_000).map(|i| b"abcdefgh ijklmnop\n"[(i * 7 + i / 13) % 18]).collect();
+    let mut edited = text.clone();
+    edited.splice(5_000..5_010, b"something new".iter().copied());
+    edited[150_000] = b'#';
+    let bin_base = bytes(&mut rng, 100_000);
+    let mut bin_new = bin_base.clone();
+    for k in (0..bin_new.len()).step_by(997) {
+        bin_new[k] = bin_new[k].wrapping_add(3);
+    }
+    for (base, new) in [(&text, &edited), (&bin_base, &bin_new), (&text, &bin_new)] {
+        let delta = ndelta::encode_with(base, new, ndelta::Options::level(0));
+        assert_eq!(delta[0], 0x47);
+        assert_eq!(ndelta::decode(base, &delta).unwrap(), *new);
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+        for _ in 0..300 {
+            let mut bad = delta.clone();
+            let i = rng.below(bad.len());
+            bad[i] ^= 1 << rng.below(8);
+            let _ = ndelta::decode(base, &bad);
+            let _ = ndelta::decode(base, &delta[..rng.below(delta.len())]);
+        }
+    }
+}

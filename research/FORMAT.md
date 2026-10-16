@@ -16,6 +16,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | container layer, version 1 (below) | `0x43` (43) |
 | container layer, version 2: with xz streams (below) | `0x45` (45) |
 | container layer, version 3: scan named by flags (below) | `0x46` (46) |
+| level 0, raw operations (below) | `0x47` (47) |
 | filter layer, version 1 (below) | `0x44` (44) |
 
 ## Header
@@ -582,3 +583,16 @@ with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset di
 deflate data starts after the header. It is a deflate stream as in version 1, with the same
 limits, and its Adler-32 trailer stays as it is. Other bits are invalid. Encoders write
 version 1 or 2 when their flags (0, or xz only) suffice.
+
+## Level 0: raw operations (`0x47`)
+
+`0x47`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
+a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
+- 0: `len` literal bytes follow;
+- 1: copy `len` bytes from the base at the cursor;
+- 2: a zigzagged varint `d` follows; copy from the base at `cursor + d`;
+- 3: a varint `dist ≥ 1` follows; copy `len` bytes from `dist` bytes back in the output
+  (overlapping copies repeat).
+
+The cursor starts at 0 and moves to the end of every base copy. An operation may not write
+past `new_len`.

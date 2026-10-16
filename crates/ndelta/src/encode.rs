@@ -2882,6 +2882,11 @@ impl<'a> Shared<'a> {
 
     /// Parses `new` (output position `start`, starting cursor `cursor`): its operations, the
     /// settings used, and the inline coding of them if the parser produced it as it went.
+    /// The operations of one parse of all of `new` from base cursor `cursor`, for level 0.
+    pub(crate) fn raw_ops(&self, new: &[u8], cursor: usize) -> Ops {
+        self.parse(new, 0, cursor).0
+    }
+
     fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
         let mut cfg = self.config_for(new);
         let mut parser = self.parser(new, start, cursor, cfg);

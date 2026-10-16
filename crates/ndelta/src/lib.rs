@@ -28,6 +28,7 @@ pub use encode::stats;
 pub use stream::{decode_stream, encode_stream};
 mod lit_prior;
 mod model;
+mod raw;
 mod priors;
 mod rans;
 mod rc;
@@ -247,14 +248,16 @@ impl Options {
     /// Highest level.
     pub const MAX_LEVEL: u8 = 5;
 
-    /// Effort: 1 is the fastest, 3 the default and 5 makes the smallest deltas (it also
+    /// Effort: 0 decodes fastest (raw operations, about half of gdelta's size), 1 is the
+    /// fastest of the compressed levels, 3 the default and 5 makes the smallest deltas (it also
     /// expands xz archives and rewrites ARM64 branches). Other numbers are accepted from
-    /// earlier versions: 2 means 3, and 4 and above mean 5. Every level produces the same
-    /// format, so the decoder does not need to know it.
+    /// earlier versions: 2 means 3, and 4 and above mean 5. The decoder does not need to know
+    /// the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
         let level = match level {
-            0 | 1 => 1,
+            0 => 0,
+            1 => 1,
             2 | 3 => DEFAULT_LEVEL,
             _ => Self::MAX_LEVEL,
         };
@@ -339,6 +342,9 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         };
         return decoded_len(base_len, inner);
     }
+    if delta.first() == Some(&raw::RAW_BYTE) {
+        return raw::decoded_len(delta);
+    }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
         return container::decoded_len(delta);
@@ -359,6 +365,9 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    if options.tuned().level == 0 {
+        return encode_raw(base, new, options);
+    }
     let choice = filter::choice(base, new, options.tuned().level);
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice == Some(filter::DEX)
@@ -512,6 +521,23 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         Some(near) if near.len() < coded.len() => near,
         _ => coded,
     }
+}
+
+/// Level 0: one parse of the fastest level, written raw ([`raw`]).
+fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let prefix = encode::match_len(base, new);
+    let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
+    let cfg = Options::level(1).config();
+    let shared = encode::Shared::build(
+        base,
+        Some(new),
+        Some((prefix, suffix)),
+        new.len(),
+        cfg,
+        options.thread_count(),
+    );
+    let ops = shared.raw_ops(new, 0);
+    raw::encode(base, new, &ops, 0)
 }
 
 /// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
@@ -755,6 +781,9 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         let mut out = decode_with_limit(&filter::filtered(choice, base), inner, limit)?;
         filter::apply(choice, &mut out, false);
         return Ok(out);
+    }
+    if delta.first() == Some(&raw::RAW_BYTE) {
+        return raw::decode(base, delta, limit);
     }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
