@@ -587,7 +587,11 @@ fn dex_files_in_zip_archives_are_remapped() {
         b"tail".to_vec(),
     ]
     .concat();
-    for level in [1, 3, 5] {
+    // The fastest level leaves archives compressed.
+    let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
+    assert_eq!(quick[0], 0x42);
+    assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
+    for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert_eq!(&delta[..2], &[0x44, 5], "level {level}: DEX maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
@@ -798,7 +802,11 @@ fn java_classes_in_jars_are_remapped() {
     let name = "org/slf4j/spi/DefaultLoggingEventBuilder.class";
     let base = [zip_entry(name, old), b"tail".to_vec()].concat();
     let new = [zip_entry(name, new_class), b"tail".to_vec()].concat();
-    for level in [1, 3, 5] {
+    // The fastest level leaves archives compressed.
+    let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
+    assert_eq!(quick[0], 0x42);
+    assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
+    for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert_eq!(&delta[..2], &[0x44, 5], "level {level}: class maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");

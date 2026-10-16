@@ -153,7 +153,8 @@ the compressed bytes from that point on. Both sides inflate the gzip members and
 the base; changed entries of the new file are delta-coded as plain text, plus the corrections
 that [preflate](https://github.com/microsoft/preflate-rs) needs to compress them again to exactly
 the original bytes. Entries the base holds verbatim stay as they are. Streams preflate cannot
-model are left compressed. At level 5, `.xz` streams are expanded too: the encoder finds the
+model are left compressed. Levels 3 and 5 do this; level 1 leaves archives compressed, since
+recompressing costs more time than it saves on fast networks. At level 5, `.xz` streams are expanded too: the encoder finds the
 xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
 `xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
 update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute

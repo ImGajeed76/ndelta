@@ -267,7 +267,7 @@ impl Options {
 
     /// Whether the contents of compressed containers (gzip members, zip entries such as in
     /// `.jar`, `.apk` and `.docx` files) are delta-coded instead of their compressed bytes
-    /// (on by default with the `containers` feature). Rebuilding them costs about as much
+    /// (on by default with the `containers` feature, from level 3). Rebuilding them costs about as much
     /// time as compressing them again.
     #[must_use]
     pub const fn containers(self, containers: bool) -> Self {
@@ -389,8 +389,9 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         Vec::new()
     } else {
         #[cfg(feature = "containers")]
-        let expanded = options
-            .containers
+        // The fastest level leaves archives compressed: rebuilding their streams costs about
+        // as much as compressing them again, which loses wherever bandwidth is plentiful.
+        let expanded = (options.containers && options.tuned().level > 1)
             .then(|| container::encode(base, new, options))
             .flatten();
         #[cfg(not(feature = "containers"))]

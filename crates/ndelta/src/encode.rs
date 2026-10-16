@@ -3766,7 +3766,7 @@ fn scan_coding(
         machine_ops(base, new, ops, cursor).map(|(chained, _)| canonical_ops(&chained, cursor));
     let ops = chained.as_deref().unwrap_or(ops);
     let coded = crate::fast::encode_approx(base, new, ops, cursor);
-    if race {
+    if race && !random_literals(new, ops) {
         let mode = inline_flags(base, new, &absolute_ops(ops, cursor));
         let limit = coded.len() * 100 / (100 + RACE_MARGIN);
         if let Some(separated) =
@@ -3778,6 +3778,40 @@ fn scan_coding(
     }
     (coded, Layout::Fast)
 }
+
+/// Whether literals make up most of `new` (as coded by `ops`) and look random: compressed
+/// data, which the separated layout's adaptive literals cannot code smaller, only slower.
+fn random_literals(new: &[u8], ops: &[(Option<Src>, usize)]) -> bool {
+    let mut counts = [0u32; 256];
+    let (mut literals, mut sampled, mut i) = (0usize, 0u32, 0usize);
+    for &(src, len) in ops {
+        if src.is_none() {
+            literals += len;
+            // Up to 64 KiB of literal bytes, spread over the runs.
+            for &b in new[i..i + len].iter().step_by((len >> 12).max(1)).take(1 << 12) {
+                counts[usize::from(b)] += 1;
+                sampled += 1;
+            }
+        }
+        i += len;
+    }
+    if literals * 2 < new.len() || sampled < 4096 {
+        return false;
+    }
+    let total = f64::from(sampled);
+    let bits: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = f64::from(c) / total;
+            -p * p.log2()
+        })
+        .sum();
+    bits >= RANDOM_LITERAL_BITS
+}
+
+/// Order-0 entropy (bits per byte) from which [`random_literals`] calls literals random.
+const RANDOM_LITERAL_BITS: f64 = 7.5;
 
 /// How much larger (percent) the fast layout may be than the separated one and still be kept
 /// in [`scan_coding`]: on binaries at 8 threads, 15% kept two thirds of what the smaller of
