@@ -472,8 +472,9 @@ fn operations(
 
 /// The pieces of base and delta that a level-0 delta's new data consists of, in order: such data
 /// can be written out without being built in memory. Copies from the new data become the pieces
-/// they copy (overlapping ones a chunk at a time). `None` when that would take more than
-/// `MAX_PIECES` pieces (long runs of short repeats), which are cheaper to build in memory.
+/// they copy (overlapping ones a chunk at a time). `None` when the pieces would average under
+/// `MIN_PIECE` bytes (heavily changed data, runs of short repeats): such data is cheaper to build
+/// in memory.
 pub(crate) fn pieces<'a>(
     base: &'a [u8],
     delta: &'a [u8],
@@ -484,7 +485,15 @@ pub(crate) fn pieces<'a>(
     if new_len > limit {
         return Err(Error::TooLarge);
     }
+    let max_pieces = new_len / MIN_PIECE;
+    // Every operation takes at least a byte, so this many operations cannot be few enough.
+    if delta.len() - pos > max_pieces {
+        return Ok(None);
+    }
     let ops = operations(base, delta, pos, new_len)?;
+    if ops.len() > max_pieces {
+        return Ok(None);
+    }
     // Each piece with where it starts in the new data.
     let mut pieces: Vec<(usize, &[u8])> = Vec::with_capacity(ops.len());
     let mut at = 0;
@@ -510,7 +519,7 @@ pub(crate) fn pieces<'a>(
                         from_at += take;
                         k += 1;
                     }
-                    if pieces.len() > MAX_PIECES {
+                    if pieces.len() > max_pieces {
                         return Ok(None);
                     }
                     written += chunk;
@@ -524,8 +533,9 @@ pub(crate) fn pieces<'a>(
     Ok(Some(pieces.into_iter().map(|p| p.1).collect()))
 }
 
-/// More pieces than this are written from memory instead.
-const MAX_PIECES: usize = 1 << 20;
+/// Pieces shorter than this on average are written from memory instead (iptv-org CSVs: 400-commit
+/// jumps of about 40 bytes per operation decoded 2.3× slower as pieces).
+const MIN_PIECE: usize = 64;
 
 /// A varint at `pos`; most are one byte.
 #[inline(always)]
