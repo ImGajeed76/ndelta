@@ -149,7 +149,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(delta.len() << 8)));
     let mut cursor = 0usize;
     while out.len() < new_len {
-        let tag = read(delta, &mut pos)?;
+        let tag = varint(delta, &mut pos)?;
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -157,23 +157,23 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
             .ok_or(Error::Corrupt)?;
         match tag & 3 {
             LITERALS => {
-                let bytes = delta.get(pos..pos.checked_add(len).ok_or(Error::Corrupt)?);
-                out.extend_from_slice(bytes.ok_or(Error::Truncated)?);
-                pos += len;
+                let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
+                append(&mut out, delta.get(pos..end).ok_or(Error::Truncated)?);
+                pos = end;
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
-                    let z = read(delta, &mut pos)?;
+                    let z = varint(delta, &mut pos)?;
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
                 }
                 let end = cursor.checked_add(len).ok_or(Error::Corrupt)?;
-                out.extend_from_slice(base.get(cursor..end).ok_or(Error::Corrupt)?);
+                append(&mut out, base.get(cursor..end).ok_or(Error::Corrupt)?);
                 cursor = end;
             }
             _ => {
-                let dist = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
                 let from = out.len().checked_sub(dist).filter(|_| dist > 0).ok_or(Error::Corrupt)?;
                 if dist >= len {
                     out.extend_from_within(from..from + len);
@@ -187,3 +187,27 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     }
     Ok(out)
 }
+
+/// A varint at `pos`; most are one byte.
+#[inline(always)]
+fn varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    match data.get(*pos) {
+        Some(&b) if b < 0x80 => {
+            *pos += 1;
+            Ok(u64::from(b))
+        }
+        _ => read(data, pos),
+    }
+}
+
+/// Appends `bytes`: short ones inline, where calling memcpy costs more than the copy.
+#[inline(always)]
+fn append(out: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() <= SHORT {
+        out.extend(bytes.iter().copied());
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+const SHORT: usize = 16;
