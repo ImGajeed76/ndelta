@@ -184,7 +184,7 @@ fn parse_header(head: u64) -> (u64, u64, u64) {
     }
 }
 
-fn threads_available() -> usize {
+pub(crate) fn threads_available() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }

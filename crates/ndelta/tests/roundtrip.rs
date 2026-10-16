@@ -869,3 +869,33 @@ fn level_zero_round_trips() {
         }
     }
 }
+
+#[test]
+fn large_raw_deltas_decode_in_parallel() {
+    let mut rng = Rng(0x5eed_1a7e);
+    let base = text(&mut rng, 6 << 20);
+    let mut new = Vec::new();
+    while new.len() < 10 << 20 {
+        let len = 1 + rng.below(5000);
+        match rng.below(4) {
+            0 | 1 => {
+                let from = rng.below(base.len() - len);
+                new.extend_from_slice(&base[from..from + len]);
+            }
+            2 if new.len() > len => {
+                // Some copies from the new data overlap their source.
+                let from = new.len() - 1 - rng.below(len.min(new.len() - 1));
+                for k in 0..len {
+                    new.push(new[from + k]);
+                }
+            }
+            _ => new.extend(bytes(&mut rng, len.min(64))),
+        }
+    }
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(0));
+    let back = ndelta::decode(&base, &delta).unwrap();
+    assert!(back == new, "parallel decode differs");
+    for cut in [1, delta.len() / 3, delta.len() - 1] {
+        assert!(ndelta::decode(&base, &delta[..cut]).is_err());
+    }
+}
