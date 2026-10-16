@@ -904,3 +904,30 @@ fn large_raw_deltas_decode_in_parallel() {
         }
     }
 }
+
+#[test]
+fn level0_stream_decode_writes_pieces_or_falls_back() {
+    let mut rng = Rng(0xd1ec_7a11);
+    let base = text(&mut rng, 200_000);
+    // A small edit (base copies and literals only) and repetitive new data (copies from itself).
+    let mut edited = base.clone();
+    edited.splice(1000..1010, b"changed text".iter().copied());
+    let mut repetitive = base[..5000].to_vec();
+    for _ in 0..20 {
+        repetitive.extend_from_slice(b"the same line again and again\n");
+    }
+    let mut cases = vec![edited, repetitive];
+    for _ in 0..40 {
+        let edits = 1 + rng.below(200);
+        cases.push(mutate(&mut rng, &base, edits));
+    }
+    for new in cases {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(0));
+        let mut out = Vec::new();
+        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        assert!(out == new, "stream decode differs");
+        for cut in [1, delta.len() / 2, delta.len() - 1] {
+            assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new()).is_err());
+        }
+    }
+}

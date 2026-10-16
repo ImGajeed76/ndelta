@@ -116,6 +116,24 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
+    if version[0] == crate::raw::RAW_BYTE {
+        // Level 0 without copies from the new data: written straight from base and delta, without
+        // building the new data in memory (on small edits of MB-sized files, allocating and
+        // zeroing that memory was most of the time).
+        let mut whole = version.to_vec();
+        delta.read_to_end(&mut whole)?;
+        if let Some(pieces) = crate::raw::pieces(base, &whole, usize::MAX).map_err(invalid)? {
+            let mut written = 0;
+            for piece in pieces {
+                out.write_all(piece)?;
+                written += piece.len() as u64;
+            }
+            return Ok(written);
+        }
+        let data = crate::decode(base, &whole).map_err(invalid)?;
+        out.write_all(&data)?;
+        return Ok(data.len() as u64);
+    }
     if version[0] != crate::VERSION_BYTE {
         // The container and filter layers are decoded whole.
         let mut whole = version.to_vec();

@@ -364,7 +364,7 @@ const PARALLEL_SPLIT: usize = 4 << 20;
 
 /// Where an operation's bytes come from.
 #[derive(Clone, Copy)]
-enum From {
+pub(crate) enum From {
     Delta(usize),
     Base(usize),
     Back(usize),
@@ -376,49 +376,11 @@ enum From {
 fn decode_parallel(
     base: &[u8],
     delta: &[u8],
-    mut pos: usize,
+    pos: usize,
     new_len: usize,
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    let mut ops: Vec<(usize, usize, From)> = Vec::new();
-    let (mut at, mut cursor) = (0usize, 0usize);
-    while at < new_len {
-        let tag = varint(delta, &mut pos)?;
-        let len = usize::try_from(tag >> 2)
-            .ok()
-            .and_then(|l| l.checked_add(1))
-            .filter(|&l| l <= new_len - at)
-            .ok_or(Error::Corrupt)?;
-        let from = match tag & 3 {
-            LITERALS => {
-                let end = pos.checked_add(len).filter(|&e| e <= delta.len()).ok_or(Error::Truncated)?;
-                let from = From::Delta(pos);
-                pos = end;
-                from
-            }
-            AT_CURSOR | BASE => {
-                if tag & 3 == BASE {
-                    let z = varint(delta, &mut pos)?;
-                    let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
-                    let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
-                    cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
-                }
-                let end = cursor.checked_add(len).filter(|&e| e <= base.len()).ok_or(Error::Corrupt)?;
-                let from = From::Base(cursor);
-                cursor = end;
-                from
-            }
-            _ => {
-                let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
-                if dist == 0 || dist > at {
-                    return Err(Error::Corrupt);
-                }
-                From::Back(dist)
-            }
-        };
-        ops.push((at, len, from));
-        at += len;
-    }
+    let ops = operations(base, delta, pos, new_len)?;
     let mut out = vec![0u8; new_len];
     let per = new_len.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -457,6 +419,113 @@ fn decode_parallel(
     }
     Ok(out)
 }
+
+/// The operations from `pos` that rebuild `new_len` bytes, with their output positions, every
+/// source checked against `base`, `delta` and the output so far.
+fn operations(
+    base: &[u8],
+    delta: &[u8],
+    mut pos: usize,
+    new_len: usize,
+) -> Result<Vec<(usize, usize, From)>, Error> {
+    let mut ops = Vec::new();
+    let (mut at, mut cursor) = (0usize, 0usize);
+    while at < new_len {
+        let tag = varint(delta, &mut pos)?;
+        let len = usize::try_from(tag >> 2)
+            .ok()
+            .and_then(|l| l.checked_add(1))
+            .filter(|&l| l <= new_len - at)
+            .ok_or(Error::Corrupt)?;
+        let from = match tag & 3 {
+            LITERALS => {
+                let end = pos.checked_add(len).filter(|&e| e <= delta.len()).ok_or(Error::Truncated)?;
+                let from = From::Delta(pos);
+                pos = end;
+                from
+            }
+            AT_CURSOR | BASE => {
+                if tag & 3 == BASE {
+                    let z = varint(delta, &mut pos)?;
+                    let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
+                    let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
+                    cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
+                }
+                let end = cursor.checked_add(len).filter(|&e| e <= base.len()).ok_or(Error::Corrupt)?;
+                let from = From::Base(cursor);
+                cursor = end;
+                from
+            }
+            _ => {
+                let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                if dist == 0 || dist > at {
+                    return Err(Error::Corrupt);
+                }
+                From::Back(dist)
+            }
+        };
+        ops.push((at, len, from));
+        at += len;
+    }
+    Ok(ops)
+}
+
+/// The pieces of base and delta that a level-0 delta's new data consists of, in order: such data
+/// can be written out without being built in memory. Copies from the new data become the pieces
+/// they copy (overlapping ones a chunk at a time). `None` when that would take more than
+/// `MAX_PIECES` pieces (long runs of short repeats), which are cheaper to build in memory.
+pub(crate) fn pieces<'a>(
+    base: &'a [u8],
+    delta: &'a [u8],
+    limit: usize,
+) -> Result<Option<Vec<&'a [u8]>>, Error> {
+    let mut pos = 1;
+    let new_len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
+    let ops = operations(base, delta, pos, new_len)?;
+    // Each piece with where it starts in the new data.
+    let mut pieces: Vec<(usize, &[u8])> = Vec::with_capacity(ops.len());
+    let mut at = 0;
+    for (_, len, from) in ops {
+        match from {
+            From::Delta(p) => pieces.push((at, &delta[p..p + len])),
+            From::Base(p) => pieces.push((at, &base[p..p + len])),
+            From::Back(dist) => {
+                let (mut src, mut left) = (at - dist, len);
+                let mut written = at;
+                while left > 0 {
+                    // Only what is already written can be copied.
+                    let chunk = left.min(written - src);
+                    let mut k = pieces.partition_point(|p| p.0 + p.1.len() <= src);
+                    let mut need = chunk;
+                    let mut from_at = src;
+                    while need > 0 {
+                        let (start, bytes) = pieces[k];
+                        let skip = from_at - start;
+                        let take = need.min(bytes.len() - skip);
+                        pieces.push((written + (chunk - need), &bytes[skip..skip + take]));
+                        need -= take;
+                        from_at += take;
+                        k += 1;
+                    }
+                    if pieces.len() > MAX_PIECES {
+                        return Ok(None);
+                    }
+                    written += chunk;
+                    src += chunk;
+                    left -= chunk;
+                }
+            }
+        }
+        at += len;
+    }
+    Ok(Some(pieces.into_iter().map(|p| p.1).collect()))
+}
+
+/// More pieces than this are written from memory instead.
+const MAX_PIECES: usize = 1 << 20;
 
 /// A varint at `pos`; most are one byte.
 #[inline(always)]
