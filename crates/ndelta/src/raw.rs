@@ -18,6 +18,7 @@
 //! The cursor starts at 0 and moves to the end of every base copy.
 
 use crate::codec::{Src, State};
+use crate::encode::Ops;
 use crate::{Error, read_varint, write_varint};
 
 /// First byte of a level-0 delta.
@@ -30,12 +31,12 @@ const TARGET: u64 = 3;
 
 /// Writes the delta for `ops`, whose base copies need not be exact: their differing bytes
 /// become literals.
-/// The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
+/// `parts` are the parses of consecutive windows of `new`, each with the base cursor it starts
+/// from. The first `prefix` and last `suffix` bytes of `new` are known to equal the base's.
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
-    ops: &[(Option<Src>, usize)],
-    cursor: usize,
+    parts: &[(usize, Ops)],
     (prefix, suffix): (usize, usize),
 ) -> Vec<u8> {
     let mut w = Writer {
@@ -44,9 +45,18 @@ pub(crate) fn encode(
         literals: 0..0,
     };
     write_varint(&mut w.out, new.len() as u64);
-    let mut st = State::at(cursor);
+    let mut st = State::at(0);
     let mut i = 0;
-    for &(src, len) in ops {
+    let ops = parts.iter().flat_map(|(cursor, ops)| {
+        ops.iter()
+            .enumerate()
+            .map(move |(k, &op)| (op, (k == 0).then_some(*cursor)))
+    });
+    for ((src, len), restart) in ops {
+        // Each window's parse starts from its own state.
+        if let Some(cursor) = restart {
+            st = State::at(cursor);
+        }
         match src {
             None => {
                 w.literal(new, i, len);

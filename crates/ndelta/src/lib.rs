@@ -523,21 +523,38 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     }
 }
 
-/// Level 0: one parse of the fastest level, written raw ([`raw`]).
+/// Level 0: the fastest level's parse, written raw ([`raw`]); large inputs are parsed in
+/// windows on all threads, as level 1 parses them.
 fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let cfg = Options::level(1).config().raw();
+    let threads = options.thread_count();
     let shared = encode::Shared::build(
         base,
         Some(new),
         Some((prefix, suffix)),
         new.len(),
         cfg,
-        options.thread_count(),
+        threads,
     );
-    let ops = shared.raw_ops(new, 0);
-    raw::encode(base, new, &ops, 0, (prefix, suffix))
+    let min_log = if shared.looks_textual(new) {
+        MIN_SEGMENT_LOG
+    } else {
+        MIN_BINARY_SEGMENT_LOG
+    };
+    let segment = 1usize << (new.len() / (2 * threads).max(1)).max(1).ilog2().max(min_log);
+    let parts = if threads > 1 && new.len() >= 2 * segment {
+        parallel(new.len().div_ceil(segment), threads, |k| {
+            let start = k * segment;
+            let window = &new[start..(start + segment).min(new.len())];
+            let cursor = shared.cursor_for(window, start);
+            (cursor, shared.raw_ops(window, start, cursor))
+        })
+    } else {
+        vec![(0, shared.raw_ops(new, 0, 0))]
+    };
+    raw::encode(base, new, &parts, (prefix, suffix))
 }
 
 /// Codes `new` with the index `shared`, or as a splice or stored bytes when smaller.
