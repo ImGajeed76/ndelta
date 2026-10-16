@@ -175,7 +175,16 @@ fuzz_target!(|data: &[u8]| {
     QUIET.get_or_init(|| std::panic::set_hook(Box::new(|_| {})));
     let pattern = b"fn main() { let x = 1; }\n";
     let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
-    let _ = ndelta::decode_with_limit(&base, data, 1 << 24);
+    // The streaming decoder (the CLI's path) must agree with the in-memory one.
+    match ndelta::decode_with_limit(&base, data, 1 << 24) {
+        Ok(whole) => {
+            let mut streamed = Vec::new();
+            ndelta::decode_stream(&base, data, &mut streamed).unwrap();
+            assert!(streamed == whole, "decode_stream differs");
+        }
+        Err(ndelta::Error::TooLarge) => {}
+        Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink()).is_err()),
+    }
     let _ = ndelta::decode_with_limit(&[], data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
