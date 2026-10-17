@@ -397,9 +397,7 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return delta;
     }
     let choice = choice.filter(|&c| c != filter::DEX);
-    let mut delta = if choice == Some(filter::PE_PDATA) {
-        Vec::new()
-    } else {
+    let mut delta = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
         // as much as compressing them again, which loses wherever bandwidth is plentiful.
@@ -411,8 +409,8 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
             Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
-            // The relocation filter lost only where the container layer found streams.
-            None if choice == Some(filter::ELF_RELA) => Vec::new(),
+            // The table filters lost only where the container layer found streams.
+            None if matches!(choice, Some(filter::ELF_RELA | filter::PE_TABLES)) => Vec::new(),
             expanded => {
                 let body = encode_at_least_as_small(base, new, options.tuned());
                 let mut delta = Vec::with_capacity(1 + body.len());

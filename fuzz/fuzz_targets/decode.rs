@@ -190,6 +190,36 @@ fn rela_base() -> &'static [u8] {
     })
 }
 
+/// A PE32+ image with base relocations (100 blocks of 20 entries), for filter 7.
+fn pe_reloc_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut table = Vec::new();
+        for k in 0..100u32 {
+            table.extend([0x10_0000 + 0x1000 * k, 48].iter().flat_map(|v| v.to_le_bytes()));
+            table.extend((0..20u16).flat_map(|o| (0xa000 | (o * 0x48 + k as u16 % 8)).to_le_bytes()));
+        }
+        let mut d = vec![0u8; 0x400];
+        d[..2].copy_from_slice(b"MZ");
+        d[0x3c] = 0x40;
+        d[0x40..0x44].copy_from_slice(b"PE\0\0");
+        d[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+        d[0x46] = 1;
+        d[0x54] = 0xf0;
+        d[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+        d[0x58 + 108] = 16;
+        let size = table.len() as u32;
+        d[0x58 + 152..0x58 + 156].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[0x58 + 156..0x58 + 160].copy_from_slice(&size.to_le_bytes());
+        let section = 0x58 + 0xf0;
+        for (k, v) in [size, 0x1000, size, 0x400].iter().enumerate() {
+            d[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&table);
+        d
+    })
+}
+
 /// Decoding against a base the decoder may change must agree with decoding against a copy,
 /// and leave the base as it was.
 fn check_in_place(base: &[u8], data: &[u8]) {
@@ -227,6 +257,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(arm64_exec_base(), data);
     check_in_place(pe_base(), data);
     check_in_place(rela_base(), data);
+    check_in_place(pe_reloc_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
 });

@@ -994,3 +994,64 @@ fn elf_relocation_tables_are_filtered() {
     check(&base, &cut);
     check(&cut, &new);
 }
+
+/// A PE32+ image whose one section holds base relocation blocks, one per page of `pages`,
+/// each with an entry per offset of `offsets` (64-bit pointer type).
+#[allow(clippy::cast_possible_truncation)]
+fn pe_with_relocations(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
+    let raw = 0x400;
+    let mut table = Vec::new();
+    for &page in pages {
+        table.extend_from_slice(&page.to_le_bytes());
+        table.extend_from_slice(&(8 + 2 * offsets.len() as u32).to_le_bytes());
+        for &o in offsets {
+            table.extend_from_slice(&(0xa000 | o).to_le_bytes());
+        }
+    }
+    let mut data = vec![0u8; raw];
+    data[..2].copy_from_slice(b"MZ");
+    data[0x3c] = 0x40;
+    data[0x40..0x44].copy_from_slice(b"PE\0\0");
+    data[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    data[0x46] = 1;
+    data[0x54] = 0xf0;
+    let header = 0x58;
+    data[header..header + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    data[header + 108] = 16;
+    let size = table.len() as u32;
+    data[header + 152..header + 156].copy_from_slice(&0x1000u32.to_le_bytes());
+    data[header + 156..header + 160].copy_from_slice(&size.to_le_bytes());
+    let section = header + 0xf0;
+    for (k, v) in [size, 0x1000, size, raw as u32].iter().enumerate() {
+        data[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&table);
+    data
+}
+
+#[test]
+fn pe_relocations_are_filtered() {
+    let pages: Vec<u32> = (0..400).map(|k| 0x10_0000 + 0x1000 * k).collect();
+    let offsets: Vec<u16> = (0..60).map(|k| 0x40 * k).collect();
+    let base = pe_with_relocations(&pages, &offsets);
+    // The data moved by 3 pages and 16 bytes.
+    let moved_pages: Vec<u32> = pages.iter().map(|p| p + 0x3000).collect();
+    let moved: Vec<u16> = offsets.iter().map(|o| o + 0x10).collect();
+    let new = pe_with_relocations(&moved_pages, &moved);
+    let delta = ndelta::encode(&base, &new);
+    assert_eq!(&delta[..2], &[0x44, 7]);
+    assert!(delta.len() < 600, "{}", delta.len());
+    assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
+    let mut out = Vec::new();
+    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+    assert_eq!(out, new);
+    let mut owned = base.clone();
+    out.clear();
+    ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+    assert_eq!(out, new);
+    assert_eq!(owned, base);
+    // Blocks running past the table are left as they are.
+    let mut cut = new.clone();
+    cut[0x400 + 4] = 0xff;
+    check(&base, &cut);
+}

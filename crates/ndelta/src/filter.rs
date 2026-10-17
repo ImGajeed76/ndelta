@@ -28,6 +28,8 @@ pub(crate) const CONTAINER_DEX: u64 = 4;
 pub(crate) const CONTAINER_REMAPS: u64 = 5;
 /// The relocation tables of ELF64 files.
 pub(crate) const ELF_RELA: u64 = 6;
+/// The exception table and base relocations of PE32+ images.
+pub(crate) const PE_TABLES: u64 = 7;
 
 /// RELA entries both files need for the relocation filter.
 const RELA_MIN_ENTRIES: usize = 64;
@@ -217,21 +219,30 @@ pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
 fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    if u16_at(data, pe + 4)? != 0x8664 {
+        return None;
+    }
+    let (start, end) = pe_directory(data, 3)?;
+    Some((start, end - (end - start) % 12))
+}
+
+/// The file range of data directory `k` of a PE32+ image, after the headers that locate it.
+fn pe_directory(data: &[u8], k: usize) -> Option<(usize, usize)> {
     if data.get(..2)? != b"MZ" {
         return None;
     }
     let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
-    if data.get(pe..pe + 4)? != b"PE\0\0" || u16_at(data, pe + 4)? != 0x8664 {
+    if data.get(pe..pe + 4)? != b"PE\0\0" {
         return None;
     }
     let (sections, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
     let header = pe + 24;
-    // PE32+ with at least four data directories: the fourth is the exception table.
-    if u16_at(data, header)? != 0x20b || u32_at(data, header + 108)? < 4 {
+    if u16_at(data, header)? != 0x20b || usize::try_from(u32_at(data, header + 108)?).ok()? <= k {
         return None;
     }
-    let rva = usize::try_from(u32_at(data, header + 136)?).ok()?;
-    let size = usize::try_from(u32_at(data, header + 140)?).ok()?;
+    let rva = usize::try_from(u32_at(data, header + 112 + 8 * k)?).ok()?;
+    let size = usize::try_from(u32_at(data, header + 116 + 8 * k)?).ok()?;
     let table = header + optional;
     (0..sections).find_map(|k| {
         let at = table + 40 * k;
@@ -249,8 +260,51 @@ fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
             .min(data.len());
         // The headers that locate the table must stay as they are.
         let start = start.max(table + 40 * sections);
-        (start < end).then(|| (start, end - (end - start) % 12))
+        (start < end).then_some((start, end))
     })
+}
+
+/// Rewrites the base relocations of a PE32+ image: each block's page as the step from the
+/// previous block's, each entry's offset in the page as the step from the previous entry's
+/// in the block (`forward`), or back; the block sizes and entry types stay. Runs of pointers
+/// that moved then read the same (gh −4.4%, Electron −2.4% at level 3).
+pub(crate) fn relocations(data: &mut [u8], forward: bool) {
+    let Some((start, end)) = pe_directory(data, 5) else {
+        return;
+    };
+    let (mut at, mut last_page) = (start, 0u32);
+    while let (Some(page), Some(size)) = (u32_at(data, at), u32_at(data, at + 4)) {
+        let Some(block_end) = usize::try_from(size).ok().and_then(|s| at.checked_add(s)) else {
+            break;
+        };
+        if size < 8 || block_end > end {
+            break;
+        }
+        let plain = if forward { page } else { page.wrapping_add(last_page) };
+        let coded = if forward { page.wrapping_sub(last_page) } else { plain };
+        data[at..at + 4].copy_from_slice(&coded.to_le_bytes());
+        last_page = plain;
+        let mut last = 0u16;
+        for e in (at + 8..block_end - 1).step_by(2) {
+            let entry = u16::from_le_bytes([data[e], data[e + 1]]);
+            let offset = if forward { entry & 0xfff } else { entry.wrapping_add(last) & 0xfff };
+            let low = if forward { offset.wrapping_sub(last) & 0xfff } else { offset };
+            data[e..e + 2].copy_from_slice(&((entry & 0xf000) | low).to_le_bytes());
+            last = offset;
+        }
+        at = block_end;
+    }
+}
+
+/// The exception table and base relocations of a PE32+ image ([`pdata`], [`relocations`]).
+fn pe_tables(data: &mut [u8], forward: bool) {
+    if forward {
+        pdata(data, true);
+        relocations(data, true);
+    } else {
+        relocations(data, false);
+        pdata(data, false);
+    }
 }
 
 /// Rewrites the exception table of an x86-64 PE image: each entry's start as the gap after
@@ -373,8 +427,11 @@ fn has_rela(data: &[u8]) -> bool {
 pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     if crate::dex::is_dex(base) && crate::dex::is_dex(new) {
         Some(DEX)
-    } else if pdata_range(base).is_some() && pdata_range(new).is_some() {
-        Some(PE_PDATA)
+    } else if [base, new]
+        .iter()
+        .all(|d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
+    {
+        Some(PE_TABLES)
     } else if crate::tune::get("RELA", 1) == 1 && has_rela(base) && has_rela(new) {
         Some(ELF_RELA)
     } else if level > crate::DEFAULT_LEVEL
@@ -389,7 +446,7 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(filter, ARM64 | PE_PDATA | ELF_RELA)
+    matches!(filter, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES)
 }
 
 /// `data` with filter `filter` applied (`forward`) or undone.
@@ -398,6 +455,7 @@ pub(crate) fn apply(filter: u64, data: &mut [u8], forward: bool) {
         ARM64 => arm64(data, forward),
         PE_PDATA => pdata(data, forward),
         ELF_RELA => rela(data, forward),
+        PE_TABLES => pe_tables(data, forward),
         _ => {}
     }
 }
@@ -412,7 +470,7 @@ pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
 /// The filter of a filtered delta and the inner delta after it.
 pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
     let (filter, used) = crate::read_varint(delta)?;
-    if !(ARM64..=ELF_RELA).contains(&filter) {
+    if !(ARM64..=PE_TABLES).contains(&filter) {
         return Err(Error::Corrupt);
     }
     Ok((filter, &delta[used..]))

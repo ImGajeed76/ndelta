@@ -442,9 +442,11 @@ files and their ID tables do not all keep their indices (and, below 4096 bytes, 
 smaller than the delta without it). Filter 4: DEX files inside compressed containers (see
 "Filter 4" below); decoders built without the container layer refuse it. Filter 6: the
 relocation tables of ELF64 files (below), at every level from 1 when both base and new have
-at least 64 entries in them.
+at least 64 entries in them. Filter 7: filter 2 and then the base relocations of PE32+
+images (below), at every level when both base and new have an exception table or a base
+relocation directory; encoders no longer write filter 2.
 
-**Delta:** `0x44`, varint filter (1, 2, 3, 4 or 6), for filter 3 the maps (below), then an
+**Delta:** `0x44`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
 ordinary delta (starting with `0x42`)
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
@@ -460,6 +462,19 @@ file, not overlapping the section header table. Taken by start, a table overlapp
 earlier one is skipped. In each table, entry by entry, the offset (u64 at +0) and the addend
 (u64 at +16) become their difference from the previous entry's (wrapping; the first entry's
 from 0); the info field stays. Undone by summing.
+
+**Filter 7 (PE tables)**: filter 2's rewriting of the exception table (if the image has one),
+then the base relocations: data directory 5 of a PE32+ image (`MZ`, `PE\0\0` at the u32 at
+0x3c, optional header magic 0x20b, more than 5 directories; the directory's RVA and size at
+optional header + 152 and + 156), located in the file through the section whose virtual
+range (the larger of its virtual and raw sizes) holds the RVA, cut to that section's raw data
+and the file, and starting no earlier than the end of the section table. Blocks from its
+start: u32 page, u32 block size (at least 8, ending within the directory, else the walk
+stops), then u16 entries to the block's end (a last odd byte stays). Each block's page becomes
+its difference from the previous block's (wrapping, the first from 0); in each entry the low
+12 bits (the offset in the page) become their difference from the previous entry's offset in
+the block, modulo 4096 (the first from 0), and the top 4 bits (the type) stay. Undone in the
+reverse order: relocations, then the exception table.
 
 **Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;
