@@ -572,8 +572,12 @@ fn code(
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least the level's smallest segment.
     let textual = shared.looks_textual(new);
-    let min_log = if textual {
+    // New text mostly not in the base copies from itself, also across segments: parsed
+    // apart, they lost that (a 4 MB YAML from a 71 KB one: 307 → 368 KB in 1 MiB segments).
+    let min_log = if textual && base.len() * 2 >= new.len() {
         shared.text_segment_log()
+    } else if textual {
+        MIN_SEGMENT_LOG
     } else {
         shared.min_binary_segment_log(MIN_BINARY_SEGMENT_LOG)
     };
@@ -620,7 +624,9 @@ fn code(
         } else {
             coded = segmented;
         }
-    } else if (threads > 1 || shared.small_binary_segments()) && new.len() >= 2 * segment {
+    } else if (threads > 1 || (shared.small_binary_segments() && !textual))
+        && new.len() >= 2 * segment
+    {
         // Binary data at the levels with small segments is coded alike on any number of
         // threads: one stream lost to segments on gh by 33%.
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
