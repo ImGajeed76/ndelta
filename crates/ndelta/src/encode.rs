@@ -2805,9 +2805,14 @@ impl<'a> Shared<'a> {
     fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
         let textual = self.looks_textual(new);
         let binary = !cfg.greedy && !textual;
+        // Text gains from them only where much of it is new; elsewhere they cost decoding
+        // (held-out documents and data: 1:many at 10 Mbit/s lost, 1.04 and 1.03).
+        let mixed = !cfg.greedy
+            && cfg.mixed_literals
+            && (binary || self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED);
         InlineModels {
-            mixed: !cfg.greedy && cfg.mixed_literals,
-            order2: !cfg.greedy && cfg.mixed_literals && textual,
+            mixed,
+            order2: mixed && textual,
             binary: binary
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
             predicted: cfg.predicted_flags,
