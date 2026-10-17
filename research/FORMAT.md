@@ -202,7 +202,8 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 3):
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 7; bit 2 only
+with bit 0):
 
 - bit 1, **binary contexts** (encoders use them in heavily changed binary segments):
   - the copy flag's byte class (above) is replaced by the pair of classes of the byte before
@@ -229,6 +230,9 @@ second-tree node visited for the first time starts at `p1` with update count 0. 
 0 (bit 1) or 65535 (bit 0) after each bit. The bit is coded at `p = ((t >> 4) + ((p1 + p2) >> 1))
 >> 1`, clamped to 1..4095, with no update of `p` itself; both trees' nodes update as usual.
 Bytes before the start of the segment count as 0.
+- bit 2, **order-2 contexts** for the mixed model (level 5 uses them for text): the second
+  tree's context is the byte before and the byte two before (65,536 contexts) instead of the
+  byte two before and the class of the byte before; all else as for bit 0.
 
 ## Fast layout (static tables)
 

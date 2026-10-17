@@ -502,7 +502,7 @@ impl Model {
     pub(crate) fn set_up(&mut self, models: InlineModels) {
         self.p.binary = models.binary;
         if models.mixed {
-            self.lit.mix_binary();
+            self.lit.mix_binary(models.order2);
         }
     }
 
@@ -1345,9 +1345,13 @@ fn decode_inline_with<const BINARY: bool>(
 /// Models of an inline-coded stream beyond the plain ones, named by the literal count of the
 /// separated layout's inline modes (bit 0 `mixed`, bit 1 `binary`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct InlineModels {
     /// Literals mix in the second model of binary literals ([`LitCoder::mix_binary`]).
     pub(crate) mixed: bool,
+    /// The second model's contexts are both bytes before (text) rather than the byte two
+    /// before and the class of the byte before.
+    pub(crate) order2: bool,
     /// Copy flags are in the contexts of binary data ([`binary_flag_class`]).
     pub(crate) binary: bool,
     /// Encoder only (approximate copies code it themselves): whether their flags know the
@@ -1358,20 +1362,23 @@ pub(crate) struct InlineModels {
 impl InlineModels {
     pub(crate) const PLAIN: Self = Self {
         mixed: false,
+        order2: false,
         binary: false,
         predicted: false,
     };
 
     pub(crate) const fn bits(self) -> u64 {
-        self.mixed as u64 | (self.binary as u64) << 1
+        self.mixed as u64 | (self.binary as u64) << 1 | (self.order2 as u64) << 2
     }
 
     const fn from_bits(bits: usize) -> Option<Self> {
-        if bits > 3 {
+        // The order-2 contexts belong to the mixed model.
+        if bits > 7 || bits & 5 == 4 {
             return None;
         }
         Some(Self {
             mixed: bits & 1 == 1,
+            order2: bits & 4 == 4,
             binary: bits & 2 == 2,
             predicted: false,
         })

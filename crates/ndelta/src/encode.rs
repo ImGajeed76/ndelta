@@ -802,10 +802,10 @@ impl Config {
         }
     }
 
-    /// Whether the segment `new` may code its literals with the mixed model: binary data at
-    /// the levels that allow it. It decodes slower, so the coding is kept only where smaller.
-    fn mixes_literals(self, new: &[u8]) -> bool {
-        self.mixed_literals && !self.greedy && !looks_textual(new)
+    /// Whether segments may code their literals with the mixed model: at the levels that
+    /// allow it. It decodes slower, so the coding is kept only where smaller.
+    const fn mixes_literals(self) -> bool {
+        self.mixed_literals && !self.greedy
     }
 
     /// Level 0's settings: the fastest level's with a one-way base index (encode 15% faster
@@ -2785,7 +2785,7 @@ impl<'a> Shared<'a> {
     /// binary data, where literals are much of the delta. Where little changed, cheaper
     /// literals cost more in the approximate copies chained from the parse than they save.
     fn parses_mixed(&self, cfg: Config, new: &[u8]) -> bool {
-        cfg.mixes_literals(new)
+        cfg.mixes_literals()
             && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)
     }
 
@@ -2793,17 +2793,21 @@ impl<'a> Shared<'a> {
     fn parse_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
         InlineModels {
             mixed: self.parses_mixed(cfg, new),
+            order2: self.parses_mixed(cfg, new) && self.inline_models(cfg, new).order2,
             ..self.inline_models(cfg, new)
         }
     }
 
     /// The models inline codings of the segment `new` use: in heavily changed binary data,
     /// copy flags in contexts of binary bytes (not at the fastest level, whose coding is
-    /// apart), and where the level allows, mixed literals in any binary data.
+    /// apart), and where the level allows, mixed literals, in text with order-2 contexts
+    /// (level 5, text sample of 36 pairs −0.4%, new text −1.7%, decode 19% slower).
     fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
-        let binary = !cfg.greedy && !self.looks_textual(new);
+        let textual = self.looks_textual(new);
+        let binary = !cfg.greedy && !textual;
         InlineModels {
-            mixed: binary && cfg.mixed_literals,
+            mixed: !cfg.greedy && cfg.mixed_literals,
+            order2: !cfg.greedy && cfg.mixed_literals && textual,
             binary: binary
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
             predicted: cfg.predicted_flags,
@@ -3237,6 +3241,7 @@ impl<'a> Shared<'a> {
         }
         let unmixed = InlineModels {
             mixed: false,
+            order2: false,
             ..models
         };
         let (for_mixed, for_plain) = if self.parses_mixed(cfg, new) {

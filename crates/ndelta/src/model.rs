@@ -288,13 +288,15 @@ const MIX_RATE: u32 = 6;
 /// far to trust each.
 #[derive(Clone, Debug)]
 struct Mix {
-    slot: Vec<u16>,
+    slot: Vec<u32>,
+    /// Contexts of both bytes before (text) instead.
+    order2: bool,
     probs: Vec<Prob>,
     table: Vec<u16>,
 }
 
 impl Mix {
-    fn new() -> Self {
+    fn new(order2: bool) -> Self {
         let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
         let half = 1u32 << (MIX_SHIFT - 1);
         #[allow(clippy::cast_possible_truncation)]
@@ -308,7 +310,8 @@ impl Mix {
             .collect();
         // All tables there can be, as for the order-1 model.
         Self {
-            slot: vec![0; 256 * MIX_CLASSES],
+            slot: vec![0; if order2 { 1 << 16 } else { 256 * MIX_CLASSES }],
+            order2,
             probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
             table,
         }
@@ -319,14 +322,18 @@ impl Mix {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn table_index(&mut self, before: u8, earlier: u8) -> usize {
-        let ctx = usize::from(earlier) * MIX_CLASSES + usize::from(MIX_CLASS[usize::from(before)]);
-        let slot = usize::from(self.slot[ctx]);
+        let ctx = if self.order2 {
+            usize::from(before) << 8 | usize::from(earlier)
+        } else {
+            usize::from(earlier) * MIX_CLASSES + usize::from(MIX_CLASS[usize::from(before)])
+        };
+        let slot = self.slot[ctx] as usize;
         if slot != 0 {
             return (slot - 1) * LIT_TABLE;
         }
         let start = self.probs.len();
         self.probs.resize(start + LIT_TABLE, 0);
-        self.slot[ctx] = (start / LIT_TABLE + 1) as u16;
+        self.slot[ctx] = (start / LIT_TABLE + 1) as u32;
         start
     }
 
@@ -399,8 +406,8 @@ impl LitCoder {
     }
 
     /// Mixes in the second model of binary literals ([`Mix`]).
-    pub(crate) fn mix_binary(&mut self) {
-        self.mix = Some(Box::new(Mix::new()));
+    pub(crate) fn mix_binary(&mut self, order2: bool) {
+        self.mix = Some(Box::new(Mix::new(order2)));
     }
 
     /// Whether literals are coded with the second model of binary literals.
@@ -935,7 +942,7 @@ mod tests {
         let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter());
-        coder.mix_binary();
+        coder.mix_binary(false);
         let mut plain = coder.clone();
         plain.mix = None;
         let mut enc = Encoder::new(Vec::new());
@@ -961,7 +968,7 @@ mod tests {
         );
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter());
-        coder.mix_binary();
+        coder.mix_binary(false);
         let mut dec = Decoder::new(&out);
         for (i, &b) in data.iter().enumerate() {
             let before = if i > 0 { data[i - 1] } else { 0 };
