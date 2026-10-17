@@ -20,6 +20,10 @@ preflate-rs = { version = "=0.7.6", optional = true }
 # Pinned: rebuilt xz streams must come out of the same encoder.
 liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"], optional = true }
 
+# The command-line tool maps base files (`src/bin/ndelta.rs`); the library does not use it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["containers", "xz"]
 # Deltas of the contents of gzip members and zip entries (`container.rs`).

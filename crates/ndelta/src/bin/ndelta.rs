@@ -25,13 +25,94 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// A base file mapped copy-on-write: decoding may rewrite it in place (filters), and reading
+/// it into memory first took a fifth of a level 0 decode (zstd maps its base too).
+#[cfg(unix)]
+struct Mapped {
+    data: *mut u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+impl Mapped {
+    fn open(path: &str) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let len = usize::try_from(file.metadata().map_err(|e| format!("{path}: {e}"))?.len())
+            .map_err(|_| format!("{path}: too large"))?;
+        if len == 0 {
+            return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len });
+        }
+        // SAFETY: a private mapping of an open file; writes stay in this process. The file
+        // changing meanwhile is outside what the tool promises, as for any reader.
+        let data = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if data == libc::MAP_FAILED {
+            return Err(format!("{path}: {}", io::Error::last_os_error()));
+        }
+        Ok(Self { data: data.cast(), len })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `data` maps `len` bytes (or is dangling for 0), readable and writable, for
+        // as long as `self` lives.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: unmaps exactly the mapping made in `open`.
+            unsafe {
+                libc::munmap(self.data.cast(), self.len);
+            }
+        }
+    }
+}
+
+/// An input file: mapped where possible, else read.
+#[cfg(unix)]
+type Input = Mapped;
+#[cfg(not(unix))]
+type Input = Vec<u8>;
+
+fn input(path: &str) -> Result<Input, String> {
+    #[cfg(unix)]
+    return Mapped::open(path);
+    #[cfg(not(unix))]
+    return read(path);
+}
+
+fn bytes(input: &mut Input) -> &mut [u8] {
+    #[cfg(unix)]
+    return input.bytes();
+    #[cfg(not(unix))]
+    return &mut input[..];
+}
+
 /// The output file, or stdout.
+/// Output buffer: a write call per 8 KiB (the default) made writing most of a level 0 decode.
+const OUT_BUFFER: usize = 1 << 20;
+
 fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
     Ok(match path {
-        Some(p) => Box::new(io::BufWriter::new(
+        Some(p) => Box::new(io::BufWriter::with_capacity(
+            OUT_BUFFER,
             fs::File::create(p).map_err(|e| format!("{p}: {e}"))?,
         )),
-        None => Box::new(io::BufWriter::new(io::stdout().lock())),
+        None => Box::new(io::BufWriter::with_capacity(OUT_BUFFER, io::stdout().lock())),
     })
 }
 
@@ -68,14 +149,15 @@ fn run(args: &[String]) -> Result<(), String> {
     let (positional, out, level, stream) = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
-            let base = read(base)?;
+            let mut base_file = input(base)?;
+            let base = &*bytes(&mut base_file);
             let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
             let options = ndelta::Options::level(level.unwrap_or(3));
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(
-                    &base,
+                    base,
                     io::BufReader::new(file),
                     new_len,
                     output(out)?,
@@ -84,7 +166,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
             } else {
                 drop(file);
-                let delta = ndelta::encode_with(&base, &read(new)?, options);
+                let mut new_file = input(new)?;
+                let delta = ndelta::encode_with(base, bytes(&mut new_file), options);
                 let mut sink = output(out)?;
                 sink.write_all(&delta)
                     .and_then(|()| sink.flush())
@@ -99,9 +182,9 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ("decode", [base, delta]) => {
-            let mut base = read(base)?;
+            let mut base = input(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
-            ndelta::decode_stream_mut(&mut base, io::BufReader::new(file), output(out)?)
+            ndelta::decode_stream_mut(bytes(&mut base), io::BufReader::new(file), output(out)?)
                 .map_err(|e| e.to_string())?;
             Ok(())
         }
