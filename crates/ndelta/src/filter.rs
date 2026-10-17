@@ -282,6 +282,21 @@ fn pe_directory(data: &[u8], k: usize) -> Option<(usize, usize)> {
     })
 }
 
+/// The virtual address range a PE32+ image is linked at: its preferred base and size.
+pub(crate) fn pe_image(data: &[u8]) -> Option<(u64, u64)> {
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    if data.get(..2)? != b"MZ" || data.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let header = pe + 24;
+    if u16_at(data, header)? != 0x20b {
+        return None;
+    }
+    let base = u64::from_le_bytes(*data.get(header + 24..)?.first_chunk()?);
+    let size = u64::from(u32_at(data, header + 56)?);
+    Some((base, base.checked_add(size)?))
+}
+
 /// Rewrites the base relocations of a PE32+ image: each block's page as the step from the
 /// previous block's, each entry's offset in the page as the step from the previous entry's
 /// in the block (`forward`), or back; the block sizes and entry types stay. Runs of pointers

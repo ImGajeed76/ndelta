@@ -1249,6 +1249,8 @@ struct Parser<'a> {
     /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
     code: &'a [(usize, usize)],
     field_min: usize,
+    /// The virtual address range of a PE image (absolute pointers into it; empty if none).
+    image: (u64, u64),
     /// Copies this long end the block `GOOD_AHEAD` nodes after the first is found (0: only
     /// `nice` ones end it, at once).
     good: usize,
@@ -1796,7 +1798,8 @@ impl Parser<'_> {
     }
 
     /// In x86-64 code, the length of the run along the diagonal of node `j`'s state from `i`
-    /// in which every differing byte lies in a reference field of the base, if it is at least
+    /// in which every differing byte lies in a reference field of the base or, in PE images,
+    /// in an absolute pointer into the image (all of the run's by the same step), if at least
     /// `field_min` long and not exact: moved code whose references changed, one approximate
     /// copy whose fields the approximate coding mostly predicts.
     fn field_run(&mut self, j: usize, i: usize) -> Option<usize> {
@@ -1815,13 +1818,37 @@ impl Parser<'_> {
         let (new, base) = (self.new.get(i..)?, self.base.get(q..)?);
         let limit = new.len().min(base.len());
         let (mut k, mut changed) = (0, 0);
+        let pointer = |data: &[u8], at: usize| {
+            data.get(at..at + 8)
+                .map(|w| u64::from_le_bytes(w.try_into().unwrap_or([0; 8])))
+                .filter(|v| (self.image.0..self.image.1).contains(v))
+        };
+        // All the pointers of a run moved alike (a table whose targets moved together).
+        let mut moved = None;
         while k < limit {
             k += match_len(&new[k..limit], &base[k..limit]);
-            if k == limit || crate::approx::field_class(self.base, self.code, q + k) == 0 {
+            if k == limit {
                 break;
             }
-            changed += 1;
-            k += 1;
+            if crate::approx::field_class(self.base, self.code, q + k) != 0 {
+                changed += 1;
+                k += 1;
+                continue;
+            }
+            // An absolute pointer into the image (PE), changed with what it points to.
+            let slot = (q + k) & !7;
+            let step = (self.image.1 > 0 && slot >= q && slot + 8 - q <= limit)
+                .then(|| Some(pointer(new, slot - q)?.wrapping_sub(pointer(self.base, slot)?)))
+                .flatten();
+            if let Some(step) = step
+                && moved.is_none_or(|m| m == step)
+            {
+                moved = Some(step);
+                changed += 1;
+                k = slot + 8 - q;
+                continue;
+            }
+            break;
         }
         if k < self.field_min || changed == 0 {
             self.approx_checked = (diagonal, i + k.max(1));
@@ -2889,6 +2916,11 @@ impl<'a> Shared<'a> {
             followed: false,
             approx_checked: (usize::MAX, 0),
             code: &self.x86,
+            image: if crate::tune::get("PTRRUN", 1) == 1 {
+                crate::filter::pe_image(self.base).unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            },
             field_min: if self.x86.is_empty() { 0 } else { cfg.field_runs },
             good: if self.new_len <= GOOD_MAX_LEN && self.looks_textual(new) {
                 cfg.good
