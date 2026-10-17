@@ -56,6 +56,22 @@ ndelta wins every 1:1, 1:many and chain cell for source, documents and binaries.
 in larger segments; mixed literals for large new text at level 5) take data's level 3 from
 1.21 to 1.12 and level 5 to 0.98 of brotli's size on the same pairs.
 
+**Second held-out set** (58 new cases, 217 pairs: qemu, ghostscript, poppler, ImageMagick,
+Wireshark, Ruby, PHP, Tesseract, OpenCV, mpv, nginx, Valkey, ripgrep, Neovim, Terraform;
+source from 10 more repositories in Rust, Python, Kotlin, Crystal, Nim, D, OCaml, C, JS/TS;
+Docker and VS Code docs; country codes, World Cup and COVID data; same method, binaries at
+`2caa5eb`, text at `adc5a2f`):
+
+| set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files | 120 | 0.97 (brotli -q11 -D) | 0.63–0.65 | 0.89–0.96 |
+| documents | 24 | 1.00 | 0.63–0.65 | 0.90–0.99 |
+| data (CSV, JSON) | 28 | 0.94 | 0.44–0.57 | 0.81–1.17 |
+| Linux binaries | 45 | 0.80 (Zucchini + xz -9e) | 0.30–0.36 | 0.71–0.88 |
+
+Data loses 1:many at 10 and 100 Mbit/s (1.04, 1.17) on a 6 MB CSV that ndelta now codes as
+one stream (smaller than brotli's, but decoded on one thread).
+
 **Against Zucchini** (Chrome's patcher), 108 pairs of executables (fzf, gh, hugo, uv, ruff,
 starship, just, zellij, k9s, deno, Electron, Chrome 154/155; Linux x64, Linux arm64, Windows
 x64), sizes against Zucchini + xz -9e (ndelta `c535eb9`, all cores):
