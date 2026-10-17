@@ -190,6 +190,23 @@ const RIP_OPS: [u8; 18] = [
 /// The same after 0x0F: SSE moves and widening loads.
 const RIP_OPS_0F: [u8; 10] = [0x10, 0x11, 0x28, 0x29, 0x6f, 0x7f, 0xb6, 0xb7, 0xbe, 0xbf];
 
+/// Per byte: 1 if in [`RIP_OPS`], 2 if in [`RIP_OPS_0F`] (the decoders test every byte near
+/// a field lead, and searching the lists was most of that).
+const RIP_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut k = 0;
+    while k < RIP_OPS.len() {
+        table[RIP_OPS[k] as usize] |= 1;
+        k += 1;
+    }
+    let mut k = 0;
+    while k < RIP_OPS_0F.len() {
+        table[RIP_OPS_0F[k] as usize] |= 2;
+        k += 1;
+    }
+    table
+};
+
 /// Whether a 32-bit relative reference starts at `f` in x86-64 code: the field of a
 /// `call`/`jmp` (E8/E9), a conditional jump (0F 80–8F) or a RIP-relative operand, told by the
 /// opcode bytes before it alone (as Zucchini's rel32 finders scan, without decoding) and
@@ -203,8 +220,9 @@ pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
     let starts = matches!(opcode(1), Some(0xe8 | 0xe9))
         || (opcode(2) == Some(0x0f) && opcode(1).is_some_and(|b| (0x80..=0x8f).contains(&b)))
         || (opcode(1).is_some_and(|m| m & 0xc7 == 5)
-            && (opcode(2).is_some_and(|b| RIP_OPS.contains(&b))
-                || (opcode(3) == Some(0x0f) && opcode(2).is_some_and(|b| RIP_OPS_0F.contains(&b)))));
+            && (opcode(2).is_some_and(|b| RIP_TABLE[usize::from(b)] & 1 != 0)
+                || (opcode(3) == Some(0x0f)
+                    && opcode(2).is_some_and(|b| RIP_TABLE[usize::from(b)] & 2 != 0))));
     if !starts {
         return false;
     }

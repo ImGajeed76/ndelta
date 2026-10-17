@@ -1355,8 +1355,8 @@ const FIELD_LEAD: [bool; 256] = {
 struct Classes<'c> {
     code: Option<&'c [(usize, usize)]>,
     range: (usize, usize),
-    /// Bit k: the byte k + 1 before the last position asked for can lead a field.
-    window: u8,
+    /// Bit k: a field starts k bytes before the last position asked for.
+    starts: u8,
     last: usize,
 }
 
@@ -1365,11 +1365,18 @@ impl<'c> Classes<'c> {
         Self {
             code,
             range: (0, 0),
-            window: 0,
+            starts: 0,
             last: usize::MAX,
         }
     }
 
+    /// Whether a field starts at `f`, inside the code range that starts at `start`.
+    #[inline(always)]
+    fn starts_at(base: &[u8], start: usize, f: usize) -> bool {
+        f > start && FIELD_LEAD[usize::from(base[f - 1])] && crate::filter::x86_field_at(base, f)
+    }
+
+    /// The field class of `q`: each position along a run is tested once as a field start.
     #[inline(always)]
     fn at(&mut self, base: &[u8], q: usize) -> usize {
         let Some(code) = self.code else { return 0 };
@@ -1382,27 +1389,20 @@ impl<'c> Classes<'c> {
         }
         let start = self.range.0;
         if self.last.wrapping_add(1) == q {
-            let lead = q > start && FIELD_LEAD[usize::from(base[q - 1])];
-            self.window = ((self.window << 1) | u8::from(lead)) & 0xf;
+            self.starts = ((self.starts << 1) | u8::from(Self::starts_at(base, start, q))) & 0xf;
         } else {
-            self.window = 0;
+            self.starts = 0;
             for k in (0..4).rev() {
-                let lead = q > start + k && FIELD_LEAD[usize::from(base[q - k - 1])];
-                self.window = (self.window << 1) | u8::from(lead);
+                let here = q >= k && Self::starts_at(base, start, q - k);
+                self.starts = (self.starts << 1) | u8::from(here);
             }
         }
         self.last = q;
-        if self.window == 0 {
-            return 0;
+        if self.starts == 0 {
+            0
+        } else {
+            self.starts.trailing_zeros() as usize + 1
         }
-        let mut k = 0;
-        while k < 4 {
-            if self.window >> k & 1 != 0 && crate::filter::x86_field_at(base, q - k) {
-                return k + 1;
-            }
-            k += 1;
-        }
-        0
     }
 }
 
