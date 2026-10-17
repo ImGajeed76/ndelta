@@ -36,40 +36,43 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 
 ## Results
 
-**Command line against command line, broad corpora** (`research/tools/bigcorpus`,
-`research/tools/zucbench`; every tool run as a program on files, all decodes verified; ndelta
-`4a1811a`, CLI built with the static `dist` profile for the text rows; details in
-`research/LOG.md`):
+**Command line against command line, held-out corpus** (`research/tools/bigcorpus`, the half
+never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
+output deleted before the next, median of 5 runs (1 above 30 MB), all decodes verified;
+ndelta `e3c8067`, static `dist` CLI; details in `research/LOG.md`):
 
 | set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
 |---|---|---|---|---|
-| source files, 36 files from 24 repositories in 22 languages, real commits | 144 | 0.96 (brotli -q11 -D) | 0.64–0.66 | 0.88–0.91 |
-| documents (MDN, Kubernetes docs, Rust book, Node.js docs) | 24 | 0.94 | 0.87 | 0.94–1.01 |
-| data (YAML, JSON) | 12 | 0.93 | 0.90 | 0.90–0.92 |
-| Linux binaries (Arch packages: Chromium, LLVM, rustc, libxul, GCC, …) | 54 | 0.84 (Zucchini + xz -9e) | 0.34–0.43 | 0.72–1.27 |
+| source files, 36 files from many repositories and languages, real commits | 144 | 0.95 (brotli -q11 -D) | 0.52–0.54 | 0.90–0.96 |
+| documents (Markdown docs of large projects) | 24 | 0.99 | 0.65–0.67 | 0.90–0.99 |
+| data (JSON, YAML, CSV) | 36 | 1.00 | 0.52–0.60 | 0.90–1.13 |
+| Linux binaries (Arch packages: Blender, Firefox libxul, Electron, Mesa, Go, Zig, …) | 54 | 0.81 (Zucchini + xz -9e) | 0.34–0.44 | 0.70–0.83 |
 
 Scenario columns are ndelta's best level divided by the best other tool (below 1: ndelta is
 faster end to end); 1:1 = encode + transfer + decode, 1:many = transfer + decode, chain = decode.
-ndelta wins every 1:1 cell and storage in every set; the cells it still loses are binaries at
-1:many ≥ 1 Gbit/s and chain decode (1.09–1.27 against `zstd -19 --patch-from`, whose decoder is
-the fastest), and documents tie `hdiffz` there (0.99–1.01).
+ndelta wins every 1:1, 1:many and chain cell for source, documents and binaries. Data loses
+1:many at 100 Mbit/s (1.13 against `hdiffz`) and ties storage and 1:many at 1–10 Mbit/s
+(1.00 against `brotli -q11 -D`). Two fixes after this run (`66fd74c`, `b25225d`: new text kept
+in larger segments; mixed literals for large new text at level 5) take data's level 3 from
+1.21 to 1.12 and level 5 to 0.98 of brotli's size on the same pairs.
 
 **Against Zucchini** (Chrome's patcher), 108 pairs of executables (fzf, gh, hugo, uv, ruff,
 starship, just, zellij, k9s, deno, Electron, Chrome 154/155; Linux x64, Linux arm64, Windows
-x64), sizes against Zucchini + xz -9e:
+x64), sizes against Zucchini + xz -9e (ndelta `c535eb9`, all cores):
 
-| platform | pairs | ndelta -3 (1 core) | ndelta -5 | ndelta -3 speed (1 core) |
-|---|---|---|---|---|
-| Linux x64 | 30 | 0.86 | 0.78 | 3.4× encode, 1.2× decode |
-| Linux arm64 | 30 | 0.92 | 0.80 | 3.7×, 1.3× |
-| Windows x64 | 27 | 1.04 | 0.94 | 6.0×, 1.5× |
-| Electron | 9 | 1.06 | 0.84 | 5.9×, 2.2× |
-| Chrome | 12 | 1.20 | 1.14 | 5.9×, 2.1× |
+| platform | pairs | ndelta -3 | ndelta -5 |
+|---|---|---|---|
+| all | 108 | 0.95 | 0.85 |
+| Linux x64 | 30 | 0.84 | 0.76 |
+| Linux arm64 | 30 | 0.93 | 0.79 |
+| Windows x64 | 27 | 1.02 | 0.93 |
+| Electron | 9 | 0.80 | 0.66 |
+| Chrome (Linux and Windows) | 12 | 1.06 | 1.01 |
 
-Zucchini still makes smaller patches for large C++ x86-64 programs (Chrome by 12–15% against
-level 5): it disassembles the code and matches references between versions, which ndelta does
-not yet do for x86-64. Zucchini needed 150–300 s per Chrome pair to encode; ndelta level 5,
-27–46 s.
+Linux Chrome deltas are smaller than Zucchini's (0.93–1.00 at level 3); Windows `chrome.dll`
+ones are 10–17% larger. Zucchini disassembles the code and maps references between versions;
+ndelta models x86-64 references in its near-copies, delta-codes ELF and PE relocation tables,
+and is 3–6× faster to encode at level 3 (Zucchini needed 150–300 s per Chrome pair).
 
 Earlier held-out benchmark (library calls through deltabench): 48 (old, new) pairs from 16 projects that were never used while developing
 ndelta (dust, bottom, lazygit, helm; git, haproxy and openssl source tarballs; matplotlib,
