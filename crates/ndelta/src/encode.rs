@@ -1843,7 +1843,8 @@ impl Parser<'_> {
 
     /// In x86-64 code, the length of the run along the diagonal of node `j`'s state from `i`
     /// in which every differing byte lies in a reference field of the base or, in PE images,
-    /// in an absolute pointer into the image (all of the run's by the same step), if at least
+    /// in an absolute pointer into the image or a 32-bit offset within its size (each kind all
+    /// by the same step in a run), if at least
     /// `field_min` long and not exact: moved code whose references changed, one approximate
     /// copy whose fields the approximate coding mostly predicts.
     fn field_run(&mut self, j: usize, i: usize) -> Option<usize> {
@@ -1869,6 +1870,14 @@ impl Parser<'_> {
         };
         // All the pointers of a run moved alike (a table whose targets moved together).
         let mut moved = None;
+        // Likewise 32-bit offsets into the image (RVAs, switch tables' relative entries).
+        let offset = |data: &[u8], at: usize| {
+            data.get(at..at + 4)
+                .map(|w| i64::from(i32::from_le_bytes(w.try_into().unwrap_or([0; 4]))))
+                .filter(|v| v.unsigned_abs() < self.image.1 - self.image.0)
+        };
+        let rva_runs = crate::tune::get("RVARUN", 1) == 1;
+        let mut moved32 = None;
         while k < limit {
             k += match_len(&new[k..limit], &base[k..limit]);
             if k == limit {
@@ -1890,6 +1899,19 @@ impl Parser<'_> {
                 moved = Some(step);
                 changed += 1;
                 k = slot + 8 - q;
+                continue;
+            }
+            let slot = (q + k) & !3;
+            let step = (rva_runs && self.image.1 > 0 && slot >= q && slot + 4 - q <= limit)
+                .then(|| Some(offset(new, slot - q)? - offset(self.base, slot)?))
+                .flatten();
+            if let Some(step) = step
+                && step != 0
+                && moved32.is_none_or(|m| m == step)
+            {
+                moved32 = Some(step);
+                changed += 1;
+                k = slot + 4 - q;
                 continue;
             }
             break;
