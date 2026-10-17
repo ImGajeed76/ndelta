@@ -658,6 +658,10 @@ pub(crate) struct Config {
     /// windows parsed apart cannot copy from each other, which new text needs (a 6 MB CSV of
     /// recomputed numbers: 289,618 bytes in windows, 254,306 as one stream; brotli -D 261,424).
     text_one_stream: bool,
+    /// Text windows (parsed on all threads) see the new data before them: copies from it, and
+    /// only the joined stream is coded (a 6 MB CSV of recomputed numbers at level 3: 392,433
+    /// bytes in windows parsed apart, 284,243 as one stream).
+    text_window_prefix: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -870,6 +874,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                text_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -901,6 +906,7 @@ impl Config {
                 small_binary_segments: true,
                 approximate_runs: APPROXIMATE_RUN,
                 field_runs: FIELD_RUN,
+                text_window_prefix: crate::tune::get("WINPREFIX", 1) == 1,
                 text_touch: true,
                 good: GOOD,
                 ..Self::level(4)
@@ -939,6 +945,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                text_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -1063,6 +1070,18 @@ const FIELD_RUN: usize = 32;
 
 /// [`Config::text_segment_log`] below level 5.
 const TEXT_SEGMENT_LOG: u32 = 20;
+
+/// New data before a text window that its parse indexes ([`Shared::parse_after`]).
+const WINDOW_PREFIX: usize = 4 << 20;
+
+/// Percentage of the windows coded apart that the stream of windows copying from the ones
+/// before must come within to be kept: it decodes on one thread (iptv CSV −1.6%, decode 8.6 →
+/// 17.3 ms; covid CSV −26%).
+const PREFIX_GAIN: usize = 85;
+
+/// Text windows are parsed again copying from the ones before only where the delta is at
+/// least `1 / PREFIX_NEW_SHARE` of the new data (heavily changed or new text).
+const PREFIX_NEW_SHARE: usize = 50;
 const APPROXIMATE_RUN_SHARE: usize = 80;
 const APPROXIMATE_RUN_EXACT: usize = 32;
 
@@ -1277,6 +1296,8 @@ struct Parser<'a> {
     /// Copies this long end the block `GOOD_AHEAD` nodes after the first is found (0: only
     /// `nice` ones end it, at once).
     good: usize,
+    /// Where the optimal parse starts in `new` (the data before it can be copied from).
+    begin: usize,
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -2614,7 +2635,7 @@ impl Parser<'_> {
             self.greedy();
             return;
         }
-        let mut i = 0;
+        let mut i = self.begin;
         while i < self.new.len() {
             #[cfg(feature = "research")]
             stats::add(22, 1 << crate::rc::PRICE_FRAC);
@@ -2853,6 +2874,11 @@ impl<'a> Shared<'a> {
         missed * 100 / tried
     }
 
+    /// Whether text windows see the data before them (see `Config::text_window_prefix`).
+    pub(crate) const fn text_window_prefix(&self) -> bool {
+        self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
+    }
+
     /// Whether text is parsed as one stream (see `Config::text_one_stream`).
     pub(crate) const fn text_one_stream(&self) -> bool {
         self.cfg.text_one_stream
@@ -2973,6 +2999,7 @@ impl<'a> Shared<'a> {
             } else {
                 0
             },
+            begin: 0,
         }
     }
 
@@ -3054,6 +3081,25 @@ impl<'a> Shared<'a> {
         self.parse(new, start, cursor).0
     }
 
+    /// The optimal parse of `upto[begin..]`, copying also from `upto[..begin]` (the window
+    /// just before, `WINDOW_PREFIX` bytes of it, indexed first). Positions are those of `upto`.
+    fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
+        let cfg = self.config_for(&upto[begin..]);
+        let mut parser = self.parser(upto, 0, cursor, cfg);
+        parser.begin = begin;
+        for p in begin.saturating_sub(WINDOW_PREFIX)..begin {
+            parser.target_index.insert(upto, p);
+            if let Some(t) = parser.long_target.as_mut() {
+                t.insert(upto, p);
+            }
+        }
+        parser.run();
+        let mut cfg = cfg;
+        cfg.approx_parse = parser.inexact;
+        cfg.approx_copies = parser.followed;
+        (std::mem::take(&mut parser.ops), cfg)
+    }
+
     fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
         let mut cfg = self.config_for(new);
         let mut parser = self.parser(new, start, cursor, cfg);
@@ -3093,6 +3139,55 @@ impl<'a> Shared<'a> {
     /// stream skips approximate copies: racing their variants over all of the data on one
     /// thread cost a third more encode time.
     pub(crate) fn encode_windows(
+        &self,
+        new: &[u8],
+        starts: &[usize],
+        cursors: &[usize],
+        threads: usize,
+    ) -> Windows {
+        let separate = self.encode_separate_windows(new, starts, cursors, threads);
+        let apart = separate.joined.0.len().min(separate.segments.iter().map(|s| s.0.len()).sum());
+        // Small edits gain nothing from it: only where much of the new data is new.
+        if !self.text_window_prefix()
+            || separate.segments.is_empty()
+            || apart * PREFIX_NEW_SHARE < new.len()
+        {
+            return separate;
+        }
+        {
+            let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
+            let parsed = crate::parallel(starts.len(), threads, |k| {
+                self.parse_after(&new[..end(k)], starts[k], cursors[k])
+            });
+            if self.abandoned() {
+                return Windows {
+                    joined: (Vec::new(), Layout::Fast),
+                    segments: Vec::new(),
+                };
+            }
+            let absolute: Ops = parsed
+                .iter()
+                .zip(cursors)
+                .flat_map(|((ops, _), &cursor)| absolute_ops(ops, cursor))
+                .collect();
+            let mut cfg = self.config_for(new);
+            cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
+            cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
+            let ops = canonical_ops(&absolute, 0);
+            let joined = self.code_ops(new, &ops, 0, cfg, None, false);
+            // It decodes on one thread: kept only where much smaller.
+            if joined.0.len() * 100 <= apart * PREFIX_GAIN {
+                return Windows {
+                    joined,
+                    segments: Vec::new(),
+                };
+            }
+        }
+        separate
+    }
+
+    /// [`Shared::encode_windows`] with each window parsed on its own.
+    fn encode_separate_windows(
         &self,
         new: &[u8],
         starts: &[usize],

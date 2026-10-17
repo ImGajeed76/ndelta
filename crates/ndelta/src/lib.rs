@@ -665,7 +665,8 @@ fn code(
             segmented.extend_from_slice(body);
         }
         let (body, layout) = windows.joined;
-        if body.len() + body.len() / JOIN_MARGIN < segmented.len() {
+        // Windows that copy from the ones before have only the joined stream.
+        if windows.segments.is_empty() || body.len() + body.len() / JOIN_MARGIN < segmented.len() {
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
         } else {
