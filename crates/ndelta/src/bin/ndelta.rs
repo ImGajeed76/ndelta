@@ -82,37 +82,40 @@ impl Drop for Mapped {
     }
 }
 
-/// An input file: mapped where possible, else read.
-#[cfg(unix)]
-type Input = Mapped;
-#[cfg(not(unix))]
-type Input = Vec<u8>;
+/// An input file: mapped from `MAP_MIN` bytes on (where possible), else read.
+enum Input {
+    Read(Vec<u8>),
+    #[cfg(unix)]
+    Mapped(Mapped),
+}
+
+/// Files below this size are read: mapping them cost more than copying (documents of 20–70
+/// KB decoded 3% slower).
+const MAP_MIN: u64 = 1 << 20;
 
 fn input(path: &str) -> Result<Input, String> {
     #[cfg(unix)]
-    return Mapped::open(path);
-    #[cfg(not(unix))]
-    return read(path);
+    if fs::metadata(path).is_ok_and(|m| m.len() >= MAP_MIN) {
+        return Mapped::open(path).map(Input::Mapped);
+    }
+    read(path).map(Input::Read)
 }
 
 fn bytes(input: &mut Input) -> &mut [u8] {
-    #[cfg(unix)]
-    return input.bytes();
-    #[cfg(not(unix))]
-    return &mut input[..];
+    match input {
+        Input::Read(data) => data,
+        #[cfg(unix)]
+        Input::Mapped(mapped) => mapped.bytes(),
+    }
 }
 
 /// The output file, or stdout.
-/// Output buffer: a write call per 8 KiB (the default) made writing most of a level 0 decode.
-const OUT_BUFFER: usize = 1 << 20;
-
 fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
     Ok(match path {
-        Some(p) => Box::new(io::BufWriter::with_capacity(
-            OUT_BUFFER,
+        Some(p) => Box::new(io::BufWriter::new(
             fs::File::create(p).map_err(|e| format!("{p}: {e}"))?,
         )),
-        None => Box::new(io::BufWriter::with_capacity(OUT_BUFFER, io::stdout().lock())),
+        None => Box::new(io::BufWriter::new(io::stdout().lock())),
     })
 }
 
