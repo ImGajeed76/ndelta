@@ -654,7 +654,10 @@ pub(crate) struct Config {
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
     /// Whether the scan parse's binary segments are also coded in the separated layout,
-    /// which is kept where the fast layout is `RACE_MARGIN`% larger.
+    /// which is kept where the fast layout is `RACE_MARGIN`% larger. Off at level 1 since
+    /// b4b4135: binary tuning half (53 pairs) 7% larger, 1.4× faster to decode, 1:many at
+    /// 1 Gbit/s 1.25 → 1.01 against zstd, 1:1 at 100 Mbit/s 0.49 → 0.42, at 10 Mbit/s 0.51 →
+    /// 0.53 (that cell is level 1's too).
     race: bool,
     /// The optimal parse of heavily changed binary data takes a stretch along the diagonal
     /// that matches in most places, at least this long, as one approximate copy instead of
@@ -852,7 +855,7 @@ impl Config {
                 mixed_literals: false,
                 predicted_flags: false,
                 follow: FOLLOW,
-                race: true,
+                race: false,
                 small_binary_segments: false,
                 approximate_runs: 0,
                 field_runs: 0,
