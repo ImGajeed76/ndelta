@@ -153,14 +153,14 @@ fn run(args: &[String]) -> Result<(), String> {
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
-            let base = &*bytes(&mut base_file);
+            let base = bytes(&mut base_file);
             let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
             let options = ndelta::Options::level(level.unwrap_or(3));
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(
-                    base,
+                    &*base,
                     io::BufReader::new(file),
                     new_len,
                     output(out)?,
@@ -170,7 +170,7 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 drop(file);
                 let mut new_file = input(new)?;
-                let delta = ndelta::encode_with(base, bytes(&mut new_file), options);
+                let delta = ndelta::encode_with_mut(base, bytes(&mut new_file), options);
                 let mut sink = output(out)?;
                 sink.write_all(&delta)
                     .and_then(|()| sink.flush())

@@ -368,8 +368,62 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    match unfiltered(base, new, options) {
+        Unfiltered::Done(delta) => delta,
+        Unfiltered::Filter(choice, delta) => {
+            let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
+            with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
+        }
+    }
+}
+
+/// [`encode_with`] with inputs it may change while it encodes: a filter that only rewrites
+/// tables is applied to them in place rather than to copies (Chrome 155, 600 MB of input:
+/// copies of both made most of the difference to the peak memory of a delta without the
+/// filter). Both are as they were when this returns.
+pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    match unfiltered(base, new, options) {
+        Unfiltered::Done(delta) => delta,
+        Unfiltered::Filter(choice, delta) if filter::in_place(choice) => {
+            filter::apply(choice, base, true);
+            filter::apply(choice, new, true);
+            let inner = encode_at_least_as_small(base, new, options.tuned());
+            filter::apply(choice, base, false);
+            filter::apply(choice, new, false);
+            with_filtered(delta, choice, &inner)
+        }
+        Unfiltered::Filter(choice, delta) => {
+            let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
+            with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
+        }
+    }
+}
+
+/// What [`unfiltered`] leaves: the delta, or the filter to try and the delta so far (empty
+/// if there is none to compare with).
+enum Unfiltered {
+    Done(Vec<u8>),
+    Filter(u64, Vec<u8>),
+}
+
+/// The filtered delta (`inner`, coded by `choice`) if smaller than `delta` or if that is
+/// empty, else `delta`.
+fn with_filtered(delta: Vec<u8>, choice: u64, inner: &[u8]) -> Vec<u8> {
+    if delta.is_empty() || inner.len() + 3 < delta.len() {
+        let mut filtered = vec![filter::FILTER_BYTE];
+        write_varint(&mut filtered, choice);
+        filtered.push(VERSION_BYTE);
+        filtered.extend_from_slice(inner);
+        filtered
+    } else {
+        delta
+    }
+}
+
+/// Everything of [`encode_with`] but the coding of filtered inputs.
+fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
-        return encode_raw(base, new, options);
+        return Unfiltered::Done(encode_raw(base, new, options));
     }
     let choice = filter::choice(base, new, options.tuned().level);
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
@@ -391,13 +445,13 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             if body.len() < delta.len() {
                 let mut plain = vec![VERSION_BYTE];
                 plain.extend_from_slice(&body);
-                return plain;
+                return Unfiltered::Done(plain);
             }
         }
-        return delta;
+        return Unfiltered::Done(delta);
     }
     let choice = choice.filter(|&c| c != filter::DEX);
-    let mut delta = {
+    let delta = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
         // as much as compressing them again, which loses wherever bandwidth is plentiful.
@@ -423,17 +477,10 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             }
         }
     };
-    if let Some(choice) = choice {
-        let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
-        let inner = encode_at_least_as_small(&base, &new, options.tuned());
-        if delta.is_empty() || inner.len() + 3 < delta.len() {
-            delta = vec![filter::FILTER_BYTE];
-            write_varint(&mut delta, choice);
-            delta.push(VERSION_BYTE);
-            delta.extend_from_slice(&inner);
-        }
+    match choice {
+        Some(choice) => Unfiltered::Filter(choice, delta),
+        None => Unfiltered::Done(delta),
     }
-    delta
 }
 
 /// DEX deltas smaller than this are also coded without the maps, to keep the smaller.
