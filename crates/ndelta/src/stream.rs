@@ -106,6 +106,36 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
     Err(invalid(Error::Corrupt))
 }
 
+/// [`decode_stream`] with a base it may change while it decodes: a filtered delta is decoded
+/// against the base filtered in place rather than a filtered copy of it (for a 300 MB base,
+/// copying took about a tenth of the decode). The base is as it was when this returns.
+///
+/// # Errors
+///
+/// As [`decode_stream`].
+pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
+    let mut version = [0u8];
+    delta.read_exact(&mut version)?;
+    if version[0] != crate::filter::FILTER_BYTE {
+        return decode_stream(base, io::Cursor::new(version).chain(delta), out);
+    }
+    let mut whole = version.to_vec();
+    delta.read_to_end(&mut whole)?;
+    let (choice, inner) = crate::filter::split(&whole[1..]).map_err(invalid)?;
+    let data = if crate::filter::in_place(choice) && inner.first() == Some(&crate::VERSION_BYTE) {
+        crate::filter::apply(choice, base, true);
+        let decoded = crate::decode(base, inner);
+        crate::filter::apply(choice, base, false);
+        let mut data = decoded.map_err(invalid)?;
+        crate::filter::apply(choice, &mut data, false);
+        data
+    } else {
+        crate::decode(base, &whole).map_err(invalid)?
+    };
+    out.write_all(&data)?;
+    Ok(data.len() as u64)
+}
+
 /// Decodes a delta read from `delta` against `base`, writing the rebuilt data to `out` with
 /// bounded memory for segmented (large) deltas. Returns the number of bytes written.
 ///

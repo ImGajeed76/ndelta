@@ -440,14 +440,26 @@ Filter 2: the exception table of x86-64 Windows images; the encoder uses it at e
 when both base and new have one. Filter 3: DEX files, at every level when both are DEX
 files and their ID tables do not all keep their indices (and, below 4096 bytes, only if
 smaller than the delta without it). Filter 4: DEX files inside compressed containers (see
-"Filter 4" below); decoders built without the container layer refuse it.
+"Filter 4" below); decoders built without the container layer refuse it. Filter 6: the
+relocation tables of ELF64 files (below), at every level from 1 when both base and new have
+at least 64 entries in them.
 
-**Delta:** `0x44`, varint filter (1, 2, 3 or 4), for filter 3 the maps (below), then an
+**Delta:** `0x44`, varint filter (1, 2, 3, 4 or 6), for filter 3 the maps (below), then an
 ordinary delta (starting with `0x42`)
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
 delta gives. Both filters leave the headers they read unchanged, so the result locates the
 same ranges as the original.
+
+**Filter 6 (ELF relocations)**: in a file starting `7F 45 4C 46 02 01` (little-endian ELF64),
+the section headers (`e_shoff` u64 at 0x28, `e_shentsize` u16 at 0x3a, at least 0x40,
+`e_shnum` u16 at 0x3c; the table within the file, at or after 0x40) name the tables: sections
+of type 4 (`SHT_RELA`, u32 at +4) with entry size 24 (u64 at +0x38), from `sh_offset` (u64 at
++0x18), at least 0x40, over the whole entries of `sh_size` (u64 at +0x20), ending within the
+file, not overlapping the section header table. Taken by start, a table overlapping an
+earlier one is skipped. In each table, entry by entry, the offset (u64 at +0) and the addend
+(u64 at +16) become their difference from the previous entry's (wrapping; the first entry's
+from 0); the info field stays. Undone by summing.
 
 **Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;

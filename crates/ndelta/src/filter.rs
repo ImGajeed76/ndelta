@@ -26,6 +26,11 @@ pub(crate) const CONTAINER_DEX: u64 = 4;
 /// DEX and Java class files inside compressed containers: maps of several kinds, then a
 /// container delta.
 pub(crate) const CONTAINER_REMAPS: u64 = 5;
+/// The relocation tables of ELF64 files.
+pub(crate) const ELF_RELA: u64 = 6;
+
+/// RELA entries both files need for the relocation filter.
+const RELA_MIN_ENTRIES: usize = 64;
 
 const PAGE_BITS: u32 = 12;
 
@@ -279,6 +284,89 @@ pub(crate) fn pdata(data: &mut [u8], forward: bool) {
     }
 }
 
+/// The file ranges of the RELA tables (section type 4, 24-byte entries) of a little-endian
+/// ELF64 file, whole entries, apart from each other and from the ELF and section headers
+/// (which the filter must leave as they are: the decoder reads them from its output).
+fn rela_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if data.get(..6) != Some(b"\x7fELF\x02\x01") {
+        return ranges;
+    }
+    let (Some(shoff), Some(entsize), Some(count)) =
+        (u64_at(data, 0x28), u16_at(data, 0x3a), u16_at(data, 0x3c))
+    else {
+        return ranges;
+    };
+    let Some(table_end) = shoff.checked_add(entsize * count).filter(|&e| e <= data.len()) else {
+        return ranges;
+    };
+    if entsize < 0x40 || shoff < 0x40 {
+        return ranges;
+    }
+    for k in 0..count {
+        let header = shoff + k * entsize;
+        let (Some(kind), Some(offset), Some(size), Some(entry)) = (
+            u32_at(data, header + 4),
+            u64_at(data, header + 0x18),
+            u64_at(data, header + 0x20),
+            u64_at(data, header + 0x38),
+        ) else {
+            continue;
+        };
+        let Some(end) = offset.checked_add(size / 24 * 24) else {
+            continue;
+        };
+        if kind == 4 && entry == 24 && offset >= 0x40 && end > offset && end <= data.len()
+            && (end <= shoff || offset >= table_end)
+        {
+            ranges.push((offset, end));
+        }
+    }
+    ranges.sort_unstable();
+    let mut last = 0;
+    ranges.retain(|&(start, end)| {
+        let apart = start >= last;
+        if apart {
+            last = end;
+        }
+        apart
+    });
+    ranges
+}
+
+/// Rewrites the RELA tables of an ELF64 file: each entry's offset and addend as the step from
+/// the previous entry's (`forward`), or back. Tables of pointers that only moved then read
+/// the same (Chrome 155 at level 3: −15%).
+pub(crate) fn rela(data: &mut [u8], forward: bool) {
+    for (start, end) in rela_ranges(data) {
+        let (mut last_offset, mut last_addend) = (0u64, 0u64);
+        for at in (start..end).step_by(24) {
+            let word = |data: &[u8], k: usize| {
+                u64::from_le_bytes(*data[at + k..].first_chunk().unwrap_or(&[0; 8]))
+            };
+            let (a, c) = (word(data, 0), word(data, 16));
+            let (offset, addend) = if forward {
+                (a, c)
+            } else {
+                (a.wrapping_add(last_offset), c.wrapping_add(last_addend))
+            };
+            let (a, c) = if forward {
+                (offset.wrapping_sub(last_offset), addend.wrapping_sub(last_addend))
+            } else {
+                (offset, addend)
+            };
+            data[at..at + 8].copy_from_slice(&a.to_le_bytes());
+            data[at + 16..at + 24].copy_from_slice(&c.to_le_bytes());
+            (last_offset, last_addend) = (offset, addend);
+        }
+    }
+}
+
+/// Whether `data` is an ELF64 file with enough relocation entries for the RELA filter.
+fn has_rela(data: &[u8]) -> bool {
+    rela_ranges(data).iter().map(|r| (r.1 - r.0) / 24).sum::<usize>() >= RELA_MIN_ENTRIES
+}
+
 /// The filter that may help `base` and `new` at `level`, if any: the DEX one for DEX files
 /// and the PE one for x86-64 Windows images (at every level: they never lost), the ARM64 one
 /// above the default level.
@@ -287,6 +375,8 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
         Some(DEX)
     } else if pdata_range(base).is_some() && pdata_range(new).is_some() {
         Some(PE_PDATA)
+    } else if crate::tune::get("RELA", 1) == 1 && has_rela(base) && has_rela(new) {
+        Some(ELF_RELA)
     } else if level > crate::DEFAULT_LEVEL
         && crate::approx::is_arm64(base)
         && crate::approx::is_arm64(new)
@@ -297,11 +387,17 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     }
 }
 
+/// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
+pub(crate) const fn in_place(filter: u64) -> bool {
+    matches!(filter, ARM64 | PE_PDATA | ELF_RELA)
+}
+
 /// `data` with filter `filter` applied (`forward`) or undone.
 pub(crate) fn apply(filter: u64, data: &mut [u8], forward: bool) {
     match filter {
         ARM64 => arm64(data, forward),
         PE_PDATA => pdata(data, forward),
+        ELF_RELA => rela(data, forward),
         _ => {}
     }
 }
@@ -316,7 +412,7 @@ pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
 /// The filter of a filtered delta and the inner delta after it.
 pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
     let (filter, used) = crate::read_varint(delta)?;
-    if !(ARM64..=CONTAINER_REMAPS).contains(&filter) {
+    if !(ARM64..=ELF_RELA).contains(&filter) {
         return Err(Error::Corrupt);
     }
     Ok((filter, &delta[used..]))

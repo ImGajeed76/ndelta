@@ -931,3 +931,66 @@ fn level0_stream_decode_writes_pieces_or_falls_back() {
         }
     }
 }
+
+/// A little-endian ELF64 file whose one RELA table holds an entry per `(offset, addend)`.
+fn elf_with_relocations(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
+    let table = 0x100;
+    let mut data = vec![0u8; table];
+    data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    for &(offset, addend) in entries {
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(&8u64.to_le_bytes());
+        data.extend_from_slice(&addend.to_le_bytes());
+    }
+    let size = data.len() - table;
+    data.extend_from_slice(filler);
+    let shoff = data.len();
+    data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    data[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+    let mut header = [0u8; 0x40];
+    data.extend_from_slice(&header);
+    header[4..8].copy_from_slice(&4u32.to_le_bytes());
+    header[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+    header[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+    header[0x38..0x40].copy_from_slice(&24u64.to_le_bytes());
+    data.extend_from_slice(&header);
+    data
+}
+
+#[test]
+fn elf_relocation_tables_are_filtered() {
+    let mut rng = Rng(0x05ee_de1f);
+    let addends: Vec<u64> = (0..3000).map(|_| 0x40_0000 + rng.next() % 0x10_0000).collect();
+    let filler: Vec<u8> = (0..20_000).map(|_| rng.next().to_le_bytes()[0]).collect();
+    let base_entries: Vec<(u64, u64)> =
+        addends.iter().enumerate().map(|(k, &a)| (0x20_0000 + 8 * k as u64, a)).collect();
+    // The table moved, one entry came in, and the code its pointers point to moved.
+    let mut new_entries: Vec<(u64, u64)> = base_entries
+        .iter()
+        .map(|&(offset, addend)| (offset + 0x1040, addend + 0x230))
+        .collect();
+    new_entries.insert(1500, (new_entries[1499].0 + 4, 0x41_2345));
+    for e in &mut new_entries[1501..] {
+        e.0 += 8;
+    }
+    let base = elf_with_relocations(&base_entries, &filler);
+    let new = elf_with_relocations(&new_entries, &filler);
+    let delta = ndelta::encode(&base, &new);
+    assert_eq!(delta[0], 0x44);
+    assert!(delta.len() < 2000, "{}", delta.len());
+    assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
+    let mut out = Vec::new();
+    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+    assert_eq!(out, new);
+    let mut owned = base.clone();
+    out.clear();
+    ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+    assert_eq!(out, new);
+    assert_eq!(owned, base);
+    // Truncated tables and headers pointing past the end are left as they are.
+    let mut cut = new.clone();
+    cut.truncate(new.len() - 10);
+    check(&base, &cut);
+    check(&cut, &new);
+}

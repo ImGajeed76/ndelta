@@ -99,9 +99,9 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ("decode", [base, delta]) => {
-            let base = read(base)?;
+            let mut base = read(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
-            ndelta::decode_stream(&base, io::BufReader::new(file), output(out)?)
+            ndelta::decode_stream_mut(&mut base, io::BufReader::new(file), output(out)?)
                 .map_err(|e| e.to_string())?;
             Ok(())
         }

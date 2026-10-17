@@ -25,7 +25,7 @@ pub use approx::stats as approx_stats;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
-pub use stream::{decode_stream, encode_stream};
+pub use stream::{decode_stream, decode_stream_mut, encode_stream};
 mod lit_prior;
 mod model;
 mod raw;
@@ -411,6 +411,8 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
             Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
+            // The relocation filter lost only where the container layer found streams.
+            None if choice == Some(filter::ELF_RELA) => Vec::new(),
             expanded => {
                 let body = encode_at_least_as_small(base, new, options.tuned());
                 let mut delta = Vec::with_capacity(1 + body.len());

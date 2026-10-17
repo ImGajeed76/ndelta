@@ -167,6 +167,41 @@ fn zip_dex_base() -> &'static [u8] {
     })
 }
 
+/// A little-endian ELF64 file with a RELA table of 128 entries, for the relocation filter.
+fn rela_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut d = vec![0u8; 0x100];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        for k in 0..128u64 {
+            d.extend([0x4000 + 8 * k, 8, 0x1000 + (k * 0x9e37 & 0xfff)].iter().flat_map(|v| v.to_le_bytes()));
+        }
+        let shoff = d.len() as u64;
+        d[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        d[0x3a] = 0x40;
+        d[0x3c] = 2;
+        let mut header = [0u8; 0x80];
+        header[0x44] = 4;
+        header[0x58..0x60].copy_from_slice(&0x100u64.to_le_bytes());
+        header[0x60..0x68].copy_from_slice(&(128u64 * 24).to_le_bytes());
+        header[0x78] = 24;
+        d.extend_from_slice(&header);
+        d
+    })
+}
+
+/// Decoding against a base the decoder may change must agree with decoding against a copy,
+/// and leave the base as it was.
+fn check_in_place(base: &[u8], data: &[u8]) {
+    if let Ok(whole) = ndelta::decode_with_limit(base, data, 1 << 24) {
+        let mut owned = base.to_vec();
+        let mut out = Vec::new();
+        ndelta::decode_stream_mut(&mut owned, data, &mut out).unwrap();
+        assert!(out == whole, "decode_stream_mut differs");
+        assert!(owned == base, "decode_stream_mut changed the base");
+    }
+}
+
 // Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
 // that the container layer catches inside preflate are not ours: they turn into errors, so
 // the hook stays quiet and only panics that escape fail the run.
@@ -189,8 +224,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(arm64_exec_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(pe_base(), data, 1 << 24);
+    check_in_place(arm64_exec_base(), data);
+    check_in_place(pe_base(), data);
+    check_in_place(rela_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
 });
