@@ -2564,6 +2564,9 @@ pub(crate) struct Shared<'a> {
     /// unknown).
     prefix: usize,
     suffix: usize,
+    /// Whether the base holds x86-64 code: there approximate runs cost more than parsing,
+    /// as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries −0.35%).
+    x86: bool,
 }
 
 impl<'a> Shared<'a> {
@@ -2674,6 +2677,7 @@ impl<'a> Shared<'a> {
             abandon: None,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
+            x86: !crate::filter::x86_code_ranges(base).is_empty(),
         }
     }
 
@@ -2918,6 +2922,7 @@ impl<'a> Shared<'a> {
             && !cfg.fast
             && !cfg.greedy
             && !cfg.scan
+            && !self.x86
             && !self.looks_textual(new)
             && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED
         {
