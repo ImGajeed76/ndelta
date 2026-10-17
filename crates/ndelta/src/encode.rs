@@ -654,6 +654,10 @@ pub(crate) struct Config {
     /// encode) on more threads, larger ones are smaller. Level 3 at 20 rather than 21: data
     /// tuning (48 pairs) decode 1.18× faster, encode 2.3×, 2.5% larger; level 5 keeps 21.
     text_segment_log: u32,
+    /// Text is parsed and coded as one stream on one thread, not in windows on all threads:
+    /// windows parsed apart cannot copy from each other, which new text needs (a 6 MB CSV of
+    /// recomputed numbers: 289,618 bytes in windows, 254,306 as one stream; brotli -D 261,424).
+    text_one_stream: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -865,6 +869,7 @@ impl Config {
                 race: false,
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
+                text_one_stream: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -933,6 +938,7 @@ impl Config {
                 race: false,
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
+                text_one_stream: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -951,6 +957,7 @@ impl Config {
                 mixed_literals: true,
                 predicted_flags: true,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
+                text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
                 ..Self::level(4)
             },
             _ => Self {
@@ -2844,6 +2851,11 @@ impl<'a> Shared<'a> {
             missed += usize::from(!found);
         }
         missed * 100 / tried
+    }
+
+    /// Whether text is parsed as one stream (see `Config::text_one_stream`).
+    pub(crate) const fn text_one_stream(&self) -> bool {
+        self.cfg.text_one_stream
     }
 
     /// The smallest segment size of binary data, from the usual `1 << log`.
