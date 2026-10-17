@@ -1319,7 +1319,7 @@ pub(crate) fn arm_shift_word(base: &[u8], q: usize, target: u32, shift: u32) -> 
 /// Which byte (1–4) of a 32-bit reference field in the x86-64 code ranges `code` of `base`
 /// position `q` is, or 0.
 #[inline]
-fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usize {
+pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usize {
     let Some(&(start, _)) = code.iter().find(|r| (r.0..r.1).contains(&q)) else {
         return 0;
     };

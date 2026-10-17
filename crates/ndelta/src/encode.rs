@@ -660,6 +660,9 @@ pub(crate) struct Config {
     /// that matches in most places, at least this long, as one approximate copy instead of
     /// parsing it (0: never).
     approximate_runs: usize,
+    /// In x86-64 code, the shortest run along a diagonal whose differing bytes all lie in
+    /// reference fields that the optimal parse takes as one approximate copy (0: never).
+    field_runs: usize,
     /// Set on a parse that took approximate copies: it can only be coded as such.
     approx_parse: bool,
     /// Set on a scan parse that followed a diagonal approximately (`follow`): only the fast
@@ -845,6 +848,7 @@ impl Config {
                 race: true,
                 small_binary_segments: false,
                 approximate_runs: 0,
+                field_runs: 0,
                 approx_parse: false,
                 approx_copies: false,
                 text_touch: false,
@@ -873,6 +877,7 @@ impl Config {
                 approx_search: false,
                 small_binary_segments: true,
                 approximate_runs: APPROXIMATE_RUN,
+                field_runs: FIELD_RUN,
                 text_touch: true,
                 good: GOOD,
                 ..Self::level(4)
@@ -910,6 +915,7 @@ impl Config {
                 race: false,
                 small_binary_segments: false,
                 approximate_runs: 0,
+                field_runs: 0,
                 approx_parse: false,
                 approx_copies: false,
                 text_touch: false,
@@ -971,6 +977,7 @@ impl Config {
         c.race = t("RACE", usize::from(c.race)) == 1;
         c.small_binary_segments = t("SMALLSEG", usize::from(c.small_binary_segments)) == 1;
         c.approximate_runs = t("APARSE", c.approximate_runs);
+        c.field_runs = t("FRUN", c.field_runs);
         c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
         c.good = t("GOOD", c.good);
         c
@@ -1021,6 +1028,11 @@ const OPTIMAL_ABANDON_LITERALS: usize = 128;
 /// fresh3 binaries (2 threads): +0.3% for 1.29x; fb -0.1%, hb -0.8%, bis/r -0.5%, bin
 /// unchanged (too little changed for the gate).
 const APPROXIMATE_RUN: usize = 48;
+
+/// [`Config::field_runs`] at the default level: Arch tuning binaries (48 pairs) −0.23% and 25%
+/// faster to encode, Electron −1.5%, gh −1.8%, Chrome +0.45% (twice as fast); at L5 mixed
+/// (Electron +2.1%), so not there.
+const FIELD_RUN: usize = 32;
 const APPROXIMATE_RUN_SHARE: usize = 80;
 const APPROXIMATE_RUN_EXACT: usize = 32;
 
@@ -1226,6 +1238,10 @@ struct Parser<'a> {
     followed: bool,
     /// Diagonal and position before which no approximate run starts on it.
     approx_checked: (usize, usize),
+    /// x86-64 code ranges of the base and the shortest run along a diagonal whose differing
+    /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
+    code: &'a [(usize, usize)],
+    field_min: usize,
     /// Copies this long end the block `GOOD_AHEAD` nodes after the first is found (0: only
     /// `nice` ones end it, at once).
     good: usize,
@@ -1596,8 +1612,9 @@ impl Parser<'_> {
                 self.relax_literal(j, i);
                 furthest = furthest.max(j + 1);
                 self.touch_near(j, i);
-                if self.approx_min > 0
-                    && let Some(len) = self.approx_run(j, i)
+                if let Some(len) = self
+                    .field_run(j, i)
+                    .or_else(|| if self.approx_min > 0 { self.approx_run(j, i) } else { None })
                 {
                     self.cands = cands;
                     self.runs = runs;
@@ -1769,6 +1786,41 @@ impl Parser<'_> {
             return None;
         }
         Some(best_len)
+    }
+
+    /// In x86-64 code, the length of the run along the diagonal of node `j`'s state from `i`
+    /// in which every differing byte lies in a reference field of the base, if it is at least
+    /// `field_min` long and not exact: moved code whose references changed, one approximate
+    /// copy whose fields the approximate coding mostly predicts.
+    fn field_run(&mut self, j: usize, i: usize) -> Option<usize> {
+        if self.field_min == 0 {
+            return None;
+        }
+        let st = &self.states[j];
+        if (st.kind() == 0 || st.kind() == 5) && st.run() == 0 {
+            return None;
+        }
+        let q = st.diagonal_start();
+        let diagonal = q.wrapping_sub(i);
+        if self.approx_checked.0 == diagonal && i < self.approx_checked.1 {
+            return None;
+        }
+        let (new, base) = (self.new.get(i..)?, self.base.get(q..)?);
+        let limit = new.len().min(base.len());
+        let (mut k, mut changed) = (0, 0);
+        while k < limit {
+            k += match_len(&new[k..limit], &base[k..limit]);
+            if k == limit || crate::approx::field_class(self.base, self.code, q + k) == 0 {
+                break;
+            }
+            changed += 1;
+            k += 1;
+        }
+        if k < self.field_min || changed == 0 {
+            self.approx_checked = (diagonal, i + k.max(1));
+            return None;
+        }
+        Some(k)
     }
 
     /// Notes one literal in the operation record, merging runs.
@@ -2564,9 +2616,10 @@ pub(crate) struct Shared<'a> {
     /// unknown).
     prefix: usize,
     suffix: usize,
-    /// Whether the base holds x86-64 code: there approximate runs cost more than parsing,
-    /// as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries −0.35%).
-    x86: bool,
+    /// The file ranges of the base's x86-64 code: there approximate runs cost more than
+    /// parsing, as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries
+    /// −0.35%).
+    x86: Vec<(usize, usize)>,
 }
 
 impl<'a> Shared<'a> {
@@ -2677,7 +2730,7 @@ impl<'a> Shared<'a> {
             abandon: None,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
-            x86: !crate::filter::x86_code_ranges(base).is_empty(),
+            x86: crate::filter::x86_code_ranges(base),
         }
     }
 
@@ -2828,6 +2881,8 @@ impl<'a> Shared<'a> {
             inexact: false,
             followed: false,
             approx_checked: (usize::MAX, 0),
+            code: &self.x86,
+            field_min: if self.x86.is_empty() { 0 } else { cfg.field_runs },
             good: if self.new_len <= GOOD_MAX_LEN && self.looks_textual(new) {
                 cfg.good
             } else {
@@ -2922,7 +2977,7 @@ impl<'a> Shared<'a> {
             && !cfg.fast
             && !cfg.greedy
             && !cfg.scan
-            && !self.x86
+            && self.x86.is_empty()
             && !self.looks_textual(new)
             && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED
         {
