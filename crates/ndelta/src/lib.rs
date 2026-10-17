@@ -191,6 +191,9 @@ pub(crate) fn threads_available() -> usize {
 
 /// Runs `work` for every index below `count` on up to `threads` threads, in any order.
 fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if threads.min(count) <= 1 {
+        return (0..count).map(work).collect();
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads.min(count))

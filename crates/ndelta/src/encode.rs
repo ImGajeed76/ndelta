@@ -3180,6 +3180,11 @@ impl<'a> Shared<'a> {
         if !models.mixed {
             return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
         }
+        // A parse priced with the mixed model codes smaller with it (L5: same sizes, 3–5% less
+        // encode time without the race).
+        if self.parses_mixed(cfg, new) {
+            return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
+        }
         let unmixed = InlineModels {
             mixed: false,
             ..models
