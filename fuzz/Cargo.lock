@@ -221,6 +221,7 @@ name = "ndelta"
 version = "0.1.0"
 dependencies = [
  "divsufsort",
+ "libc",
  "liblzma",
  "memchr",
  "miniz_oxide",
