@@ -617,7 +617,9 @@ fn code(
         } else {
             coded = segmented;
         }
-    } else if threads > 1 && new.len() >= 2 * segment {
+    } else if (threads > 1 || shared.small_binary_segments()) && new.len() >= 2 * segment {
+        // Binary data at the levels with small segments is coded alike on any number of
+        // threads: one stream lost to segments on gh by 33%.
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
         write_varint(&mut coded, u64::from(segment_log));
         let count = new.len().div_ceil(segment);
@@ -625,18 +627,22 @@ fn code(
         let cursors: Vec<usize> = (0..count)
             .map(|k| shared.cursor_for(window(k), k * segment))
             .collect();
-        let (parts, shift, cursors) = shared.encode_segments(new, segment, &cursors, threads);
+        let (parts, shift) = shared.encode_segments(new, segment, &cursors, threads);
         if shift > 0 {
             coded.clear();
             coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
             write_varint(&mut coded, u64::from(segment_log + shift));
         }
-        for ((body, layout), cursor) in parts.iter().zip(&cursors) {
+        for (body, layout, cursor, units) in &parts {
             write_varint(&mut coded, *cursor as u64);
-            write_varint(
-                &mut coded,
-                ((body.len() as u64) << 2) | layout_code(*layout),
-            );
+            if *units == 1 {
+                write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
+            } else {
+                // A group of segments coded as one: its size in segments and its layout.
+                write_varint(&mut coded, ((body.len() as u64) << 2) | LAYOUT_SEGMENTED);
+                write_varint(&mut coded, *units as u64);
+                write_varint(&mut coded, layout_code(*layout));
+            }
             coded.extend_from_slice(body);
         }
     } else {
@@ -713,27 +719,47 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     let segment = 1usize << log;
     let count = new_len.div_ceil(segment);
     let mut parts = Vec::with_capacity(count.min(data.len()));
-    for _ in 0..count {
+    let mut covered = 0;
+    while covered < count {
         let cursor = usize::try_from(next(&mut pos)?)
             .ok()
             .filter(|&c| c <= base.len())
             .ok_or(Error::Corrupt)?;
         let word = next(&mut pos)?;
+        let (units, layout) = if word & 3 == LAYOUT_SEGMENTED {
+            let units = usize::try_from(next(&mut pos)?)
+                .ok()
+                .filter(|&u| u >= 2 && u <= count - covered)
+                .ok_or(Error::Corrupt)?;
+            let layout = next(&mut pos)?;
+            if layout > LAYOUT_FAST || layout == LAYOUT_SEGMENTED {
+                return Err(Error::Corrupt);
+            }
+            (units, layout)
+        } else {
+            (1, word & 3)
+        };
         let len = usize::try_from(word >> 2).map_err(|_| Error::Corrupt)?;
         let body = data
             .get(pos..pos.saturating_add(len))
             .ok_or(Error::Truncated)?;
         pos += len;
-        parts.push((cursor, word & 3, body));
+        parts.push((cursor, layout, body, units));
+        covered += units;
     }
     // Each segment is copied into place by the thread that decoded it: copying them all
     // afterwards, on one thread, took as long as decoding on several. A zeroed allocation this
     // large comes from fresh pages, so zeroing it costs about nothing.
     let mut out = vec![0u8; new_len];
-    let places: Vec<std::sync::Mutex<&mut [u8]>> =
-        out.chunks_mut(segment).map(std::sync::Mutex::new).collect();
-    let done = parallel(count, threads_available(), |k| {
-        let (cursor, layout, body) = parts[k];
+    let mut places = Vec::with_capacity(parts.len());
+    let mut rest = out.as_mut_slice();
+    for &(_, _, _, units) in &parts {
+        let (place, after) = rest.split_at_mut((units * segment).min(rest.len()));
+        places.push(std::sync::Mutex::new(place));
+        rest = after;
+    }
+    let done = parallel(parts.len(), threads_available(), |k| {
+        let (cursor, layout, body, _) = parts[k];
         let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
         let part = decode_segment(base, body, layout, place.len(), cursor)?;
         if part.len() != place.len() {
@@ -853,5 +879,66 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             Ok(out)
         }
         _ => unreachable!("every two-bit mode with the low bit set is handled"),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first
+    /// `joined` segments coded as one entry, the others alone.
+    fn grouped(base: &[u8], new: &[u8], log: u32, joined: usize) -> Vec<u8> {
+        let cfg = Options::level(3).config();
+        let shared = encode::Shared::build(base, Some(new), None, new.len(), cfg, 1);
+        let segment = 1 << log;
+        let mut out = vec![VERSION_BYTE];
+        coded_header(&mut out, base, new, LAYOUT_SEGMENTED);
+        write_varint(&mut out, u64::from(log));
+        let entry = |out: &mut Vec<u8>, start: usize, end: usize| {
+            let (body, layout) = shared.encode_segment(&new[start..end], start, 0);
+            write_varint(out, 0);
+            if end - start > segment {
+                write_varint(out, ((body.len() as u64) << 2) | LAYOUT_SEGMENTED);
+                write_varint(out, (end - start).div_ceil(segment) as u64);
+                write_varint(out, layout_code(layout));
+            } else {
+                write_varint(out, ((body.len() as u64) << 2) | layout_code(layout));
+            }
+            out.extend_from_slice(&body);
+        };
+        let mut start = (joined * segment).min(new.len());
+        entry(&mut out, 0, start);
+        while start < new.len() {
+            let end = (start + segment).min(new.len());
+            entry(&mut out, start, end);
+            start = end;
+        }
+        out
+    }
+
+    #[test]
+    fn joined_segment_entries_decode() {
+        let base: Vec<u8> = (0..300_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+            .collect();
+        let mut new = base.clone();
+        for i in (0..new.len()).step_by(997) {
+            new[i] ^= 0x5a;
+        }
+        for joined in [2, 3, 5] {
+            let delta = grouped(&base, &new, 16, joined);
+            assert_eq!(decode(&base, &delta).unwrap(), new, "{joined}");
+            let mut out = Vec::new();
+            decode_stream(&base, &delta[..], &mut out).unwrap();
+            assert_eq!(out, new, "{joined}");
+        }
+        // A group claiming more segments than the new data has is corrupt.
+        let mut bad = grouped(&base, &new, 16, 2);
+        let short = grouped(&base, &new[..100_000], 16, 2);
+        bad.truncate(short.len());
+        assert!(decode(&base, &short).is_ok());
+        assert!(decode(&base, &bad).is_err());
     }
 }

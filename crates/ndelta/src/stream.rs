@@ -169,7 +169,20 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
             let cursor = usize::try_from(read_varint_io(&mut delta)?)
                 .map_err(|_| invalid(Error::Corrupt))?;
             let word = read_varint_io(&mut delta)?;
-            if word >> 2 > max_body {
+            let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
+                let units = usize::try_from(read_varint_io(&mut delta)?)
+                    .ok()
+                    .filter(|&u| u >= 2 && u <= (new_len - at).div_ceil(segment))
+                    .ok_or_else(|| invalid(Error::Corrupt))?;
+                let layout = read_varint_io(&mut delta)?;
+                if layout > crate::LAYOUT_FAST || layout == crate::LAYOUT_SEGMENTED {
+                    return Err(invalid(Error::Corrupt));
+                }
+                (units, layout)
+            } else {
+                (1, word & 3)
+            };
+            if word >> 2 > max_body * units as u64 {
                 return Err(invalid(Error::Corrupt));
             }
             let body = read_window(
@@ -179,8 +192,8 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
             if body.len() as u64 != word >> 2 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            let len = segment.min(new_len - at);
-            batch.push((cursor, word & 3, body, len));
+            let len = (units * segment).min(new_len - at);
+            batch.push((cursor, layout, body, len));
             at += len;
         }
         let decoded = parallel(batch.len(), threads, |k| {

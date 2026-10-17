@@ -719,6 +719,13 @@ const HEAVY_CHANGE_UNMATCHED: usize = 40;
 const JOIN_SEGMENTS_BELOW: usize = 1024;
 const JOIN_SEGMENTS_TARGET: usize = 4096;
 
+/// Large binary deltas also code groups of segments, about `JOIN_GROUPS` of them, as one
+/// stream each, kept where smaller: each segment's models start afresh, which costs most in
+/// large binaries changed throughout.
+const JOIN_GROUPS: usize = 16;
+/// Bytes a joined group's entry is assumed to take beyond a segment's.
+const JOINED_ENTRY: usize = 4;
+
 /// Binary segments that look random and where at least this percentage of samples is
 /// unmatched get the fastest level's scan: no tuning-set segment comes close.
 const UNMATCHED_GREEDY: usize = 99;
@@ -3075,7 +3082,8 @@ impl<'a> Shared<'a> {
             (ops, cfg, std::sync::Mutex::new(inline))
         });
         if self.abandoned() {
-            return (vec![(Vec::new(), Layout::Fast); count], 0, cursors.to_vec());
+            let empty = cursors.iter().map(|&c| (Vec::new(), Layout::Fast, c, 1)).collect();
+            return (empty, 0);
         }
         let segments = crate::parallel(count, threads, |k| {
             let (ops, cfg, inline) = &parsed[k];
@@ -3086,15 +3094,25 @@ impl<'a> Shared<'a> {
             self.code_ops(window(k, 1), ops, cursors[k], *cfg, inline, true)
         });
         let total: usize = segments.iter().map(|s| s.0.len()).sum();
-        if total >= JOIN_SEGMENTS_BELOW * count || count < 2 {
-            return (segments, 0, cursors.to_vec());
+        let small = total < JOIN_SEGMENTS_BELOW * count;
+        let big = (count / crate::tune::get("JOINGROUPS", JOIN_GROUPS)).max(1).ilog2();
+        let alone = |segments: Vec<(Vec<u8>, Layout)>| -> Vec<Part> {
+            segments
+                .into_iter()
+                .zip(cursors)
+                .map(|((body, layout), &cursor)| (body, layout, cursor, 1))
+                .collect()
+        };
+        if count < 2 || (!small && big == 0) {
+            return (alone(segments), 0);
         }
-        let per = (total / count).max(1);
-        let shift = JOIN_SEGMENTS_TARGET
-            .div_ceil(per)
-            .next_power_of_two()
-            .ilog2()
-            .min(count.next_power_of_two().ilog2());
+        let shift = if small {
+            let per = (total / count).max(1);
+            JOIN_SEGMENTS_TARGET.div_ceil(per).next_power_of_two().ilog2().max(big)
+        } else {
+            big
+        }
+        .min(count.next_power_of_two().ilog2());
         let g = 1usize << shift;
         let groups = count.div_ceil(g);
         let joined = crate::parallel(groups, threads, |k| {
@@ -3110,13 +3128,39 @@ impl<'a> Shared<'a> {
             let ops = canonical_ops(&absolute, cursor);
             self.code_ops(window(k, g), &ops, cursor, cfg, None, true)
         });
-        let joined_total: usize = joined.iter().map(|s| s.0.len()).sum();
-        if joined_total < total {
-            let starts = (0..groups).map(|k| cursors[k * g]).collect();
-            (joined, shift, starts)
-        } else {
-            (segments, 0, cursors.to_vec())
+        if small {
+            // Small deltas: all segments joined alike, the table's segment size larger.
+            let joined_total: usize = joined.iter().map(|s| s.0.len()).sum();
+            return if joined_total < total {
+                let parts = joined
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, (body, layout))| (body, layout, cursors[k * g], 1))
+                    .collect();
+                (parts, shift)
+            } else {
+                (alone(segments), 0)
+            };
         }
+        // Large deltas: each group of segments coded as one stream where that is smaller.
+        let mut parts = Vec::with_capacity(count);
+        let mut segments = segments.into_iter();
+        for (k, (body, layout)) in joined.into_iter().enumerate() {
+            let range = k * g..((k + 1) * g).min(count);
+            let alone: Vec<_> = segments.by_ref().take(range.len()).collect();
+            let apart: usize = alone.iter().map(|s| s.0.len() + JOINED_ENTRY).sum();
+            if range.len() > 1 && body.len() + JOINED_ENTRY < apart {
+                parts.push((body, layout, cursors[range.start], range.len()));
+            } else {
+                parts.extend(
+                    alone
+                        .into_iter()
+                        .zip(&cursors[range])
+                        .map(|((body, layout), &cursor)| (body, layout, cursor, 1)),
+                );
+            }
+        }
+        (parts, 0)
     }
 
     /// The smallest coding of `ops` for `new`; `inline` is their inline coding if already made
@@ -3298,9 +3342,12 @@ pub(crate) struct Windows {
     pub(crate) segments: Vec<(Vec<u8>, Layout)>,
 }
 
-/// Codings of segments, the shift by which they are larger than asked, and the cursor each
-/// starts from.
-pub(crate) type Segments = (Vec<(Vec<u8>, Layout)>, u32, Vec<usize>);
+/// The coding of one or more consecutive segments: body, layout, the cursor it starts from
+/// and how many segments it covers.
+pub(crate) type Part = (Vec<u8>, Layout, usize, usize);
+
+/// Codings of segments and the shift by which the segments are larger than asked.
+pub(crate) type Segments = (Vec<Part>, u32);
 
 /// `ops` with every base source as an absolute `Src::Base` offset.
 fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
