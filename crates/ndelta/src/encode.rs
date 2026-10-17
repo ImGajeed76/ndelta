@@ -718,6 +718,9 @@ const UNMATCHED_LEN: usize = 8;
 /// chain into approximate ones).
 const HEAVY_CHANGE_UNMATCHED: usize = 40;
 
+/// Text segments from this size on may mix literals ([`Shared::inline_models`]).
+const MIXED_TEXT_MIN: usize = 1 << 20;
+
 /// Segments of binary data coded in fewer than this many bytes on average are joined into
 /// groups coded in about `JOIN_SEGMENTS_TARGET` bytes each: each segment pays for its own
 /// models and tables. Sparse changes (one byte in every 4 KB of 50 MB at level 3, 8 threads):
@@ -2786,6 +2789,7 @@ impl<'a> Shared<'a> {
     /// literals cost more in the approximate copies chained from the parse than they save.
     fn parses_mixed(&self, cfg: Config, new: &[u8]) -> bool {
         cfg.mixes_literals()
+            && self.inline_models(cfg, new).mixed
             && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)
     }
 
@@ -2805,11 +2809,14 @@ impl<'a> Shared<'a> {
     fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
         let textual = self.looks_textual(new);
         let binary = !cfg.greedy && !textual;
-        // Text gains from them only where much of it is new; elsewhere they cost decoding
-        // (held-out documents and data: 1:many at 10 Mbit/s lost, 1.04 and 1.03).
+        // Text gains from them only in large segments much of which is new; elsewhere they
+        // cost decoding (held-out documents and data: 1:many at 10 Mbit/s lost, 1.04 and 1.03;
+        // a 49 KB document 1.4 → 2.4 ms for 14 bytes, its order-2 tables allocated).
         let mixed = !cfg.greedy
             && cfg.mixed_literals
-            && (binary || self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED);
+            && (binary
+                || (new.len() >= MIXED_TEXT_MIN
+                    && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED));
         InlineModels {
             mixed,
             order2: mixed && textual,
