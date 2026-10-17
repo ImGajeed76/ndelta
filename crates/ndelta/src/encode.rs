@@ -650,6 +650,10 @@ pub(crate) struct Config {
     /// each segment also picks its own coding of approximate copies (fresh3 binaries at level
     /// 3, 2 threads: -4.3% size, 1.16x faster).
     small_binary_segments: bool,
+    /// Text segments cover at least `1 << text_segment_log` bytes: smaller ones decode (and
+    /// encode) on more threads, larger ones are smaller. Level 3 at 20 rather than 21: data
+    /// tuning (48 pairs) decode 1.18× faster, encode 2.3×, 2.5% larger; level 5 keeps 21.
+    text_segment_log: u32,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -857,6 +861,7 @@ impl Config {
                 follow: FOLLOW,
                 race: false,
                 small_binary_segments: false,
+                text_segment_log: TEXT_SEGMENT_LOG,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -924,6 +929,7 @@ impl Config {
                 follow: 0,
                 race: false,
                 small_binary_segments: false,
+                text_segment_log: TEXT_SEGMENT_LOG,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -941,6 +947,7 @@ impl Config {
                 index_shrink: 0,
                 mixed_literals: true,
                 predicted_flags: true,
+                text_segment_log: TEXT_SEGMENT_LOG + 1,
                 ..Self::level(4)
             },
             _ => Self {
@@ -1043,6 +1050,9 @@ const APPROXIMATE_RUN: usize = 48;
 /// faster to encode, Electron −1.5%, gh −1.8%, Chrome +0.45% (twice as fast); at L5 mixed
 /// (Electron +2.1%), so not there.
 const FIELD_RUN: usize = 32;
+
+/// [`Config::text_segment_log`] below level 5.
+const TEXT_SEGMENT_LOG: u32 = 20;
 const APPROXIMATE_RUN_SHARE: usize = 80;
 const APPROXIMATE_RUN_EXACT: usize = 32;
 
@@ -2823,6 +2833,11 @@ impl<'a> Shared<'a> {
     /// The smallest segment size of binary data, from the usual `1 << log`.
     pub(crate) const fn min_binary_segment_log(&self, log: u32) -> u32 {
         self.cfg.min_binary_segment_log(log)
+    }
+
+    /// The smallest text segment (see `Config::text_segment_log`).
+    pub(crate) const fn text_segment_log(&self) -> u32 {
+        self.cfg.text_segment_log
     }
 
     /// Whether binary data takes the smallest segments (see `Config::small_binary_segments`).

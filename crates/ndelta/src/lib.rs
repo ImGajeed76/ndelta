@@ -570,10 +570,10 @@ fn code(
     (prefix, suffix): (usize, usize),
 ) -> Vec<u8> {
     let inserted = new.len() - prefix - suffix;
-    // About two segments per thread, each at least `1 << MIN_SEGMENT_LOG` bytes.
+    // About two segments per thread, each at least the level's smallest segment.
     let textual = shared.looks_textual(new);
     let min_log = if textual {
-        MIN_SEGMENT_LOG
+        shared.text_segment_log()
     } else {
         shared.min_binary_segment_log(MIN_BINARY_SEGMENT_LOG)
     };
