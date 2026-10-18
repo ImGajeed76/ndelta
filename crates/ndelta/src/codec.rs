@@ -599,6 +599,17 @@ impl Model {
         st.push_literal();
     }
 
+    /// A literal without the flag that says it is one.
+    #[cfg(feature = "research")]
+    pub(crate) fn encode_split_literal(&mut self, enc: &mut Encoder, (ctx, slot): (u16, u8), byte: u8, matched: Option<u8>) {
+        let key = literal_key(ctx, slot);
+        if self.lit.mixes() {
+            self.lit.encode_mixed(enc, key, (before_byte(ctx), earlier_byte(ctx)), byte, matched);
+        } else {
+            self.lit.encode(enc, key, byte, matched);
+        }
+    }
+
     /// The x86 field slot of position `i` of `data` for literal contexts: only binary
     /// contexts use one.
     #[inline]

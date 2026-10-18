@@ -3167,6 +3167,11 @@ impl<'a> Shared<'a> {
         // The greedy parser does not code as it goes.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
         let inline = (!cfg.greedy && !cfg.approx_parse).then(|| parser.enc.finish(header));
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDSPLIT").is_some() && !cfg.approx_parse {
+            let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
+            eprintln!("split: inline {} ops {a} literals {b} = {}", inline.as_ref().map_or(0, Vec::len), a + b);
+        }
         (ops, cfg, inline)
     }
 
@@ -4497,6 +4502,51 @@ fn write_inline(
         i += len;
     }
     Some(enc.finish(start))
+}
+
+/// Sizes of `ops` coded as two streams: literal runs and copies, and the literals with the
+/// inline models.
+#[cfg(feature = "research")]
+fn split_sizes(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    models: InlineModels,
+) -> (usize, usize) {
+    let (mut ops_model, mut lit_model) = (Model::new(), Model::new());
+    ops_model.set_up(models);
+    lit_model.set_up(models);
+    lit_model.seed_literals(base);
+    let (mut a, mut b) = (Encoder::new(Vec::new()), Encoder::new(Vec::new()));
+    let mut st = State::at(cursor);
+    let (mut i, mut run) = (0, 0);
+    for &(src, len) in ops {
+        match src {
+            None => run += len,
+            Some(src) => {
+                let mut ost = st;
+                ops_model.encode_literal_run(&mut a, &mut ost, run);
+                for p in i - run..i {
+                    let matched = st.match_byte(base, &new[..p]);
+                    let ctx = (crate::codec::lit_pair(new, p), lit_model.literal_slot(new, p));
+                    lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
+                    st.push_literal();
+                }
+                run = 0;
+                ops_model.encode_copy_body(&mut a, &mut st, src, len);
+            }
+        }
+        i += len;
+    }
+    ops_model.encode_literal_run(&mut a, &mut { st }, run);
+    for p in i - run..i {
+        let matched = st.match_byte(base, &new[..p]);
+        let ctx = (crate::codec::lit_pair(new, p), lit_model.literal_slot(new, p));
+        lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
+        st.push_literal();
+    }
+    (a.finish(0).len(), b.finish(0).len())
 }
 
 /// Literal deltas smaller than this always stay inline; their decode speed does not matter.
