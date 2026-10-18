@@ -16,6 +16,7 @@ mod jclass;
 mod container;
 mod encode;
 mod fast;
+mod fast2;
 mod fast_approx;
 mod fast_tables;
 mod filter;

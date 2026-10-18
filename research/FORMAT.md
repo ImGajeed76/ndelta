@@ -272,6 +272,29 @@ Run, length and distance values use zstd-style codes: exact below 16, then two c
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape
 followed by its raw value.
 
+### Second form (table set 3, twice)
+
+For large deltas of structured text (encoders use it where smaller, from 2048 operations).
+After table set value 3 a second 3 (instead of a real table set) marks it. All tables are
+fitted to the delta; per group (runs, sources, lengths, literals) a flag and, if set, the
+group's shared table, then per context a flag and, if set, the context's own table (which
+replaces the shared one there). Tables are described as in the approximate variant's field
+tables (gamma codes: entry count, then per symbol its gap plus one and, but for the last,
+its frequency; the last takes what the others leave). There are no escapes.
+
+Contexts: literal runs `kind * 5 + class` of the byte before the run (digit; letter; one of
+`, ; TAB |`; newline; other; 0 at the start), 30; sources as in the first form (7); lengths
+the copy's kind, but 6 for a target copy at the previous target distance (7); literals the
+byte before (256), except the first literal after a copy: `256 +` the byte after the copy's
+source (in the output for a target copy, in the base for the others, where it exists).
+
+Run and length values: exact below 64, then eight codes per power of two (`64 + 8·(b − 6) +`
+the three bits after the leading one; `b − 3` raw bits). Source codes 0–6 as in the first
+form; 7–9 the first to third older target distance (valid when not 0); 10–41 near target
+distances, `10 + (2r + below)·4 + gap − 1` for recent distance `r` (0 the previous target
+distance, 1–3 the older ones; not 0), `gap` 1–4 below or above it; then base forward, base
+backward and target distance codes as in the first form (its codes, exact below 16).
+
 ### Approximate copies in the fast layout (table set 3)
 
 Machine code at the fastest level. The table set value 3 marks this variant; the real table

@@ -24,7 +24,7 @@ pub(crate) const OLDER_TARGETS: usize = 3;
 pub(crate) const NEAR_TARGET: usize = 16;
 /// Only target distances this far back have near ones: shorter ones cost as little coded
 /// in full (iptv logos CSV +0.7% with all).
-const NEAR_MIN_DIST: usize = 1024;
+pub(crate) const NEAR_MIN_DIST: usize = 1024;
 /// Probability (of 4096) that a fresh target distance is not near a recent one, to start with.
 const NEAR_PRIOR: u16 = 3900;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since

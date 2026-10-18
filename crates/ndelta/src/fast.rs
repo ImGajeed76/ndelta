@@ -29,15 +29,15 @@ pub(crate) struct TableSet {
 }
 
 /// Bits that select the table set.
-const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
+pub(crate) const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
 
-const SCALE_BITS: u32 = crate::fse::LOG;
+pub(crate) const SCALE_BITS: u32 = crate::fse::LOG;
 const SCALE: u32 = 1 << SCALE_BITS;
 const ESC_FREQ: u16 = 1;
 
 /// Each power of two above 16 is split into `1 << SUB_BITS` codes.
 const SUB_BITS: u32 = 1;
-const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
+pub(crate) const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
 /// Source codes: the four repeats, the diagonal, the last base copy's distance from the
 /// cursor again, the last target distance again, then distance codes.
 const SRC_REPEAT_DELTA: usize = 5;
@@ -51,7 +51,7 @@ const LIT_ESC_BITS: u32 = 8;
 /// Code of a length-like value and how many raw bits follow it: exact below 16, then the
 /// power of two and the next `SUB_BITS` bits.
 #[allow(clippy::cast_possible_truncation)]
-fn len_code(v: u64) -> (usize, u32) {
+pub(crate) fn len_code(v: u64) -> (usize, u32) {
     if v < 16 {
         return (v as usize, 0);
     }
@@ -61,7 +61,7 @@ fn len_code(v: u64) -> (usize, u32) {
 }
 
 /// The value with code `code` whose raw bits are `extra`.
-fn len_value(code: usize, extra: u64) -> u64 {
+pub(crate) fn len_value(code: usize, extra: u64) -> u64 {
     if code < 16 {
         return code as u64;
     }
@@ -70,7 +70,7 @@ fn len_value(code: usize, extra: u64) -> u64 {
     (1 << b) | (sub << (b - SUB_BITS as usize)) | extra
 }
 
-fn extra_bits(code: usize) -> u32 {
+pub(crate) fn extra_bits(code: usize) -> u32 {
     if code < 16 {
         0
     } else {
@@ -79,7 +79,7 @@ fn extra_bits(code: usize) -> u32 {
 }
 
 /// Kind of the copy `src` is, as the contexts after it see it (see [`State::kind`]).
-const fn kind_of(src: Src) -> usize {
+pub(crate) const fn kind_of(src: Src) -> usize {
     match src {
         Src::Rep(0) => 1,
         Src::Rep(DIAGONAL) => 3,
@@ -90,9 +90,9 @@ const fn kind_of(src: Src) -> usize {
 }
 
 /// One context's static distribution: a tANS table over the alphabet plus an escape.
-struct Table {
-    fse: crate::fse::Table,
-    escape: usize,
+pub(crate) struct Table {
+    pub(crate) fse: crate::fse::Table,
+    pub(crate) escape: usize,
 }
 
 /// Frequencies of a trained table over `alphabet` symbols plus the escape.
@@ -200,7 +200,7 @@ const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LI
 
 /// A symbol or raw bits, before tables are chosen.
 #[derive(Clone, Copy)]
-enum Item {
+pub(crate) enum Item {
     Symbol { group: u8, ctx: u16, symbol: u16 },
     Bits(u64, u32),
 }
@@ -252,7 +252,7 @@ fn mask(count: u32) -> u64 {
 
 /// Frequencies summing to `SCALE` for the symbols counted in `counts`.
 #[allow(clippy::cast_possible_truncation)]
-fn normalize(counts: &[u32]) -> Vec<u16> {
+pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
     let total: u64 = counts.iter().map(|&c| u64::from(c)).sum();
     let scaled = |c: u32| u64::from(c) * u64::from(SCALE);
     let mut freq: Vec<u16> = counts
@@ -329,7 +329,7 @@ fn description_bits(freq: &[u16]) -> u64 {
 }
 
 /// `log2` of every frequency up to the scale.
-fn log2_of() -> &'static [f64] {
+pub(crate) fn log2_of() -> &'static [f64] {
     static LOG2: OnceLock<Vec<f64>> = OnceLock::new();
     LOG2.get_or_init(|| (0..=SCALE).map(|f| f64::from(f).log2()).collect())
 }
@@ -545,7 +545,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) {
 }
 
 /// The table set value that marks the approximate layout (then the real set follows).
-const APPROX_SET: usize = 3;
+pub(crate) const APPROX_SET: usize = 3;
 
 /// Field groups of the approximate layout, after the four groups of operations; always
 /// fitted per context.
@@ -652,6 +652,26 @@ fn write(
 const FIT_MIN_SYMBOLS: u64 = 32;
 /// Groups with fewer symbols in all are not worth describing a table for.
 const FIT_MIN_GROUP: u64 = 256;
+
+/// Deltas with fewer operations keep the fast layout's first form: its static tables cost no
+/// description.
+const SECOND_FORM_MIN_OPS: usize = 2048;
+
+/// Codes recorded operations (literal runs as `None`) in whichever form of the fast layout
+/// is smaller.
+pub(crate) fn encode_smaller(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+) -> Vec<u8> {
+    let first = encode(new, ops, cursor);
+    if ops.len() < SECOND_FORM_MIN_OPS {
+        return first;
+    }
+    let second = crate::fast2::encode(base, new, ops, cursor);
+    if second.len() < first.len() { second } else { first }
+}
 
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
@@ -1217,7 +1237,15 @@ pub(crate) fn decode(
         return Ok(Vec::new());
     }
     let mut r = crate::fse::Reader::new(data)?;
-    let (set, fitted, mut approx) = read_header(&mut r, base)?;
+    let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+    let approx_layout = set == APPROX_SET;
+    if approx_layout {
+        set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+        if set == APPROX_SET {
+            return crate::fast2::decode(base, r, new_len, cursor);
+        }
+    }
+    let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout)?;
     let t = set_tables(set);
     let field_tables = approx
         .as_mut()
@@ -1328,7 +1356,7 @@ fn read_gamma(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
 
 /// A fitted table's description in gamma codes: the entry count, then per present symbol the
 /// gap to the previous one and its frequency; the last frequency is what the others leave.
-fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
+pub(crate) fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
     let present: Vec<(usize, u16)> = freq
         .iter()
         .copied()
@@ -1347,7 +1375,7 @@ fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
+pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
     let entries = read_gamma(r)?;
     if entries > alphabet {
         return Err(Error::Corrupt);
@@ -1393,16 +1421,14 @@ struct ApproxDecoder<'a> {
     next_literal: usize,
 }
 
-/// The table set, the fitted tables and, in the approximate layout, its decoding state.
+/// After the table set `set`: the fitted tables and, in the approximate layout, its decoding
+/// state.
 fn read_header<'a>(
     r: &mut crate::fse::Reader<'a>,
     base: &[u8],
-) -> Result<(usize, Fitted, Option<ApproxDecoder<'a>>), Error> {
-    let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
-    let approx_layout = set == APPROX_SET;
-    if approx_layout {
-        set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
-    }
+    set: usize,
+    approx_layout: bool,
+) -> Result<(Fitted, Option<ApproxDecoder<'a>>), Error> {
     if set >= SETS.len() {
         return Err(Error::Corrupt);
     }
@@ -1412,7 +1438,7 @@ fn read_header<'a>(
     } else {
         None
     };
-    Ok((set, fitted, approx))
+    Ok((fitted, approx))
 }
 
 impl ApproxDecoder<'_> {
@@ -1505,7 +1531,7 @@ fn read_approx<'a>(
 }
 
 /// Decoding states that yield only an out-of-range symbol, for contexts without a table.
-static NO_STATES: [u32; crate::fse::SIZE] = [0xffff; crate::fse::SIZE];
+pub(crate) static NO_STATES: [u32; crate::fse::SIZE] = [0xffff; crate::fse::SIZE];
 
 /// Where each field group's contexts start among the flat decoding states.
 const FIELD_OFFSETS: [usize; FIELD_GROUPS] =

@@ -3455,12 +3455,12 @@ impl<'a> Shared<'a> {
             return scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
         }
         if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
-            return (crate::fast::encode(new, ops, cursor), Layout::Fast);
+            return (crate::fast::encode_smaller(base, new, ops, cursor), Layout::Fast);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
-            let fast = crate::fast::encode(new, ops, cursor);
+            let fast = crate::fast::encode_smaller(base, new, ops, cursor);
             // The fastest level codes a stream joined from windows in the fast layout: the
             // adaptive one was never the quarter smaller it would have to be.
             if cfg.greedy && (literals < SEPARATE_ONLY_LITERALS || !try_approximate) {
