@@ -662,6 +662,12 @@ pub(crate) struct Config {
     /// windows parsed apart cannot copy from each other, which new text needs (a 6 MB CSV of
     /// recomputed numbers: 289,618 bytes in windows, 254,306 as one stream; brotli -D 261,424).
     text_one_stream: bool,
+    /// The `nice` length for text that is mostly digits and structure (JSON, CSV, YAML; at
+    /// least `STRUCTURED_SHARE`%), whose long repeats the optimal parse codes better than
+    /// taking them whole (fair3 tuning data L5 at 512: −0.37% for 9% more instructions, 8 MB
+    /// of new JSON −2.0%; documents, whose share is lower, took twice as long for nothing).
+    /// 0: never.
+    structured_nice: usize,
     /// Text windows (parsed on all threads) see the new data before them: copies from it, and
     /// only the joined stream is coded (a 6 MB CSV of recomputed numbers at level 3: 392,433
     /// bytes in windows parsed apart, 284,243 as one stream).
@@ -878,6 +884,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
@@ -937,6 +944,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
@@ -957,6 +965,7 @@ impl Config {
                 predicted_flags: true,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
                 text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
+                structured_nice: STRUCTURED_NICE,
                 ..Self::level(4)
             },
             _ => Self {
@@ -985,6 +994,7 @@ impl Config {
         c.sa_side = t("SA_SIDE", c.sa_side);
         c.sa_steps = t("SA_STEPS", c.sa_steps);
         c.nice = t("NICE", c.nice).max(8);
+        c.structured_nice = t("SNICE", c.structured_nice);
         c.all_lengths = t("ALL_LENGTHS", c.all_lengths);
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
@@ -3090,6 +3100,12 @@ impl<'a> Shared<'a> {
         {
             cfg.scan = true;
         }
+        if cfg.structured_nice > cfg.nice
+            && self.looks_textual(new)
+            && structured_share(new) >= STRUCTURED_SHARE
+        {
+            cfg.nice = cfg.structured_nice;
+        }
         cfg
     }
 
@@ -3907,6 +3923,33 @@ fn printable_share(data: &[u8]) -> usize {
         0 => 100,
         all => printable * 100 / all,
     }
+}
+
+/// [`Config::structured_nice`] at level 5, and the share of digits and structure (`"`, `,`,
+/// `:`, brackets, braces, `<>=;|`, tab) from which it applies: JSON, CSV and YAML data has
+/// 12–28% (quartiles), documents 4–8%, source code 4–11%; JSON of prose (MITRE CTI) 13%.
+const STRUCTURED_NICE: usize = 512;
+const STRUCTURED_SHARE: usize = 12;
+
+/// Percentage of digits and structural punctuation in a sample of `data`.
+fn structured_share(data: &[u8]) -> usize {
+    const STRUCTURE: [bool; 256] = {
+        let mut table = [false; 256];
+        let marks = b"\",:{}[]<>=;|\t0123456789";
+        let mut k = 0;
+        while k < marks.len() {
+            table[marks[k] as usize] = true;
+            k += 1;
+        }
+        table
+    };
+    let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
+    let (mut marked, mut all) = (0usize, 0usize);
+    for chunk in data.chunks(TEXT_SAMPLE_CHUNK).step_by(step) {
+        marked += chunk.iter().filter(|&&b| STRUCTURE[usize::from(b)]).count();
+        all += chunk.len();
+    }
+    marked * 100 / all.max(1)
 }
 
 /// Whether `chunk` is UTF-8, but for sequences cut off at its ends.
