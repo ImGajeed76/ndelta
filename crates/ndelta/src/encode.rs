@@ -3091,9 +3091,11 @@ impl<'a> Shared<'a> {
         // Binary data that the base matches nowhere and that looks random (compressed or
         // encrypted): the optimal parse searched at every position, as chance matches of the
         // repeats reset its skipping (50 MB of random data at level 3: 2.3 s on 8 threads,
-        // 15.8 s on one).
+        // 15.8 s on one). Level 5 parses such data up to `RANDOM_PARSED_MAX` anyway: it
+        // keeps a few percent of structure (a PNG of level 9 deflate output 5% smaller).
         if !cfg.greedy
             && !cfg.scan
+            && (!cfg.mixes_literals() || new.len() > RANDOM_PARSED_MAX)
             && !self.looks_textual(new)
             && self.unmatched_share(new) >= UNMATCHED_GREEDY
             && looks_random(new)
@@ -3502,7 +3504,17 @@ impl<'a> Shared<'a> {
         }
         if cfg.scan || cfg.approx_copies {
             // Not the stream joined from text windows, which one thread codes and decodes.
-            return scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
+            let scanned = scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
+            // Compressed data keeps a few percent of structure that the mixed literal model
+            // finds and the scan's order-0 literals do not (a PNG of level 9 deflate output
+            // at level 5: stored 92,561, so coded 90,358; parsed optimally 87,998).
+            if cfg.mixes_literals() && models.mixed && !cfg.approx_copies {
+                let coded = encode_inline(base, new, ops, cursor, models);
+                if coded.len() < scanned.0.len() {
+                    return (coded, inline_layout);
+                }
+            }
+            return scanned;
         }
         if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
             return (crate::fast::encode_smaller(base, new, ops, cursor), Layout::Fast);
@@ -3928,6 +3940,10 @@ fn printable_share(data: &[u8]) -> usize {
         all => printable * 100 / all,
     }
 }
+
+/// Random-looking binary data up to this size is still parsed optimally at level 5 (about
+/// 2 MB/s, as level 5 parses other binaries).
+const RANDOM_PARSED_MAX: usize = 8 << 20;
 
 /// [`Config::structured_nice`] at level 5, and the share of digits and structure (`"`, `,`,
 /// `:`, brackets, braces, `<>=;|`, tab) from which it applies: JSON, CSV and YAML data has
