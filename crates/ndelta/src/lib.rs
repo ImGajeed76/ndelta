@@ -492,6 +492,13 @@ const DEX_PLAIN_BELOW: usize = 4096;
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let body = encode_body(base, new, options);
     let level = options.level.min(Options::MAX_LEVEL);
+    // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
+    // parse, sometimes smaller (fonts: 12,433 against 14,224 bytes); on text level 1 decoded
+    // slower (a CSV in 12 ms against 6).
+    if level == 2 && !encode::looks_textual(new) {
+        let below = encode_body(base, new, Options { level: 1, ..options });
+        return if below.len() < body.len() { below } else { body };
+    }
     if level <= 2 || level == DEFAULT_LEVEL {
         return body;
     }
