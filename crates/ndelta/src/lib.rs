@@ -319,6 +319,10 @@ pub(crate) const DEFAULT_LEVEL: u8 = 3;
 /// computing the plain delta.
 const CONTAINER_SURE: usize = 16;
 
+/// Bytes of streams a container decoder inflates or deflates per byte of delta they are worth
+/// at 100 Mbit/s: 2.4–4.4 ns per stream byte (docx, ods, PDF pairs), 80 ns per delta byte.
+const REBUILD_PER_BYTE: usize = 24;
+
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
 ///
 /// # Errors
@@ -454,14 +458,26 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
         // as much as compressing them again, which loses wherever bandwidth is plentiful.
-        let expanded = (options.containers && options.tuned().level > 1)
+        let expanded = (options.containers
+            && options.tuned().level > 1
+            && tune::get("CONTAINERS", 1) == 1)
             .then(|| container::encode(base, new, options))
             .flatten();
         #[cfg(not(feature = "containers"))]
-        let expanded: Option<Vec<u8>> = None;
+        let expanded: Option<(Vec<u8>, usize)> = None;
+        // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds
+        // against the bytes saved, as at 100 Mbit/s (an arXiv paper's PDF: 1,177,246 bytes
+        // decoded in 420 ms, through 204 MB of streams; plain, 1,591,311 in 13 ms). Where
+        // bandwidth is scarcer, levels 3 and up keep the containers.
+        let expanded = expanded.map(|(delta, work)| {
+            let weight = if options.tuned().level == 2 { work / tune::get("REBUILD", REBUILD_PER_BYTE) } else { 0 };
+            (delta, weight)
+        });
         // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
-            Some(expanded) if expanded.len() * CONTAINER_SURE <= new.len() => expanded,
+            Some((expanded, weight)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => {
+                expanded
+            }
             // The table filters lost only where the container layer found streams.
             None if matches!(choice, Some(filter::ELF_RELA | filter::PE_TABLES)) => Vec::new(),
             expanded => {
@@ -470,7 +486,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
                 delta.push(VERSION_BYTE);
                 delta.extend_from_slice(&body);
                 match expanded {
-                    Some(expanded) if expanded.len() < delta.len() => expanded,
+                    Some((expanded, weight)) if expanded.len() + weight < delta.len() => expanded,
                     _ => delta,
                 }
             }

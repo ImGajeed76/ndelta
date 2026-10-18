@@ -674,7 +674,9 @@ fn write_remaps(
 
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
 /// expanding.
-pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+/// The container delta, and the decoder's work for it: the bytes of streams it inflates from
+/// the base and of the new streams it deflates again.
+pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u8>, usize)> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
@@ -769,9 +771,15 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
+    let rebuilt: usize = plain_ranges.iter().map(ExactSizeIterator::len).sum();
+    let work = rebuilt + base_plain.len();
+    #[cfg(feature = "research")]
+    if std::env::var_os("NDREBUILD").is_some() {
+        eprintln!("rebuild: new {rebuilt} base {} delta {}", base_plain.len(), inner.len());
+    }
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
-    Some(out)
+    Some((out, work))
 }
 
 /// `f` of each item, in order, on up to `threads` threads taking the next item as they finish
