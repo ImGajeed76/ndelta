@@ -326,6 +326,10 @@ pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], curs
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
     let tables = fit(&items, &mut header);
+    #[cfg(feature = "research")]
+    if crate::tune::get("FASTSTATS", 0) == 1 {
+        stats(&items, &tables, &header);
+    }
     let mut enc = crate::fse::Encoder::new();
     for item in items.iter().rev().chain(header.iter().rev()) {
         match *item {
@@ -343,6 +347,29 @@ pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], curs
     let mut out = Vec::with_capacity(16 + items.len());
     enc.finish(&mut out);
     out
+}
+
+#[cfg(feature = "research")]
+fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
+    let log2 = crate::fast::log2_of();
+    let (mut bits, mut n, mut raw) = ([0f64; GROUPS], [0u64; GROUPS], 0f64);
+    for item in items {
+        match *item {
+            Item::Bits(_, c) => raw += f64::from(c),
+            Item::Symbol { group, ctx, symbol } => {
+                let (shared, own) = &tables[usize::from(group)];
+                let t = own[usize::from(ctx)].as_ref().or(shared.as_ref()).expect("table");
+                let f = t.fse.freq(usize::from(symbol)).max(1);
+                bits[usize::from(group)] += f64::from(crate::fast::SCALE_BITS) - log2[usize::from(f)];
+                n[usize::from(group)] += 1;
+            }
+        }
+    }
+    let head: u32 = header.iter().map(|i| if let Item::Bits(_, c) = i { *c } else { 0 }).sum();
+    eprintln!(
+        "fast2: runs {:.1} KB/{} sources {:.1}/{} lengths {:.1}/{} literals {:.1}/{} raw {:.1} tables {:.1}",
+        bits[0] / 8e3, n[0], bits[1] / 8e3, n[1], bits[2] / 8e3, n[2], bits[3] / 8e3, n[3], raw / 8e3, f64::from(head) / 8e3
+    );
 }
 
 /// Decoding states per group and context (no table: states that decode as invalid).
