@@ -159,7 +159,7 @@ impl State {
 
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn push_literals(&mut self, count: usize) {
-        self.phase = (self.phase + count as u8) & 3;
+        self.phase = self.phase.wrapping_add(count as u8) & 3;
         self.run += count;
         self.push(Class::Lit);
     }
@@ -304,7 +304,7 @@ impl State {
     #[inline(always)]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
-        self.phase = (self.phase + len as u8) & 3;
+        self.phase = self.phase.wrapping_add(len as u8) & 3;
         self.kind = match copy {
             Src::Rep(0) => 1,
             Src::Rep(DIAGONAL) => 3,
