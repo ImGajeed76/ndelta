@@ -3855,16 +3855,23 @@ fn printable_share(data: &[u8]) -> usize {
     for chunk in chunks.step_by(step) {
         // Counted without branches, which the compiler turns into vector compares, in byte
         // lanes up to 255 at a time.
-        let (mut text, mut zero) = (0u32, 0u32);
+        let (mut text, mut zero, mut high) = (0u32, 0u32, 0u32);
         for part in chunk.chunks(255) {
-            let (mut t, mut z) = (0u8, 0u8);
+            let (mut t, mut z, mut h) = (0u8, 0u8, 0u8);
             for &b in part {
                 let shown = b.wrapping_sub(0x20) < 0x5f;
                 t += u8::from(shown | (b == b'\t') | (b == b'\n') | (b == b'\r'));
                 z += u8::from(b == 0);
+                h += u8::from(b >= 0x80);
             }
             text += u32::from(t);
             zero += u32::from(z);
+            high += u32::from(h);
+        }
+        // Text in other scripts: the bytes of UTF-8 sequences count as printable (a Russian
+        // translation file, coded as binary, was 13% larger at level 5).
+        if high > 0 && utf8(chunk) {
+            text += high;
         }
         printable += text as usize;
         other += chunk.len() - text as usize - zero as usize;
@@ -3872,6 +3879,19 @@ fn printable_share(data: &[u8]) -> usize {
     match printable + other {
         0 => 100,
         all => printable * 100 / all,
+    }
+}
+
+/// Whether `chunk` is UTF-8, but for sequences cut off at its ends.
+fn utf8(chunk: &[u8]) -> bool {
+    let start = chunk
+        .iter()
+        .take(3)
+        .take_while(|&&b| b & 0xc0 == 0x80)
+        .count();
+    match std::str::from_utf8(&chunk[start..]) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
     }
 }
 
