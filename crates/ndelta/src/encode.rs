@@ -3235,6 +3235,10 @@ impl<'a> Shared<'a> {
             cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
             let ops = canonical_ops(&absolute, 0);
             let joined = self.code_ops(new, &ops, 0, cfg, None, false);
+            #[cfg(feature = "research")]
+            if std::env::var_os("NDPREFIX").is_some() {
+                eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
+            }
             // It decodes on one thread: kept only where much smaller.
             if joined.0.len() * 100 <= apart * PREFIX_GAIN {
                 return Windows {
