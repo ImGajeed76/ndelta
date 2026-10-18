@@ -230,6 +230,14 @@ with bit 0):
     FF`; else 0 (the order-1 tree as usual). Bytes before the segment count as 0. A slot's
     tree is seeded like the order-1 tree after byte 0. With the mixed model, the slot's tree
     takes the order-1 tree's place; the second model is unchanged.
+  - in ARM64 code (the base is an AArch64 ELF or ARM64 Mach-O image, as for approximate
+    copies), both instead use the place `p = i mod 4` of position `i` in its four-byte
+    instruction (`i` counted from the start of the segment): the copy flag's class pair is
+    the class of the byte before and `p` (`p` in place of the second class), and a literal
+    has a tree per pair of `p` and the byte before (1024 trees, seeded like the order-1 tree
+    of that byte, except that the byte frequencies are those of the sample's bytes at place
+    `p`) instead of the x86-64 slots. The sample's chunks then start at multiples of four:
+    the spacing `len / 4` rounded down to one.
 - bit 0, the **mixed binary literal model** (levels 5+ use it for binary segments where it
   is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
 (12-bit, as above): `p1` from the order-1 tree, and `p2` from a second tree of the same shape

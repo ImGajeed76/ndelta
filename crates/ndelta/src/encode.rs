@@ -2958,7 +2958,7 @@ impl<'a> Shared<'a> {
         let mut model = Box::new(Model::new());
         let models = self.parse_models(cfg, new);
         let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
-        model.set_up(models);
+        model.set_up(models, base);
         if !cfg.greedy {
             model.seed_literals(base);
         }
@@ -4469,7 +4469,7 @@ fn write_inline(
 ) -> Option<Vec<u8>> {
     let start = enc.len();
     let mut model = Model::new();
-    model.set_up(models);
+    model.set_up(models, base);
     model.seed_literals(base);
     let mut st = State::at(cursor);
     let mut i = 0;
@@ -4515,8 +4515,8 @@ fn split_sizes(
     models: InlineModels,
 ) -> (usize, usize) {
     let (mut ops_model, mut lit_model) = (Model::new(), Model::new());
-    ops_model.set_up(models);
-    lit_model.set_up(models);
+    ops_model.set_up(models, base);
+    lit_model.set_up(models, base);
     lit_model.seed_literals(base);
     let (mut a, mut b) = (Encoder::new(Vec::new()), Encoder::new(Vec::new()));
     let mut st = State::at(cursor);

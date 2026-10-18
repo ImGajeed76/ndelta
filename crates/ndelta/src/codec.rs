@@ -110,6 +110,8 @@ pub(crate) struct State {
     base_delta: isize,
     run: usize,
     kind: u8,
+    /// The position in the stream modulo 4 (ARM64 instructions).
+    phase: u8,
 }
 
 impl State {
@@ -131,6 +133,7 @@ impl State {
             base_delta: 0,
             run: 0,
             kind: 0,
+            phase: 0,
         }
     }
 
@@ -154,7 +157,9 @@ impl State {
         self.push_literals(1);
     }
 
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn push_literals(&mut self, count: usize) {
+        self.phase = (self.phase + count as u8) & 3;
         self.run += count;
         self.push(Class::Lit);
     }
@@ -297,7 +302,9 @@ impl State {
     }
 
     #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
+        self.phase = (self.phase + len as u8) & 3;
         self.kind = match copy {
             Src::Rep(0) => 1,
             Src::Rep(DIAGONAL) => 3,
@@ -382,6 +389,9 @@ struct OpProbs {
     is_copy_binary: [[Prob; STATES]; BINARY_CLASSES * BINARY_CLASSES],
     /// Whether the copy flag is in the context of binary data.
     binary: bool,
+    /// Whether binary literals are in the context of their place in an ARM64 instruction
+    /// rather than of x86 fields: the base is ARM64 code.
+    arm64: bool,
     /// Whether target distances may be coded as near recent ones ([`State::near_target`]).
     near: bool,
     is_rep0: [Prob; STATES],
@@ -412,6 +422,7 @@ impl OpProbs {
             is_copy_by: [[0; STATES]; FLAG_CLASSES - 1],
             is_copy_binary: [[0; STATES]; BINARY_CLASSES * BINARY_CLASSES],
             binary: false,
+            arm64: false,
             near: true,
             is_rep0: [0; STATES],
             is_rep: [0; STATES],
@@ -469,9 +480,10 @@ impl OpProbs {
 
     /// The copy flag in operation context `context` after the bytes `ctx` ([`lit_pair`]).
     #[inline(always)]
-    fn copy_flag(&mut self, context: usize, ctx: u16) -> &mut Prob {
+    fn copy_flag(&mut self, st: &State, ctx: u16) -> &mut Prob {
+        let context = st.ctx();
         if self.binary {
-            return &mut self.is_copy_binary[binary_flag_class(ctx)][context];
+            return &mut self.is_copy_binary[self.binary_flag_class(st, ctx)][context];
         }
         match flag_class(before_byte(ctx)) {
             0 => &mut self.is_copy[context],
@@ -479,10 +491,22 @@ impl OpProbs {
         }
     }
 
+    /// The copy flag's class in binary data: by the byte before and, in ARM64 code, the place
+    /// in the instruction, else the byte two before.
     #[inline]
-    fn copy_flag_ref(&self, context: usize, ctx: u16) -> &Prob {
+    fn binary_flag_class(&self, st: &State, ctx: u16) -> usize {
+        if self.arm64 {
+            BINARY_CLASS[(ctx & 0xff) as usize] as usize * BINARY_CLASSES + usize::from(st.phase)
+        } else {
+            binary_flag_class(ctx)
+        }
+    }
+
+    #[inline]
+    fn copy_flag_ref(&self, st: &State, ctx: u16) -> &Prob {
+        let context = st.ctx();
         if self.binary {
-            return &self.is_copy_binary[binary_flag_class(ctx)][context];
+            return &self.is_copy_binary[self.binary_flag_class(st, ctx)][context];
         }
         match flag_class(before_byte(ctx)) {
             0 => &self.is_copy[context],
@@ -544,8 +568,9 @@ impl Model {
     }
 
     /// Uses the models `models` names.
-    pub(crate) fn set_up(&mut self, models: InlineModels) {
+    pub(crate) fn set_up(&mut self, models: InlineModels, base: &[u8]) {
         self.p.binary = models.binary;
+        self.p.arm64 = models.binary && crate::approx::is_arm64(base);
         self.p.near = !models.exact_targets;
         if models.mixed {
             self.lit.mix_binary(models.order2);
@@ -561,7 +586,7 @@ impl Model {
     /// the decoder does it lazily, so deltas without literals skip it.
     pub(crate) fn seed_literals(&mut self, base: &[u8]) {
         if !self.lit.is_seeded() {
-            self.lit.seed_from(base_sample(base));
+            self.lit.seed_from(base_sample(base, self.p.arm64), self.p.arm64);
         }
     }
 
@@ -582,7 +607,7 @@ impl Model {
         matched: Option<u8>,
     ) {
         crate::rc::cost_cat(0);
-        enc.bit(self.p.copy_flag(st.ctx(), ctx), false);
+        enc.bit(self.p.copy_flag(st, ctx), false);
         crate::rc::cost_cat(4);
         let key = literal_key(ctx, slot);
         if self.lit.mixes() {
@@ -614,7 +639,13 @@ impl Model {
     /// contexts use one.
     #[inline]
     pub(crate) fn literal_slot(&self, data: &[u8], i: usize) -> u8 {
-        if self.p.binary { x86_slot(data, i) } else { 0 }
+        if self.p.arm64 {
+            arm64_slot(i)
+        } else if self.p.binary {
+            x86_slot(data, i)
+        } else {
+            0
+        }
     }
 
     /// Allocates the literal table for context `ctx` and `slot` ahead of pricing it.
@@ -641,7 +672,7 @@ impl Model {
         } else {
             self.lit.price(key, byte, matched)
         };
-        price(*self.p.copy_flag_ref(st.ctx(), ctx), false) + literal
+        price(*self.p.copy_flag_ref(st, ctx), false) + literal
     }
 
     pub(crate) fn encode_copy(
@@ -653,7 +684,7 @@ impl Model {
         ctx: u16,
     ) {
         crate::rc::cost_cat(0);
-        enc.bit(self.p.copy_flag(st.ctx(), ctx), true);
+        enc.bit(self.p.copy_flag(st, ctx), true);
         self.encode_copy_body(enc, st, copy, len);
     }
 
@@ -830,7 +861,7 @@ impl Model {
     pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16) -> u32 {
         let s = st.ctx();
         let last = st.last();
-        let mut total = price(*self.p.copy_flag_ref(s, ctx), true);
+        let mut total = price(*self.p.copy_flag_ref(st, ctx), true);
         match copy {
             Src::Rep(0) => {
                 total += price(self.p.is_rep0[s], true);
@@ -960,10 +991,12 @@ const SAMPLE_CHUNK: usize = 1024;
 const SAMPLE_CHUNKS: usize = 4;
 
 /// Up to `SAMPLE_CHUNKS` evenly spaced chunks of the base, enough to estimate byte statistics.
-fn base_sample(base: &[u8]) -> impl Iterator<Item = &[u8]> + Clone {
+fn base_sample(base: &[u8], aligned: bool) -> impl Iterator<Item = &[u8]> + Clone {
     let whole = base.len() <= SAMPLE_CHUNK * SAMPLE_CHUNKS;
     let step = if whole {
         base.len().max(1)
+    } else if aligned {
+        (base.len() / SAMPLE_CHUNKS) & !3
     } else {
         base.len() / SAMPLE_CHUNKS
     };
@@ -986,7 +1019,21 @@ pub(crate) fn lit_pair(data: &[u8], i: usize) -> u16 {
 /// statistics after byte 0.
 #[inline]
 const fn literal_key(ctx: u16, slot: u8) -> u16 {
-    if slot == 0 { ctx & 0xff } else { (slot as u16) << 8 }
+    match slot {
+        0 => ctx & 0xff,
+        ARM64_SLOT.. => ((slot - ARM64_SLOT + 1) as u16) << 8 | ctx & 0xff,
+        _ => (slot as u16) << 8,
+    }
+}
+
+/// Slots from here are ARM64 ones ([`arm64_slot`]): the place in an instruction, which with the
+/// byte before keys the literal's context.
+const ARM64_SLOT: u8 = 0x80;
+
+/// The ARM64 slot of position `i`: instructions are four bytes, at multiples of four.
+#[allow(clippy::cast_possible_truncation)]
+const fn arm64_slot(i: usize) -> u8 {
+    ARM64_SLOT + (i & 3) as u8
 }
 
 /// Properties of x86-64 bytes for [`x86_slot`].
@@ -1401,7 +1448,8 @@ fn decode_inline_with<const BINARY: bool>(
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
-    model.set_up(models);
+    model.set_up(models, base);
+    let arm64 = model.p.arm64;
     let mut st = State::at(cursor);
     // Binary contexts: the x86 state (rebuilt from the output after copies, when a literal
     // needs it) and the byte two back.
@@ -1418,7 +1466,7 @@ fn decode_inline_with<const BINARY: bool>(
         } else {
             u16::from(before)
         };
-        if dec.bit(model.p.copy_flag(st.ctx(), ctx)) {
+        if dec.bit(model.p.copy_flag(&st, ctx)) {
             let at = out.len();
             let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
@@ -1431,7 +1479,9 @@ fn decode_inline_with<const BINARY: bool>(
         } else {
             model.seed_literals(base);
             let matched = st.match_byte(base, &out);
-            let key = if BINARY {
+            let key = if BINARY && arm64 {
+                literal_key(u16::from(before), arm64_slot(out.len()))
+            } else if BINARY {
                 if !x86_current {
                     x86 = X86State::of(&out);
                     x86_current = true;

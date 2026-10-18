@@ -210,7 +210,7 @@ const O1_SAMPLE: usize = 1 << 10;
 /// between allocations of increasing size, and those above the allocator's mapping
 /// threshold were page-faulted in afresh for each delta (small deltas decoded 1.6x slower).
 /// Only the pages of tables in use are ever touched.
-const RESERVED_CONTEXTS: usize = 256 + X86_SLOTS;
+const RESERVED_CONTEXTS: usize = 256 * 5;
 /// Values of the x86 field slot in a literal context's high byte ([`crate::codec::x86_slot`]).
 pub(crate) const X86_SLOTS: usize = 9;
 /// Update count seeded probabilities start with.
@@ -242,6 +242,9 @@ pub(crate) struct LitCoder {
     contexts: Vec<u16>,
     /// Cumulative overall byte weights of the base.
     o0: [u64; 257],
+    /// For ARM64 code, the same per place in a four-byte instruction: the trees of ARM64
+    /// literal contexts start from those of their place.
+    lanes: Option<Box<[[u64; 257]; 4]>>,
     o1_next: Vec<u8>,
     o1_start: [u16; 257],
     /// Per byte value, one plus the index of its cumulative follower counts in `own`.
@@ -379,6 +382,15 @@ struct Weights<'a> {
     prior_shift: u32,
 }
 
+/// The cumulative byte weights a tree of context `ctx` starts from: its place's in ARM64 code.
+#[inline]
+fn lane_weights<'a>(lanes: Option<&'a [[u64; 257]; 4]>, o0: &'a [u64; 257], ctx: u16) -> &'a [u64; 257] {
+    match (lanes, usize::from(ctx >> 8)) {
+        (Some(lanes), lane @ 1..=4) => &lanes[lane - 1],
+        _ => o0,
+    }
+}
+
 impl Weights<'_> {
     /// The weight of byte values below `x`.
     #[inline]
@@ -391,10 +403,11 @@ impl Weights<'_> {
 impl LitCoder {
     pub(crate) fn new() -> Self {
         Self {
-            slot: vec![0; 256 * X86_SLOTS],
+            slot: vec![0; 256 * X86_SLOTS.max(5)],
             probs: Vec::new(),
             contexts: Vec::new(),
             o0: [0; 257],
+            lanes: None,
             o1_next: Vec::new(),
             o1_start: [0; 257],
             own_slot: [0; 256],
@@ -422,22 +435,24 @@ impl LitCoder {
 
     /// Learns byte statistics from `chunks` of the base to start new contexts from. Byte
     /// frequencies use all of them, byte pairs only the first `O1_SAMPLE` bytes.
-    pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone) {
-        let mut lanes = [[0u32; 256]; 4];
+    /// With `lanes` (chunks start at multiples of four), byte frequencies are also kept per
+    /// place in four.
+    pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool) {
+        let mut lane_counts = [[0u32; 256]; 4];
         for chunk in chunks.clone() {
             let (quads, rest) = chunk.as_chunks::<4>();
             for q in quads {
-                lanes[0][usize::from(q[0])] += 1;
-                lanes[1][usize::from(q[1])] += 1;
-                lanes[2][usize::from(q[2])] += 1;
-                lanes[3][usize::from(q[3])] += 1;
+                lane_counts[0][usize::from(q[0])] += 1;
+                lane_counts[1][usize::from(q[1])] += 1;
+                lane_counts[2][usize::from(q[2])] += 1;
+                lane_counts[3][usize::from(q[3])] += 1;
             }
-            for &b in rest {
-                lanes[0][usize::from(b)] += 1;
+            for (l, &b) in rest.iter().enumerate() {
+                lane_counts[if lanes { l } else { 0 }][usize::from(b)] += 1;
             }
         }
         let o0: [u64; 256] = std::array::from_fn(|b| {
-            u64::from(lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b])
+            u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
         });
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
         let mut budget = O1_SAMPLE;
@@ -467,13 +482,15 @@ impl LitCoder {
                 *slot += 1;
             }
         }
-        let total: u64 = o0.iter().sum();
-        let scale = (1u64 << (O0_SCALE + 32)) / (2 * total + 256);
-        let mut sum = 0;
-        for (cumulative, &count) in self.o0[1..].iter_mut().zip(&o0) {
-            sum += SEED_STRENGTH * (((count * 2 + 1) * scale) >> 32);
-            *cumulative = sum;
-        }
+        Self::cumulate(&o0, &mut self.o0);
+        self.lanes = lanes.then(|| {
+            Box::new(std::array::from_fn(|l| {
+                let counts: [u64; 256] = std::array::from_fn(|b| u64::from(lane_counts[l][b]));
+                let mut cumulative = [0; 257];
+                Self::cumulate(&counts, &mut cumulative);
+                cumulative
+            }))
+        });
         self.prior_shift = PRIOR_SHIFT;
         // A base unlike the training data (base64, binary) gets less of the prior.
         let mut pairs = 0;
@@ -538,10 +555,21 @@ impl LitCoder {
         usize::from(self.own_slot[c]) - 1
     }
 
+    /// Cumulative seed weights of byte `counts`, `SEED_STRENGTH` observations in all.
+    fn cumulate(counts: &[u64; 256], cumulative: &mut [u64; 257]) {
+        let total: u64 = counts.iter().sum();
+        let scale = (1u64 << (O0_SCALE + 32)) / (2 * total + 256);
+        let mut sum = 0;
+        for (c, &count) in cumulative[1..].iter_mut().zip(counts) {
+            sum += SEED_STRENGTH * (((count * 2 + 1) * scale) >> 32);
+            *c = sum;
+        }
+    }
+
     fn weights<'a>(&'a self, ctx: u16, own: &'a [u16; 257]) -> Weights<'a> {
         Weights {
             own,
-            o0: &self.o0,
+            o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         }
@@ -652,7 +680,7 @@ impl LitCoder {
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
-            o0: &self.o0,
+            o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         };
@@ -769,7 +797,7 @@ impl LitCoder {
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
-            o0: &self.o0,
+            o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
             prior_shift: self.prior_shift,
         };
@@ -941,7 +969,7 @@ mod tests {
         let data = sample(20_000, 7);
         let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
         let mut coder = LitCoder::new();
-        coder.seed_from([&base[..]].into_iter());
+        coder.seed_from([&base[..]].into_iter(), false);
         coder.mix_binary(false);
         let mut plain = coder.clone();
         plain.mix = None;
@@ -967,7 +995,7 @@ mod tests {
             out.len()
         );
         let mut coder = LitCoder::new();
-        coder.seed_from([&base[..]].into_iter());
+        coder.seed_from([&base[..]].into_iter(), false);
         coder.mix_binary(false);
         let mut dec = Decoder::new(&out);
         for (i, &b) in data.iter().enumerate() {

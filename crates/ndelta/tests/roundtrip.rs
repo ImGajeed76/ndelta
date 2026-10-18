@@ -282,6 +282,37 @@ fn relocated_addresses_become_small_differences() {
     }
 }
 
+/// ARM64 code whose new version is mostly new instructions: the binary literal contexts by
+/// place in the instruction, seeded from the base's bytes at each place, must decode.
+#[test]
+fn arm64_new_code_roundtrips() {
+    let mut rng = Rng(97);
+    let mut header = vec![0u8; 128];
+    header[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    header[18] = 183;
+    let opcodes: [u8; 8] = [0x8b, 0x91, 0xf9, 0xb9, 0x94, 0xaa, 0x52, 0x2a];
+    let mut code = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|_| {
+                #[allow(clippy::cast_possible_truncation)]
+                let low = rng.next() as u32 & 0x00ff_ffff & 0x00e0_f8ff;
+                (low | u32::from(opcodes[rng.below(opcodes.len())]) << 24).to_le_bytes()
+            })
+            .collect()
+    };
+    let mut base = header.clone();
+    base.extend(code(300_000));
+    let mut new = header;
+    new.extend_from_slice(&base[128..200_128]);
+    new.extend(code(250_000));
+    new.extend_from_slice(&base[600_128..]);
+    for level in 1..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+        assert!(delta.len() < new.len(), "level {level}: {}", delta.len());
+    }
+}
+
 /// ARM64 code (an ELF header for the machine, then instruction words) where a block is
 /// inserted: branches across it change their immediate fields by the block's size in words.
 #[test]
