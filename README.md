@@ -86,6 +86,9 @@ x64), sizes against Zucchini + xz -9e (ndelta `c535eb9`, all cores):
 | Electron | 9 | 0.80 | 0.66 |
 | Chrome (Linux and Windows) | 12 | 1.06 | 1.01 |
 
+macOS builds (Mach-O) of nine of these programs, 54 pairs (ndelta `9f59ac2`): x64 0.82 at
+level 3 and 0.74 at level 5, arm64 0.87 and 0.74.
+
 Linux Chrome deltas are smaller than Zucchini's (0.93–1.00 at level 3); Windows `chrome.dll`
 ones are 10–17% larger. Zucchini disassembles the code and maps references between versions;
 ndelta models x86-64 references in its near-copies, delta-codes ELF and PE relocation tables,

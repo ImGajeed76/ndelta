@@ -20,6 +20,9 @@ fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
+/// A segment to decode: base cursor, layout, body and the length it rebuilds.
+type Segment = (usize, u64, Vec<u8>, usize);
+
 /// Reads up to `limit` bytes, fewer only at the end of the stream.
 fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(limit);
@@ -190,50 +193,112 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
     }
     let segment = 1usize << log;
     let max_body = (segment as u64) * 2 + (1 << 20);
-    let threads = threads_available();
-    let mut done = 0;
-    while done < new_len {
-        let mut batch = Vec::with_capacity(threads);
-        let mut at = done;
-        while batch.len() < threads && at < new_len {
-            let cursor = usize::try_from(read_varint_io(&mut delta)?)
-                .map_err(|_| invalid(Error::Corrupt))?;
-            let word = read_varint_io(&mut delta)?;
-            let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
-                let units = usize::try_from(read_varint_io(&mut delta)?)
-                    .ok()
-                    .filter(|&u| u >= 2 && u <= (new_len - at).div_ceil(segment))
-                    .ok_or_else(|| invalid(Error::Corrupt))?;
-                let layout = read_varint_io(&mut delta)?;
-                if layout > crate::LAYOUT_FAST || layout == crate::LAYOUT_SEGMENTED {
-                    return Err(invalid(Error::Corrupt));
-                }
-                (units, layout)
-            } else {
-                (1, word & 3)
-            };
-            if word >> 2 > max_body * units as u64 {
+    // The next segment's header and body, with the length it rebuilds, or `None` at the end.
+    let mut at = 0;
+    let next = || -> io::Result<Option<Segment>> {
+        if at >= new_len {
+            return Ok(None);
+        }
+        let cursor =
+            usize::try_from(read_varint_io(&mut delta)?).map_err(|_| invalid(Error::Corrupt))?;
+        let word = read_varint_io(&mut delta)?;
+        let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
+            let units = usize::try_from(read_varint_io(&mut delta)?)
+                .ok()
+                .filter(|&u| u >= 2 && u <= (new_len - at).div_ceil(segment))
+                .ok_or_else(|| invalid(Error::Corrupt))?;
+            let layout = read_varint_io(&mut delta)?;
+            if layout > crate::LAYOUT_FAST || layout == crate::LAYOUT_SEGMENTED {
                 return Err(invalid(Error::Corrupt));
             }
-            let body = read_window(
-                &mut delta,
-                usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?,
-            )?;
-            if body.len() as u64 != word >> 2 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            let len = (units * segment).min(new_len - at);
-            batch.push((cursor, layout, body, len));
-            at += len;
+            (units, layout)
+        } else {
+            (1, word & 3)
+        };
+        if word >> 2 > max_body * units as u64 {
+            return Err(invalid(Error::Corrupt));
         }
-        let decoded = parallel(batch.len(), threads, |k| {
-            let (cursor, layout, ref body, len) = batch[k];
-            decode_segment(base, body, layout, len, cursor)
-        });
-        for part in decoded {
-            out.write_all(&part.map_err(invalid)?)?;
+        let body = read_window(
+            &mut delta,
+            usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?,
+        )?;
+        if body.len() as u64 != word >> 2 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        done = at;
-    }
+        let len = (units * segment).min(new_len - at);
+        at += len;
+        Ok(Some((cursor, layout, body, len)))
+    };
+    decode_in_order(base, next, &mut out)?;
     Ok(new_len as u64)
+}
+
+/// Decodes the segments `next` reads, in parallel, writing them to `out` in order.
+fn decode_in_order(
+    base: &[u8],
+    mut next: impl FnMut() -> io::Result<Option<Segment>>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let threads = threads_available();
+    if threads == 1 {
+        while let Some((cursor, layout, body, len)) = next()? {
+            out.write_all(&decode_segment(base, &body, layout, len, cursor).map_err(invalid)?)?;
+        }
+        return Ok(());
+    }
+    // Workers decode segments while this thread reads the delta and writes the decoded
+    // segments in order: writing a 127 MB binary after each batch of segments, with the
+    // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
+    let ahead = 2 * threads;
+    let (jobs, queue) = std::sync::mpsc::channel::<(usize, Segment)>();
+    let queue = std::sync::Mutex::new(queue);
+    std::thread::scope(|scope| -> io::Result<()> {
+        // Dropped on any return, which ends the workers.
+        let jobs = jobs;
+        let (results, decoded) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let (queue, results) = (&queue, results.clone());
+            scope.spawn(move || {
+                loop {
+                    let job = queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    let Ok((k, (cursor, layout, body, len))) = job else {
+                        break;
+                    };
+                    let part = decode_segment(base, &body, layout, len, cursor);
+                    if results.send((k, part)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(results);
+        let mut ready = std::collections::BTreeMap::new();
+        let (mut sent, mut written, mut more) = (0, 0, true);
+        loop {
+            while more && sent - written < ahead {
+                match next()? {
+                    Some(job) => {
+                        // Workers only stop once the queue is dropped.
+                        let _ = jobs.send((sent, job));
+                        sent += 1;
+                    }
+                    None => more = false,
+                }
+            }
+            if written == sent {
+                break;
+            }
+            while !ready.contains_key(&written) {
+                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                ready.insert(k, part);
+            }
+            let part = ready.remove(&written).unwrap_or(Err(Error::Corrupt));
+            out.write_all(&part.map_err(invalid)?)?;
+            written += 1;
+        }
+        Ok(())
+    })
 }

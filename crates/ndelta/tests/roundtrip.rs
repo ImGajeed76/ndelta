@@ -1081,3 +1081,33 @@ fn table_rows_a_day_apart_roundtrip() {
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
     }
 }
+
+#[test]
+fn segmented_stream_decode_matches_and_fails_cleanly() {
+    // Binary data large enough for many segments, decoded by workers and written in order.
+    let mut rng = Rng(0x5e9_57ea);
+    let base: Vec<u8> = (0..12 << 20).map(|_| (rng.next() >> 56) as u8 & 0x1f).collect();
+    let mut new = base.clone();
+    for _ in 0..400 {
+        let at = rng.below(new.len() - 64);
+        let len = 1 + rng.below(48);
+        for b in &mut new[at..at + len] {
+            *b = (rng.next() >> 56) as u8;
+        }
+    }
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(1).threads(4));
+    let mut out = Vec::new();
+    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+    assert!(out == new, "stream decode differs");
+    for cut in [delta.len() / 3, delta.len() / 2, delta.len() - 1] {
+        assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new()).is_err());
+    }
+    for k in 1..8 {
+        let mut damaged = delta.clone();
+        let at = damaged.len() * k / 8;
+        damaged[at] ^= 0x5a;
+        let mut out = Vec::new();
+        let back = ndelta::decode_stream(&base, &damaged[..], &mut out);
+        assert!(back.is_err() || out != new || damaged == delta);
+    }
+}

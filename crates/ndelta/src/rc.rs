@@ -498,7 +498,17 @@ impl<'a> Decoder<'a> {
             let take = left.min(DIRECT_CHUNK);
             left -= take;
             self.range >>= take;
-            let chunk = (self.code / self.range).min((1 << take) - 1);
+            // A bit or two by comparison: the division costs more (lengths of copies send one
+            // or two raw bits).
+            let chunk = match take {
+                1 => u32::from(self.code >= self.range),
+                2 => {
+                    u32::from(self.code >= self.range)
+                        + u32::from(self.code >= 2 * self.range)
+                        + u32::from(self.code >= 3 * self.range)
+                }
+                _ => (self.code / self.range).min((1 << take) - 1),
+            };
             self.code -= chunk * self.range;
             value = (value << take) | u64::from(chunk);
             while self.range < TOP {

@@ -47,19 +47,19 @@ impl<const SIZE: usize> BitTree<SIZE> {
     }
 }
 
-/// Decodes `levels` bits down the binary tree `probs` (children of node `n` at `2n` and
-/// `2n + 1`), loading both children's probabilities before the bit that chooses between
-/// them is known. Returns the node reached.
+/// Decodes `levels` bits (at most `SIZE`'s) down the binary tree `probs` (children of node
+/// `n` at `2n` and `2n + 1`), loading both children's probabilities before the bit that
+/// chooses between them is known. Returns the node reached. Indexes are masked to the
+/// tree's size, which spares the bounds checks: at the last level the loads wrap, unused.
 #[inline]
-fn decode_tree(dec: &mut Decoder<'_>, probs: &mut [Prob], levels: u32) -> usize {
+fn decode_tree<const SIZE: usize>(dec: &mut Decoder<'_>, probs: &mut [Prob; SIZE], levels: u32) -> usize {
+    let mask = SIZE - 1;
     let mut node = 1;
-    let mut prob = probs[1];
+    let mut prob = probs[1 & mask];
     for _ in 0..levels {
-        let children = probs
-            .get(2 * node..2 * node + 2)
-            .map_or([0, 0], |c| [c[0], c[1]]);
+        let children = [probs[(2 * node) & mask], probs[(2 * node + 1) & mask]];
         let (bit, updated) = dec.bit_of(prob);
-        probs[node] = updated;
+        probs[node & mask] = updated;
         node = (node << 1) | usize::from(bit);
         prob = children[usize::from(bit)];
     }
@@ -124,7 +124,7 @@ impl NumCoder {
         let bits = slot as u32;
         let modeled = bits.min(MODELED_BITS);
         let raw = bits - modeled;
-        let node = decode_tree(dec, &mut self.mantissa[slot].probs, modeled);
+        let node = decode_tree(dec, &mut self.mantissa[slot & (SLOTS - 1)].probs, modeled);
         let top = (node ^ (1 << modeled)) as u64;
         let n = (1u64 << bits) | (top << raw) | dec.direct(raw);
         n - 1
