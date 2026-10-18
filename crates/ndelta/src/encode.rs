@@ -1062,6 +1062,10 @@ const TEXT_SEGMENT_LOG: u32 = 20;
 
 /// New data before a text window that its parse indexes ([`Shared::parse_after`]).
 const WINDOW_PREFIX: usize = 4 << 20;
+/// Of the new data before that, every this many positions go to the long-string index...
+const FAR_PREFIX_STRIDE: usize = 4;
+/// ...but no more than this many per window (the stride grows on very large data).
+const FAR_PREFIX_POSITIONS: usize = 4 << 20;
 
 /// Percentage of the windows coded apart that the stream of windows copying from the ones
 /// before must come within to be kept: it decodes on one thread (iptv CSV −1.6%, decode 8.6 →
@@ -3094,12 +3098,22 @@ impl<'a> Shared<'a> {
     }
 
     /// The optimal parse of `upto[begin..]`, copying also from `upto[..begin]` (the window
-    /// just before, `WINDOW_PREFIX` bytes of it, indexed first). Positions are those of `upto`.
+    /// just before, `WINDOW_PREFIX` bytes of it, indexed first, and sparsely what is before
+    /// that). Positions are those of `upto`.
     fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
         let cfg = self.config_for(&upto[begin..]);
         let mut parser = self.parser(upto, 0, cursor, cfg);
         parser.begin = begin;
-        for p in begin.saturating_sub(WINDOW_PREFIX)..begin {
+        // The new data before that, sparsely, in the long-string index: repeats further back
+        // (a 49 MB JSON from a 3 MB one: −10%).
+        let near = begin.saturating_sub(WINDOW_PREFIX);
+        let stride = (near / FAR_PREFIX_POSITIONS).max(FAR_PREFIX_STRIDE);
+        if let Some(t) = parser.long_target.as_mut() {
+            for p in (0..near).step_by(stride) {
+                t.insert(upto, p);
+            }
+        }
+        for p in near..begin {
             parser.target_index.insert(upto, p);
             if let Some(t) = parser.long_target.as_mut() {
                 t.insert(upto, p);
