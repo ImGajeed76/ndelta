@@ -23,9 +23,13 @@ fn invalid(e: Error) -> io::Error {
 /// A segment to decode: base cursor, layout, body and the length it rebuilds.
 type Segment = (usize, u64, Vec<u8>, usize);
 
+/// Bytes [`read_window`] reserves at most before reading.
+const WINDOW_RESERVE: usize = 1 << 24;
+
 /// Reads up to `limit` bytes, fewer only at the end of the stream.
 fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(limit);
+    // A damaged length may claim gigabytes: memory grows only with what arrives.
+    let mut buf = Vec::with_capacity(limit.min(WINDOW_RESERVE));
     reader.by_ref().take(limit as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }

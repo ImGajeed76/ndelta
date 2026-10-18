@@ -1577,9 +1577,6 @@ pub(crate) fn decode_separated(
     let (header, used) = crate::read_varint(data)?;
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
     let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
-    if count > new_len {
-        return Err(Error::Corrupt);
-    }
     if mode.inline() {
         // Inline modes code no separate literals; their count says which models they use.
         let models = InlineModels::from_bits(count).ok_or(Error::Corrupt)?;
@@ -1591,6 +1588,9 @@ pub(crate) fn decode_separated(
             mode.approximate(),
             models,
         );
+    }
+    if count > new_len {
+        return Err(Error::Corrupt);
     }
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;
