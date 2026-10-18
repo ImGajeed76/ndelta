@@ -253,8 +253,8 @@ impl Options {
     pub const MAX_LEVEL: u8 = 5;
 
     /// Effort: 0 decodes fastest (raw operations, about half of gdelta's size), 1 is the
-    /// fastest of the compressed levels, 2 parses as 3 but codes text for fast decoding
-    /// (larger deltas of heavily changed text, decoded about three times as fast), 3 is the
+    /// fastest of the compressed levels, 2 parses as 3 but codes for fast decoding as level 1
+    /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
     /// default and 5 makes the smallest deltas (it also expands xz archives and rewrites
     /// ARM64 branches). 4 and above mean 5. The decoder does not need to know the level.
     #[must_use]

@@ -3452,6 +3452,11 @@ impl<'a> Shared<'a> {
             Layout::Separated
         };
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+        // Level 2 codes binary data in the fast layout's approximate form, as level 1 does,
+        // for decoding speed.
+        if cfg.fast_slack == FAST_ALWAYS && !self.looks_textual(new) {
+            return scan_coding(base, new, ops, cursor, false);
+        }
         if cfg.approx_parse {
             // Approximate copies are all it can be coded as: as parsed, and chained along
             // their diagonals.
