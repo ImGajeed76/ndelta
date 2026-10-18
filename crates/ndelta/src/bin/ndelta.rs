@@ -13,12 +13,12 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 usage:
-  ndelta encode [-0|-1|-3|-5] [--stream] BASE NEW [-o DELTA]
+  ndelta encode [-0|-1|-2|-3|-5] [--stream] BASE NEW [-o DELTA]
                                                write a delta that turns BASE into NEW
   ndelta decode BASE DELTA [-o NEW]            rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
--3 default, -5 smallest. --stream reads NEW window by window
+-2 as -3 with text coded for fast decoding, -3 default, -5 smallest. --stream reads NEW window by window
 (bounded memory for huge files), without the archive and executable layers.";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -137,7 +137,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
         } else if let Some(digit) = arg.strip_prefix('-').filter(|d| d.len() == 1) {
             let l: u8 = digit.parse().map_err(|_| format!("unknown option {arg}"))?;
             if l > 6 {
-                return Err("level must be -0, -1, -3 or -5".to_owned());
+                return Err("level must be -0, -1, -2, -3 or -5".to_owned());
             }
             level = Some(l);
         } else {

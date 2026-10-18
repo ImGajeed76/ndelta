@@ -19,6 +19,14 @@ pub(crate) const REPS: usize = 4;
 const TARGET_REP: bool = true;
 /// How many target distances before the last one a target copy may name by index.
 pub(crate) const OLDER_TARGETS: usize = 3;
+/// How far from one of the recent target distances a target copy may be coded as that
+/// distance and the difference (rows of a table each one record further back).
+pub(crate) const NEAR_TARGET: usize = 16;
+/// Only target distances this far back have near ones: shorter ones cost as little coded
+/// in full (iptv logos CSV +0.7% with all).
+const NEAR_MIN_DIST: usize = 1024;
+/// Probability (of 4096) that a fresh target distance is not near a recent one, to start with.
+const NEAR_PRIOR: u16 = 3900;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
 /// the last copy replaced base bytes one for one: the cheap way back after a substitution.
 pub(crate) const DIAGONAL: usize = REPS;
@@ -241,6 +249,27 @@ impl State {
         }
     }
 
+    /// The recent target distance of at least [`NEAR_MIN_DIST`] closest to `dist`, within
+    /// [`NEAR_TARGET`] (but not equal):
+    /// its index (the last one, then the older ones), the difference's size less one, and
+    /// whether `dist` is below it.
+    pub(crate) fn near_target(&self, dist: usize) -> Option<(usize, usize, bool)> {
+        let recent = [
+            self.target_dist,
+            self.older_targets[0] as usize,
+            self.older_targets[1] as usize,
+            self.older_targets[2] as usize,
+        ];
+        let mut best: Option<(usize, usize, bool)> = None;
+        for (k, &r) in recent.iter().enumerate() {
+            let gap = r.abs_diff(dist);
+            if r >= NEAR_MIN_DIST && gap != 0 && gap <= NEAR_TARGET && best.is_none_or(|b| gap - 1 < b.1) {
+                best = Some((k, gap - 1, dist < r));
+            }
+        }
+        best
+    }
+
     /// Which of the older target distances `dist` is.
     fn older_target(&self, dist: usize) -> Option<usize> {
         self.older_targets
@@ -353,12 +382,18 @@ struct OpProbs {
     is_copy_binary: [[Prob; STATES]; BINARY_CLASSES * BINARY_CLASSES],
     /// Whether the copy flag is in the context of binary data.
     binary: bool,
+    /// Whether target distances may be coded as near recent ones ([`State::near_target`]).
+    near: bool,
     is_rep0: [Prob; STATES],
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
     is_target_rep: [Prob; STATES],
     is_target_old: [Prob; STATES],
     target_old_index: BitTree<4>,
+    is_target_near: [Prob; STATES],
+    target_near_index: BitTree<4>,
+    target_near_below: Prob,
+    target_near_gap: BitTree<NEAR_TARGET>,
     /// Lengths of target copies at a repeated distance, from 1.
     len_target_rep: NumCoder,
     is_delta_rep: [Prob; STATES],
@@ -377,12 +412,17 @@ impl OpProbs {
             is_copy_by: [[0; STATES]; FLAG_CLASSES - 1],
             is_copy_binary: [[0; STATES]; BINARY_CLASSES * BINARY_CLASSES],
             binary: false,
+            near: true,
             is_rep0: [0; STATES],
             is_rep: [0; STATES],
             is_target: [0; STATES],
             is_target_rep: [0; STATES],
             is_target_old: [0; STATES],
             target_old_index: BitTree::new(),
+            is_target_near: [0; STATES],
+            target_near_index: BitTree::new(),
+            target_near_below: 0,
+            target_near_gap: BitTree::new(),
             len_target_rep: NumCoder::new(),
             is_delta_rep: [0; STATES],
             rep_index: std::array::from_fn(|_| BitTree::new()),
@@ -421,6 +461,10 @@ impl OpProbs {
         self.is_target_old.iter_mut().for_each(&mut *f);
         self.target_old_index.visit(f);
         self.len_target_rep.visit(f);
+        self.is_target_near.iter_mut().for_each(&mut *f);
+        self.target_near_index.visit(f);
+        f(&mut self.target_near_below);
+        self.target_near_gap.visit(f);
     }
 
     /// The copy flag in operation context `context` after the bytes `ctx` ([`lit_pair`]).
@@ -462,6 +506,7 @@ impl OpProbs {
                 i += 1;
             });
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
+            probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
             probs
         })
     }
@@ -501,9 +546,15 @@ impl Model {
     /// Uses the models `models` names.
     pub(crate) fn set_up(&mut self, models: InlineModels) {
         self.p.binary = models.binary;
+        self.p.near = !models.exact_targets;
         if models.mixed {
             self.lit.mix_binary(models.order2);
         }
+    }
+
+    /// Codes target distances only as they are ([`InlineModels::exact_targets`]).
+    pub(crate) fn exact_targets(&mut self, exact: bool) {
+        self.p.near = !exact;
     }
 
     /// Learns literal statistics from `base`. Must happen before the first literal is coded;
@@ -530,7 +581,9 @@ impl Model {
         byte: u8,
         matched: Option<u8>,
     ) {
+        crate::rc::cost_cat(0);
         enc.bit(self.p.copy_flag(st.ctx(), ctx), false);
+        crate::rc::cost_cat(4);
         let key = literal_key(ctx, slot);
         if self.lit.mixes() {
             self.lit.encode_mixed(
@@ -588,6 +641,7 @@ impl Model {
         len: usize,
         ctx: u16,
     ) {
+        crate::rc::cost_cat(0);
         enc.bit(self.p.copy_flag(st.ctx(), ctx), true);
         self.encode_copy_body(enc, st, copy, len);
     }
@@ -618,15 +672,19 @@ impl Model {
     ) {
         let s = st.ctx();
         let last = st.last();
+        crate::rc::cost_cat(1);
         match copy {
             Src::Rep(0) => {
                 enc.bit(&mut self.p.is_rep0[s], true);
+                crate::rc::cost_cat(3);
                 self.p.len[0].encode(enc, len as u64 - 1);
             }
             Src::Rep(i) => {
                 enc.bit(&mut self.p.is_rep0[s], false);
                 enc.bit(&mut self.p.is_rep[s], true);
+                crate::rc::cost_cat(2);
                 self.p.rep_index[last].encode(enc, i - 1);
+                crate::rc::cost_cat(3);
                 self.p.len[1].encode(enc, len as u64 - 1);
             }
             Src::Base(offset) => {
@@ -636,6 +694,7 @@ impl Model {
                 if let Some(repeat) = st.repeat_delta() {
                     enc.bit(&mut self.p.is_delta_rep[s], offset == repeat);
                     if offset == repeat {
+                        crate::rc::cost_cat(3);
                         self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
                         st.apply(copy, len);
                         self.after_copy();
@@ -653,7 +712,9 @@ impl Model {
                 } else {
                     offset - cursor
                 };
+                crate::rc::cost_cat(2);
                 self.p.base_dist.encode(enc, dist as u64 - 1);
+                crate::rc::cost_cat(3);
                 self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
             }
             Src::Target(dist) => {
@@ -669,14 +730,29 @@ impl Model {
                     if st.older_targets[0] != 0 {
                         enc.bit(&mut self.p.is_target_old[s], older.is_some());
                     }
-                    match older {
-                        Some(k) => self.p.target_old_index.encode(enc, k),
-                        None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                    crate::rc::cost_cat(2);
+                    if let Some(k) = older {
+                        self.p.target_old_index.encode(enc, k);
+                    } else {
+                        let near = st.near_target(dist).filter(|_| self.p.near);
+                        if self.p.near && st.target_dist != 0 {
+                            enc.bit(&mut self.p.is_target_near[s], near.is_some());
+                        }
+                        match near {
+                            Some((k, gap, below)) => {
+                                self.p.target_near_index.encode(enc, k);
+                                enc.bit(&mut self.p.target_near_below, below);
+                                self.p.target_near_gap.encode(enc, gap);
+                            }
+                            None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                        }
                     }
                 }
                 if st.repeats_target(dist) {
+                    crate::rc::cost_cat(3);
                     self.p.len_target_rep.encode(enc, len as u64 - 1);
                 } else {
+                    crate::rc::cost_cat(3);
                     self.p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
                 }
             }
@@ -715,6 +791,28 @@ impl Model {
     #[cfg(feature = "research")]
     pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
         self.src_price(st, copy, 0) + self.len_price(st, copy, len)
+    }
+
+    /// Price of a target distance that is neither the last one nor an older one.
+    fn fresh_target_price(&self, st: &State, s: usize, dist: usize) -> u32 {
+        let near = st.near_target(dist).filter(|_| self.p.near);
+        let flag = if !self.p.near || st.target_dist == 0 {
+            0
+        } else {
+            price(self.p.is_target_near[s], near.is_some())
+        };
+        flag + match near {
+            Some((k, gap, below)) => {
+                self.p.target_near_index.price(k)
+                    + price(self.p.target_near_below, below)
+                    + self.p.target_near_gap.price(gap)
+            }
+            None => self.p.target_dist.cached_price(
+                dist as u64 - 1,
+                &self.target_dist_prices,
+                self.epoch,
+            ),
+        }
     }
 
     /// Price of announcing a copy and its source, without the length.
@@ -776,17 +874,9 @@ impl Model {
                                 }
                                 None if st.older_targets[0] != 0 => {
                                     price(self.p.is_target_old[s], false)
-                                        + self.p.target_dist.cached_price(
-                                            dist as u64 - 1,
-                                            &self.target_dist_prices,
-                                            self.epoch,
-                                        )
+                                        + self.fresh_target_price(st, s, dist)
                                 }
-                                None => self.p.target_dist.cached_price(
-                                    dist as u64 - 1,
-                                    &self.target_dist_prices,
-                                    self.epoch,
-                                ),
+                                None => self.fresh_target_price(st, s, dist),
                             }
                     };
             }
@@ -1184,6 +1274,22 @@ fn decode_copy(
                 Some(&d) if d != 0 => u64::from(d),
                 _ => return Err(Error::Corrupt),
             }
+        } else if p.near && st.target_dist != 0 && dec.bit(&mut p.is_target_near[s]) {
+            let k = p.target_near_index.decode(dec);
+            let below = dec.bit(&mut p.target_near_below);
+            let gap = p.target_near_gap.decode(dec) as u64 + 1;
+            let recent = match k {
+                0 => st.target_dist as u64,
+                k => u64::from(st.older_targets[k - 1]),
+            };
+            if recent == 0 {
+                return Err(Error::Corrupt);
+            }
+            if below {
+                recent.checked_sub(gap).ok_or(Error::Corrupt)?
+            } else {
+                recent + gap
+            }
         } else {
             p.target_dist.decode(dec) + 1
         };
@@ -1354,6 +1460,9 @@ pub(crate) struct InlineModels {
     pub(crate) order2: bool,
     /// Copy flags are in the contexts of binary data ([`binary_flag_class`]).
     pub(crate) binary: bool,
+    /// Target distances are coded only as they are, never as near a recent one (binary
+    /// data: its near distances cost more than they saved, vim +30%).
+    pub(crate) exact_targets: bool,
     /// Encoder only (approximate copies code it themselves): whether their flags know the
     /// maps' predictions ([`crate::approx::Approx::predicting`]).
     pub(crate) predicted: bool,
@@ -1364,29 +1473,34 @@ impl InlineModels {
         mixed: false,
         order2: false,
         binary: false,
+        exact_targets: false,
         predicted: false,
     };
 
     pub(crate) const fn bits(self) -> u64 {
-        self.mixed as u64 | (self.binary as u64) << 1 | (self.order2 as u64) << 2
+        self.mixed as u64
+            | (self.binary as u64) << 1
+            | (self.order2 as u64) << 2
+            | (self.exact_targets as u64) << 3
     }
 
     const fn from_bits(bits: usize) -> Option<Self> {
         // The order-2 contexts belong to the mixed model.
-        if bits > 7 || bits & 5 == 4 {
+        if bits > 15 || bits & 5 == 4 {
             return None;
         }
         Some(Self {
             mixed: bits & 1 == 1,
             order2: bits & 4 == 4,
             binary: bits & 2 == 2,
+            exact_targets: bits & 8 == 8,
             predicted: false,
         })
     }
 
     /// Whether these are only the plain models.
     pub(crate) const fn plain(self) -> bool {
-        !self.mixed && !self.binary
+        !self.mixed && !self.binary && !self.exact_targets
     }
 }
 
@@ -1484,6 +1598,7 @@ pub(crate) fn decode_separated(
     let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
+    model.p.near = mode == LiteralMode::Raw;
     let mut st = State::at(cursor);
     let mut approx = mode.approximate();
     let mut next = 0usize;

@@ -13,7 +13,8 @@ let new = b"fn main() {\n    println!(\"hello, world\");\n}\n";
 let delta = ndelta::encode(base, new);
 assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 
-// Levels: 0 (fastest to decode), 1 (fastest compressed), 3 (default), 5 (smallest).
+// Levels: 0 (fastest to decode), 1 (fastest compressed), 2 (as 3, text decodes faster),
+// 3 (default), 5 (smallest).
 let small = ndelta::encode_with(base, new, ndelta::Options::level(5));
 ```
 
@@ -21,7 +22,7 @@ Command line:
 
 ```
 cargo install --path crates/ndelta
-ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -3 default, -5 smallest
+ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 default, -5 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ```

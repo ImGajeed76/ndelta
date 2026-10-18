@@ -613,7 +613,8 @@ pub(crate) struct Config {
     greedy: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
-    /// Percent by which the fast layout may be larger than the adaptive one and still win.
+    /// Percent by which the fast layout may be larger than the adaptive one and still win;
+    /// [`FAST_ALWAYS`]: kept without coding the adaptive one.
     fast_slack: usize,
     /// Whether the greedy parser looks one position ahead before taking a match.
     lazy: bool,
@@ -883,20 +884,8 @@ impl Config {
                 good: 0,
             },
             2 => Self {
-                scan: false,
-                touch: false,
-                small_binary_segments: true,
-                far_stride: 8,
-                greedy: false,
-                fast: true,
-                fast_slack: 10,
-                lazy: false,
-                nice: 32,
-                all_lengths: 4,
-                skip_after: 64,
-                separate_slack: 2,
-                race: false,
-                ..Self::level(1)
+                fast_slack: FAST_ALWAYS,
+                ..Self::level(3)
             },
             3 => Self {
                 fast: true,
@@ -2872,6 +2861,7 @@ impl<'a> Shared<'a> {
             order2: mixed && textual,
             binary: binary
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
+            exact_targets: !textual,
             predicted: cfg.predicted_flags,
         }
     }
@@ -3136,7 +3126,17 @@ impl<'a> Shared<'a> {
         {
             parser.approx_min = cfg.approximate_runs;
         }
+        #[cfg(feature = "research")]
+        let _ = crate::rc::cost::take();
         parser.run();
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDCOST").is_some() {
+            let b = crate::rc::cost::take();
+            eprintln!(
+                "cost KB: copy flags {:.1} source {:.1} distances {:.1} lengths {:.1} literals {:.1}",
+                b[0] / 8e3, b[1] / 8e3, b[2] / 8e3, b[3] / 8e3, b[4] / 8e3
+            );
+        }
         cfg.approx_parse = parser.inexact;
         cfg.approx_copies = parser.followed;
         #[cfg(feature = "research")]
@@ -3453,6 +3453,9 @@ impl<'a> Shared<'a> {
         if cfg.scan || cfg.approx_copies {
             // Not the stream joined from text windows, which one thread codes and decodes.
             return scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
+        }
+        if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
+            return (crate::fast::encode(new, ops, cursor), Layout::Fast);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
@@ -4380,6 +4383,10 @@ fn inline_or_separated(
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
 const FAST_SLACK_BYTES: usize = 2;
+/// [`Config::fast_slack`] of level 2: text always in the fast layout, which decodes about
+/// three times as fast as the adaptive one (records of a 6 MB CSV: 411 KB in 12 ms against
+/// 259 KB in 28 ms).
+const FAST_ALWAYS: usize = usize::MAX;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;
@@ -4561,6 +4568,7 @@ fn write_separated(
         );
     }
     let mut model = Model::new();
+    model.exact_targets(mode != LiteralMode::Raw);
     let mut approx = mode.approximate().map(|a| a.predicting(models.predicted));
     let mut st = State::at(cursor);
     let mut run = 0;

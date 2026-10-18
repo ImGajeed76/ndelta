@@ -101,7 +101,15 @@ plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy fi
 whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
 distance follows. A target copy that does not repeat the previous distance codes, if an
 older target distance exists, whether it is one of them, and then a 2-bit index into them
-instead of a distance. A target copy at the previous target distance may be 1 or 2 bytes
+instead of a distance. Otherwise, where near codes are on (below) and the previous target
+distance is not 0, a flag says whether the distance is near a recent one: then a 2-bit index
+(0 the previous target distance, 1–3 the older ones; it must not be 0), a flag whether the
+distance is below it, and the difference minus one in a 4-bit tree (1 to 16) follow instead
+of the distance. An encoder may use near codes only for recent distances of at least 1024.
+The near flag starts at probability 3900/4096 of not near (update count 2); the others at ½.
+Near codes are on in the inline layout and the separated layout's mode `0`, and in the
+inline modes unless model flag bit 3 is set; off in the other separated modes.
+A target copy at the previous target distance may be 1 or 2 bytes
 long; its length minus one has its own number coder (other target copies: length minus 3).
 
 ## Separated layout
@@ -202,8 +210,11 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 7; bit 2 only
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 15; bit 2 only
 with bit 0):
+
+- bit 3, **exact target distances**: no near codes for target distances (encoders set it for
+  binary data, whose near distances cost more than they saved).
 
 - bit 1, **binary contexts** (encoders use them in heavily changed binary segments):
   - the copy flag's byte class (above) is replaced by the pair of classes of the byte before

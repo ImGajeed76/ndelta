@@ -584,6 +584,38 @@ fn write(
         std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
     let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
         std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
+    #[cfg(feature = "research")]
+    if crate::tune::get("FASTSTATS", 0) == 1 {
+        let mut bits = [0f64; 6];
+        let mut n = [0u64; 6];
+        for item in items {
+            match *item {
+                Item::Bits(_, count) => {
+                    bits[5] += f64::from(count);
+                    n[5] += 1;
+                }
+                Item::Symbol { group, ctx, symbol } => {
+                    let g = usize::from(group);
+                    if g >= FIELD_GROUP {
+                        continue;
+                    }
+                    let table = match g {
+                        RUNS_GROUP => runs[usize::from(ctx)],
+                        SOURCES_GROUP => sources[usize::from(ctx)],
+                        LENGTHS_GROUP => lengths[usize::from(ctx)],
+                        _ => literals[usize::from(t.literal_context[usize::from(ctx)])],
+                    };
+                    let f = table.freq(usize::from(symbol)).max(1);
+                    bits[g] += f64::from(SCALE_BITS) - f64::from(f).log2();
+                    n[g] += 1;
+                }
+            }
+        }
+        eprintln!(
+            "fast: runs {:.0} KB/{} sources {:.0}/{} lengths {:.0}/{} literals {:.0}/{} raw {:.0}/{}",
+            bits[0] / 8e3, n[0], bits[1] / 8e3, n[1], bits[2] / 8e3, n[2], bits[3] / 8e3, n[3], bits[5] / 8e3, n[5]
+        );
+    }
     let mut enc = crate::fse::Encoder::new();
     for item in items.iter().rev().chain(header.iter().rev()) {
         match *item {

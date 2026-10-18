@@ -1055,3 +1055,29 @@ fn pe_relocations_are_filtered() {
     cut[0x400 + 4] = 0xff;
     check(&base, &cut);
 }
+
+#[test]
+fn table_rows_a_day_apart_roundtrip() {
+    // One row per county and day: each new row copies the row a day before, whose distance
+    // moves by a byte or two as the numbers' widths change (near target distances).
+    let mut rng = Rng(0x5eed_7ab1e);
+    let counties: Vec<String> = (0..600).map(|k| format!("USA-{:05},County {k},State {}", 1000 + k * 7, k % 50)).collect();
+    let mut cases: Vec<usize> = (0..counties.len()).map(|_| rng.below(5000)).collect();
+    let mut days = Vec::new();
+    for day in 0..12 {
+        let mut text = String::new();
+        for (c, name) in counties.iter().enumerate() {
+            cases[c] += rng.below(40);
+            let avg = cases[c] * 100 / 7;
+            let line = format!("2023-03-{:02},{name},{},{}.{:02},{}\n", day + 1, cases[c], avg / 100, avg % 100, rng.below(3));
+            text.push_str(&line);
+        }
+        days.push(text);
+    }
+    let base = days[..8].concat().into_bytes();
+    let new = days[4..].concat().into_bytes();
+    for level in 0..=ndelta::Options::MAX_LEVEL {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
+    }
+}

@@ -208,6 +208,8 @@ impl Encoder {
 
     #[inline(always)]
     pub(crate) fn bit(&mut self, prob: &mut Prob, bit: bool) {
+        #[cfg(feature = "research")]
+        cost::add(-(f64::from(if bit { PROB_ONE - get(*prob) } else { get(*prob) }) / f64::from(PROB_ONE)).log2());
         let bound = (self.range >> PROB_BITS) * get(*prob);
         if bit {
             self.low += u64::from(bound);
@@ -283,6 +285,8 @@ impl Encoder {
 
     /// Writes the low `count` bits of `value`, most significant first, at probability 1/2.
     pub(crate) fn direct(&mut self, value: u64, count: u32) {
+        #[cfg(feature = "research")]
+        cost::add(f64::from(count));
         let mut left = count;
         while left > 0 {
             let take = left.min(DIRECT_CHUNK);
@@ -518,6 +522,41 @@ pub(crate) fn fine_cost(prob: FineProb, bit: bool) -> f64 {
     -(if bit { 1.0 - p0 } else { p0 }).log2()
 }
 
+/// Research: coded bits by category ([`cat`]), from the encoder's probabilities.
+#[cfg(feature = "research")]
+pub(crate) mod cost {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static CAT: Cell<usize> = const { Cell::new(0) };
+        static BITS: RefCell<[f64; 8]> = const { RefCell::new([0.0; 8]) };
+    }
+
+    pub(crate) fn add(bits: f64) {
+        let c = CAT.with(Cell::get);
+        BITS.with(|b| b.borrow_mut()[c] += bits);
+    }
+
+    pub(crate) fn set(c: usize) {
+        CAT.with(|x| x.set(c));
+    }
+
+    /// Bits per category since the last call: copy flags, source flags, distances, lengths,
+    /// literals, other.
+    #[must_use]
+    pub(crate) fn take() -> [f64; 8] {
+        BITS.with(|b| std::mem::take(&mut *b.borrow_mut()))
+    }
+}
+
+/// Research: the category the next coded bits count in.
+#[inline(always)]
+#[allow(unused_variables)]
+pub(crate) fn cost_cat(c: usize) {
+    #[cfg(feature = "research")]
+    cost::set(c);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,3 +748,4 @@ mod tests {
         assert!(!Decoder::new(&out).bit(&mut p));
     }
 }
+
