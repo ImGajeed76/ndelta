@@ -608,6 +608,9 @@ pub(crate) struct Config {
     sa_side: usize,
     sa_steps: usize,
     nice: usize,
+    /// Copies are offered at every length up to this, and at their whole length: with only
+    /// 24, long copies were split into 24-byte repeat copies (fair3 tuning L5 at 128: documents
+    /// −1.16%, source −1.08%, for 2–5% more encode instructions).
     all_lengths: usize,
     skip_after: usize,
     greedy: bool,
@@ -912,7 +915,7 @@ impl Config {
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 128,
-                all_lengths: 24,
+                all_lengths: 128,
                 skip_after: 256,
                 greedy: false,
                 fast: false,
