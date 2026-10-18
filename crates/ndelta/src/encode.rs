@@ -3376,8 +3376,10 @@ impl<'a> Shared<'a> {
             return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
         }
         // A parse priced with the mixed model codes smaller with it (L5: same sizes, 3–5% less
-        // encode time without the race).
-        if self.parses_mixed(cfg, new) {
+        // encode time without the race). Text is also coded without it: mixing decodes more
+        // slowly, and keeps only where clearly smaller.
+        let textual = self.looks_textual(new);
+        if self.parses_mixed(cfg, new) && !textual {
             return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
         }
         let unmixed = InlineModels {
@@ -3392,7 +3394,8 @@ impl<'a> Shared<'a> {
         };
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
-        if plain.0.len() <= first.0.len() {
+        let gain = if textual { MIX_TEXT_GAIN } else { 0 };
+        if plain.0.len() * (100 - gain) <= first.0.len() * 100 {
             plain
         } else {
             first
@@ -4383,6 +4386,10 @@ fn inline_or_separated(
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
 const FAST_SLACK_BYTES: usize = 2;
+/// Percent by which mixed literals must make text smaller to be kept: they decode more slowly
+/// (a 5.9 MB CSV at level 5: 230,805 bytes in 40 ms mixed, 237,852 in 25 without; at 10 Mbit/s
+/// the smaller one arrives later).
+const MIX_TEXT_GAIN: usize = 4;
 /// [`Config::fast_slack`] of level 2: text always in the fast layout, which decodes about
 /// three times as fast as the adaptive one (records of a 6 MB CSV: 411 KB in 12 ms against
 /// 259 KB in 28 ms).
