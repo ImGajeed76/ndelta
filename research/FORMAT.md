@@ -54,6 +54,11 @@ state:
 - `removed`: a range of the base (start, length; length 0 before the first): what the last
   edit removed. A base-sourced copy (any but `Target`) from `o` with `last_end < o ≤
   last_end + 64` sets it to `(last_end, o − last_end)` before the copy's own effects.
+- `pos`: bytes of output in this stream so far; `target_at`: `pos` where the last target copy
+  started (none before the first). A target copy sets `target_at` to `pos` before `pos`
+  advances; literals and every copy advance `pos` by their length. The *again* distance is
+  `pos − target_at`, if there was a target copy and it differs from the previous target
+  distance.
 
 Copy sources:
 
@@ -102,7 +107,9 @@ probability 1/64.
 Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
 plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy first codes
 whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
-distance follows. A target copy that does not repeat the previous distance codes, if an
+distance follows. A target copy that does not repeat the previous distance codes, where the again distance
+exists, whether it is the again distance (flag per operation context, starting at 3950/4096
+of not, update count 2; if so, nothing more about the distance follows), then, if an
 older target distance exists, whether it is one of them, and then a 2-bit index into them
 instead of a distance. Otherwise, where near codes are on (below) and the previous target
 distance is not 0, a flag says whether the distance is near a recent one: then a 2-bit index

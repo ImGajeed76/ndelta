@@ -1198,6 +1198,6 @@ fn renamed_identifier_costs_little_per_place() {
     check(&base, &new);
     for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert!(delta.len() < 450, "level {level}: {} bytes", delta.len());
+        assert!(delta.len() < 150, "level {level}: {} bytes", delta.len());
     }
 }

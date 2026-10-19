@@ -29,6 +29,9 @@ pub(crate) const NEAR_MIN_DIST: usize = 1024;
 const NEAR_PRIOR: u16 = 3900;
 /// Probability (of 4096) that a base copy's length is not the predicted one, to start with.
 const PREDICT_PRIOR: u16 = 3800;
+/// Probability (of 4096) that a target copy does not start where the last one did, to start
+/// with.
+const AGAIN_PRIOR: u16 = 3950;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
 /// the last copy replaced base bytes one for one: the cheap way back after a substitution.
 pub(crate) const DIAGONAL: usize = REPS;
@@ -99,6 +102,9 @@ const fn flag_class(before: u8) -> usize {
     }
 }
 
+/// `State::target_at` before the first target copy.
+const NO_TARGET: usize = usize::MAX;
+
 /// Skips of at most this many base bytes count as removed text (`State::removed`).
 const REMOVED_MAX: usize = 64;
 /// Bytes before the removed text that the second length prediction looks for too.
@@ -128,6 +134,10 @@ pub(crate) struct State {
     /// The base bytes the last base copy skipped after the one before it (start, length; 0:
     /// none): what an edit removed, which the same edit elsewhere removes again.
     removed: (usize, usize),
+    /// Bytes of output so far, and where the last target copy started (`NO_TARGET`: none):
+    /// what an edit inserted, which the same edit elsewhere inserts again.
+    pos: usize,
+    target_at: usize,
 }
 
 impl State {
@@ -151,6 +161,8 @@ impl State {
             kind: 0,
             phase: 0,
             removed: (0, 0),
+            pos: 0,
+            target_at: NO_TARGET,
         }
     }
 
@@ -176,6 +188,7 @@ impl State {
 
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn push_literals(&mut self, count: usize) {
+        self.pos += count;
         self.phase = self.phase.wrapping_add(count as u8) & 3;
         self.run += count;
         self.push(Class::Lit);
@@ -245,6 +258,14 @@ impl State {
         } else {
             (self.removed.1 > 0).then_some(self.removed)
         }
+    }
+
+    /// The target distance back to where the last target copy started, if it is not the last
+    /// target distance itself: the text the last such copy inserted, inserted again.
+    fn target_again(&self) -> Option<usize> {
+        (self.target_at != NO_TARGET)
+            .then(|| self.pos - self.target_at)
+            .filter(|&d| d != self.target_dist)
     }
 
     pub(crate) fn base_offset(&self, copy: Src) -> Option<usize> {
@@ -335,6 +356,10 @@ impl State {
         if let Some(removed) = self.base_offset(copy).and_then(|o| self.removed_for(o)) {
             self.removed = removed;
         }
+        if let Src::Target(_) = copy {
+            self.target_at = self.pos;
+        }
+        self.pos += len;
         self.phase = self.phase.wrapping_add(len as u8) & 3;
         self.kind = match copy {
             Src::Rep(0) => 1,
@@ -429,6 +454,8 @@ struct OpProbs {
     is_rep: [Prob; STATES],
     is_target: [Prob; STATES],
     is_target_rep: [Prob; STATES],
+    /// Whether a target copy starts where the last one did ([`State::target_again`]).
+    is_target_again: [Prob; STATES],
     is_target_old: [Prob; STATES],
     target_old_index: BitTree<4>,
     is_target_near: [Prob; STATES],
@@ -462,6 +489,7 @@ impl OpProbs {
             is_rep: [0; STATES],
             is_target: [0; STATES],
             is_target_rep: [0; STATES],
+            is_target_again: [0; STATES],
             is_target_old: [0; STATES],
             target_old_index: BitTree::new(),
             is_target_near: [0; STATES],
@@ -567,6 +595,7 @@ impl OpProbs {
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
             probs.len_predicted = [[crate::rc::make_prob(PREDICT_PRIOR, PRIOR_COUNT); 3]; 2];
+            probs.is_target_again = [crate::rc::make_prob(AGAIN_PRIOR, PRIOR_COUNT); STATES];
             probs
         })
     }
@@ -908,33 +937,7 @@ impl Model {
                 enc.bit(&mut self.p.is_rep0[s], false);
                 enc.bit(&mut self.p.is_rep[s], false);
                 enc.bit(&mut self.p.is_target[s], true);
-                let repeat = dist == st.target_dist;
-                if TARGET_REP {
-                    enc.bit(&mut self.p.is_target_rep[s], repeat);
-                }
-                if !(TARGET_REP && repeat) {
-                    let older = st.older_target(dist);
-                    if st.older_targets[0] != 0 {
-                        enc.bit(&mut self.p.is_target_old[s], older.is_some());
-                    }
-                    crate::rc::cost_cat(2);
-                    if let Some(k) = older {
-                        self.p.target_old_index.encode(enc, k);
-                    } else {
-                        let near = st.near_target(dist).filter(|_| self.p.near);
-                        if self.p.near && st.target_dist != 0 {
-                            enc.bit(&mut self.p.is_target_near[s], near.is_some());
-                        }
-                        match near {
-                            Some((k, gap, below)) => {
-                                self.p.target_near_index.encode(enc, k);
-                                enc.bit(&mut self.p.target_near_below, below);
-                                self.p.target_near_gap.encode(enc, gap);
-                            }
-                            None => self.p.target_dist.encode(enc, dist as u64 - 1),
-                        }
-                    }
-                }
+                self.encode_target_dist(enc, st, s, dist);
                 if st.repeats_target(dist) {
                     crate::rc::cost_cat(3);
                     self.p.len_target_rep.encode(enc, len as u64 - 1);
@@ -946,6 +949,41 @@ impl Model {
         }
         st.apply(copy, len);
         self.after_copy();
+    }
+
+    /// Codes a target copy's distance in operation context `s` (see [`decode_target_dist`]).
+    fn encode_target_dist(&mut self, enc: &mut Encoder, st: &State, s: usize, dist: usize) {
+        let repeat = dist == st.target_dist;
+        if TARGET_REP {
+            enc.bit(&mut self.p.is_target_rep[s], repeat);
+        }
+        let again = st.target_again();
+        if !(TARGET_REP && repeat) && let Some(again) = again {
+            enc.bit(&mut self.p.is_target_again[s], dist == again);
+        }
+        if !(TARGET_REP && repeat) && again != Some(dist) {
+            let older = st.older_target(dist);
+            if st.older_targets[0] != 0 {
+                enc.bit(&mut self.p.is_target_old[s], older.is_some());
+            }
+            crate::rc::cost_cat(2);
+            if let Some(k) = older {
+                self.p.target_old_index.encode(enc, k);
+            } else {
+                let near = st.near_target(dist).filter(|_| self.p.near);
+                if self.p.near && st.target_dist != 0 {
+                    enc.bit(&mut self.p.is_target_near[s], near.is_some());
+                }
+                match near {
+                    Some((k, gap, below)) => {
+                        self.p.target_near_index.encode(enc, k);
+                        enc.bit(&mut self.p.target_near_below, below);
+                        self.p.target_near_gap.encode(enc, gap);
+                    }
+                    None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                }
+            }
+        }
     }
 
     /// Price split into (flags, distance, length) for research statistics.
@@ -1456,6 +1494,10 @@ fn decode_target_dist(
 ) -> Result<u64, Error> {
     Ok(if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
         st.target_dist as u64
+    } else if let Some(again) = st.target_again()
+        && dec.bit(&mut p.is_target_again[s])
+    {
+        again as u64
     } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
         let k = p.target_old_index.decode(dec);
         match st.older_targets.get(k) {
