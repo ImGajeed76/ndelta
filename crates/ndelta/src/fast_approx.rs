@@ -207,6 +207,14 @@ impl Model {
         }
     }
 
+    /// Whether a field coded as `symbol` is not learned: where fields are placed by gaps, an
+    /// ARM64 reference the relative map predicted (learning it cost a sixth of decoding and
+    /// changed sizes by ±0.03%).
+    #[inline]
+    fn skips_learning(&self, symbol: usize) -> bool {
+        self.gaps && self.arm && symbol >= PREDICTED && (symbol - PREDICTED).is_multiple_of(2)
+    }
+
     /// Places fields by gaps (see [`Model::gaps`]).
     pub(crate) fn gaps(mut self, on: bool) -> Self {
         self.gaps = on;
@@ -773,7 +781,9 @@ impl Model {
                 symbols.push((1, list, index));
                 self.move_to_front(list, index);
             }
-            self.learn(base, src + s, d, shift);
+            if !self.skips_learning(symbol) {
+                self.learn(base, src + s, d, shift);
+            }
             self.record(at + f);
             return s + WORD;
         }
@@ -1033,7 +1043,9 @@ impl Model {
             }
             place.copy_from_slice(&word.to_le_bytes());
             self.record(at + f);
-            self.learn_word(base, q, v, d, shift);
+            if !self.skips_learning(symbol) {
+                self.learn_word(base, q, v, d, shift);
+            }
             return Ok(s + WORD);
         }
         let first = fields.symbol(2, 0)?;

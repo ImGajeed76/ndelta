@@ -458,7 +458,8 @@ else a field starts at `f = k + g` (or the predicted position) and
 is coded as above, in field context `3 + 2 * G + p`, `p` 1 if the reference at `f` predicts
 a change (as `pred` above: `f + 4 <= len` and the map predicts a shift other than `shift`, or
 on ARM64 a change), and the walk goes on at the offset after it (fields are learned as
-above). The gap context `G` is 0 at a copy's start, else by the last field's symbol: 1
+above, except that on ARM64 bases a field coded as a predicted relative difference is not
+learned). The gap context `G` is 0 at a copy's start, else by the last field's symbol: 1
 bytes, 2 a recent difference, 3 and 4 a predicted relative and absolute difference.
 The hot bytes are listed as for candidates (encoders list none on ARM64 bases).
 Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates are
