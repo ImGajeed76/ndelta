@@ -720,6 +720,10 @@ pub(crate) struct Config {
     /// priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source +0.20%;
     /// 4 bits: -0.30%, +0.07%, +0.82%).
     copy_price: u32,
+    /// A repeat or diagonal candidate this long ends the search for a position (see
+    /// `REP_ENOUGH`). Level 2 at 32: fair3 tuning documents -0.11%, data -0.32% (an
+    /// Oxford covid policy CSV 1->2, rows of commas: 22,433 -> 15,943 bytes), source +0.00%.
+    rep_enough: usize,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -954,11 +958,13 @@ impl Config {
                 good: 0,
                 join_share: 0,
                 copy_price: 0,
+                rep_enough: REP_ENOUGH,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
                 join_share: JOIN_SHARE,
                 copy_price: COPY_PRICE,
+                rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
                 ..Self::level(3)
             },
@@ -1025,6 +1031,7 @@ impl Config {
                 good: 0,
                 join_share: 0,
                 copy_price: 0,
+                rep_enough: REP_ENOUGH,
             },
             5 => Self {
                 suffix_array: true,
@@ -1090,6 +1097,7 @@ impl Config {
         c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
         c.good = t("GOOD", c.good);
         c.copy_price = u32::try_from(t("OPCOST", c.copy_price as usize)).unwrap_or(0);
+        c.rep_enough = t("REPENOUGH", c.rep_enough);
         c
     }
 
@@ -1370,6 +1378,8 @@ struct Parser<'a> {
     approx_checked: (usize, usize),
     /// See `Config::copy_price`.
     op_cost: u32,
+    /// See `Config::rep_enough`.
+    rep_enough: usize,
     /// x86-64 code ranges of the base and the shortest run along a diagonal whose differing
     /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
     code: &'a [(usize, usize)],
@@ -1601,7 +1611,7 @@ impl Parser<'_> {
             base_cand(p, cands);
         }
         // A long repeat or diagonal match is rarely beaten by anything the indexes find.
-        if !search || known.get() >= REP_ENOUGH || cands.iter().any(|c| c.len >= REP_ENOUGH) {
+        if !search || known.get() >= self.rep_enough || cands.iter().any(|c| c.len >= self.rep_enough) {
             return known.get() > 0 || !cands.is_empty();
         }
         if let Some(sa) = self.sa {
@@ -3145,6 +3155,7 @@ impl<'a> Shared<'a> {
             followed: false,
             approx_checked: (usize::MAX, 0),
             op_cost: cfg.copy_price,
+            rep_enough: cfg.rep_enough,
             code: &self.x86,
             image: if crate::tune::get("PTRRUN", 1) == 1 {
                 crate::filter::pe_image(self.base).unwrap_or((0, 0))
