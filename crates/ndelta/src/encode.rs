@@ -3568,7 +3568,9 @@ impl<'a> Shared<'a> {
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         // Level 2 codes binary data in the fast layout's approximate form, as level 1 does,
         // for decoding speed.
-        if cfg.fast_slack == FAST_ALWAYS && !self.looks_textual(new) {
+        // Also text-like stretches of binaries that the parse took approximately: in the
+        // separated layout a joined group of caddy's (2 MB) decoded in 10% of all its time.
+        if cfg.fast_slack == FAST_ALWAYS && (!self.looks_textual(new) || cfg.approx_parse) {
             return scan_coding(base, new, ops, cursor, false, true);
         }
         if cfg.approx_parse {
