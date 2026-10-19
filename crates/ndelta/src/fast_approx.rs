@@ -63,12 +63,32 @@ const LENGTH_CLASSES: usize = 16;
 /// bits and whether a reference predicts a change.
 const HERE_STATES: usize = (REPEATS + 1) * 2;
 
+/// The field group of gap symbols (`crate::fast::len_code` codes of the distance from the
+/// end of the last field, or the copy's start, to the next one; to the copy's end after the
+/// last).
+pub(crate) const GAP_GROUP: usize = 3;
+/// Gap contexts: at a copy's start, then by the last field: bytes, a recent difference, a
+/// predicted relative, a predicted absolute reference.
+pub(crate) const GAP_CONTEXTS: usize = 5;
+
+#[inline]
+fn gap_context_after(symbol: usize) -> usize {
+    match symbol {
+        0 => 1,
+        s if s < PREDICTED => 2,
+        s => 3 + (s - PREDICTED) % 2,
+    }
+}
+
 /// Field symbols: 0 bytes follow, `1 + 2 * align + list` a recent difference,
 /// `9 + 2 * align + map` a predicted one (map 0 relative, 1 absolute).
 pub(crate) const FIELD_SYMBOLS: usize = 17;
 const PREDICTED: usize = 9;
-/// Field contexts: a change in a stretch, at a candidate, at a candidate with a prediction.
-pub(crate) const FIELD_CONTEXTS: usize = 3;
+/// Field contexts: a change in a stretch, at a candidate, at a candidate with a prediction;
+/// where fields are placed by gaps, whether a reference predicts the field times the gap
+/// context after the last one.
+pub(crate) const CANDIDATE_FIELD_CONTEXTS: usize = 3;
+pub(crate) const FIELD_CONTEXTS: usize = CANDIDATE_FIELD_CONTEXTS + 2 * GAP_CONTEXTS;
 pub(crate) const INDEX_CONTEXTS: usize = 2;
 /// Difference contexts: a field's first byte, then by the previous difference (1, 255, other)
 /// and its carry.
@@ -102,6 +122,14 @@ pub(crate) struct Model {
     /// Output positions where the last three changed fields started, newest first.
     changes: [usize; REPEATS + 1],
     last_exact: bool,
+    /// Fields placed by their distance from the last one (a gap symbol, its low bits in the
+    /// range-coded stream) instead of by candidates and their decisions.
+    gaps: bool,
+    /// The last field's symbol (gap context).
+    last_symbol: usize,
+    /// The last ARM64 prediction (base position, result), until the maps learn again: a
+    /// field's context and its value ask for the same one.
+    predicted: std::cell::Cell<(usize, u32, Option<u32>)>,
 }
 
 #[inline]
@@ -165,7 +193,28 @@ impl Model {
             adrp: (usize::MAX, 0),
             changes: [0; REPEATS + 1],
             last_exact: false,
+            gaps: false,
+            last_symbol: 0,
+            predicted: std::cell::Cell::new((usize::MAX, 0, None)),
         }
+    }
+
+    /// Places fields by gaps (see [`Model::gaps`]).
+    pub(crate) fn gaps(mut self, on: bool) -> Self {
+        self.gaps = on;
+        self
+    }
+
+    /// Whether a reference at copy offset `c` predicts a change (for the field context).
+    #[inline]
+    fn predicts(&self, base: &[u8], src: usize, c: usize, len: usize, shift: u32) -> bool {
+        let q = src + c;
+        c + WORD <= len
+            && if self.arm {
+                self.arm_predicted(base, q, shift).is_some()
+            } else {
+                self.relative_shift(base, q).is_some_and(|s| s != shift)
+            }
     }
 
     /// Treats relative references as ARM64 instruction fields, for a base of ARM64 code.
@@ -184,7 +233,13 @@ impl Model {
         if q + WORD > base.len() {
             return None;
         }
-        crate::approx::arm_predict(&self.relative, base, q, word_at(base, q), shift)
+        let (at, with, last) = self.predicted.get();
+        if at == q && with == shift {
+            return last;
+        }
+        let d = crate::approx::arm_predict(&self.relative, base, q, word_at(base, q), shift);
+        self.predicted.set((q, shift, d));
+        d
     }
 
     /// Decision contexts in use: those of the hot bytes and of the other candidates.
@@ -302,6 +357,7 @@ impl Model {
     #[inline]
     fn learn_word(&mut self, base: &[u8], q: usize, v: u32, d: u32, shift: u32) {
         if self.arm {
+            self.predicted.set((usize::MAX, 0, None));
             let adrp = self.adrp;
             if let Some(learned) =
                 crate::approx::arm_learn(&mut self.relative, base, q, (v, d, shift), adrp)
@@ -409,12 +465,7 @@ impl Model {
             self.hot_count
         };
         let period = repeats.iter().position(|&r| r == c).map_or(0, |k| k + 1);
-        let predicted = c + WORD <= len
-            && if self.arm {
-                self.arm_predicted(base, q, shift).is_some()
-            } else {
-                self.relative_shift(base, q).is_some_and(|s| s != shift)
-            };
+        let predicted = self.predicts(base, src, c, len, shift);
         (
             HERE + index * HERE_STATES + period * 2 + usize::from(predicted),
             predicted,
@@ -547,6 +598,37 @@ impl Model {
         let shift = diagonal_shift(src, at);
         let mut pending: Option<usize> = None;
         let mut k = 0;
+        if self.gaps {
+            let mut gap_context = 0;
+            loop {
+                if let Some(s) = pending
+                    && s + WORD <= k
+                {
+                    pending = None;
+                    self.learn_missed(base, src, new, s, shift);
+                }
+                let f = k + crate::encode::match_len(&new[k..], &source[k..]);
+                let (code, bits) = crate::fast::len_code((f - k) as u64);
+                symbols.push((GAP_GROUP, gap_context, code));
+                if bits > 0 {
+                    push_uniform(decisions, (f - k) & ((1 << bits) - 1), 1 << bits);
+                }
+                if f >= len {
+                    break;
+                }
+                let context = CANDIDATE_FIELD_CONTEXTS
+                    + 2 * gap_context
+                    + usize::from(self.predicts(base, src, f, len, shift));
+                k = self.encode_field(base, src, at, new, f, context, symbols, &mut pending);
+                gap_context = gap_context_after(self.last_symbol);
+            }
+            if let Some(s) = pending
+                && s + WORD <= len
+            {
+                self.learn_missed(base, src, new, s, shift);
+            }
+            return;
+        }
         while k < len {
             if let Some(s) = pending
                 && s + WORD <= k
@@ -631,6 +713,7 @@ impl Model {
             let align = (symbol - 1) % 8 / 2;
             let s = f - align;
             symbols.push((0, context, symbol));
+            self.last_symbol = symbol;
             let d = word_at(new, s).wrapping_sub(word_at(base, src + s));
             if symbol < PREDICTED {
                 let list = (symbol - 1) % 2;
@@ -642,6 +725,7 @@ impl Model {
             return s + WORD;
         }
         symbols.push((0, context, 0));
+        self.last_symbol = 0;
         let mut prev = new[f].wrapping_sub(base[src + f]);
         symbols.push((2, 0, usize::from(prev)));
         self.record(at + f);
@@ -739,6 +823,37 @@ impl Model {
         let shift = diagonal_shift(src, at);
         let mut pending: Option<usize> = None;
         let mut k = 0;
+        if self.gaps {
+            let mut gap_context = 0;
+            loop {
+                if let Some(s) = pending
+                    && s + WORD <= k
+                {
+                    pending = None;
+                    self.learn_missed(base, src, out, s, shift);
+                }
+                let code = fields.symbol(GAP_GROUP, gap_context)?;
+                if code >= crate::fast::LEN_CODES {
+                    return Err(Error::Corrupt);
+                }
+                let bits = crate::fast::extra_bits(code);
+                let extra = if bits > 0 { rc.uniform(1 << bits) } else { 0 };
+                let f = usize::try_from(crate::fast::len_value(code, extra))
+                    .ok()
+                    .and_then(|g| k.checked_add(g))
+                    .filter(|&f| f <= len)
+                    .ok_or(Error::Corrupt)?;
+                if f == len {
+                    self.finish_copy(base, src, out, pending, shift);
+                    return Ok(());
+                }
+                let context = CANDIDATE_FIELD_CONTEXTS
+                    + 2 * gap_context
+                    + usize::from(self.predicts(base, src, f, len, shift));
+                k = self.decode_field(base, src, at, out, f, context, fields, &mut pending)?;
+                gap_context = gap_context_after(self.last_symbol);
+            }
+        }
         while k < len {
             if let Some(s) = pending
                 && s + WORD <= k
@@ -811,6 +926,7 @@ impl Model {
         if symbol >= FIELD_SYMBOLS {
             return Err(Error::Corrupt);
         }
+        self.last_symbol = symbol;
         if symbol > 0 {
             let align = (symbol - 1) % 8 / 2;
             let s = f.checked_sub(align).ok_or(Error::Corrupt)?;

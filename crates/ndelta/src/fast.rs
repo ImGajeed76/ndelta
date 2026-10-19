@@ -611,18 +611,31 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) {
     write(&header, items, static_tables, &fitted, &field_tables, out);
 }
 
+/// Whether field context `ctx` of field group `g` is in use (has a table description) where
+/// fields are placed by gaps or not: field kinds have contexts of their own for each.
+fn field_context_in(g: usize, ctx: usize, gaps: bool) -> bool {
+    g != 0 || (ctx >= crate::fast_approx::CANDIDATE_FIELD_CONTEXTS) == gaps
+}
+
+/// The repeats value of an approximate layout whose fields are placed by gaps.
+const GAPS_MARK: usize = crate::fast_approx::REPEATS + 1;
+
 /// The table set value that marks the approximate layout (then the real set follows).
 pub(crate) const APPROX_SET: usize = 3;
 
 /// Field groups of the approximate layout, after the four groups of operations; always
 /// fitted per context.
 const FIELD_GROUP: usize = GROUPS;
-const FIELD_GROUPS: usize = 3;
-const FIELD_ALPHABETS: [usize; FIELD_GROUPS] = [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256];
+/// Field groups: field kinds, list indexes, byte differences, and (where fields are placed
+/// by gaps) gaps.
+const FIELD_GROUPS: usize = 4;
+const FIELD_ALPHABETS: [usize; FIELD_GROUPS] =
+    [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256, LEN_CODES];
 const FIELD_CONTEXTS: [usize; FIELD_GROUPS] = [
     crate::fast_approx::FIELD_CONTEXTS,
     crate::fast_approx::INDEX_CONTEXTS,
     crate::fast_approx::DIFF_CONTEXTS,
+    crate::fast_approx::GAP_CONTEXTS,
 ];
 
 /// What the approximate layout adds to the fast layout's coding.
@@ -750,21 +763,61 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
 
 /// Codes `ops` (literal runs as `None`) in the fast layout with approximate base copies: the
 /// copies may differ from `base`, and the differences are coded after each.
+/// With `weigh`, fields are placed both ways and the cheaper kept (size and decoding time);
+/// else by gaps on ARM64 bases (as small there, and faster to code and decode), by
+/// candidates on others.
 pub(crate) fn encode_approx(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    weigh: bool,
 ) -> Vec<u8> {
-    let (hot, repeats) = crate::fast_approx::candidates(base, base_copies(new, ops, cursor));
+    match crate::tune::get("GAPS", 2) {
+        0 => return encode_approx_in(base, new, ops, cursor, false).0,
+        1 => return encode_approx_in(base, new, ops, cursor, true).0,
+        _ if !weigh => {
+            let gaps = crate::approx::is_arm64(base);
+            return encode_approx_in(base, new, ops, cursor, gaps).0;
+        }
+        _ => {}
+    }
+    let (gaps, _) = encode_approx_in(base, new, ops, cursor, true);
+    let (candidates, decisions) = encode_approx_in(base, new, ops, cursor, false);
+    // Each candidate decision costs decoding time: about 12 ns, the transfer of 0.15 bytes at
+    // 100 Mbit/s.
+    let weight = crate::tune::get("GAPW", 150);
+    if gaps.len() * 1000 <= candidates.len() * 1000 + decisions * weight {
+        gaps
+    } else {
+        candidates
+    }
+}
+
+/// [`encode_approx`] with fields placed by gaps or by candidates; also the number of
+/// decisions coded.
+fn encode_approx_in(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    gaps: bool,
+) -> (Vec<u8>, usize) {
+    let (hot, repeats) = if gaps {
+        ([false; 256], crate::fast_approx::REPEATS)
+    } else {
+        crate::fast_approx::candidates(base, base_copies(new, ops, cursor))
+    };
     let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats)
         .arm64(crate::approx::is_arm64(base))
+        .gaps(gaps)
         .with_filter();
     let mut decisions = Vec::new();
     let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)));
     let mut header = Vec::new();
     // The repeats, then the hot bytes: their count, then the gaps between them.
-    put_gamma(&mut header, repeats as u64);
+    // A value beyond the repeats marks fields placed by gaps.
+    put_gamma(&mut header, if gaps { GAPS_MARK } else { repeats } as u64);
     let hot_bytes: Vec<usize> = (0..256).filter(|&b| hot[b]).collect();
     put_gamma(&mut header, hot_bytes.len() as u64 + 1);
     let mut next = 0;
@@ -773,7 +826,7 @@ pub(crate) fn encode_approx(
         next = b + 1;
     }
     let front = code_decisions(&decisions, model.decisions(), &mut header);
-    let tables = field_tables(&w.items, &mut header);
+    let tables = field_tables(&w.items, &mut header, gaps);
     // The literals, order-0 rANS coded, after the decisions.
     let mut literals = Vec::new();
     let mut i = 0;
@@ -799,7 +852,7 @@ pub(crate) fn encode_approx(
             front,
         }),
     );
-    out
+    (out, decisions.len())
 }
 
 /// The range-coded stream of `decisions` with fixed probabilities fitted to them, which go
@@ -845,22 +898,29 @@ fn code_decisions(
 
 /// Tables fitted to the field symbols of `items`, per group and context in use, described
 /// in `header`.
-fn field_tables(items: &[Item], header: &mut Vec<Item>) -> Vec<Vec<Option<Table>>> {
-    let mut counts: Vec<Vec<Vec<u32>>> = (0..FIELD_GROUPS)
+fn field_tables(items: &[Item], header: &mut Vec<Item>, gaps: bool) -> Vec<Vec<Option<Table>>> {
+    let groups = FIELD_GROUPS - 1 + usize::from(gaps);
+    let mut counts: Vec<Vec<Vec<u32>>> = (0..groups)
         .map(|g| vec![vec![0; FIELD_ALPHABETS[g]]; FIELD_CONTEXTS[g]])
         .collect();
     for item in items {
         if let Item::Symbol { group, ctx, symbol } = *item
             && usize::from(group) >= FIELD_GROUP
+            && let Some(rows) = counts.get_mut(usize::from(group) - FIELD_GROUP)
         {
-            counts[usize::from(group) - FIELD_GROUP][usize::from(ctx)][usize::from(symbol)] += 1;
+            rows[usize::from(ctx)][usize::from(symbol)] += 1;
         }
     }
     counts
         .iter()
-        .map(|rows| {
+        .enumerate()
+        .map(|(g, rows)| {
             rows.iter()
-                .map(|row| {
+                .enumerate()
+                .map(|(ctx, row)| {
+                    if !field_context_in(g, ctx, gaps) {
+                        return None;
+                    }
                     let used = row.iter().any(|&c| c > 0);
                     header.push(Item::Bits(u64::from(used), 1));
                     used.then(|| {
@@ -1841,9 +1901,11 @@ fn read_approx<'a>(
     base: &[u8],
 ) -> Result<ApproxDecoder<'a>, Error> {
     let repeats = read_gamma(r)?;
-    if repeats > crate::fast_approx::REPEATS {
+    let gaps = repeats == GAPS_MARK;
+    if repeats > crate::fast_approx::REPEATS && !gaps {
         return Err(Error::Corrupt);
     }
+    let repeats = repeats.min(crate::fast_approx::REPEATS);
     let mut hot = [false; 256];
     let count = read_gamma(r)? - 1;
     let mut next = 0;
@@ -1853,7 +1915,8 @@ fn read_approx<'a>(
         next = b + 1;
     }
     let model = crate::fast_approx::Model::new(base.len(), hot, repeats)
-        .arm64(crate::approx::is_arm64(base));
+        .arm64(crate::approx::is_arm64(base))
+        .gaps(gaps);
     let mut probs = Vec::with_capacity(model.decisions());
     for _ in 0..model.decisions() {
         probs.push(if r.bits(1) == 1 {
@@ -1864,10 +1927,10 @@ fn read_approx<'a>(
         });
     }
     let mut tables = Vec::with_capacity(FIELD_GROUPS);
-    for g in 0..FIELD_GROUPS {
+    for g in 0..FIELD_GROUPS - 1 + usize::from(gaps) {
         let mut group = Vec::with_capacity(FIELD_CONTEXTS[g]);
-        for _ in 0..FIELD_CONTEXTS[g] {
-            group.push(if r.bits(1) == 1 {
+        for ctx in 0..FIELD_CONTEXTS[g] {
+            group.push(if field_context_in(g, ctx, gaps) && r.bits(1) == 1 {
                 Some(read_compact_table(r, FIELD_ALPHABETS[g])?)
             } else {
                 None
@@ -1900,8 +1963,12 @@ fn read_approx<'a>(
 pub(crate) static NO_STATES: [u32; crate::fse::SIZE] = [0xffff; crate::fse::SIZE];
 
 /// Where each field group's contexts start among the flat decoding states.
-const FIELD_OFFSETS: [usize; FIELD_GROUPS] =
-    [0, FIELD_CONTEXTS[0], FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1]];
+const FIELD_OFFSETS: [usize; FIELD_GROUPS] = [
+    0,
+    FIELD_CONTEXTS[0],
+    FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1],
+    FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1] + FIELD_CONTEXTS[2],
+];
 
 /// Field symbols from the tANS stream.
 struct FieldReader<'r, 'a, 't> {
@@ -1994,7 +2061,7 @@ mod tests {
             ];
             let mut delta = vec![crate::VERSION_BYTE];
             crate::write_varint(&mut delta, 3 << 1);
-            delta.extend(encode_approx(&base, &new, &ops, 0));
+            delta.extend(encode_approx(&base, &new, &ops, 0, false));
             assert_eq!(crate::decode(&base, &delta).ok(), Some(new));
             std::fs::write(format!("{dir}/seed-approx-{k}"), &delta).unwrap_or_default();
         }
@@ -2008,20 +2075,29 @@ mod tests {
             (None, 100),
             (Some(Src::Rep(0)), base.len() - 30_000),
         ];
-        let delta = encode_approx(&base, &new, &ops, 0);
-        assert!(delta.len() < 4000, "{}", delta.len());
-        let got = decode(&base, &delta, new.len(), 0);
-        assert!(got.as_ref().is_ok_and(|g| *g == new), "{:?}", got.err());
+        for gaps in [false, true] {
+            let delta = encode_approx_in(&base, &new, &ops, 0, gaps).0;
+            assert!(delta.len() < 4000, "{gaps} {}", delta.len());
+            let got = decode(&base, &delta, new.len(), 0);
+            assert!(got.as_ref().is_ok_and(|g| *g == new), "{gaps} {:?}", got.err());
+            corrupt(&base, &delta, new.len());
+        }
+        let both = encode_approx(&base, &new, &ops, 0, true);
+        assert_eq!(decode(&base, &both, new.len(), 0).ok(), Some(new));
+    }
+
+    /// Decodes damaged and cut copies of `delta`, which must not panic.
+    fn corrupt(base: &[u8], delta: &[u8], new_len: usize) {
         let mut state = 7u64;
         for _ in 0..2000 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            let mut bad = delta.clone();
+            let mut bad = delta.to_vec();
             let at = (state >> 33) as usize % bad.len();
             bad[at] ^= 1 << (state >> 61);
-            let _ = decode(&base, &bad, new.len(), 0);
-            let _ = decode(&base, &bad[..at], new.len(), 0);
+            let _ = decode(base, &bad, new_len, 0);
+            let _ = decode(base, &bad[..at], new_len, 0);
         }
     }
 

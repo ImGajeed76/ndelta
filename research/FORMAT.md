@@ -372,7 +372,8 @@ Machine code at the fastest level. The table set value 3 marks this variant; the
 set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS stream:
 
 1. the stride repeats `R` (1 to 4) as an Elias gamma code (`n` zero bits, then the value's
-   `n + 1` bits, most significant first);
+   `n + 1` bits, most significant first), or 5: fields are placed by *gaps* (below), and the
+   stride repeats are 4;
 2. the hot bytes: their count plus one, then for each, ascending, the gap to the previous
    one (or to 0) plus one, all gamma codes;
 3. per decision context (`34 + 10 * (H + 1)` of them, `H` the number of hot bytes) a bit
@@ -381,8 +382,9 @@ set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS
    `F[j] = round(65536 * 2^(-j/16))` (65536, 62757, 60097, 57549, 55109, 52773, 50535,
    48393, 46341, 44376, 42495, 40693, 38968, 37316, 35734, 34219); `P(0) = 65536 - rare`
    if `c >> 8` is 1, else `rare`. Unused contexts have `P(0) = 32768`;
-4. per field group and context (fields: 3 contexts of 17 symbols; indexes: 2 of 128;
-   differences: 7 of 256) a bit "present" and for a present one its table: the entry count,
+4. per field group and context (fields: contexts 0–2 of 17 symbols, or with gaps contexts
+   3–12; indexes: 2 of 128; differences: 7 of 256; with gaps also gaps: 5 of 136) a bit
+   "present" and for a present one its table: the entry count,
    then per present symbol the gap to the previous one plus one and, except for the last,
    its frequency, all gamma codes (the last frequency is what the others leave of 1024);
 5. 8-bit varint groups as for table descriptions: `D`, `L`, `C`.
@@ -443,6 +445,21 @@ target copy), from base position `src` to output position `at`, `len` bytes, wit
   `rel[T >> 12] = d + shift`; the absolute map, 4096 slots indexed by
   `(page * 0x9E3779B1 mod 2^32) >> 20` for `page = (v >> 12) + 1`, keeps `(page, d)` (a
   lookup needs the same page).
+
+**Gaps.** Where `R` is 5, the walk of a copy that differs has no candidates and codes no
+decisions but the copy's first ("differs"). From `k = 0`, a *gap* `g` is a symbol of the gap
+group (a length code of the first form: exact below 16, then two codes per power of two)
+whose raw bits, if any, are a uniform value below `2^bits` in the decision stream. If `k + g`
+is the copy's length the copy ends (more is invalid); else a field starts at `f = k + g` and
+is coded as above, in field context `3 + 2 * G + p`, `p` 1 if the reference at `f` predicts
+a change (as `pred` above: `f + 4 <= len` and the map predicts a shift other than `shift`, or
+on ARM64 a change), and the walk goes on at the offset after it (fields are learned as
+above). The gap context `G` is 0 at a copy's start, else by the last field's symbol: 1
+bytes, 2 a recent difference, 3 and 4 a predicted relative and absolute difference.
+Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates are
+smaller by more than 0.15 bytes per decision they code (their decoding time at 100 Mbit/s),
+level 1 places by gaps on ARM64 bases. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
+1.42 MB, decoded in 2.3 times fewer user cycles.
 
 ### ARM64 bases (both approximate-copy codings)
 

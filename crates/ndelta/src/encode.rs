@@ -3569,7 +3569,7 @@ impl<'a> Shared<'a> {
         // Level 2 codes binary data in the fast layout's approximate form, as level 1 does,
         // for decoding speed.
         if cfg.fast_slack == FAST_ALWAYS && !self.looks_textual(new) {
-            return scan_coding(base, new, ops, cursor, false);
+            return scan_coding(base, new, ops, cursor, false, true);
         }
         if cfg.approx_parse {
             // Approximate copies are all it can be coded as: as parsed, and chained along
@@ -3588,7 +3588,7 @@ impl<'a> Shared<'a> {
         }
         if cfg.scan || cfg.approx_copies {
             // Not the stream joined from text windows, which one thread codes and decodes.
-            let scanned = scan_coding(base, new, ops, cursor, cfg.race && cfg.scan);
+            let scanned = scan_coding(base, new, ops, cursor, cfg.race && cfg.scan, false);
             // Compressed data keeps a few percent of structure that the mixed literal model
             // finds and the scan's order-0 literals do not (a PNG of level 9 deflate output
             // at level 5: stored 92,561, so coded 90,358; parsed optimally 87,998).
@@ -4290,18 +4290,20 @@ fn difference_literals(
 /// itself follows diagonals approximately). With `race`, the same operations also in the
 /// separated layout (adaptive inline literals and approximate copies), kept if the fast one
 /// is `RACE_MARGIN`% larger: about 10% smaller on binaries (a quarter on Go's), but three
-/// times slower to decode.
+/// times slower to decode. `weigh_gaps` (level 2): its fields placed both by candidates and
+/// by gaps, and the cheaper kept with decoding time weighed (see `fast::encode_approx`).
 fn scan_coding(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     race: bool,
+    weigh_gaps: bool,
 ) -> (Vec<u8>, Layout) {
     let chained =
         machine_ops(base, new, ops, cursor).map(|(chained, _)| canonical_ops(&chained, cursor));
     let ops = chained.as_deref().unwrap_or(ops);
-    let coded = crate::fast::encode_approx(base, new, ops, cursor);
+    let coded = crate::fast::encode_approx(base, new, ops, cursor, weigh_gaps);
     if race && !random_literals(new, ops) {
         let mode = inline_flags(base, new, &absolute_ops(ops, cursor));
         let limit = coded.len() * 100 / (100 + RACE_MARGIN);
