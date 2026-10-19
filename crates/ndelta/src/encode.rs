@@ -606,6 +606,12 @@ pub(crate) struct Config {
     /// already finds.
     base_copy_edge: usize,
     suffix_array: bool,
+    /// Whether text gets the suffix array (with `sa_side` and `sa_steps`) even without
+    /// `suffix_array`: the hashed index missed most long repeats of large, heavily changed
+    /// text (godot ru.po 0→4 at level 2: 1,548,472 → 1,415,721 bytes, level 3 1,504,340 →
+    /// 1,345,395; fair3 tuning documents at level 2 3.04 → 2.85 MB, below brotli -D), for
+    /// about twice the encode time of text.
+    text_suffix_array: bool,
     sa_side: usize,
     sa_steps: usize,
     nice: usize,
@@ -773,6 +779,10 @@ const UNMATCHED_GREEDY: usize = 99;
 
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
+
+/// Percentage of sampled places of new text that the base must miss for levels 2 and 3 to
+/// build the suffix array (see `Config::text_suffix_array`).
+const TEXT_SA_UNMATCHED: usize = 50;
 /// Binary data larger than this keeps its windows on all threads (one thread parses about
 /// 1 MB/s at that level).
 const ONE_STREAM_MAX: usize = 32 << 20;
@@ -889,6 +899,7 @@ impl Config {
                 target_edge: 16,
                 base_copy_edge: 16,
                 suffix_array: false,
+                text_suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 64,
@@ -928,9 +939,6 @@ impl Config {
             2 => Self {
                 fast_slack: FAST_ALWAYS,
                 join_share: JOIN_SHARE,
-                // Searched only where the suffix array is built (text; see `Shared::new`).
-                sa_side: 1,
-                sa_steps: 8,
                 ..Self::level(3)
             },
             3 => Self {
@@ -944,6 +952,10 @@ impl Config {
                 text_window_prefix: crate::tune::get("WINPREFIX", 1) == 1,
                 text_touch: true,
                 good: GOOD,
+                text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
+                // Searched only where the suffix array is built (text; see `Shared::new`).
+                sa_side: 1,
+                sa_steps: 8,
                 ..Self::level(4)
             },
             4 => Self {
@@ -955,6 +967,7 @@ impl Config {
                 target_edge: usize::MAX / 4,
                 base_copy_edge: 256,
                 suffix_array: false,
+                text_suffix_array: false,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 128,
@@ -2866,14 +2879,12 @@ impl<'a> Shared<'a> {
                 index.fill(base, &[(lo, LONG_STRIDE, count)], threads);
                 index
             });
-        // Level 2 searches text with the suffix array too: its hashed index missed most long
-        // repeats of large heavily changed text (fair3 tuning documents at level 2: 3.04 →
-        // 2.85 MB, below brotli -D; encode about 1.6 times as long).
-        let text_sa = cfg.fast_slack == FAST_ALWAYS && textual == Some(true) && crate::tune::get("L2SA", 1) == 1;
+        // Levels 2 and 3 search text with the suffix array too (`Config::text_suffix_array`).
+        let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
-            .filter(|_| cfg.suffix_array || text_sa)
+            .filter(|_| cfg.suffix_array)
             .and_then(|new| crate::sa::SaIndex::build(base, new));
-        Self {
+        let mut shared = Self {
             base,
             new_len,
             changed: edges.map_or(new_len, |(prefix, suffix)| {
@@ -2890,7 +2901,17 @@ impl<'a> Shared<'a> {
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
+        };
+        // Only where much of the new text is new (the base matches few of its places):
+        // building the array over a large base cost seconds for small edits.
+        if let Some(new) = new
+            && text_sa
+            && shared.sa.is_none()
+            && shared.unmatched_share(new) >= crate::tune::get("TEXTSA_SHARE", TEXT_SA_UNMATCHED)
+        {
+            shared.sa = crate::sa::SaIndex::build(base, new);
         }
+        shared
     }
 
     /// Whether the parse of `new` prices literals with the mixed model: in heavily changed

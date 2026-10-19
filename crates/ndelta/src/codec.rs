@@ -1597,7 +1597,7 @@ pub(crate) fn copy_from(
 }
 
 /// Copies up to this long are made as one fixed-size move.
-const SHORT_COPY: usize = 32;
+const SHORT_COPY: usize = 64;
 
 /// Decodes the distance of a target copy in operation context `s`.
 fn decode_target_dist(
