@@ -21,6 +21,13 @@ pub(crate) struct Table {
     freq: Vec<u16>,
     /// Encoder state transitions, indexed by `(state >> bits) + delta_state`.
     next: Vec<u16>,
+    /// A decoding table's frequencies `(symbol, frequency)`, the last apart (see [`index`]),
+    /// and their [`Index`]: its states are built when first asked for, and until then single
+    /// entries can be computed without them ([`Table::entry`]).
+    pairs: Vec<(u16, u16)>,
+    last: (u16, u16),
+    index: Index,
+    built: std::sync::OnceLock<Box<[u32; SIZE]>>,
 }
 
 impl Table {
@@ -40,12 +47,28 @@ impl Table {
     /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
     /// ascending symbol order (none zero; they sum to `SIZE`). It knows no frequencies.
     pub(crate) fn for_decoding_pairs(pairs: &[(u16, u16)]) -> Self {
+        let (last, front) = pairs.split_last().map_or(((0, 0), &[][..]), |(l, f)| (*l, f));
         Self {
-            decode: decode_states_from(pairs.iter().copied()),
+            decode: Vec::new(),
             encode: Vec::new(),
             freq: Vec::new(),
             next: Vec::new(),
+            pairs: front.to_vec(),
+            last,
+            index: index(front, last),
+            built: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Whether the decoding states are not built yet (and [`Table::entry`] applies).
+    pub(crate) fn lazy(&self) -> bool {
+        self.decode.is_empty() && self.built.get().is_none() && self.last.1 > 0
+    }
+
+    /// The decoding entry of `state` of a table made by [`Table::for_decoding_pairs`],
+    /// without building its states.
+    pub(crate) fn entry(&self, state: usize) -> u32 {
+        entry_without_table(&self.pairs, self.last, &self.index, state)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -82,6 +105,10 @@ impl Table {
             encode,
             freq: freq.to_vec(),
             next,
+            pairs: Vec::new(),
+            last: (0, 0),
+            index: [(0, 0); BUCKETS],
+            built: std::sync::OnceLock::new(),
         }
     }
 
@@ -91,7 +118,14 @@ impl Table {
 
     /// The decoding table, for [`Reader::symbol_in`]; `None` for a table built only for coding.
     pub(crate) fn states(&self) -> Option<&[u32; SIZE]> {
-        self.decode.first_chunk()
+        if let Some(states) = self.decode.first_chunk() {
+            return Some(states);
+        }
+        (self.last.1 > 0).then(|| {
+            &**self.built.get_or_init(|| {
+                decoding_states(self.pairs.iter().copied().chain(std::iter::once(self.last)))
+            })
+        })
     }
 }
 
@@ -485,6 +519,11 @@ impl<'a> Reader<'a> {
         Ok(front)
     }
 
+    /// Bytes of the stream not yet read.
+    pub(crate) fn remaining_bytes(&self) -> usize {
+        self.remaining / 8
+    }
+
     /// Whether more bits were read than the stream holds.
     pub(crate) fn overrun(&self) -> bool {
         self.overrun
@@ -534,6 +573,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next symbol of the table whose decoding states are `states`.
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn symbol_in(&mut self, states: &[u32; SIZE]) -> usize {
         self.take(states[self.state & (SIZE - 1)])

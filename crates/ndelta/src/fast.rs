@@ -1177,21 +1177,30 @@ const BUILD_AFTER: u32 = 128;
 const BUILD_AFTER_BYTES: usize = 4 << 20;
 
 /// Symbols a static context of a `len`-byte delta decodes before its table is built.
-fn build_after(len: usize) -> u32 {
+pub(crate) fn build_after(len: usize) -> u32 {
     u32::try_from(BUILD_AFTER_BYTES / len.max(1)).map_or(BUILD_AFTER, |b| b.min(BUILD_AFTER))
 }
 
 /// A context's decoding: its table, or, until it has decoded [`build_after`] symbols, a
 /// static table's frequencies.
 #[derive(Clone, Copy)]
-struct Slot<'t> {
+pub(crate) struct Slot<'t> {
     states: Option<&'t [u32; crate::fse::SIZE]>,
-    lazy: Option<&'t Static>,
+    lazy: Lazy<'t>,
     /// Symbols still to decode without the table.
     left: u32,
 }
 
+/// Where a [`Slot`] without its states takes them from.
+#[derive(Clone, Copy)]
+enum Lazy<'t> {
+    None,
+    Static(&'t Static),
+    Fitted(&'t crate::fse::Table),
+}
+
 impl<'t> Slot<'t> {
+    #[allow(clippy::unnecessary_wraps)]
     fn new(
         fitted: &'t Fitted,
         t: &'t Tables,
@@ -1203,18 +1212,31 @@ impl<'t> Slot<'t> {
             .as_ref()
             .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
         {
-            let states = table.fse.states().ok_or(Error::Corrupt)?;
-            return Ok(Self { states: Some(states), lazy: None, left: 0 });
+            return Ok(Self::fitted(&table.fse, left));
         }
         let lazy = static_table(t, group, ctx);
         // Built by an earlier delta of this process.
         let states = lazy.decoding.get().map(|t| &**t);
-        Ok(Self { states, lazy: Some(lazy), left })
+        Ok(Self { states, lazy: Lazy::Static(lazy), left })
+    }
+
+    /// The slot of a fitted table (one made by `fse::Table::for_decoding_pairs`).
+    pub(crate) fn fitted(table: &'t crate::fse::Table, left: u32) -> Self {
+        if table.lazy() {
+            Self { states: None, lazy: Lazy::Fitted(table), left }
+        } else {
+            Self { states: table.states(), lazy: Lazy::None, left: 0 }
+        }
+    }
+
+    /// A slot that decodes only symbols out of range.
+    pub(crate) fn none() -> Self {
+        Self { states: Some(&NO_STATES), lazy: Lazy::None, left: 0 }
     }
 
     /// The next symbol.
     #[inline(always)]
-    fn symbol(&mut self, r: &mut crate::fse::Reader<'_>) -> usize {
+    pub(crate) fn symbol(&mut self, r: &mut crate::fse::Reader<'_>) -> usize {
         let entry = match self.states {
             Some(states) => states[r.state()],
             None => self.entry(r.state()),
@@ -1224,14 +1246,19 @@ impl<'t> Slot<'t> {
 
     #[inline(never)]
     fn entry(&mut self, state: usize) -> u32 {
-        let Some(lazy) = self.lazy else {
-            return 0;
-        };
         if self.left > 0 {
             self.left -= 1;
-            return lazy.entry(state);
+            return match self.lazy {
+                Lazy::Static(table) => table.entry(state),
+                Lazy::Fitted(table) => table.entry(state),
+                Lazy::None => NO_STATES[0],
+            };
         }
-        let states = lazy.decoding();
+        let states = match self.lazy {
+            Lazy::Static(table) => table.decoding(),
+            Lazy::Fitted(table) => table.states().unwrap_or(&NO_STATES),
+            Lazy::None => &NO_STATES,
+        };
         self.states = Some(states);
         states[state]
     }
@@ -1554,8 +1581,21 @@ pub(crate) fn decode(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
+    decode_into(base, data, new_len, cursor, Vec::new())
+}
+
+/// [`decode`] into `out`'s memory (its contents are dropped): a buffer the caller reuses is
+/// memory the process has touched already, where a new one takes a page fault every 4 KB.
+pub(crate) fn decode_into(
+    base: &[u8],
+    data: &[u8],
+    new_len: usize,
+    cursor: usize,
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    out.clear();
     if new_len == 0 {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     let mut r = crate::fse::Reader::new(data)?;
     let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
@@ -1563,7 +1603,7 @@ pub(crate) fn decode(
     if approx_layout {
         set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
         if set == APPROX_SET {
-            return crate::fast2::decode(base, r, new_len, cursor);
+            return crate::fast2::decode(base, r, new_len, cursor, out);
         }
     }
     let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout)?;
@@ -1572,7 +1612,7 @@ pub(crate) fn decode(
         .as_mut()
         .map(|a| std::mem::take(&mut a.tables))
         .unwrap_or_default();
-    let field_states = field_states(&field_tables);
+    let mut field_slots = field_slots(&field_tables, build_after(data.len()));
     let left = build_after(data.len());
     let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx, left);
     let mut runs: [Slot<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
@@ -1584,7 +1624,8 @@ pub(crate) fn decode(
         context: t.literal_context,
         slots: try_array(|ctx| group(LITERALS_GROUP, ctx))?,
     };
-    let mut out = crate::codec::output_buffer(
+    crate::codec::reserve_output(
+        &mut out,
         new_len.min(
             base.len()
                 .saturating_add(data.len() << 6)
@@ -1630,7 +1671,7 @@ pub(crate) fn decode(
         {
             let mut fields = FieldReader {
                 r: &mut r,
-                states: &field_states,
+                slots: &mut field_slots,
             };
             a.model.decode(
                 base,
@@ -1786,15 +1827,11 @@ impl ApproxDecoder<'_> {
 
 /// Decoding states of each field context, flat; contexts without a table decode only
 /// symbols out of range.
-fn field_states(tables: &[Vec<Option<Table>>]) -> Vec<&[u32; crate::fse::SIZE]> {
+fn field_slots(tables: &[Vec<Option<Table>>], left: u32) -> Vec<Slot<'_>> {
     tables
         .iter()
         .flatten()
-        .map(|t| {
-            t.as_ref()
-                .and_then(|t| t.fse.states())
-                .unwrap_or(&NO_STATES)
-        })
+        .map(|t| t.as_ref().map_or_else(Slot::none, |t| Slot::fitted(&t.fse, left)))
         .collect()
 }
 
@@ -1867,16 +1904,19 @@ const FIELD_OFFSETS: [usize; FIELD_GROUPS] =
     [0, FIELD_CONTEXTS[0], FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1]];
 
 /// Field symbols from the tANS stream.
-struct FieldReader<'r, 'a> {
+struct FieldReader<'r, 'a, 't> {
     r: &'r mut crate::fse::Reader<'a>,
-    states: &'r [&'r [u32; crate::fse::SIZE]],
+    slots: &'r mut [Slot<'t>],
 }
 
-impl crate::fast_approx::Symbols for FieldReader<'_, '_> {
+impl crate::fast_approx::Symbols for FieldReader<'_, '_, '_> {
     #[inline]
     fn symbol(&mut self, group: usize, ctx: usize) -> Result<usize, Error> {
-        let states = self.states[FIELD_OFFSETS[group] + ctx];
-        Ok(self.r.symbol_in(states))
+        let slot = self
+            .slots
+            .get_mut(FIELD_OFFSETS[group] + ctx)
+            .ok_or(Error::Corrupt)?;
+        Ok(slot.symbol(self.r))
     }
 }
 

@@ -1508,8 +1508,14 @@ pub(crate) const fn before_byte(ctx: u16) -> u8 {
 /// pages were faulted in one by one (a 14.6 MB catalog in 2 MB segments: page faults 5,000 →
 /// 2,500, decode 55 → 48 ms).
 pub(crate) fn output_buffer(capacity: usize) -> Vec<u8> {
-    let room = if capacity >= HUGE_OUTPUT { capacity + HUGE_PAGE } else { capacity };
-    Vec::with_capacity(room)
+    let mut out = Vec::new();
+    reserve_output(&mut out, capacity);
+    out
+}
+
+/// Reserves room in `out` for `capacity` more bytes of decoded output, as [`output_buffer`].
+pub(crate) fn reserve_output(out: &mut Vec<u8>, capacity: usize) {
+    out.reserve(if capacity >= HUGE_OUTPUT { capacity + HUGE_PAGE } else { capacity });
 }
 
 /// Output sizes from which [`output_buffer`] makes room for a huge page, and its size.

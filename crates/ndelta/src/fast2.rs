@@ -374,7 +374,7 @@ fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
 }
 
 /// Decoding states per group and context (no table: states that decode as invalid).
-type States<'t> = Vec<Vec<&'t [u32; crate::fse::SIZE]>>;
+type States<'t> = Vec<Vec<crate::fast::Slot<'t>>>;
 
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Tables, Error> {
     let mut tables = Vec::with_capacity(GROUPS);
@@ -397,7 +397,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Tables, Error> {
     Ok(tables)
 }
 
-fn states(tables: &Tables) -> States<'_> {
+fn states(tables: &Tables, left: u32) -> States<'_> {
     tables
         .iter()
         .map(|(shared, own)| {
@@ -405,8 +405,9 @@ fn states(tables: &Tables) -> States<'_> {
                 .map(|t| {
                     t.as_ref()
                         .or(shared.as_ref())
-                        .and_then(|t| t.fse.states())
-                        .unwrap_or(&crate::fast::NO_STATES)
+                        .map_or_else(crate::fast::Slot::none, |t| {
+                            crate::fast::Slot::fitted(&t.fse, left)
+                        })
                 })
                 .collect()
         })
@@ -414,8 +415,8 @@ fn states(tables: &Tables) -> States<'_> {
 }
 
 #[inline(always)]
-fn read_length(r: &mut crate::fse::Reader<'_>, states: &[u32; crate::fse::SIZE]) -> Result<u64, Error> {
-    let code = r.symbol_in(states);
+fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut crate::fast::Slot<'_>) -> Result<u64, Error> {
+    let code = slot.symbol(r);
     if code >= LEN_CODES {
         return Err(Error::Corrupt);
     }
@@ -425,10 +426,10 @@ fn read_length(r: &mut crate::fse::Reader<'_>, states: &[u32; crate::fse::SIZE])
 #[inline(always)]
 fn read_source(
     r: &mut crate::fse::Reader<'_>,
-    states: &[u32; crate::fse::SIZE],
+    slot: &mut crate::fast::Slot<'_>,
     st: &FastState,
 ) -> Result<Src, Error> {
-    let code = r.symbol_in(states);
+    let code = slot.symbol(r);
     let recent = recent(st);
     Ok(match code {
         0..REPS => Src::Rep(code),
@@ -477,10 +478,13 @@ pub(crate) fn decode(
     mut r: crate::fse::Reader<'_>,
     new_len: usize,
     cursor: usize,
+    out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let tables = read_tables(&mut r)?;
-    let s = states(&tables);
-    let mut out = crate::codec::output_buffer(new_len);
+    let mut s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
+    let mut out = out;
+    out.clear();
+    crate::codec::reserve_output(&mut out, new_len);
     let mut st = FastState::at(cursor);
     let mut after = None;
     while out.len() < new_len {
@@ -488,7 +492,7 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
         let before = out.last().copied().unwrap_or(0);
-        let run = read_length(&mut r, s[RUNS][run_context(&st, before)])?;
+        let run = read_length(&mut r, &mut s[RUNS][run_context(&st, before)])?;
         let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -497,7 +501,7 @@ pub(crate) fn decode(
             let m = matched(after, base, &out);
             let mut before = before;
             for k in 0..run {
-                let byte = r.symbol_in(s[LITERALS][literal_context(k, before, m)]);
+                let byte = s[LITERALS][literal_context(k, before, m)].symbol(&mut r);
                 let byte = u8::try_from(byte).map_err(|_| Error::Corrupt)?;
                 out.push(byte);
                 before = byte;
@@ -508,8 +512,8 @@ pub(crate) fn decode(
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let src = read_source(&mut r, s[SOURCES][ctx], &st)?;
-        let len = read_length(&mut r, s[LENGTHS][length_context(&st, src)])?.saturating_add(1);
+        let src = read_source(&mut r, &mut s[SOURCES][ctx], &st)?;
+        let len = read_length(&mut r, &mut s[LENGTHS][length_context(&st, src)])?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);

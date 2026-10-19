@@ -191,6 +191,13 @@ fn parse_header(head: u64) -> (u64, u64, u64) {
     }
 }
 
+/// Threads decoding segments: all available, or `NDT_DTHREADS` (research: one thread spends
+/// about a quarter less CPU time in all, ELF arm64 caddy 252 against 184 ms, but takes three
+/// times as long).
+pub(crate) fn decode_threads() -> usize {
+    tune::get("DTHREADS", threads_available()).max(1)
+}
+
 pub(crate) fn threads_available() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
@@ -837,12 +844,36 @@ fn decode_segment(
     layout: u64,
     len: usize,
     cursor: usize,
+    buffer: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     match layout {
         LAYOUT_INLINE => codec::decode(base, body, len, cursor),
         LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
-        LAYOUT_FAST => fast::decode(base, body, len, cursor),
+        LAYOUT_FAST => fast::decode_into(base, body, len, cursor, buffer),
         _ => Err(Error::Corrupt),
+    }
+}
+
+/// Decoded segments' memory, for the next segments to decode into (see
+/// [`fast::decode_into`]): parallel decoding otherwise touched new memory for every segment
+/// (ELF arm64 caddy, 27 segments: 13,267 page faults against 2,321 on one thread).
+#[derive(Debug, Default)]
+pub(crate) struct Buffers(std::sync::Mutex<Vec<Vec<u8>>>);
+
+impl Buffers {
+    pub(crate) fn take(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn give(&self, buffer: Vec<u8>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(buffer);
     }
 }
 
@@ -900,14 +931,16 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         places.push(std::sync::Mutex::new(place));
         rest = after;
     }
-    let done = parallel(parts.len(), threads_available(), |k| {
+    let buffers = Buffers::default();
+    let done = parallel(parts.len(), decode_threads(), |k| {
         let (cursor, layout, body, _) = parts[k];
         let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
-        let part = decode_segment(base, body, layout, place.len(), cursor)?;
+        let part = decode_segment(base, body, layout, place.len(), cursor, buffers.take())?;
         if part.len() != place.len() {
             return Err(Error::Corrupt);
         }
         place.copy_from_slice(&part);
+        buffers.give(part);
         Ok(())
     });
     drop(places);
