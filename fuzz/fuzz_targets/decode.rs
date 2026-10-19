@@ -19,6 +19,42 @@ fn xz_base() -> &'static [u8] {
     })
 }
 
+/// A PNG whose zlib stream spans IDAT chunks of 1 KB, so that PNG container deltas expand it.
+fn png_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut x = 1u32;
+        let rows: Vec<u8> = (0..16384)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                b"0123456789abcdef"[(x >> 28) as usize]
+            })
+            .collect();
+        let crc = |data: &[u8]| {
+            let mut c = u32::MAX;
+            for &b in data {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                }
+            }
+            !c
+        };
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        for part in miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6).chunks(1024) {
+            out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(0).to_be_bytes());
+            let typed = [b"IDAT".as_slice(), part].concat();
+            out.extend_from_slice(&typed);
+            out.extend_from_slice(&crc(&typed).to_be_bytes());
+        }
+        out.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
+        if let Some(path) = std::env::var_os("PNG_BASE") {
+            let _ = std::fs::write(path, &out);
+        }
+        out
+    })
+}
+
 fn gzip_base() -> &'static [u8] {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
     BASE.get_or_init(|| {
@@ -252,6 +288,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let _ = ndelta::decode_with_limit(&[], data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(png_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
     check_in_place(arm64_exec_base(), data);
