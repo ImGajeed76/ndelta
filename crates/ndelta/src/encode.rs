@@ -697,6 +697,12 @@ pub(crate) struct Config {
     /// with the one of them that reaches furthest for its source (0: never; see
     /// `GOOD_MAX_LEN`).
     good: usize,
+    /// Text windows coded as one stream give up decoding on `p` threads: the stream is kept
+    /// only where it is smaller than the segments by `(p - 1) / p` of its own size over
+    /// `join_share` (0: by `1/JOIN_MARGIN`). Level 2 at 1 prices the decode time: a delta
+    /// byte of the adaptive layouts decodes in 50–130 ns, about its transfer at 100 Mbit/s
+    /// (a 25 MB SVG font joined: 11% smaller, decoded in 0.18 s against 0.03).
+    join_share: usize,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -725,6 +731,9 @@ const TARGET_SPAN_SMALL: usize = 1 << 16;
 /// From this many changed bytes on, the optimal parser prices and codes adaptively even at
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
+
+/// [`Config::join_share`] at level 2.
+const JOIN_SHARE: usize = 1;
 
 /// Positions [`Shared::unmatched_share`] samples, and the bytes it looks up at each.
 const UNMATCHED_SAMPLES: usize = 1024;
@@ -892,9 +901,11 @@ impl Config {
                 approx_copies: false,
                 text_touch: false,
                 good: 0,
+                join_share: 0,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
+                join_share: JOIN_SHARE,
                 ..Self::level(3)
             },
             3 => Self {
@@ -952,6 +963,7 @@ impl Config {
                 approx_copies: false,
                 text_touch: false,
                 good: 0,
+                join_share: 0,
             },
             5 => Self {
                 suffix_array: true,
@@ -2906,6 +2918,11 @@ impl<'a> Shared<'a> {
     /// Whether text windows see the data before them (see `Config::text_window_prefix`).
     pub(crate) const fn text_window_prefix(&self) -> bool {
         self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
+    }
+
+    /// See `Config::join_share`.
+    pub(crate) const fn join_share(&self) -> usize {
+        self.cfg.join_share
     }
 
     /// Whether text is parsed as one stream (see `Config::text_one_stream`).

@@ -141,6 +141,11 @@ const MIN_SEGMENT_LOG: u32 = 21;
 /// Text is coded as one stream instead of segments when that is smaller by `1/JOIN_MARGIN`.
 const JOIN_MARGIN: usize = 100;
 
+/// Joined streams up to this size decode as fast as segments, whose threads take as long to
+/// start (Arabic .po edits of 150–800 bytes: 5.8 ms joined, 6.5 ms in segments); level 2
+/// prices the decode time of the rest (see `Config::join_share`).
+const JOIN_FREE: usize = 8 << 10;
+
 /// The same for binary data, whose parse is slower and gains from more threads.
 const MIN_BINARY_SEGMENT_LOG: u32 = 20;
 
@@ -713,8 +718,15 @@ fn code(
             segmented.extend_from_slice(body);
         }
         let (body, layout) = windows.joined;
+        let given_up = threads.min(count) - 1;
+        let worth = match shared.join_share() {
+            0 => 0,
+            share => body.len().saturating_sub(JOIN_FREE) * given_up / (share * threads.min(count)),
+        };
         // Windows that copy from the ones before have only the joined stream.
-        if windows.segments.is_empty() || body.len() + body.len() / JOIN_MARGIN < segmented.len() {
+        if windows.segments.is_empty()
+            || body.len() + (body.len() / JOIN_MARGIN).max(worth) < segmented.len()
+        {
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
         } else {
