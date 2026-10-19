@@ -1161,34 +1161,53 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
     })
 }
 
-/// Symbols a static table decodes from its frequencies before it is built. Building costs
-/// about 1 µs (as much as 25 symbols without it) and its 4 KB, new to the process, a page
-/// fault (about 2 µs); a small delta used 40–50 such tables, many for a few symbols. Source
-/// and document tuning pairs (fair3, 260): 64–256 alike, 32 and 512 slower.
+/// Symbols a static context decodes from its trained frequencies before its table is built,
+/// at most. Building costs about 1 µs (as much as 25 symbols without it) and its 4 KB, new
+/// to the process, a page fault (1–2 µs here); a small delta used 40–50 static tables, many
+/// for a few symbols. Source and document tuning pairs (fair3, 260): 64–256 alike, 32 and
+/// 512 slower.
 const BUILD_AFTER: u32 = 128;
 
-/// A context's decoding: its table, or, until it has decoded [`BUILD_AFTER`] symbols, a
+/// A larger delta builds its tables sooner: after [`BUILD_AFTER`] symbols, but at most this
+/// over its length (most of its contexts decode many symbols; 59 KB of a 365 KB long jump
+/// took 0.8 M more user cycles with 128). Sources and documents: 2–4 MiB and unbounded
+/// alike, 1 MiB slower, 0 (no decoding without tables) 30–50% slower on commits.
+const BUILD_AFTER_BYTES: usize = 4 << 20;
+
+/// Symbols a static context of a `len`-byte delta decodes before its table is built.
+fn build_after(len: usize) -> u32 {
+    u32::try_from(BUILD_AFTER_BYTES / len.max(1)).map_or(BUILD_AFTER, |b| b.min(BUILD_AFTER))
+}
+
+/// A context's decoding: its table, or, until it has decoded [`build_after`] symbols, a
 /// static table's frequencies.
 #[derive(Clone, Copy)]
 struct Slot<'t> {
     states: Option<&'t [u32; crate::fse::SIZE]>,
     lazy: Option<&'t Static>,
-    uses: u32,
+    /// Symbols still to decode without the table.
+    left: u32,
 }
 
 impl<'t> Slot<'t> {
-    fn new(fitted: &'t Fitted, t: &'t Tables, group: usize, ctx: usize) -> Result<Self, Error> {
+    fn new(
+        fitted: &'t Fitted,
+        t: &'t Tables,
+        group: usize,
+        ctx: usize,
+        left: u32,
+    ) -> Result<Self, Error> {
         if let Some(table) = fitted.single[group]
             .as_ref()
             .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
         {
             let states = table.fse.states().ok_or(Error::Corrupt)?;
-            return Ok(Self { states: Some(states), lazy: None, uses: 0 });
+            return Ok(Self { states: Some(states), lazy: None, left: 0 });
         }
         let lazy = static_table(t, group, ctx);
         // Built by an earlier delta of this process.
         let states = lazy.decoding.get().and_then(|t| t.fse.states());
-        Ok(Self { states, lazy: Some(lazy), uses: 0 })
+        Ok(Self { states, lazy: Some(lazy), left })
     }
 
     /// The next symbol.
@@ -1206,9 +1225,11 @@ impl<'t> Slot<'t> {
         let Some(lazy) = self.lazy else {
             return 0;
         };
-        self.uses += 1;
-        if self.uses >= BUILD_AFTER
-            && let Some(states) = lazy.decoding().fse.states()
+        if self.left > 0 {
+            self.left -= 1;
+            return lazy.entry(state);
+        }
+        if let Some(states) = lazy.decoding().fse.states()
         {
             self.states = Some(states);
             return states[state];
@@ -1245,7 +1266,7 @@ fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>) -> Result<u6
 fn read_source(
     r: &mut crate::fse::Reader<'_>,
     slot: &mut Slot<'_>,
-    st: &State,
+    st: &FastState,
 ) -> Result<Src, Error> {
     let code = escaped(r, slot, SRC_CODES, SRC_ESC_BITS);
     Ok(match code {
@@ -1278,6 +1299,125 @@ fn read_source(
         }
         _ => return Err(Error::Corrupt),
     })
+}
+
+/// The part of [`State`] the fast layout's codes depend on, for decoding: it moves exactly as
+/// `State` does there, without the other layouts' contexts and histories.
+#[derive(Clone, Copy, Debug)]
+struct FastState {
+    reps: [usize; REPS],
+    last_end: usize,
+    target_dist: usize,
+    base_delta: isize,
+    run: usize,
+    kind: usize,
+}
+
+/// See `codec::State::anchors`.
+const ANCHOR_LEN: usize = 32;
+const ANCHOR_NEAR: usize = 64;
+
+impl FastState {
+    const fn at(cursor: usize) -> Self {
+        Self {
+            reps: [cursor, 0, 0, 0],
+            last_end: cursor,
+            target_dist: 0,
+            base_delta: 0,
+            run: 0,
+            kind: 0,
+        }
+    }
+
+    const fn kind(&self) -> usize {
+        self.kind
+    }
+
+    fn push_literals(&mut self, count: usize) {
+        self.run += count;
+    }
+
+    fn diagonal(&self) -> Option<usize> {
+        (self.run > 0).then(|| self.last_end + self.run)
+    }
+
+    fn repeat_delta(&self) -> Option<usize> {
+        self.reps[0]
+            .checked_add_signed(self.base_delta)
+            .filter(|_| self.base_delta != 0)
+    }
+
+    const fn target_dist(&self) -> usize {
+        self.target_dist
+    }
+
+    fn anchors(&self, offset: usize, len: usize) -> bool {
+        len >= ANCHOR_LEN || offset.abs_diff(self.reps[0]) <= ANCHOR_NEAR
+    }
+
+    fn base_offset(&self, copy: Src) -> Option<usize> {
+        match copy {
+            Src::Rep(DIAGONAL) => self.diagonal(),
+            Src::Rep(i) => Some(self.reps[i]),
+            Src::Base(offset) => Some(offset),
+            Src::Target(_) => None,
+        }
+    }
+
+    /// As `State::apply`.
+    #[inline(always)]
+    fn apply(&mut self, copy: Src, len: usize) {
+        self.kind = kind_of(copy);
+        match copy {
+            Src::Rep(0) => {
+                self.reps[0] += len;
+                self.last_end = self.reps[0];
+            }
+            Src::Rep(DIAGONAL) => {
+                let start = self.last_end + self.run;
+                if self.last_end == self.reps[0] || self.anchors(start, len) {
+                    self.reps[0] = start + len;
+                } else {
+                    self.reps[1] = start + len;
+                }
+                self.last_end = start + len;
+            }
+            Src::Rep(i) => {
+                let cursor = self.reps[i] + len;
+                self.last_end = cursor;
+                let r = self.reps;
+                let (a, b) = if self.anchors(r[i], len) {
+                    (cursor, r[0])
+                } else {
+                    (r[0], cursor)
+                };
+                self.reps = [
+                    a,
+                    b,
+                    if i >= 2 { r[1] } else { r[2] },
+                    if i >= 3 { r[2] } else { r[3] },
+                ];
+            }
+            Src::Base(offset) => {
+                #[allow(clippy::cast_possible_wrap)]
+                {
+                    self.base_delta = offset.wrapping_sub(self.reps[0]) as isize;
+                }
+                self.last_end = offset + len;
+                let r = self.reps;
+                self.reps = if self.anchors(offset, len) {
+                    [offset + len, r[0], r[1], r[2]]
+                } else {
+                    [r[0], offset + len, r[1], r[2]]
+                };
+            }
+            Src::Target(dist) => {
+                self.target_dist = dist;
+                self.last_end += self.run + len;
+            }
+        }
+        self.run = 0;
+    }
 }
 
 /// `f` of every index of an array, or its first error.
@@ -1350,7 +1490,8 @@ pub(crate) fn decode(
         .map(|a| std::mem::take(&mut a.tables))
         .unwrap_or_default();
     let field_states = field_states(&field_tables);
-    let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx);
+    let left = build_after(data.len());
+    let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx, left);
     let mut runs: [Slot<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
     let mut sources: [Slot<'_>; CONTEXTS[SOURCES_GROUP]] =
         try_array(|ctx| group(SOURCES_GROUP, ctx))?;
@@ -1367,7 +1508,7 @@ pub(crate) fn decode(
                 .saturating_add(1 << 16),
         ),
     );
-    let mut st = State::at(cursor);
+    let mut st = FastState::at(cursor);
     while out.len() < new_len {
         if r.overrun() {
             return Err(Error::Truncated);
@@ -1400,7 +1541,7 @@ pub(crate) fn decode(
             return Err(Error::Corrupt);
         }
         let at = out.len();
-        crate::codec::copy_into(&mut out, base, &st, src, len)?;
+        crate::codec::copy_from(&mut out, base, st.base_offset(src), src, len)?;
         if let Some(a) = approx.as_mut()
             && let Some(offset) = st.base_offset(src)
         {

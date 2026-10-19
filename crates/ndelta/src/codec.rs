@@ -1538,21 +1538,45 @@ pub(crate) fn copy_into(
     src: Src,
     len: usize,
 ) -> Result<(), Error> {
+    copy_from(out, base, st.base_offset(src), src, len)
+}
+
+/// [`copy_into`], given the copy's base offset (`None` for a target copy).
+#[inline]
+pub(crate) fn copy_from(
+    out: &mut Vec<u8>,
+    base: &[u8],
+    offset: Option<usize>,
+    src: Src,
+    len: usize,
+) -> Result<(), Error> {
     if let Src::Target(dist) = src {
         if dist == 0 || dist > out.len() {
             return Err(Error::Corrupt);
         }
-        copy_back(out, dist, len);
+        let start = out.len() - dist;
+        if len <= SHORT_COPY && dist >= SHORT_COPY {
+            // As below, from the output.
+            let mut chunk = [0u8; SHORT_COPY];
+            chunk.copy_from_slice(&out[start..start + SHORT_COPY]);
+            let at = out.len();
+            out.extend_from_slice(&chunk);
+            out.truncate(at + len);
+        } else {
+            copy_back(out, dist, len);
+        }
         return Ok(());
     }
-    let offset = st.base_offset(src).ok_or(Error::Corrupt)?;
+    let offset = offset.ok_or(Error::Corrupt)?;
     let source = offset
         .checked_add(len)
         .and_then(|end| base.get(offset..end))
         .ok_or(Error::Corrupt)?;
-    // Short copies move a fixed 16 bytes, without a call, and drop the excess.
+    // Short copies move a fixed number of bytes, without a call, and drop the excess.
     if len <= SHORT_COPY
-        && let Some(chunk) = base.get(offset..offset + SHORT_COPY)
+        && let Some(chunk) = base
+            .get(offset..offset + SHORT_COPY)
+            .and_then(|c| c.first_chunk::<SHORT_COPY>())
     {
         let at = out.len();
         out.extend_from_slice(chunk);
@@ -1564,7 +1588,7 @@ pub(crate) fn copy_into(
 }
 
 /// Copies up to this long are made as one fixed-size move.
-const SHORT_COPY: usize = 16;
+const SHORT_COPY: usize = 32;
 
 /// Decodes the distance of a target copy in operation context `s`.
 fn decode_target_dist(
