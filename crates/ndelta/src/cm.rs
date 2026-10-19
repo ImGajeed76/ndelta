@@ -1,0 +1,303 @@
+//! Context mixing for the literals of text at level 6: the mixed model's order-1 and seeded
+//! order-2 bit trees and an order-3 tree (hashed, seeded from the base sample like order 2)
+//! combined by a logistic mixer and refined by an adaptive probability map, as in lpaq1
+//! (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
+//! arithmetic is in integers, so that encoder and decoder agree.
+
+use crate::rc::{PROB_BITS, Prob};
+
+/// Points of the logistic function `4096 / (1 + e^-x)` at `x` = −16 … 16 (in 1/8 steps of the
+/// stretched domain's 1/256 units, every 128).
+const SQUASH_POINTS: [i32; 33] = [
+    1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348,
+    3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094,
+];
+
+/// The logistic function of `x` (in 1/256 units, clamped to ±2047), as a probability.
+#[allow(clippy::cast_sign_loss)]
+const fn squash(x: i32) -> i32 {
+    if x > 2047 {
+        return 4095;
+    }
+    if x < -2047 {
+        return 1;
+    }
+    let w = x & 127;
+    let i = ((x >> 7) + 16) as usize;
+    (SQUASH_POINTS[i] * (128 - w) + SQUASH_POINTS[i + 1] * w + 64) >> 7
+}
+
+/// The inverse of [`squash`]: `ln(p / (1 - p))` in 1/256 units.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+static STRETCH: [i16; 4096] = {
+    let mut t = [0i16; 4096];
+    let mut next = 0usize;
+    let mut x = -2047;
+    while x <= 2047 {
+        let v = squash(x) as usize;
+        while next <= v {
+            t[next] = x as i16;
+            next += 1;
+        }
+        x += 1;
+    }
+    while next < 4096 {
+        t[next] = 2047;
+        next += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn stretch(p: u32) -> i32 {
+    i32::from(STRETCH[(p as usize) & 4095])
+}
+
+/// Inputs of the mixer: the three orders' stretched probabilities and a bias.
+const INPUTS: usize = 4;
+/// Weight sets: by the depth of the bit in its byte, whether it is a matched-literal node and
+/// how often the order-3 cell was updated (0, 1–2, more).
+const SETS: usize = 48;
+/// Log2 of the mixer's learning rate divisor (fair3 tuning at level 6: 1/1024 was 0.3% and
+/// 1/4096 0.1% larger than 1/2048; slower helps long jumps, faster commit edits).
+const LEARNING_SHIFT: u32 = 11;
+/// Log2 of the APM's adaptation rate divisor.
+const APM_RATE: u32 = 7;
+/// Quarters of the final probability that come from the APM (2 and 1: +0.05%, +0.07%).
+const APM_SHARE: i32 = 3;
+/// Initial weight of each order (16.16 fixed point): their average.
+const WEIGHT_START: i32 = 65536 / 3;
+/// Log2 of the order-3 cells (2 bytes each), in slots of 16 per context and half byte: the
+/// first four bits' nodes, or the last four's after a high half (as lpaq1's nibble slots;
+/// fair3 tuning at level 6: −0.25% against a tree of 256 cells per context in the same 8 MB,
+/// 2^20 cells +0.15% but a sixth faster to decode).
+const O3_BITS: u32 = 22;
+/// Interpolation points of the APM per context.
+const APM_POINTS: usize = 33;
+/// The APM's starting values: the probabilities at its points (×16).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+const APM_START: [u16; APM_POINTS] = {
+    let mut row = [0u16; APM_POINTS];
+    let mut j = 0;
+    while j < APM_POINTS {
+        row[j] = (squash((j as i32 - 16) * 128) * 16) as u16;
+        j += 1;
+    }
+    row
+};
+/// Weight of the order-2 probability against the sample's counts in an order-3 seed.
+const O3_SEED_WEIGHT: u32 = 1;
+/// Most updates an order-3 seed counts as.
+const O3_SEED_COUNT: u32 = 2;
+
+/// The model's state besides the mixed model's two trees.
+#[derive(Clone, Debug)]
+pub(crate) struct Cm {
+    o3: Vec<Prob>,
+    weights: Vec<i32>,
+    /// The APM's cells as offsets from `APM_START` (wrapping): zeroed memory is the start.
+    apm: Vec<u16>,
+    /// Current byte: start of its order-3 cells, the byte before (APM context), and the
+    /// sample's followers of its three bytes once looked up (and their cumulative counts
+    /// when there are many).
+    o3_context: u32,
+    before: usize,
+    followers: Vec<u8>,
+    looked_up: bool,
+    cumulative: Option<Box<[u16; 257]>>,
+}
+
+/// One bit's prediction, kept for the update.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prediction {
+    pub(crate) p: u32,
+    st: [i32; INPUTS],
+    set: usize,
+    mixed: i32,
+    apm_at: usize,
+    apm_point: usize,
+    o3_at: usize,
+    o3: Prob,
+}
+
+impl Cm {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+    pub(crate) fn new() -> Self {
+        let mut weights = vec![0; SETS * INPUTS];
+        for set in weights.chunks_mut(INPUTS) {
+            set[..3].fill(WEIGHT_START);
+        }
+        Self {
+            o3: vec![0; 1 << O3_BITS],
+            weights,
+            apm: vec![0; 256 * 256 * APM_POINTS],
+            o3_context: 0,
+            before: 0,
+            followers: Vec::new(),
+            looked_up: false,
+            cumulative: None,
+        }
+    }
+
+    /// Starts a byte after `before`, `earlier` and `third` (the bytes one, two and three back).
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn begin(&mut self, (before, earlier, third): (u8, u8, u8)) {
+        let ctx = u32::from(before) | u32::from(earlier) << 8 | u32::from(third) << 16;
+        self.o3_context = ctx.wrapping_add(1).wrapping_mul(0x2545_f491);
+        self.before = usize::from(before);
+        self.looked_up = false;
+        self.cumulative = None;
+    }
+
+    /// Predicts the bit at tree cell `index` from the order-1 and order-2 probabilities;
+    /// `followers` lists what followed the byte's order-3 context in the sample, looked up
+    /// when an order-3 cell starts.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn predict(
+        &mut self,
+        p1: u32,
+        p2: u32,
+        index: usize,
+        followers: impl FnOnce(&mut Vec<u8>),
+    ) -> Prediction {
+        let node = index & 0xff;
+        let depth = (node as u32).ilog2();
+        let (half, id) = if depth < 4 {
+            (0, node)
+        } else {
+            let low = depth - 4;
+            (node >> low, (node & ((1 << low) - 1)) | 1 << low)
+        };
+        let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (O3_BITS - 4));
+        let o3_at = (slot as usize) << 4 | id;
+        let mut o3 = self.o3[o3_at];
+        if o3 == 0 {
+            // The order-1 node knows a literal almost never equals the match byte.
+            o3 = if index >= 0x100 && node >= 0x80 {
+                crate::rc::make_prob(p2 as u16, 0)
+            } else {
+                if !self.looked_up {
+                    self.followers.clear();
+                    followers(&mut self.followers);
+                    self.looked_up = true;
+                }
+                let (zeros, total) = self.counts(node);
+                seed(zeros, total, p2)
+            };
+        }
+        let p3 = crate::rc::get(o3);
+        let st = [stretch(p1), stretch(p2), stretch(p3), 256];
+        // How far the order-3 cell can be trusted: unseen in the sample, young, settled
+        // (fair3 tuning at level 6: −0.3% against one set per depth).
+        let confidence = match o3 >> PROB_BITS {
+            0 => 0,
+            1 | 2 => 1,
+            _ => 2,
+        };
+        let set = (node.ilog2() as usize) | usize::from(index >= 0x100) << 3 | confidence << 4;
+        let w = &self.weights[set * INPUTS..set * INPUTS + INPUTS];
+        let dot: i64 = st.iter().zip(w).map(|(&s, &w)| i64::from(s) * i64::from(w)).sum();
+        let mixed = squash((dot >> 16).clamp(-2047, 2047) as i32);
+        // The map interpolates between the two points around the mixed probability.
+        let s = (stretch(mixed as u32) + 2048) * 32;
+        let (lo, wt) = ((s >> 12) as usize, s & 0xfff);
+        let row = ((self.before << 8) | node) * APM_POINTS + lo;
+        let at = |j: usize| i32::from(self.apm[row + j].wrapping_add(APM_START[lo + j]));
+        let mapped = (at(0) * (4096 - wt) + at(1) * wt) >> 16;
+        let p = ((mixed * (4 - APM_SHARE) + mapped * APM_SHARE + 2) >> 2).clamp(1, (1 << PROB_BITS) - 1);
+        Prediction {
+            p: p as u32,
+            st,
+            set,
+            mixed,
+            apm_at: row + usize::from(wt >= 2048),
+            apm_point: lo + usize::from(wt >= 2048),
+            o3_at,
+            o3,
+        }
+    }
+
+    /// Learns `bit` (true for one) after `prediction`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn update(&mut self, prediction: &Prediction, bit: bool) {
+        let mut o3 = prediction.o3;
+        crate::rc::update(&mut o3, bit);
+        self.o3[prediction.o3_at] = o3;
+        let zero = i32::from(!bit);
+        let err = (zero << PROB_BITS) - prediction.mixed;
+        let w = &mut self.weights[prediction.set * INPUTS..prediction.set * INPUTS + INPUTS];
+        for (w, &s) in w.iter_mut().zip(&prediction.st) {
+            *w += (s * err) >> LEARNING_SHIFT;
+        }
+        let target = (zero << 16) + (zero << APM_RATE) - zero - zero;
+        let start = APM_START[prediction.apm_point];
+        let cell = &mut self.apm[prediction.apm_at];
+        let value = i32::from(cell.wrapping_add(start));
+        *cell = ((value + ((target - value) >> APM_RATE)) as u16).wrapping_sub(start);
+    }
+}
+
+impl Cm {
+    /// The current context's followers in the byte range of tree node `node`: those in its
+    /// lower half and all.
+    #[allow(clippy::cast_possible_truncation)]
+    fn counts(&mut self, node: usize) -> (u32, u32) {
+        let depth = (node as u32).ilog2();
+        let width = 256usize >> depth;
+        let lo = (node - (1 << depth)) * width;
+        if self.followers.len() <= FEW_FOLLOWERS {
+            let (mut zeros, mut total) = (0, 0);
+            for &f in &self.followers {
+                let f = usize::from(f);
+                total += u32::from(f >= lo && f < lo + width);
+                zeros += u32::from(f >= lo && f < lo + width / 2);
+            }
+            return (zeros, total);
+        }
+        let followers = &self.followers;
+        let cum = self.cumulative.get_or_insert_with(|| {
+            let mut cum = Box::new([0u16; 257]);
+            for &f in followers {
+                cum[usize::from(f) + 1] += 1;
+            }
+            for i in 1..257 {
+                cum[i] += cum[i - 1];
+            }
+            cum
+        });
+        (
+            u32::from(cum[lo + width / 2] - cum[lo]),
+            u32::from(cum[lo + width] - cum[lo]),
+        )
+    }
+}
+
+/// Followers up to which counting them for each node is cheaper than cumulative counts.
+const FEW_FOLLOWERS: usize = 32;
+
+/// A cell's first value from the sample's followers of its context: for the node's range of
+/// byte values, `total` followers and `zeros` in the lower half, `(zeros·4096 + p) / (total +
+/// 1)` of the lower order's probability `p`; with none, `p`.
+#[allow(clippy::cast_possible_truncation)]
+fn seed(zeros: u32, total: u32, p: u32) -> Prob {
+    if total == 0 {
+        return crate::rc::make_prob(p as u16, 0);
+    }
+    let q = ((zeros << PROB_BITS) + O3_SEED_WEIGHT * p) / (total + O3_SEED_WEIGHT);
+    let one = 1u32 << PROB_BITS;
+    crate::rc::make_prob(q.clamp(one / 128, one - one / 128) as u16, total.min(O3_SEED_COUNT) as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stretch_inverts_squash() {
+        for x in (-1200..1200).step_by(37) {
+            let p = squash(x).cast_unsigned();
+            assert!((stretch(p) - x).abs() <= 40, "{x} {p} {}", stretch(p));
+        }
+        assert!(squash(0) == 2047 && stretch(2047) == 0);
+    }
+}

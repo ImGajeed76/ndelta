@@ -1447,6 +1447,16 @@ impl Parser<'_> {
         crate::codec::lit_pair(self.new, i)
     }
 
+    /// The literal context of position `i`: the bytes before, the x86 field slot and the
+    /// byte three before ([`crate::codec::Model::encode_literal`]).
+    fn literal_context(&self, i: usize) -> (u16, u8, u8) {
+        (
+            self.prev(i),
+            self.model.literal_slot(self.new, i),
+            crate::codec::third_byte(self.new, i),
+        )
+    }
+
     fn push_cand(cands: &mut Vec<Cand>, src: Src, len: usize, back: usize) {
         if let Some(c) = cands.iter_mut().find(|c| c.src == src && c.back == back) {
             c.len = c.len.max(len);
@@ -2021,7 +2031,7 @@ impl Parser<'_> {
             crate::fast::prices().literal(crate::codec::lit_context(self.new, i), self.new[i])
         } else {
             let st = &self.states[j];
-            let ctx = (self.prev(i), self.model.literal_slot(self.new, i));
+            let ctx = self.literal_context(i);
             self.model.prepare_literal(ctx);
             let matched = st.match_byte(self.base, &self.new[..i]);
             self.model
@@ -2139,7 +2149,7 @@ impl Parser<'_> {
                             self.model
                                 .literal_price(
                                     &self.st,
-                                    (self.prev(i), self.model.literal_slot(self.new, i)),
+                                    self.literal_context(i),
                                     self.new[i],
                                     matched,
                                 );
@@ -2152,12 +2162,12 @@ impl Parser<'_> {
                     if std::env::var_os("NDTRACE").is_some() {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
                     }
-                    let prev = self.prev(i);
+                    let ctx = self.literal_context(i);
                     let matched = self.st.match_byte(self.base, &self.new[..i]);
                     self.model.encode_literal(
                         &mut self.enc,
                         &mut self.st,
-                        (prev, self.model.literal_slot(self.new, i)),
+                        ctx,
                         self.new[i],
                         matched,
                     );
@@ -2889,6 +2899,7 @@ impl<'a> Shared<'a> {
         InlineModels {
             mixed: self.parses_mixed(cfg, new),
             order2: self.parses_mixed(cfg, new) && self.inline_models(cfg, new).order2,
+            cm: self.parses_mixed(cfg, new) && self.inline_models(cfg, new).cm,
             ..self.inline_models(cfg, new)
         }
     }
@@ -2916,6 +2927,7 @@ impl<'a> Shared<'a> {
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
             exact_targets: !textual,
             predicted: cfg.predicted_flags,
+            cm: mixed && textual && cfg.text_order2 && crate::tune::get("CM", 1) == 1,
         }
     }
 
@@ -3493,6 +3505,7 @@ impl<'a> Shared<'a> {
         let unmixed = InlineModels {
             mixed: false,
             order2: false,
+            cm: false,
             ..models
         };
         let (for_mixed, for_plain) = if self.parses_mixed(cfg, new) {
@@ -4612,7 +4625,11 @@ fn write_inline(
                     model.encode_literal(
                         &mut enc,
                         &mut st,
-                        (crate::codec::lit_pair(new, p), model.literal_slot(new, p)),
+                        (
+                            crate::codec::lit_pair(new, p),
+                            model.literal_slot(new, p),
+                            crate::codec::third_byte(new, p),
+                        ),
                         new[p],
                         matched,
                     );
@@ -4660,7 +4677,11 @@ fn split_sizes(
                 ops_model.encode_literal_run(&mut a, &mut ost, run);
                 for p in i - run..i {
                     let matched = st.match_byte(base, &new[..p]);
-                    let ctx = (crate::codec::lit_pair(new, p), lit_model.literal_slot(new, p));
+                    let ctx = (
+                        crate::codec::lit_pair(new, p),
+                        lit_model.literal_slot(new, p),
+                        crate::codec::third_byte(new, p),
+                    );
                     lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
                     st.push_literal();
                 }
@@ -4673,7 +4694,11 @@ fn split_sizes(
     ops_model.encode_literal_run(&mut a, &mut { st }, run);
     for p in i - run..i {
         let matched = st.match_byte(base, &new[..p]);
-        let ctx = (crate::codec::lit_pair(new, p), lit_model.literal_slot(new, p));
+        let ctx = (
+            crate::codec::lit_pair(new, p),
+            lit_model.literal_slot(new, p),
+            crate::codec::third_byte(new, p),
+        );
         lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
         st.push_literal();
     }

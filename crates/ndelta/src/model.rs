@@ -294,6 +294,9 @@ const MIX_RATE: u32 = 6;
 /// Log2 of the hash buckets of the order-2 sample index.
 const O2_BUCKET_BITS: u32 = 12;
 
+/// Log2 of the hash buckets of the order-3 sample index.
+const O3_BUCKET_BITS: u32 = 14;
+
 /// Chunks of 1 KiB spread over the base whose byte pairs seed order-2 nodes (fair3 tuning at
 /// level 5: 32 chunks +0.07%, 128 −0.15%, 1024 −0.24%, each decode building a larger index).
 pub(crate) const O2_SAMPLE_CHUNKS: usize = 64;
@@ -328,14 +331,21 @@ struct Mix {
     /// What followed byte pairs in a sample of the base ([`LitCoder::seed_order2`]):
     /// entries `pair << 8 | follower` grouped by hash buckets (`O2_BUCKET_BITS`).
     sample: Vec<u32>,
+    /// With the context-mixing model, the same for the sample's three-byte contexts (those
+    /// with a byte before the pair in its piece): entries `(third << 16 | pair) << 8 |
+    /// follower` grouped by hash buckets (`O3_BUCKET_BITS`) in `sample3` and `bucket3_start`.
+    sample3: Vec<u32>,
+    bucket3_start: Vec<u32>,
     bucket_start: Vec<u32>,
     /// Per table, cumulative counts of the followers of its pair in the sample, which its
     /// nodes start from; empty without a sample.
     seeds: Vec<[u16; 257]>,
+    /// The context-mixing model of level 6 text, which replaces the mixing table.
+    cm: Option<Box<crate::cm::Cm>>,
 }
 
 impl Mix {
-    fn new(order2: bool) -> Self {
+    fn new(order2: bool, cm: bool) -> Self {
         let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
         let half = 1u32 << (MIX_SHIFT - 1);
         #[allow(clippy::cast_possible_truncation)]
@@ -356,8 +366,11 @@ impl Mix {
             probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
             table,
             sample: Vec::new(),
+            sample3: Vec::new(),
+            bucket3_start: Vec::new(),
             bucket_start: Vec::new(),
             seeds: Vec::new(),
+            cm: cm.then(|| Box::new(crate::cm::Cm::new())),
         }
     }
 
@@ -370,10 +383,20 @@ impl Mix {
     /// Indexes what followed each byte pair in `chunks`.
     #[allow(clippy::cast_possible_truncation)]
     fn index_sample<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
-        // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample.
-        let triples = || chunks.clone().flat_map(|c| c.windows(3)).take(O1_WIDE_SAMPLE);
+        // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample. Each
+        // with the byte before it in its piece (`0x100 |`), if any.
+        let triples = || {
+            chunks
+                .clone()
+                .flat_map(|c| {
+                    c.windows(3)
+                        .enumerate()
+                        .map(move |(i, w)| (w, if i > 0 { 0x100 | u16::from(c[i - 1]) } else { 0 }))
+                })
+                .take(O1_WIDE_SAMPLE)
+        };
         let mut start = vec![0u32; (1 << O2_BUCKET_BITS) + 1];
-        for w in triples() {
+        for (w, _) in triples() {
             start[Self::bucket(u32::from(w[1]) << 8 | u32::from(w[0])) + 1] += 1;
         }
         for i in 1..start.len() {
@@ -381,7 +404,7 @@ impl Mix {
         }
         let mut fill = start.clone();
         let mut sample = vec![0u32; start[1 << O2_BUCKET_BITS] as usize];
-        for w in triples() {
+        for (w, _) in triples() {
             let pair = u32::from(w[1]) << 8 | u32::from(w[0]);
             let at = &mut fill[Self::bucket(pair)];
             sample[*at as usize] = pair << 8 | u32::from(w[2]);
@@ -389,6 +412,37 @@ impl Mix {
         }
         self.sample = sample;
         self.bucket_start = start;
+        if self.cm.is_none() {
+            return;
+        }
+        let contexts = || {
+            triples().filter(|&(_, third)| third != 0).map(|(w, third)| {
+                let ctx = u32::from(third & 0xff) << 16 | u32::from(w[1]) << 8 | u32::from(w[0]);
+                (ctx, w[2])
+            })
+        };
+        let mut start = vec![0u32; (1 << O3_BUCKET_BITS) + 1];
+        for (ctx, _) in contexts() {
+            start[Self::bucket3(ctx) + 1] += 1;
+        }
+        for i in 1..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut fill = start.clone();
+        let mut sample = vec![0u32; start[1 << O3_BUCKET_BITS] as usize];
+        for (ctx, follower) in contexts() {
+            let at = &mut fill[Self::bucket3(ctx)];
+            sample[*at as usize] = ctx << 8 | u32::from(follower);
+            *at += 1;
+        }
+        self.sample3 = sample;
+        self.bucket3_start = start;
+    }
+
+    /// Bucket of the three-byte context `ctx` in the order-3 sample index.
+    #[inline]
+    fn bucket3(ctx: u32) -> usize {
+        (ctx.wrapping_mul(0x9e37_79b1) >> (32 - O3_BUCKET_BITS)) as usize
     }
 
     /// Start of the table for the bytes `before` and `earlier` (two before), allocating it on
@@ -423,6 +477,16 @@ impl Mix {
             self.seeds.push(cum);
         }
         start
+    }
+
+    /// What followed the bytes `third`, `earlier`, `before` in the sample, into `out`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn order3_followers(&self, (before, earlier, third): (u8, u8, u8), out: &mut Vec<u8>) {
+        let ctx = u32::from(third) << 16 | u32::from(before) << 8 | u32::from(earlier);
+        let b = Self::bucket3(ctx);
+        let range = self.bucket3_start.get(b).copied().unwrap_or(0) as usize
+            ..self.bucket3_start.get(b + 1).copied().unwrap_or(0) as usize;
+        out.extend(self.sample3[range].iter().filter(|&&e| e >> 8 == ctx).map(|&e| e as u8));
     }
 
     /// A node's first value: from the sample's counts `cum` of its pair where there are
@@ -538,8 +602,8 @@ impl LitCoder {
     }
 
     /// Mixes in the second model of binary literals ([`Mix`]).
-    pub(crate) fn mix_binary(&mut self, order2: bool) {
-        self.mix = Some(Box::new(Mix::new(order2)));
+    pub(crate) fn mix_binary(&mut self, order2: bool, cm: bool) {
+        self.mix = Some(Box::new(Mix::new(order2, cm && order2)));
     }
 
     /// Seeds the second model's order-2 nodes from what followed each byte pair in `chunks`.
@@ -868,13 +932,14 @@ impl LitCoder {
         }
     }
 
-    /// [`LitCoder::encode`] with the second model mixed in (`earlier` is the byte two before).
+    /// [`LitCoder::encode`] with the second model mixed in (`earlier` and `third` are the
+    /// bytes two and three before).
     #[inline]
     pub(crate) fn encode_mixed(
         &mut self,
         enc: &mut Encoder,
         key: u16,
-        (before, earlier): (u8, u8),
+        (before, earlier, third): (u8, u8, u8),
         byte: u8,
         matched: Option<u8>,
     ) {
@@ -883,6 +948,15 @@ impl LitCoder {
             return self.encode(enc, key, byte, matched);
         };
         let t2 = mix.table_index(before, earlier);
+        if mix.cm.is_some() {
+            self.code_cm(&mut mix, (t, t2), (before, earlier, third), matched, |p, i| {
+                let bit = (byte >> i) & 1 == 1;
+                enc.bit_at(p, bit);
+                bit
+            });
+            self.mix = Some(mix);
+            return;
+        }
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -922,10 +996,18 @@ impl LitCoder {
         &mut self,
         dec: &mut Decoder<'_>,
         key: u16,
-        (before, earlier): (u8, u8),
+        (before, earlier, third): (u8, u8, u8),
         matched: Option<u8>,
     ) -> u8 {
         let t = self.table_index(key);
+        if let Some(mut mix) = self.mix.take_if(|m| m.cm.is_some()) {
+            let t2 = mix.table_index(before, earlier);
+            let byte = self.code_cm(&mut mix, (t, t2), (before, earlier, third), matched, |p, _| {
+                dec.bit_at(p)
+            });
+            self.mix = Some(mix);
+            return byte;
+        }
         let Some(mix) = self.mix.as_deref_mut() else {
             return self.decode(dec, key, matched);
         };
@@ -1018,7 +1100,7 @@ impl LitCoder {
     pub(crate) fn price_mixed(
         &mut self,
         key: u16,
-        (before, earlier): (u8, u8),
+        (before, earlier, third): (u8, u8, u8),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
@@ -1027,6 +1109,11 @@ impl LitCoder {
             return self.price(key, byte, matched);
         };
         let t2 = mix.table_index(before, earlier);
+        if mix.cm.is_some() {
+            let total = self.price_cm(&mut mix, (t, t2), (before, earlier, third), byte, matched);
+            self.mix = Some(mix);
+            return total;
+        }
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;
@@ -1050,6 +1137,89 @@ impl LitCoder {
             node = (node << 1) | bit;
         }
         self.mix = Some(mix);
+        total
+    }
+
+    /// A literal with the context-mixing model ([`crate::cm`]) in the tables `t` (order 1) and
+    /// `t2` (order 2) of the bytes before `ctx3`: `code` codes or decodes bit `i` (from the
+    /// top) at its probability of a zero and returns it. Returns the byte.
+    #[allow(clippy::cast_possible_truncation)]
+    fn code_cm(
+        &mut self,
+        mix: &mut Mix,
+        (t, t2): (usize, usize),
+        ctx3: (u8, u8, u8),
+        matched: Option<u8>,
+        mut code: impl FnMut(u32, usize) -> bool,
+    ) -> u8 {
+        let Some(mut cm) = mix.cm.take() else {
+            return 0;
+        };
+        cm.begin(ctx3);
+        let mut node = 1usize;
+        let mut matching = matched.map(usize::from);
+        for i in (0..8).rev() {
+            let index = match matching {
+                Some(m) => 0x100 + (((m >> i) & 1) << 8) + node,
+                None => node,
+            };
+            let p1 = crate::rc::get(*self.prob(t, index));
+            let at = t2 + (index & mix.mask);
+            let mut second = mix.probs[at];
+            if second == 0 {
+                second = Mix::seed(mix.seeds_of(t2), index, p1);
+            }
+            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx3, out));
+            let bit = code(prediction.p, i);
+            cm.update(&prediction, bit);
+            crate::rc::update(self.prob(t, index), bit);
+            crate::rc::update(&mut second, bit);
+            mix.probs[at] = second;
+            if matching.is_some_and(|m| (m >> i) & 1 != usize::from(bit)) {
+                matching = None;
+            }
+            node = (node << 1) | usize::from(bit);
+        }
+        mix.cm = Some(cm);
+        node as u8
+    }
+
+    /// [`LitCoder::code_cm`]'s price of `byte`, learning nothing.
+    fn price_cm(
+        &mut self,
+        mix: &mut Mix,
+        (t, t2): (usize, usize),
+        ctx3: (u8, u8, u8),
+        byte: u8,
+        matched: Option<u8>,
+    ) -> u32 {
+        let Some(mut cm) = mix.cm.take() else {
+            return 0;
+        };
+        cm.begin(ctx3);
+        let mut node = 1usize;
+        let mut matching = matched.map(usize::from);
+        let mut total = 0;
+        for i in (0..8).rev() {
+            let bit = (usize::from(byte) >> i) & 1;
+            let index = match matching {
+                Some(m) => {
+                    let mb = (m >> i) & 1;
+                    if mb != bit {
+                        matching = None;
+                    }
+                    0x100 + (mb << 8) + node
+                }
+                None => node,
+            };
+            let p1 = crate::rc::get(*self.prob(t, index));
+            let second = mix.probs[t2 + (index & mix.mask)];
+            let second = if second == 0 { Mix::seed(mix.seeds_of(t2), index, p1) } else { second };
+            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx3, out));
+            total += crate::rc::price_of(prediction.p, bit != 0);
+            node = (node << 1) | bit;
+        }
+        mix.cm = Some(cm);
         total
     }
 
@@ -1110,7 +1280,7 @@ mod tests {
         let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter(), false, false);
-        coder.mix_binary(false);
+        coder.mix_binary(false, false);
         let mut plain = coder.clone();
         plain.mix = None;
         let mut enc = Encoder::new(Vec::new());
@@ -1120,8 +1290,8 @@ mod tests {
             let before = if i > 0 { data[i - 1] } else { 0 };
             let earlier = if i > 1 { data[i - 2] } else { 0 };
             let key = u16::from(before);
-            priced += u64::from(coder.price_mixed(key, (before, earlier), b, matched(i)));
-            coder.encode_mixed(&mut enc, key, (before, earlier), b, matched(i));
+            priced += u64::from(coder.price_mixed(key, (before, earlier, 0), b, matched(i)));
+            coder.encode_mixed(&mut enc, key, (before, earlier, 0), b, matched(i));
             plain.encode(&mut plain_enc, key, b, matched(i));
         }
         let out = enc.finish(0);
@@ -1136,13 +1306,13 @@ mod tests {
         );
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter(), false, false);
-        coder.mix_binary(false);
+        coder.mix_binary(false, false);
         let mut dec = Decoder::new(&out);
         for (i, &b) in data.iter().enumerate() {
             let before = if i > 0 { data[i - 1] } else { 0 };
             let earlier = if i > 1 { data[i - 2] } else { 0 };
             let key = u16::from(before);
-            let got = coder.decode_mixed(&mut dec, key, (before, earlier), matched(i));
+            let got = coder.decode_mixed(&mut dec, key, (before, earlier, 0), matched(i));
             assert_eq!(got, b, "byte {i}");
         }
     }
@@ -1150,17 +1320,25 @@ mod tests {
     /// Codes `data` with the order-2 mixed model, its nodes seeded from `base` or not, and
     /// checks it decodes; returns the coded size.
     fn order2_size(base: &[u8], data: &[u8], seeded: bool) -> usize {
+        order2_size_with(base, data, seeded, false)
+    }
+
+    /// [`order2_size`], with context mixing if `cm`.
+    fn order2_size_with(base: &[u8], data: &[u8], seeded: bool, cm: bool) -> usize {
         let fresh = || {
             let mut coder = LitCoder::new();
             coder.seed_from([base].into_iter(), false, false);
-            coder.mix_binary(true);
+            coder.mix_binary(true, cm);
             if seeded {
                 coder.seed_order2(&base.chunks(1024));
             }
             coder
         };
         let matched = |i: usize| i.is_multiple_of(7).then(|| data[i] ^ 2);
-        let context = |i: usize| (if i > 0 { data[i - 1] } else { 0 }, if i > 1 { data[i - 2] } else { 0 });
+        let context = |i: usize| {
+            let at = |k: usize| if i >= k { data[i - k] } else { 0 };
+            (at(1), at(2), at(3))
+        };
         let mut coder = fresh();
         let mut enc = Encoder::new(Vec::new());
         for (i, &b) in data.iter().enumerate() {
@@ -1197,6 +1375,9 @@ mod tests {
         assert!(seeded * 20 < unseeded * 19, "{seeded} vs {unseeded}");
         // One pair followed by the same byte more often than its counts can hold.
         order2_size(&vec![0; 70 << 10], &data, true);
+        let mixed = order2_size_with(&base, &data, true, true);
+        assert!(mixed < seeded, "{mixed} vs {seeded}");
+        order2_size_with(&vec![0; 70 << 10], &data, true, true);
     }
 
 }

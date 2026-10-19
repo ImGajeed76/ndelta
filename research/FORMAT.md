@@ -291,6 +291,26 @@ Bytes before the start of the segment count as 0.
   followers in all and `z` of them in the lower half, it starts at
   `(z·4096 + p1) / (t + 1)` clamped to 32..4064 with update count `min(t, 2)`; with no
   followers, and at a matched-literal node's eighth bit, it starts at `p1` with count 0.
+- bit 4, **context mixing** (level 6 text; only with bit 2): the bit's probability comes from
+  the order-1 tree's `p1`, the order-2 tree's `p2` (cells start as for bit 2) and an order-3
+  tree `p3` instead of the table. The order-3 cells are 2^22 probabilities in slots of 16:
+  with `c = ((b1 | b2 << 8 | b3 << 16) + 1) · 0x2545F491` (`b3` the byte three before; 0 before
+  the segment; arithmetic mod 2^32), a node at depth `d` < 4 is cell `node` of slot
+  `(c · 0x9E3779B1) >> 14`, and one at depth `d` ≥ 4 cell `(node mod 2^(d−4)) | 2^(d−4)` of slot
+  `((c XOR (node >> (d − 4))) · 0x9E3779B1) >> 14`; a cell found at 0 starts like an order-2 cell, from the
+  wide sample's followers of `b3 b2 b1` within a piece (the first 65,534 triples, each with the
+  byte before it in its piece) and `p2` in place of `p1` (at a matched node's eighth bit: `p2`,
+  count 0). Stretch `st(p) = ln(p / (1 − p))` and squash are lpaq1's (33 points, 1/256
+  units, ±2047, 12-bit probabilities; stretch is squash's inverse by table). The mixer: 48
+  weight sets (the bit's depth 0..7, + 8 for a matched-literal node, + 16 × the order-3 cell's
+  update count class 0 / 1–2 / 3+), weights (16.16) start at 65536/3 for the three orders and 0
+  for the bias input 256; `pm = squash(clamp(Σ wᵢ·stᵢ >> 16, ±2047))`. An APM of 256 × 256
+  contexts (byte before, node) × 33 points starting at `squash((j − 16)·128)·16`: with
+  `s = (st(pm) + 2048)·32`, `lo = s >> 12`, `wt = s & 4095`, `pa = (t[lo]·(4096 − wt) +
+  t[lo+1]·wt) >> 16`; the bit is coded at `p = clamp((pm + 3·pa + 2) >> 2, 1, 4095)`. After the
+  bit: the three trees' cells update as usual; each weight `wᵢ += (stᵢ · ((z << 12) − pm)) >> 11`
+  (`z` = 1 for a zero bit); the APM point nearer `s` (`lo + (wt ≥ 2048)`) moves toward
+  `(z << 16) + (z << 7) − 2z` by 1/128.
 
 ## Fast layout (static tables)
 

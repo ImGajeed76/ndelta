@@ -8,6 +8,7 @@
 //! ```
 
 mod approx;
+mod cm;
 mod codec;
 mod dex;
 #[cfg(feature = "containers")]
@@ -264,9 +265,9 @@ impl Options {
     /// fastest of the compressed levels, 2 parses as 3 but codes for fast decoding as level 1
     /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
     /// default, 5 makes small deltas (it also expands xz archives and rewrites ARM64
-    /// branches) and 6 the smallest, coding text literals with a slower model (deltas of
-    /// changed text about 2% smaller, decoded up to twice as slowly). 4 means 5, and above 6
-    /// 6. The decoder does not need to know the level.
+    /// branches) and 6 the smallest, coding text literals by context mixing (deltas of
+    /// changed text about 4% smaller, decoded two to six times as slowly). 4 means 5, and
+    /// above 6 6. The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
         let level = match level {
