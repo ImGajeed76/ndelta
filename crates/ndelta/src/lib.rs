@@ -466,18 +466,33 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         let expanded = (options.containers
             && options.tuned().level > 1
             && tune::get("CONTAINERS", 1) == 1)
-            .then(|| container::encode(base, new, options))
+            .then(|| container::encode(base, new, options, true))
             .flatten();
         #[cfg(not(feature = "containers"))]
-        let expanded: Option<(Vec<u8>, usize)> = None;
+        let expanded: Option<(Vec<u8>, usize, bool)> = None;
         // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds
         // against the bytes saved, as at 100 Mbit/s (an arXiv paper's PDF: 1,177,246 bytes
         // decoded in 420 ms, through 204 MB of streams; plain, 1,591,311 in 13 ms). Where
         // bandwidth is scarcer, levels 3 and up keep the containers.
-        let expanded = expanded.map(|(delta, work)| {
-            let weight = if options.tuned().level == 2 { work / tune::get("REBUILD", REBUILD_PER_BYTE) } else { 0 };
+        let level2 = options.tuned().level == 2;
+        let weigh = |(delta, work, _): (Vec<u8>, usize, bool)| {
+            let weight = if level2 { work / tune::get("REBUILD", REBUILD_PER_BYTE) } else { 0 };
             (delta, weight)
-        });
+        };
+        // There, PNG images may cost more to rebuild than they save, and the documents
+        // around them (an OpenDocument file's thumbnail) less: the container without them
+        // too (odt edits of 295 bytes otherwise came to 22,682, plain).
+        #[cfg(feature = "containers")]
+        let without_png = match &expanded {
+            Some((_, _, true)) if level2 => container::encode(base, new, options, false).map(weigh),
+            _ => None,
+        };
+        #[cfg(not(feature = "containers"))]
+        let without_png: Option<(Vec<u8>, usize)> = None;
+        let expanded = match (expanded.map(weigh), without_png) {
+            (Some(a), Some(b)) => Some(if b.0.len() + b.1 < a.0.len() + a.1 { b } else { a }),
+            (a, b) => a.or(b),
+        };
         // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
             Some((expanded, weight)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => {

@@ -10,6 +10,10 @@
 //! expanded new data is then an ordinary delta against the expanded base. Streams preflate
 //! cannot reproduce, and those the base holds verbatim, stay as they are.
 //!
+//! PNG images: the zlib stream that their IDAT chunks hold between them is one stream; its
+//! corrections also record the chunk sizes and the zlib header, from which the decoder frames
+//! the rebuilt stream again (lengths, CRCs and the Adler-32 checksum computed).
+//!
 //! DEX files among the streams (the code of an `.apk`): each expanded new one is paired with a
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
 //! ([`crate::dex`]); the maps go in front, in the filter layer (filter 4).
@@ -28,7 +32,7 @@ pub(crate) const CONTAINER_BYTE: u8 = 0x43;
 pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x45;
 
 /// First byte of a container delta whose scan is named by a varint of flags after it
-/// (version 3): [`Scan::XZ`], [`Scan::PDF`].
+/// (version 3): [`Scan::XZ`], [`Scan::PDF`], [`Scan::PNG`].
 pub(crate) const CONTAINER_SCAN_BYTE: u8 = 0x46;
 
 /// Whether `delta` starts with a container layer.
@@ -44,23 +48,28 @@ pub(crate) fn is_layer(delta: &[u8]) -> bool {
 struct Scan {
     xz: bool,
     pdf: bool,
+    png: bool,
 }
 
 impl Scan {
     const XZ: u64 = 1;
     const PDF: u64 = 2;
+    const PNG: u64 = 4;
 
     fn flags(self) -> u64 {
-        (u64::from(self.xz) * Self::XZ) | (u64::from(self.pdf) * Self::PDF)
+        (u64::from(self.xz) * Self::XZ)
+            | (u64::from(self.pdf) * Self::PDF)
+            | (u64::from(self.png) * Self::PNG)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
             xz: flags & Self::XZ != 0,
             pdf: flags & Self::PDF != 0,
+            png: flags & Self::PNG != 0,
         })
     }
 }
@@ -80,8 +89,128 @@ fn pdf_zlib_start(data: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     let (cmf, flg) = (*rest.get(p + 1)?, *rest.get(p + 2)?);
+    zlib_header(cmf, flg).then_some(i + p + 3)
+}
+
+/// Whether `cmf` and `flg` are a zlib header of deflate data without a preset dictionary.
+fn zlib_header(cmf: u8, flg: u8) -> bool {
     let header = u16::from(cmf) << 8 | u16::from(flg);
-    (cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0).then_some(i + p + 3)
+    cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0
+}
+
+fn u32_be(data: &[u8], i: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(*data.get(i..)?.first_chunk()?)).ok()
+}
+
+/// The IDAT chunks of a PNG from the one whose type is at `i` on: where they end, the sizes of
+/// their data and the data joined (a zlib stream).
+fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
+    let mut at = i.checked_sub(4)?;
+    let (mut sizes, mut joined) = (Vec::new(), Vec::new());
+    while data.get(at + 4..at + 8) == Some(b"IDAT") {
+        let len = u32_be(data, at)?;
+        let end = (at + 8).checked_add(len)?;
+        joined.extend_from_slice(data.get(at + 8..end)?);
+        sizes.push(len);
+        at = end.checked_add(4).filter(|&e| e <= data.len())?;
+    }
+    Some((at, sizes, joined))
+}
+
+/// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut n = 0u32;
+        while n < 256 {
+            let mut c = n;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            table[n as usize] = c;
+            n += 1;
+        }
+        table
+    };
+    let mut c = u32::MAX;
+    for &b in parts.iter().copied().flatten() {
+        c = TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// The Adler-32 checksum of a zlib stream's plain text.
+fn adler32(data: &[u8]) -> u32 {
+    // At most 5552 bytes keep the sums below 2^32 between reductions.
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+
+/// A PNG's plain bytes cost the decoder this many times as much to rebuild as those of
+/// documents: preflate deflates filtered pixel rows at about 20 ns per byte (a 4.8 MB image
+/// in 95 ms), document text at 2.4–4.4.
+const PNG_REBUILD_COST: usize = 6;
+
+/// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
+/// to its length.
+fn idat_frame(zlib: &[u8], sizes: &[usize]) -> Option<Vec<u8>> {
+    if sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n))? != zlib.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(zlib.len() + 12 * sizes.len());
+    let mut at = 0;
+    for &len in sizes {
+        let chunk = &zlib[at..at + len];
+        at += len;
+        out.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(&crc32(&[b"IDAT", chunk]).to_be_bytes());
+    }
+    Some(out)
+}
+
+/// Writes the IDAT chunk sizes of a PNG stream: their count and whether all but the last have
+/// the same size (as PNG writers make them), then that size or each but the last.
+fn write_idat_sizes(out: &mut Vec<u8>, sizes: &[usize]) {
+    let (last, rest) = sizes.split_last().unwrap_or((&0, &[]));
+    let uniform = rest.windows(2).all(|w| w[0] == w[1]);
+    write_varint(out, ((sizes.len() as u64) << 1) | u64::from(uniform));
+    match rest.first() {
+        Some(&first) if uniform => write_varint(out, first as u64),
+        _ => rest.iter().for_each(|&n| write_varint(out, n as u64)),
+    }
+    write_varint(out, *last as u64);
+}
+
+/// Reads the sizes [`write_idat_sizes`] wrote, of at most `max_count` chunks.
+fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) -> Result<Vec<usize>, Error> {
+    let head = read_varint_at(data, pos)?;
+    let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
+    if count == 0 || count > max_count {
+        return Err(Error::Corrupt);
+    }
+    let mut sizes = Vec::with_capacity(count);
+    if head & 1 == 1 && count > 1 {
+        let size = read_usize(data, pos)?;
+        sizes.resize(count - 1, size);
+    } else {
+        for _ in 1..count {
+            sizes.push(read_usize(data, pos)?);
+        }
+    }
+    sizes.push(read_usize(data, pos)?);
+    Ok(sizes)
 }
 /// Deflate streams shorter than this stay as they are.
 const MIN_STREAM: usize = 32;
@@ -97,6 +226,8 @@ const MAX_PLAIN_XZ: usize = 4 << 30;
 enum Kind {
     Deflate = 0,
     Xz = 1,
+    /// The zlib stream of a PNG's IDAT chunks.
+    Png = 2,
 }
 
 /// A compressed stream in the data: where its compressed bytes are, and its plain text.
@@ -154,18 +285,18 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
 /// with a vectorized substring search that runs at most once over every byte.
 struct Signatures<'a> {
     data: &'a [u8],
-    next: [Option<usize>; 4],
-    /// Which of `SIGNATURES` are searched for: the xz magic and PDF streams only if the scan
-    /// includes them.
-    wanted: [bool; 4],
+    next: [Option<usize>; 5],
+    /// Which of `SIGNATURES` are searched for: the xz magic, PDF streams and PNG chunks only
+    /// if the scan includes them.
+    wanted: [bool; 5],
 }
 
-const SIGNATURES: [&[u8]; 4] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream"];
+const SIGNATURES: [&[u8]; 5] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream", b"IDAT"];
 
 impl<'a> Signatures<'a> {
     fn new(data: &'a [u8], scan: Scan) -> Self {
-        let wanted = [true, true, scan.xz, scan.pdf];
-        let mut next = [None; 4];
+        let wanted = [true, true, scan.xz, scan.pdf, scan.png];
+        let mut next = [None; 5];
         for ((next, signature), &wanted) in next.iter_mut().zip(SIGNATURES).zip(&wanted) {
             if wanted {
                 *next = memchr::memmem::find(data, signature);
@@ -219,7 +350,8 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 }
 
 /// The compressed streams of `data`, found by the same scan on both sides: deflate streams of
-/// gzip members and zip entries, and as `scan` says xz streams and the zlib streams of PDFs.
+/// gzip members and zip entries, and as `scan` says xz streams, the zlib streams of PDFs and
+/// those of PNG images.
 fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
     let xz = scan.xz;
     let mut found = Vec::new();
@@ -245,6 +377,29 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
                     pdf: false,
                 });
                 i += len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if scan.png && data[i..].starts_with(b"IDAT") {
+            if let Some((end, _, zlib)) = idat_chunks(data, i)
+                && zlib.len() >= 6 + MIN_STREAM
+                && zlib_header(zlib[0], zlib[1])
+                && let Some((len, plain)) =
+                    inflate(&zlib[2..], MAX_STREAM_PLAIN.min(max_plain - total))
+                && len + 6 == zlib.len()
+            {
+                total += plain.len();
+                found.push(Stream {
+                    start: i - 4,
+                    len: end - (i - 4),
+                    plain,
+                    kind: Kind::Png,
+                    name: None,
+                    pdf: false,
+                });
+                i = end;
                 continue;
             }
             i += 1;
@@ -607,6 +762,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
     let used = Scan {
         xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
         pdf: wanted.pdf && all().any(|s| s.pdf),
+        png: wanted.png && all().any(|s| s.kind == Kind::Png),
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
     if wanted.xz && !used.xz && total >= MAX_PLAIN {
@@ -673,14 +829,19 @@ fn write_remaps(
 }
 
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
-/// expanding.
-/// The container delta, and the decoder's work for it: the bytes of streams it inflates from
-/// the base and of the new streams it deflates again.
-pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u8>, usize)> {
+/// expanding (PNG images' only if `png`): the delta, the decoder's work for it (the bytes of
+/// streams it inflates from the base and of the new streams it deflates again), and whether
+/// it expands PNG images.
+pub(crate) fn encode(
+    base: &[u8],
+    new: &[u8],
+    options: Options,
+    png: bool,
+) -> Option<(Vec<u8>, usize, bool)> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
-    let (mut found, mut base_streams, scan) = scan_both(base, new, Scan { xz, pdf: true });
+    let (mut found, mut base_streams, scan) = scan_both(base, new, Scan { xz, pdf: true, png });
     if found.is_empty() {
         return None;
     }
@@ -701,19 +862,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u
     let threads = options.thread_count();
     let analysed = parallel_map(&changed, threads, |&k| {
         let s = &found[k];
-        let compressed = &new[s.start..s.start + s.len];
-        if s.kind == Kind::Xz {
-            let mut params = Vec::new();
-            xz_params(compressed, &s.plain, threads)?.write(&mut params);
-            return Some(params);
-        }
-        // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
-        let (result, plain) =
-            std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, &config))
-                .ok()?
-                .ok()?;
-        (result.compressed_size == s.len && plain.text() == s.plain.as_slice())
-            .then_some(result.corrections)
+        corrections(s, &new[s.start..s.start + s.len], &config, threads)
     });
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -771,7 +920,11 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
-    let rebuilt: usize = plain_ranges.iter().map(ExactSizeIterator::len).sum();
+    let rebuilt: usize = plain_ranges
+        .iter()
+        .zip(&manifest)
+        .map(|(r, m)| if m.1 == Kind::Png { r.len() * PNG_REBUILD_COST } else { r.len() })
+        .sum();
     let work = rebuilt + base_plain.len();
     #[cfg(feature = "research")]
     if std::env::var_os("NDREBUILD").is_some() {
@@ -779,7 +932,72 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u
     }
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
-    Some((out, work))
+    Some((out, work, scan.png))
+}
+
+/// What rebuilds the `compressed` bytes of stream `s` from its plain text, if they can be
+/// rebuilt exactly.
+fn corrections(
+    s: &Stream,
+    compressed: &[u8],
+    config: &PreflateConfig,
+    threads: usize,
+) -> Option<Vec<u8>> {
+    match s.kind {
+        Kind::Xz => {
+            let mut params = Vec::new();
+            xz_params(compressed, &s.plain, threads)?.write(&mut params);
+            Some(params)
+        }
+        Kind::Png => png_corrections(compressed, &s.plain, config),
+        Kind::Deflate => {
+            // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
+            let (result, plain) =
+                std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, config))
+                    .ok()?
+                    .ok()?;
+            (result.compressed_size == s.len && plain.text() == s.plain.as_slice())
+                .then_some(result.corrections)
+        }
+    }
+}
+
+/// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
+/// the chunk sizes, the zlib header and preflate's corrections, if the chunks come out exactly
+/// as they are (their CRCs and the Adler-32 checksum right).
+fn png_corrections(compressed: &[u8], plain: &[u8], config: &PreflateConfig) -> Option<Vec<u8>> {
+    let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
+    let deflate = &zlib[2..zlib.len() - 4];
+    let (result, text) =
+        std::panic::catch_unwind(|| preflate_whole_deflate_stream(deflate, config)).ok()?.ok()?;
+    if result.compressed_size != deflate.len() || text.text() != plain {
+        return None;
+    }
+    let adler = adler32(plain);
+    if zlib[zlib.len() - 4..] != adler.to_be_bytes() || idat_frame(&zlib, &sizes)? != compressed {
+        return None;
+    }
+    let mut out = Vec::new();
+    write_idat_sizes(&mut out, &sizes);
+    out.extend_from_slice(&zlib[..2]);
+    out.extend_from_slice(&result.corrections);
+    Some(out)
+}
+
+/// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
+/// new data of `new_len` bytes (12 for each chunk at least).
+fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize) -> Option<Vec<u8>> {
+    let mut pos = 0;
+    let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
+    let header = these.get(pos..pos + 2)?;
+    let deflate = std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, &these[pos + 2..]))
+        .ok()?
+        .ok()?;
+    let mut zlib = Vec::with_capacity(deflate.len() + 6);
+    zlib.extend_from_slice(header);
+    zlib.extend_from_slice(&deflate);
+    zlib.extend_from_slice(&adler32(plain).to_be_bytes());
+    idat_frame(&zlib, &sizes)
 }
 
 /// `f` of each item, in order, on up to `threads` threads taking the next item as they finish
@@ -840,6 +1058,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
         Some(&CONTAINER_XZ_BYTE) => Scan {
             xz: true,
             pdf: false,
+            png: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),
@@ -914,6 +1133,7 @@ pub(crate) fn decode(
             match kind {
                 0 => Kind::Deflate,
                 1 => Kind::Xz,
+                2 => Kind::Png,
                 _ => return Err(Error::Corrupt),
             }
         } else {
@@ -969,6 +1189,9 @@ pub(crate) fn decode(
     let streams = parallel_map(&pieces, threads, |&(_, kind, plain, these)| {
         if kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
+        }
+        if kind == Kind::Png {
+            return png_rebuild(plain, these, new_len);
         }
         // Damaged corrections can trip preflate's assertions: a corrupt delta, not a crash.
         std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))
@@ -1169,6 +1392,65 @@ mod tests {
             let mut bad = delta.clone();
             bad[i] ^= 0x24;
             let _ = crate::decode(&base, &bad);
+        }
+    }
+
+    /// A PNG of `rows` (each a filter byte and its pixels) with IDAT chunks of `chunk` bytes.
+    fn png(rows: &[u8], chunk: usize) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut put = |kind: &[u8], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&super::crc32(&[kind, data]).to_be_bytes());
+        };
+        put(b"IHDR", &[0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0]);
+        for part in miniz_oxide::deflate::compress_to_vec_zlib(rows, 6).chunks(chunk) {
+            put(b"IDAT", part);
+        }
+        put(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn png_image_data_is_delta_coded_through_its_chunks() {
+        let rows = text(31, 120_000);
+        let mut changed = rows.clone();
+        changed[60_000..60_040].copy_from_slice(&[7; 40]);
+        let (base, new) = (png(&rows, 8192), png(&changed, 8192));
+        let delta = crate::encode(&base, &new);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4]);
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
+        assert!(delta.len() * 5 < plain.len(), "{} vs {}", delta.len(), plain.len());
+        for i in (1..delta.len()).step_by(3) {
+            let mut bad = delta.clone();
+            bad[i] ^= 0x24;
+            let _ = crate::decode(&base, &bad);
+        }
+    }
+
+    #[test]
+    fn png_with_a_wrong_crc_keeps_its_chunks() {
+        let rows = text(32, 60_000);
+        let mut changed = rows.clone();
+        changed[30_000] ^= 1;
+        let base = png(&rows, 4096);
+        let mut new = png(&changed, 4096);
+        let at = memchr::memmem::find(&new, b"IDAT").unwrap() + 4 + 4096;
+        new[at] ^= 0xff;
+        let delta = crate::encode(&base, &new);
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+    }
+
+    #[test]
+    fn idat_sizes_roundtrip() {
+        for sizes in [vec![5], vec![8192, 8192, 100], vec![10, 20, 30], vec![7, 7], vec![125; 71]] {
+            let mut out = Vec::new();
+            super::write_idat_sizes(&mut out, &sizes);
+            let mut pos = 0;
+            assert_eq!(super::read_idat_sizes(&out, &mut pos, 100).unwrap(), sizes);
+            assert_eq!(pos, out.len());
         }
     }
 }

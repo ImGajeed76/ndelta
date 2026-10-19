@@ -658,8 +658,22 @@ entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds t
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
 deflate data starts after the header. It is a deflate stream as in version 1, with the same
-limits, and its Adler-32 trailer stays as it is. Other bits are invalid. Encoders write
-version 1 or 2 when their flags (0, or xz only) suffice.
+limits, and its Adler-32 trailer stays as it is. Bit 2 (4) adds the zlib streams of PNG
+images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while their type is
+`IDAT` (each a big-endian 32-bit length, the type, the data and a CRC, all within the data),
+whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
+The stream spans the chunks (from the first one's length to the last one's CRC); its plain
+text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
+Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only)
+suffice.
+
+A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
+uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
+each but the last; then the last's), the 2 zlib header bytes, then preflate corrections of the
+deflate stream. The decoder recreates the deflate stream, adds the header before it and the
+plain text's Adler-32 (big-endian) after it, and cuts the result into chunks of those sizes,
+each with its length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders
+expand a PNG only where this gives back its chunks exactly.
 
 ## Level 0: raw operations (`0x47`)
 

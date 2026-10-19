@@ -2,8 +2,41 @@
 
 use libfuzzer_sys::fuzz_target;
 
-/// A gzip member of `plain`, or a zip local entry when `zip`, at a compression level.
-fn wrap(plain: &[u8], level: u8, zip: bool) -> Vec<u8> {
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = u32::MAX;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A PNG's IDAT chunks of `chunk` bytes holding the zlib stream of `plain` (a wrong CRC in
+/// the second chunk when `bad`).
+fn png(plain: &[u8], level: u8, chunk: usize, bad: bool) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (k, part) in miniz_oxide::deflate::compress_to_vec_zlib(plain, level)
+        .chunks(chunk)
+        .enumerate()
+    {
+        out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(0).to_be_bytes());
+        let typed = [b"IDAT".as_slice(), part].concat();
+        out.extend_from_slice(&typed);
+        let crc = crc32(&typed) ^ u32::from(bad && k == 1);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+    out.extend_from_slice(b"\0\0\0\0IEND\xaeB`\x82");
+    out
+}
+
+/// A gzip member of `plain`, or a zip local entry when `zip`, at a compression level; a PNG
+/// when `kind` says so.
+fn wrap(plain: &[u8], level: u8, zip: bool, kind: u8) -> Vec<u8> {
+    if kind & 2 != 0 {
+        return png(plain, level, 64 + usize::from(kind >> 2) * 61, kind & 0x0c == 0x0c);
+    }
     let data = miniz_oxide::deflate::compress_to_vec(plain, level);
     if zip {
         let mut out = b"PK\x03\x04".to_vec();
@@ -22,9 +55,9 @@ fn wrap(plain: &[u8], level: u8, zip: bool) -> Vec<u8> {
     }
 }
 
-// The first bytes choose the compression levels, the container kind and an edit of the plain
-// text; the rest is the base's plain text (repeated to give the compressor matches). Every
-// level must give back exactly the new container.
+// The first bytes choose the compression levels, the container kind (gzip, zip or PNG) and an
+// edit of the plain text; the rest is the base's plain text (repeated to give the compressor
+// matches). Every level must give back exactly the new container.
 fuzz_target!(|data: &[u8]| {
     let [a, b, kind, at, len, rest @ ..] = data else { return };
     if rest.is_empty() {
@@ -36,8 +69,8 @@ fuzz_target!(|data: &[u8]| {
     let end = (at + usize::from(*len)).min(new.len());
     new.splice(at..end, rest.iter().rev().copied().take(usize::from(*len) / 2));
     let zip = kind & 1 == 1;
-    let base = [wrap(&old, a % 10, zip), b"x".repeat(usize::from(kind >> 4))].concat();
-    let target = [wrap(&new, b % 10, zip), b"tail".to_vec()].concat();
+    let base = [wrap(&old, a % 10, zip, *kind), b"x".repeat(usize::from(kind >> 4))].concat();
+    let target = [wrap(&new, b % 10, zip, *kind), b"tail".to_vec()].concat();
     for level in [1, 3, 5] {
         let delta = ndelta::encode_with(&base, &target, ndelta::Options::level(level).threads(2));
         assert_eq!(
