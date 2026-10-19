@@ -37,6 +37,23 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 
 ## Results
 
+**Fourth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR4: 144 files from 80
+projects in none of the earlier sets, 576 pairs; Go, JavaScript, C, C++, PHP, Ruby, Haskell,
+Racket, Scala, C#, Python, Java, Swift, Elixir, Zig, Rust and shell; Markdown, reStructuredText,
+HTML, Bikeshed and LaTeX documents; YAML, CSV, JSON, GeoJSON, SQL, lockfiles, `go.sum` and
+blocklists as data; same method; ndelta `166325d`):
+
+| set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files (58 files) | 232 | 0.95 (brotli -q11 -D) | 0.55–0.58 | 0.96–**1.04** |
+| documents (42) | 168 | 0.97 | 0.71–0.73 | 0.94–0.99 |
+| data (44) | 176 | 0.79 (hdiffz) | 0.46–0.53 | 0.80–0.86 |
+
+ndelta wins 35 of the 36 scenario cells; it loses source 1:many at 100 Mbit/s (1.04), where
+hdiffz decodes small deltas faster than level 2 and level 0's deltas are larger. Per file, level
+5 is smaller than every other tool on 57 of 58 source files, 32 of 42 documents and all 44 data
+files.
+
 **Third held-out set, command line against command line** (`research/tools/bigcorpus/fair.py`:
 102 files from about 100 projects never used while tuning, 408 pairs; documents in Markdown,
 reStructuredText, AsciiDoc, LaTeX, HTML and translations; data as datasets, lockfiles, API
