@@ -67,6 +67,14 @@ const HERE_STATES: usize = (REPEATS + 1) * 2;
 /// end of the last field, or the copy's start, to the next one; to the copy's end after the
 /// last).
 pub(crate) const GAP_GROUP: usize = 3;
+/// Gap symbols beyond the length codes: the field is at the `1 + j`th position from the
+/// walk's offset on whose base byte before is hot and whose reference predicts a change
+/// (where there are hot bytes: x86-64's calls, whose shifts the map predicts).
+pub(crate) const NEXT_PREDICTED: usize = 4;
+pub(crate) const GAP_SYMBOLS: usize = crate::fast::LEN_CODES + NEXT_PREDICTED;
+/// The farthest [`Model::next_predicted`] looks.
+const PREDICTED_REACH: usize = 1 << 14;
+
 /// Gap contexts: at a copy's start, then by the last field: bytes, a recent difference, a
 /// predicted relative, a predicted absolute reference.
 pub(crate) const GAP_CONTEXTS: usize = 5;
@@ -215,6 +223,39 @@ impl Model {
             } else {
                 self.relative_shift(base, q).is_some_and(|s| s != shift)
             }
+    }
+
+    /// The copy offsets from `from` on, up to `upto` (exclusive) and at most
+    /// [`PREDICTED_REACH`] on, of the first [`NEXT_PREDICTED`] positions whose base byte
+    /// before is hot and whose reference predicts a change.
+    fn next_predicted(
+        &self,
+        base: &[u8],
+        src: usize,
+        (from, upto, len): (usize, usize, usize),
+        shift: u32,
+        want: usize,
+    ) -> [usize; NEXT_PREDICTED] {
+        let mut found = [usize::MAX; NEXT_PREDICTED];
+        if self.hot_count == 0 {
+            return found;
+        }
+        let end = upto.min(len).min(from.saturating_add(PREDICTED_REACH));
+        let mut c = from;
+        let mut n = 0;
+        while n < want.min(NEXT_PREDICTED) && c < end {
+            let first = (src + c).max(1) - 1;
+            let Some(p) = self.next_hot(base, first, src + end - 1) else {
+                break;
+            };
+            c = p + 1 - src;
+            if self.predicts(base, src, c, len, shift) {
+                found[n] = c;
+                n += 1;
+            }
+            c += 1;
+        }
+        found
     }
 
     /// Treats relative references as ARM64 instruction fields, for a base of ARM64 code.
@@ -608,13 +649,22 @@ impl Model {
                     self.learn_missed(base, src, new, s, shift);
                 }
                 let f = k + crate::encode::match_len(&new[k..], &source[k..]);
-                let (code, bits) = crate::fast::len_code((f - k) as u64);
-                symbols.push((GAP_GROUP, gap_context, code));
-                if bits > 0 {
-                    push_uniform(decisions, (f - k) & ((1 << bits) - 1), 1 << bits);
-                }
-                if f >= len {
-                    break;
+                let next = if f < len {
+                    self.next_predicted(base, src, (k, f + 1, len), shift, NEXT_PREDICTED)
+                } else {
+                    [usize::MAX; NEXT_PREDICTED]
+                };
+                if let Some(j) = next.iter().position(|&c| c == f) {
+                    symbols.push((GAP_GROUP, gap_context, crate::fast::LEN_CODES + j));
+                } else {
+                    let (code, bits) = crate::fast::len_code((f - k) as u64);
+                    symbols.push((GAP_GROUP, gap_context, code));
+                    if bits > 0 {
+                        push_uniform(decisions, (f - k) & ((1 << bits) - 1), 1 << bits);
+                    }
+                    if f >= len {
+                        break;
+                    }
                 }
                 let context = CANDIDATE_FIELD_CONTEXTS
                     + 2 * gap_context
@@ -833,16 +883,19 @@ impl Model {
                     self.learn_missed(base, src, out, s, shift);
                 }
                 let code = fields.symbol(GAP_GROUP, gap_context)?;
-                if code >= crate::fast::LEN_CODES {
-                    return Err(Error::Corrupt);
-                }
-                let bits = crate::fast::extra_bits(code);
-                let extra = if bits > 0 { rc.uniform(1 << bits) } else { 0 };
-                let f = usize::try_from(crate::fast::len_value(code, extra))
-                    .ok()
-                    .and_then(|g| k.checked_add(g))
-                    .filter(|&f| f <= len)
-                    .ok_or(Error::Corrupt)?;
+                let f = if code >= crate::fast::LEN_CODES {
+                    let j = code - crate::fast::LEN_CODES;
+                    let next = self.next_predicted(base, src, (k, len, len), shift, j + 1);
+                    next.get(j).copied().filter(|&f| f < len).ok_or(Error::Corrupt)?
+                } else {
+                    let bits = crate::fast::extra_bits(code);
+                    let extra = if bits > 0 { rc.uniform(1 << bits) } else { 0 };
+                    usize::try_from(crate::fast::len_value(code, extra))
+                        .ok()
+                        .and_then(|g| k.checked_add(g))
+                        .filter(|&f| f <= len)
+                        .ok_or(Error::Corrupt)?
+                };
                 if f == len {
                     self.finish_copy(base, src, out, pending, shift);
                     return Ok(());

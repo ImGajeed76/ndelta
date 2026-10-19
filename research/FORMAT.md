@@ -383,7 +383,7 @@ set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS
    48393, 46341, 44376, 42495, 40693, 38968, 37316, 35734, 34219); `P(0) = 65536 - rare`
    if `c >> 8` is 1, else `rare`. Unused contexts have `P(0) = 32768`;
 4. per field group and context (fields: contexts 0–2 of 17 symbols, or with gaps contexts
-   3–12; indexes: 2 of 128; differences: 7 of 256; with gaps also gaps: 5 of 136) a bit
+   3–12; indexes: 2 of 128; differences: 7 of 256; with gaps also gaps: 5 of 140) a bit
    "present" and for a present one its table: the entry count,
    then per present symbol the gap to the previous one plus one and, except for the last,
    its frequency, all gamma codes (the last frequency is what the others leave of 1024);
@@ -447,15 +447,20 @@ target copy), from base position `src` to output position `at`, `len` bytes, wit
   lookup needs the same page).
 
 **Gaps.** Where `R` is 5, the walk of a copy that differs has no candidates and codes no
-decisions but the copy's first ("differs"). From `k = 0`, a *gap* `g` is a symbol of the gap
-group (a length code of the first form: exact below 16, then two codes per power of two)
-whose raw bits, if any, are a uniform value below `2^bits` in the decision stream. If `k + g`
-is the copy's length the copy ends (more is invalid); else a field starts at `f = k + g` and
+decisions but the copy's first ("differs"). From `k = 0`, a symbol of the gap group is a
+*gap* `g` (symbols 0–135: a length code of the first form, exact below 16, then two codes per
+power of two, whose raw bits, if any, are a uniform value below `2^bits` in the decision
+stream) or names a *predicted position* (136–139, `j = symbol − 136`): the field is at the
+`1 + j`th copy offset `c >= k` whose base byte before is hot and where a reference predicts
+a change (`p` below), searching at most 16,384 offsets on (none found: invalid; with no hot
+bytes there are none). If `k + g` is the copy's length the copy ends (more is invalid);
+else a field starts at `f = k + g` (or the predicted position) and
 is coded as above, in field context `3 + 2 * G + p`, `p` 1 if the reference at `f` predicts
 a change (as `pred` above: `f + 4 <= len` and the map predicts a shift other than `shift`, or
 on ARM64 a change), and the walk goes on at the offset after it (fields are learned as
 above). The gap context `G` is 0 at a copy's start, else by the last field's symbol: 1
 bytes, 2 a recent difference, 3 and 4 a predicted relative and absolute difference.
+The hot bytes are listed as for candidates (encoders list none on ARM64 bases).
 Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates are
 smaller by more than 0.15 bytes per decision they code (their decoding time at 100 Mbit/s),
 level 1 places by gaps on ARM64 bases. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →

@@ -630,7 +630,7 @@ const FIELD_GROUP: usize = GROUPS;
 /// by gaps) gaps.
 const FIELD_GROUPS: usize = 4;
 const FIELD_ALPHABETS: [usize; FIELD_GROUPS] =
-    [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256, LEN_CODES];
+    [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256, crate::fast_approx::GAP_SYMBOLS];
 const FIELD_CONTEXTS: [usize; FIELD_GROUPS] = [
     crate::fast_approx::FIELD_CONTEXTS,
     crate::fast_approx::INDEX_CONTEXTS,
@@ -803,10 +803,11 @@ fn encode_approx_in(
     cursor: usize,
     gaps: bool,
 ) -> (Vec<u8>, usize) {
-    let (hot, repeats) = if gaps {
+    let (hot, repeats) = if gaps && crate::approx::is_arm64(base) {
         ([false; 256], crate::fast_approx::REPEATS)
     } else {
-        crate::fast_approx::candidates(base, base_copies(new, ops, cursor))
+        let (hot, repeats) = crate::fast_approx::candidates(base, base_copies(new, ops, cursor));
+        (hot, if gaps { crate::fast_approx::REPEATS } else { repeats })
     };
     let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats)
         .arm64(crate::approx::is_arm64(base))
