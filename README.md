@@ -74,6 +74,21 @@ Where ndelta loses it is mostly decoding time on fast networks: rebuilding the c
 streams of PDFs, and decoding fonts. This run also found an encoder panic on one xlsx file
 (fixed in `8bce05d`); its xlsx rows are being measured again.
 
+**Executables, held-out programs** (48 programs never used while tuning, 144 pairs of
+consecutive releases from GitHub: ELF x64 and arm64, Mach-O x64 and arm64, PE x64, .NET; all
+tools as programs, Zucchini + xz -9e the smallest other; ndelta `7df128b`):
+
+| platform | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| ELF x64 (8 programs) | 24 | 0.81 | 0.55–0.74 | 0.74–0.89 |
+| ELF arm64 (8) | 24 | 0.80 | 0.62–0.74 | 0.71–0.98 |
+| Mach-O x64 (11) | 33 | 0.82 | 0.38–0.50 | 0.76–0.90 |
+| Mach-O arm64 (9) | 27 | 0.82 | 0.67–0.81 | 0.70–0.94 |
+| PE x64 (11) | 33 | 0.96 | 0.40–0.49 | 0.71–0.96 |
+| .NET (1) | 3 | 0.98 | 0.69–0.84 | 0.64–0.98 |
+
+ndelta wins every scenario cell on every platform; all 2,385 decodes verified.
+
 **Earlier held-out sets.** The first, command line against command line (`research/tools/bigcorpus`, the half
 never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
 output deleted before the next, median of 5 runs (1 above 30 MB), all decodes verified;
