@@ -1449,11 +1449,11 @@ impl Parser<'_> {
 
     /// The literal context of position `i`: the bytes before, the x86 field slot and the
     /// byte three before ([`crate::codec::Model::encode_literal`]).
-    fn literal_context(&self, i: usize) -> (u16, u8, u8) {
+    fn literal_context(&self, i: usize) -> (u16, u8, u64) {
         (
             self.prev(i),
             self.model.literal_slot(self.new, i),
-            crate::codec::third_byte(self.new, i),
+            crate::codec::older_bytes(self.new, i),
         )
     }
 
@@ -4628,7 +4628,7 @@ fn write_inline(
                         (
                             crate::codec::lit_pair(new, p),
                             model.literal_slot(new, p),
-                            crate::codec::third_byte(new, p),
+                            crate::codec::older_bytes(new, p),
                         ),
                         new[p],
                         matched,
@@ -4680,7 +4680,7 @@ fn split_sizes(
                     let ctx = (
                         crate::codec::lit_pair(new, p),
                         lit_model.literal_slot(new, p),
-                        crate::codec::third_byte(new, p),
+                        crate::codec::older_bytes(new, p),
                     );
                     lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
                     st.push_literal();
@@ -4697,7 +4697,7 @@ fn split_sizes(
         let ctx = (
             crate::codec::lit_pair(new, p),
             lit_model.literal_slot(new, p),
-            crate::codec::third_byte(new, p),
+            crate::codec::older_bytes(new, p),
         );
         lit_model.encode_split_literal(&mut b, ctx, new[p], matched);
         st.push_literal();

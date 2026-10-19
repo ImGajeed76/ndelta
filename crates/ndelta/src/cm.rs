@@ -53,8 +53,13 @@ fn stretch(p: u32) -> i32 {
     i32::from(STRETCH[(p as usize) & 4095])
 }
 
-/// Inputs of the mixer: the three orders' stretched probabilities and a bias.
-const INPUTS: usize = 4;
+/// Inputs of the mixer: the three orders' and the word model's stretched probabilities and a
+/// bias.
+const INPUTS: usize = 5;
+/// Log2 of the word model's cells, in nibble slots as the order-3 ones (fair3 tuning at level
+/// 6: 2^20 +0.15%, 2^18 +0.31%). The word model gained −0.80%; orders 4 and 6 hashed the same
+/// way gained nothing beside it (−0.59% with all three).
+const WORD_BITS: u32 = 22;
 /// Weight sets: by the depth of the bit in its byte, whether it is a matched-literal node and
 /// how often the order-3 cell was updated (0, 1–2, more).
 const SETS: usize = 48;
@@ -94,6 +99,9 @@ const O3_SEED_COUNT: u32 = 2;
 #[derive(Clone, Debug)]
 pub(crate) struct Cm {
     o3: Vec<Prob>,
+    /// Bit trees in the context of the word before (hashed): its letters and digits, lower
+    /// case, up to ten bytes back; after another byte, the context of none.
+    words: Vec<Prob>,
     weights: Vec<i32>,
     /// The APM's cells as offsets from `APM_START` (wrapping): zeroed memory is the start.
     apm: Vec<u16>,
@@ -101,6 +109,7 @@ pub(crate) struct Cm {
     /// sample's followers of its three bytes once looked up (and their cumulative counts
     /// when there are many).
     o3_context: u32,
+    word_context: u32,
     before: usize,
     followers: Vec<u8>,
     looked_up: bool,
@@ -118,6 +127,8 @@ pub(crate) struct Prediction {
     apm_point: usize,
     o3_at: usize,
     o3: Prob,
+    word_at: usize,
+    word: Prob,
 }
 
 impl Cm {
@@ -129,9 +140,11 @@ impl Cm {
         }
         Self {
             o3: vec![0; 1 << O3_BITS],
+            words: vec![0; 1 << WORD_BITS],
             weights,
             apm: vec![0; 256 * 256 * APM_POINTS],
             o3_context: 0,
+            word_context: 0,
             before: 0,
             followers: Vec::new(),
             looked_up: false,
@@ -139,11 +152,17 @@ impl Cm {
         }
     }
 
-    /// Starts a byte after `before`, `earlier` and `third` (the bytes one, two and three back).
+    /// Starts a byte after `before`, `earlier` and `older` (the bytes one and two back, and
+    /// the eight before those, nearest lowest).
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn begin(&mut self, (before, earlier, third): (u8, u8, u8)) {
-        let ctx = u32::from(before) | u32::from(earlier) << 8 | u32::from(third) << 16;
+    pub(crate) fn begin(&mut self, (before, earlier, older): (u8, u8, u64)) {
+        let ctx = u32::from(before) | u32::from(earlier) << 8 | (older as u32 & 0xff) << 16;
         self.o3_context = ctx.wrapping_add(1).wrapping_mul(0x2545_f491);
+        let history = [before, earlier].into_iter().chain((0..8).map(|k| (older >> (8 * k)) as u8));
+        let word = history
+            .take_while(|b| b.is_ascii_alphanumeric() || *b >= 0x80)
+            .fold(0u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193));
+        self.word_context = word.wrapping_add(0x9e37_79b9).wrapping_mul(0x2545_f491);
         self.before = usize::from(before);
         self.looked_up = false;
         self.cumulative = None;
@@ -186,7 +205,15 @@ impl Cm {
             };
         }
         let p3 = crate::rc::get(o3);
-        let st = [stretch(p1), stretch(p2), stretch(p3), 256];
+        let word_slot =
+            (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (WORD_BITS - 4));
+        let word_at = (word_slot as usize) << 4 | id;
+        let word = match self.words[word_at] {
+            // A new cell starts from the order-3 probability.
+            0 => crate::rc::make_prob(p3 as u16, 0),
+            cell => cell,
+        };
+        let st = [stretch(p1), stretch(p2), stretch(p3), 256, stretch(crate::rc::get(word))];
         // How far the order-3 cell can be trusted: unseen in the sample, young, settled
         // (fair3 tuning at level 6: −0.3% against one set per depth).
         let confidence = match o3 >> PROB_BITS {
@@ -214,6 +241,8 @@ impl Cm {
             apm_point: lo + usize::from(wt >= 2048),
             o3_at,
             o3,
+            word_at,
+            word,
         }
     }
 
@@ -223,6 +252,9 @@ impl Cm {
         let mut o3 = prediction.o3;
         crate::rc::update(&mut o3, bit);
         self.o3[prediction.o3_at] = o3;
+        let mut word = prediction.word;
+        crate::rc::update(&mut word, bit);
+        self.words[prediction.word_at] = word;
         let zero = i32::from(!bit);
         let err = (zero << PROB_BITS) - prediction.mixed;
         let w = &mut self.weights[prediction.set * INPUTS..prediction.set * INPUTS + INPUTS];

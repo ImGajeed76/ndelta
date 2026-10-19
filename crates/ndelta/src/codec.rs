@@ -682,12 +682,12 @@ impl Model {
     }
 
     /// Codes the literal `byte` after the bytes `ctx` ([`lit_pair`]) in x86 field slot `slot`
-    /// ([`Model::literal_slot`]), `third` the byte three before ([`third_byte`]).
+    /// ([`Model::literal_slot`]), `older` the eight bytes before those ([`older_bytes`]).
     pub(crate) fn encode_literal(
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
-        (ctx, slot, third): (u16, u8, u8),
+        (ctx, slot, older): (u16, u8, u64),
         byte: u8,
         matched: Option<u8>,
     ) {
@@ -699,7 +699,7 @@ impl Model {
             self.lit.encode_mixed(
                 enc,
                 key,
-                (before_byte(ctx), earlier_byte(ctx), third),
+                (before_byte(ctx), earlier_byte(ctx), older),
                 byte,
                 matched,
             );
@@ -711,10 +711,10 @@ impl Model {
 
     /// A literal without the flag that says it is one.
     #[cfg(feature = "research")]
-    pub(crate) fn encode_split_literal(&mut self, enc: &mut Encoder, (ctx, slot, third): (u16, u8, u8), byte: u8, matched: Option<u8>) {
+    pub(crate) fn encode_split_literal(&mut self, enc: &mut Encoder, (ctx, slot, older): (u16, u8, u64), byte: u8, matched: Option<u8>) {
         let key = literal_key(ctx, slot);
         if self.lit.mixes() {
-            self.lit.encode_mixed(enc, key, (before_byte(ctx), earlier_byte(ctx), third), byte, matched);
+            self.lit.encode_mixed(enc, key, (before_byte(ctx), earlier_byte(ctx), older), byte, matched);
         } else {
             self.lit.encode(enc, key, byte, matched);
         }
@@ -734,7 +734,7 @@ impl Model {
     }
 
     /// Allocates the literal table for context `ctx` and `slot` ahead of pricing it.
-    pub(crate) fn prepare_literal(&mut self, (ctx, slot, _): (u16, u8, u8)) {
+    pub(crate) fn prepare_literal(&mut self, (ctx, slot, _): (u16, u8, u64)) {
         self.lit.prepare(literal_key(ctx, slot));
     }
 
@@ -746,14 +746,14 @@ impl Model {
     pub(crate) fn literal_price(
         &mut self,
         st: &State,
-        (ctx, slot, third): (u16, u8, u8),
+        (ctx, slot, older): (u16, u8, u64),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
         let key = literal_key(ctx, slot);
         let literal = if self.lit.mixes() {
             self.lit
-                .price_mixed(key, (before_byte(ctx), earlier_byte(ctx), third), byte, matched)
+                .price_mixed(key, (before_byte(ctx), earlier_byte(ctx), older), byte, matched)
         } else {
             self.lit.price(key, byte, matched)
         };
@@ -1195,11 +1195,13 @@ fn base_sample(base: &[u8], aligned: bool, chunks: usize) -> impl Iterator<Item 
     base.chunks(step).map(move |c| &c[..len.min(c.len())])
 }
 
-/// The byte three before position `i` of `data` (0 before the start): the context mixing
-/// model's third byte of context.
+/// The eight bytes three to ten before position `i` of `data`, the nearest lowest (0 before
+/// the start): the context-mixing model's longer contexts.
 #[inline]
-pub(crate) fn third_byte(data: &[u8], i: usize) -> u8 {
-    if i < 3 { 0 } else { data[i - 3] }
+pub(crate) fn older_bytes(data: &[u8], i: usize) -> u64 {
+    let from = i.saturating_sub(10);
+    let to = i.saturating_sub(2);
+    data[from..to].iter().fold(0, |acc, &b| acc << 8 | u64::from(b))
 }
 
 /// Context of the adaptive literal model: the byte before position `i` and in the high byte
@@ -1723,7 +1725,7 @@ fn decode_inline_with<const BINARY: bool>(
                 let earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
                 model
                     .lit
-                    .decode_mixed(&mut dec, key, (before, earlier, third_byte(&out, out.len())), matched)
+                    .decode_mixed(&mut dec, key, (before, earlier, older_bytes(&out, out.len())), matched)
             } else {
                 model.lit.decode(&mut dec, key, matched)
             };

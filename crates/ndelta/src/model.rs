@@ -479,10 +479,12 @@ impl Mix {
         start
     }
 
-    /// What followed the bytes `third`, `earlier`, `before` in the sample, into `out`.
+    /// What followed the bytes three before (lowest of `older`), `earlier` and `before` in
+    /// the sample, into `out`.
     #[allow(clippy::cast_possible_truncation)]
-    fn order3_followers(&self, (before, earlier, third): (u8, u8, u8), out: &mut Vec<u8>) {
-        let ctx = u32::from(third) << 16 | u32::from(before) << 8 | u32::from(earlier);
+    #[allow(clippy::cast_possible_truncation)]
+    fn order3_followers(&self, (before, earlier, older): (u8, u8, u64), out: &mut Vec<u8>) {
+        let ctx = u32::from(older as u8) << 16 | u32::from(before) << 8 | u32::from(earlier);
         let b = Self::bucket3(ctx);
         let range = self.bucket3_start.get(b).copied().unwrap_or(0) as usize
             ..self.bucket3_start.get(b + 1).copied().unwrap_or(0) as usize;
@@ -932,14 +934,14 @@ impl LitCoder {
         }
     }
 
-    /// [`LitCoder::encode`] with the second model mixed in (`earlier` and `third` are the
-    /// bytes two and three before).
+    /// [`LitCoder::encode`] with the second model mixed in (`earlier` is the byte two
+    /// before, `older` the eight before it, nearest lowest).
     #[inline]
     pub(crate) fn encode_mixed(
         &mut self,
         enc: &mut Encoder,
         key: u16,
-        (before, earlier, third): (u8, u8, u8),
+        (before, earlier, older): (u8, u8, u64),
         byte: u8,
         matched: Option<u8>,
     ) {
@@ -949,7 +951,7 @@ impl LitCoder {
         };
         let t2 = mix.table_index(before, earlier);
         if mix.cm.is_some() {
-            self.code_cm(&mut mix, (t, t2), (before, earlier, third), matched, |p, i| {
+            self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, i| {
                 let bit = (byte >> i) & 1 == 1;
                 enc.bit_at(p, bit);
                 bit
@@ -996,13 +998,13 @@ impl LitCoder {
         &mut self,
         dec: &mut Decoder<'_>,
         key: u16,
-        (before, earlier, third): (u8, u8, u8),
+        (before, earlier, older): (u8, u8, u64),
         matched: Option<u8>,
     ) -> u8 {
         let t = self.table_index(key);
         if let Some(mut mix) = self.mix.take_if(|m| m.cm.is_some()) {
             let t2 = mix.table_index(before, earlier);
-            let byte = self.code_cm(&mut mix, (t, t2), (before, earlier, third), matched, |p, _| {
+            let byte = self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, _| {
                 dec.bit_at(p)
             });
             self.mix = Some(mix);
@@ -1100,7 +1102,7 @@ impl LitCoder {
     pub(crate) fn price_mixed(
         &mut self,
         key: u16,
-        (before, earlier, third): (u8, u8, u8),
+        (before, earlier, older): (u8, u8, u64),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
@@ -1110,7 +1112,7 @@ impl LitCoder {
         };
         let t2 = mix.table_index(before, earlier);
         if mix.cm.is_some() {
-            let total = self.price_cm(&mut mix, (t, t2), (before, earlier, third), byte, matched);
+            let total = self.price_cm(&mut mix, (t, t2), (before, earlier, older), byte, matched);
             self.mix = Some(mix);
             return total;
         }
@@ -1148,14 +1150,14 @@ impl LitCoder {
         &mut self,
         mix: &mut Mix,
         (t, t2): (usize, usize),
-        ctx3: (u8, u8, u8),
+        ctx: (u8, u8, u64),
         matched: Option<u8>,
         mut code: impl FnMut(u32, usize) -> bool,
     ) -> u8 {
         let Some(mut cm) = mix.cm.take() else {
             return 0;
         };
-        cm.begin(ctx3);
+        cm.begin(ctx);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -1169,7 +1171,7 @@ impl LitCoder {
             if second == 0 {
                 second = Mix::seed(mix.seeds_of(t2), index, p1);
             }
-            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx3, out));
+            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
             let bit = code(prediction.p, i);
             cm.update(&prediction, bit);
             crate::rc::update(self.prob(t, index), bit);
@@ -1189,14 +1191,14 @@ impl LitCoder {
         &mut self,
         mix: &mut Mix,
         (t, t2): (usize, usize),
-        ctx3: (u8, u8, u8),
+        ctx: (u8, u8, u64),
         byte: u8,
         matched: Option<u8>,
     ) -> u32 {
         let Some(mut cm) = mix.cm.take() else {
             return 0;
         };
-        cm.begin(ctx3);
+        cm.begin(ctx);
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;
@@ -1215,7 +1217,7 @@ impl LitCoder {
             let p1 = crate::rc::get(*self.prob(t, index));
             let second = mix.probs[t2 + (index & mix.mask)];
             let second = if second == 0 { Mix::seed(mix.seeds_of(t2), index, p1) } else { second };
-            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx3, out));
+            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
             total += crate::rc::price_of(prediction.p, bit != 0);
             node = (node << 1) | bit;
         }
@@ -1337,7 +1339,7 @@ mod tests {
         let matched = |i: usize| i.is_multiple_of(7).then(|| data[i] ^ 2);
         let context = |i: usize| {
             let at = |k: usize| if i >= k { data[i - k] } else { 0 };
-            (at(1), at(2), at(3))
+            (at(1), at(2), (3..=10).rev().fold(0, |acc, k| acc << 8 | u64::from(at(k))))
         };
         let mut coder = fresh();
         let mut enc = Encoder::new(Vec::new());
