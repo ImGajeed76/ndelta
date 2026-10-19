@@ -530,8 +530,11 @@ impl Model {
 
     #[inline]
     fn record(&mut self, p: usize) {
-        self.changes.copy_within(..REPEATS, 1);
-        self.changes[0] = p;
+        // Fields placed by gaps have no stride repeats.
+        if !self.gaps {
+            self.changes.copy_within(..REPEATS, 1);
+            self.changes[0] = p;
+        }
     }
 }
 
