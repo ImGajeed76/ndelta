@@ -3123,6 +3123,10 @@ impl<'a> Shared<'a> {
     /// that). Positions are those of `upto`.
     fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
         let cfg = self.config_for(&upto[begin..]);
+        #[cfg(feature = "research")]
+        if std::env::var_os("NDPREFIX").is_some() {
+            eprintln!("parse_after: {begin}..{} scan {} greedy {}", upto.len(), cfg.scan, cfg.greedy);
+        }
         // The scan and the greedy parser start at the beginning of their data: a window they
         // parse (binary or random-looking) does without the data before it.
         if cfg.scan || cfg.greedy {

@@ -282,6 +282,37 @@ fn relocated_addresses_become_small_differences() {
     }
 }
 
+/// Mostly new text whose last window is random bytes: levels 2 and up parse each text window
+/// with the new data before it, but the scan that random windows get ignored that start and
+/// parsed the data before it too, coding operations past the end (since adc5a2f; found on an
+/// xlsx's expanded sheet, whose compressed tail made the last window).
+#[test]
+fn new_text_ending_in_a_random_window_roundtrips() {
+    let words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "kappa"];
+    let text = |rng: &mut Rng, n: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n + 32);
+        while out.len() < n {
+            out.extend_from_slice(words[rng.below(words.len())].as_bytes());
+            out.extend_from_slice(format!(" {} ", rng.below(100_000)).as_bytes());
+            if rng.below(12) == 0 {
+                out.push(b'\n');
+            }
+        }
+        out.truncate(n);
+        out
+    };
+    let mut rng = Rng(131);
+    let base = text(&mut rng, 200_000);
+    let mut new = text(&mut rng, 4 << 20);
+    #[allow(clippy::cast_possible_truncation)]
+    new.extend((0..40_000).map(|_| rng.next() as u8));
+    for level in [2, 3, 5] {
+        let options = ndelta::Options::level(level).threads(4);
+        let delta = ndelta::encode_with(&base, &new, options);
+        assert!(ndelta::decode(&base, &delta).unwrap() == new, "level {level}: decoded data differs");
+    }
+}
+
 /// ARM64 code whose new version is mostly new instructions: the binary literal contexts by
 /// place in the instruction, seeded from the base's bytes at each place, must decode.
 #[test]
