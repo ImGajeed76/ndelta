@@ -191,12 +191,18 @@ fn parse_header(head: u64) -> (u64, u64, u64) {
     }
 }
 
-/// Threads decoding segments: all available, or `NDT_DTHREADS` (research: one thread spends
-/// about a quarter less CPU time in all, ELF arm64 caddy 252 against 184 ms, but takes three
-/// times as long).
-pub(crate) fn decode_threads() -> usize {
-    tune::get("DTHREADS", threads_available()).max(1)
+/// Threads decoding `segments` segments: one per `SEGMENTS_PER_THREAD` of them, at most all
+/// available (`NDT_DTHREADS` sets the count, research). Each thread costs CPU time: its own
+/// output buffers and maps (page faults) and cold caches. 25 binaries' level 2 deltas (5
+/// platforms, 3–50 MB): one thread 839 ms of CPU in 982 ms, four 1,061 ms in 599, sixteen
+/// 1,172 ms in 609.
+pub(crate) fn decode_threads(segments: usize) -> usize {
+    let threads = segments.div_ceil(SEGMENTS_PER_THREAD).min(threads_available());
+    tune::get("DTHREADS", threads).max(1)
 }
+
+/// See [`decode_threads`].
+const SEGMENTS_PER_THREAD: usize = 8;
 
 pub(crate) fn threads_available() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -932,7 +938,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         rest = after;
     }
     let buffers = Buffers::default();
-    let done = parallel(parts.len(), decode_threads(), |k| {
+    let done = parallel(parts.len(), decode_threads(parts.len()), |k| {
         let (cursor, layout, body, _) = parts[k];
         let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
         let part = decode_segment(base, body, layout, place.len(), cursor, buffers.take())?;

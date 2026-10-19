@@ -233,7 +233,7 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         at += len;
         Ok(Some((cursor, layout, body, len)))
     };
-    decode_in_order(base, next, &mut out)?;
+    decode_in_order(base, next, &mut out, new_len.div_ceil(segment))?;
     Ok(new_len as u64)
 }
 
@@ -242,8 +242,9 @@ fn decode_in_order(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment>>,
     out: &mut impl Write,
+    segments: usize,
 ) -> io::Result<()> {
-    let threads = crate::decode_threads();
+    let threads = crate::decode_threads(segments);
     if threads == 1 {
         let mut buffer = Vec::new();
         while let Some((cursor, layout, body, len)) = next()? {
