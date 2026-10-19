@@ -463,7 +463,7 @@ bytes, 2 a recent difference, 3 and 4 a predicted relative and absolute differen
 The hot bytes are listed as for candidates (encoders list none on ARM64 bases).
 Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates are
 smaller by more than 0.15 bytes per decision they code (their decoding time at 100 Mbit/s),
-level 1 places by gaps on ARM64 bases. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
+level 1 always places by gaps. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
 1.42 MB, decoded in 2.3 times fewer user cycles.
 
 ### ARM64 bases (both approximate-copy codings)

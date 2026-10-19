@@ -764,8 +764,8 @@ pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) ->
 /// Codes `ops` (literal runs as `None`) in the fast layout with approximate base copies: the
 /// copies may differ from `base`, and the differences are coded after each.
 /// With `weigh`, fields are placed both ways and the cheaper kept (size and decoding time);
-/// else by gaps on ARM64 bases (as small there, and faster to code and decode), by
-/// candidates on others.
+/// else by gaps (level 1: on x86-64 up to 1.6% larger than by candidates, but 7–29% fewer
+/// decoding cycles and coded faster; on ARM64 as small).
 pub(crate) fn encode_approx(
     base: &[u8],
     new: &[u8],
@@ -776,10 +776,7 @@ pub(crate) fn encode_approx(
     match crate::tune::get("GAPS", 2) {
         0 => return encode_approx_in(base, new, ops, cursor, false).0,
         1 => return encode_approx_in(base, new, ops, cursor, true).0,
-        _ if !weigh => {
-            let gaps = crate::approx::is_arm64(base);
-            return encode_approx_in(base, new, ops, cursor, gaps).0;
-        }
+        _ if !weigh => return encode_approx_in(base, new, ops, cursor, true).0,
         _ => {}
     }
     let (gaps, _) = encode_approx_in(base, new, ops, cursor, true);
