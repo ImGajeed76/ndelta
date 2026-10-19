@@ -767,6 +767,12 @@ const JOINED_ENTRY: usize = 4;
 /// unmatched get the fastest level's scan: no tuning-set segment comes close.
 const UNMATCHED_GREEDY: usize = 99;
 
+/// See [`Shared::one_stream`].
+const ONE_STREAM_UNMATCHED: usize = 75;
+/// Binary data larger than this keeps its windows on all threads (one thread parses about
+/// 1 MB/s at that level).
+const ONE_STREAM_MAX: usize = 32 << 20;
+
 /// Whether the byte frequencies over a sample of `data` are nearly uniform: at least
 /// `RANDOM_BITS` bits of order-0 entropy per byte (random 1 MiB: 7.99).
 #[allow(clippy::cast_precision_loss)]
@@ -2925,9 +2931,22 @@ impl<'a> Shared<'a> {
         self.cfg.join_share
     }
 
-    /// Whether text is parsed as one stream (see `Config::text_one_stream`).
-    pub(crate) const fn text_one_stream(&self) -> bool {
+    /// Whether `new` is parsed as one stream: text where the level says so, and at that level
+    /// also binary data up to `ONE_STREAM_MAX` that the base finds little of (at least
+    /// `ONE_STREAM_UNMATCHED`% of its samples), whose windows parsed apart cannot copy from
+    /// each other (a 8.7 MB CJK font after a rebuild: 3,859,991 bytes in segments, 3,226,112
+    /// as one stream; xz -9e 3,282,464). Executables' new versions are 30–61% unmatched,
+    /// fonts after a rebuild 85–96%.
+    pub(crate) fn one_stream(&self, new: &[u8], textual: bool) -> bool {
         self.cfg.text_one_stream
+            && (textual || new.len() <= ONE_STREAM_MAX && {
+                let share = self.unmatched_share(new);
+                #[cfg(feature = "research")]
+                if std::env::var_os("NDSPLIT").is_some() {
+                    eprintln!("unmatched share {share}");
+                }
+                share >= ONE_STREAM_UNMATCHED
+            })
     }
 
     /// The smallest segment size of binary data, from the usual `1 << log`.

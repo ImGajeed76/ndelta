@@ -709,8 +709,9 @@ fn code(
         segment_log = balanced_log(new.len(), threads, MIN_BINARY_SEGMENT_LOG + 1, segment_log);
     }
     let segment = 1usize << segment_log;
+    let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual);
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
-    if threads > 1 && new.len() >= 2 * segment && textual && !shared.text_one_stream() {
+    if threads > 1 && new.len() >= 2 * segment && textual && !one_stream {
         // Text is parsed in windows on all threads, then coded both ways: as independent
         // segments (decoded in parallel) and as one stream, whose model keeps learning across
         // the windows. One stream must be clearly smaller to give up parallel decoding.
@@ -747,8 +748,7 @@ fn code(
         } else {
             coded = segmented;
         }
-    } else if ((threads > 1 && !(textual && shared.text_one_stream()))
-        || (shared.small_binary_segments() && !textual))
+    } else if ((threads > 1 && !one_stream) || (shared.small_binary_segments() && !textual))
         && new.len() >= 2 * segment
     {
         // Binary data at the levels with small segments is coded alike on any number of
