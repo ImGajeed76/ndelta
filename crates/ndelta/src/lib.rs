@@ -251,27 +251,34 @@ pub struct Options {
     level: u8,
     threads: usize,
     containers: bool,
+    /// Text literals with seeded order-2 contexts: level 6, also in the lower levels' parses
+    /// it tries.
+    order2: bool,
 }
 
 impl Options {
     /// Highest level.
-    pub const MAX_LEVEL: u8 = 5;
+    pub const MAX_LEVEL: u8 = 6;
 
     /// Effort: 0 decodes fastest (raw operations, about half of gdelta's size), 1 is the
     /// fastest of the compressed levels, 2 parses as 3 but codes for fast decoding as level 1
     /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
-    /// default and 5 makes the smallest deltas (it also expands xz archives and rewrites
-    /// ARM64 branches). 4 and above mean 5. The decoder does not need to know the level.
+    /// default, 5 makes small deltas (it also expands xz archives and rewrites ARM64
+    /// branches) and 6 the smallest, coding text literals with a slower model (deltas of
+    /// changed text about 2% smaller, decoded up to twice as slowly). 4 means 5, and above 6
+    /// 6. The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
         let level = match level {
             0..=3 => level,
+            4 | 5 => 5,
             _ => Self::MAX_LEVEL,
         };
         Self {
             level,
             threads: 0,
             containers: true,
+            order2: level > 5,
         }
     }
 
@@ -308,7 +315,8 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        encode::Config::level(self.level)
+        let cfg = encode::Config::level(self.level);
+        if self.order2 { cfg.with_text_order2() } else { cfg }
     }
 }
 

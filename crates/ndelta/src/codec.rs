@@ -660,10 +660,18 @@ impl Model {
     }
 
     /// Learns literal statistics from `base`. Must happen before the first literal is coded;
-    /// the decoder does it lazily, so deltas without literals skip it.
+    /// the decoder does it lazily, so deltas without literals skip it. Coders with order-2
+    /// contexts learn both orders from a sample of `O2_SAMPLE_CHUNKS` chunks.
     pub(crate) fn seed_literals(&mut self, base: &[u8]) {
-        if !self.lit.is_seeded() {
-            self.lit.seed_from(base_sample(base, self.p.arm64), self.p.arm64);
+        if self.lit.is_seeded() {
+            return;
+        }
+        if self.lit.mixes_order2() {
+            let sample = base_sample(base, false, crate::model::O2_SAMPLE_CHUNKS);
+            self.lit.seed_from(sample.clone(), false, true);
+            self.lit.seed_order2(&sample);
+        } else {
+            self.lit.seed_from(base_sample(base, self.p.arm64, SAMPLE_CHUNKS), self.p.arm64, false);
         }
     }
 
@@ -1173,15 +1181,15 @@ const EPOCH_COPIES: u32 = 1;
 const SAMPLE_CHUNK: usize = 1024;
 const SAMPLE_CHUNKS: usize = 4;
 
-/// Up to `SAMPLE_CHUNKS` evenly spaced chunks of the base, enough to estimate byte statistics.
-fn base_sample(base: &[u8], aligned: bool) -> impl Iterator<Item = &[u8]> + Clone {
-    let whole = base.len() <= SAMPLE_CHUNK * SAMPLE_CHUNKS;
+/// Up to `chunks` evenly spaced chunks of the base, enough to estimate byte statistics.
+fn base_sample(base: &[u8], aligned: bool, chunks: usize) -> impl Iterator<Item = &[u8]> + Clone {
+    let whole = base.len() <= SAMPLE_CHUNK * chunks;
     let step = if whole {
         base.len().max(1)
     } else if aligned {
-        (base.len() / SAMPLE_CHUNKS) & !3
+        (base.len() / chunks) & !3
     } else {
-        base.len() / SAMPLE_CHUNKS
+        base.len() / chunks
     };
     let len = if whole { base.len() } else { SAMPLE_CHUNK };
     base.chunks(step).map(move |c| &c[..len.min(c.len())])

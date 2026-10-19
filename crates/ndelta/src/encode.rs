@@ -662,6 +662,9 @@ pub(crate) struct Config {
     /// windows parsed apart cannot copy from each other, which new text needs (a 6 MB CSV of
     /// recomputed numbers: 289,618 bytes in windows, 254,306 as one stream; brotli -D 261,424).
     text_one_stream: bool,
+    /// Text literals of every segment are coded with the mixed model's seeded order-2
+    /// contexts ([`crate::model::LitCoder::seed_order2`]), wherever smaller.
+    text_order2: bool,
     /// The `nice` length for text that is mostly digits and structure (JSON, CSV, YAML; at
     /// least `STRUCTURED_SHARE`%), whose long repeats the optimal parse codes better than
     /// taking them whole (fair3 tuning data L5 at 512: −0.37% for 9% more instructions, 8 MB
@@ -838,6 +841,17 @@ impl Config {
         }
     }
 
+    /// The settings with text literals coded in seeded order-2 contexts wherever smaller
+    /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
+    /// tuning L4 parse of a few new sentences was smaller than L5's).
+    pub(crate) const fn with_text_order2(self) -> Self {
+        Self {
+            mixed_literals: true,
+            text_order2: true,
+            ..self
+        }
+    }
+
     /// Whether segments may code their literals with the mixed model: at the levels that
     /// allow it. It decodes slower, so the coding is kept only where smaller.
     const fn mixes_literals(self) -> bool {
@@ -899,6 +913,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                text_order2: false,
                 structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
@@ -961,6 +976,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                text_order2: false,
                 structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
@@ -2864,7 +2880,8 @@ impl<'a> Shared<'a> {
     fn parses_mixed(&self, cfg: Config, new: &[u8]) -> bool {
         cfg.mixes_literals()
             && self.inline_models(cfg, new).mixed
-            && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)
+            && ((cfg.text_order2 && self.looks_textual(new))
+                || self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED))
     }
 
     /// The models the parse of `new` prices and codes with.
@@ -2889,6 +2906,7 @@ impl<'a> Shared<'a> {
         let mixed = !cfg.greedy
             && cfg.mixed_literals
             && (binary
+                || cfg.text_order2
                 || (new.len() >= MIXED_TEXT_MIN
                     && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED));
         InlineModels {
@@ -3484,7 +3502,7 @@ impl<'a> Shared<'a> {
         };
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
-        let gain = if textual { MIX_TEXT_GAIN } else { 0 };
+        let gain = if textual && !cfg.text_order2 { MIX_TEXT_GAIN } else { 0 };
         if plain.0.len() * (100 - gain) <= first.0.len() * 100 {
             plain
         } else {
@@ -3580,7 +3598,7 @@ impl<'a> Shared<'a> {
                     Layout::Separated,
                 )
             } else {
-                inline_or_separated(base, new, ops, literals, cursor, inline())
+                inline_or_separated(base, new, ops, literals, cursor, (inline(), inline_layout))
             };
             let adaptive = approximate(adaptive, cfg.greedy);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
@@ -4519,24 +4537,24 @@ fn order0_bits(data: &[u8]) -> f64 {
         .sum()
 }
 
-/// The inline coding of `ops`, or the separated one if there are enough literals for it to
-/// be smaller.
+/// The inline coding of `ops` (with its layout: inline codings with other models are a
+/// separated layout), or the separated one if there are enough literals for it to be smaller.
 fn inline_or_separated(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     literals: usize,
     cursor: usize,
-    inline: Vec<u8>,
+    inline: (Vec<u8>, Layout),
 ) -> (Vec<u8>, Layout) {
     if literals < SEPARATE_MIN_LITERALS {
-        return (inline, Layout::Inline);
+        return inline;
     }
     let separated = encode_separated(base, new, ops, literals, cursor);
-    if separated.len() < inline.len() {
+    if separated.len() < inline.0.len() {
         (separated, Layout::Separated)
     } else {
-        (inline, Layout::Inline)
+        inline
     }
 }
 

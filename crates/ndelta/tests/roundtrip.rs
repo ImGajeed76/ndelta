@@ -1201,3 +1201,34 @@ fn renamed_identifier_costs_little_per_place() {
         assert!(delta.len() < 150, "level {level}: {} bytes", delta.len());
     }
 }
+
+#[test]
+fn smallest_level_codes_new_text_with_the_base_s_byte_statistics() {
+    let syllables = ["ka", "to", "ri", "shi", "mo", "ne", "ru", "ya", "ze", "fu", "lo", "wi"];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    // Words of `len` syllables: those of new text are new, their byte pairs are not.
+    let mut text = |words: usize, len: usize| {
+        let mut out = String::new();
+        for _ in 0..words {
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push_str(syllables[(state % 12) as usize]);
+            }
+            out.push(if state.is_multiple_of(11) { '\n' } else { ' ' });
+        }
+        out
+    };
+    let base = text(20_000, 2);
+    let mut new = base.clone();
+    for at in [10_000, 40_000, 90_000] {
+        let insert = text(200, 5);
+        new.insert_str(at, &insert);
+    }
+    let (base, new) = (base.into_bytes(), new.into_bytes());
+    let small = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
+    let smallest = ndelta::encode_with(&base, &new, ndelta::Options::level(6));
+    assert_eq!(ndelta::decode(&base, &smallest).unwrap(), new);
+    assert!(smallest.len() < small.len(), "{} vs {}", smallest.len(), small.len());
+}

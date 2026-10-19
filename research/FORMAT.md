@@ -276,9 +276,21 @@ second-tree node visited for the first time starts at `p1` with update count 0. 
 0 (bit 1) or 65535 (bit 0) after each bit. The bit is coded at `p = ((t >> 4) + ((p1 + p2) >> 1))
 >> 1`, clamped to 1..4095, with no update of `p` itself; both trees' nodes update as usual.
 Bytes before the start of the segment count as 0.
-- bit 2, **order-2 contexts** for the mixed model (level 5 uses them for text): the second
-  tree's context is the byte before and the byte two before (65,536 contexts) instead of the
-  byte two before and the class of the byte before; all else as for bit 0.
+- bit 2, **order-2 contexts** for the mixed model (level 5 uses them for text in large,
+  heavily changed segments, level 6 for all text): the second tree's context is the byte
+  before and the byte two before (65,536 contexts) instead of the byte two before and the
+  class of the byte before, and it has only the 256 plain cells: a matched-literal node uses
+  the plain cell of the same node (`index & 0xFF`). Both trees learn from a **wide sample**
+  of the base: the first 1 KiB of each piece `base[k·s ..]` of `s = len / 64` bytes (the
+  last, shorter piece included), or the whole base when it is at most 64 KiB. The order-1
+  tree is seeded as above but with byte frequencies over all of the sample, followers from
+  all of it (at most 65,534 byte pairs, within each piece), and each follower counting a
+  quarter of an observation. A second-tree node visited for the first time in context
+  (`b1` before, `b2` two before) starts from the counts `c[x]` of bytes `x` that follow
+  `b2 b1` within a piece of the sample (the first 65,534 such byte triples): for the node's range of byte values, with `t`
+  followers in all and `z` of them in the lower half, it starts at
+  `(z·4096 + p1) / (t + 1)` clamped to 32..4064 with update count `min(t, 2)`; with no
+  followers, and at a matched-literal node's eighth bit, it starts at `p1` with count 0.
 
 ## Fast layout (static tables)
 

@@ -206,6 +206,12 @@ impl NumPrices {
 const LIT_TABLE: usize = 0x300;
 /// Bytes of the base sampled for byte-pair statistics.
 const O1_SAMPLE: usize = 1 << 10;
+/// The same from the wide sample of coders with order-2 contexts: all of it (the follower
+/// counts are `u16`).
+const O1_WIDE_SAMPLE: usize = u16::MAX as usize - 1;
+/// The wide sample's follower counts weigh a quarter as much against the overall byte
+/// frequencies (fair3 tuning at level 5: −0.08% more than at full weight).
+const WIDE_OWN_SHIFT: u32 = 2;
 /// Context tables reserved up front: all there can be. Growing the tables instead moved them
 /// between allocations of increasing size, and those above the allocator's mapping
 /// threshold were page-faulted in afresh for each delta (small deltas decoded 1.6x slower).
@@ -250,6 +256,8 @@ pub(crate) struct LitCoder {
     /// Per byte value, one plus the index of its cumulative follower counts in `own`.
     own_slot: [u16; 256],
     own: Vec<[u16; 257]>,
+    /// How far the follower counts in `own` weigh less ([`WIDE_OWN_SHIFT`]).
+    own_shift: u32,
     prior_shift: u32,
     seeded: bool,
     /// The second model of binary literals, if this coder mixes one in.
@@ -283,19 +291,47 @@ const MIX_CELLS: usize = 2 << (2 * (crate::rc::PROB_BITS - MIX_SHIFT));
 /// Adaptation rate of the [`Mix`] table, as a shift.
 const MIX_RATE: u32 = 6;
 
+/// Log2 of the hash buckets of the order-2 sample index.
+const O2_BUCKET_BITS: u32 = 12;
+
+/// Chunks of 1 KiB spread over the base whose byte pairs seed order-2 nodes (fair3 tuning at
+/// level 5: 32 chunks +0.07%, 128 −0.15%, 1024 −0.24%, each decode building a larger index).
+pub(crate) const O2_SAMPLE_CHUNKS: usize = 64;
+
+/// Weight of the order-1 probability against the sample's counts in an order-2 seed (in
+/// observations; 4 was 0.1% larger, 2 0.05%).
+const O2_SEED_WEIGHT: u32 = 1;
+
+/// Most updates an order-2 seed counts as.
+const O2_SEED_COUNT: u32 = 2;
+
 /// Second model for literals of machine code and other binary data: bit trees in the context
 /// of the byte two before and the class of the byte before, whose nodes start from the
 /// order-1 model's probability when first visited. Each bit's probability is half the average
 /// of both models and half an adaptive table indexed by the two (quantized): the byte two
 /// back says much about x86 code and tables of fixed-size records, and the table learns how
-/// far to trust each.
+/// far to trust each. With order-2 contexts, a node starts from what followed its byte pair
+/// in a sample of the base instead, where the pair occurs there: a delta codes too few
+/// literals to learn order-2 statistics, and the base is the best dictionary there is
+/// (fair3 tuning, all text mixed at level 5: −1.9% against −0.9% unseeded).
 #[derive(Clone, Debug)]
 struct Mix {
     slot: Vec<u32>,
     /// Contexts of both bytes before (text) instead.
     order2: bool,
+    /// Cells per table and the mask of a cell's index: with order-2 contexts only the plain
+    /// tree, which matched literals share (a third of the memory: order-2 contexts are many).
+    width: usize,
+    mask: usize,
     probs: Vec<Prob>,
     table: Vec<u16>,
+    /// What followed byte pairs in a sample of the base ([`LitCoder::seed_order2`]):
+    /// entries `pair << 8 | follower` grouped by hash buckets (`O2_BUCKET_BITS`).
+    sample: Vec<u32>,
+    bucket_start: Vec<u32>,
+    /// Per table, cumulative counts of the followers of its pair in the sample, which its
+    /// nodes start from; empty without a sample.
+    seeds: Vec<[u16; 257]>,
 }
 
 impl Mix {
@@ -315,9 +351,44 @@ impl Mix {
         Self {
             slot: vec![0; if order2 { 1 << 16 } else { 256 * MIX_CLASSES }],
             order2,
+            width: if order2 { 0x100 } else { LIT_TABLE },
+            mask: if order2 { 0xff } else { 0x3ff },
             probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
             table,
+            sample: Vec::new(),
+            bucket_start: Vec::new(),
+            seeds: Vec::new(),
         }
+    }
+
+    /// Bucket of the byte pair `pair` in the sample index.
+    #[inline]
+    fn bucket(pair: u32) -> usize {
+        (pair.wrapping_mul(0x9e37_79b1) >> (32 - O2_BUCKET_BITS)) as usize
+    }
+
+    /// Indexes what followed each byte pair in `chunks`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn index_sample<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
+        // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample.
+        let triples = || chunks.clone().flat_map(|c| c.windows(3)).take(O1_WIDE_SAMPLE);
+        let mut start = vec![0u32; (1 << O2_BUCKET_BITS) + 1];
+        for w in triples() {
+            start[Self::bucket(u32::from(w[1]) << 8 | u32::from(w[0])) + 1] += 1;
+        }
+        for i in 1..start.len() {
+            start[i] += start[i - 1];
+        }
+        let mut fill = start.clone();
+        let mut sample = vec![0u32; start[1 << O2_BUCKET_BITS] as usize];
+        for w in triples() {
+            let pair = u32::from(w[1]) << 8 | u32::from(w[0]);
+            let at = &mut fill[Self::bucket(pair)];
+            sample[*at as usize] = pair << 8 | u32::from(w[2]);
+            *at += 1;
+        }
+        self.sample = sample;
+        self.bucket_start = start;
     }
 
     /// Start of the table for the bytes `before` and `earlier` (two before), allocating it on
@@ -332,12 +403,58 @@ impl Mix {
         };
         let slot = self.slot[ctx] as usize;
         if slot != 0 {
-            return (slot - 1) * LIT_TABLE;
+            return (slot - 1) * self.width;
         }
         let start = self.probs.len();
-        self.probs.resize(start + LIT_TABLE, 0);
-        self.slot[ctx] = (start / LIT_TABLE + 1) as u32;
+        self.probs.resize(start + self.width, 0);
+        self.slot[ctx] = (start / self.width + 1) as u32;
+        if !self.bucket_start.is_empty() {
+            let pair = u32::from(before) << 8 | u32::from(earlier);
+            let b = Self::bucket(pair);
+            let mut cum = [0u16; 257];
+            for &e in &self.sample[self.bucket_start[b] as usize..self.bucket_start[b + 1] as usize] {
+                if e >> 8 == pair {
+                    cum[(e & 0xff) as usize + 1] += 1;
+                }
+            }
+            for i in 1..257 {
+                cum[i] += cum[i - 1];
+            }
+            self.seeds.push(cum);
+        }
         start
+    }
+
+    /// A node's first value: from the sample's counts `cum` of its pair where there are
+    /// some, else the order-1 node's probability `p1`, as if never updated.
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn seed(cum: Option<&[u16; 257]>, index: usize, p1: u32) -> Prob {
+        let Some(cum) = cum else {
+            return mix_seed(p1);
+        };
+        let node = index & 0xff;
+        // The order-1 node knows a literal almost never equals the match byte.
+        if index >= 0x100 && node >= 0x80 {
+            return mix_seed(p1);
+        }
+        let depth = (node as u32).ilog2();
+        let width = 256usize >> depth;
+        let lo = (node - (1 << depth)) * width;
+        let total = u32::from(cum[lo + width] - cum[lo]);
+        if total == 0 {
+            return mix_seed(p1);
+        }
+        let zeros = u32::from(cum[lo + width / 2] - cum[lo]);
+        let p = ((zeros << crate::rc::PROB_BITS) + O2_SEED_WEIGHT * p1) / (total + O2_SEED_WEIGHT);
+        let one = 1u32 << crate::rc::PROB_BITS;
+        crate::rc::make_prob(p.clamp(one / 128, one - one / 128) as u16, total.min(O2_SEED_COUNT) as u16)
+    }
+
+    /// The seed counts of the table at `t` (an index into `probs`).
+    #[inline(always)]
+    fn seeds_of(&self, t: usize) -> Option<&[u16; 257]> {
+        self.seeds.get(t / self.width)
     }
 
     /// The cell of the table for the two quantized probabilities `p1`, `p2` (out of
@@ -379,6 +496,7 @@ struct Weights<'a> {
     own: &'a [u16; 257],
     o0: &'a [u64; 257],
     prior: &'static [u8; 514],
+    own_shift: u32,
     prior_shift: u32,
 }
 
@@ -396,7 +514,7 @@ impl Weights<'_> {
     #[inline]
     fn at(&self, x: usize) -> u64 {
         let prior = u64::from(crate::lit_prior::below(self.prior, x));
-        (u64::from(self.own[x]) << O0_SCALE) + self.o0[x] + (prior << self.prior_shift)
+        (u64::from(self.own[x]) << (O0_SCALE - self.own_shift)) + self.o0[x] + (prior << self.prior_shift)
     }
 }
 
@@ -412,6 +530,7 @@ impl LitCoder {
             o1_start: [0; 257],
             own_slot: [0; 256],
             own: Vec::new(),
+            own_shift: 0,
             prior_shift: PRIOR_SHIFT,
             seeded: false,
             mix: None,
@@ -421,6 +540,18 @@ impl LitCoder {
     /// Mixes in the second model of binary literals ([`Mix`]).
     pub(crate) fn mix_binary(&mut self, order2: bool) {
         self.mix = Some(Box::new(Mix::new(order2)));
+    }
+
+    /// Seeds the second model's order-2 nodes from what followed each byte pair in `chunks`.
+    pub(crate) fn seed_order2<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
+        if let Some(mix) = self.mix.as_deref_mut().filter(|m| m.order2) {
+            mix.index_sample(chunks);
+        }
+    }
+
+    /// Whether the second model has order-2 contexts (text).
+    pub(crate) fn mixes_order2(&self) -> bool {
+        self.mix.as_ref().is_some_and(|m| m.order2)
     }
 
     /// Whether literals are coded with the second model of binary literals.
@@ -434,10 +565,11 @@ impl LitCoder {
     }
 
     /// Learns byte statistics from `chunks` of the base to start new contexts from. Byte
-    /// frequencies use all of them, byte pairs only the first `O1_SAMPLE` bytes.
+    /// frequencies use all of them, byte pairs only the first `O1_SAMPLE` bytes, or with
+    /// `wide` all (`O1_WIDE_SAMPLE`) at less weight.
     /// With `lanes` (chunks start at multiples of four), byte frequencies are also kept per
     /// place in four.
-    pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool) {
+    pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
         let mut lane_counts = [[0u32; 256]; 4];
         for chunk in chunks.clone() {
             let (quads, rest) = chunk.as_chunks::<4>();
@@ -455,7 +587,8 @@ impl LitCoder {
             u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
         });
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
-        let mut budget = O1_SAMPLE;
+        let mut budget = if wide { O1_WIDE_SAMPLE } else { O1_SAMPLE };
+        self.own_shift = if wide { WIDE_OWN_SHIFT } else { 0 };
         for c in chunks {
             if budget == 0 {
                 break;
@@ -571,6 +704,7 @@ impl LitCoder {
             own,
             o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
+            own_shift: self.own_shift,
             prior_shift: self.prior_shift,
         }
     }
@@ -682,6 +816,7 @@ impl LitCoder {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
             o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
+            own_shift: self.own_shift,
             prior_shift: self.prior_shift,
         };
         let Some(probs) = self
@@ -765,10 +900,11 @@ impl LitCoder {
             let first = self.prob(t, index);
             let p1 = crate::rc::get(*first);
             crate::rc::update(first, bit != 0);
-            let second = &mut mix.probs[t2 + index];
-            if *second == 0 {
-                *second = mix_seed(p1);
+            let at = t2 + (index & mix.mask);
+            if mix.probs[at] == 0 {
+                mix.probs[at] = Mix::seed(mix.seeds_of(t2), index, p1);
             }
+            let second = &mut mix.probs[at];
             let p2 = crate::rc::get(*second);
             crate::rc::update(second, bit != 0);
             let cell = &mut mix.table[Mix::cell(index >= 0x100, p1, p2)];
@@ -799,19 +935,20 @@ impl LitCoder {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
             o0: lane_weights(self.lanes.as_deref(), &self.o0, ctx),
             prior: crate::lit_prior::row(usize::from(ctx & 0xff)),
+            own_shift: self.own_shift,
             prior_shift: self.prior_shift,
         };
         let (Some(probs), Some(probs2)) = (
             self.probs
                 .get_mut(t * LIT_TABLE..)
                 .and_then(<[Prob]>::first_chunk_mut::<LIT_TABLE>),
-            mix.probs
-                .get_mut(t2..)
-                .and_then(<[Prob]>::first_chunk_mut::<LIT_TABLE>),
+            mix.probs.get_mut(t2..t2 + mix.width),
         ) else {
             return 0;
         };
         let table = &mut mix.table;
+        let cum = mix.seeds.get(t2 / mix.width);
+        let mask = mix.mask;
         let mut node = 1usize;
         if let Some(m) = matched.map(usize::from) {
             for i in (0..8).rev() {
@@ -822,9 +959,9 @@ impl LitCoder {
                     first = Self::seed(&sums, index);
                 }
                 let p1 = crate::rc::get(first);
-                let mut second = probs2[index];
+                let mut second = probs2[index & mask];
                 if second == 0 {
-                    second = mix_seed(p1);
+                    second = Mix::seed(cum, index, p1);
                 }
                 let p2 = crate::rc::get(second);
                 let cell = Mix::cell(true, p1, p2);
@@ -833,7 +970,7 @@ impl LitCoder {
                 crate::rc::update(&mut first, bit);
                 crate::rc::update(&mut second, bit);
                 probs[index] = first;
-                probs2[index] = second;
+                probs2[index & mask] = second;
                 node = (node << 1) | usize::from(bit);
                 if usize::from(bit) != mb {
                     break;
@@ -843,6 +980,9 @@ impl LitCoder {
                 return node as u8;
             }
         }
+        let Some(probs2) = probs2.first_chunk_mut::<0x100>() else {
+            return 0;
+        };
         // Both trees' children are loaded before the bit that chooses between them is known.
         let mut first = probs[node];
         let mut second = probs2[node];
@@ -854,7 +994,7 @@ impl LitCoder {
             }
             let p1 = crate::rc::get(first);
             if second == 0 {
-                second = mix_seed(p1);
+                second = Mix::seed(cum, node, p1);
             }
             let p2 = crate::rc::get(second);
             let cell = Mix::cell(false, p1, p2);
@@ -903,8 +1043,8 @@ impl LitCoder {
                 None => node,
             };
             let p1 = crate::rc::get(*self.prob(t, index));
-            let second = mix.probs[t2 + index];
-            let p2 = if second == 0 { p1 } else { crate::rc::get(second) };
+            let second = mix.probs[t2 + (index & mix.mask)];
+            let p2 = crate::rc::get(if second == 0 { Mix::seed(mix.seeds_of(t2), index, p1) } else { second });
             let cell = mix.table[Mix::cell(index >= 0x100, p1, p2)];
             total += crate::rc::price_of(Mix::mixed(p1, p2, cell), bit != 0);
             node = (node << 1) | bit;
@@ -969,7 +1109,7 @@ mod tests {
         let data = sample(20_000, 7);
         let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
         let mut coder = LitCoder::new();
-        coder.seed_from([&base[..]].into_iter(), false);
+        coder.seed_from([&base[..]].into_iter(), false, false);
         coder.mix_binary(false);
         let mut plain = coder.clone();
         plain.mix = None;
@@ -995,7 +1135,7 @@ mod tests {
             out.len()
         );
         let mut coder = LitCoder::new();
-        coder.seed_from([&base[..]].into_iter(), false);
+        coder.seed_from([&base[..]].into_iter(), false, false);
         coder.mix_binary(false);
         let mut dec = Decoder::new(&out);
         for (i, &b) in data.iter().enumerate() {
@@ -1006,4 +1146,57 @@ mod tests {
             assert_eq!(got, b, "byte {i}");
         }
     }
+
+    /// Codes `data` with the order-2 mixed model, its nodes seeded from `base` or not, and
+    /// checks it decodes; returns the coded size.
+    fn order2_size(base: &[u8], data: &[u8], seeded: bool) -> usize {
+        let fresh = || {
+            let mut coder = LitCoder::new();
+            coder.seed_from([base].into_iter(), false, false);
+            coder.mix_binary(true);
+            if seeded {
+                coder.seed_order2(&base.chunks(1024));
+            }
+            coder
+        };
+        let matched = |i: usize| i.is_multiple_of(7).then(|| data[i] ^ 2);
+        let context = |i: usize| (if i > 0 { data[i - 1] } else { 0 }, if i > 1 { data[i - 2] } else { 0 });
+        let mut coder = fresh();
+        let mut enc = Encoder::new(Vec::new());
+        for (i, &b) in data.iter().enumerate() {
+            coder.encode_mixed(&mut enc, u16::from(context(i).0), context(i), b, matched(i));
+        }
+        let out = enc.finish(0);
+        let mut coder = fresh();
+        let mut dec = Decoder::new(&out);
+        for (i, &b) in data.iter().enumerate() {
+            let got = coder.decode_mixed(&mut dec, u16::from(context(i).0), context(i), matched(i));
+            assert_eq!(got, b, "byte {i}");
+        }
+        out.len()
+    }
+
+    #[test]
+    fn order2_nodes_seeded_from_the_base_code_its_text_smaller() {
+        let words = ["delta ", "decode ", "encode ", "base ", "copy ", "literal ", "model ", "seed "];
+        let text = |seed: u64, len: usize| {
+            let mut state = seed;
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.extend_from_slice(words[(state % 8) as usize].as_bytes());
+            }
+            out
+        };
+        let base = text(3, 64 << 10);
+        let data = text(11, 3000);
+        let seeded = order2_size(&base, &data, true);
+        let unseeded = order2_size(&base, &data, false);
+        assert!(seeded * 20 < unseeded * 19, "{seeded} vs {unseeded}");
+        // One pair followed by the same byte more often than its counts can hold.
+        order2_size(&vec![0; 70 << 10], &data, true);
+    }
+
 }
