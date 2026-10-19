@@ -1141,7 +1141,7 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
     if entries == 0 || entries > alphabet {
         return Err(Error::Corrupt);
     }
-    let mut freq = vec![0u16; alphabet + 1];
+    let mut pairs = Vec::with_capacity(entries);
     let mut next = 0;
     let mut sum = 0usize;
     for _ in 0..entries {
@@ -1150,7 +1150,7 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
         if symbol >= alphabet || f > SCALE as usize {
             return Err(Error::Corrupt);
         }
-        freq[symbol] = f as u16;
+        pairs.push((symbol as u16, f as u16));
         sum += f;
         next = symbol + 1;
     }
@@ -1158,7 +1158,7 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
         return Err(Error::Corrupt);
     }
     Ok(Table {
-        fse: crate::fse::Table::for_decoding(&freq),
+        fse: crate::fse::Table::for_decoding_pairs(&pairs),
         escape: alphabet,
     })
 }
@@ -1663,6 +1663,15 @@ fn put_gamma(items: &mut Vec<Item>, value: u64) {
 
 /// A value written by [`put_gamma`] (below `2^32`).
 fn read_gamma(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
+    // Codes of up to 31 bits at once: the zeros counted in the next 32 bits (a table
+    // description is thousands of them, and a loop per bit mispredicts at its end).
+    if let Some(next) = r.peek(32).filter(|&v| v != 0) {
+        let n = next.leading_zeros() - 32;
+        if n <= 15 {
+            #[allow(clippy::cast_possible_truncation)]
+            return Ok(r.bits(2 * n + 1) as usize);
+        }
+    }
     let mut n = 0;
     while r.bits(1) == 0 {
         n += 1;
@@ -1700,7 +1709,7 @@ pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize
     if entries > alphabet {
         return Err(Error::Corrupt);
     }
-    let mut freq = vec![0u16; alphabet + 1];
+    let mut pairs = Vec::with_capacity(entries);
     let mut next = 0;
     let mut sum = 0usize;
     for k in 0..entries {
@@ -1716,7 +1725,7 @@ pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize
         if f == 0 || sum + f > SCALE as usize {
             return Err(Error::Corrupt);
         }
-        freq[symbol] = f as u16;
+        pairs.push((symbol as u16, f as u16));
         sum += f;
         next = symbol + 1;
     }
@@ -1724,7 +1733,7 @@ pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize
         return Err(Error::Corrupt);
     }
     Ok(Table {
-        fse: crate::fse::Table::for_decoding(&freq),
+        fse: crate::fse::Table::for_decoding_pairs(&pairs),
         escape: alphabet,
     })
 }

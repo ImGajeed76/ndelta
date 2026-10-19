@@ -37,22 +37,16 @@ impl Table {
         Self::encoder(freq, &spread(freq)[..])
     }
 
-    /// A table that can only decode.
-    #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn for_decoding(freq: &[u16]) -> Self {
-        let pairs = freq
-            .iter()
-            .enumerate()
-            .filter(|&(_, &f)| f > 0)
-            .map(|(s, &f)| (s as u16, f));
+    /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
+    /// ascending symbol order (none zero; they sum to `SIZE`). It knows no frequencies.
+    pub(crate) fn for_decoding_pairs(pairs: &[(u16, u16)]) -> Self {
         Self {
-            decode: decode_states_from(pairs),
+            decode: decode_states_from(pairs.iter().copied()),
             encode: Vec::new(),
-            freq: freq.to_vec(),
+            freq: Vec::new(),
             next: Vec::new(),
         }
     }
-
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn encoder(freq: &[u16], spread: &[u16]) -> Self {
@@ -494,6 +488,20 @@ impl<'a> Reader<'a> {
     /// Whether more bits were read than the stream holds.
     pub(crate) fn overrun(&self) -> bool {
         self.overrun
+    }
+
+    /// The next `count` (at most 32) bits without taking them, if the stream holds them.
+    #[inline]
+    pub(crate) fn peek(&mut self, count: u32) -> Option<u64> {
+        let count = count as usize;
+        if count > self.remaining {
+            return None;
+        }
+        if count > self.remaining - self.window_start {
+            self.refill();
+        }
+        let shift = self.remaining - count - self.window_start;
+        Some((self.window >> shift) & ((1u64 << count) - 1))
     }
 
     /// The next `count` (at most 32) bits.
