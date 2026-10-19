@@ -10,7 +10,9 @@
 use std::sync::OnceLock;
 
 use crate::Error;
-use crate::codec::{DIAGONAL, EARLIER_CLASSES, REPS, Src, State, earlier_class, lit_context};
+use crate::codec::{
+    DIAGONAL, EARLIER_CLASSES, OLDER_TARGETS, REPS, Src, State, earlier_class, lit_context,
+};
 
 /// Values of [`lit_context`].
 const LIT_CONTEXT_VALUES: usize = 256 * EARLIER_CLASSES;
@@ -130,8 +132,10 @@ struct Static {
     trained: &'static [(u16, u16)],
     alphabet: usize,
     index: &'static crate::fse::Index,
-    full: OnceLock<Table>,
-    decoding: OnceLock<Table>,
+    // Boxed: a decode builds the `Static`s of its set (67), and their size is memory new to
+    // the process.
+    full: OnceLock<Box<Table>>,
+    decoding: OnceLock<Box<[u32; crate::fse::SIZE]>>,
 }
 
 impl Static {
@@ -150,7 +154,7 @@ impl Static {
     }
 
     fn full(&self) -> &Table {
-        self.full.get_or_init(|| Table::new(self.trained, self.alphabet))
+        self.full.get_or_init(|| Box::new(Table::new(self.trained, self.alphabet)))
     }
 
     fn escape(&self) -> (u16, u16) {
@@ -162,13 +166,11 @@ impl Static {
         crate::fse::entry_without_table(self.trained, self.escape(), self.index, state)
     }
 
-    fn decoding(&self) -> &Table {
+    /// The decoding states, built when first asked for.
+    fn decoding(&self) -> &[u32; crate::fse::SIZE] {
         let escape = self.escape();
-        self.decoding.get_or_init(|| Table {
-            fse: crate::fse::Table::for_decoding_pairs(
-                self.trained.iter().copied().chain(std::iter::once(escape)),
-            ),
-            escape: self.alphabet,
+        self.decoding.get_or_init(|| {
+            crate::fse::decoding_states(self.trained.iter().copied().chain(std::iter::once(escape)))
         })
     }
 }
@@ -1206,7 +1208,7 @@ impl<'t> Slot<'t> {
         }
         let lazy = static_table(t, group, ctx);
         // Built by an earlier delta of this process.
-        let states = lazy.decoding.get().and_then(|t| t.fse.states());
+        let states = lazy.decoding.get().map(|t| &**t);
         Ok(Self { states, lazy: Some(lazy), left })
     }
 
@@ -1229,12 +1231,9 @@ impl<'t> Slot<'t> {
             self.left -= 1;
             return lazy.entry(state);
         }
-        if let Some(states) = lazy.decoding().fse.states()
-        {
-            self.states = Some(states);
-            return states[state];
-        }
-        lazy.entry(state)
+        let states = lazy.decoding();
+        self.states = Some(states);
+        states[state]
     }
 }
 
@@ -1304,13 +1303,82 @@ fn read_source(
 /// The part of [`State`] the fast layout's codes depend on, for decoding: it moves exactly as
 /// `State` does there, without the other layouts' contexts and histories.
 #[derive(Clone, Copy, Debug)]
-struct FastState {
+pub(crate) struct FastState {
     reps: [usize; REPS],
     last_end: usize,
     target_dist: usize,
+    /// As `State::older_targets` (the second form's codes read them).
+    older_targets: [u32; OLDER_TARGETS],
     base_delta: isize,
     run: usize,
     kind: usize,
+}
+
+/// What the fast layout's codes read of the operation state: [`State`] when coding,
+/// [`FastState`] when decoding.
+pub(crate) trait Ops {
+    fn kind(&self) -> usize;
+    fn target_dist(&self) -> usize;
+    fn older_targets(&self) -> [usize; OLDER_TARGETS];
+    fn repeat_delta(&self) -> Option<usize>;
+    fn diagonal(&self) -> Option<usize>;
+    fn cursor(&self) -> usize;
+    fn base_offset(&self, copy: Src) -> Option<usize>;
+}
+
+impl Ops for State {
+    fn kind(&self) -> usize {
+        State::kind(self)
+    }
+    fn target_dist(&self) -> usize {
+        State::target_dist(self)
+    }
+    fn older_targets(&self) -> [usize; OLDER_TARGETS] {
+        State::older_targets(self)
+    }
+    fn repeat_delta(&self) -> Option<usize> {
+        State::repeat_delta(self)
+    }
+    fn diagonal(&self) -> Option<usize> {
+        State::diagonal(self)
+    }
+    fn cursor(&self) -> usize {
+        self.reps[0]
+    }
+    fn base_offset(&self, copy: Src) -> Option<usize> {
+        State::base_offset(self, copy)
+    }
+}
+
+impl Ops for FastState {
+    #[inline(always)]
+    fn kind(&self) -> usize {
+        self.kind
+    }
+    #[inline(always)]
+    fn target_dist(&self) -> usize {
+        self.target_dist
+    }
+    #[inline(always)]
+    fn older_targets(&self) -> [usize; OLDER_TARGETS] {
+        self.older_targets.map(|d| d as usize)
+    }
+    #[inline(always)]
+    fn repeat_delta(&self) -> Option<usize> {
+        FastState::repeat_delta(self)
+    }
+    #[inline(always)]
+    fn diagonal(&self) -> Option<usize> {
+        FastState::diagonal(self)
+    }
+    #[inline(always)]
+    fn cursor(&self) -> usize {
+        self.reps[0]
+    }
+    #[inline(always)]
+    fn base_offset(&self, copy: Src) -> Option<usize> {
+        FastState::base_offset(self, copy)
+    }
 }
 
 /// See `codec::State::anchors`.
@@ -1318,11 +1386,12 @@ const ANCHOR_LEN: usize = 32;
 const ANCHOR_NEAR: usize = 64;
 
 impl FastState {
-    const fn at(cursor: usize) -> Self {
+    pub(crate) const fn at(cursor: usize) -> Self {
         Self {
             reps: [cursor, 0, 0, 0],
             last_end: cursor,
             target_dist: 0,
+            older_targets: [0; OLDER_TARGETS],
             base_delta: 0,
             run: 0,
             kind: 0,
@@ -1333,7 +1402,7 @@ impl FastState {
         self.kind
     }
 
-    fn push_literals(&mut self, count: usize) {
+    pub(crate) fn push_literals(&mut self, count: usize) {
         self.run += count;
     }
 
@@ -1366,7 +1435,7 @@ impl FastState {
 
     /// As `State::apply`.
     #[inline(always)]
-    fn apply(&mut self, copy: Src, len: usize) {
+    pub(crate) fn apply(&mut self, copy: Src, len: usize) {
         self.kind = kind_of(copy);
         match copy {
             Src::Rep(0) => {
@@ -1412,6 +1481,20 @@ impl FastState {
                 };
             }
             Src::Target(dist) => {
+                if dist != self.target_dist {
+                    let k = self
+                        .older_targets
+                        .iter()
+                        .position(|&d| d as usize == dist && dist != 0)
+                        .unwrap_or(OLDER_TARGETS - 1);
+                    let o = self.older_targets;
+                    self.older_targets = [
+                        // Distances beyond 32 bits are not remembered.
+                        u32::try_from(self.target_dist).unwrap_or(0),
+                        if k >= 1 { o[0] } else { o[1] },
+                        if k >= 2 { o[1] } else { o[2] },
+                    ];
+                }
                 self.target_dist = dist;
                 self.last_end += self.run + len;
             }
@@ -1921,7 +2004,7 @@ mod tests {
             assert_eq!(set.literals.len(), CONTEXTS[LITERALS_GROUP]);
             let t = set_tables(k);
             for s in t.runs.iter().chain(&t.sources).chain(&t.lengths).chain(&t.literals) {
-                let states = s.decoding().fse.states().unwrap_or(&NO_STATES);
+                let states = s.decoding();
                 for (u, &entry) in states.iter().enumerate() {
                     assert_eq!(s.entry(u), entry);
                 }

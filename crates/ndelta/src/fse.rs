@@ -53,16 +53,6 @@ impl Table {
         }
     }
 
-    /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
-    /// ascending symbol order (none zero; they sum to `1 << LOG`). It knows no frequencies.
-    pub(crate) fn for_decoding_pairs(pairs: impl Iterator<Item = (u16, u16)>) -> Self {
-        Self {
-            decode: decode_states_from(pairs),
-            encode: Vec::new(),
-            freq: Vec::new(),
-            next: Vec::new(),
-        }
-    }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn encoder(freq: &[u16], spread: &[u16]) -> Self {
@@ -227,7 +217,7 @@ pub(crate) const BUCKETS: usize = 32;
 /// symbol at its first place and that symbol's first place.
 pub(crate) type Index = [(u16, u16); BUCKETS];
 
-/// The [`Index`] of a table's frequencies: `pairs` as for [`Table::for_decoding_pairs`],
+/// The [`Index`] of a table's frequencies: `pairs` as for [`decoding_states`],
 /// then `last`.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) const fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
@@ -283,6 +273,13 @@ pub(crate) fn entry_without_table(
         start += f;
         i += 1;
     }
+}
+
+/// The decoding states of the table whose symbols' frequencies are `pairs`: `(symbol,
+/// frequency)` in ascending symbol order, none zero, summing to `SIZE`.
+pub(crate) fn decoding_states(pairs: impl Iterator<Item = (u16, u16)>) -> Box<[u32; SIZE]> {
+    let states = decode_states_from(pairs).into_boxed_slice();
+    states.try_into().unwrap_or_else(|_| Box::new([0; SIZE]))
 }
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).

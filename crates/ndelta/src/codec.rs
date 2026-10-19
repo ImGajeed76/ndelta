@@ -1529,19 +1529,8 @@ pub(crate) fn copy_back(out: &mut Vec<u8>, dist: usize, len: usize) {
     }
 }
 
-/// Appends the `len` bytes copy `src` names, checking every bound.
-#[inline]
-pub(crate) fn copy_into(
-    out: &mut Vec<u8>,
-    base: &[u8],
-    st: &State,
-    src: Src,
-    len: usize,
-) -> Result<(), Error> {
-    copy_from(out, base, st.base_offset(src), src, len)
-}
-
-/// [`copy_into`], given the copy's base offset (`None` for a target copy).
+/// Appends the `len` bytes copy `src` names, whose base offset is `offset` (`None` for a
+/// target copy), checking every bound.
 #[inline]
 pub(crate) fn copy_from(
     out: &mut Vec<u8>,

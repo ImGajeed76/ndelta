@@ -6,6 +6,7 @@
 
 use crate::Error;
 use crate::codec::{DIAGONAL, NEAR_MIN_DIST, REPS, Src, State};
+use crate::fast::{FastState, Ops};
 use crate::fast::{Item, Table};
 
 /// Lengths below `EXACT` have codes of their own; each power of two above is split into
@@ -79,11 +80,11 @@ fn class(b: u8) -> usize {
     }
 }
 
-fn run_context(st: &State, before: u8) -> usize {
+fn run_context(st: &impl Ops, before: u8) -> usize {
     st.kind() * CLASSES + class(before)
 }
 
-fn length_context(st: &State, src: Src) -> usize {
+fn length_context(st: &impl Ops, src: Src) -> usize {
     match src {
         Src::Target(d) if d == st.target_dist() => 6,
         _ => crate::fast::kind_of(src),
@@ -91,7 +92,7 @@ fn length_context(st: &State, src: Src) -> usize {
 }
 
 /// The recent target distances (the last one first): near codes refer to them.
-fn recent(st: &State) -> [usize; 4] {
+fn recent(st: &impl Ops) -> [usize; 4] {
     let o = st.older_targets();
     [st.target_dist(), o[0], o[1], o[2]]
 }
@@ -139,7 +140,7 @@ enum After {
     Base(usize),
 }
 
-fn after_copy(st: &State, src: Src, at: usize, len: usize) -> Option<After> {
+fn after_copy(st: &impl Ops, src: Src, at: usize, len: usize) -> Option<After> {
     match src {
         Src::Target(dist) => Some(After::New(at + len - dist)),
         _ => st.base_offset(src).map(|o| After::Base(o + len)),
@@ -425,7 +426,7 @@ fn read_length(r: &mut crate::fse::Reader<'_>, states: &[u32; crate::fse::SIZE])
 fn read_source(
     r: &mut crate::fse::Reader<'_>,
     states: &[u32; crate::fse::SIZE],
-    st: &State,
+    st: &FastState,
 ) -> Result<Src, Error> {
     let code = r.symbol_in(states);
     let recent = recent(st);
@@ -461,8 +462,8 @@ fn read_source(
                 .ok_or(Error::Corrupt)?;
             let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
             match group {
-                0 => Src::Base(st.reps[0].checked_add(value).ok_or(Error::Corrupt)?),
-                1 => Src::Base(st.reps[0].checked_sub(value).ok_or(Error::Corrupt)?),
+                0 => Src::Base(st.cursor().checked_add(value).ok_or(Error::Corrupt)?),
+                1 => Src::Base(st.cursor().checked_sub(value).ok_or(Error::Corrupt)?),
                 _ => Src::Target(value),
             }
         }
@@ -480,7 +481,7 @@ pub(crate) fn decode(
     let tables = read_tables(&mut r)?;
     let s = states(&tables);
     let mut out = Vec::with_capacity(new_len);
-    let mut st = State::at(cursor);
+    let mut st = FastState::at(cursor);
     let mut after = None;
     while out.len() < new_len {
         if r.overrun() {
@@ -514,7 +515,7 @@ pub(crate) fn decode(
             return Err(Error::Corrupt);
         }
         let at = out.len();
-        crate::codec::copy_into(&mut out, base, &st, src, len)?;
+        crate::codec::copy_from(&mut out, base, st.base_offset(src), src, len)?;
         after = after_copy(&st, src, at, len);
         st.apply(src, len);
     }
