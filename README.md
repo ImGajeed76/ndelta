@@ -106,6 +106,14 @@ tools as programs, Zucchini + xz -9e the smallest other; ndelta `7df128b`):
 
 ndelta wins every scenario cell on every platform; all 2,385 decodes verified.
 
+**Fonts and images, second held-out half** (`fair.py` table EVERYDAY2: fonts and rendered test
+images and screenshots from projects never used while tuning; ndelta `166325d`): images (14
+files, 48 pairs) win 11 of 12 cells, level 5 at 0.53× the size of the smallest other tool (PNG
+data is delta-coded inside its zlib stream), losing 1:many at 100 Mbit/s (1.02). Fonts (15
+files, 60 pairs) win 7 of 12: level 5 is smaller on 12 of the 15 fonts, but two 25 MB CJK fonts
+decide the totals, where brotli -q11 -D is 3–11% smaller (storage 1.03, 1:many 1–100 Mbit/s
+1.03–1.08).
+
 **Earlier held-out sets.** The first, command line against command line (`research/tools/bigcorpus`, the half
 never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
 output deleted before the next, median of 5 runs (1 above 30 MB), all decodes verified;
