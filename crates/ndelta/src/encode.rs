@@ -3123,6 +3123,12 @@ impl<'a> Shared<'a> {
     /// that). Positions are those of `upto`.
     fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
         let cfg = self.config_for(&upto[begin..]);
+        // The scan and the greedy parser start at the beginning of their data: a window they
+        // parse (binary or random-looking) does without the data before it.
+        if cfg.scan || cfg.greedy {
+            let (ops, cfg, _) = self.parse(&upto[begin..], begin, cursor);
+            return (ops, cfg);
+        }
         let mut parser = self.parser(upto, 0, cursor, cfg);
         parser.begin = begin;
         // The new data before that, sparsely, in the long-string index: repeats further back
