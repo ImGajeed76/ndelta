@@ -783,6 +783,13 @@ const ONE_STREAM_UNMATCHED: usize = 75;
 /// Percentage of sampled places of new text that the base must miss for levels 2 and 3 to
 /// build the suffix array (see `Config::text_suffix_array`).
 const TEXT_SA_UNMATCHED: usize = 50;
+/// The shortest match the suffix array adds for text: shorter ones it finds far away cost
+/// more than they save (owid co2 csv 0->4 at level 2: 3,323,271 bytes without the suffix
+/// array, 3,403,418 with all its matches from 3 bytes, 3,328,409 from 12; ru.po 0->4
+/// 1,548,467, 1,415,721 and 1,411,338).
+const TEXT_SA_MIN: usize = 12;
+/// Base and new text together up to this size get the suffix array anyway (a few ms).
+const TEXT_SA_ALWAYS: usize = 4 << 20;
 /// Binary data larger than this keeps its windows on all threads (one thread parses about
 /// 1 MB/s at that level).
 const ONE_STREAM_MAX: usize = 32 << 20;
@@ -1585,7 +1592,7 @@ impl Parser<'_> {
             sa.matches(
                 i + self.offset,
                 self.offset,
-                MIN_TARGET_COPY,
+                if self.cfg.suffix_array { MIN_TARGET_COPY } else { TEXT_SA_MIN },
                 self.cfg.sa_side,
                 self.cfg.sa_steps,
                 &mut found,
@@ -2907,7 +2914,8 @@ impl<'a> Shared<'a> {
         if let Some(new) = new
             && text_sa
             && shared.sa.is_none()
-            && shared.unmatched_share(new) >= crate::tune::get("TEXTSA_SHARE", TEXT_SA_UNMATCHED)
+            && (base.len() + new.len() <= TEXT_SA_ALWAYS
+                || shared.unmatched_share(new) >= TEXT_SA_UNMATCHED)
         {
             shared.sa = crate::sa::SaIndex::build(base, new);
         }
