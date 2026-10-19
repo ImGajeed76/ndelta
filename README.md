@@ -37,7 +37,44 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 
 ## Results
 
-**Command line against command line, held-out corpus** (`research/tools/bigcorpus`, the half
+**Third held-out set, command line against command line** (`research/tools/bigcorpus/fair.py`:
+102 files from about 100 projects never used while tuning, 408 pairs; documents in Markdown,
+reStructuredText, AsciiDoc, LaTeX, HTML and translations; data as datasets, lockfiles, API
+descriptions, registries and test output; source in many languages; every tool run as a
+program, median of 5 runs, all decodes verified; ndelta `7df128b`, static `dist` CLI):
+
+| set | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files (39 files) | 156 | 0.95 (brotli -q11 -D) | 0.53–0.56 | 0.91–0.98 |
+| documents (27) | 108 | 0.90 | 0.54–0.56 | 0.90–0.97 |
+| data (36) | 144 | 0.95 | 0.44–0.53 | 0.83–0.96 |
+
+Scenario columns are ndelta's best level divided by the best other tool (below 1: ndelta is
+faster end to end); 1:1 = encode + transfer + decode, 1:many = transfer + decode, chain = decode.
+ndelta wins every scenario cell of this set. Per file, level 5 is smaller than every other
+tool on 34 of 39 source files, 21 of 27 documents and 33 of 36 data files (worst: a
+Kubernetes Markdown page, 1.06).
+
+**Everyday files, held-out half** (`research/tools/bigcorpus`: Wikipedia revisions and
+translations in 14 scripts, arXiv paper versions, office files saved by LibreOffice and pandoc
+from real text and data histories, fonts, images; same method):
+
+| type | pairs | ndelta -5 size vs smallest other | scenario cells not won (of 12) |
+|---|---|---|---|
+| docx / odt / pptx | 76 | 0.14 / 0.42 / 0.22 | none |
+| ods | 24 | 0.15 | 1:many 100 Mbit/s (1.01) |
+| PDFs saved from office files | 28 | 0.38 | 1:1 10 Mbit/s (1.02) |
+| arXiv PDFs | 48 | 0.62 | 1:1 10M 1.01, 1:many 100M 1.00, 1G 1.02 |
+| Unicode text: CJK, Greek, Indic, Thai, Latin | 92 | 0.86–0.93 | none |
+| Unicode text: Arabic/Hebrew/Persian, Cyrillic | 44 | 0.88, 0.94 | 1:many 100M 1.01, 1.04; Cyrillic 1G 1.01 |
+| fonts (2 files) | 8 | 1.00 | 1:many 100M 1.16, storage 1.00 |
+| images | 14 | 0.99 | 1:1 1M 1.02, 1:many 10M 1.02, 100M 1.00 |
+
+Where ndelta loses it is mostly decoding time on fast networks: rebuilding the compressed
+streams of PDFs, and decoding fonts. This run also found an encoder panic on one xlsx file
+(fixed in `8bce05d`); its xlsx rows are being measured again.
+
+**Earlier held-out sets.** The first, command line against command line (`research/tools/bigcorpus`, the half
 never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
 output deleted before the next, median of 5 runs (1 above 30 MB), all decodes verified;
 ndelta `e3c8067`, static `dist` CLI; details in `research/LOG.md`):
@@ -49,8 +86,6 @@ ndelta `e3c8067`, static `dist` CLI; details in `research/LOG.md`):
 | data (JSON, YAML, CSV) | 36 | 1.00 | 0.52–0.60 | 0.90–1.13 |
 | Linux binaries (Arch packages: Blender, Firefox libxul, Electron, Mesa, Go, Zig, …) | 54 | 0.81 (Zucchini + xz -9e) | 0.34–0.44 | 0.70–0.83 |
 
-Scenario columns are ndelta's best level divided by the best other tool (below 1: ndelta is
-faster end to end); 1:1 = encode + transfer + decode, 1:many = transfer + decode, chain = decode.
 ndelta wins every 1:1, 1:many and chain cell for source, documents and binaries. Data loses
 1:many at 100 Mbit/s (1.13 against `hdiffz`) and ties storage and 1:many at 1–10 Mbit/s
 (1.00 against `brotli -q11 -D`). Two fixes after this run (`66fd74c`, `b25225d`: new text kept
