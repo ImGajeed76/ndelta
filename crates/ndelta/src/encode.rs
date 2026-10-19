@@ -608,9 +608,11 @@ pub(crate) struct Config {
     suffix_array: bool,
     /// Whether text gets the suffix array (with `sa_side` and `sa_steps`) even without
     /// `suffix_array`: the hashed index missed most long repeats of large, heavily changed
-    /// text (godot ru.po 0→4 at level 2: 1,548,472 → 1,415,721 bytes, level 3 1,504,340 →
-    /// 1,345,395; fair3 tuning documents at level 2 3.04 → 2.85 MB, below brotli -D), for
-    /// about twice the encode time of text.
+    /// text (godot ru.po 0→4 at level 2: 1,548,472 → 1,411,338 bytes; fair3 tuning documents
+    /// at level 2 3.15 → 2.90 MB, about brotli -D's size), for about twice the encode time
+    /// of such text. Level 2 only: at level 3 (1,504,340 → 1,345,395) the encode time cost
+    /// more than the size saved where it counts (1:1 documents at 1 Mbit/s 0.994 → 1.013 of
+    /// hdiffz).
     text_suffix_array: bool,
     sa_side: usize,
     sa_steps: usize,
@@ -713,6 +715,11 @@ pub(crate) struct Config {
     /// byte of the adaptive layouts decodes in 50–130 ns, about its transfer at 100 Mbit/s
     /// (a 25 MB SVG font joined: 11% smaller, decoded in 0.18 s against 0.03).
     join_share: usize,
+    /// Price added to every copy the optimal parse offers, in `1 / 2^PRICE_FRAC` bits.
+    /// Level 2 at 2 bits: the second form's fitted tables made copies dearer than the parse
+    /// priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source +0.20%;
+    /// 4 bits: -0.30%, +0.07%, +0.82%).
+    copy_price: u32,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -780,7 +787,7 @@ const UNMATCHED_GREEDY: usize = 99;
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
 
-/// Percentage of sampled places of new text that the base must miss for levels 2 and 3 to
+/// Percentage of sampled places of new text that the base must miss for level 2 to
 /// build the suffix array (see `Config::text_suffix_array`).
 const TEXT_SA_UNMATCHED: usize = 50;
 /// The shortest match the suffix array adds for text: shorter ones it finds far away cost
@@ -788,8 +795,12 @@ const TEXT_SA_UNMATCHED: usize = 50;
 /// array, 3,403,418 with all its matches from 3 bytes, 3,328,409 from 12; ru.po 0->4
 /// 1,548,467, 1,415,721 and 1,411,338).
 const TEXT_SA_MIN: usize = 12;
-/// Base and new text together up to this size get the suffix array anyway (a few ms).
-const TEXT_SA_ALWAYS: usize = 4 << 20;
+/// Text with at least this share of digits and structure (`structured_share`) gets no
+/// suffix array: in CSV tables of numbers it cost encode time and size (owid co2 0->4 at
+/// level 2 +0.2% in 1.7x the time, the Pokemon encounters +0.7%), where JSON (jsdelivr
+/// package-lock -2.5%, 31% structure) and C++ (15%) gained. The owid table is 83%,
+/// the encounters 96%.
+const TEXT_SA_STRUCTURED: usize = 50;
 /// Binary data larger than this keeps its windows on all threads (one thread parses about
 /// 1 MB/s at that level).
 const ONE_STREAM_MAX: usize = 32 << 20;
@@ -942,10 +953,13 @@ impl Config {
                 text_touch: false,
                 good: 0,
                 join_share: 0,
+                copy_price: 0,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
                 join_share: JOIN_SHARE,
+                copy_price: COPY_PRICE,
+                text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
                 ..Self::level(3)
             },
             3 => Self {
@@ -959,7 +973,7 @@ impl Config {
                 text_window_prefix: crate::tune::get("WINPREFIX", 1) == 1,
                 text_touch: true,
                 good: GOOD,
-                text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
+                text_suffix_array: crate::tune::get("TEXTSA3", 0) == 1,
                 // Searched only where the suffix array is built (text; see `Shared::new`).
                 sa_side: 1,
                 sa_steps: 8,
@@ -1010,6 +1024,7 @@ impl Config {
                 text_touch: false,
                 good: 0,
                 join_share: 0,
+                copy_price: 0,
             },
             5 => Self {
                 suffix_array: true,
@@ -1074,6 +1089,7 @@ impl Config {
         c.field_runs = t("FRUN", c.field_runs);
         c.text_touch = t("TEXT_TOUCH", usize::from(c.text_touch)) == 1;
         c.good = t("GOOD", c.good);
+        c.copy_price = u32::try_from(t("OPCOST", c.copy_price as usize)).unwrap_or(0);
         c
     }
 
@@ -1352,6 +1368,8 @@ struct Parser<'a> {
     followed: bool,
     /// Diagonal and position before which no approximate run starts on it.
     approx_checked: (usize, usize),
+    /// See `Config::copy_price`.
+    op_cost: u32,
     /// x86-64 code ranges of the base and the shortest run along a diagonal whose differing
     /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
     code: &'a [(usize, usize)],
@@ -2103,7 +2121,7 @@ impl Parser<'_> {
             };
             let costs = &mut self.costs[from..=from + len];
             let links = &mut self.links[from..=from + len];
-            let head = costs[0];
+            let head = costs[0] + self.op_cost;
             if let Some(p) = fast {
                 let head = head + p.head(origin_st, src);
                 let table = p.lengths_for(src);
@@ -2886,7 +2904,7 @@ impl<'a> Shared<'a> {
                 index.fill(base, &[(lo, LONG_STRIDE, count)], threads);
                 index
             });
-        // Levels 2 and 3 search text with the suffix array too (`Config::text_suffix_array`).
+        // Level 2 searches text with the suffix array too (`Config::text_suffix_array`).
         let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
             .filter(|_| cfg.suffix_array)
@@ -2910,12 +2928,13 @@ impl<'a> Shared<'a> {
             x86: crate::filter::x86_code_ranges(base),
         };
         // Only where much of the new text is new (the base matches few of its places):
-        // building the array over a large base cost seconds for small edits.
+        // building the array over a large base cost seconds for small edits. Not for tables
+        // of numbers (`TEXT_SA_STRUCTURED`).
         if let Some(new) = new
             && text_sa
             && shared.sa.is_none()
-            && (base.len() + new.len() <= TEXT_SA_ALWAYS
-                || shared.unmatched_share(new) >= TEXT_SA_UNMATCHED)
+            && shared.unmatched_share(new) >= TEXT_SA_UNMATCHED
+            && structured_share(new) < TEXT_SA_STRUCTURED
         {
             shared.sa = crate::sa::SaIndex::build(base, new);
         }
@@ -3125,6 +3144,7 @@ impl<'a> Shared<'a> {
             inexact: false,
             followed: false,
             approx_checked: (usize::MAX, 0),
+            op_cost: cfg.copy_price,
             code: &self.x86,
             image: if crate::tune::get("PTRRUN", 1) == 1 {
                 crate::filter::pe_image(self.base).unwrap_or((0, 0))
@@ -4630,6 +4650,9 @@ const MIX_TEXT_GAIN: usize = 4;
 /// three times as fast as the adaptive one (records of a 6 MB CSV: 411 KB in 12 ms against
 /// 259 KB in 28 ms).
 const FAST_ALWAYS: usize = usize::MAX;
+
+/// [`Config::copy_price`] at level 2: 2 bits.
+const COPY_PRICE: u32 = 2 << crate::rc::PRICE_FRAC;
 
 /// The greedy parser codes literal-heavy deltas with separate literals without comparing.
 const SEPARATE_ONLY_LITERALS: usize = 64 << 10;

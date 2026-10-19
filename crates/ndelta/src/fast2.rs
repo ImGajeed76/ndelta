@@ -230,17 +230,6 @@ fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usiz
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value, extra) = source_code(&st, src);
-        #[cfg(feature = "research")]
-        if crate::tune::get("OPSTATS", 0) == 1 {
-            let cat = match code {
-                0 => "rep0", 1..=3 => "rep1-3", 4 => "diag", SRC_REPEAT_DELTA => "repdelta",
-                SRC_REPEAT_TARGET => "reptarget", SRC_OLDER..SRC_NEAR => "older", SRC_NEAR..SRC_DISTANCES => "near",
-                _ if code < SRC_DISTANCES + crate::fast::LEN_CODES => "basefwd",
-                _ if code < SRC_DISTANCES + 2 * crate::fast::LEN_CODES => "baseback",
-                _ => "target",
-            };
-            eprintln!("op {cat} {} {} {} {run}", extra, len, value);
-        }
         symbol(&mut items, SOURCES, ctx, code);
         bits(&mut items, value, extra);
         length(&mut items, LENGTHS, length_context(&st, src), len as u64 - 1);
