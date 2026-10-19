@@ -360,7 +360,7 @@ pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
 }
 
 /// Variable-length number as raw bits: 7 bits per group, then a continuation bit.
-fn put_number(items: &mut Vec<Item>, mut value: u64) {
+pub(crate) fn put_number(items: &mut Vec<Item>, mut value: u64) {
     loop {
         let more = value >= 0x80;
         items.push(Item::Bits((value & 0x7f) | (u64::from(more) << 7), 8));
@@ -1181,7 +1181,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Fitted, Error> {
     Ok(fitted)
 }
 
-fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
+pub(crate) fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
     let mut value = 0u64;
     for shift in (0..63).step_by(7) {
         let byte = r.bits(8);

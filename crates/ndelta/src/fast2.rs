@@ -67,18 +67,35 @@ const CLASSES: usize = 5;
 /// after a copy by the byte after its source (256 more).
 const CONTEXTS: [usize; GROUPS] = [6 * CLASSES, 7, 7, 512];
 const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256];
+/// Deltas with at least this many items have their symbol groups in streams of their own.
+const STREAMS_MIN_ITEMS: usize = 1 << 16;
+
 /// Contexts with fewer symbols share their group's table.
 const OWN_MIN: u32 = 24;
 
 fn class(b: u8) -> usize {
-    match b {
-        b'0'..=b'9' => 0,
-        b'a'..=b'z' | b'A'..=b'Z' => 1,
-        b',' | b';' | b'\t' | b'|' => 2,
-        b'\n' => 3,
-        _ => 4,
-    }
+    usize::from(CLASS[usize::from(b)])
 }
+
+/// [`class`] of every byte: a lookup, as branches on text bytes mispredict (a tenth of a
+/// copy-dense decode).
+const CLASS: [u8; 256] = {
+    let mut classes = [4u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let byte = b as u8;
+        classes[b] = match byte {
+            b'0'..=b'9' => 0,
+            b'a'..=b'z' | b'A'..=b'Z' => 1,
+            b',' | b';' | b'\t' | b'|' => 2,
+            b'\n' => 3,
+            _ => 4,
+        };
+        b += 1;
+    }
+    classes
+};
 
 fn run_context(st: &impl Ops, before: u8) -> usize {
     st.kind() * CLASSES + class(before)
@@ -213,6 +230,17 @@ fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usiz
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value, extra) = source_code(&st, src);
+        #[cfg(feature = "research")]
+        if crate::tune::get("OPSTATS", 0) == 1 {
+            let cat = match code {
+                0 => "rep0", 1..=3 => "rep1-3", 4 => "diag", SRC_REPEAT_DELTA => "repdelta",
+                SRC_REPEAT_TARGET => "reptarget", SRC_OLDER..SRC_NEAR => "older", SRC_NEAR..SRC_DISTANCES => "near",
+                _ if code < SRC_DISTANCES + crate::fast::LEN_CODES => "basefwd",
+                _ if code < SRC_DISTANCES + 2 * crate::fast::LEN_CODES => "baseback",
+                _ => "target",
+            };
+            eprintln!("op {cat} {} {} {} {run}", extra, len, value);
+        }
         symbol(&mut items, SOURCES, ctx, code);
         bits(&mut items, value, extra);
         length(&mut items, LENGTHS, length_context(&st, src), len as u64 - 1);
@@ -321,6 +349,17 @@ fn fit(items: &[Item], header: &mut Vec<Item>) -> Tables {
 
 /// Codes recorded operations (literal runs as `None`) in the second form of the fast layout.
 pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
+    encode_in(base, new, ops, cursor, None)
+}
+
+/// [`encode`], with the symbol groups in streams of their own or not (`None`: by size).
+fn encode_in(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    streams: Option<bool>,
+) -> Vec<u8> {
     let items = write_ops(base, new, ops, cursor);
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
@@ -331,8 +370,49 @@ pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], curs
     if crate::tune::get("FASTSTATS", 0) == 1 {
         stats(&items, &tables, &header);
     }
+    // The streams' sizes and final states cost about 12 bytes: only for deltas large enough
+    // to decode measurably faster (godot ru.po 0->4: 5-8% fewer cycles).
+    let streams = streams.unwrap_or(
+        crate::tune::get("STREAMS", usize::from(items.len() >= STREAMS_MIN_ITEMS)) == 1,
+    );
+    header.push(Item::Bits(u64::from(streams), 1));
+    let mut out = Vec::with_capacity(16 + items.len());
+    if !streams {
+        code_items(header.iter().chain(&items), &tables, &mut out);
+        return out;
+    }
+    // Sources, lengths and literals in streams of their own (each symbol's raw bits with
+    // it), in front of the main one (header, runs) that gives their sizes: the decoder's
+    // symbol chains then overlap instead of waiting on one bit position.
+    let mut parts: [Vec<Item>; GROUPS] = std::array::from_fn(|_| Vec::new());
+    let mut last = RUNS;
+    for &item in &items {
+        if let Item::Symbol { group, .. } = item {
+            last = usize::from(group);
+        }
+        parts[last].push(item);
+    }
+    let mut sizes = Vec::new();
+    for part in &parts[SOURCES..] {
+        let start = out.len();
+        code_items(part.iter(), &tables, &mut out);
+        sizes.push(out.len() - start);
+    }
+    for size in sizes {
+        crate::fast::put_number(&mut header, size as u64);
+    }
+    code_items(header.iter().chain(&parts[RUNS]), &tables, &mut out);
+    out
+}
+
+/// Codes `items` (in decoding order) as one tANS stream appended to `out`.
+fn code_items<'i>(
+    items: impl DoubleEndedIterator<Item = &'i Item>,
+    tables: &Tables,
+    out: &mut Vec<u8>,
+) {
     let mut enc = crate::fse::Encoder::new();
-    for item in items.iter().rev().chain(header.iter().rev()) {
+    for item in items.rev() {
         match *item {
             Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
@@ -345,9 +425,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], curs
             }
         }
     }
-    let mut out = Vec::with_capacity(16 + items.len());
-    enc.finish(&mut out);
-    out
+    enc.finish(out);
 }
 
 #[cfg(feature = "research")]
@@ -481,7 +559,67 @@ pub(crate) fn decode(
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let tables = read_tables(&mut r)?;
-    let mut s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
+    let s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
+    if r.bits(1) == 0 {
+        return decode_ops(base, One(r), s, (new_len, cursor), out);
+    }
+    let mut sizes = [0usize; GROUPS - 1];
+    for size in &mut sizes {
+        *size = crate::fast::read_number(&mut r)?;
+    }
+    let total = sizes
+        .iter()
+        .try_fold(0usize, |a, &b| a.checked_add(b))
+        .ok_or(Error::Corrupt)?;
+    let front = r.split_front(total)?;
+    let (sources, rest) = front.split_at(sizes[0]);
+    let (lengths, literals) = rest.split_at(sizes[1]);
+    let streams = Many([
+        r,
+        crate::fse::Reader::new(sources)?,
+        crate::fse::Reader::new(lengths)?,
+        crate::fse::Reader::new(literals)?,
+    ]);
+    decode_ops(base, streams, s, (new_len, cursor), out)
+}
+
+/// The bitstreams of a delta's symbol groups: one for all, or one each.
+trait Streams<'a> {
+    fn get(&mut self, group: usize) -> &mut crate::fse::Reader<'a>;
+    fn overrun(&self) -> bool;
+}
+
+struct One<'a>(crate::fse::Reader<'a>);
+
+impl<'a> Streams<'a> for One<'a> {
+    #[inline(always)]
+    fn get(&mut self, _: usize) -> &mut crate::fse::Reader<'a> {
+        &mut self.0
+    }
+    fn overrun(&self) -> bool {
+        self.0.overrun()
+    }
+}
+
+struct Many<'a>([crate::fse::Reader<'a>; GROUPS]);
+
+impl<'a> Streams<'a> for Many<'a> {
+    #[inline(always)]
+    fn get(&mut self, group: usize) -> &mut crate::fse::Reader<'a> {
+        &mut self.0[group]
+    }
+    fn overrun(&self) -> bool {
+        self.0.iter().any(crate::fse::Reader::overrun)
+    }
+}
+
+fn decode_ops<'a>(
+    base: &[u8],
+    mut r: impl Streams<'a>,
+    mut s: States<'_>,
+    (new_len, cursor): (usize, usize),
+    out: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
     let mut out = out;
     out.clear();
     crate::codec::reserve_output(&mut out, new_len);
@@ -492,7 +630,7 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
         let before = out.last().copied().unwrap_or(0);
-        let run = read_length(&mut r, &mut s[RUNS][run_context(&st, before)])?;
+        let run = read_length(r.get(RUNS), &mut s[RUNS][run_context(&st, before)])?;
         let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -500,8 +638,9 @@ pub(crate) fn decode(
         if run > 0 {
             let m = matched(after, base, &out);
             let mut before = before;
+            let lr = r.get(LITERALS);
             for k in 0..run {
-                let byte = s[LITERALS][literal_context(k, before, m)].symbol(&mut r);
+                let byte = s[LITERALS][literal_context(k, before, m)].symbol(lr);
                 let byte = u8::try_from(byte).map_err(|_| Error::Corrupt)?;
                 out.push(byte);
                 before = byte;
@@ -512,8 +651,9 @@ pub(crate) fn decode(
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let src = read_source(&mut r, &mut s[SOURCES][ctx], &st)?;
-        let len = read_length(&mut r, &mut s[LENGTHS][length_context(&st, src)])?.saturating_add(1);
+        let src = read_source(r.get(SOURCES), &mut s[SOURCES][ctx], &st)?;
+        let len = read_length(r.get(LENGTHS), &mut s[LENGTHS][length_context(&st, src)])?
+            .saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -574,10 +714,20 @@ mod tests {
                 ops.push((Some(Src::Target(d)), len));
             }
         }
-        let delta = encode(&base, &new, &ops, 0);
-        assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
-        for cut in [1, delta.len() / 2] {
-            assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
+        for streams in [false, true] {
+            let delta = encode_in(&base, &new, &ops, 0, Some(streams));
+            assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
+            for cut in [1, delta.len() / 2] {
+                assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
+            }
+            let mut state = 5u64;
+            for _ in 0..300 {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let mut bad = delta.clone();
+                let at = (state >> 33) as usize % bad.len();
+                bad[at] ^= 1 << (state >> 61);
+                let _ = crate::fast::decode(&base, &bad, new.len(), 0);
+            }
         }
     }
 }

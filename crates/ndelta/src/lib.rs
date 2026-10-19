@@ -202,7 +202,7 @@ pub(crate) fn decode_threads(segments: usize) -> usize {
 }
 
 /// See [`decode_threads`].
-const SEGMENTS_PER_THREAD: usize = 8;
+pub(crate) const SEGMENTS_PER_THREAD: usize = 8;
 
 pub(crate) fn threads_available() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -756,15 +756,17 @@ fn code(
             segmented.extend_from_slice(body);
         }
         let (body, layout) = windows.joined;
-        let given_up = threads.min(count) - 1;
+        // The segments would decode on one thread per `SEGMENTS_PER_THREAD` of them: below
+        // that, joining gives up no decoding thread and keeps whatever it saves.
+        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
+        let given_up = parallel - 1;
         let worth = match shared.join_share() {
             0 => 0,
-            share => body.len().saturating_sub(JOIN_FREE) * given_up / (share * threads.min(count)),
+            share => body.len().saturating_sub(JOIN_FREE) * given_up / (share * parallel),
         };
+        let margin = if given_up == 0 { 0 } else { (body.len() / JOIN_MARGIN).max(worth) };
         // Windows that copy from the ones before have only the joined stream.
-        if windows.segments.is_empty()
-            || body.len() + (body.len() / JOIN_MARGIN).max(worth) < segmented.len()
-        {
+        if windows.segments.is_empty() || body.len() + margin < segmented.len() {
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
         } else {

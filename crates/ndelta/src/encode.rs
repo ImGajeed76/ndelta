@@ -928,6 +928,9 @@ impl Config {
             2 => Self {
                 fast_slack: FAST_ALWAYS,
                 join_share: JOIN_SHARE,
+                // Searched only where the suffix array is built (text; see `Shared::new`).
+                sa_side: 1,
+                sa_steps: 8,
                 ..Self::level(3)
             },
             3 => Self {
@@ -2863,8 +2866,12 @@ impl<'a> Shared<'a> {
                 index.fill(base, &[(lo, LONG_STRIDE, count)], threads);
                 index
             });
+        // Level 2 searches text with the suffix array too: its hashed index missed most long
+        // repeats of large heavily changed text (fair3 tuning documents at level 2: 3.04 →
+        // 2.85 MB, below brotli -D; encode about 1.6 times as long).
+        let text_sa = cfg.fast_slack == FAST_ALWAYS && textual == Some(true) && crate::tune::get("L2SA", 1) == 1;
         let sa = new
-            .filter(|_| cfg.suffix_array)
+            .filter(|_| cfg.suffix_array || text_sa)
             .and_then(|new| crate::sa::SaIndex::build(base, new));
         Self {
             base,
@@ -3324,8 +3331,10 @@ impl<'a> Shared<'a> {
             if std::env::var_os("NDPREFIX").is_some() {
                 eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
             }
-            // It decodes on one thread: kept only where much smaller.
-            if joined.0.len() * 100 <= apart * PREFIX_GAIN {
+            // It decodes on one thread: kept only where much smaller, unless the windows
+            // apart would decode on one thread too.
+            let gain = if starts.len() <= crate::SEGMENTS_PER_THREAD { 100 } else { PREFIX_GAIN };
+            if joined.0.len() * 100 <= apart * gain {
                 return Windows {
                     joined,
                     segments: Vec::new(),

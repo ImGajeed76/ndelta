@@ -353,6 +353,15 @@ replaces the shared one there). Tables are described as in the approximate varia
 tables (gamma codes: entry count, then per symbol its gap plus one and, but for the last,
 its frequency; the last takes what the others leave). There are no escapes.
 
+After the tables a bit says whether the groups have *streams* of their own. If 0, all
+symbols and raw bits follow in this stream. If 1, three 8-bit varint groups give the byte
+sizes of the sources', lengths' and literals' streams, which lie in front of this stream, in
+that order; each is a tANS stream as this one (its own final state first, read backwards from
+its marker bit) holding its group's symbols in order, each followed by its raw bits (a
+source's distance bits, a length's low bits); this stream holds the runs and theirs.
+Encoders use streams from 65,536 items (they cost about 12 bytes; with them the symbol
+chains of the groups overlap: godot ru.po 0→4 decodes in 5–8% fewer cycles).
+
 Contexts: literal runs `kind * 5 + class` of the byte before the run (digit; letter; one of
 `, ; TAB |`; newline; other; 0 at the start), 30; sources as in the first form (7); lengths
 the copy's kind, but 6 for a target copy at the previous target distance (7); literals the
