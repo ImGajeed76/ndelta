@@ -163,8 +163,7 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
     let mut places = [0u16; SIZE + 8];
     let mut next = [0u32; SIZE];
     let mut pos = 0usize;
-    let mut n = 0usize;
-    for (s, f) in pairs {
+    for (n, (s, f)) in pairs.enumerate() {
         let f = usize::from(f);
         if f == 0 || pos + f > SIZE || n == SIZE {
             debug_assert!(false, "frequencies must be positive and sum to SIZE");
@@ -178,7 +177,6 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
         }
         next[n] = f as u32 | u32::from(s) << 16;
         pos += f;
-        n += 1;
     }
     debug_assert_eq!(pos, SIZE);
     let mut out = vec![0u32; SIZE];
@@ -191,6 +189,100 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
         *slot = (v >> 16) | AFTER[(v as usize) & (2 * SIZE - 1)];
     }
     out
+}
+
+/// The spreading step of [`spread`].
+const STEP: usize = (SIZE >> 1) + (SIZE >> 3) + 3;
+
+/// Places `lo..hi` whose state is below `u`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn states_below(lo: usize, hi: usize, u: usize) -> usize {
+    // Sixteen places at a time in 16-bit lanes, each lane's state advancing by its own step.
+    const LANES: usize = 16;
+    const MASK: i16 = SIZE as i16 - 1;
+    let u = u as i16;
+    let mut state: [i16; LANES] = std::array::from_fn(|i| (((lo + i) * STEP) & (SIZE - 1)) as i16);
+    let advance = ((LANES * STEP) & (SIZE - 1)) as i16;
+    let mut count = [0i16; LANES];
+    let mut c = lo;
+    while c + LANES <= hi {
+        for (n, s) in count.iter_mut().zip(&mut state) {
+            *n += i16::from(*s < u);
+            *s = (*s + advance) & MASK;
+        }
+        c += LANES;
+    }
+    let tail = (hi - c) as i16;
+    for (i, (n, s)) in count.iter_mut().zip(&state).enumerate() {
+        *n += i16::from(*s < u && (i as i16) < tail);
+    }
+    count.iter().map(|&n| n as usize).sum()
+}
+
+/// Places per bucket of an [`Index`].
+const BUCKET: usize = SIZE / BUCKETS;
+pub(crate) const BUCKETS: usize = 32;
+
+/// Where to start looking for a place's symbol: per bucket of places, the index of the
+/// symbol at its first place and that symbol's first place.
+pub(crate) type Index = [(u16, u16); BUCKETS];
+
+/// The [`Index`] of a table's frequencies: `pairs` as for [`Table::for_decoding_pairs`],
+/// then `last`.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) const fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
+    let mut index = [(0u16, 0u16); BUCKETS];
+    let mut i = 0;
+    let mut start = 0usize;
+    while i <= pairs.len() {
+        let f = if i < pairs.len() { pairs[i].1 } else { last.1 } as usize;
+        let mut b = start.div_ceil(BUCKET);
+        while b < BUCKETS && b * BUCKET < start + f {
+            index[b] = (i as u16, start as u16);
+            b += 1;
+        }
+        start += f;
+        i += 1;
+    }
+    index
+}
+
+/// The decoding entry of state `u` (as in [`decode_states`]) of the table whose symbols'
+/// frequencies are `pairs` then `last` (as for [`index`], which made `index`), without
+/// building the table: for tables that decode few symbols, building costs more (and its
+/// memory, new to the process, more again). `u` is at place `u * STEP_INVERSE`; its
+/// symbol's counter there is its frequency plus the number of the symbol's states below
+/// `u` (or, for a frequent symbol, `u` less the other symbols' states below it).
+pub(crate) fn entry_without_table(
+    pairs: &[(u16, u16)],
+    last: (u16, u16),
+    index: &Index,
+    u: usize,
+) -> u32 {
+    let u = u & (SIZE - 1);
+    let place = (u * STEP_INVERSE) & (SIZE - 1);
+    let (i, start) = index[place / BUCKET];
+    let (mut i, mut start) = (usize::from(i), usize::from(start));
+    loop {
+        let (s, f) = match pairs.get(i) {
+            Some(&pair) => pair,
+            None if i == pairs.len() => last,
+            // Frequencies that do not cover the place (never for valid tables): what a
+            // built table holds there, symbol 0 with counter 0.
+            None => return AFTER[0],
+        };
+        let f = usize::from(f);
+        if place < start + f {
+            let below = if 2 * f <= SIZE {
+                states_below(start, start + f, u)
+            } else {
+                u - states_below(0, start, u) - states_below(start + f, SIZE, u)
+            };
+            return u32::from(s) | AFTER[(f + below) & (2 * SIZE - 1)];
+        }
+        start += f;
+        i += 1;
+    }
 }
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
@@ -439,7 +531,18 @@ impl<'a> Reader<'a> {
     /// The next symbol of the table whose decoding states are `states`.
     #[inline(always)]
     pub(crate) fn symbol_in(&mut self, states: &[u32; SIZE]) -> usize {
-        let entry = states[self.state & (SIZE - 1)];
+        self.take(states[self.state & (SIZE - 1)])
+    }
+
+    /// The decoding state, which picks the entry of the next symbol.
+    #[inline(always)]
+    pub(crate) fn state(&self) -> usize {
+        self.state & (SIZE - 1)
+    }
+
+    /// The next symbol, whose decoding entry for [`Reader::state`] is `entry`.
+    #[inline(always)]
+    pub(crate) fn take(&mut self, entry: u32) -> usize {
         let bits = (entry >> 16) & 0xf;
         #[allow(clippy::cast_possible_truncation)]
         let read = self.bits(bits) as usize;
@@ -553,7 +656,7 @@ mod tests {
                 .map(|_| {
                     rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                     let r = (rng >> 33) as u32;
-                    if r % 4 == 0 { 0 } else { r % 1000 + 1 }
+                    if r.is_multiple_of(4) { 0 } else { r % 1000 + 1 }
                 })
                 .collect();
             if counts.iter().all(|&c| c == 0) {
@@ -569,6 +672,34 @@ mod tests {
                 decode_states(&freq, &spread(&freq)),
                 decode_states_from(pairs)
             );
+        }
+    }
+
+    #[test]
+    fn entries_without_tables() {
+        let mut rng = 11u64;
+        for n in [1usize, 2, 5, 40, 257, 529] {
+            let counts: Vec<u32> = (0..n)
+                .map(|i| {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let r = (rng >> 33) as u32;
+                    if i == 0 { 5000 } else if r.is_multiple_of(3) { 0 } else { r % 300 + 1 }
+                })
+                .collect();
+            let freq = normalized(&counts);
+            let pairs = || {
+                freq.iter()
+                    .enumerate()
+                    .filter(|&(_, &f)| f > 0)
+                    .map(|(s, &f)| (s as u16, f))
+            };
+            let table = decode_states_from(pairs());
+            let all: Vec<(u16, u16)> = pairs().collect();
+            let (last, front) = all.split_last().unwrap_or_else(|| panic!("pairs"));
+            let index = index(front, *last);
+            for (u, &entry) in table.iter().enumerate() {
+                assert_eq!(entry_without_table(front, *last, &index, u), entry);
+            }
         }
     }
 

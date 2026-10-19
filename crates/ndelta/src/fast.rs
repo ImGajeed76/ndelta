@@ -129,15 +129,21 @@ impl Table {
 struct Static {
     trained: &'static [(u16, u16)],
     alphabet: usize,
+    index: &'static crate::fse::Index,
     full: OnceLock<Table>,
     decoding: OnceLock<Table>,
 }
 
 impl Static {
-    const fn new(trained: &'static [(u16, u16)], alphabet: usize) -> Self {
+    const fn new(
+        trained: &'static [(u16, u16)],
+        alphabet: usize,
+        index: &'static crate::fse::Index,
+    ) -> Self {
         Self {
             trained,
             alphabet,
+            index,
             full: OnceLock::new(),
             decoding: OnceLock::new(),
         }
@@ -147,12 +153,17 @@ impl Static {
         self.full.get_or_init(|| Table::new(self.trained, self.alphabet))
     }
 
+    fn escape(&self) -> (u16, u16) {
+        escape_of(self.trained, self.alphabet)
+    }
+
+    /// The decoding entry of `state`, without building the table.
+    fn entry(&self, state: usize) -> u32 {
+        crate::fse::entry_without_table(self.trained, self.escape(), self.index, state)
+    }
+
     fn decoding(&self) -> &Table {
-        #[allow(clippy::cast_possible_truncation)]
-        let escape = (
-            self.alphabet as u16,
-            if self.trained.is_empty() { SCALE as u16 } else { ESC_FREQ },
-        );
+        let escape = self.escape();
         self.decoding.get_or_init(|| Table {
             fse: crate::fse::Table::for_decoding_pairs(
                 self.trained.iter().copied().chain(std::iter::once(escape)),
@@ -161,6 +172,50 @@ impl Static {
         })
     }
 }
+
+/// The escape of a trained table over `alphabet` symbols, with its frequency.
+#[allow(clippy::cast_possible_truncation)]
+const fn escape_of(trained: &[(u16, u16)], alphabet: usize) -> (u16, u16) {
+    (
+        alphabet as u16,
+        if trained.is_empty() { SCALE as u16 } else { ESC_FREQ },
+    )
+}
+
+/// A group's trained tables, one per context.
+type Trained = &'static [&'static [(u16, u16)]];
+
+/// Trained tables per set: runs, sources, lengths, literals.
+const SET_TABLES: usize = CONTEXTS[0] + CONTEXTS[1] + CONTEXTS[2] + CONTEXTS[3];
+
+/// The [`crate::fse::Index`] of every trained table, in [`SET_TABLES`] order: computed when
+/// compiling (26 KB), so that decoding a few symbols of a table costs no setup.
+static INDEXES: [[crate::fse::Index; SET_TABLES]; SETS.len()] = {
+    let mut out = [[[(0u16, 0u16); crate::fse::BUCKETS]; SET_TABLES]; SETS.len()];
+    let mut s = 0;
+    while s < SETS.len() {
+        let groups: [(Trained, usize); GROUPS] = [
+            (SETS[s].runs, LEN_CODES),
+            (SETS[s].sources, SRC_CODES),
+            (SETS[s].lengths, LEN_CODES),
+            (SETS[s].literals, 256),
+        ];
+        let mut k = 0;
+        let mut g = 0;
+        while g < GROUPS {
+            let mut c = 0;
+            while c < groups[g].0.len() {
+                let trained = groups[g].0[c];
+                out[s][k] = crate::fse::index(trained, escape_of(trained, groups[g].1));
+                k += 1;
+                c += 1;
+            }
+            g += 1;
+        }
+        s += 1;
+    }
+    out
+};
 
 struct Tables {
     literal_context: &'static [u8; LIT_CONTEXT_VALUES],
@@ -187,12 +242,23 @@ impl Tables {
 fn set_tables(set: usize) -> &'static Tables {
     static TABLES: [OnceLock<Tables>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
     let trained = &SETS[set];
+    let index = &INDEXES[set];
+    let (runs, rest) = index.split_at(CONTEXTS[RUNS_GROUP]);
+    let (sources, rest) = rest.split_at(CONTEXTS[SOURCES_GROUP]);
+    let (lengths, literals) = rest.split_at(CONTEXTS[LENGTHS_GROUP]);
+    let group = |trained: Trained, index: &'static [crate::fse::Index], alphabet| {
+        trained
+            .iter()
+            .zip(index)
+            .map(|(t, i)| Static::new(t, alphabet, i))
+            .collect()
+    };
     TABLES[set].get_or_init(|| Tables {
         literal_context: &trained.literal_context,
-        runs: trained.runs.iter().map(|t| Static::new(t, LEN_CODES)).collect(),
-        sources: trained.sources.iter().map(|t| Static::new(t, SRC_CODES)).collect(),
-        lengths: trained.lengths.iter().map(|t| Static::new(t, LEN_CODES)).collect(),
-        literals: trained.literals.iter().map(|t| Static::new(t, 256)).collect(),
+        runs: group(trained.runs, runs, LEN_CODES),
+        sources: group(trained.sources, sources, SRC_CODES),
+        lengths: group(trained.lengths, lengths, LEN_CODES),
+        literals: group(trained.literals, literals, 256),
     })
 }
 
@@ -357,14 +423,6 @@ impl Fitted {
             .as_ref()
             .or_else(|| self.per_context[group].get(ctx).and_then(Option::as_ref))
             .unwrap_or_else(|| static_table(t, group, ctx).full())
-    }
-
-    /// [`Fitted::table`] for decoding.
-    fn decoding_table<'t>(&'t self, t: &'t Tables, group: usize, ctx: usize) -> &'t Table {
-        self.single[group]
-            .as_ref()
-            .or_else(|| self.per_context[group].get(ctx).and_then(Option::as_ref))
-            .unwrap_or_else(|| static_table(t, group, ctx).decoding())
     }
 }
 
@@ -1103,17 +1161,66 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
     })
 }
 
-/// A table's decoding states and its escape symbol.
-type Decoding<'t> = (&'t [u32; crate::fse::SIZE], usize);
+/// Symbols a static table decodes from its frequencies before it is built. Building costs
+/// about 1 µs (as much as 25 symbols without it) and its 4 KB, new to the process, a page
+/// fault (about 2 µs); a small delta used 40–50 such tables, many for a few symbols. Source
+/// and document tuning pairs (fair3, 260): 64–256 alike, 32 and 512 slower.
+const BUILD_AFTER: u32 = 128;
 
-fn decoding(table: &Table) -> Result<Decoding<'_>, Error> {
-    Ok((table.fse.states().ok_or(Error::Corrupt)?, table.escape))
+/// A context's decoding: its table, or, until it has decoded [`BUILD_AFTER`] symbols, a
+/// static table's frequencies.
+#[derive(Clone, Copy)]
+struct Slot<'t> {
+    states: Option<&'t [u32; crate::fse::SIZE]>,
+    lazy: Option<&'t Static>,
+    uses: u32,
 }
 
-/// A symbol, or the raw value that follows its escape.
+impl<'t> Slot<'t> {
+    fn new(fitted: &'t Fitted, t: &'t Tables, group: usize, ctx: usize) -> Result<Self, Error> {
+        if let Some(table) = fitted.single[group]
+            .as_ref()
+            .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
+        {
+            let states = table.fse.states().ok_or(Error::Corrupt)?;
+            return Ok(Self { states: Some(states), lazy: None, uses: 0 });
+        }
+        let lazy = static_table(t, group, ctx);
+        // Built by an earlier delta of this process.
+        let states = lazy.decoding.get().and_then(|t| t.fse.states());
+        Ok(Self { states, lazy: Some(lazy), uses: 0 })
+    }
+
+    /// The next symbol.
+    #[inline(always)]
+    fn symbol(&mut self, r: &mut crate::fse::Reader<'_>) -> usize {
+        let entry = match self.states {
+            Some(states) => states[r.state()],
+            None => self.entry(r.state()),
+        };
+        r.take(entry)
+    }
+
+    #[inline(never)]
+    fn entry(&mut self, state: usize) -> u32 {
+        let Some(lazy) = self.lazy else {
+            return 0;
+        };
+        self.uses += 1;
+        if self.uses >= BUILD_AFTER
+            && let Some(states) = lazy.decoding().fse.states()
+        {
+            self.states = Some(states);
+            return states[state];
+        }
+        lazy.entry(state)
+    }
+}
+
+/// A symbol, or the raw value that follows its escape `escape`.
 #[inline(always)]
-fn escaped(r: &mut crate::fse::Reader<'_>, (states, escape): Decoding<'_>, bits: u32) -> usize {
-    let s = r.symbol_in(states);
+fn escaped(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>, escape: usize, bits: u32) -> usize {
+    let s = slot.symbol(r);
     if s == escape {
         #[allow(clippy::cast_possible_truncation)]
         let raw = r.bits(bits) as usize;
@@ -1125,8 +1232,8 @@ fn escaped(r: &mut crate::fse::Reader<'_>, (states, escape): Decoding<'_>, bits:
 
 /// A length-like value: its code, then the code's raw bits.
 #[inline(always)]
-fn read_length(r: &mut crate::fse::Reader<'_>, table: Decoding<'_>) -> Result<u64, Error> {
-    let code = escaped(r, table, LEN_ESC_BITS);
+fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>) -> Result<u64, Error> {
+    let code = escaped(r, slot, LEN_CODES, LEN_ESC_BITS);
     if code >= LEN_CODES {
         return Err(Error::Corrupt);
     }
@@ -1137,10 +1244,10 @@ fn read_length(r: &mut crate::fse::Reader<'_>, table: Decoding<'_>) -> Result<u6
 #[inline(always)]
 fn read_source(
     r: &mut crate::fse::Reader<'_>,
-    table: Decoding<'_>,
+    slot: &mut Slot<'_>,
     st: &State,
 ) -> Result<Src, Error> {
-    let code = escaped(r, table, SRC_ESC_BITS);
+    let code = escaped(r, slot, SRC_CODES, SRC_ESC_BITS);
     Ok(match code {
         0..REPS => Src::Rep(code),
         4 => {
@@ -1185,25 +1292,10 @@ fn try_array<T: Copy, const N: usize>(
 }
 
 
-/// The literal contexts of a delta: per byte pair, its context; per context, the decoding
-/// states once looked up.
-struct Literals<'t, 'f> {
+/// The literal contexts of a delta: per byte pair, its context; per context, its decoding.
+struct Literals<'t> {
     context: &'static [u8; LIT_CONTEXT_VALUES],
-    states: [Option<&'t [u32; crate::fse::SIZE]>; CONTEXTS[LITERALS_GROUP]],
-    table: &'f dyn Fn(usize) -> Result<&'t [u32; crate::fse::SIZE], Error>,
-}
-
-impl<'t> Literals<'t, '_> {
-    #[inline]
-    fn states(&mut self, pair: usize) -> Result<&'t [u32; crate::fse::SIZE], Error> {
-        let ctx = usize::from(self.context[pair]);
-        if let Some(states) = self.states[ctx] {
-            return Ok(states);
-        }
-        let states = (self.table)(ctx)?;
-        self.states[ctx] = Some(states);
-        Ok(states)
-    }
+    slots: [Slot<'t>; CONTEXTS[LITERALS_GROUP]],
 }
 
 /// Decodes literals into `out`, each in the context of the two bytes before it, the first
@@ -1212,14 +1304,14 @@ impl<'t> Literals<'t, '_> {
 #[inline(never)]
 fn decode_literals(
     r: &mut crate::fse::Reader<'_>,
-    literals: &mut Literals<'_, '_>,
+    literals: &mut Literals<'_>,
     out: &mut [u8],
     mut before: u8,
     mut earlier: u8,
-) -> Result<(), Error> {
+) {
     for slot in out {
-        let states = literals.states(usize::from(earlier_class(earlier) << 8 | u16::from(before)))?;
-        let symbol = r.symbol_in(states);
+        let ctx = usize::from(literals.context[usize::from(earlier_class(earlier) << 8 | u16::from(before))]);
+        let symbol = literals.slots[ctx].symbol(r);
         #[allow(clippy::cast_possible_truncation)]
         let byte = if symbol < 256 {
             symbol as u8
@@ -1230,7 +1322,6 @@ fn decode_literals(
         earlier = before;
         before = byte;
     }
-    Ok(())
 }
 
 /// Decodes a delta written by [`encode`].
@@ -1259,17 +1350,15 @@ pub(crate) fn decode(
         .map(|a| std::mem::take(&mut a.tables))
         .unwrap_or_default();
     let field_states = field_states(&field_tables);
-    let group = |g: usize, ctx: usize| decoding(fitted.decoding_table(t, g, ctx));
-    let runs: [Decoding<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
-    let sources: [Decoding<'_>; CONTEXTS[SOURCES_GROUP]] =
+    let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx);
+    let mut runs: [Slot<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
+    let mut sources: [Slot<'_>; CONTEXTS[SOURCES_GROUP]] =
         try_array(|ctx| group(SOURCES_GROUP, ctx))?;
-    let lengths: [Decoding<'_>; CONTEXTS[LENGTHS_GROUP]] =
+    let mut lengths: [Slot<'_>; CONTEXTS[LENGTHS_GROUP]] =
         try_array(|ctx| group(LENGTHS_GROUP, ctx))?;
-    // Literal contexts' tables are looked up (and static ones built) when first needed.
     let mut literals = Literals {
         context: t.literal_context,
-        states: [None; CONTEXTS[LITERALS_GROUP]],
-        table: &|ctx| group(LITERALS_GROUP, ctx).map(|d| d.0),
+        slots: try_array(|ctx| group(LITERALS_GROUP, ctx))?,
     };
     let mut out = Vec::with_capacity(
         new_len.min(
@@ -1284,7 +1373,7 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
         let run =
-            usize::try_from(read_length(&mut r, runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
+            usize::try_from(read_length(&mut r, &mut runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
@@ -1296,7 +1385,7 @@ pub(crate) fn decode(
                 let before = if at == 0 { 0 } else { out[at - 1] };
                 let earlier = if at < 2 { 0 } else { out[at - 2] };
                 out.resize(at + run, 0);
-                decode_literals(&mut r, &mut literals, &mut out[at..], before, earlier)?;
+                decode_literals(&mut r, &mut literals, &mut out[at..], before, earlier);
             }
             st.push_literals(run);
         }
@@ -1304,8 +1393,8 @@ pub(crate) fn decode(
             break;
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let src = read_source(&mut r, sources[ctx], &st)?;
-        let len = read_length(&mut r, lengths[kind_of(src)])?.saturating_add(1);
+        let src = read_source(&mut r, &mut sources[ctx], &st)?;
+        let len = read_length(&mut r, &mut lengths[kind_of(src)])?.saturating_add(1);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -1678,6 +1767,23 @@ mod tests {
         for set in &SETS {
             for t in set.runs.iter().chain(set.sources).chain(set.lengths).chain(set.literals) {
                 assert!(t.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn static_entries_without_tables() {
+        for (k, set) in SETS.iter().enumerate() {
+            assert_eq!(set.runs.len(), CONTEXTS[RUNS_GROUP]);
+            assert_eq!(set.sources.len(), CONTEXTS[SOURCES_GROUP]);
+            assert_eq!(set.lengths.len(), CONTEXTS[LENGTHS_GROUP]);
+            assert_eq!(set.literals.len(), CONTEXTS[LITERALS_GROUP]);
+            let t = set_tables(k);
+            for s in t.runs.iter().chain(&t.sources).chain(&t.lengths).chain(&t.literals) {
+                let states = s.decoding().fse.states().unwrap_or(&NO_STATES);
+                for (u, &entry) in states.iter().enumerate() {
+                    assert_eq!(s.entry(u), entry);
+                }
             }
         }
     }
