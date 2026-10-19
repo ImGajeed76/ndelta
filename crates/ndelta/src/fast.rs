@@ -148,8 +148,15 @@ impl Static {
     }
 
     fn decoding(&self) -> &Table {
+        #[allow(clippy::cast_possible_truncation)]
+        let escape = (
+            self.alphabet as u16,
+            if self.trained.is_empty() { SCALE as u16 } else { ESC_FREQ },
+        );
         self.decoding.get_or_init(|| Table {
-            fse: crate::fse::Table::for_decoding(&trained_freq(self.trained, self.alphabet)),
+            fse: crate::fse::Table::for_decoding_pairs(
+                self.trained.iter().copied().chain(std::iter::once(escape)),
+            ),
             escape: self.alphabet,
         })
     }
@@ -1663,6 +1670,15 @@ mod tests {
             assert!(code < LEN_CODES);
             assert_eq!(extra, extra_bits(code));
             assert_eq!(len_value(code, v & ((1u64 << extra) - 1)), v, "value {v}");
+        }
+    }
+
+    #[test]
+    fn trained_tables_are_in_symbol_order() {
+        for set in &SETS {
+            for t in set.runs.iter().chain(set.sources).chain(set.lengths).chain(set.literals) {
+                assert!(t.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 > 0));
+            }
         }
     }
 

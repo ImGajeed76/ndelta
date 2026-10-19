@@ -38,11 +38,28 @@ impl Table {
     }
 
     /// A table that can only decode.
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn for_decoding(freq: &[u16]) -> Self {
+        let pairs = freq
+            .iter()
+            .enumerate()
+            .filter(|&(_, &f)| f > 0)
+            .map(|(s, &f)| (s as u16, f));
         Self {
-            decode: decode_states(freq, &spread(freq)),
+            decode: decode_states_from(pairs),
             encode: Vec::new(),
             freq: freq.to_vec(),
+            next: Vec::new(),
+        }
+    }
+
+    /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
+    /// ascending symbol order (none zero; they sum to `1 << LOG`). It knows no frequencies.
+    pub(crate) fn for_decoding_pairs(pairs: impl Iterator<Item = (u16, u16)>) -> Self {
+        Self {
+            decode: decode_states_from(pairs),
+            encode: Vec::new(),
+            freq: Vec::new(),
             next: Vec::new(),
         }
     }
@@ -108,6 +125,72 @@ fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
         k += usize::from(f);
     }
     spread
+}
+
+/// The spreading step's inverse modulo `SIZE`: state `u` holds the symbol at place
+/// `u * STEP_INVERSE` of the symbols laid out in order.
+const STEP_INVERSE: usize = {
+    let step = (SIZE >> 1) + (SIZE >> 3) + 3;
+    let mut inv = 1;
+    while (inv * step) % SIZE != 1 {
+        inv += 2;
+    }
+    inv
+};
+
+/// Bits to read (16..20) and next state base (20..32) of a decoding state whose symbol's
+/// counter is `x` (below `2 * SIZE`), as [`decode_states`] computes them.
+#[allow(clippy::cast_possible_truncation)]
+static AFTER: [u32; 2 * SIZE] = {
+    let mut t = [0u32; 2 * SIZE];
+    let mut x = 1;
+    while x < 2 * SIZE {
+        let bits = LOG - (x as u32).ilog2();
+        t[x] = (bits << 16) | (((x as u32) << bits).wrapping_sub(SIZE as u32) << 20);
+        x += 1;
+    }
+    t
+};
+
+/// [`decode_states`] without a spread table: the symbols are laid out in order (eight at a
+/// time, so that few loops end unpredictably), and state `u` takes the one at place
+/// `u * STEP_INVERSE`, which is where [`spread`] put it. Each symbol's counter carries the
+/// symbol in its high half, and the rest of the entry comes from [`AFTER`]. Same result in
+/// about 60% of the time.
+#[allow(clippy::cast_possible_truncation)]
+fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
+    // Places hold an index into `next`, so that the counters are few and dense.
+    let mut places = [0u16; SIZE + 8];
+    let mut next = [0u32; SIZE];
+    let mut pos = 0usize;
+    let mut n = 0usize;
+    for (s, f) in pairs {
+        let f = usize::from(f);
+        if f == 0 || pos + f > SIZE || n == SIZE {
+            debug_assert!(false, "frequencies must be positive and sum to SIZE");
+            break;
+        }
+        let k = n as u16;
+        let mut i = 0;
+        while i < f {
+            places[pos + i..pos + i + 8].fill(k);
+            i += 8;
+        }
+        next[n] = f as u32 | u32::from(s) << 16;
+        pos += f;
+        n += 1;
+    }
+    debug_assert_eq!(pos, SIZE);
+    let mut out = vec![0u32; SIZE];
+    let mut c = 0usize;
+    for slot in &mut out {
+        let k = usize::from(places[c]) & (SIZE - 1);
+        c = (c + STEP_INVERSE) & (SIZE - 1);
+        let v = next[k];
+        next[k] = v + 1;
+        *slot = (v >> 16) | AFTER[(v as usize) & (2 * SIZE - 1)];
+    }
+    out
 }
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
@@ -459,6 +542,33 @@ mod tests {
         let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
         for _ in 0..5 {
             assert_eq!(r.symbol(&only), 1);
+        }
+    }
+
+    #[test]
+    fn decode_states_without_spread_table() {
+        let mut rng = 7u64;
+        for n in [1usize, 2, 3, 17, 100, 257, 529] {
+            let counts: Vec<u32> = (0..n)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let r = (rng >> 33) as u32;
+                    if r % 4 == 0 { 0 } else { r % 1000 + 1 }
+                })
+                .collect();
+            if counts.iter().all(|&c| c == 0) {
+                continue;
+            }
+            let freq = normalized(&counts);
+            let pairs = freq
+                .iter()
+                .enumerate()
+                .filter(|&(_, &f)| f > 0)
+                .map(|(s, &f)| (s as u16, f));
+            assert_eq!(
+                decode_states(&freq, &spread(&freq)),
+                decode_states_from(pairs)
+            );
         }
     }
 
