@@ -1071,12 +1071,11 @@ impl Model {
                 self.len_price(st, copy, len),
             ),
         };
-        [self.copy_price(st, copy, len) - dist - length, dist, length]
-    }
-
-    #[cfg(feature = "research")]
-    pub(crate) fn copy_price(&self, st: &State, copy: Src, len: usize) -> u32 {
-        self.src_price(st, copy, 0) + self.len_price(st, copy, len)
+        // The source may be coded more cheaply than as a plain distance (a repeated delta, a
+        // near target distance): the distance part is at most what the source costs.
+        let (source, length) = (self.src_price(st, copy, 0), length.min(self.len_price(st, copy, len)));
+        let dist = dist.min(source);
+        [source - dist, dist, length]
     }
 
     /// Price of a target distance that is neither the last one nor an older one.
