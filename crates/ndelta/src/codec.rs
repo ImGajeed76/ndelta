@@ -806,8 +806,12 @@ impl Model {
         min: usize,
     ) -> [Option<usize>; 2] {
         // Binary data repeats few edits: its copies' flags cost more than they saved (an
-        // executable's delta 473 bytes larger, decoded 6% slower).
-        let Some(removed) = st.removed_for(offset).filter(|_| self.predicting && !self.p.binary)
+        // executable's delta 473 bytes larger, decoded 6% slower), and the searches took a fifth
+        // of a font's decode. Text is what has near target distances (`InlineModels::
+        // exact_targets` off); binary contexts alone missed binaries that changed little.
+        let Some(removed) = st
+            .removed_for(offset)
+            .filter(|_| self.predicting && !self.p.binary && self.p.near)
         else {
             return [None; 2];
         };

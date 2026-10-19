@@ -123,7 +123,8 @@ A target copy at the previous target distance may be 1 or 2 bytes
 long; its length minus one has its own number coder (other target copies: length minus 3).
 
 **Predicted lengths.** In the inline layout and the separated layout's ops stream, except
-where the copy flags are in binary contexts or base copies are approximate, a base-sourced
+where the copy flags are in binary contexts, base copies are approximate or target distances
+are exact only (bit 3 of the inline models; the separated layout's modes other than raw), a base-sourced
 copy from `o` codes, after its source and before its length, whether its length is a
 predicted one. The removed text `r` is what `removed` would become for this copy (`(last_end,
 o − last_end)` if `last_end < o ≤ last_end + 64`, else `removed` as it is; none if its length
