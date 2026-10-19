@@ -249,14 +249,10 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
             }
             _ => {
                 let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
-                let from = out.len().checked_sub(dist).filter(|_| dist > 0).ok_or(Error::Corrupt)?;
-                if dist >= len {
-                    out.extend_from_within(from..from + len);
-                } else {
-                    for k in 0..len {
-                        out.push(out[from + k]);
-                    }
+                if dist == 0 || dist > out.len() {
+                    return Err(Error::Corrupt);
                 }
+                crate::codec::copy_back(&mut out, dist, len);
             }
         }
     }
