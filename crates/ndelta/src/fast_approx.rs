@@ -395,7 +395,7 @@ impl Model {
     }
 
     /// [`Model::learn`] with the base word `v` at `q` known.
-    #[inline]
+    #[inline(always)]
     fn learn_word(&mut self, base: &[u8], q: usize, v: u32, d: u32, shift: u32) {
         if self.arm {
             self.predicted.set((usize::MAX, 0, None));
@@ -965,6 +965,7 @@ impl Model {
     }
 
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    #[inline(always)]
     fn decode_field(
         &mut self,
         base: &[u8],
