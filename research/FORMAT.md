@@ -51,6 +51,9 @@ state:
   taken out of them first.
 - `delta`: the last `Base(d)` copy's signed offset from the cursor it was coded against
   (0 before the first); `reps[0] + delta` is the *repeat delta* position.
+- `removed`: a range of the base (start, length; length 0 before the first): what the last
+  edit removed. A base-sourced copy (any but `Target`) from `o` with `last_end < o ≤
+  last_end + 64` sets it to `(last_end, o − last_end)` before the copy's own effects.
 
 Copy sources:
 
@@ -111,6 +114,23 @@ Near codes are on in the inline layout and the separated layout's mode `0`, and 
 inline modes unless model flag bit 3 is set; off in the other separated modes.
 A target copy at the previous target distance may be 1 or 2 bytes
 long; its length minus one has its own number coder (other target copies: length minus 3).
+
+**Predicted lengths.** In the inline layout and the separated layout's ops stream, except
+where the copy flags are in binary contexts or base copies are approximate, a base-sourced
+copy from `o` codes, after its source and before its length, whether its length is a
+predicted one. The removed text `r` is what `removed` would become for this copy (`(last_end,
+o − last_end)` if `last_end < o ≤ last_end + 64`, else `removed` as it is; none if its length
+is 0). With `m` the copy's least length (1 for repeats, 4 for other base copies), the
+prediction for context `c` searches the base from `f = o + max(m − c, 0)` for the bytes
+`base[r.start − c .. r.end]` within `f .. min(f + 65536, base length)`; found at `f + j`,
+the prediction is `f + j + c − o`: the copy ends where the removed text (with `c` bytes
+before it) occurs next. The first prediction (`c = 0`) exists only if `r` is at least 2
+bytes long, the second (`c = 4`, only if `r.start ≥ 4`) only where it differs from the first.
+Each existing prediction in turn codes a flag (per prediction and copy class: cursor, other
+repeat, other base copy; starting at probability 3800/4096 of not the predicted length,
+update count 2); a set flag gives the length, and nothing more is coded for it. A stream's
+searches stop for good once they have covered 16 MiB of base bytes (counting each search as
+far as the end of the match, or its whole window if none).
 
 ## Separated layout
 

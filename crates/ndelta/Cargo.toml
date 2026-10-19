@@ -13,7 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 divsufsort = "2"
-memchr = { version = "2", optional = true }
+memchr = "2"
 miniz_oxide = { version = "0.9", optional = true }
 # Pinned: its corrections are part of the container layer's format.
 preflate-rs = { version = "=0.7.6", optional = true }
@@ -27,7 +27,7 @@ libc = "0.2"
 [features]
 default = ["containers", "xz"]
 # Deltas of the contents of gzip members and zip entries (`container.rs`).
-containers = ["dep:memchr", "dep:miniz_oxide", "dep:preflate-rs"]
+containers = ["dep:miniz_oxide", "dep:preflate-rs"]
 # xz streams in the container layer (version 2), rebuilt with liblzma.
 xz = ["containers", "dep:liblzma"]
 research = []

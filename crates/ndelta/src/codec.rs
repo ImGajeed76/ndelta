@@ -27,6 +27,8 @@ pub(crate) const NEAR_TARGET: usize = 16;
 pub(crate) const NEAR_MIN_DIST: usize = 1024;
 /// Probability (of 4096) that a fresh target distance is not near a recent one, to start with.
 const NEAR_PRIOR: u16 = 3900;
+/// Probability (of 4096) that a base copy's length is not the predicted one, to start with.
+const PREDICT_PRIOR: u16 = 3800;
 /// `Src::Rep(DIAGONAL)` continues the base where the cursor would be had the literals since
 /// the last copy replaced base bytes one for one: the cheap way back after a substitution.
 pub(crate) const DIAGONAL: usize = REPS;
@@ -97,6 +99,17 @@ const fn flag_class(before: u8) -> usize {
     }
 }
 
+/// Skips of at most this many base bytes count as removed text (`State::removed`).
+const REMOVED_MAX: usize = 64;
+/// Bytes before the removed text that the second length prediction looks for too.
+const PREDICT_CONTEXT: usize = 4;
+/// Each length prediction searches at most this far into the base (the copies between the
+/// places of an edit in text are shorter),
+const PREDICT_WINDOW: usize = 64 << 10;
+/// and a stream's predictions at most this many base bytes in all, so that a hostile delta
+/// cannot make the decoder search without end.
+const PREDICT_BUDGET: usize = 16 << 20;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
     context: u8,
@@ -112,6 +125,9 @@ pub(crate) struct State {
     kind: u8,
     /// The position in the stream modulo 4 (ARM64 instructions).
     phase: u8,
+    /// The base bytes the last base copy skipped after the one before it (start, length; 0:
+    /// none): what an edit removed, which the same edit elsewhere removes again.
+    removed: (usize, usize),
 }
 
 impl State {
@@ -134,6 +150,7 @@ impl State {
             run: 0,
             kind: 0,
             phase: 0,
+            removed: (0, 0),
         }
     }
 
@@ -219,6 +236,17 @@ impl State {
     }
 
     /// Base offset a copy reads from.
+    /// What a base copy from `offset` removed (see `State::removed`): the bytes it skips after
+    /// the last base copy, if at most `REMOVED_MAX`, else what the last such copy removed.
+    fn removed_for(&self, offset: usize) -> Option<(usize, usize)> {
+        let skip = offset.wrapping_sub(self.last_end);
+        if offset > self.last_end && skip <= REMOVED_MAX {
+            Some((self.last_end, skip))
+        } else {
+            (self.removed.1 > 0).then_some(self.removed)
+        }
+    }
+
     pub(crate) fn base_offset(&self, copy: Src) -> Option<usize> {
         match copy {
             Src::Rep(DIAGONAL) => self.diagonal(),
@@ -304,6 +332,9 @@ impl State {
     #[inline(always)]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
+        if let Some(removed) = self.base_offset(copy).and_then(|o| self.removed_for(o)) {
+            self.removed = removed;
+        }
         self.phase = self.phase.wrapping_add(len as u8) & 3;
         self.kind = match copy {
             Src::Rep(0) => 1,
@@ -413,6 +444,9 @@ struct OpProbs {
     target_dist: NumCoder,
     len: [NumCoder; 4],
     lit_run: [NumCoder; CLASSES],
+    /// Whether a base copy's length is the predicted one ([`Model::predicted_len`]): per
+    /// prediction (without and with context), for repeat 0, other repeats, other base copies.
+    len_predicted: [[Prob; 3]; 2],
 }
 
 impl OpProbs {
@@ -442,6 +476,7 @@ impl OpProbs {
             target_dist: NumCoder::new(),
             len: std::array::from_fn(|_| NumCoder::new()),
             lit_run: std::array::from_fn(|_| NumCoder::new()),
+            len_predicted: [[0; 3]; 2],
         }
     }
 
@@ -531,6 +566,7 @@ impl OpProbs {
             });
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
+            probs.len_predicted = [[crate::rc::make_prob(PREDICT_PRIOR, PRIOR_COUNT); 3]; 2];
             probs
         })
     }
@@ -548,6 +584,11 @@ pub(crate) struct Model {
     target_dist_prices: NumPrices,
     epoch: u32,
     copies: u32,
+    /// Base bytes searched for predicted lengths so far (at most `PREDICT_BUDGET`).
+    searched: usize,
+    /// Whether base copies have predicted lengths: not where they are approximate (machine
+    /// code, whose many copies repeat few edits).
+    predicting: bool,
 }
 
 impl Model {
@@ -564,6 +605,8 @@ impl Model {
             target_dist_prices: NumPrices::new(),
             epoch: 0,
             copies: 0,
+            searched: 0,
+            predicting: true,
         }
     }
 
@@ -575,6 +618,11 @@ impl Model {
         if models.mixed {
             self.lit.mix_binary(models.order2);
         }
+    }
+
+    /// Whether base copies have predicted lengths (see `Model::predicting`).
+    pub(crate) fn predict_lengths(&mut self, on: bool) {
+        self.predicting = on;
     }
 
     /// Codes target distances only as they are ([`InlineModels::exact_targets`]).
@@ -679,13 +727,101 @@ impl Model {
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
-        copy: Src,
-        len: usize,
+        (copy, len): (Src, usize),
         ctx: u16,
+        base: &[u8],
     ) {
         crate::rc::cost_cat(0);
         enc.bit(self.p.copy_flag(st, ctx), true);
-        self.encode_copy_body(enc, st, copy, len);
+        self.encode_copy_body(enc, st, (copy, len), base);
+    }
+
+    /// The length a base copy from `offset` would have if it ended where the text `st`
+    /// remembers as removed (with `context` bytes before it) occurs next in the base, if at
+    /// least `min`: an edit made again further on, as a rename or a replacement all over a
+    /// file is. Both sides search alike, within `PREDICT_WINDOW` and `PREDICT_BUDGET`.
+    fn predicted_len(
+        &mut self,
+        base: &[u8],
+        (start, len): (usize, usize),
+        offset: usize,
+        context: usize,
+        min: usize,
+    ) -> Option<usize> {
+        let key = base.get(start.checked_sub(context)?..start + len)?;
+        let from = offset.checked_add(min.saturating_sub(context))?;
+        let to = base.len().min(from.saturating_add(PREDICT_WINDOW));
+        if from >= to || self.searched >= PREDICT_BUDGET {
+            return None;
+        }
+        let found = memchr::memmem::find(&base[from..to], key);
+        self.searched += found.map_or(to - from, |j| j + key.len());
+        found.map(|j| from - offset + j + context)
+    }
+
+    /// The length predictions for a copy from `offset` with at least `min` bytes: without and
+    /// with context, the second only where it differs.
+    fn predictions(
+        &mut self,
+        base: &[u8],
+        st: &State,
+        offset: usize,
+        min: usize,
+    ) -> [Option<usize>; 2] {
+        // Binary data repeats few edits: its copies' flags cost more than they saved (an
+        // executable's delta 473 bytes larger, decoded 6% slower).
+        let Some(removed) = st.removed_for(offset).filter(|_| self.predicting && !self.p.binary)
+        else {
+            return [None; 2];
+        };
+        // A single removed byte occurs again anywhere; with the bytes before it, it is an edit.
+        let first = (removed.1 > 1)
+            .then(|| self.predicted_len(base, removed, offset, 0, min))
+            .flatten();
+        let second = self
+            .predicted_len(base, removed, offset, PREDICT_CONTEXT, min)
+            .filter(|&p| Some(p) != first);
+        [first, second]
+    }
+
+    /// Codes whether `len` is one of the predicted lengths of a copy from `offset` (class
+    /// `class` of `OpProbs::len_predicted`); true if it is, and nothing else is to be coded.
+    fn encode_predicted(
+        &mut self,
+        enc: &mut Encoder,
+        (st, base): (&State, &[u8]),
+        (offset, len): (usize, usize),
+        (class, min): (usize, usize),
+    ) -> bool {
+        let [first, second] = self.predictions(base, st, offset, min);
+        if let Some(p) = first {
+            enc.bit(&mut self.p.len_predicted[0][class], p == len);
+            if p == len {
+                return true;
+            }
+        }
+        if let Some(p) = second {
+            enc.bit(&mut self.p.len_predicted[1][class], p == len);
+            return p == len;
+        }
+        false
+    }
+
+    /// Decodes a predicted length (see [`Model::encode_predicted`]), if the copy has one.
+    fn decode_predicted(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        (st, base): (&State, &[u8]),
+        offset: usize,
+        (class, min): (usize, usize),
+    ) -> Option<usize> {
+        let [first, second] = self.predictions(base, st, offset, min);
+        if let Some(p) = first
+            && dec.bit(&mut self.p.len_predicted[0][class])
+        {
+            return Some(p);
+        }
+        second.filter(|_| dec.bit(&mut self.p.len_predicted[1][class]))
     }
 
     /// Codes the number of literals before the next copy, in the separated-literal layout.
@@ -709,8 +845,8 @@ impl Model {
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
-        copy: Src,
-        len: usize,
+        (copy, len): (Src, usize),
+        base: &[u8],
     ) {
         let s = st.ctx();
         let last = st.last();
@@ -719,7 +855,9 @@ impl Model {
             Src::Rep(0) => {
                 enc.bit(&mut self.p.is_rep0[s], true);
                 crate::rc::cost_cat(3);
-                self.p.len[0].encode(enc, len as u64 - 1);
+                if !self.encode_predicted(enc, (st, base), (st.reps[0], len), (0, 1)) {
+                    self.p.len[0].encode(enc, len as u64 - 1);
+                }
             }
             Src::Rep(i) => {
                 enc.bit(&mut self.p.is_rep0[s], false);
@@ -727,7 +865,10 @@ impl Model {
                 crate::rc::cost_cat(2);
                 self.p.rep_index[last].encode(enc, i - 1);
                 crate::rc::cost_cat(3);
-                self.p.len[1].encode(enc, len as u64 - 1);
+                let offset = st.base_offset(copy).unwrap_or(0);
+                if !self.encode_predicted(enc, (st, base), (offset, len), (1, 1)) {
+                    self.p.len[1].encode(enc, len as u64 - 1);
+                }
             }
             Src::Base(offset) => {
                 enc.bit(&mut self.p.is_rep0[s], false);
@@ -737,7 +878,9 @@ impl Model {
                     enc.bit(&mut self.p.is_delta_rep[s], offset == repeat);
                     if offset == repeat {
                         crate::rc::cost_cat(3);
-                        self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                        if !self.encode_predicted(enc, (st, base), (offset, len), (2, MIN_BASE_COPY)) {
+                            self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                        }
                         st.apply(copy, len);
                         self.after_copy();
                         return;
@@ -757,7 +900,9 @@ impl Model {
                 crate::rc::cost_cat(2);
                 self.p.base_dist.encode(enc, dist as u64 - 1);
                 crate::rc::cost_cat(3);
-                self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                if !self.encode_predicted(enc, (st, base), (offset, len), (2, MIN_BASE_COPY)) {
+                    self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                }
             }
             Src::Target(dist) => {
                 enc.bit(&mut self.p.is_rep0[s], false);
@@ -1302,6 +1447,42 @@ pub(crate) fn copy_into(
 /// Copies up to this long are made as one fixed-size move.
 const SHORT_COPY: usize = 16;
 
+/// Decodes the distance of a target copy in operation context `s`.
+fn decode_target_dist(
+    dec: &mut Decoder<'_>,
+    p: &mut OpProbs,
+    st: &State,
+    s: usize,
+) -> Result<u64, Error> {
+    Ok(if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
+        st.target_dist as u64
+    } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
+        let k = p.target_old_index.decode(dec);
+        match st.older_targets.get(k) {
+            Some(&d) if d != 0 => u64::from(d),
+            _ => return Err(Error::Corrupt),
+        }
+    } else if p.near && st.target_dist != 0 && dec.bit(&mut p.is_target_near[s]) {
+        let k = p.target_near_index.decode(dec);
+        let below = dec.bit(&mut p.target_near_below);
+        let gap = p.target_near_gap.decode(dec) as u64 + 1;
+        let recent = match k {
+            0 => st.target_dist as u64,
+            k => u64::from(st.older_targets[k - 1]),
+        };
+        if recent == 0 {
+            return Err(Error::Corrupt);
+        }
+        if below {
+            recent.checked_sub(gap).ok_or(Error::Corrupt)?
+        } else {
+            recent + gap
+        }
+    } else {
+        p.target_dist.decode(dec) + 1
+    })
+}
+
 /// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
 fn decode_copy(
     dec: &mut Decoder<'_>,
@@ -1316,41 +1497,24 @@ fn decode_copy(
     let remaining = (new_len - out.len()) as u64;
     let p = &mut model.p;
     let (copy, len) = if dec.bit(&mut p.is_rep0[s]) {
-        (Src::Rep(0), p.len[0].decode(dec) + 1)
+        let len = match model.decode_predicted(dec, (st, base), st.reps[0], (0, 1)) {
+            Some(len) => len as u64,
+            None => model.p.len[0].decode(dec) + 1,
+        };
+        (Src::Rep(0), len)
     } else if dec.bit(&mut p.is_rep[s]) {
         let i = p.rep_index[last].decode(dec) + 1;
         if i == DIAGONAL && st.diagonal().is_none() {
             return Err(Error::Corrupt);
         }
-        (Src::Rep(i), p.len[1].decode(dec) + 1)
-    } else if dec.bit(&mut p.is_target[s]) {
-        let dist = if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
-            st.target_dist as u64
-        } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
-            let k = p.target_old_index.decode(dec);
-            match st.older_targets.get(k) {
-                Some(&d) if d != 0 => u64::from(d),
-                _ => return Err(Error::Corrupt),
-            }
-        } else if p.near && st.target_dist != 0 && dec.bit(&mut p.is_target_near[s]) {
-            let k = p.target_near_index.decode(dec);
-            let below = dec.bit(&mut p.target_near_below);
-            let gap = p.target_near_gap.decode(dec) as u64 + 1;
-            let recent = match k {
-                0 => st.target_dist as u64,
-                k => u64::from(st.older_targets[k - 1]),
-            };
-            if recent == 0 {
-                return Err(Error::Corrupt);
-            }
-            if below {
-                recent.checked_sub(gap).ok_or(Error::Corrupt)?
-            } else {
-                recent + gap
-            }
-        } else {
-            p.target_dist.decode(dec) + 1
+        let offset = st.base_offset(Src::Rep(i)).unwrap_or(0);
+        let len = match model.decode_predicted(dec, (st, base), offset, (1, 1)) {
+            Some(len) => len as u64,
+            None => model.p.len[1].decode(dec) + 1,
         };
+        (Src::Rep(i), len)
+    } else if dec.bit(&mut p.is_target[s]) {
+        let dist = decode_target_dist(dec, p, st, s)?;
         #[allow(clippy::cast_possible_truncation)]
         let len = if st.repeats_target(dist as usize) {
             p.len_target_rep.decode(dec).saturating_add(1)
@@ -1377,7 +1541,10 @@ fn decode_copy(
     } else if let Some(repeat) = st.repeat_delta()
         && dec.bit(&mut p.is_delta_rep[s])
     {
-        let len = p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64);
+        let len = match model.decode_predicted(dec, (st, base), repeat, (2, MIN_BASE_COPY)) {
+            Some(len) => len as u64,
+            None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),
+        };
         (Src::Base(repeat), len)
     } else {
         let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
@@ -1388,9 +1555,13 @@ fn decode_copy(
         } else {
             cursor.saturating_add(dist)
         };
-        let len = p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64);
         #[allow(clippy::cast_possible_truncation)]
-        (Src::Base(offset.min(u64::MAX >> 1) as usize), len)
+        let offset = offset.min(u64::MAX >> 1) as usize;
+        let len = match model.decode_predicted(dec, (st, base), offset, (2, MIN_BASE_COPY)) {
+            Some(len) => len as u64,
+            None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),
+        };
+        (Src::Base(offset), len)
     };
     if len > remaining {
         return Err(Error::Corrupt);
@@ -1449,6 +1620,7 @@ fn decode_inline_with<const BINARY: bool>(
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.set_up(models, base);
+    model.predict_lengths(approx.is_none());
     let arm64 = model.p.arm64;
     let mut st = State::at(cursor);
     // Binary contexts: the x86 state (rebuilt from the output after copies, when a literal
@@ -1662,6 +1834,7 @@ pub(crate) fn decode_separated(
     model.p.near = mode == LiteralMode::Raw;
     let mut st = State::at(cursor);
     let mut approx = mode.approximate();
+    model.predict_lengths(approx.is_none());
     let mut next = 0usize;
     while out.len() < new_len {
         if dec.overrun() {

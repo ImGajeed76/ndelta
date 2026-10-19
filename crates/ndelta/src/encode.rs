@@ -2192,7 +2192,7 @@ impl Parser<'_> {
                     }
                     let ctx = self.prev(i);
                     self.model
-                        .encode_copy(&mut self.enc, &mut self.st, src, len, ctx);
+                        .encode_copy(&mut self.enc, &mut self.st, (src, len), ctx, self.base);
                     self.ops.push((Some(src), len));
                 }
             }
@@ -4564,6 +4564,7 @@ fn write_inline(
     let mut model = Model::new();
     model.set_up(models, base);
     model.seed_literals(base);
+    model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
     let mut i = 0;
     for &(src, len) in ops {
@@ -4583,7 +4584,7 @@ fn write_inline(
             Some(src) => {
                 let offset = st.base_offset(src);
                 let ctx = crate::codec::lit_pair(new, i);
-                model.encode_copy(&mut enc, &mut st, src, len, ctx);
+                model.encode_copy(&mut enc, &mut st, (src, len), ctx, base);
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
@@ -4627,7 +4628,7 @@ fn split_sizes(
                     st.push_literal();
                 }
                 run = 0;
-                ops_model.encode_copy_body(&mut a, &mut st, src, len);
+                ops_model.encode_copy_body(&mut a, &mut st, (src, len), base);
             }
         }
         i += len;
@@ -4759,6 +4760,7 @@ fn write_separated(
     let mut model = Model::new();
     model.exact_targets(mode != LiteralMode::Raw);
     let mut approx = mode.approximate().map(|a| a.predicting(models.predicted));
+    model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
     let mut run = 0;
     let mut i = 0;
@@ -4769,7 +4771,7 @@ fn write_separated(
                 model.encode_literal_run(&mut enc, &mut st, run);
                 run = 0;
                 let offset = st.base_offset(src);
-                model.encode_copy_body(&mut enc, &mut st, src, len);
+                model.encode_copy_body(&mut enc, &mut st, (src, len), base);
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }

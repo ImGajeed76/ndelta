@@ -1183,3 +1183,21 @@ fn tiny_binary_new_data_roundtrips() {
         assert_eq!(ndelta::decode(&[], &delta).unwrap(), new, "level {level}");
     }
 }
+
+#[test]
+fn renamed_identifier_costs_little_per_place() {
+    let mut rng = Rng(77);
+    let mut base = Vec::new();
+    for _ in 0..300 {
+        let len = 40 + rng.below(200);
+        base.extend_from_slice(&text(&mut rng, len));
+        base.extend_from_slice(b" old_name(");
+    }
+    let new = String::from_utf8(base.clone()).unwrap().replace("old_name", "new_name_2");
+    let new = new.into_bytes();
+    check(&base, &new);
+    for level in [3, 5] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        assert!(delta.len() < 450, "level {level}: {} bytes", delta.len());
+    }
+}
