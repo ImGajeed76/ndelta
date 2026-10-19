@@ -605,7 +605,7 @@ impl LitCoder {
 
     /// Mixes in the second model of binary literals ([`Mix`]).
     pub(crate) fn mix_binary(&mut self, order2: bool, cm: bool) {
-        self.mix = Some(Box::new(Mix::new(order2, cm && order2)));
+        self.mix = Some(Box::new(Mix::new(order2, cm)));
     }
 
     /// Seeds the second model's order-2 nodes from what followed each byte pair in `chunks`.

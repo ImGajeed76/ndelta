@@ -1758,7 +1758,7 @@ pub(crate) struct InlineModels {
     /// Encoder only (approximate copies code it themselves): whether their flags know the
     /// maps' predictions ([`crate::approx::Approx::predicting`]).
     pub(crate) predicted: bool,
-    /// With order-2 contexts, literals are coded by context mixing ([`crate::cm`]).
+    /// Literals of the mixed model are coded by context mixing ([`crate::cm`]).
     pub(crate) cm: bool,
 }
 
@@ -1781,8 +1781,8 @@ impl InlineModels {
     }
 
     const fn from_bits(bits: usize) -> Option<Self> {
-        // The order-2 contexts belong to the mixed model, context mixing to order 2.
-        if bits > 31 || bits & 5 == 4 || bits & 0x14 == 0x10 {
+        // The order-2 contexts and context mixing belong to the mixed model.
+        if bits > 31 || bits & 5 == 4 || bits & 0x11 == 0x10 {
             return None;
         }
         Some(Self {

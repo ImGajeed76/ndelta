@@ -1,7 +1,7 @@
-//! Context mixing for the literals of text at level 6: the mixed model's order-1 and seeded
-//! order-2 bit trees and an order-3 tree (hashed, seeded from the base sample like order 2)
-//! combined by a logistic mixer and refined by an adaptive probability map, as in lpaq1
-//! (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
+//! Context mixing for the literals of level 6: the mixed model's order-1 tree and second tree
+//! (for text the seeded order-2 one), an order-3 tree (hashed; for text seeded from the base
+//! sample like order 2) and a word model, combined by a logistic mixer and refined by an
+//! adaptive probability map, as in lpaq1 (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
 //! arithmetic is in integers, so that encoder and decoder agree.
 
 use crate::rc::{PROB_BITS, Prob};

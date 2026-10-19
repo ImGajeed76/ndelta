@@ -2927,7 +2927,12 @@ impl<'a> Shared<'a> {
                 && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
             exact_targets: !textual,
             predicted: cfg.predicted_flags,
-            cm: mixed && textual && cfg.text_order2 && crate::tune::get("CM", 1) == 1,
+            cm: mixed
+                && cfg.text_order2
+                // Binary too (level 6: fonts −1.0…−1.8%, small executables −0.85%, images
+                // −0.2%).
+                && (textual || crate::tune::get("CMBIN", 1) == 1)
+                && crate::tune::get("CM", 1) == 1,
         }
     }
 
