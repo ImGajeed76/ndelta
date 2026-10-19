@@ -598,7 +598,7 @@ fn dex_indices_shift_after_insertions() {
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
     }
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x44, "the filter layer");
+    assert_eq!(delta[0], 0x33, "the filter layer");
     let mut rng = Rng(5);
     for _ in 0..1000 {
         let mut bad = delta.clone();
@@ -651,11 +651,11 @@ fn dex_files_in_zip_archives_are_remapped() {
     .concat();
     // The fastest level leaves archives compressed.
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
-    assert_eq!(quick[0], 0x42);
+    assert_eq!(quick[0], 0x31);
     assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
     for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(&delta[..2], &[0x44, 5], "level {level}: DEX maps in a container");
+        assert_eq!(&delta[..2], &[0x33, 5], "level {level}: DEX maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         let unmapped = ndelta::encode_with(
@@ -772,7 +772,7 @@ fn deltas_carry_a_format_version() {
     new[700..705].copy_from_slice(b"QUICK");
     for level in 1..=ndelta::Options::MAX_LEVEL {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(delta[0], 0x42, "level {level}");
+        assert_eq!(delta[0], 0x31, "level {level}");
         let mut future = delta.clone();
         future[0] = 0x69;
         assert_eq!(
@@ -794,7 +794,7 @@ fn deltas_carry_a_format_version() {
         ndelta::Options::default(),
     )
     .unwrap();
-    assert_eq!(streamed[0], 0x42);
+    assert_eq!(streamed[0], 0x31);
 }
 
 #[test]
@@ -866,11 +866,11 @@ fn java_classes_in_jars_are_remapped() {
     let new = [zip_entry(name, new_class), b"tail".to_vec()].concat();
     // The fastest level leaves archives compressed.
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
-    assert_eq!(quick[0], 0x42);
+    assert_eq!(quick[0], 0x31);
     assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
     for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(&delta[..2], &[0x44, 5], "level {level}: class maps in a container");
+        assert_eq!(&delta[..2], &[0x33, 5], "level {level}: class maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         let unmapped = ndelta::encode_with(
             &base,
@@ -897,7 +897,7 @@ fn stream_decoder_takes_container_deltas() {
     let base = zip_entry("data.bin", &old);
     let new = zip_entry("data.bin", &changed);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x43);
+    assert_eq!(delta[0], 0x32);
     let mut out = Vec::new();
     ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
     assert_eq!(out, new);
@@ -919,7 +919,7 @@ fn level_zero_round_trips() {
     }
     for (base, new) in [(&text, &edited), (&bin_base, &bin_new), (&text, &bin_new)] {
         let delta = ndelta::encode_with(base, new, ndelta::Options::level(0));
-        assert_eq!(delta[0], 0x47);
+        assert_eq!(delta[0], 0x36);
         assert_eq!(ndelta::decode(base, &delta).unwrap(), *new);
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         for _ in 0..300 {
@@ -958,7 +958,7 @@ fn large_raw_deltas_decode_in_parallel() {
     for threads in [4, 1] {
         let options = ndelta::Options::level(0).threads(threads);
         let delta = ndelta::encode_with(&base, &new, options);
-        assert_eq!(delta[0], if threads > 1 { 0x48 } else { 0x47 });
+        assert_eq!(delta[0], if threads > 1 { 0x37 } else { 0x36 });
         let back = ndelta::decode(&base, &delta).unwrap();
         assert!(back == new, "parallel decode differs");
         for cut in [1, delta.len() / 3, delta.len() - 1] {
@@ -1039,7 +1039,7 @@ fn elf_relocation_tables_are_filtered() {
     let base = elf_with_relocations(&base_entries, &filler);
     let new = elf_with_relocations(&new_entries, &filler);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x44);
+    assert_eq!(delta[0], 0x33);
     assert!(delta.len() < 2000, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
     let mut out = Vec::new();
@@ -1101,7 +1101,7 @@ fn pe_relocations_are_filtered() {
     let moved: Vec<u16> = offsets.iter().map(|o| o + 0x10).collect();
     let new = pe_with_relocations(&moved_pages, &moved);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(&delta[..2], &[0x44, 7]);
+    assert_eq!(&delta[..2], &[0x33, 7]);
     assert!(delta.len() < 600, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
     let mut out = Vec::new();

@@ -27,13 +27,13 @@ use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_
 
 /// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
 /// delta follows its header.
-pub(crate) const CONTAINER_BYTE: u8 = 0x43;
+pub(crate) const CONTAINER_BYTE: u8 = 0x32;
 /// First byte of a container delta whose scan also expands xz streams (version 2).
-pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x45;
+pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x34;
 
 /// First byte of a container delta whose scan is named by a varint of flags after it
 /// (version 3): [`Scan::XZ`], [`Scan::PDF`], [`Scan::PNG`].
-pub(crate) const CONTAINER_SCAN_BYTE: u8 = 0x46;
+pub(crate) const CONTAINER_SCAN_BYTE: u8 = 0x35;
 
 /// Whether `delta` starts with a container layer.
 pub(crate) fn is_layer(delta: &[u8]) -> bool {

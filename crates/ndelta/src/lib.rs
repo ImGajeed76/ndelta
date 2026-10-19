@@ -70,7 +70,7 @@ impl std::error::Error for Error {}
 
 /// First byte of every delta: the format version. Each version gets its own byte, never
 /// reused; version 1 is 42.
-pub(crate) const VERSION_BYTE: u8 = 0x42;
+pub(crate) const VERSION_BYTE: u8 = 0x31;
 
 /// The delta after its version byte.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {

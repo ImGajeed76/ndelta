@@ -306,15 +306,15 @@ region, so a delta never grows past the input by more than a few bytes.
 ## Format
 
 Every delta starts with a version byte, so a decoder can refuse versions it does not know.
-Each version gets its own byte, never reused; version 1 is `0x42`. Then a varint header
+Each version gets its own byte, never reused; version 1 is `0x31`. Then a varint header
 holds the size difference and the mode:
 
 - **coded**, with literals either inline or as a separate rANS block stream;
 - **splice**, which is prefix length, removed length and inserted bytes;
 - **insert-or-remove**.
 
-Optional layers wrap an ordinary delta: `0x43` and `0x45` for compressed archives (which streams
-of the new file were expanded, and how to rebuild them; `0x45` adds xz) and `0x44` for filters
+Optional layers wrap an ordinary delta: `0x32` and `0x34` for compressed archives (which streams
+of the new file were expanded, and how to rebuild them; `0x34` adds xz) and `0x33` for filters
 (ARM64 branches, PE exception tables, DEX and Java class renumbering).
 
 The range-coded body has no further framing and is trimmed to the bytes it needs. The format

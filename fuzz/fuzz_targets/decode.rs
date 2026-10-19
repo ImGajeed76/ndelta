@@ -94,7 +94,7 @@ fn arm64_base() -> &'static [u8] {
 }
 
 /// [`arm64_base`] with a program header that makes all of it executable code, for the
-/// ARM64 filter (`0x44` deltas).
+/// ARM64 filter (`0x33` deltas).
 fn arm64_exec_base() -> &'static [u8] {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
     BASE.get_or_init(|| {

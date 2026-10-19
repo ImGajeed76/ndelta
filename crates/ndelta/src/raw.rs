@@ -22,13 +22,13 @@ use crate::encode::Ops;
 use crate::{Error, read_varint, write_varint};
 
 /// First byte of a level-0 delta.
-pub(crate) const RAW_BYTE: u8 = 0x47;
+pub(crate) const RAW_BYTE: u8 = 0x36;
 
 /// First byte of a level-0 delta in segments: after the new data's length, a varint count and
 /// for each segment varints with the length of the data it rebuilds and of its operations; then
 /// the segments' operations, each as after a [`RAW_BYTE`] header but referring only to the data
 /// it rebuilds itself, with the base cursor starting at 0.
-pub(crate) const SEGMENTED_BYTE: u8 = 0x48;
+pub(crate) const SEGMENTED_BYTE: u8 = 0x37;
 
 const LITERALS: u64 = 0;
 const AT_CURSOR: u64 = 1;

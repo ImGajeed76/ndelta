@@ -12,13 +12,13 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 
 | version | byte |
 |---|---|
-| 1 (this document) | `0x42` (42) |
-| container layer, version 1 (below) | `0x43` (43) |
-| container layer, version 2: with xz streams (below) | `0x45` (45) |
-| container layer, version 3: scan named by flags (below) | `0x46` (46) |
-| level 0, raw operations (below) | `0x47` (47) |
-| level 0, raw operations in segments (below) | `0x48` (48) |
-| filter layer, version 1 (below) | `0x44` (44) |
+| 1 (this document) | `0x31` |
+| container layer, version 1 (below) | `0x32` |
+| container layer, version 2: with xz streams (below) | `0x34` |
+| container layer, version 3: scan named by flags (below) | `0x35` |
+| level 0, raw operations (below) | `0x36` |
+| level 0, raw operations in segments (below) | `0x37` |
+| filter layer, version 1 (below) | `0x33` |
 
 ## Header
 
@@ -466,10 +466,10 @@ least 2, no more than are left) and the body's layout (0, 1 or 3), then the body
 cover the segments in order. Entries are independent (target copies stay within their
 entry), so they can be decoded in parallel or streamed.
 
-## Container layer (`0x43`)
+## Container layer (`0x32`)
 
 Deltas of the contents of compressed containers: gzip members and zip entries (as in `.tar.gz`,
-`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x43`.
+`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x32`.
 
 **Deflate streams of a byte string.** Scanning from position 0, at each position `i` holding
 `1f 8b 08` with flag bits 5–7 clear (gzip), or `PK 03 04` with compression method 8 (zip local
@@ -487,7 +487,7 @@ GiB of plain text has been found.
 
 **Expanded base:** the base followed by the plain texts of its streams, in order.
 
-**Delta:** `0x43`, varint `new_len`, varint `count`, then `count` triples of varints
+**Delta:** `0x32`, varint `new_len`, varint `count`, then `count` triples of varints
 `(gap, plain, corrections)`, then an ordinary delta (from its version byte on) whose output is
 the *expanded new data* when applied to the expanded base. The expanded new data is: for each
 triple in order, `gap` bytes copied as they are, then `plain` bytes of plain text; then the
@@ -503,7 +503,7 @@ The encoder expands only the streams of the new data whose compressed bytes the 
 hold as one of its own streams, and only those preflate reproduces exactly; it keeps the plain
 delta if that is smaller.
 
-## Filter layer (`0x44`)
+## Filter layer (`0x33`)
 
 Base and new rewritten by a reversible filter that makes them diff better. Filter 1:
 ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
@@ -519,8 +519,8 @@ at least 64 entries in them. Filter 7: filter 2 and then the base relocations of
 images (below), at every level when both base and new have an exception table or a base
 relocation directory; encoders no longer write filter 2.
 
-**Delta:** `0x44`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
-ordinary delta (starting with `0x42`)
+**Delta:** `0x33`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
+ordinary delta (starting with `0x31`)
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
 delta gives. Both filters leave the headers they read unchanged, so the result locates the
@@ -584,11 +584,11 @@ file.
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
 
-**Filter 4 (DEX in containers)**: `0x44`, varint 4, varint `count`, then per remapped base
+**Filter 4 (DEX in containers)**: `0x33`, varint 4, varint `count`, then per remapped base
 stream a varint gap (its index among the base's deflate streams, as the container layer
 finds them, minus the previous one's index plus one; the first's is its index), a varint
 length and that many bytes of maps (as for filter 3, read against that stream's plain
-text, which must be a DEX file); then a container delta (from its `0x43` byte on). Decoding:
+text, which must be a DEX file); then a container delta (from its `0x32` byte on). Decoding:
 build the expanded base, rewrite each listed stream's plain text in place as filter 3
 rewrites a base (its length stays), and decode the container delta against that expanded
 base. The encoder pairs each expanded new stream that is a DEX file with a base DEX stream,
@@ -597,7 +597,7 @@ the pairs whose maps are not all identity.
 
 **Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
 naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class. The
-container delta may start with `0x43` or `0x45`. Encoders write filter 5; filter 4 still
+container delta may start with `0x32` or `0x34`. Encoders write filter 5; filter 4 still
 decodes.
 
 *Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
@@ -656,7 +656,7 @@ ADRP (`v & 0x9f000000 = 0x90000000`) gets its 21-bit page field (low 2 bits at 2
 high 19 at 5..24) plus or minus `pc >> 12`, modulo `2^21`. Other bits are kept, so the
 headers and the code ranges read the same before and after.
 
-### Version 2: xz streams (`0x45`)
+### Version 2: xz streams (`0x34`)
 
 As version 1, with these differences:
 
@@ -678,9 +678,9 @@ Encoders write version 2 only when some stream of either side is an xz stream, a
 level 5 (levels 4 and up before the levels were reduced to 1, 3 and 5). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
 size comes from the stream's index), then verifies a full rebuild.
 
-### Version 3: a scan named by flags (`0x46`)
+### Version 3: a scan named by flags (`0x35`)
 
-`0x46`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
+`0x35`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
 entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
@@ -702,9 +702,9 @@ plain text's Adler-32 (big-endian) after it, and cuts the result into chunks of 
 each with its length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders
 expand a PNG only where this gives back its chunks exactly.
 
-## Level 0: raw operations (`0x47`)
+## Level 0: raw operations (`0x36`)
 
-`0x47`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
+`0x36`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
 a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 - 0: `len` literal bytes follow;
 - 1: copy `len` bytes from the base at the cursor;
@@ -715,9 +715,9 @@ a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 The cursor starts at 0 and moves to the end of every base copy. An operation may not write
 past `new_len`.
 
-### In segments (`0x48`)
+### In segments (`0x37`)
 
-`0x48`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
+`0x37`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
 it rebuilds) and a varint `size` (the bytes of its operations), then the segments' operations
 one after another. The `len`s add up to `new_len` and the `size`s to the rest of the delta.
 Each segment's operations are as above for its own `len` bytes, with its own cursor starting at
