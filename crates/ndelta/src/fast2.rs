@@ -480,7 +480,7 @@ pub(crate) fn decode(
 ) -> Result<Vec<u8>, Error> {
     let tables = read_tables(&mut r)?;
     let s = states(&tables);
-    let mut out = Vec::with_capacity(new_len);
+    let mut out = crate::codec::output_buffer(new_len);
     let mut st = FastState::at(cursor);
     let mut after = None;
     while out.len() < new_len {

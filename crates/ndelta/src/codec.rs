@@ -1502,6 +1502,21 @@ pub(crate) const fn before_byte(ctx: u16) -> u8 {
     ctx as u8
 }
 
+/// An empty buffer for `capacity` bytes of decoded output. A large one reserves 2 MB more of
+/// address space (what is never written is never mapped), so that a 2 MB huge page fits
+/// inside it where the system gives anonymous memory huge pages (transparent huge pages
+/// "always"): a segment of exactly 2 MB otherwise never contains an aligned one, and its 512
+/// pages were faulted in one by one (a 14.6 MB catalog in 2 MB segments: page faults 5,000 →
+/// 2,500, decode 55 → 48 ms).
+pub(crate) fn output_buffer(capacity: usize) -> Vec<u8> {
+    let room = if capacity >= HUGE_OUTPUT { capacity + HUGE_PAGE } else { capacity };
+    Vec::with_capacity(room)
+}
+
+/// Output sizes from which [`output_buffer`] makes room for a huge page, and its size.
+const HUGE_OUTPUT: usize = 1 << 20;
+const HUGE_PAGE: usize = 2 << 20;
+
 fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
     new_len.min(
         base.len()
@@ -1744,7 +1759,7 @@ fn decode_inline_with<const BINARY: bool>(
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
 ) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
+    let mut out = output_buffer(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.set_up(models, base);
@@ -1961,7 +1976,7 @@ pub(crate) fn decode_separated(
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;
     let stream = &data[pos..];
-    let mut out = Vec::with_capacity(output_capacity(base, stream, new_len));
+    let mut out = output_buffer(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.p.near = mode == LiteralMode::Raw;

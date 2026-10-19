@@ -221,7 +221,8 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     if threads > 1 {
         return decode_parallel(base, delta, pos, new_len, threads);
     }
-    let mut out = Vec::with_capacity(new_len.min(base.len().saturating_add(delta.len() << 8)));
+    let mut out =
+        crate::codec::output_buffer(new_len.min(base.len().saturating_add(delta.len() << 8)));
     let mut cursor = 0usize;
     while out.len() < new_len {
         let tag = varint(delta, &mut pos)?;

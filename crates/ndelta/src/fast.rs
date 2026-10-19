@@ -1584,7 +1584,7 @@ pub(crate) fn decode(
         context: t.literal_context,
         slots: try_array(|ctx| group(LITERALS_GROUP, ctx))?,
     };
-    let mut out = Vec::with_capacity(
+    let mut out = crate::codec::output_buffer(
         new_len.min(
             base.len()
                 .saturating_add(data.len() << 6)
