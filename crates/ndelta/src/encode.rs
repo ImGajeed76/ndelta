@@ -289,7 +289,8 @@ impl<const LEN: usize> Index<LEN> {
             pick.map(|k| spare.swap_remove(k)).unwrap_or_default()
         });
         let indexed = len.min(MAX_INDEXED);
-        let floor = match u32::try_from(used as usize + indexed + 1) {
+        // In 64 bits: on 32-bit targets the sum may not fit `usize` either.
+        let floor = match u32::try_from(u64::from(used) + indexed as u64 + 1) {
             Ok(_) if slots.capacity() >= size => {
                 slots.truncate(size);
                 slots.resize(size, 0);
@@ -1173,8 +1174,9 @@ struct Runs {
 const RUNS: usize = 64;
 
 impl Runs {
+    #[allow(clippy::cast_possible_truncation)]
     fn slot(diagonal: usize) -> usize {
-        diagonal.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - RUNS.ilog2())
+        ((diagonal as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - RUNS.ilog2())) as usize
     }
 
     /// Start and end of the run found in block `block` that base position `p` continues at
