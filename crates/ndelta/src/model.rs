@@ -383,60 +383,62 @@ impl Mix {
     /// Indexes what followed each byte pair in `chunks`.
     #[allow(clippy::cast_possible_truncation)]
     fn index_sample<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
-        // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample. Each
-        // with the byte before it in its piece (`0x100 |`), if any.
-        let triples = || {
-            chunks
-                .clone()
-                .flat_map(|c| {
-                    c.windows(3)
-                        .enumerate()
-                        .map(move |(i, w)| (w, if i > 0 { 0x100 | u16::from(c[i - 1]) } else { 0 }))
+        // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample. With
+        // the context-mixing model, the triples with a byte before them in their piece are
+        // also indexed by all three bytes. Two passes over plain slices for both indexes (an
+        // iterator chain per pass took 0.85 ms per delta).
+        let mut budget = O1_WIDE_SAMPLE;
+        let pieces: Vec<(&[u8], usize)> = chunks
+            .clone()
+            .map_while(|c| {
+                (budget > 0).then(|| {
+                    let n = c.len().saturating_sub(2).min(budget);
+                    budget -= n;
+                    (c, n)
                 })
-                .take(O1_WIDE_SAMPLE)
-        };
+            })
+            .collect();
+        let cm = self.cm.is_some();
+        let pair_at = |c: &[u8], i: usize| u32::from(c[i + 1]) << 8 | u32::from(c[i]);
         let mut start = vec![0u32; (1 << O2_BUCKET_BITS) + 1];
-        for (w, _) in triples() {
-            start[Self::bucket(u32::from(w[1]) << 8 | u32::from(w[0])) + 1] += 1;
+        let mut start3 = vec![0u32; if cm { (1 << O3_BUCKET_BITS) + 1 } else { 0 }];
+        for &(c, n) in &pieces {
+            for i in 0..n {
+                let pair = pair_at(c, i);
+                start[Self::bucket(pair) + 1] += 1;
+                if cm && i > 0 {
+                    start3[Self::bucket3(u32::from(c[i - 1]) << 16 | pair) + 1] += 1;
+                }
+            }
         }
         for i in 1..start.len() {
             start[i] += start[i - 1];
         }
-        let mut fill = start.clone();
+        for i in 1..start3.len() {
+            start3[i] += start3[i - 1];
+        }
+        let (mut fill, mut fill3) = (start.clone(), start3.clone());
         let mut sample = vec![0u32; start[1 << O2_BUCKET_BITS] as usize];
-        for (w, _) in triples() {
-            let pair = u32::from(w[1]) << 8 | u32::from(w[0]);
-            let at = &mut fill[Self::bucket(pair)];
-            sample[*at as usize] = pair << 8 | u32::from(w[2]);
-            *at += 1;
+        let mut sample3 = vec![0u32; start3.last().copied().unwrap_or(0) as usize];
+        for &(c, n) in &pieces {
+            for i in 0..n {
+                let pair = pair_at(c, i);
+                let follower = u32::from(c[i + 2]);
+                let at = &mut fill[Self::bucket(pair)];
+                sample[*at as usize] = pair << 8 | follower;
+                *at += 1;
+                if cm && i > 0 {
+                    let ctx = u32::from(c[i - 1]) << 16 | pair;
+                    let at = &mut fill3[Self::bucket3(ctx)];
+                    sample3[*at as usize] = ctx << 8 | follower;
+                    *at += 1;
+                }
+            }
         }
         self.sample = sample;
         self.bucket_start = start;
-        if self.cm.is_none() {
-            return;
-        }
-        let contexts = || {
-            triples().filter(|&(_, third)| third != 0).map(|(w, third)| {
-                let ctx = u32::from(third & 0xff) << 16 | u32::from(w[1]) << 8 | u32::from(w[0]);
-                (ctx, w[2])
-            })
-        };
-        let mut start = vec![0u32; (1 << O3_BUCKET_BITS) + 1];
-        for (ctx, _) in contexts() {
-            start[Self::bucket3(ctx) + 1] += 1;
-        }
-        for i in 1..start.len() {
-            start[i] += start[i - 1];
-        }
-        let mut fill = start.clone();
-        let mut sample = vec![0u32; start[1 << O3_BUCKET_BITS] as usize];
-        for (ctx, follower) in contexts() {
-            let at = &mut fill[Self::bucket3(ctx)];
-            sample[*at as usize] = ctx << 8 | u32::from(follower);
-            *at += 1;
-        }
-        self.sample3 = sample;
-        self.bucket3_start = start;
+        self.sample3 = sample3;
+        self.bucket3_start = start3;
     }
 
     /// Bucket of the three-byte context `ctx` in the order-3 sample index.
