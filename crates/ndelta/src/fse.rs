@@ -113,14 +113,12 @@ fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
 #[allow(clippy::cast_possible_truncation)]
 fn decode_states(freq: &[u16], spread: &[u16; SIZE]) -> Vec<u32> {
-    let mut next_state = [0u32; 512];
-    for (x, &f) in next_state.iter_mut().zip(freq) {
-        *x = u32::from(f);
-    }
+    // One per symbol: alphabets go beyond 512 (the second form's 528 length codes).
+    let mut next_state: Vec<u32> = freq.iter().map(|&f| u32::from(f)).collect();
     spread
         .iter()
         .map(|&s| {
-            let x = &mut next_state[usize::from(s) & 511];
+            let x = &mut next_state[usize::from(s)];
             let bits = LOG - x.ilog2();
             let entry = u32::from(s) | (bits << 16) | (((*x << bits) - SIZE as u32) << 20);
             *x += 1;
@@ -432,6 +430,23 @@ mod tests {
         }
         assert_eq!(r.remaining, 0);
         assert!(!r.overrun());
+    }
+
+    #[test]
+    fn symbols_beyond_512_decode_apart_from_the_low_ones() {
+        let mut counts = vec![0u32; 530];
+        for (s, c) in [(8, 300), (520, 500), (3, 200), (529, 24)] {
+            counts[s] = c;
+        }
+        let table = Table::new(&normalized(&counts));
+        let symbols = [8u16, 520, 3, 529, 520, 8, 8, 3, 529, 520];
+        let events: Vec<Event<'_>> = symbols.iter().map(|&s| Event::Symbol(&table, s)).collect();
+        let mut out = Vec::new();
+        encode(&events, &mut out);
+        let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
+        for &s in &symbols {
+            assert_eq!(r.symbol(&table), usize::from(s));
+        }
     }
 
     #[test]
