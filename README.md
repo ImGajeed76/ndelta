@@ -91,28 +91,21 @@ Where ndelta loses it is mostly decoding time on fast networks: rebuilding the c
 streams of PDFs, and decoding fonts. This run also found an encoder panic on one xlsx file
 (fixed in `8bce05d`); its xlsx rows are being measured again.
 
-**Executables, held-out programs** (48 programs never used while tuning, 144 pairs of
+**Executables, held-out programs** (54 programs never used while tuning, 162 pairs of
 consecutive releases from GitHub: ELF x64 and arm64, Mach-O x64 and arm64, PE x64, .NET; all
 tools as programs, Zucchini + xz -9e the smallest other; ndelta `7df128b`):
 
 | platform | pairs | ndelta -5 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
 |---|---|---|---|---|
-| ELF x64 (8 programs) | 24 | 0.81 | 0.55–0.74 | 0.74–0.89 |
-| ELF arm64 (8) | 24 | 0.80 | 0.62–0.74 | 0.71–0.98 |
+| ELF x64 (11 programs) | 33 | 0.95 | 0.33–0.63 | 0.79–0.99 |
+| ELF arm64 (10) | 30 | 0.90 | 0.42–0.58 | 0.72–**1.01** |
 | Mach-O x64 (11) | 33 | 0.82 | 0.38–0.50 | 0.76–0.90 |
-| Mach-O arm64 (9) | 27 | 0.82 | 0.67–0.81 | 0.70–0.94 |
+| Mach-O arm64 (10) | 30 | 0.80 | 0.68–0.86 | 0.70–0.96 |
 | PE x64 (11) | 33 | 0.96 | 0.40–0.49 | 0.71–0.96 |
 | .NET (1) | 3 | 0.98 | 0.69–0.84 | 0.64–0.98 |
 
-ndelta wins every scenario cell on every platform; all 2,385 decodes verified.
-
-**Fonts and images, second held-out half** (`fair.py` table EVERYDAY2: fonts and rendered test
-images and screenshots from projects never used while tuning; ndelta `166325d`): images (14
-files, 48 pairs) win 11 of 12 cells, level 5 at 0.53× the size of the smallest other tool (PNG
-data is delta-coded inside its zlib stream), losing 1:many at 100 Mbit/s (1.02). Fonts (15
-files, 60 pairs) win 7 of 12: level 5 is smaller on 12 of the 15 fonts, but two 25 MB CJK fonts
-decide the totals, where brotli -q11 -D is 3–11% smaller (storage 1.03, 1:many 1–100 Mbit/s
-1.03–1.08).
+ndelta wins 71 of the 72 scenario cells; it loses ELF arm64 1:many at 1 Gbit/s (1.01, level 2
+against zstd). All 2,385 decodes verified.
 
 **Earlier held-out sets.** The first, command line against command line (`research/tools/bigcorpus`, the half
 never used for tuning: 69 cases, 258 pairs; every tool run as a program on files, each run's
