@@ -716,13 +716,14 @@ pub(crate) struct Config {
     /// (a 25 MB SVG font joined: 11% smaller, decoded in 0.18 s against 0.03).
     join_share: usize,
     /// Price added to every copy the optimal parse offers, in `1 / 2^PRICE_FRAC` bits.
-    /// Level 2 at 2 bits: the second form's fitted tables made copies dearer than the parse
-    /// priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source +0.20%;
-    /// 4 bits: -0.30%, +0.07%, +0.82%).
+    /// Level 2 at 2 bits for text: the second form's fitted tables made copies dearer than
+    /// the parse priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source
+    /// +0.20%; 4 bits: -0.30%, +0.07%, +0.82%). Binary data has none (`Shared::config_for`).
     copy_price: u32,
     /// A repeat or diagonal candidate this long ends the search for a position (see
     /// `REP_ENOUGH`). Level 2 at 32: fair3 tuning documents -0.11%, data -0.32% (an
-    /// Oxford covid policy CSV 1->2, rows of commas: 22,433 -> 15,943 bytes), source +0.00%.
+    /// Oxford covid policy CSV 1->2, rows of commas: 22,433 -> 15,943 bytes), source +0.00%;
+    /// bigcorpus binaries -0.45%, fonts -0.23%.
     rep_enough: usize,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
@@ -3224,6 +3225,11 @@ impl<'a> Shared<'a> {
             cfg.fast = false;
             // Machine code repeats few long strings, and the index slowed its parse by 15-20%.
             cfg.long_target = false;
+        }
+        // The adaptive prices of binary data need no copy surcharge (level 2 bigcorpus
+        // binaries +1.15% with it, fonts +0.94%).
+        if !self.looks_textual(new) {
+            cfg.copy_price = 0;
         }
         // In binary data, text-like segments (string tables, scripts) are scanned too: the
         // text parse took twice as long, for 1% less.
