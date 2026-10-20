@@ -84,6 +84,10 @@ pub enum Error {
     /// The delta starts with a version byte this library does not know: a newer format
     /// version, or not an ndelta delta at all.
     UnsupportedVersion,
+    /// The delta uses a layer this build of the library leaves out: the cargo feature named
+    /// (`containers`, `xz` or `base64`). Encoders for such decoders switch the layer off
+    /// ([`Options::containers`], [`Options::base64`]).
+    MissingFeature(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -94,6 +98,9 @@ impl fmt::Display for Error {
             Self::TooLarge => "delta output exceeds the allowed size",
             Self::UnsupportedVersion => {
                 "delta has an unknown format version (or is not an ndelta delta)"
+            }
+            Self::MissingFeature(feature) => {
+                return write!(f, "delta needs the `{feature}` feature, which this build leaves out");
             }
         })
     }
@@ -366,7 +373,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         #[cfg(feature = "base64")]
         return base64::decoded_len(delta);
         #[cfg(not(feature = "base64"))]
-        return Err(Error::UnsupportedVersion);
+        return Err(Error::MissingFeature("base64"));
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
@@ -376,7 +383,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
                 container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?.1,
             );
             #[cfg(not(feature = "containers"))]
-            return Err(Error::UnsupportedVersion);
+            return Err(Error::MissingFeature("containers"));
         }
         let inner = if choice == filter::DEX {
             let (len, used) = read_varint(inner)?;
@@ -394,6 +401,10 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if container::is_layer(delta) {
         return container::decoded_len(delta);
     }
+    #[cfg(not(feature = "containers"))]
+    if container_layer(delta) {
+        return Err(Error::MissingFeature("containers"));
+    }
     let (head, _) = read_varint(versioned(delta)?)?;
     let (_, _, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
@@ -410,6 +421,13 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 
 /// First byte of a delta of the base64 layer (decoders without the `base64` feature refuse it).
 const BASE64_BYTE: u8 = 0x38;
+
+/// Whether `delta` starts with a container layer (versions 1–3), for decoders built without
+/// the `containers` feature.
+#[cfg(not(feature = "containers"))]
+fn container_layer(delta: &[u8]) -> bool {
+    matches!(delta.first(), Some(&(0x32 | 0x34 | 0x35)))
+}
 
 /// The base64 layer's delta, if `new` has enough base64 text and the layer makes the delta
 /// smaller than the one without it.
@@ -1018,7 +1036,7 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         #[cfg(feature = "base64")]
         return base64::decode(base, delta, limit);
         #[cfg(not(feature = "base64"))]
-        return Err(Error::UnsupportedVersion);
+        return Err(Error::MissingFeature("base64"));
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
@@ -1030,7 +1048,7 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
                 return container::decode(base, inner, limit, &remaps);
             }
             #[cfg(not(feature = "containers"))]
-            return Err(Error::UnsupportedVersion);
+            return Err(Error::MissingFeature("containers"));
         }
         if choice == filter::DEX {
             let (len, used) = read_varint(inner)?;
@@ -1061,6 +1079,10 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
         return container::decode(base, delta, limit, &[]);
+    }
+    #[cfg(not(feature = "containers"))]
+    if container_layer(delta) {
+        return Err(Error::MissingFeature("containers"));
     }
     let delta = versioned(delta)?;
     let (head, mut used) = read_varint(delta)?;

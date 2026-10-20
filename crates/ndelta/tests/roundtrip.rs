@@ -1260,3 +1260,19 @@ fn smallest_level_codes_new_text_with_the_base_s_byte_statistics() {
     assert_eq!(ndelta::decode(&base, &smallest).unwrap(), new);
     assert!(smallest.len() < small.len(), "{} vs {}", smallest.len(), small.len());
 }
+
+/// A decoder built without a layer names the feature it lacks.
+#[test]
+fn missing_features_are_named() {
+    let base = b"some base text";
+    #[cfg(not(feature = "containers"))]
+    {
+        assert_eq!(ndelta::decode(base, &[0x32, 4, 0]), Err(ndelta::Error::MissingFeature("containers")));
+        assert_eq!(ndelta::decoded_len(base.len(), &[0x35, 0]), Err(ndelta::Error::MissingFeature("containers")));
+    }
+    #[cfg(not(feature = "base64"))]
+    assert_eq!(ndelta::decode(base, &[0x38, 4, 0]), Err(ndelta::Error::MissingFeature("base64")));
+    #[cfg(all(feature = "containers", not(feature = "xz")))]
+    assert_eq!(ndelta::decode(base, &[0x34, 4, 0]), Err(ndelta::Error::MissingFeature("xz")));
+    assert_eq!(ndelta::decode(base, &[0x7f]), Err(ndelta::Error::UnsupportedVersion));
+}

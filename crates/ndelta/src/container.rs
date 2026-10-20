@@ -1173,7 +1173,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
         _ => return Err(Error::Corrupt),
     };
     if scan.xz && !cfg!(feature = "xz") {
-        return Err(Error::UnsupportedVersion);
+        return Err(Error::MissingFeature("xz"));
     }
     Ok((scan, pos))
 }
