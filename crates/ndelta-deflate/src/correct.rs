@@ -1305,7 +1305,8 @@ fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
             count[i] = 0;
         }
         let mut total: u64 = (1..=limit).map(|i| (count[i] as u64) << (limit - i)).sum();
-        while total != 1 << limit {
+        // (A complete code has some at the limit while it is over; damaged data may not.)
+        while total != 1 << limit && count[limit] != 0 {
             count[limit] -= 1;
             for i in (1..limit).rev() {
                 if count[i] != 0 {
@@ -2165,7 +2166,7 @@ mod tests {
                 }
                 let lengths = miniz_lengths(&freq, limit);
                 let used = lengths.iter().filter(|&&l| l != 0).count();
-                assert_eq!(used, freq.iter().filter(|&&f| f as u16 != 0).count());
+                assert_eq!(used, freq.iter().filter(|&&f| f % 65536 != 0).count());
                 assert!(lengths.iter().all(|&l| usize::from(l) <= limit));
                 if used > 1 {
                     let kraft: u64 = lengths.iter().filter(|&&l| l != 0).map(|&l| 1u64 << (limit - usize::from(l))).sum();
