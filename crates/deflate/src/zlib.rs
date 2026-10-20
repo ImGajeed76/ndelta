@@ -137,9 +137,12 @@ pub fn find(plain: &[u8], stream: &[u8]) -> Option<Settings> {
 pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
     let blocks = &inflated.blocks;
     let first = blocks.first()?;
-    if blocks.iter().all(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. })) {
-        return reproduces(&inflated.plain, Settings { level: 0, ..Settings::default() }, stream)
-            .then(|| Settings { level: 0, ..Settings::default() });
+    // Stored blocks only: level 0, or incompressible data at any level.
+    let stored = Settings { level: 0, ..Settings::default() };
+    if blocks.iter().all(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }))
+        && reproduces(&inflated.plain, stored, stream)
+    {
+        return Some(stored);
     }
     // zlib ends a block when it holds `lit_bufsize - 1` symbols (or at the end).
     let symbols = first.tokens.len();
@@ -189,6 +192,21 @@ pub fn candidates() -> impl Iterator<Item = Settings> {
             })
         })
     })
+}
+
+/// The length of the common prefix of `a` and `b` (as long as each other), eight bytes at a
+/// time.
+#[inline(always)]
+fn common(left: &[u8], right: &[u8]) -> usize {
+    let mut n = 0;
+    for (x, y) in left.as_chunks::<8>().0.iter().zip(right.as_chunks::<8>().0) {
+        let (x, y) = (u64::from_le_bytes(*x), u64::from_le_bytes(*y));
+        if x != y {
+            return n + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    n + left[n..].iter().zip(&right[n..]).take_while(|(x, y)| x == y).count()
 }
 
 /// zlib's `deflate_state`, for one call with all input.
@@ -404,11 +422,7 @@ impl<'a> Deflater<'a> {
             let m = cur;
             if w[m + best] == end && w[m + best - 1] == end1 && w[m] == w[scan] && w[m + 1] == w[scan + 1] {
                 // zlib takes the third bytes as equal (same hash) and compares from the fourth.
-                let len = 3 + w[scan + 3..scan + MAX_MATCH]
-                    .iter()
-                    .zip(&w[m + 3..m + MAX_MATCH])
-                    .take_while(|(a, b)| a == b)
-                    .count();
+                let len = 3 + common(&w[scan + 3..scan + MAX_MATCH], &w[m + 3..m + MAX_MATCH]);
                 if len > best {
                     self.match_start = m;
                     best = len;

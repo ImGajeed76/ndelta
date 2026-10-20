@@ -760,8 +760,8 @@ images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while the
 whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
-Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only)
-suffice.
+Bit 3 (8) allows manifest kinds 3 and 4 (below); it does not change the scan. Other bits are
+invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
 uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
@@ -770,6 +770,18 @@ deflate stream. The decoder recreates the deflate stream, adds the header before
 plain text's Adler-32 (big-endian) after it, and cuts the result into chunks of those sizes,
 each with its length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders
 expand a PNG only where this gives back its chunks exactly.
+
+**zlib settings (bit 3).** Kind 3 is a deflate stream (as kind 0) whose `extra` is 2 bytes of
+zlib settings, kind 4 a PNG stream (as kind 2) whose header bytes are followed by those 2 bytes
+instead of preflate corrections. Byte 0: `level | strategy << 4` (level 0–9; strategy 0
+default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) | (windowBits −
+9) << 4` (memLevel 1–9, windowBits 9–15); other values are invalid. The decoder deflates the
+plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
+strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
+data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
+these settings; at level 0 a stored block of 65,535 bytes at a time, the last one marked. Encoders
+write kinds 3 and 4 wherever some setting rebuilds the stream exactly, preflate corrections
+elsewhere.
 
 ## Level 0: raw operations (`0x36`)
 

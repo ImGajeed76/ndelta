@@ -102,6 +102,19 @@ fn finds_the_settings() {
 }
 
 #[test]
+fn incompressible_in_stored_blocks() {
+    // Random bytes at memory level 1: blocks of 127 literals, each stored (found by fuzzing).
+    let mut r = xorshift(3);
+    #[allow(clippy::cast_possible_truncation)]
+    let input: Vec<u8> = (0..1000).map(|_| r() as u8).collect();
+    for strategy in [Strategy::HuffmanOnly, Strategy::Default] {
+        let s = Settings { level: 9, mem_level: 1, window_bits: 11, strategy };
+        let out = deflate(&input, s);
+        assert_eq!(deflate(&input, find(&input, &out).unwrap()), out);
+    }
+}
+
+#[test]
 fn settings_bytes() {
     for s in ndelta_deflate::zlib::candidates() {
         assert_eq!(Settings::from_bytes(s.to_bytes()), Some(s));

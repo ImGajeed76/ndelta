@@ -224,7 +224,7 @@ dependencies = [
  "libc",
  "liblzma",
  "memchr",
- "miniz_oxide",
+ "ndelta-deflate",
  "preflate-rs",
 ]
 
