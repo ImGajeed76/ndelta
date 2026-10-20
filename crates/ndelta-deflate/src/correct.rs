@@ -72,6 +72,11 @@ struct Params {
     window_bits: u8,
     /// Three bytes hashed as miniz does (`v ^ v >> 17` of their little-endian value).
     miniz: bool,
+    /// Three-byte matches are dropped from 8192 back, not 4096 (miniz's normal levels).
+    far_8k: bool,
+    /// The chain length counts probes as miniz does: a candidate whose two bytes at the end
+    /// of the best match agree, or three that do not.
+    probes: bool,
 }
 
 /// The longest chain the predictor walks (twice zlib's level 9): it bounds the rebuild's work.
@@ -94,6 +99,8 @@ impl Params {
             four,
             window_bits,
             miniz: false,
+            far_8k: false,
+            probes: false,
         }
     }
 
@@ -123,7 +130,9 @@ impl Params {
                 | u8::from(self.four) << 2
                 | u8::from(self.slow) << 3
                 | u8::from(self.miniz) << 4
-                | u8::from(flags) << 5,
+                | u8::from(flags) << 5
+                | u8::from(self.far_8k) << 6
+                | u8::from(self.probes) << 7,
             self.hash_bits,
             self.window_bits,
         ]);
@@ -152,6 +161,8 @@ impl Params {
             four: flags & 4 != 0,
             window_bits,
             miniz: flags & 16 != 0,
+            far_8k: flags & 64 != 0,
+            probes: flags & 128 != 0,
         };
         match lengths {
             Some([good, lazy, nice, chain]) => (p.good, p.lazy, p.nice, p.chain) = (good, lazy, nice, chain),
@@ -164,8 +175,7 @@ impl Params {
             }
             None => return None,
         }
-        let ok = flags < 64
-            && !(p.four && p.miniz)
+        let ok = !(p.four && p.miniz)
             && (8..=16).contains(&hash_bits)
             && (9..=15).contains(&window_bits)
             && usize::from(p.nice) <= MAX_MATCH
@@ -286,6 +296,9 @@ impl<'a> Predictor<'a> {
         if pos + self.min() > self.plain.len() {
             return None;
         }
+        if self.p.probes {
+            return self.search_probes(pos, prev_len);
+        }
         let prev_len = prev_len.max(self.min() - 1);
         let mut chain = if prev_len >= self.good { self.chain >> 2 } else { self.chain };
         let nice = self.nice.min(self.plain.len() - pos);
@@ -332,10 +345,61 @@ impl<'a> Predictor<'a> {
         (best_dist > 0).then_some((best, best_dist))
     }
 
+    /// miniz's `find_match`: the probes of its probe number `chain` (fewer from the good length
+    /// on), each a candidate whose bytes at the end of the best match agree, or three chain
+    /// steps.
+    fn search_probes(&self, pos: usize, prev_len: usize) -> Option<(usize, usize)> {
+        let n = self.plain.len();
+        let max = MAX_MATCH.min(n - pos);
+        let mut best = prev_len.max(self.min() - 1);
+        if best >= max {
+            return None;
+        }
+        // miniz's counts from its level's probe number (`chain` here).
+        let probes_of = |n: usize| 1 + (n + 2) / 3;
+        let mut probes = if best >= self.good { probes_of(self.chain >> 2) } else { probes_of(self.chain) };
+        let mut best_dist = 0;
+        let mut link = self.head[self.hash(pos)];
+        'probe: loop {
+            probes -= 1;
+            if probes == 0 {
+                break;
+            }
+            let mut found = None;
+            for _ in 0..3 {
+                let c = match (link as usize).checked_sub(1) {
+                    Some(c) if c < pos && pos - c <= self.max_dist => c,
+                    _ => break 'probe,
+                };
+                let next = self.prev[c & (WINDOW - 1)];
+                link = if next as usize > c { 0 } else { next };
+                let dist = pos - c;
+                let at = pos + best;
+                if at < n && self.plain[at] == self.plain[at - dist] && self.plain[at - 1] == self.plain[at - 1 - dist] {
+                    found = Some(dist);
+                    break;
+                }
+            }
+            let Some(dist) = found else { continue };
+            if self.plain[pos] != self.plain[pos - dist] || self.plain[pos + 1] != self.plain[pos + 1 - dist] {
+                continue;
+            }
+            let len = self.length_at(pos, dist);
+            if len > best {
+                best = len;
+                best_dist = dist;
+                if len >= max.min(self.nice) {
+                    break;
+                }
+            }
+        }
+        (best_dist > 0).then_some((best, best_dist))
+    }
+
     /// A match zlib drops (filtered, or three bytes from far).
     fn keep(&self, m: Option<(usize, usize)>) -> Option<(usize, usize)> {
         m.filter(|&(len, dist)| {
-            !(self.slow && ((self.p.filtered && len <= 5) || (self.p.too_far && len == MIN_MATCH && dist > TOO_FAR)))
+            !(self.slow && ((self.p.filtered && len <= 5) || (self.p.too_far && len == MIN_MATCH && dist > if self.p.far_8k { 2 * TOO_FAR } else { TOO_FAR })))
         })
     }
 
@@ -905,6 +969,13 @@ fn choose(stream: &Stream) -> Vec<Params> {
     for level in [1u8, 2, 3, 4, 6, 9] {
         rank(Params { miniz: true, ..Params::level(level, 12, true, false, false, window_bits) }, &mut ranked);
     }
+    // miniz's normal levels: lazy matching up to 128, 32 as zlib's good, no nice length,
+    // three-byte matches dropped from 8 KiB, probes (about a chain step each) by level.
+    for (chain, slow) in [(16u16, true), (32, true), (128, true), (256, true), (512, true), (768, true), (1500, true), (6, false), (32, false)] {
+        let p = Params::level(9, 15, true, false, false, window_bits);
+        let lazy = if slow { 128 } else { 258 };
+        rank(Params { good: 32, lazy, nice: 258, chain, slow, far_8k: true, probes: true, ..p }, &mut ranked);
+    }
     ranked.sort_by_key(|r| r.0);
     let base = ranked[0].1;
     for hash_bits in 8..=16 {
@@ -916,6 +987,7 @@ fn choose(stream: &Stream) -> Vec<Params> {
     }
     if base.slow {
         rank(Params { too_far: !base.too_far, ..base }, &mut ranked);
+        rank(Params { far_8k: !base.far_8k, ..base }, &mut ranked);
     }
     if base.window_bits < 15 {
         rank(Params { window_bits: 15, ..base }, &mut ranked);

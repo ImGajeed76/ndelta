@@ -798,8 +798,12 @@ version byte (1), the predictor's settings (a byte: zlib's level 1–9 whose goo
 nice lengths and chain length they are, or 0 and those four as little-endian 16-bit values,
 nice 3–258, lazy and good at most 258, chain 1–8192; a flags byte: bit 0 TOO_FAR, bit 1
 filtered, bit 2 four-byte hashes, bit 3 lazy matching (as the level's, if one is named), bit 4
-miniz's hash, bit 5 wrong guesses coded by flags rather than runs, other bits invalid; hash
-bits 8–16; window bits 9–15), then a binary adaptive range coder's bytes (LZMA's
+miniz's hash, bit 5 wrong guesses coded by flags rather than runs, bit 6 three-byte
+matches dropped from 8192 back rather than 4096, bit 7 the chain counted as miniz counts
+probes (the chain length is then miniz's probe number `n`: `1 + (n + 2) / 3` probes, of
+`n / 4` from the good length on, each a candidate whose two bytes at the end of the best match
+agree, or three chain steps); hash bits 8–16; window bits 9–15), then a binary adaptive range
+coder's bytes (LZMA's
 coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
 left out).
 
