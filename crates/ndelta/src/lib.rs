@@ -731,7 +731,7 @@ fn code(
         segment_log = balanced_log(new.len(), threads, MIN_BINARY_SEGMENT_LOG + 1, segment_log);
     }
     let segment = 1usize << segment_log;
-    let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual);
+    let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual, segment);
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     if threads > 1 && new.len() >= 2 * segment && textual && !one_stream {
         // Text is parsed in windows on all threads, then coded both ways: as independent

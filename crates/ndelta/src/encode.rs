@@ -791,6 +791,64 @@ const UNMATCHED_GREEDY: usize = 99;
 
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
+const ONE_STREAM_SELF: usize = 10;
+
+/// Percentage of `UNMATCHED_SAMPLES` positions of `new` whose next 16 bytes occur earlier in
+/// `new`, before the window of `segment` bytes they are in: what windows parsed apart cannot
+/// copy. Positions at multiples of 8 are kept in a table, first occurrences only, so a
+/// sample's 16 bytes are found through the 8-byte key at one of its first 8 positions.
+/// (Slots are below the table size; positions below `ONE_STREAM_MAX` fit 32 bits.)
+#[allow(clippy::cast_possible_truncation)]
+fn self_share(new: &[u8], segment: usize) -> usize {
+    let last = new.len().saturating_sub(16);
+    if last == 0 || segment == 0 {
+        return 0;
+    }
+    let key = |p: usize| new[p..].first_chunk::<8>().map_or(0, |k| u64::from_le_bytes(*k));
+    let bits = (new.len() / 8 * 2).max(2).next_power_of_two().ilog2();
+    let slot = |k: u64| (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize;
+    let mask = (1usize << bits) - 1;
+    // Positions plus one (0: empty), with linear probing.
+    let mut table = vec![0u32; 1 << bits];
+    let mut p = 0;
+    while p + 8 <= new.len() {
+        let k = key(p);
+        let mut at = slot(k);
+        loop {
+            match table[at] {
+                0 => {
+                    table[at] = (p + 1) as u32;
+                    break;
+                }
+                q if key(q as usize - 1) == k => break,
+                _ => at = (at + 1) & mask,
+            }
+        }
+        p += 8;
+    }
+    let first = |k: u64| {
+        let mut at = slot(k);
+        loop {
+            match table[at] {
+                0 => return None,
+                q if key(q as usize - 1) == k => return Some(q as usize - 1),
+                _ => at = (at + 1) & mask,
+            }
+        }
+    };
+    let step = (last / UNMATCHED_SAMPLES).max(1);
+    let (mut tried, mut found) = (0, 0);
+    for i in (0..last).step_by(step) {
+        let start = i / segment * segment;
+        tried += 1;
+        let hit = (0..8).any(|j| {
+            first(key(i + j))
+                .is_some_and(|q| q >= j && q - j < start && new[q - j..q - j + 16] == new[i..i + 16])
+        });
+        found += usize::from(hit);
+    }
+    found * 100 / tried
+}
 
 /// Percentage of sampled places of new text that the base must miss for level 2 to
 /// build the suffix array (see `Config::text_suffix_array`).
@@ -3035,21 +3093,20 @@ impl<'a> Shared<'a> {
     }
 
     /// Whether `new` is parsed as one stream: text where the level says so, and at that level
-    /// also binary data up to `ONE_STREAM_MAX` that the base finds little of (at least
-    /// `ONE_STREAM_UNMATCHED`% of its samples), whose windows parsed apart cannot copy from
-    /// each other (a 8.7 MB CJK font after a rebuild: 3,859,991 bytes in segments, 3,226,112
-    /// as one stream; xz -9e 3,282,464). Executables' new versions are 30–61% unmatched,
-    /// fonts after a rebuild 85–96%.
-    pub(crate) fn one_stream(&self, new: &[u8], textual: bool) -> bool {
+    /// also binary data up to `ONE_STREAM_MAX` whose windows of `segment` bytes, parsed apart,
+    /// could not copy from each other: data the base finds little of (at least
+    /// `ONE_STREAM_UNMATCHED`% of its samples; a 8.7 MB CJK font after a rebuild: 3,859,991
+    /// bytes in segments, 3,226,112 as one stream; xz -9e 3,282,464), or that repeats itself
+    /// across windows (at least `ONE_STREAM_SELF`% of samples found before their window: a
+    /// 25.6 MB CJK font 66% unmatched, 13% self-repeating, 5,917,855 → 5,065,660 bytes, brotli
+    /// -D 5,335,708; gtk4 −4.5%). Executables' new versions are 30–61% unmatched and repeat
+    /// themselves across windows at 0–7% (dotnet corelib and ffmpeg 13–18% larger as one stream).
+    pub(crate) fn one_stream(&self, new: &[u8], textual: bool, segment: usize) -> bool {
         self.cfg.text_one_stream
-            && (textual || new.len() <= ONE_STREAM_MAX && {
-                let share = self.unmatched_share(new);
-                #[cfg(feature = "research")]
-                if std::env::var_os("NDSPLIT").is_some() {
-                    eprintln!("unmatched share {share}");
-                }
-                share >= ONE_STREAM_UNMATCHED
-            })
+            && (textual
+                || new.len() <= ONE_STREAM_MAX
+                    && (self.unmatched_share(new) >= ONE_STREAM_UNMATCHED
+                        || self_share(new, segment) >= ONE_STREAM_SELF))
     }
 
     /// The smallest segment size of binary data, from the usual `1 << log`.
