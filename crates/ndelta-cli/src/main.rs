@@ -26,6 +26,8 @@ Encoding options:
   --threads N       use N threads (default: every core); large inputs are split into segments
                     by thread count, so the delta can differ with N
   --no-containers   code gzip, zip, PNG, PDF and xz contents as they are, not expanded
+  --no-xz           code xz streams as they are (for decoders built without xz)
+  --no-base64       code base64 text as it is, not decoded
   -q                no summary line on stderr";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -226,6 +228,7 @@ fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
 }
 
 /// Parsed command line: positional arguments, the `-o` path and the options.
+#[allow(clippy::struct_excessive_bools)] // independent switches
 struct Parsed<'a> {
     positional: Vec<&'a str>,
     out: Option<&'a str>,
@@ -233,6 +236,8 @@ struct Parsed<'a> {
     stream: bool,
     threads: usize,
     containers: bool,
+    xz: bool,
+    base64: bool,
     quiet: bool,
 }
 
@@ -244,6 +249,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut stream = false;
     let mut threads = 0;
     let mut containers = true;
+    let (mut xz, mut base64) = (true, true);
     let mut quiet = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -254,6 +260,10 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             threads = n.parse().map_err(|_| format!("--threads: not a number: {n}"))?;
         } else if arg == "--no-containers" {
             containers = false;
+        } else if arg == "--no-xz" {
+            xz = false;
+        } else if arg == "--no-base64" {
+            base64 = false;
         } else if arg == "-q" {
             quiet = true;
         } else if arg == "-o" {
@@ -268,7 +278,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, containers, quiet })
+    Ok(Parsed { positional, out, level, stream, threads, containers, xz, base64, quiet })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -284,7 +294,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, containers, quiet } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, containers, xz, base64, quiet } = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
@@ -293,7 +303,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
             let options = ndelta::Options::level(level.unwrap_or(3))
                 .threads(threads)
-                .containers(containers);
+                .containers(containers)
+                .xz(xz)
+                .base64(base64);
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(
