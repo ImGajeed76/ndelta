@@ -835,15 +835,17 @@ pub(crate) fn encode(
     let analysed = parallel_map(&changed, threads, |&k| {
         let s = &found[k];
         let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, &base_streams, base));
-        let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads)?;
-        // Large corrections can cost more than they save: then the stream stays compressed.
-        if kind.corrected()
-            && data.len() * DOUBTFUL_SHARE > raw.len()
-            && !expansion_pays(options, base, other.map(|k| &base_streams[k]), s, raw, data.len())
-        {
-            return None;
-        }
-        Some((kind, data))
+        // Large corrections can cost more than they save: then the stream stays compressed
+        // (looked at early, from an estimate, and again).
+        let sizes = std::cell::OnceCell::new();
+        let pays = |corrections: usize| {
+            corrections * DOUBTFUL_SHARE <= raw.len() || {
+                let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
+                plain + corrections < compressed
+            }
+        };
+        let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads, &pays)?;
+        (!kind.corrected() || pays(data.len())).then_some((kind, data))
     });
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -921,7 +923,7 @@ pub(crate) fn encode(
 }
 
 /// Streams whose corrections are at least `1 / DOUBTFUL_SHARE` of their compressed bytes are
-/// expanded only where [`expansion_pays`].
+/// expanded only where they pay ([`expansion_sizes`]).
 const DOUBTFUL_SHARE: usize = 20;
 
 /// The base stream most like new stream `s` (its index): the zip entry of the same name, else
@@ -968,23 +970,24 @@ fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain
     Some((plain, tokens))
 }
 
-/// Whether expanding new stream `s` (compressed bytes `raw`, rebuilt by `corrections` bytes)
-/// pays: whether a delta of its plain text against `other`'s, plus the corrections, is smaller
-/// than one of its compressed bytes against `other`'s (both at the level asked for).
-fn expansion_pays(options: Options, base: &[u8], other: Option<&Stream>, s: &Stream, raw: &[u8], corrections: usize) -> bool {
+/// What expanding new stream `s` (compressed bytes `raw`) is weighed by: the size of a delta of
+/// its plain text against `other`'s, and of one of its compressed bytes against `other`'s
+/// (both at the level asked for). It pays where the first plus the corrections is smaller.
+fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &Stream, raw: &[u8]) -> (usize, usize) {
     let quick = options.containers(false).threads(1);
     let (base_plain, base_raw): (&[u8], &[u8]) = match other {
         Some(b) => (&b.plain, &base[b.start..b.start + b.len]),
         None => (&[], &[]),
     };
-    crate::encode_with(base_plain, &s.plain, quick).len() + corrections < crate::encode_with(base_raw, raw, quick).len()
+    (crate::encode_with(base_plain, &s.plain, quick).len(), crate::encode_with(base_raw, raw, quick).len())
 }
 
 /// What rebuilds the `compressed` bytes of stream `s` from its plain text, if they can be
 /// rebuilt exactly: the kind of rebuild ([`Kind::Zlib`] where zlib's deflate writes them,
 /// else [`Kind::Corrected`], or [`Kind::Followed`] where the corrections guess from the base
 /// stream `other`: its index, the base and the stream) and its data.
-fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize) -> Option<(Kind, Vec<u8>)> {
+/// `pays` says whether corrections of a size would pay (asked early, from an estimate).
+fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
     let other = other.filter(|o| o.2.kind != Kind::Xz && o.2.kind.png() == s.kind.png());
     let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
@@ -994,9 +997,9 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
-        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source),
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, pays),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
-            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source)?;
+            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, pays)?;
             if zlib {
                 return Some((Kind::Zlib, data));
             }
@@ -1026,7 +1029,7 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 /// What rebuilds the raw deflate stream `deflate` from `plain`: a zlib recipe (`true`) if
 /// zlib's deflate writes it, else corrections, which may guess from the base stream `source`
 /// (then its index).
-fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>) -> Option<(bool, Vec<u8>, Option<usize>)> {
+fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn Fn(usize) -> bool) -> Option<(bool, Vec<u8>, Option<usize>)> {
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
@@ -1036,7 +1039,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>) -> Option<(
     }
     let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
     let base = tokens.and_then(|(plain, tokens)| ndelta_deflate::correct::Base::from_packed(plain, tokens));
-    let data = ndelta_deflate::correct::corrections_reusing(&inflated, deflate, base.as_ref())?;
+    let data = ndelta_deflate::correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
     let followed = source.filter(|_| ndelta_deflate::correct::reuses(&data)).map(|s| s.0);
     Some((false, data, followed))
 }
@@ -1044,7 +1047,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>) -> Option<(
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
 /// the chunk sizes, the zlib header and a zlib recipe or corrections, if the chunks come out
 /// exactly as they are (their CRCs and the Adler-32 checksum right).
-fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>) -> Option<(Kind, Vec<u8>)> {
+fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
     let adler = adler32(plain);
@@ -1054,7 +1057,7 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>) -> Optio
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source)?;
+    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source, pays)?;
     out.extend_from_slice(&data);
     if is_zlib {
         return Some((Kind::ZlibPng, out));

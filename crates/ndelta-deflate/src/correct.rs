@@ -917,7 +917,7 @@ const fn as_guess(t: Token) -> Option<(usize, usize)> {
 /// The make-up of the corrections of `stream` (research).
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
-    let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream)[0] };
+    let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream, &|_| true)[0] };
     let mut st = Stats { settings: alloc::format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, &mut st);
     st
@@ -1444,7 +1444,9 @@ fn encode_header(e: &mut Encoder, m: &mut Model, trees: &mut Trees, h: &Header, 
 /// The predictor's settings with the fewest wrong guesses over the first `TRIAL` plain
 /// bytes: the level (with three- or four-byte hashes), then the hash size, then the filters.
 #[allow(clippy::too_many_lines)]
-fn choose(stream: &Stream) -> Vec<Params> {
+/// None where, after the first ranking, `pays` says corrections of an estimated size (from
+/// the best's wrong guesses on the short stretches) would not pay.
+fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
     // Stretches spread over the text (a stream can change its ways after its start): short
     // ones to rank the settings, longer ones to pick among the best few.
     let n = stream.plain.len();
@@ -1518,6 +1520,10 @@ fn choose(stream: &Stream) -> Vec<Params> {
         rank(Params { good: 32, lazy, nice: 258, chain, slow, far_8k: true, probes: true, ..p }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
+    let short_tokens = tokens_within(stream, &short);
+    if !pays(ranked[0].0 * stream.tokens.len() / short_tokens.max(1) * EST_BYTES_PER_WRONG.0 / EST_BYTES_PER_WRONG.1) {
+        return Vec::new();
+    }
     let base = ranked[0].1;
     for hash_bits in 8..=16 {
         for filtered in [false, true] {
@@ -1605,6 +1611,25 @@ const STRETCH_GROWTH: usize = 4;
 /// stretches would be most of the stream).
 const SHORT_STREAM: usize = 2 * TRIAL;
 
+/// Bytes of corrections per wrong guess, at the least (as a fraction), for the early estimate.
+const EST_BYTES_PER_WRONG: (usize, usize) = (3, 4);
+
+/// How many tokens start within the plain `ranges`.
+fn tokens_within(stream: &Stream, ranges: &[(usize, usize)]) -> usize {
+    let (mut pos, mut count) = (0usize, 0usize);
+    for b in &stream.blocks {
+        if let Coding::Stored { len, .. } = b.coding {
+            pos += usize::from(len);
+            continue;
+        }
+        for &t in &stream.tokens[b.tokens.clone()] {
+            count += usize::from(ranges.iter().any(|&(from, to)| pos >= from && pos < to));
+            pos += token_len(t);
+        }
+    }
+    count
+}
+
 /// Settings ranked on the short stretches that go on to the long ones (with the best two
 /// before tuning).
 const RANKED: usize = 4;
@@ -1648,9 +1673,16 @@ pub fn reuses(corrections: &[u8]) -> bool {
 /// [`rebuild_reusing`]).
 #[must_use]
 pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>) -> Option<Vec<u8>> {
+    corrections_if(stream, raw, base, &|_| true)
+}
+
+/// As [`corrections_reusing`], unless `pays` says corrections of about the size it is given
+/// (estimated early, before most of the work) would not pay.
+#[must_use]
+pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool) -> Option<Vec<u8>> {
     let dbg = std::env::var_os("NDCHOOSE").is_some();
     let miniz_trees = miniz_trees(stream);
-    let finalists: Vec<Params> = choose(stream).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
+    let finalists: Vec<Params> = choose(stream, pays).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
     // A short stream's finalists are all coded (the best `FULL_TRIES` so far in wrong
     // guesses going on to the end); a longer one's best few, each stopped at a quarter more
     // wrong guesses than the best's.
