@@ -91,7 +91,18 @@ macro_rules! dispatch {
     };
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+macro_rules! dispatch {
+    ($search:ident($($arg:expr),*)) => {{
+        #[allow(unsafe_code)]
+        // SAFETY: NEON is part of every AArch64 processor.
+        unsafe {
+            neon::$search($($arg),*)
+        }
+    }};
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 macro_rules! dispatch {
     ($search:ident($($arg:expr),*)) => {
         plain::$search($($arg),*)
@@ -172,7 +183,7 @@ macro_rules! searches {
 }
 
 /// Plain Rust.
-#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), allow(dead_code))]
 mod plain {
     use super::{LANES, rarest};
 
@@ -206,6 +217,37 @@ mod sse2 {
             // SAFETY: `half` holds 16 bytes; the load has no alignment requirement.
             let bytes = unsafe { _mm_loadu_si128(half.as_ptr().cast::<__m128i>()) };
             _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, byte)).cast_unsigned()
+        };
+        half(low) | half(high) << 16
+    }
+}
+
+/// NEON (AArch64): two 16-byte compares per step; the bit mask comes from summing each half's
+/// matching lanes weighted 1, 2, 4, … 128 (NEON has no move-mask instruction).
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{LANES, rarest};
+    use core::arch::aarch64::{vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8};
+
+    searches!(#[target_feature(enable = "neon")]);
+
+    /// Lane weights for the bit mask.
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn equal(chunk: &[u8; LANES], byte: u8) -> u32 {
+        let byte = vdupq_n_u8(byte);
+        #[allow(unsafe_code)]
+        // SAFETY: `WEIGHTS` holds 16 bytes.
+        let weights = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
+        let (low, high) = chunk.split_at(16);
+        let half = |half: &[u8]| {
+            #[allow(unsafe_code)]
+            // SAFETY: `half` holds 16 bytes; the load has no alignment requirement.
+            let bytes = unsafe { vld1q_u8(half.as_ptr()) };
+            let bits = vandq_u8(vceqq_u8(bytes, byte), weights);
+            u32::from(vaddv_u8(vget_low_u8(bits))) | u32::from(vaddv_u8(vget_high_u8(bits))) << 8
         };
         half(low) | half(high) << 16
     }
@@ -298,6 +340,11 @@ mod tests {
             ("dispatched", super::find),
             ("plain", |h, n| with(h, n, super::plain::find_byte, super::plain::find_pair)),
         ];
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is part of every AArch64 processor.
+            all.push(("neon", |h, n| with(h, n, |h, b| unsafe { super::neon::find_byte(h, b) }, |h, n| unsafe { super::neon::find_pair(h, n) })));
+        }
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY: SSE2 is part of every x86-64 processor.
