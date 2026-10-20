@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# Only a research switch read from the environment; without it the crate is `no_std`.
+std = []
+
 [dependencies]
 
 [lints]

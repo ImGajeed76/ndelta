@@ -1,12 +1,44 @@
 //! A binary adaptive range coder (as LZMA's, with a 32-bit range, but 15-bit probabilities moved a
 //! 32nd of the way each time), with helpers for numbers.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 /// Probability of a zero, in 1/2048.
 pub(crate) type Prob = u16;
 const BITS: u32 = 15;
 const HALF: Prob = 1 << (BITS - 1);
 const MOVE: u32 = 5;
 const TOP: u32 = 1 << 24;
+
+/// The cost of a bit whose probability is `p`, in 1/16 bits, by the top 7 bits of `p` (log2
+/// by repeated squaring, as LZMA's price table).
+static COSTS: [u8; 128] = costs();
+
+const fn costs() -> [u8; 128] {
+    let mut table = [0u8; 128];
+    let mut k = 0;
+    while k < 128 {
+        let mut w: u32 = (k << 4) + 8;
+        let mut bits: u32 = 0;
+        let mut j = 0;
+        while j < 4 {
+            w *= w;
+            bits <<= 1;
+            while w >= 1 << 16 {
+                w >>= 1;
+                bits += 1;
+            }
+            j += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            table[k as usize] = ((11 << 4) - 15 - bits) as u8;
+        }
+        k += 1;
+    }
+    table
+}
 
 pub(crate) struct Encoder {
     /// Bits coded so far, by their probabilities (research).
@@ -47,8 +79,8 @@ impl Encoder {
 
     #[inline]
     pub(crate) fn bit(&mut self, p: &mut Prob, bit: bool) {
-        let zero = f64::from(*p) / f64::from(1u32 << BITS);
-        self.cost -= if bit { (1.0 - zero).log2() } else { zero.log2() };
+        let p_bit = if bit { (1 << BITS) - *p } else { *p };
+        self.cost += f64::from(COSTS[usize::from(p_bit >> (BITS - 7))]) / 16.0;
         let bound = (self.range >> BITS) * u32::from(*p);
         if bit {
             self.low += u64::from(bound);

@@ -17,6 +17,8 @@
 //!
 //! The cursor starts at 0 and moves to the end of every base copy.
 
+use crate::prelude::*;
+
 use crate::codec::{Src, State};
 use crate::encode::Ops;
 use crate::{Error, read_varint, write_varint};
@@ -150,7 +152,7 @@ struct Writer {
     out: Vec<u8>,
     cursor: usize,
     /// Literals not written yet, as a range of the new data (adjacent runs merge).
-    literals: std::ops::Range<usize>,
+    literals: core::ops::Range<usize>,
 }
 
 impl Writer {
@@ -287,27 +289,17 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
     let mut parts = Vec::with_capacity(count);
     let mut rest: &mut [u8] = &mut out;
     for &(len, body) in &table {
-        let (part, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        let (part, tail) = core::mem::take(&mut rest).split_at_mut(len);
         parts.push((part, &delta[pos..pos + body]));
         pos += body;
         rest = tail;
     }
     let per = count.div_ceil(crate::threads_available()).max(1);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = parts
-            .chunks_mut(per)
-            .map(|group| {
-                scope.spawn(move || {
-                    group
-                        .iter_mut()
-                        .try_for_each(|(part, body)| decode_into(base, body, part))
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .try_for_each(|w| w.join().unwrap_or(Err(Error::Corrupt)))
-    })?;
+    let jobs: Vec<_> = parts
+        .chunks_mut(per)
+        .map(|group| move || group.iter_mut().try_for_each(|(part, body)| decode_into(base, body, part)))
+        .collect();
+    crate::sync::run_all(jobs).into_iter().collect::<Result<(), Error>>()?;
     Ok(out)
 }
 
@@ -380,28 +372,28 @@ fn decode_parallel(
     let ops = operations(base, delta, pos, new_len)?;
     let mut out = vec![0u8; new_len];
     let per = new_len.div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut rest: &mut [u8] = &mut out;
-        let (mut done, mut first) = (0, 0);
-        for t in 1..=threads {
-            // Parts end where an operation starts.
-            let last = ops.partition_point(|o| o.0 < (t * per).min(new_len));
-            let stop = ops.get(last).map_or(new_len, |o| o.0);
-            let (part, tail) = std::mem::take(&mut rest).split_at_mut(stop - done);
-            let (mine, start) = (&ops[first..last], done);
-            scope.spawn(move || {
-                for &(at, len, from) in mine {
-                    let dst = &mut part[at - start..at - start + len];
-                    match from {
-                        From::Delta(p) => dst.copy_from_slice(&delta[p..p + len]),
-                        From::Base(p) => dst.copy_from_slice(&base[p..p + len]),
-                        From::Back(_) => {}
-                    }
+    let mut jobs = Vec::with_capacity(threads);
+    let mut rest: &mut [u8] = &mut out;
+    let (mut done, mut first) = (0, 0);
+    for t in 1..=threads {
+        // Parts end where an operation starts.
+        let last = ops.partition_point(|o| o.0 < (t * per).min(new_len));
+        let stop = ops.get(last).map_or(new_len, |o| o.0);
+        let (part, tail) = core::mem::take(&mut rest).split_at_mut(stop - done);
+        let (mine, start) = (&ops[first..last], done);
+        jobs.push(move || {
+            for &(at, len, from) in mine {
+                let dst = &mut part[at - start..at - start + len];
+                match from {
+                    From::Delta(p) => dst.copy_from_slice(&delta[p..p + len]),
+                    From::Base(p) => dst.copy_from_slice(&base[p..p + len]),
+                    From::Back(_) => {}
                 }
-            });
-            (rest, done, first) = (tail, stop, last);
-        }
-    });
+            }
+        });
+        (rest, done, first) = (tail, stop, last);
+    }
+    crate::sync::run_all(jobs);
     for &(at, len, from) in &ops {
         if let From::Back(dist) = from {
             let from = at - dist;

@@ -4,6 +4,8 @@
 //! the byte that follows the copy's source (where a row copied from the row before differs,
 //! its byte there predicts the new one). A 4.2 MB CSV: 259 → 187 KB (simulated), decoded as fast.
 
+use crate::prelude::*;
+
 use crate::Error;
 use crate::codec::{DIAGONAL, NEAR_MIN_DIST, REPS, Src, State};
 use crate::fast::{FastState, Ops};
@@ -373,7 +375,7 @@ fn encode_in(
     // Sources, lengths and literals in streams of their own (each symbol's raw bits with
     // it), in front of the main one (header, runs) that gives their sizes: the decoder's
     // symbol chains then overlap instead of waiting on one bit position.
-    let mut parts: [Vec<Item>; GROUPS] = std::array::from_fn(|_| Vec::new());
+    let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
     let mut last = RUNS;
     for &item in &items {
         if let Item::Symbol { group, .. } = item {

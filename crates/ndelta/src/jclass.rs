@@ -6,7 +6,9 @@
 //! of equal shifts); both sides rewrite the base's references into the new numbering before
 //! the delta, which then finds unchanged code unchanged.
 
-use std::collections::HashMap;
+use crate::prelude::*;
+
+use alloc::collections::BTreeMap;
 
 use crate::{Error, read_varint, write_varint};
 
@@ -188,7 +190,7 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
             .collect()
     };
     let (kb, kn) = (keys(&pb, base), keys(&pn, new));
-    let mut index: HashMap<&[u8], u16> = HashMap::with_capacity(kn.len());
+    let mut index: BTreeMap<&[u8], u16> = BTreeMap::new();
     for (k, key) in kn.iter().enumerate() {
         if let Some(key) = key {
             #[allow(clippy::cast_possible_truncation)]

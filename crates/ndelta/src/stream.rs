@@ -5,6 +5,8 @@
 //! each window becomes an independent segment, so memory stays at the index plus a few
 //! windows. For a base too large for memory, pass a memory map of it.
 
+use crate::prelude::*;
+
 use std::io::{self, Read, Write};
 
 use crate::{

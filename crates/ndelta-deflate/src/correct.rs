@@ -12,6 +12,10 @@
 //! The approach is preflate's (Dirk Steinke's preflate and its Rust port `preflate-rs`):
 //! predict with a deflate-like matcher, code the differences.
 
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::Error;
 use crate::inflate::{CL_ORDER, Coding, Header, Stream, Token, inflate_tokens};
 use crate::rc::{Decoder, Encoder, Number, Prob, Tree, prob};
@@ -639,7 +643,7 @@ pub struct Stats {
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
     let best = choose(stream)[0];
-    let mut st = Stats { settings: format!("{best:?}"), ..Stats::default() };
+    let mut st = Stats { settings: alloc::format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, &mut st);
     st
 }
@@ -955,8 +959,9 @@ fn choose(stream: &Stream) -> Vec<Params> {
     let mut ranked: Vec<(usize, Params)> = Vec::new();
     let rank = |p: Params, ranked: &mut Vec<(usize, Params)>| {
         let w = wrong(p, &short);
+        #[cfg(feature = "std")]
         if std::env::var_os("NDCHOOSE").is_some() {
-            eprintln!("{p:?}: {w}");
+            std::eprintln!("{p:?}: {w}");
         }
         ranked.push((w, p));
     };
@@ -1234,9 +1239,9 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
                             let cands = pr.candidates(pos, len, if try_guess { gdist } else { 0 });
                             let k = m.hop[g].decode(&mut d) as usize;
                             match k.cmp(&cands.len()) {
-                                std::cmp::Ordering::Less => cands[k],
-                                std::cmp::Ordering::Equal => d.direct(15) as usize + 1,
-                                std::cmp::Ordering::Greater => return Err(Error::Corrupt),
+                                core::cmp::Ordering::Less => cands[k],
+                                core::cmp::Ordering::Equal => d.direct(15) as usize + 1,
+                                core::cmp::Ordering::Greater => return Err(Error::Corrupt),
                             }
                         };
                         if dist > pos || pr.length_at(pos, dist) < len {
@@ -1403,6 +1408,7 @@ fn write_header(w: &mut BitWriter, h: &Header) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::zlib::{Settings, deflate};
+    use alloc::format;
 
     #[test]
     fn rebuilds_zlib_streams() {

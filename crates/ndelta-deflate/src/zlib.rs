@@ -7,6 +7,9 @@
 //! `Z_NO_FLUSH` calls ending in `Z_FINISH`. Level 0 is modelled with output buffers large
 //! enough for whole stored blocks.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::inflate::{Stream, Token};
 use crate::trees::Blocks;
 
@@ -480,7 +483,7 @@ impl<'a> Deflater<'a> {
     /// zlib's `deflateSetDictionary` (raw deflate) before any input: the window and the hash
     /// chains hold `dict` (its last window's worth).
     fn set_dictionary(&mut self, dict: &'a [u8]) {
-        let input = std::mem::replace(&mut self.input, &dict[dict.len().saturating_sub(self.w_size)..]);
+        let input = core::mem::replace(&mut self.input, &dict[dict.len().saturating_sub(self.w_size)..]);
         self.read = 0;
         self.fill_window();
         while self.lookahead >= MIN_MATCH {

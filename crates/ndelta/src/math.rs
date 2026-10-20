@@ -1,0 +1,100 @@
+//! Floating-point functions that `core` lacks, the same on every platform (the platform's
+//! `log2` differs between C libraries in the last bits, and decisions compare these values).
+
+/// The base-2 logarithm of `x`: within a few units in the last place, exact for powers of two.
+pub(crate) fn log2(x: f64) -> f64 {
+    const SQRT_2: f64 = core::f64::consts::SQRT_2;
+    // 1/(2k+1): ln(m) = 2 atanh(s) = 2 (s + s³/3 + s⁵/5 + …).
+    const ODD: [f64; 12] = [
+        1.0,
+        1.0 / 3.0,
+        1.0 / 5.0,
+        1.0 / 7.0,
+        1.0 / 9.0,
+        1.0 / 11.0,
+        1.0 / 13.0,
+        1.0 / 15.0,
+        1.0 / 17.0,
+        1.0 / 19.0,
+        1.0 / 21.0,
+        1.0 / 23.0,
+    ];
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return x;
+    }
+    let bits = x.to_bits();
+    if bits >> 52 == 0 {
+        // Subnormal: scale into the normal range.
+        return log2(x * f64::from_bits((1023 + 54) << 52)) - 54.0;
+    }
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    let mut exponent = ((bits >> 52) as i32) - 1023;
+    let mut m = f64::from_bits((bits & ((1 << 52) - 1)) | (1023 << 52));
+    if m > SQRT_2 {
+        m *= 0.5;
+        exponent += 1;
+    }
+    // |s| < 0.172: twelve terms reach the last bit.
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let mut sum = ODD[11];
+    for &c in ODD[..11].iter().rev() {
+        // Two roundings, no fused multiply-add: the same on every target.
+        sum = sum * s2 + c;
+    }
+    f64::from(exponent) + 2.0 * s * sum * core::f64::consts::LOG2_E
+}
+
+/// `x` rounded to the nearest integer, halves away from zero, for `0 <= x < 2^64`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+pub(crate) fn round_u64(x: f64) -> u64 {
+    let whole = x as u64;
+    whole + u64::from(x - whole as f64 >= 0.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log2_close_to_std() {
+        for k in -1074i32..1024 {
+            #[allow(clippy::cast_sign_loss)]
+            let power = f64::from_bits(if k >= -1022 { ((k + 1023) as u64) << 52 } else { 1 << (k + 1074) });
+            assert_eq!(log2(power), f64::from(k), "{k}");
+        }
+        let mut worst = 0.0f64;
+        let mut x = 1e-300f64;
+        while x < 1e300 {
+            for y in [x, x * 1.000_001, x * 1.414, x * 1.415, x * 1.9999] {
+                let (ours, std) = (log2(y), y.log2());
+                worst = worst.max(((ours - std) / std.abs().max(1e-3)).abs());
+            }
+            x *= 1.37;
+        }
+        for c in 1..100_000u32 {
+            let y = f64::from(c) / 99_991.0;
+            let (ours, std) = (log2(y), y.log2());
+            assert!((ours - std).abs() <= 4.0 * f64::EPSILON * std.abs().max(1.0), "{y}: {ours} {std}");
+        }
+        assert!(worst < 1e-15, "{worst}");
+        assert_eq!(log2(0.0), f64::NEG_INFINITY);
+        assert!(log2(-1.0).is_nan());
+        assert!(log2(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn round_as_std() {
+        for x in [0.0f64, 0.499_999_999_999_999_94, 0.5, 1.5, 2.5, 1e15 + 0.5, 3.7, 12345.499] {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let expected = x.round() as u64;
+            assert_eq!(round_u64(x), expected, "{x}");
+        }
+    }
+}

@@ -4,6 +4,8 @@
 //! Block layout: a mode byte, then for rANS the frequency table, the four final states and
 //! the renormalization bytes, read forwards by the decoder.
 
+use crate::prelude::*;
+
 use crate::Error;
 
 const SCALE_BITS: u32 = 12;

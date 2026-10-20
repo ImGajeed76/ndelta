@@ -1,3 +1,5 @@
+
+use crate::prelude::*;
 use crate::codec::{
     DIAGONAL, InlineModels, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, REPS, Src, State,
 };
@@ -138,12 +140,25 @@ const HUGE_SHIFT: u32 = 27;
 /// Positions are stored as `u32`; data beyond this is reached only through reps and target copies.
 const MAX_INDEXED: usize = u32::MAX as usize - 1;
 
-thread_local! {
-    /// Dropped index tables of this thread, reused so that a new one is cleared in memory
-    /// already mapped instead of faulting in fresh zeroed pages; each with a bound on the
-    /// slot values it holds.
-    static SPARE_SLOTS: std::cell::RefCell<Vec<(Vec<u32>, u32)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Dropped index tables, reused so that a new one is cleared in memory already mapped
+/// instead of faulting in fresh zeroed pages; each with a bound on the slot values it holds.
+type Spare = Vec<(Vec<u32>, u32)>;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// This thread's spare tables.
+    static SPARE_SLOTS: core::cell::RefCell<Spare> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` on the spare tables: this thread's with `std`, else the program's.
+fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
+    #[cfg(feature = "std")]
+    return SPARE_SLOTS.with_borrow_mut(f);
+    #[cfg(not(feature = "std"))]
+    {
+        static SPARE: crate::sync::Lock<Spare> = crate::sync::Lock::new(Vec::new());
+        f(&mut SPARE.lock())
+    }
 }
 
 /// Index tables up to this many slots (16 MiB) are kept for reuse, at most `SPARE_TABLES`
@@ -260,8 +275,8 @@ struct Index<const LEN: usize> {
 impl<const LEN: usize> Drop for Index<LEN> {
     fn drop(&mut self) {
         if self.slots.capacity() <= SPARE_MAX_SLOTS {
-            let table = (std::mem::take(&mut self.slots), self.top);
-            SPARE_SLOTS.with_borrow_mut(|spare| {
+            let table = (core::mem::take(&mut self.slots), self.top);
+            with_spare(|spare| {
                 if spare.len() < SPARE_TABLES {
                     spare.push(table);
                 } else if let Some(k) = (0..spare.len()).min_by_key(|&k| spare[k].0.capacity())
@@ -280,7 +295,7 @@ impl<const LEN: usize> Index<LEN> {
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         let size = ways << bits;
-        let (mut slots, used) = SPARE_SLOTS.with_borrow_mut(|spare| {
+        let (mut slots, used) = with_spare(|spare| {
             // The smallest table that is large enough, else the largest.
             let fits = (0..spare.len())
                 .filter(|&k| spare[k].0.capacity() >= size)
@@ -420,16 +435,20 @@ impl<const LEN: usize> Index<LEN> {
             }
             out
         });
-        std::thread::scope(|scope| {
-            for (part, slots) in self.slots.chunks_mut(ways << shift).enumerate() {
-                let sorted = &sorted;
+        let sorted = &sorted;
+        let jobs: Vec<_> = self
+            .slots
+            .chunks_mut(ways << shift)
+            .enumerate()
+            .map(|(part, slots)| {
                 let mine = sorted
                     .iter()
                     .flat_map(move |by_part| by_part[part].iter())
                     .map(|&(h, value)| (h as usize, value));
-                scope.spawn(move || fill_slots(slots, ways, mine));
-            }
-        });
+                move || fill_slots(slots, ways, mine)
+            })
+            .collect();
+        crate::sync::run_all(jobs);
     }
 
     /// Starts loading the bucket of `pos` into the cache.
@@ -531,7 +550,7 @@ fn fill_buckets<const WAYS: usize>(slots: &mut [u32], hashed: impl Iterator<Item
     let mut n = 0;
     for (h, value) in hashed {
         prefetch(buckets, h);
-        let (old_h, old_value) = std::mem::replace(&mut ring[n % FILL_AHEAD], (h, value));
+        let (old_h, old_value) = core::mem::replace(&mut ring[n % FILL_AHEAD], (h, value));
         if n >= FILL_AHEAD {
             push(&mut buckets[old_h], old_value);
         }
@@ -552,8 +571,8 @@ fn prefetch<T>(slots: &[T], at: usize) {
         // SAFETY: a prefetch only hints the cache; it neither reads into the program nor
         // faults, and the address is that of a live element anyway.
         unsafe {
-            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
-                std::ptr::from_ref(slot).cast(),
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                core::ptr::from_ref(slot).cast(),
             );
         }
     }
@@ -893,7 +912,7 @@ fn looks_random(data: &[u8]) -> bool {
         .filter(|&&c| c > 0)
         .map(|&c| {
             let p = f64::from(c) / total;
-            -p * p.log2()
+            -p * crate::math::log2(p)
         })
         .sum();
     bits >= RANDOM_BITS
@@ -1335,7 +1354,7 @@ const fn kind_index(src: Src) -> usize {
 
 /// The static length prices of each [`kind_index`], by length below `LEN_ROW`.
 fn fast_length_rows() -> &'static [[u32; LEN_ROW]; 5] {
-    static ROWS: std::sync::OnceLock<[[u32; LEN_ROW]; 5]> = std::sync::OnceLock::new();
+    static ROWS: crate::sync::Once<[[u32; LEN_ROW]; 5]> = crate::sync::Once::new();
     ROWS.get_or_init(|| {
         let prices = crate::fast::prices();
         [
@@ -1347,7 +1366,7 @@ fn fast_length_rows() -> &'static [[u32; LEN_ROW]; 5] {
         ]
         .map(|src| {
             let table = prices.lengths_for(src);
-            std::array::from_fn(|l| crate::fast::Prices::length_in(table, l.max(1)))
+            core::array::from_fn(|l| crate::fast::Prices::length_in(table, l.max(1)))
         })
     })
 }
@@ -1409,7 +1428,7 @@ struct Parser<'a> {
     runs: Runs,
     path: Vec<(Option<Src>, usize)>,
     sa: Option<&'a crate::sa::SaIndex>,
-    sa_buf: std::cell::RefCell<Vec<(usize, usize)>>,
+    sa_buf: core::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
     misses: usize,
     /// Position of the block the optimal parser is working on.
@@ -1421,7 +1440,7 @@ struct Parser<'a> {
     full_len: usize,
     /// Set when this parse gives up: it already holds too much to be the small delta it was
     /// tried for (see [`Shared::with_abandon`]).
-    abandon: Option<&'a std::sync::atomic::AtomicBool>,
+    abandon: Option<&'a core::sync::atomic::AtomicBool>,
     /// Bytes at the start and at the end of the whole new data that equal those of the base.
     prefix: usize,
     suffix: usize,
@@ -1614,7 +1633,7 @@ impl Parser<'_> {
             OLDER_TARGETS
         };
         for dist in
-            std::iter::once(st.target_dist()).chain(st.older_targets().into_iter().take(older))
+            core::iter::once(st.target_dist()).chain(st.older_targets().into_iter().take(older))
         {
             if dist != 0 && dist <= i {
                 let len = match_len(&self.new[i - dist..], rest);
@@ -1642,7 +1661,7 @@ impl Parser<'_> {
     ) -> bool {
         cands.clear();
         // The longest left-out candidate, counting the bytes taken back.
-        let known = std::cell::Cell::new(0);
+        let known = core::cell::Cell::new(0);
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
         self.repeat_candidates(st, i, rest, cands);
         let mut base_cand = |p: usize, cands: &mut Vec<Cand>| {
@@ -1674,7 +1693,7 @@ impl Parser<'_> {
             return known.get() > 0 || !cands.is_empty();
         }
         if let Some(sa) = self.sa {
-            let mut found = std::mem::take(&mut *self.sa_buf.borrow_mut());
+            let mut found = core::mem::take(&mut *self.sa_buf.borrow_mut());
             found.clear();
             sa.matches(
                 i + self.offset,
@@ -1794,8 +1813,8 @@ impl Parser<'_> {
         self.links.clear();
         self.links.push(UNLINKED);
         self.states.clear();
-        let mut cands = std::mem::take(&mut self.cands);
-        let mut runs = std::mem::take(&mut self.runs);
+        let mut cands = core::mem::take(&mut self.cands);
+        let mut runs = core::mem::take(&mut self.runs);
         let mut furthest = 0;
         let mut end = limit;
         let mut j = 0;
@@ -1863,7 +1882,7 @@ impl Parser<'_> {
                         && let Some((skip, len)) = self.diagonal_detour(&st, i, c.len, src)
                     {
                         self.path_to(j);
-                        self.path.extend(std::iter::repeat_n((None, 1), skip));
+                        self.path.extend(core::iter::repeat_n((None, 1), skip));
                         self.path.push((Some(Src::Rep(DIAGONAL)), len));
                         self.emit_path(start);
                         return i + skip + len;
@@ -2271,7 +2290,7 @@ impl Parser<'_> {
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
                     }
                     #[cfg(feature = "research")]
-                    if std::env::var_os("NDTRACE").is_some() {
+                    if crate::sync::env("NDTRACE") {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
                     }
                     let ctx = self.literal_context(i);
@@ -2331,7 +2350,7 @@ impl Parser<'_> {
                         stats::add(24 + kind, 1 << crate::rc::PRICE_FRAC);
                     }
                     #[cfg(feature = "research")]
-                    if std::env::var_os("NDTRACE").is_some() {
+                    if crate::sync::env("NDTRACE") {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
                     let ctx = self.prev(i);
@@ -2497,7 +2516,7 @@ impl Parser<'_> {
             if let Some(flag) = self.abandon
                 && (self.ops.len() > ABANDON_OPS || literals + (i - pending) > ABANDON_LITERALS)
             {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                flag.store(true, core::sync::atomic::Ordering::Relaxed);
                 break;
             }
             let search = self.misses < self.cfg.skip_after
@@ -2827,14 +2846,14 @@ impl Parser<'_> {
                 let literals: usize =
                     self.ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
                 if self.ops.len() > OPTIMAL_ABANDON_OPS || literals > OPTIMAL_ABANDON_LITERALS {
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    flag.store(true, core::sync::atomic::Ordering::Relaxed);
                     break;
                 }
             }
             i = self.optimal_block(i);
         }
         #[cfg(feature = "research")]
-        if std::env::var_os("NDTIME").is_some() {
+        if crate::sync::env("NDTIME") {
             let t = stats::take();
             eprintln!(
                 "dp {} cands {} blocks {} cand_ns {}",
@@ -2873,7 +2892,7 @@ pub(crate) struct Shared<'a> {
     touch: Option<(usize, usize)>,
     /// If set, parses give up once they are clearly larger than `LAZY_INDEX_ACCEPT` bytes
     /// would allow, and set it.
-    abandon: Option<std::sync::atomic::AtomicBool>,
+    abandon: Option<core::sync::atomic::AtomicBool>,
     /// Bytes at the start and at the end of the new data that equal those of the base (0 if
     /// unknown).
     prefix: usize,
@@ -3195,7 +3214,7 @@ impl<'a> Shared<'a> {
             runs: Runs::default(),
             path: Vec::new(),
             sa: self.sa.as_ref(),
-            sa_buf: std::cell::RefCell::new(Vec::new()),
+            sa_buf: core::cell::RefCell::new(Vec::new()),
             cfg,
             misses: 0,
             block_start: 0,
@@ -3249,7 +3268,7 @@ impl<'a> Shared<'a> {
     /// `ABANDON_LITERALS` literals: for a first, near-only try whose result is kept only if
     /// tiny.
     pub(crate) fn with_abandon(mut self) -> Self {
-        self.abandon = Some(std::sync::atomic::AtomicBool::new(false));
+        self.abandon = Some(core::sync::atomic::AtomicBool::new(false));
         self
     }
 
@@ -3257,7 +3276,7 @@ impl<'a> Shared<'a> {
     pub(crate) fn abandoned(&self) -> bool {
         self.abandon
             .as_ref()
-            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+            .is_some_and(|a| a.load(core::sync::atomic::Ordering::Relaxed))
     }
 
     /// [`looks_textual`] for `new` if known already.
@@ -3327,7 +3346,7 @@ impl<'a> Shared<'a> {
     fn parse_after(&self, upto: &[u8], begin: usize, cursor: usize) -> (Ops, Config) {
         let cfg = self.config_for(&upto[begin..]);
         #[cfg(feature = "research")]
-        if std::env::var_os("NDPREFIX").is_some() {
+        if crate::sync::env("NDPREFIX") {
             eprintln!("parse_after: {begin}..{} scan {} greedy {}", upto.len(), cfg.scan, cfg.greedy);
         }
         // The scan and the greedy parser start at the beginning of their data: a window they
@@ -3357,7 +3376,7 @@ impl<'a> Shared<'a> {
         let mut cfg = cfg;
         cfg.approx_parse = parser.inexact;
         cfg.approx_copies = parser.followed;
-        (std::mem::take(&mut parser.ops), cfg)
+        (core::mem::take(&mut parser.ops), cfg)
     }
 
     fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
@@ -3378,7 +3397,7 @@ impl<'a> Shared<'a> {
         let _ = crate::rc::cost::take();
         parser.run();
         #[cfg(feature = "research")]
-        if std::env::var_os("NDCOST").is_some() {
+        if crate::sync::env("NDCOST") {
             let b = crate::rc::cost::take();
             eprintln!(
                 "cost KB: copy flags {:.1} source {:.1} distances {:.1} lengths {:.1} literals {:.1}",
@@ -3388,21 +3407,21 @@ impl<'a> Shared<'a> {
         cfg.approx_parse = parser.inexact;
         cfg.approx_copies = parser.followed;
         #[cfg(feature = "research")]
-        if std::env::var_os("NDTRAIN").is_some() {
+        if crate::sync::env("NDTRAIN") {
             let mut probs = Vec::new();
             parser.model.visit(&mut |p| probs.push(*p));
             stats::record_probs(&probs);
         }
-        let ops = std::mem::take(&mut parser.ops);
+        let ops = core::mem::take(&mut parser.ops);
         #[cfg(feature = "research")]
-        if std::env::var_os("NDOPS").is_some() {
+        if crate::sync::env("NDOPS") {
             stats::dump_ops(new, &ops, cursor);
         }
         // The greedy parser does not code as it goes.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
         let inline = (!cfg.greedy && !cfg.approx_parse).then(|| parser.enc.finish(header));
         #[cfg(feature = "research")]
-        if std::env::var_os("NDSPLIT").is_some() && !cfg.approx_parse {
+        if crate::sync::env("NDSPLIT") && !cfg.approx_parse {
             let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
             eprintln!("split: inline {} ops {a} literals {b} = {}", inline.as_ref().map_or(0, Vec::len), a + b);
         }
@@ -3451,7 +3470,7 @@ impl<'a> Shared<'a> {
             let ops = canonical_ops(&absolute, 0);
             let joined = self.code_ops(new, &ops, 0, cfg, None, false);
             #[cfg(feature = "research")]
-            if std::env::var_os("NDPREFIX").is_some() {
+            if crate::sync::env("NDPREFIX") {
                 eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
             }
             // It decodes on one thread: kept only where much smaller, unless the windows
@@ -3496,7 +3515,7 @@ impl<'a> Shared<'a> {
         joined_cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
         let parsed: Vec<_> = parsed
             .into_iter()
-            .map(|p| std::sync::Mutex::new(Some(p)))
+            .map(|p| crate::sync::Lock::new(Some(p)))
             .collect();
         // The joined coding takes longest, so it goes first.
         let mut codings = crate::parallel(starts.len() + 1, threads, |k| {
@@ -3506,7 +3525,6 @@ impl<'a> Shared<'a> {
             }
             let taken = parsed[k - 1]
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             let (ops, cfg, inline) =
                 taken.unwrap_or_else(|| self.parse(window(k - 1), starts[k - 1], cursors[k - 1]));
@@ -3533,7 +3551,7 @@ impl<'a> Shared<'a> {
             |k: usize, g: usize| &new[k * g * segment..((k + 1) * g * segment).min(new.len())];
         let parsed: Vec<_> = crate::parallel(count, threads, |k| {
             let (ops, cfg, inline) = self.parse(window(k, 1), k * segment, cursors[k]);
-            (ops, cfg, std::sync::Mutex::new(inline))
+            (ops, cfg, crate::sync::Lock::new(inline))
         });
         if self.abandoned() {
             let empty = cursors.iter().map(|&c| (Vec::new(), Layout::Fast, c, 1)).collect();
@@ -3543,7 +3561,6 @@ impl<'a> Shared<'a> {
             let (ops, cfg, inline) = &parsed[k];
             let inline = inline
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             self.code_ops(window(k, 1), ops, cursors[k], *cfg, inline, true)
         });
@@ -3971,7 +3988,7 @@ fn similar_enough(a: &[u8], b: &[u8], similar: usize) -> bool {
 /// covers. Works on absolute operations.
 fn extend_forward(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Ops {
     let mut out: Ops = Vec::with_capacity(ops.len());
-    let mut pending: std::collections::VecDeque<(Option<Src>, usize)> =
+    let mut pending: alloc::collections::VecDeque<(Option<Src>, usize)> =
         ops.iter().copied().collect();
     let mut o = 0;
     while let Some((src, len)) = pending.pop_front() {
@@ -4197,7 +4214,7 @@ fn utf8(chunk: &[u8]) -> bool {
         .take(3)
         .take_while(|&&b| b & 0xc0 == 0x80)
         .count();
-    match std::str::from_utf8(&chunk[start..]) {
+    match core::str::from_utf8(&chunk[start..]) {
         Ok(_) => true,
         Err(e) => e.error_len().is_none(),
     }
@@ -4476,7 +4493,7 @@ fn random_literals(new: &[u8], ops: &[(Option<Src>, usize)]) -> bool {
         .filter(|&&c| c > 0)
         .map(|&c| {
             let p = f64::from(c) / total;
-            -p * p.log2()
+            -p * crate::math::log2(p)
         })
         .sum();
     bits >= RANDOM_LITERAL_BITS
@@ -4564,7 +4581,7 @@ fn plain_flags_fit(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> boo
             .map(|&[same, changed]| {
                 let (same, changed) = (f64::from(same), f64::from(changed));
                 let total = same + changed;
-                let bits = |x: f64| if x > 0.0 { x * (total / x).log2() } else { 0.0 };
+                let bits = |x: f64| if x > 0.0 { x * crate::math::log2(total / x) } else { 0.0 };
                 bits(same) + bits(changed)
             })
             .sum()
@@ -4688,7 +4705,7 @@ fn order0_bits(data: &[u8]) -> f64 {
         .filter(|&&c| c > 0)
         .map(|&c| {
             let c = f64::from(c);
-            c * (n / c).log2()
+            c * crate::math::log2(n / c)
         })
         .sum()
 }
@@ -5000,7 +5017,8 @@ fn write_separated(
 #[doc(hidden)]
 #[allow(clippy::format_collect, clippy::cast_possible_wrap)]
 pub mod stats {
-    use std::cell::RefCell;
+    use crate::prelude::*;
+    use core::cell::RefCell;
 
     thread_local! {
         static BITS: RefCell<[u64; 32]> = const { RefCell::new([0; 32]) };
@@ -5058,7 +5076,7 @@ pub mod stats {
     /// and `E <last byte>` at the end.
     pub(crate) fn dump_ops(new: &[u8], ops: &[(Option<crate::codec::Src>, usize)], cursor: usize) {
         use crate::codec::{DIAGONAL, Src, State};
-        use std::fmt::Write;
+        use core::fmt::Write;
         let mut st = State::at(cursor);
         let mut text = String::new();
         let mut i = 0;
@@ -5095,7 +5113,7 @@ pub mod stats {
     /// Operation lines recorded since the last call.
     #[must_use]
     pub fn take_ops() -> String {
-        OPS.with(|o| std::mem::take(&mut *o.borrow_mut()))
+        OPS.with(|o| core::mem::take(&mut *o.borrow_mut()))
     }
 
     pub(crate) fn literal_byte(b: u8) {
@@ -5105,7 +5123,7 @@ pub mod stats {
     /// Literal bytes emitted since the last call.
     #[must_use]
     pub fn take_literals() -> Vec<u8> {
-        LITERALS.with(|l| std::mem::take(&mut *l.borrow_mut()))
+        LITERALS.with(|l| core::mem::take(&mut *l.borrow_mut()))
     }
 
     pub(crate) fn add(slot: usize, price: u32) {
@@ -5116,12 +5134,13 @@ pub mod stats {
     /// (rep0, rep, base, target) flags/distance/length, then copy counts per kind.
     #[must_use]
     pub fn take() -> [u64; 32] {
-        BITS.with(|b| std::mem::take(&mut *b.borrow_mut()).map(|x| x >> crate::rc::PRICE_FRAC))
+        BITS.with(|b| core::mem::take(&mut *b.borrow_mut()).map(|x| x >> crate::rc::PRICE_FRAC))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::prelude::*;
     use super::{BaseIndex, MAX_INDEXED};
 
     /// A reused table finds only what was inserted since, also once its floor would pass

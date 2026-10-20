@@ -6,7 +6,9 @@
 //! numbering, and the delta of the new file against that base finds code that only moved its
 //! references unchanged.
 
-use std::collections::{HashMap, HashSet};
+use crate::prelude::*;
+
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use crate::{Error, read_varint, write_varint};
 
@@ -181,8 +183,8 @@ impl Maps {
 
 /// The first index of each key.
 #[allow(clippy::cast_possible_truncation)]
-fn index<K: std::hash::Hash + Eq>(keys: impl Iterator<Item = K>) -> HashMap<K, u32> {
-    let mut map = HashMap::new();
+fn index<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u32> {
+    let mut map = BTreeMap::new();
     for (i, k) in keys.enumerate() {
         map.entry(k).or_insert(i as u32);
     }
@@ -382,7 +384,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
             out[off..off + 2].copy_from_slice(&new.to_le_bytes());
         }
     };
-    let mut lists = HashSet::new();
+    let mut lists = BTreeSet::new();
     for i in 0..t.counts[TYPE] {
         put(STRING, t.entry(TYPE, i), true);
     }

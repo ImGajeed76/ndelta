@@ -19,7 +19,9 @@
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
 //! ([`crate::dex`]); the maps go in front, in the filter layer (filter 4).
 
-use std::collections::HashMap;
+use crate::prelude::*;
+
+use alloc::collections::BTreeMap;
 
 use crate::{Error, Options, read_varint, write_varint};
 use ndelta_deflate::zlib::Recipe;
@@ -258,7 +260,7 @@ struct Stream {
     plain: Vec<u8>,
     kind: Kind,
     /// Where a zip entry's name is in the data.
-    name: Option<std::ops::Range<usize>>,
+    name: Option<core::ops::Range<usize>>,
     /// Whether it is a PDF's zlib stream.
     pdf: bool,
 }
@@ -568,7 +570,7 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
 
 /// The base with the plain texts of its `streams` appended (taken out of them), and where
 /// each one went.
-fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<std::ops::Range<usize>>) {
+fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
     let plain: usize = streams.iter().map(|s| s.plain.len()).sum();
     let mut out = Vec::with_capacity(base.len() + plain);
     out.extend_from_slice(base);
@@ -577,7 +579,7 @@ fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<std::ops::Rang
         .map(|s| {
             let at = out.len();
             // Plain texts can run to gigabytes: each is freed once it is in place.
-            out.extend_from_slice(&std::mem::take(&mut s.plain));
+            out.extend_from_slice(&core::mem::take(&mut s.plain));
             at..out.len()
         })
         .collect();
@@ -639,7 +641,7 @@ fn class_pairs(
     new: (&[&[u8]], &[Option<&[u8]>]),
     threads: usize,
 ) -> Vec<(usize, Maps)> {
-    let by_name: HashMap<&[u8], usize> = (0..base.0.len())
+    let by_name: BTreeMap<&[u8], usize> = (0..base.0.len())
         .filter(|&k| crate::jclass::is_class(base.0[k]))
         .filter_map(|k| Some((base.1[k]?, k)))
         .collect();
@@ -672,7 +674,7 @@ fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPai
         .filter(|p| crate::dex::is_dex(p))
         .collect();
     // The largest first: they have the most to gain.
-    wanted.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    wanted.sort_by_key(|p| core::cmp::Reverse(p.len()));
     let mut pairs = Vec::new();
     for plain in wanted {
         let Some(at) =
@@ -753,7 +755,7 @@ fn write_remaps(
     out: &mut Vec<u8>,
     pairs: &[(usize, Maps)],
     base_plain: &mut [u8],
-    ranges: &[std::ops::Range<usize>],
+    ranges: &[core::ops::Range<usize>],
 ) {
     if pairs.is_empty() {
         return;
@@ -794,7 +796,7 @@ pub(crate) fn encode(
     if found.is_empty() {
         return None;
     }
-    let verbatim: std::collections::HashSet<(usize, u64)> = base_streams
+    let verbatim: alloc::collections::BTreeSet<(usize, u64)> = base_streams
         .iter()
         .map(|s| (s.len, hash(&base[s.start..s.start + s.len])))
         .collect();
@@ -825,7 +827,7 @@ pub(crate) fn encode(
         body.extend_from_slice(&new[raw_from..s.start]);
         let at = body.len();
         // Plain texts can run to gigabytes: each is freed once it is in place.
-        body.extend_from_slice(&std::mem::take(&mut s.plain));
+        body.extend_from_slice(&core::mem::take(&mut s.plain));
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
         corrections.extend_from_slice(&these);
@@ -837,7 +839,7 @@ pub(crate) fn encode(
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
-    let base_names: Vec<Option<std::ops::Range<usize>>> =
+    let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
@@ -856,7 +858,7 @@ pub(crate) fn encode(
             .into_iter()
             .map(|(k, maps)| (k, Maps::Dex(maps)))
             .collect();
-        let taken: std::collections::HashSet<usize> = pairs.iter().map(|p| p.0).collect();
+        let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
         pairs.extend(
             class_pairs((&base_plains, &base_names), (&plains, &names), threads)
                 .into_iter()
@@ -875,7 +877,7 @@ pub(crate) fn encode(
         .sum();
     let work = rebuilt + base_plain.len();
     #[cfg(feature = "research")]
-    if std::env::var_os("NDREBUILD").is_some() {
+    if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: new {rebuilt} base {} delta {}", base_plain.len(), inner.len());
     }
     write_header(&mut out, new.len(), &manifest, scan);
@@ -958,32 +960,7 @@ fn parallel_map<T: Sync, R: Send>(
     threads: usize,
     f: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
-    let threads = threads.min(items.len());
-    if threads <= 1 {
-        return items.iter().map(f).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break };
-                        mine.push((i, f(item)));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap_or_default())
-            .collect()
-    });
-    done.sort_unstable_by_key(|&(i, _)| i);
-    done.into_iter().map(|(_, r)| r).collect()
+    crate::parallel(items.len(), threads, |i| f(&items[i]))
 }
 
 fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
@@ -1173,6 +1150,7 @@ pub(crate) fn decode(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    use crate::prelude::*;
     use miniz_oxide::deflate::compress_to_vec;
 
     fn text(seed: u32, len: usize) -> Vec<u8> {

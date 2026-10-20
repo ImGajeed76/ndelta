@@ -6,6 +6,19 @@
 //! let delta = ndelta::encode(base, new);
 //! assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 //! ```
+//!
+//! The crate is `no_std` with `alloc` when the `std` feature (on by default) is off: it then
+//! runs on one thread and has no streaming functions.
+
+#![no_std]
+
+extern crate alloc;
+// Research code and tests print and keep per-thread counts with `std`'s macros.
+#[cfg(any(feature = "research", test))]
+#[macro_use]
+extern crate std;
+#[cfg(all(not(feature = "research"), not(test), feature = "std"))]
+extern crate std;
 
 mod approx;
 mod cm;
@@ -27,6 +40,7 @@ pub use approx::stats as approx_stats;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
+#[cfg(feature = "std")]
 pub use stream::{decode_stream, decode_stream_mut, encode_stream};
 mod lit_prior;
 mod model;
@@ -35,10 +49,26 @@ mod priors;
 mod rans;
 mod rc;
 mod sa;
+#[cfg(feature = "std")]
 mod stream;
+mod math;
+mod sync;
 mod tune;
 
-use std::fmt;
+/// What `std`'s prelude has and `core`'s lacks.
+#[allow(unused_imports)]
+mod prelude {
+    pub(crate) use alloc::borrow::ToOwned;
+    pub(crate) use alloc::boxed::Box;
+    pub(crate) use alloc::string::String;
+    pub(crate) use alloc::vec;
+    pub(crate) use alloc::vec::Vec;
+}
+
+use prelude::*;
+pub(crate) use sync::{parallel, threads_available};
+
+use core::fmt;
 
 /// Reasons a delta can fail to decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +97,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// First byte of every delta: the format version. Each version gets its own byte, never
 /// reused; version 1 is 42.
@@ -175,6 +205,7 @@ fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
 }
 
 /// Header of a segmented delta of `new_len` bytes against a base of `base_len`.
+#[cfg(feature = "std")]
 fn segmented_header(out: &mut Vec<u8>, base_len: u64, new_len: u64) {
     write_varint(
         out,
@@ -203,44 +234,6 @@ pub(crate) fn decode_threads(segments: usize) -> usize {
 
 /// See [`decode_threads`].
 pub(crate) const SEGMENTS_PER_THREAD: usize = 8;
-
-pub(crate) fn threads_available() -> usize {
-    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
-}
-
-/// Runs `work` for every index below `count` on up to `threads` threads, in any order.
-fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if threads.min(count) <= 1 {
-        return (0..count).map(work).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(count))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= count {
-                            break done;
-                        }
-                        done.push((i, work(i)));
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| {
-                w.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    });
-    results.sort_unstable_by_key(|r| r.0);
-    results.into_iter().map(|r| r.1).collect()
-}
 
 /// Encodes a single replaced region: everything outside it is unchanged.
 fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
@@ -866,22 +859,16 @@ fn decode_segment(
 /// [`fast::decode_into`]): parallel decoding otherwise touched new memory for every segment
 /// (ELF arm64 caddy, 27 segments: 13,267 page faults against 2,321 on one thread).
 #[derive(Debug, Default)]
-pub(crate) struct Buffers(std::sync::Mutex<Vec<Vec<u8>>>);
+pub(crate) struct Buffers(sync::Lock<Vec<Vec<u8>>>);
 
 impl Buffers {
     pub(crate) fn take(&self) -> Vec<u8> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
+        self.0.lock().pop()
             .unwrap_or_default()
     }
 
     pub(crate) fn give(&self, buffer: Vec<u8>) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(buffer);
+        self.0.lock().push(buffer);
     }
 }
 
@@ -936,13 +923,13 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     let mut rest = out.as_mut_slice();
     for &(_, _, _, units) in &parts {
         let (place, after) = rest.split_at_mut((units * segment).min(rest.len()));
-        places.push(std::sync::Mutex::new(place));
+        places.push(sync::Lock::new(place));
         rest = after;
     }
     let buffers = Buffers::default();
     let done = parallel(parts.len(), decode_threads(parts.len()), |k| {
         let (cursor, layout, body, _) = parts[k];
-        let mut place = places[k].lock().map_err(|_| Error::Corrupt)?;
+        let mut place = places[k].lock();
         let part = decode_segment(base, body, layout, place.len(), cursor, buffers.take())?;
         if part.len() != place.len() {
             return Err(Error::Corrupt);
@@ -1113,9 +1100,12 @@ mod tests {
         for joined in [2, 3, 5] {
             let delta = grouped(&base, &new, 16, joined);
             assert_eq!(decode(&base, &delta).unwrap(), new, "{joined}");
-            let mut out = Vec::new();
-            decode_stream(&base, &delta[..], &mut out).unwrap();
-            assert_eq!(out, new, "{joined}");
+            #[cfg(feature = "std")]
+            {
+                let mut out = Vec::new();
+                decode_stream(&base, &delta[..], &mut out).unwrap();
+                assert_eq!(out, new, "{joined}");
+            }
         }
         // A group claiming more segments than the new data has is corrupt.
         let mut bad = grouped(&base, &new, 16, 2);

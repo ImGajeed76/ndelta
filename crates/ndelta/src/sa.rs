@@ -5,6 +5,8 @@
 //! target suffix are its nearest such neighbours in suffix order. Their match lengths are
 //! running minima of the LCP array, found without comparing any bytes.
 
+use crate::prelude::*;
+
 /// About 10 bytes of memory per input byte are needed; larger inputs use hashing only.
 const MAX_INPUT: usize = 1 << 28;
 

@@ -2,6 +2,10 @@
 //! Huffman code lengths and header, and the literals and copies (tokens) they decode to.
 //! Rebuilding a stream exactly needs those, not only the plain text.
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::Error;
 
 /// Length bases and extra bits of the length symbols 257–285.
@@ -79,9 +83,9 @@ pub struct Block {
     /// How it is coded.
     pub coding: Coding,
     /// Where its tokens are in [`Stream::tokens`] (stored blocks have none).
-    pub tokens: std::ops::Range<usize>,
+    pub tokens: core::ops::Range<usize>,
     /// Where its plain text is in [`Stream::plain`].
-    pub plain: std::ops::Range<usize>,
+    pub plain: core::ops::Range<usize>,
 }
 
 /// An inflated stream.
@@ -320,17 +324,37 @@ impl Table {
     }
 }
 
-/// The fixed code tables, built once.
+/// The fixed code tables, built once. Threads that race to build them first each build a
+/// copy; one is kept and the others are dropped (no lock, so it works without `std`).
 fn fixed_tables() -> &'static (Table, Table) {
-    static FIXED: std::sync::OnceLock<(Table, Table)> = std::sync::OnceLock::new();
-    FIXED.get_or_init(|| {
-        let mut lit = [8u8; 288];
-        lit[144..256].fill(9);
-        lit[256..280].fill(7);
-        let lit = Table::new(&lit, false, false).unwrap_or_else(|_| unreachable!());
-        let dist = Table::new(&[5u8; 32], false, false).unwrap_or_else(|_| unreachable!());
-        (lit, dist)
-    })
+    use core::sync::atomic::{AtomicPtr, Ordering};
+    static FIXED: AtomicPtr<(Table, Table)> = AtomicPtr::new(core::ptr::null_mut());
+    let ptr = FIXED.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: a non-null pointer came from `Box::into_raw` below and is never freed.
+        #[allow(unsafe_code)]
+        return unsafe { &*ptr };
+    }
+    let mut lit = [8u8; 288];
+    lit[144..256].fill(9);
+    lit[256..280].fill(7);
+    let lit = Table::new(&lit, false, false).unwrap_or_else(|_| unreachable!());
+    let dist = Table::new(&[5u8; 32], false, false).unwrap_or_else(|_| unreachable!());
+    let built = Box::into_raw(Box::new((lit, dist)));
+    let kept = match FIXED.compare_exchange(core::ptr::null_mut(), built, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => built,
+        Err(other) => {
+            // SAFETY: `built` came from `Box::into_raw` and was never shared.
+            #[allow(unsafe_code)]
+            drop(unsafe { Box::from_raw(built) });
+            other
+        }
+    };
+    // SAFETY: as above, the kept table lives for the rest of the program.
+    #[allow(unsafe_code)]
+    unsafe {
+        &*kept
+    }
 }
 
 struct Inflater<'a, const RECORD: bool> {

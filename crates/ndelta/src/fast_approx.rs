@@ -20,6 +20,8 @@
 //! same page changed by. Otherwise a field names a recent difference (as in `approx.rs`) or
 //! codes its bytes. These predictions after Zucchini's reference tables, without parsing code.
 
+use crate::prelude::*;
+
 use crate::Error;
 
 /// Base pages whose references move together.
@@ -111,7 +113,7 @@ pub(crate) struct Model {
     hot_count: usize,
     used_repeats: usize,
     /// A base position and whether each of the 64 bytes from it is hot.
-    hot_window: std::cell::Cell<(usize, u64)>,
+    hot_window: core::cell::Cell<(usize, u64)>,
     /// Recent differences and recent target shifts, as rings with their newest entries.
     words: [[u32; WORDS]; 2],
     heads: [usize; 2],
@@ -137,7 +139,7 @@ pub(crate) struct Model {
     last_symbol: usize,
     /// The last ARM64 prediction (base position, result), until the maps learn again: a
     /// field's context and its value ask for the same one.
-    predicted: std::cell::Cell<(usize, u32, Option<u32>)>,
+    predicted: core::cell::Cell<(usize, u32, Option<u32>)>,
 }
 
 #[inline]
@@ -191,7 +193,7 @@ impl Model {
             hot_index,
             hot_count: usize::from(n),
             used_repeats: repeats,
-            hot_window: std::cell::Cell::new((usize::MAX / 2, 0)),
+            hot_window: core::cell::Cell::new((usize::MAX / 2, 0)),
             words: [[0; WORDS]; 2],
             heads: [0; 2],
             filter: None,
@@ -203,7 +205,7 @@ impl Model {
             last_exact: false,
             gaps: false,
             last_symbol: 0,
-            predicted: std::cell::Cell::new((usize::MAX, 0, None)),
+            predicted: core::cell::Cell::new((usize::MAX, 0, None)),
         }
     }
 
@@ -527,7 +529,7 @@ impl Model {
     fn repeats(&self, at: usize) -> [usize; REPEATS] {
         let c = self.changes;
         let used = self.used_repeats;
-        std::array::from_fn(|k| {
+        core::array::from_fn(|k| {
             if k < used {
                 (c[0] + c[k]).wrapping_sub(c[k + 1]).wrapping_sub(at)
             } else {
@@ -592,7 +594,7 @@ pub(crate) fn candidates<'a>(
     let fields: u64 = changed.iter().map(|&c| u64::from(c)).sum();
     let sparse = fields * SPARSE <= positions;
     let share = if sparse { SPARSE_HOT_SHARE } else { HOT_SHARE };
-    let mut hot: [bool; 256] = std::array::from_fn(|b| {
+    let mut hot: [bool; 256] = core::array::from_fn(|b| {
         let n = seen[0][b] + seen[1][b];
         changed[b] > 0 && changed[b] * share >= n
     });
@@ -611,7 +613,7 @@ pub(crate) fn candidates<'a>(
         .map(|b| {
             let (n, c) = (f64::from(seen[0][b] + seen[1][b]), f64::from(changed[b]));
             let p = c / n;
-            let h = -(p * p.log2() + (1.0 - p) * (1.0 - p).log2());
+            let h = -(p * crate::math::log2(p) + (1.0 - p) * crate::math::log2(1.0 - p));
             (c * 8.0 - n * h, b)
         })
         .filter(|&(gain, _)| gain > 0.0)
@@ -1094,12 +1096,12 @@ pub(crate) fn code_probability(code: u32) -> u32 {
 /// The decision code that codes `zeros` zeros and `ones` ones in the fewest bits.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn best_code(zeros: u64, ones: u64) -> u32 {
-    static COSTS: std::sync::OnceLock<Vec<(f64, f64)>> = std::sync::OnceLock::new();
+    static COSTS: crate::sync::Once<Vec<(f64, f64)>> = crate::sync::Once::new();
     let costs = COSTS.get_or_init(|| {
         (0..512)
             .map(|code| {
                 let p0 = f64::from(code_probability(code)) / 65536.0;
-                (-p0.log2(), -(1.0 - p0).log2())
+                (-crate::math::log2(p0), -crate::math::log2(1.0 - p0))
             })
             .collect()
     });

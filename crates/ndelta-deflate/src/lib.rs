@@ -14,6 +14,15 @@
 //! let stream = deflate(&plain, Settings::default());
 //! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain), Ok(plain));
 //! ```
+//!
+//! The crate is `no_std` (it needs `alloc`); the `std` feature (on by default) only adds a
+//! research switch read from the environment.
+
+#![no_std]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
 
 pub mod correct;
 pub mod inflate;
@@ -32,8 +41,8 @@ pub enum Error {
     Limit,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Truncated => "deflate stream truncated",
             Self::Corrupt => "not a deflate stream",
@@ -42,4 +51,4 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}

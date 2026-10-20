@@ -11,6 +11,8 @@
 //! decoder applies the filter to the base, decodes the inner delta against it and undoes the
 //! filter on the result.
 
+use crate::prelude::*;
+
 use crate::Error;
 
 /// First byte of a filtered delta; the filter, then an ordinary delta follow.

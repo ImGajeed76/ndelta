@@ -3,6 +3,8 @@
 //! Carry-propagating encoder in the style of LZMA. The encoder trims its tail so that a
 //! stream costs only the bytes it needs; the decoder treats bytes past the end as zero.
 
+use crate::prelude::*;
+
 pub(crate) const PROB_BITS: u32 = 12;
 const PROB_ONE: u32 = 1 << PROB_BITS;
 const TOP: u32 = 1 << 24;
@@ -209,7 +211,7 @@ impl Encoder {
     #[inline(always)]
     pub(crate) fn bit(&mut self, prob: &mut Prob, bit: bool) {
         #[cfg(feature = "research")]
-        cost::add(-(f64::from(if bit { PROB_ONE - get(*prob) } else { get(*prob) }) / f64::from(PROB_ONE)).log2());
+        cost::add(-crate::math::log2(f64::from(if bit { PROB_ONE - get(*prob) } else { get(*prob) }) / f64::from(PROB_ONE)));
         let bound = (self.range >> PROB_BITS) * get(*prob);
         if bit {
             self.low += u64::from(bound);
@@ -529,15 +531,15 @@ impl<'a> Decoder<'a> {
 #[cfg(feature = "research")]
 pub(crate) fn fine_cost(prob: FineProb, bit: bool) -> f64 {
     let p0 = f64::from(fine_get(prob)) / 65536.0;
-    -(if bit { 1.0 - p0 } else { p0 }).log2()
+    -crate::math::log2(if bit { 1.0 - p0 } else { p0 })
 }
 
 /// Research: coded bits by category ([`cat`]), from the encoder's probabilities.
 #[cfg(feature = "research")]
 pub(crate) mod cost {
-    use std::cell::{Cell, RefCell};
+    use core::cell::{Cell, RefCell};
 
-    thread_local! {
+    std::thread_local! {
         static CAT: Cell<usize> = const { Cell::new(0) };
         static BITS: RefCell<[f64; 8]> = const { RefCell::new([0.0; 8]) };
     }
@@ -555,7 +557,7 @@ pub(crate) mod cost {
     /// literals, other.
     #[must_use]
     pub(crate) fn take() -> [f64; 8] {
-        BITS.with(|b| std::mem::take(&mut *b.borrow_mut()))
+        BITS.with(|b| core::mem::take(&mut *b.borrow_mut()))
     }
 }
 

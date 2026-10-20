@@ -739,6 +739,7 @@ fn joined_windows_keep_approximate_copies() {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn streaming_matches_in_memory_decoding() {
     let mut rng = Rng(777);
@@ -765,6 +766,7 @@ fn streaming_matches_in_memory_decoding() {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn deltas_carry_a_format_version() {
     let base = b"the quick brown fox jumps over the lazy dog".repeat(50);
@@ -889,6 +891,7 @@ fn java_classes_in_jars_are_remapped() {
 /// Container and filter deltas decode through the streaming decoder too (the command line
 /// uses it), not only through `decode`.
 #[cfg(feature = "containers")]
+#[cfg(feature = "std")]
 #[test]
 fn stream_decoder_takes_container_deltas() {
     let old: Vec<u8> = (0..60_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
@@ -967,6 +970,7 @@ fn large_raw_deltas_decode_in_parallel() {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn level0_stream_decode_writes_pieces_or_falls_back() {
     let mut rng = Rng(0xd1ec_7a11);
@@ -1042,14 +1046,17 @@ fn elf_relocation_tables_are_filtered() {
     assert_eq!(delta[0], 0x33);
     assert!(delta.len() < 2000, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
-    let mut out = Vec::new();
-    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
-    assert_eq!(out, new);
-    let mut owned = base.clone();
-    out.clear();
-    ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
-    assert_eq!(out, new);
-    assert_eq!(owned, base);
+    #[cfg(feature = "std")]
+    {
+        let mut out = Vec::new();
+        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        assert_eq!(out, new);
+        let mut owned = base.clone();
+        out.clear();
+        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+        assert_eq!(out, new);
+        assert_eq!(owned, base);
+    }
     // Truncated tables and headers pointing past the end are left as they are.
     let mut cut = new.clone();
     cut.truncate(new.len() - 10);
@@ -1104,14 +1111,17 @@ fn pe_relocations_are_filtered() {
     assert_eq!(&delta[..2], &[0x33, 7]);
     assert!(delta.len() < 600, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
-    let mut out = Vec::new();
-    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
-    assert_eq!(out, new);
-    let mut owned = base.clone();
-    out.clear();
-    ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
-    assert_eq!(out, new);
-    assert_eq!(owned, base);
+    #[cfg(feature = "std")]
+    {
+        let mut out = Vec::new();
+        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        assert_eq!(out, new);
+        let mut owned = base.clone();
+        out.clear();
+        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+        assert_eq!(out, new);
+        assert_eq!(owned, base);
+    }
     // Blocks running past the table are left as they are.
     let mut cut = new.clone();
     cut[0x400 + 4] = 0xff;
@@ -1144,6 +1154,7 @@ fn table_rows_a_day_apart_roundtrip() {
     }
 }
 
+#[cfg(feature = "std")]
 #[test]
 fn segmented_stream_decode_matches_and_fails_cleanly() {
     // Binary data large enough for many segments, decoded by workers and written in order.

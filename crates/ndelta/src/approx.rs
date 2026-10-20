@@ -30,6 +30,8 @@
 //! number: the next record starts where the base next holds the bytes around the last
 //! cluster's first change (in a tar, the next header), and one bit says so.
 
+use crate::prelude::*;
+
 use crate::Error;
 use crate::model::NumCoder;
 use crate::rc::{Decoder, Encoder, FineProb, Prob, fine_price};
@@ -962,8 +964,8 @@ impl Approx {
         end: usize,
     ) {
         let maps = (
-            std::mem::take(&mut self.relative_map),
-            std::mem::take(&mut self.absolute_map),
+            core::mem::take(&mut self.relative_map),
+            core::mem::take(&mut self.absolute_map),
         );
         let predicting = self.predicting;
         {
@@ -1017,12 +1019,12 @@ impl Approx {
                 // The first byte may have none before it.
                 let lead = usize::from(from == 0);
                 if lead == 1 {
-                    enc.fine_zeros(&mut self.changed, std::iter::once(context(k)));
+                    enc.fine_zeros(&mut self.changed, core::iter::once(context(k)));
                 }
                 let before = &base[from + lead - 1..to - 1];
                 if self.ahead {
                     let after = base.get(from + lead + 1..).unwrap_or_default();
-                    let after = after.iter().copied().chain(std::iter::repeat(0));
+                    let after = after.iter().copied().chain(core::iter::repeat(0));
                     let contexts = before
                         .iter()
                         .zip(after)
@@ -1034,7 +1036,7 @@ impl Approx {
                 }
             }
             if next < end {
-                enc.fine_zeros(&mut self.changed, std::iter::once(context(next)));
+                enc.fine_zeros(&mut self.changed, core::iter::once(context(next)));
             }
             k = next + 1;
         }
@@ -1757,6 +1759,7 @@ fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    use crate::prelude::*;
     use super::Approx;
     use crate::rc::{Decoder, Encoder};
 
@@ -1821,28 +1824,28 @@ mod tests {
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub mod stats {
-    use std::cell::RefCell;
+    use core::cell::RefCell;
 
-    thread_local! {
+    std::thread_local! {
         static BITS: RefCell<[f64; 4]> = const { RefCell::new([0.0; 4]) };
         static COUNTS: RefCell<[u64; 4]> = const { RefCell::new([0; 4]) };
     }
 
-    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// Starts counting; until then counting costs nothing.
     pub fn enable() {
-        ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        ON.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether counting is on.
     pub(crate) fn enabled() -> bool {
-        ON.load(std::sync::atomic::Ordering::Relaxed)
+        ON.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
     pub(crate) fn add(kind: usize, bits: impl FnOnce() -> f64) {
-        if ON.load(std::sync::atomic::Ordering::Relaxed) {
+        if ON.load(core::sync::atomic::Ordering::Relaxed) {
             let bits = bits();
             BITS.with(|b| b.borrow_mut()[kind] += bits);
             COUNTS.with(|c| c.borrow_mut()[kind] += 1);
@@ -1853,8 +1856,8 @@ pub mod stats {
     /// difference bits, word bits (events: hits).
     #[must_use]
     pub fn take() -> [(f64, u64); 4] {
-        let bits = BITS.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        let counts = COUNTS.with(|c| std::mem::take(&mut *c.borrow_mut()));
-        std::array::from_fn(|k| (bits[k] / 8.0, counts[k]))
+        let bits = BITS.with(|b| core::mem::take(&mut *b.borrow_mut()));
+        let counts = COUNTS.with(|c| core::mem::take(&mut *c.borrow_mut()));
+        core::array::from_fn(|k| (bits[k] / 8.0, counts[k]))
     }
 }

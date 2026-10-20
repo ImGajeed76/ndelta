@@ -4,6 +4,8 @@
 //! adaptive probability map, as in lpaq1 (M. Mahoney). Probabilities are of a zero bit, `PROB_BITS` wide, as in `rc`; all
 //! arithmetic is in integers, so that encoder and decoder agree.
 
+use crate::prelude::*;
+
 use crate::rc::{PROB_BITS, Prob};
 
 /// Points of the logistic function `4096 / (1 + e^-x)` at `x` = −16 … 16 (in 1/8 steps of the

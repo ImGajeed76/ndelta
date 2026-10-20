@@ -5,11 +5,13 @@
 //! jumps back to recently used cursors come next, and fresh base offsets are coded
 //! as a signed distance from the cursor rather than as absolute positions.
 
+use crate::prelude::*;
+
 use crate::Error;
 use crate::model::{BitTree, LitCoder, NumCoder, NumPrices};
 use crate::rc::{Decoder, Encoder, Prob, price};
-use std::cell::Cell;
-use std::sync::OnceLock;
+use core::cell::Cell;
+use crate::sync::Once as OnceLock;
 
 /// Update count the trained priors start with, so they still adapt quickly.
 const PRIOR_COUNT: u16 = 2;
@@ -498,12 +500,12 @@ impl OpProbs {
             target_near_gap: BitTree::new(),
             len_target_rep: NumCoder::new(),
             is_delta_rep: [0; STATES],
-            rep_index: std::array::from_fn(|_| BitTree::new()),
+            rep_index: core::array::from_fn(|_| BitTree::new()),
             sign: [0; 2],
             base_dist: NumCoder::new(),
             target_dist: NumCoder::new(),
-            len: std::array::from_fn(|_| NumCoder::new()),
-            lit_run: std::array::from_fn(|_| NumCoder::new()),
+            len: core::array::from_fn(|_| NumCoder::new()),
+            lit_run: core::array::from_fn(|_| NumCoder::new()),
             len_predicted: [[0; 3]; 2],
         }
     }
@@ -673,7 +675,7 @@ impl Model {
         Self {
             p: OpProbs::trained().clone(),
             lit: LitCoder::new(),
-            len_cache: std::array::from_fn(|_| std::array::from_fn(|_| Cell::new((0, u32::MAX)))),
+            len_cache: core::array::from_fn(|_| core::array::from_fn(|_| Cell::new((0, u32::MAX)))),
             len_rows: [[0; LEN_CACHE]; 5],
             len_rows_valid: [(u32::MAX, 0); 5],
             base_dist_prices: NumPrices::new(),
@@ -1341,6 +1343,7 @@ fn x86_slot_by_search(data: &[u8], i: usize) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    use crate::prelude::*;
     #[test]
     fn x86_slots_match_a_plain_search() {
         let mut state = 0x2545_f491_4f6c_dd1du64;

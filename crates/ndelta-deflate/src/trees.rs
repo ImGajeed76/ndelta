@@ -2,8 +2,12 @@
 //! zlib's `trees.c` builds them (its heap order and tie-breaking by subtree depth, its fix-up
 //! of codes longer than allowed), the choice between stored, fixed and dynamic coding, and
 //! the bits.
+
 // The tables are built in `const` code from values that fit; the block sizes too.
 #![allow(clippy::cast_possible_truncation)]
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Literal/length symbols (256 literals, end of block, 29 lengths).
 const L_CODES: usize = 286;
@@ -537,7 +541,7 @@ impl Blocks {
     fn build_bl_tree(&mut self) -> usize {
         self.scan(true);
         self.scan(false);
-        let mut bl = std::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
+        let mut bl = core::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
         self.build(&mut bl);
         self.bl = bl;
         let mut max_blindex = BL_CODES - 1;
@@ -556,10 +560,10 @@ impl Blocks {
         self.dist.freq[..D_CODES].copy_from_slice(&dist_freq[..D_CODES]);
         self.opt_len = 0;
         self.static_len = 0;
-        let mut lit = std::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
+        let mut lit = core::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
         self.build(&mut lit);
         self.lit = lit;
-        let mut dist = std::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
+        let mut dist = core::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
         self.build(&mut dist);
         self.dist = dist;
         let take = |t: &Tree| t.len[..=t.max_code.max(if t.elems == L_CODES { 256 } else { 0 })].iter().map(|&l| l as u8).collect();
@@ -574,7 +578,7 @@ impl Blocks {
             let len: Vec<u16> = lengths.iter().map(|&l| u16::from(l)).chain([0]).collect();
             for run in runs(&len, lengths.len() - 1) {
                 match run {
-                    Run::Each(l, count) => out.extend(std::iter::repeat_n((l as u8, 0), count as usize)),
+                    Run::Each(l, count) => out.extend(core::iter::repeat_n((l as u8, 0), count as usize)),
                     Run::Repeat(l, count, first) => {
                         if first {
                             out.push((l as u8, 0));
@@ -596,7 +600,7 @@ impl Blocks {
         for &(sym, _) in syms {
             self.bl.freq[usize::from(sym)] += 1;
         }
-        let mut bl = std::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
+        let mut bl = core::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
         self.build(&mut bl);
         self.bl = bl;
         let mut max_blindex = BL_CODES - 1;
@@ -620,10 +624,10 @@ impl Blocks {
             static_lenb = opt_lenb;
             max_blindex = 0;
         } else {
-            let mut lit = std::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
+            let mut lit = core::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
             self.build(&mut lit);
             self.lit = lit;
-            let mut dist = std::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
+            let mut dist = core::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
             self.build(&mut dist);
             self.dist = dist;
             max_blindex = self.build_bl_tree();

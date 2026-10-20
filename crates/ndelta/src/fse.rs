@@ -6,6 +6,8 @@
 //! the decoder reads the bits backwards, from a marker bit at the end, so it sees symbols
 //! in their original order. The final state costs only `LOG` bits.
 
+use crate::prelude::*;
+
 use crate::Error;
 
 pub(crate) const LOG: u32 = 10;
@@ -27,7 +29,7 @@ pub(crate) struct Table {
     pairs: Vec<(u16, u16)>,
     last: (u16, u16),
     index: Index,
-    built: std::sync::OnceLock<Box<[u32; SIZE]>>,
+    built: crate::sync::Once<Box<[u32; SIZE]>>,
 }
 
 impl Table {
@@ -56,7 +58,7 @@ impl Table {
             pairs: front.to_vec(),
             last,
             index: index(front, last),
-            built: std::sync::OnceLock::new(),
+            built: crate::sync::Once::new(),
         }
     }
 
@@ -108,7 +110,7 @@ impl Table {
             pairs: Vec::new(),
             last: (0, 0),
             index: [(0, 0); BUCKETS],
-            built: std::sync::OnceLock::new(),
+            built: crate::sync::Once::new(),
         }
     }
 
@@ -123,7 +125,7 @@ impl Table {
         }
         (self.last.1 > 0).then(|| {
             &**self.built.get_or_init(|| {
-                decoding_states(self.pairs.iter().copied().chain(std::iter::once(self.last)))
+                decoding_states(self.pairs.iter().copied().chain(core::iter::once(self.last)))
             })
         })
     }
@@ -219,7 +221,7 @@ fn states_below(lo: usize, hi: usize, u: usize) -> usize {
     const LANES: usize = 16;
     const MASK: i16 = SIZE as i16 - 1;
     let u = u as i16;
-    let mut state: [i16; LANES] = std::array::from_fn(|i| (((lo + i) * STEP) & (SIZE - 1)) as i16);
+    let mut state: [i16; LANES] = core::array::from_fn(|i| (((lo + i) * STEP) & (SIZE - 1)) as i16);
     let advance = ((LANES * STEP) & (SIZE - 1)) as i16;
     let mut count = [0i16; LANES];
     let mut c = lo;

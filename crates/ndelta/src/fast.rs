@@ -7,7 +7,9 @@
 //! needs no model setup and one table lookup per symbol. Symbols a table has never seen
 //! are sent as an escape followed by raw bits.
 
-use std::sync::OnceLock;
+use crate::prelude::*;
+
+use crate::sync::Once as OnceLock;
 
 use crate::Error;
 use crate::codec::{
@@ -170,7 +172,7 @@ impl Static {
     fn decoding(&self) -> &[u32; crate::fse::SIZE] {
         let escape = self.escape();
         self.decoding.get_or_init(|| {
-            crate::fse::decoding_states(self.trained.iter().copied().chain(std::iter::once(escape)))
+            crate::fse::decoding_states(self.trained.iter().copied().chain(core::iter::once(escape)))
         })
     }
 }
@@ -344,7 +346,7 @@ pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
     if let Ok(left) = usize::try_from(i64::from(SCALE) - sum) {
         // The units left go to the largest remainders.
         let mut order: Vec<usize> = (0..freq.len()).filter(|&i| counts[i] > 0).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(scaled(counts[i]) % total));
+        order.sort_by_key(|&i| core::cmp::Reverse(scaled(counts[i]) % total));
         for &i in order.iter().cycle().take(left) {
             freq[i] += 1;
         }
@@ -406,7 +408,7 @@ fn description_bits(freq: &[u16]) -> u64 {
 /// `log2` of every frequency up to the scale.
 pub(crate) fn log2_of() -> &'static [f64] {
     static LOG2: OnceLock<Vec<f64>> = OnceLock::new();
-    LOG2.get_or_init(|| (0..=SCALE).map(|f| f64::from(f).log2()).collect())
+    LOG2.get_or_init(|| (0..=SCALE).map(|f| crate::math::log2(f64::from(f))).collect())
 }
 
 /// Contexts per group.
@@ -462,12 +464,12 @@ fn fit_lower_bound(counts: &[u32]) -> u64 {
     for &c in counts.iter().filter(|&&c| c > 0) {
         n += u64::from(c);
         present += 1;
-        sum += f64::from(c) * f64::from(c).log2();
+        sum += f64::from(c) * crate::math::log2(f64::from(c));
     }
     if n == 0 {
         return 0;
     }
-    let entropy = n as f64 * (n as f64).log2() - sum;
+    let entropy = n as f64 * crate::math::log2(n as f64) - sum;
     let bits = entropy.max(0.0) + ((1 + 2 * present) * 8) as f64;
     // Rounding in the bound's favour: it must never exceed the fitted cost.
     (bits * f64::from(1u32 << crate::rc::PRICE_FRAC) * (1.0 - 1e-9)) as u64
@@ -657,13 +659,13 @@ fn write(
     out: &mut Vec<u8>,
 ) {
     let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
+        core::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
     let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
+        core::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
     let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
+        core::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
     let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
-        std::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
+        core::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
     #[cfg(feature = "research")]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         let mut bits = [0f64; 6];
@@ -686,7 +688,7 @@ fn write(
                         _ => literals[usize::from(t.literal_context[usize::from(ctx)])],
                     };
                     let f = table.freq(usize::from(symbol)).max(1);
-                    bits[g] += f64::from(SCALE_BITS) - f64::from(f).log2();
+                    bits[g] += f64::from(SCALE_BITS) - crate::math::log2(f64::from(f));
                     n[g] += 1;
                 }
             }
@@ -1060,9 +1062,9 @@ pub(crate) struct Prices {
 fn symbol_prices(trained: &[(u16, u16)], alphabet: usize, escape_bits: u32) -> Vec<u32> {
     let frac = crate::rc::PRICE_FRAC;
     let cost = |f: u16| -> u32 {
-        let bits = f64::from(SCALE_BITS) - f64::from(f).log2();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let scaled = (bits * f64::from(1u32 << frac)).round() as u32;
+        let bits = f64::from(SCALE_BITS) - crate::math::log2(f64::from(f));
+        #[allow(clippy::cast_possible_truncation)]
+        let scaled = crate::math::round_u64(bits * f64::from(1u32 << frac)) as u32;
         scaled
     };
     let freq = trained_freq(trained, alphabet);
@@ -1668,7 +1670,7 @@ pub(crate) fn decode_into(
     let t = set_tables(set);
     let field_tables = approx
         .as_mut()
-        .map(|a| std::mem::take(&mut a.tables))
+        .map(|a| core::mem::take(&mut a.tables))
         .unwrap_or_default();
     let mut field_slots = field_slots(&field_tables, build_after(data.len()));
     let left = build_after(data.len());

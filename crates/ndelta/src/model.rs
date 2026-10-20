@@ -1,5 +1,7 @@
 //! Probability models shared by the encoder and decoder.
 
+use crate::prelude::*;
+
 use crate::rc::{Decoder, Encoder, PRICE_FRAC, Prob, price};
 
 /// Binary tree over `BITS`-bit symbols.
@@ -88,7 +90,7 @@ impl NumCoder {
     pub(crate) fn new() -> Self {
         Self {
             slot: BitTree::new(),
-            mantissa: std::array::from_fn(|_| BitTree::new()),
+            mantissa: core::array::from_fn(|_| BitTree::new()),
         }
     }
 
@@ -189,16 +191,16 @@ impl NumCoder {
 /// was computed in.
 #[derive(Debug)]
 pub(crate) struct NumPrices {
-    slot: [std::cell::Cell<(u32, u32)>; SLOTS],
-    top: [[std::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; SLOTS],
+    slot: [core::cell::Cell<(u32, u32)>; SLOTS],
+    top: [[core::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; SLOTS],
 }
 
 impl NumPrices {
     pub(crate) fn new() -> Self {
-        let stale = || std::cell::Cell::new((0, u32::MAX));
+        let stale = || core::cell::Cell::new((0, u32::MAX));
         Self {
-            slot: std::array::from_fn(|_| stale()),
-            top: std::array::from_fn(|_| std::array::from_fn(|_| stale())),
+            slot: core::array::from_fn(|_| stale()),
+            top: core::array::from_fn(|_| core::array::from_fn(|_| stale())),
         }
     }
 }
@@ -651,7 +653,7 @@ impl LitCoder {
                 lane_counts[if lanes { l } else { 0 }][usize::from(b)] += 1;
             }
         }
-        let o0: [u64; 256] = std::array::from_fn(|b| {
+        let o0: [u64; 256] = core::array::from_fn(|b| {
             u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
         });
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
@@ -685,8 +687,8 @@ impl LitCoder {
         }
         Self::cumulate(&o0, &mut self.o0);
         self.lanes = lanes.then(|| {
-            Box::new(std::array::from_fn(|l| {
-                let counts: [u64; 256] = std::array::from_fn(|b| u64::from(lane_counts[l][b]));
+            Box::new(core::array::from_fn(|l| {
+                let counts: [u64; 256] = core::array::from_fn(|b| u64::from(lane_counts[l][b]));
                 let mut cumulative = [0; 257];
                 Self::cumulate(&counts, &mut cumulative);
                 cumulative
