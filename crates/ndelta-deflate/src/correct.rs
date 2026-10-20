@@ -198,16 +198,20 @@ impl Params {
             }
             None => return None,
         }
-        let ok = !(p.four && p.miniz)
-            && !(p.mfast && (p.slow || p.probes))
-            && (8..=16).contains(&hash_bits)
-            && (9..=16).contains(&window_bits)
-            && usize::from(p.nice) <= MAX_MATCH
-            && p.nice >= 3
-            && usize::from(p.lazy) <= MAX_MATCH
-            && usize::from(p.good) <= MAX_MATCH
-            && (1..=MAX_CHAIN).contains(&p.chain);
-        ok.then_some((p, flags & 32 != 0, at + 3))
+        p.valid().then_some((p, flags & 32 != 0, at + 3))
+    }
+
+    /// Whether [`Params::read`] takes these settings (the encoder tries no others).
+    fn valid(self) -> bool {
+        !(self.four && self.miniz)
+            && !(self.mfast && (self.slow || self.probes))
+            && (8..=16).contains(&self.hash_bits)
+            && (9..=16).contains(&self.window_bits)
+            && usize::from(self.nice) <= MAX_MATCH
+            && self.nice >= 3
+            && usize::from(self.lazy) <= MAX_MATCH
+            && usize::from(self.good) <= MAX_MATCH
+            && (1..=MAX_CHAIN).contains(&self.chain)
     }
 }
 
@@ -1487,6 +1491,9 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
     // Only the best `RANKED` on the short stretches go on: a trial stops once it is worse
     // than that many already.
     let rank = |p: Params, ranked: &mut Vec<(usize, Params)>| {
+        if !p.valid() {
+            return;
+        }
         let w = wrong(p, &short, kth_best(ranked, RANKED));
         #[cfg(feature = "std")]
         if std::env::var_os("NDCHOOSE").is_some() {
@@ -1569,7 +1576,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             Params { slow: !c.slow, ..c },
         ];
         for t in tries {
-            if t == c {
+            if t == c || !t.valid() {
                 continue;
             }
             let w = wrong(t, &short, kth_best(&ranked, RANKED));
