@@ -114,6 +114,8 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
         if check::crc32(0, &block_header[..header_len - 4]) != u32_at(block_header, header_len - 4)? {
             return None;
         }
+        // The fields, without the CRC (parsing must not run into it).
+        let block_header = &block_header[..header_len - 4];
         let flags = block_header[1];
         // One filter (LZMA2), no reserved bits.
         if flags & 0x3f != 0 {
@@ -133,7 +135,7 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
         }
         let dict_byte = *block_header.get(h)?;
         h += 1;
-        if dict_byte > 40 || block_header[h..header_len - 4].iter().any(|&b| b != 0) {
+        if dict_byte > 40 || block_header[h..].iter().any(|&b| b != 0) {
             return None;
         }
         at += header_len;

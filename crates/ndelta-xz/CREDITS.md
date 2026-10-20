@@ -15,3 +15,5 @@ ndelta-xz is ndelta's own code, written to give the same bytes as liblzma.
   Lasse Collin and Igor Pavlov; LZMA by Igor Pavlov).
 - liblzma (through the `liblzma` crate) is the reference in this crate's tests and fuzz
   targets only.
+- `tests/files/` are XZ Utils 5.8.1's test files, unchanged (0BSD; see `tests/files/README`):
+  valid, broken and unsupported streams the decoder must handle as liblzma does.
