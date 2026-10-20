@@ -9,20 +9,16 @@
 const MAX_INPUT: usize = 1 << 28;
 
 pub(crate) struct SaIndex {
-    sa: Vec<i32>,
+    sa: Vec<u32>,
     /// Common prefix lengths, saturated: callers use at most a few hundred bytes of a match.
     lcp: Vec<u16>,
-    rank: Vec<i32>,
+    rank: Vec<u32>,
     base_len: usize,
 }
 
 impl SaIndex {
     /// Builds the index, or returns `None` if the input is too large for 32-bit positions.
-    #[allow(
-        clippy::cast_sign_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap
-    )]
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn build(base: &[u8], new: &[u8]) -> Option<Self> {
         let n = base.len() + new.len();
         if n > MAX_INPUT {
@@ -31,15 +27,14 @@ impl SaIndex {
         let mut text = Vec::with_capacity(n);
         text.extend_from_slice(base);
         text.extend_from_slice(new);
-        let mut sa = vec![0i32; n];
-        divsufsort::sort_in_place(&text, &mut sa);
+        let sa = ndelta_sais::suffix_array(&text);
         // The bytes are compared where they are: the copy would take as much memory as the
         // prefix lengths.
         drop(text);
         let byte = |p: usize| if p < base.len() { base[p] } else { new[p - base.len()] };
-        let mut rank = vec![0i32; n];
+        let mut rank = vec![0u32; n];
         for (r, &p) in sa.iter().enumerate() {
-            rank[p as usize] = r as i32;
+            rank[p as usize] = r as u32;
         }
         let mut lcp = vec![0u16; n];
         let mut h = 0usize;
@@ -69,7 +64,6 @@ impl SaIndex {
     /// Pushes `(concat_position, len)` for the closest earlier suffixes in both directions,
     /// up to `per_side` each, with lengths of at least `min_len`.
     /// Target positions before `target_floor` (relative to the new data) are not offered.
-    #[allow(clippy::cast_sign_loss)]
     pub(crate) fn matches(
         &self,
         i: usize,

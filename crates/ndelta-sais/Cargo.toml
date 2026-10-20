@@ -1,0 +1,18 @@
+[package]
+name = "ndelta-sais"
+version = "0.1.0"
+description = "Suffix array construction by induced sorting (SA-IS), ndelta's own"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["suffix-array", "sais", "string"]
+categories = ["algorithms"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+# Differential tests only: results must equal divsufsort's.
+divsufsort = "2"
+
+[lints]
+workspace = true

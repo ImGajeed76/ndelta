@@ -1,0 +1,375 @@
+//! Suffix arrays by induced sorting (SA-IS: Nong, Zhang and Chan, "Two Efficient Algorithms
+//! for Linear Time Suffix Array Construction", 2011), in safe Rust.
+//!
+//! Suffixes are classified as S (smaller than the next suffix) or L (larger); the leftmost S
+//! suffixes of each run (LMS) are sorted first, by sorting the substrings between them and,
+//! where those are not all different, the string of their names recursively; the order of
+//! every other suffix is then induced from them in two scans.
+
+#![deny(unsafe_code)]
+
+/// Marks an empty slot of the suffix array during construction.
+const EMPTY: u32 = u32::MAX;
+
+/// The suffix array of `text`: the start positions of its suffixes in lexicographic order
+/// (a suffix that is a prefix of another comes first).
+///
+/// # Panics
+///
+/// If `text` has 2^30 bytes or more.
+#[must_use]
+pub fn suffix_array(text: &[u8]) -> Vec<u32> {
+    assert!(text.len() < 1 << 30, "text too long");
+    let mut sa = vec![EMPTY; text.len()];
+    sais(text, 256, &mut sa);
+    sa
+}
+
+/// A symbol of a string being sorted: a byte at the top level, a name below it.
+trait Symbol: Copy + Ord {
+    fn index(self) -> usize;
+}
+
+impl Symbol for u8 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl Symbol for u32 {
+    #[inline(always)]
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Fills `sa` (as long as `s`) with the suffix array of `s`, whose symbols are below `k`.
+/// (Names as in the paper.)
+#[allow(clippy::many_single_char_names)]
+fn sais<T: Symbol>(s: &[T], k: usize, sa: &mut [u32]) {
+    let n = s.len();
+    match n {
+        0 => return,
+        1 => {
+            sa[0] = 0;
+            return;
+        }
+        _ => {}
+    }
+    let types = Types::new(s);
+    let counts = counts(s, k);
+
+    // Sort the LMS substrings: their suffixes at the ends of their buckets in text order,
+    // then induce.
+    sa.fill(EMPTY);
+    let mut ends = tails(&counts);
+    for i in (1..n).rev() {
+        if types.is_lms(i) {
+            let b = &mut ends[s[i].index()];
+            *b -= 1;
+            sa[*b as usize] = to_u32(i);
+        }
+    }
+    induce(s, &counts, sa);
+
+    // Gather the sorted LMS positions at the front: the suffixes the S scan induced that
+    // follow an L suffix.
+    let mut lms = 0;
+    for i in 0..n {
+        let p = sa[i];
+        if p & INDUCED_S != 0 && p & PRECEDED_BY_S == 0 && p & POSITION != 0 {
+            sa[lms] = p & POSITION;
+            lms += 1;
+        }
+    }
+    let (sorted, rest) = sa.split_at_mut(lms);
+    rest.fill(EMPTY);
+    // Each LMS substring's length (to the next LMS position, inclusive; 0 for the last,
+    // which reaches the end of the text and equals no other) at `p / 2`: positions of LMS
+    // suffixes are at least 2 apart, so these slots do not collide.
+    let mut next = n;
+    for i in (1..n).rev() {
+        if types.is_lms(i) {
+            rest[i / 2] = if next == n { 0 } else { to_u32(next - i + 1) };
+            next = i;
+        }
+    }
+    // Name the substrings: equal substrings get equal names, in sorted order. Equal symbols
+    // over equal lengths mean equal types too.
+    let mut names = 0u32;
+    let mut previous = (0, 0);
+    for k in 0..sorted.len() {
+        if let Some(&ahead) = sorted.get(k + AHEAD) {
+            prefetch(rest, ahead as usize / 2);
+            prefetch(s, ahead as usize);
+        }
+        let p = sorted[k] as usize;
+        let len = rest[p / 2] as usize;
+        let (q, q_len) = previous;
+        if len == 0 || len != q_len || s[p..p + len] != s[q..q + len] {
+            names += 1;
+        }
+        previous = (p, len);
+        rest[p / 2] = names - 1;
+    }
+
+    // The reduced string: the names in text order.
+    let mut reduced: Vec<u32> = rest.iter().copied().filter(|&name| name != EMPTY).collect();
+    let mut reduced_sa = vec![EMPTY; lms];
+    if (names as usize) < lms {
+        sais(&reduced, names as usize, &mut reduced_sa);
+    } else {
+        for (i, &name) in reduced.iter().enumerate() {
+            reduced_sa[name as usize] = to_u32(i);
+        }
+    }
+
+    // The LMS positions in text order (reusing `reduced`), then in sorted order.
+    let mut j = 0;
+    for i in 1..n {
+        if types.is_lms(i) {
+            reduced[j] = to_u32(i);
+            j += 1;
+        }
+    }
+    for k in 0..reduced_sa.len() {
+        if let Some(&ahead) = reduced_sa.get(k + AHEAD) {
+            prefetch(&reduced, ahead as usize);
+        }
+        reduced_sa[k] = reduced[reduced_sa[k] as usize];
+    }
+
+    // Place the sorted LMS suffixes at the ends of their buckets (keeping their order) and
+    // induce the rest.
+    sa.fill(EMPTY);
+    let mut ends = tails(&counts);
+    for &p in reduced_sa.iter().rev() {
+        let b = &mut ends[s[p as usize].index()];
+        *b -= 1;
+        sa[*b as usize] = p;
+    }
+    induce(s, &counts, sa);
+    for p in sa.iter_mut() {
+        *p &= POSITION;
+    }
+}
+
+/// Top bit of an entry during the induce scans: the suffix before it is S (not induced in
+/// the L scan, induced in the S scan). With it the scans need no type lookups.
+const PRECEDED_BY_S: u32 = 1 << 31;
+/// Next bit: the S scan placed the entry (it is an S suffix).
+const INDUCED_S: u32 = 1 << 30;
+/// The position bits of an entry.
+const POSITION: u32 = INDUCED_S - 1;
+
+/// Induces L suffixes from the LMS suffixes in `sa` (left to right), then S suffixes from the
+/// L suffixes (right to left). The entries keep their marks (`PRECEDED_BY_S`, `INDUCED_S`).
+#[allow(clippy::many_single_char_names)]
+fn induce<T: Symbol>(s: &[T], counts: &[u32], sa: &mut [u32]) {
+    let n = s.len();
+    // An L suffix `j` is preceded by an S suffix exactly where `s[j - 1] < s[j]`; an S
+    // suffix where `s[j - 1] <= s[j]`.
+    let flag = |j: usize, s_type: bool| {
+        let preceded_by_s = j > 0 && if s_type { s[j - 1] <= s[j] } else { s[j - 1] < s[j] };
+        to_u32(j) | if preceded_by_s { PRECEDED_BY_S } else { 0 }
+    };
+    let mut heads = heads(counts);
+    // The last suffix is L (the end of the text is smaller than any symbol) and the first
+    // of its bucket.
+    let last = &mut heads[s[n - 1].index()];
+    sa[*last as usize] = flag(n - 1, false);
+    *last += 1;
+    // The symbols `AHEAD` entries on are fetched into the cache early (the entry may still
+    // change: only a hint).
+    let touch = |sa: &[u32], i: usize| {
+        if let Some(&q) = sa.get(i) {
+            prefetch(s, ((q & POSITION) as usize).wrapping_sub(1));
+        }
+    };
+    for i in 0..n {
+        touch(sa, i + AHEAD);
+        let p = sa[i];
+        // LMS suffixes (placed unflagged) and L suffixes preceded by L suffixes.
+        if p != EMPTY && p & PRECEDED_BY_S == 0 && p > 0 {
+            let j = p as usize - 1;
+            let b = &mut heads[s[j].index()];
+            sa[*b as usize] = flag(j, false);
+            *b += 1;
+        }
+    }
+    let mut ends = tails(counts);
+    for i in (0..n).rev() {
+        touch(sa, i.wrapping_sub(AHEAD));
+        let p = sa[i];
+        if p != EMPTY && p & PRECEDED_BY_S != 0 {
+            let j = (p & POSITION) as usize - 1;
+            let b = &mut ends[s[j].index()];
+            *b -= 1;
+            sa[*b as usize] = flag(j, true) | INDUCED_S;
+        }
+    }
+}
+
+/// How far ahead the induce scans fetch symbols.
+const AHEAD: usize = 32;
+
+/// Asks the processor to fetch `s[i]` into the cache (nothing if `i` is out of bounds).
+#[inline(always)]
+fn prefetch<T>(s: &[T], i: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(x) = s.get(i) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        #[allow(unsafe_code)]
+        // SAFETY: SSE is part of every x86-64 processor; a prefetch reads nothing back and
+        // changes no memory.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(x).cast());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (s, i);
+}
+
+/// S/L types of the suffixes of a string, one bit each.
+struct Types {
+    s: Vec<u64>,
+    len: usize,
+}
+
+impl Types {
+    fn new<T: Symbol>(s: &[T]) -> Self {
+        let n = s.len();
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        // The last suffix is L; each earlier one is S if smaller than the next, or equal and
+        // the next is S.
+        let mut next_s = false;
+        for i in (0..n - 1).rev() {
+            let is_s = s[i] < s[i + 1] || (s[i] == s[i + 1] && next_s);
+            if is_s {
+                bits[i / 64] |= 1 << (i % 64);
+            }
+            next_s = is_s;
+        }
+        Self { s: bits, len: n }
+    }
+
+    #[inline(always)]
+    fn is_s(&self, i: usize) -> bool {
+        self.s[i / 64] >> (i % 64) & 1 == 1
+    }
+
+    /// Whether suffix `i` is S and the one before it L.
+    #[inline(always)]
+    fn is_lms(&self, i: usize) -> bool {
+        i > 0 && i < self.len && self.is_s(i) && !self.is_s(i - 1)
+    }
+}
+
+/// Occurrences of each symbol below `k`.
+fn counts<T: Symbol>(s: &[T], k: usize) -> Vec<u32> {
+    let mut counts = vec![0u32; k];
+    for &c in s {
+        counts[c.index()] += 1;
+    }
+    counts
+}
+
+/// Where each symbol's bucket starts.
+fn heads(counts: &[u32]) -> Vec<u32> {
+    let mut sum = 0;
+    counts
+        .iter()
+        .map(|&c| {
+            let head = sum;
+            sum += c;
+            head
+        })
+        .collect()
+}
+
+/// Where each symbol's bucket ends (exclusive).
+fn tails(counts: &[u32]) -> Vec<u32> {
+    let mut sum = 0;
+    counts
+        .iter()
+        .map(|&c| {
+            sum += c;
+            sum
+        })
+        .collect()
+}
+
+/// `i` as a suffix array entry (texts are shorter than `u32::MAX`).
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn to_u32(i: usize) -> u32 {
+    i as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::suffix_array;
+
+    /// The suffix array by sorting the suffixes.
+    fn naive(text: &[u8]) -> Vec<u32> {
+        let mut sa: Vec<u32> = (0..u32::try_from(text.len()).unwrap_or(0)).collect();
+        sa.sort_by(|&a, &b| text[a as usize..].cmp(&text[b as usize..]));
+        sa
+    }
+
+    /// A small generator for test data (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % n as u64).unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn small() {
+        for text in [&b""[..], b"a", b"aa", b"ab", b"ba", b"banana", b"mississippi", b"aaaaaaaa", b"abababab", b"zyxwvu"] {
+            assert_eq!(suffix_array(text), naive(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn random_like_naive() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for round in 0..3000 {
+            let alphabet = [1, 2, 3, 4, 26, 256][round % 6];
+            let len = rng.below(if round % 10 == 0 { 2000 } else { 120 });
+            // Some texts are repeats of a short piece: deep recursion.
+            let piece = 1 + rng.below(9);
+            #[allow(clippy::cast_possible_truncation)]
+            let text: Vec<u8> = if round % 3 == 0 {
+                let unit: Vec<u8> = (0..piece).map(|_| rng.below(alphabet) as u8).collect();
+                (0..len).map(|i| unit[i % piece] ^ u8::from(rng.below(50) == 0)).collect()
+            } else {
+                (0..len).map(|_| rng.below(alphabet) as u8).collect()
+            };
+            assert_eq!(suffix_array(&text), naive(&text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn like_divsufsort() {
+        let mut rng = Rng(7);
+        for round in 0..20 {
+            let len = 10_000 + rng.below(100_000);
+            #[allow(clippy::cast_possible_truncation)]
+            let text: Vec<u8> = (0..len).map(|i| if round % 2 == 0 { (i % 251) as u8 ^ u8::from(rng.below(30) == 0) } else { rng.below(4) as u8 + b'a' }).collect();
+            let mut expected = vec![0i32; len];
+            divsufsort::sort_in_place(&text, &mut expected);
+            let ours: Vec<i32> = suffix_array(&text).into_iter().map(|p| i32::try_from(p).unwrap_or(-1)).collect();
+            assert_eq!(ours, expected);
+        }
+    }
+}

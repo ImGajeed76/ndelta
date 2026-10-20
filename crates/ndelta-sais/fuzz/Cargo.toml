@@ -1,0 +1,23 @@
+[package]
+name = "ndelta-sais-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ndelta-sais = { path = ".." }
+# Differential only: results must equal divsufsort's.
+divsufsort = "2"
+
+[[bin]]
+name = "suffix_array"
+path = "fuzz_targets/suffix_array.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -12,7 +12,7 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-divsufsort = "2"
+ndelta-sais = { path = "../ndelta-sais", version = "0.1.0" }
 ndelta-memmem = { path = "../ndelta-memmem", version = "0.1.0" }
 miniz_oxide = { version = "0.9", optional = true }
 # Pinned: its corrections are part of the container layer's format.
