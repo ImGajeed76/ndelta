@@ -847,12 +847,17 @@ fn decode_segment(
     cursor: usize,
     buffer: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    match layout {
+    let part = match layout {
         LAYOUT_INLINE => codec::decode(base, body, len, cursor),
         LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
         LAYOUT_FAST => fast::decode_into(base, body, len, cursor, buffer),
         _ => Err(Error::Corrupt),
+    }?;
+    // Both decoders (in memory and streaming) rely on this.
+    if part.len() != len {
+        return Err(Error::Corrupt);
     }
+    Ok(part)
 }
 
 /// Decoded segments' memory, for the next segments to decode into (see

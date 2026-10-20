@@ -1154,6 +1154,23 @@ fn table_rows_a_day_apart_roundtrip() {
     }
 }
 
+/// A segment whose base cursor lies past the end of the base is corrupt for both decoders
+/// (the streaming one used to decode it; found by fuzzing).
+#[cfg(feature = "std")]
+#[test]
+fn segment_cursor_past_the_base_is_corrupt() {
+    let base: Vec<u8> = b"fn main() { let x = 1; }\n".iter().copied().cycle().take(4096).collect();
+    let delta = [
+        0x31, 0xfc, 0xed, 0x00, 0x21, 0x80, 0x5d, 0x11, 0xde, 0x01, 0, 0, 0, 0, 0, 0, 0x33, 0x02,
+        0x31, 0xc6, 0xf8, 0x3d, 0x98, 0x9f, 0x13, 0x00, 0xd0, 0x20, 0xf8, 0x0f, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0x43, 0x4f, 0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf3, 0x24, 0xbb, 0x09,
+        0xe7, 0x24,
+    ];
+    assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(3216));
+    assert_eq!(ndelta::decode(&base, &delta), Err(ndelta::Error::Corrupt));
+    assert!(ndelta::decode_stream(&base, &delta[..], std::io::sink()).is_err());
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn segmented_stream_decode_matches_and_fails_cleanly() {

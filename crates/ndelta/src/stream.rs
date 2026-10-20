@@ -205,8 +205,11 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         if at >= new_len {
             return Ok(None);
         }
-        let cursor =
-            usize::try_from(read_varint_io(&mut delta)?).map_err(|_| invalid(Error::Corrupt))?;
+        // As the in-memory decoder: a segment cannot start past the end of the base.
+        let cursor = usize::try_from(read_varint_io(&mut delta)?)
+            .ok()
+            .filter(|&c| c <= base.len())
+            .ok_or_else(|| invalid(Error::Corrupt))?;
         let word = read_varint_io(&mut delta)?;
         let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
             let units = usize::try_from(read_varint_io(&mut delta)?)
