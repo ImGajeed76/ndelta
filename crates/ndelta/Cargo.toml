@@ -14,7 +14,7 @@ rust-version.workspace = true
 [dependencies]
 ndelta-sais = { path = "../ndelta-sais", version = "0.1.0" }
 ndelta-memmem = { path = "../ndelta-memmem", version = "0.1.0" }
-ndelta-deflate = { path = "../deflate", version = "0.1", optional = true }
+ndelta-deflate = { path = "../ndelta-deflate", version = "0.1", optional = true }
 # Pinned: its corrections are part of the container layer's format.
 preflate-rs = { version = "=0.7.6", optional = true }
 # Rebuilt xz streams must come out as liblzma 5.8 writes them: ndelta-xz does.

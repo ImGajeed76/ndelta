@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 ndelta = { path = "../crates/ndelta" }
-ndelta-deflate = { path = "../crates/deflate" }
+ndelta-deflate = { path = "../crates/ndelta-deflate" }
 miniz_oxide = "0.9"
 ndelta-xz = { path = "../crates/ndelta-xz" }
 
