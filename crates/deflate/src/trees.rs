@@ -302,6 +302,11 @@ impl Blocks {
         self.syms.len() == self.sym_end
     }
 
+    /// Whether the block holds any symbols.
+    pub(crate) fn pending(&self) -> bool {
+        !self.syms.is_empty()
+    }
+
     fn smaller(&self, tree: &Tree, n: usize, m: usize) -> bool {
         tree.freq[n] < tree.freq[m] || (tree.freq[n] == tree.freq[m] && self.depth[n] <= self.depth[m])
     }

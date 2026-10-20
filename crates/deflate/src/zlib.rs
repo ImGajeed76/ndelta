@@ -102,6 +102,9 @@ const MAX_STORED: usize = 65535;
 /// least `SEARCH_MIN` bytes).
 const SEARCH_WORK: usize = 64;
 const SEARCH_MIN: usize = 64 << 20;
+/// Pieces ([`Chunks`]) are at least this large: each costs a deflate's set-up (up to 256 KB
+/// of tables).
+const MIN_CHUNK: usize = 1 << 16;
 
 /// Deflates `plain` with `settings` as zlib does.
 ///
@@ -185,6 +188,175 @@ pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
     None
 }
 
+/// Input deflated in pieces, each by a deflate of its own ending in a sync flush (the last
+/// one finished), as `LibreOffice`'s threaded deflater writes large zip entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Chunks {
+    /// Plain bytes per piece (at least 64 KiB).
+    pub size: usize,
+    /// Whether each piece's deflate starts with the 32 KB before it as its dictionary.
+    pub dictionary: bool,
+}
+
+/// How a stream is written: zlib's settings, and the pieces if it is deflated in pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Recipe {
+    /// The settings (of every piece).
+    pub settings: Settings,
+    /// The pieces, if any.
+    pub chunks: Option<Chunks>,
+}
+
+impl Recipe {
+    /// The settings' two bytes, then for pieces a flags byte (bit 0: dictionary) and the
+    /// piece size as a varint.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = self.settings.to_bytes().to_vec();
+        if let Some(c) = self.chunks {
+            out.push(u8::from(c.dictionary));
+            let mut v = c.size;
+            while v >= 0x80 {
+                #[allow(clippy::cast_possible_truncation)]
+                out.push(v as u8 | 0x80);
+                v >>= 7;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            out.push(v as u8);
+        }
+        out
+    }
+
+    /// The recipe of [`Recipe::to_bytes`], if valid (all bytes used).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let settings = Settings::from_bytes(*bytes.first_chunk::<2>()?)?;
+        let rest = &bytes[2..];
+        if rest.is_empty() {
+            return Some(Self { settings, chunks: None });
+        }
+        if rest[0] > 1 || rest.len() > 6 {
+            return None;
+        }
+        let mut size = 0usize;
+        for (k, &b) in rest[1..].iter().enumerate() {
+            size |= usize::from(b & 0x7f) << (7 * k);
+            if b & 0x80 == 0 {
+                if k + 2 != rest.len() || size < MIN_CHUNK {
+                    return None;
+                }
+                return Some(Self { settings, chunks: Some(Chunks { size, dictionary: rest[0] == 1 }) });
+            }
+        }
+        None
+    }
+}
+
+/// Deflates `plain` as `recipe` says.
+///
+/// # Panics
+/// If the settings are out of range.
+#[must_use]
+pub fn deflate_recipe(plain: &[u8], recipe: Recipe) -> Vec<u8> {
+    let Some(chunks) = recipe.chunks else {
+        return deflate(plain, recipe.settings);
+    };
+    assert!(recipe.settings.valid() && chunks.size > 0, "settings out of range");
+    let mut out = Vec::new();
+    for at in (0..plain.len().max(1)).step_by(chunks.size) {
+        let mut d = piece(plain, at, chunks, recipe.settings, None);
+        d.run();
+        out.append(&mut d.blocks.bits.out);
+    }
+    out
+}
+
+/// The deflate of the piece of `plain` at `at`.
+fn piece<'a>(plain: &'a [u8], at: usize, chunks: Chunks, s: Settings, target: Option<&'a [u8]>) -> Deflater<'a> {
+    let end = (at + chunks.size).min(plain.len());
+    let mut d = Deflater::new(&plain[at..end], s, target);
+    d.sync = end < plain.len();
+    if chunks.dictionary && at > 0 {
+        d.set_dictionary(&plain[at.saturating_sub(32 << 10)..at]);
+    }
+    d
+}
+
+/// Whether `recipe` gives exactly `stream` from `plain`, piece by piece.
+#[must_use]
+pub fn reproduces_recipe(plain: &[u8], recipe: Recipe, stream: &[u8]) -> bool {
+    let Some(chunks) = recipe.chunks else {
+        return reproduces(plain, recipe.settings, stream);
+    };
+    if !recipe.settings.valid() || chunks.size == 0 {
+        return false;
+    }
+    let mut done = 0;
+    for at in (0..plain.len().max(1)).step_by(chunks.size) {
+        let mut d = piece(plain, at, chunks, recipe.settings, Some(&stream[done..]));
+        d.run();
+        if d.differs {
+            return false;
+        }
+        done += d.blocks.bits.out.len();
+    }
+    done == stream.len()
+}
+
+/// The recipe that rebuilds an inflated stream: zlib's settings ([`find_inflated`]), or for a
+/// stream with an empty stored block every so many plain bytes, deflated in pieces of that
+/// size (with or without dictionaries).
+#[must_use]
+pub fn find_recipe(inflated: &Stream, stream: &[u8]) -> Option<Recipe> {
+    if let Some(settings) = find_inflated(inflated, stream) {
+        return Some(Recipe { settings, chunks: None });
+    }
+    let markers: Vec<usize> = inflated
+        .blocks
+        .iter()
+        .filter(|b| !b.last && matches!(b.coding, crate::inflate::Coding::Stored { len: 0, .. }))
+        .map(|b| b.plain.start)
+        .collect();
+    let size = *markers.first()?;
+    if size < MIN_CHUNK || markers.iter().enumerate().any(|(k, &m)| m != (k + 1) * size) {
+        return None;
+    }
+    // The first piece alone: settings that rebuild it, then the whole with and without
+    // dictionaries.
+    let first_end = inflated.blocks.iter().position(|b| b.plain.start == size && b.plain.is_empty())?;
+    let first = Stream {
+        plain: inflated.plain[..size].to_vec(),
+        consumed: 0,
+        tail_bits: 0,
+        blocks: inflated.blocks[..=first_end].to_vec(),
+        tokens: inflated.tokens[..inflated.blocks[first_end].tokens.end].to_vec(),
+    };
+    let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
+    for settings in candidates().filter(|s| s.level > 0) {
+        if budget == 0 {
+            return None;
+        }
+        budget = budget.saturating_sub(size.max(1 << 12));
+        let chunks = Chunks { size, dictionary: false };
+        let mut d = piece(&inflated.plain, 0, chunks, settings, Some(stream));
+        if !first.blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { len: 1.., .. })) {
+            d.tokens = Some(&first.tokens);
+        }
+        d.run();
+        if d.differs {
+            continue;
+        }
+        for dictionary in [true, false] {
+            let recipe = Recipe { settings, chunks: Some(Chunks { size, dictionary }) };
+            budget = budget.saturating_sub(inflated.plain.len());
+            if reproduces_recipe(&inflated.plain, recipe, stream) {
+                return Some(recipe);
+            }
+        }
+    }
+    None
+}
+
 /// Every setting, the common ones first.
 pub fn candidates() -> impl Iterator<Item = Settings> {
     const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
@@ -225,6 +397,8 @@ fn common(left: &[u8], right: &[u8]) -> usize {
 
 /// zlib's `deflate_state`, for one call with all input.
 struct Deflater<'a> {
+    /// Whether the input ends with a sync flush rather than the last block.
+    sync: bool,
     input: &'a [u8],
     /// Input bytes read into the window.
     read: usize,
@@ -299,7 +473,43 @@ impl<'a> Deflater<'a> {
             made: 0,
             checked: 0,
             differs: false,
+            sync: false,
         }
+    }
+
+    /// zlib's `deflateSetDictionary` (raw deflate) before any input: the window and the hash
+    /// chains hold `dict` (its last window's worth).
+    fn set_dictionary(&mut self, dict: &'a [u8]) {
+        let input = std::mem::replace(&mut self.input, &dict[dict.len().saturating_sub(self.w_size)..]);
+        self.read = 0;
+        self.fill_window();
+        while self.lookahead >= MIN_MATCH {
+            let mut at = self.strstart;
+            for _ in 0..self.lookahead - (MIN_MATCH - 1) {
+                self.update_hash(self.window[at + MIN_MATCH - 1]);
+                self.prev[at & self.w_mask] = self.head[self.ins_h];
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    self.head[self.ins_h] = at as u16;
+                }
+                at += 1;
+            }
+            self.strstart = at;
+            self.lookahead = MIN_MATCH - 1;
+            self.fill_window();
+        }
+        self.strstart += self.lookahead;
+        #[allow(clippy::cast_possible_wrap)]
+        {
+            self.block_start = self.strstart as isize;
+        }
+        self.insert = self.lookahead;
+        self.lookahead = 0;
+        self.match_length = MIN_MATCH - 1;
+        self.prev_length = MIN_MATCH - 1;
+        self.match_available = false;
+        self.input = input;
+        self.read = 0;
     }
 
     /// Tallies a literal, checked against the target's tokens; whether the block is full.
@@ -494,7 +704,21 @@ impl<'a> Deflater<'a> {
 
     fn finish(&mut self) {
         self.insert = self.strstart.min(MIN_MATCH - 1);
-        self.flush_block(true);
+        self.end();
+    }
+
+    /// The end of the input: the last block (`deflate(Z_FINISH)`), or with `sync` the block
+    /// so far, if any, and an empty stored block (`deflate(Z_SYNC_FLUSH)`).
+    fn end(&mut self) {
+        if !self.sync {
+            self.flush_block(true);
+            return;
+        }
+        if self.blocks.pending() {
+            self.flush_block(false);
+        }
+        self.blocks.stored_block(&[], false);
+        self.check();
     }
 
     /// Levels 1–3: no lazy matching; strings inside long matches are not inserted.
@@ -638,7 +862,7 @@ impl<'a> Deflater<'a> {
         }
         if !self.differs {
             self.insert = 0;
-            self.flush_block(true);
+            self.end();
         }
     }
 
@@ -658,7 +882,7 @@ impl<'a> Deflater<'a> {
         }
         if !self.differs {
             self.insert = 0;
-            self.flush_block(true);
+            self.end();
         }
     }
 

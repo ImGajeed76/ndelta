@@ -55,9 +55,11 @@ fn analyse(raw: &[u8]) -> (Option<Settings>, usize, String, Vec<u8>) {
     if mems.is_empty() && note.is_empty() {
         let _ = write!(note, "first block {first_syms} symbols");
     }
-    let found = ndelta_deflate::zlib::find_inflated(&s, raw);
-    if found.is_some() {
-        return (found, 1, note, s.plain);
+    if let Some(r) = ndelta_deflate::zlib::find_recipe(&s, raw) {
+        if let Some(c) = r.chunks {
+            let _ = write!(note, "pieces of {} dictionary {}", c.size, c.dictionary);
+        }
+        return (Some(r.settings), 1, note, s.plain);
     }
     let tried = 0;
     let _ = mems;

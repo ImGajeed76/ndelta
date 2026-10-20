@@ -771,16 +771,24 @@ plain text's Adler-32 (big-endian) after it, and cuts the result into chunks of 
 each with its length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders
 expand a PNG only where this gives back its chunks exactly.
 
-**zlib settings (bit 3).** Kind 3 is a deflate stream (as kind 0) whose `extra` is 2 bytes of
-zlib settings, kind 4 a PNG stream (as kind 2) whose header bytes are followed by those 2 bytes
-instead of preflate corrections. Byte 0: `level | strategy << 4` (level 0–9; strategy 0
+**zlib settings (bit 3).** Kind 3 is a deflate stream (as kind 0) whose `extra` is a zlib
+recipe, kind 4 a PNG stream (as kind 2) whose header bytes are followed by a recipe instead of
+preflate corrections. A recipe is 2 bytes of settings, optionally followed by pieces: a flags
+byte (0 or 1: dictionary) and a varint piece size (at least 65,536), all bytes of `extra`
+used. Byte 0: `level | strategy << 4` (level 0–9; strategy 0
 default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) | (windowBits −
 9) << 4` (memLevel 1–9, windowBits 9–15); other values are invalid. The decoder deflates the
 plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
 strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
 data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
-these settings; at level 0 a stored block of 65,535 bytes at a time, the last one marked. Encoders
-write kinds 3 and 4 wherever some setting rebuilds the stream exactly, preflate corrections
+these settings; at level 0 a stored block of 65,535 bytes at a time, the last one marked. With
+pieces, the plain text is cut into pieces of that size (the last one shorter), each deflated by
+a fresh `deflateInit2` with these settings, after `deflateSetDictionary` with the 32,768 plain
+bytes before it (fewer at the start) if the dictionary flag is set and it is not the first, and
+`deflate(Z_SYNC_FLUSH)` (a block with what is left, if anything, then an empty stored block),
+the last piece `deflate(Z_FINISH)`; the pieces' bytes are concatenated (as `LibreOffice`'s
+threaded deflater writes zip entries of more than 128 KiB, with dictionaries). Encoders write
+kinds 3 and 4 wherever some recipe rebuilds the stream exactly, preflate corrections
 elsewhere.
 
 ## Level 0: raw operations (`0x36`)

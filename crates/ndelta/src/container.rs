@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use crate::{Error, Options, read_varint, write_varint};
-use ndelta_deflate::zlib::Settings;
+use ndelta_deflate::zlib::Recipe;
 use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
 
 /// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
@@ -894,8 +894,8 @@ fn corrections(
         }
         Kind::Png | Kind::ZlibPng => png_corrections(compressed, &s.plain, config),
         Kind::Deflate | Kind::Zlib => {
-            if let Some(settings) = zlib_settings(compressed, &s.plain) {
-                return Some((Kind::Zlib, settings.to_bytes().to_vec()));
+            if let Some(recipe) = zlib_recipe(compressed, &s.plain) {
+                return Some((Kind::Zlib, recipe.to_bytes()));
             }
             // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
             let (result, plain) =
@@ -908,13 +908,14 @@ fn corrections(
     }
 }
 
-/// The zlib settings with which zlib's deflate writes `deflate` from `plain`, if any.
-fn zlib_settings(deflate: &[u8], plain: &[u8]) -> Option<Settings> {
+/// How zlib's deflate writes `deflate` from `plain` (its settings, in pieces or not), if it
+/// does.
+fn zlib_recipe(deflate: &[u8], plain: &[u8]) -> Option<Recipe> {
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
     }
-    ndelta_deflate::zlib::find_inflated(&inflated, deflate)
+    ndelta_deflate::zlib::find_recipe(&inflated, deflate)
 }
 
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
@@ -930,8 +931,8 @@ fn png_corrections(compressed: &[u8], plain: &[u8], config: &PreflateConfig) -> 
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    if let Some(settings) = zlib_settings(deflate, plain) {
-        out.extend_from_slice(&settings.to_bytes());
+    if let Some(recipe) = zlib_recipe(deflate, plain) {
+        out.extend_from_slice(&recipe.to_bytes());
         return Some((Kind::ZlibPng, out));
     }
     let (result, text) =
@@ -950,8 +951,8 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool) -> Option
     let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
     let deflate = if zlib {
-        let settings = Settings::from_bytes(these.get(pos + 2..)?.try_into().ok()?)?;
-        ndelta_deflate::zlib::deflate(plain, settings)
+        let recipe = Recipe::from_bytes(these.get(pos + 2..)?)?;
+        ndelta_deflate::zlib::deflate_recipe(plain, recipe)
     } else {
         std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, &these[pos + 2..]))
             .ok()?
@@ -1161,8 +1162,8 @@ pub(crate) fn decode(
             return png_rebuild(plain, these, new_len, kind == Kind::ZlibPng);
         }
         if kind == Kind::Zlib {
-            let settings = Settings::from_bytes(these.try_into().ok()?)?;
-            return Some(ndelta_deflate::zlib::deflate(plain, settings));
+            let recipe = Recipe::from_bytes(these)?;
+            return Some(ndelta_deflate::zlib::deflate_recipe(plain, recipe));
         }
         // Damaged corrections can trip preflate's assertions: a corrupt delta, not a crash.
         std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))

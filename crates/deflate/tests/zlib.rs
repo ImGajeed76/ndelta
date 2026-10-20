@@ -131,3 +131,20 @@ fn level_zero_and_empty() {
         assert_eq!(inflate(&out, 1 << 20).unwrap().plain, input);
     }
 }
+
+#[test]
+fn pieces_with_dictionaries() {
+    use ndelta_deflate::zlib::{Chunks, Recipe, deflate_recipe, find_recipe, reproduces_recipe};
+    // As LibreOffice's threaded deflater: 128 KiB pieces, each with the 32 KiB before it as
+    // dictionary, sync flushes between.
+    let input = generated(0, 300_000);
+    for dictionary in [true, false] {
+        let recipe = Recipe { settings: Settings::default(), chunks: Some(Chunks { size: 1 << 17, dictionary }) };
+        let out = deflate_recipe(&input, recipe);
+        assert_eq!(inflate(&out, 1 << 20).unwrap().plain, input);
+        assert!(reproduces_recipe(&input, recipe, &out));
+        let found = find_recipe(&inflate_tokens(&out, 1 << 20).unwrap(), &out).unwrap();
+        assert_eq!(deflate_recipe(&input, found), out);
+        assert_eq!(Recipe::from_bytes(&recipe.to_bytes()), Some(recipe));
+    }
+}
