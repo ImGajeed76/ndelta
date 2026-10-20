@@ -368,14 +368,10 @@ impl<'a> Predictor<'a> {
         let mut more = Vec::new();
         self.walk(self.head3[self.hash3(pos)], &self.prev3, pos, len, skip, &mut more);
         // The primary chain's in their order, then the others not among them.
+        // (A chain's distances differ from each other: only the primary's are looked up.)
         let mut seen = out.clone();
         seen.sort_unstable();
-        for d in more {
-            if let Err(at) = seen.binary_search(&d) {
-                out.push(d);
-                seen.insert(at, d);
-            }
-        }
+        out.extend(more.into_iter().filter(|d| seen.binary_search(d).is_err()));
         out
     }
 
@@ -609,7 +605,7 @@ fn guesses_in(
                     }
                     _ => {}
                 }
-                if let Some((len, dist)) = actual {
+                if let Some((len, dist)) = actual.filter(|_| sample.is_none()) {
                     let gdist = guess.map_or(0, |g| g.1);
                     w.try_guess = guess.is_some() && gdist <= pos && pr.length_at(pos, gdist) >= len;
                     if !w.try_guess || dist != gdist {
