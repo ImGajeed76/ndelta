@@ -576,11 +576,14 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
         let below = encode_body(base, new, Options { level: 1, ..options });
         return if below.len() < body.len() { below } else { body };
     }
-    if level <= 2 || level == DEFAULT_LEVEL {
+    // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
+    // straight to level 3.
+    let fallback = tune::get("FALLBACK", usize::from(level) - 1);
+    if level <= 2 || level == DEFAULT_LEVEL || fallback == 0 {
         return body;
     }
     let lower = Options {
-        level: options.level.min(Options::MAX_LEVEL) - 1,
+        level: u8::try_from(fallback.min(usize::from(level) - 1)).unwrap_or(DEFAULT_LEVEL),
         ..options
     };
     let below = encode_at_least_as_small(base, new, lower);
