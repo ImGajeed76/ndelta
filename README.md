@@ -306,10 +306,11 @@ archives.
 
 **Compressed archives.** A small change inside a `.tar.gz`, `.jar`, `.apk` or `.docx` changes
 the compressed bytes from that point on. Both sides inflate the gzip members and zip entries of
-the base; changed entries of the new file are delta-coded as plain text, plus the corrections
-that [preflate](https://github.com/microsoft/preflate-rs) needs to compress them again to exactly
-the original bytes. Entries the base holds verbatim stay as they are. Streams preflate cannot
-model are left compressed. Levels 3 and 5 do this; level 1 leaves archives compressed, since
+the base; changed entries of the new file are delta-coded as plain text, plus what it takes to
+compress them again to exactly the original bytes: two bytes naming the zlib setting for the
+streams zlib writes (most of them), corrections to a zlib-like prediction of their tokens for
+the others (after [preflate](https://github.com/microsoft/preflate-rs)), both from ndelta's own
+`ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Levels 3 and 5 do this; level 1 leaves archives compressed, since
 recompressing costs more time than it saves on fast networks. At level 5, `.xz` streams are expanded too: the encoder finds the
 xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
 `xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
@@ -345,14 +346,11 @@ lint-clean under `clippy::pedantic`. Decoding validates every operation against 
 the output size. Randomized roundtrip tests, corruption tests (bit flips, truncation, random
 garbage) and a synthetic recompiled-binary stress test run with `cargo test` and the examples,
 and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes and for roundtrips at every
-level; the decoder returns an error rather than panicking. preflate asserts on some malformed
-corrections; the archive layer catches those panics and reports a corrupt delta (this needs the
-default `panic = "unwind"`).
+level; the decoder returns an error rather than panicking.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Suffix arrays, substring search and xz streams are ndelta's own
-crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-xz`; no C code). Third-party
-dependencies, with the default `containers` feature only: `preflate-rs` (Apache-2.0, vendored
-in `vendor/` with one fix) and `miniz_oxide` (MIT); both are being replaced too. The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate and xz streams are
+ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-deflate`,
+`ndelta-xz`); there are no third-party dependencies and no C code. The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).
