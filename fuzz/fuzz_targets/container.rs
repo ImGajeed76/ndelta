@@ -13,11 +13,43 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    b << 16 | a
+}
+
+/// Raw deflate data of `plain`: levels 0-9 by miniz_oxide, from 10 on by zlib's settings
+/// (`ndelta_deflate::zlib`, level and memory level from the value).
+fn deflate(plain: &[u8], level: u8) -> Vec<u8> {
+    if level < 10 {
+        return miniz_oxide::deflate::compress_to_vec(plain, level);
+    }
+    let settings = ndelta_deflate::zlib::Settings {
+        level: 1 + level % 9,
+        mem_level: 1 + (level / 9) % 9,
+        window_bits: 9 + level % 7,
+        strategy: ndelta_deflate::zlib::Strategy::ALL[usize::from(level) % 5],
+    };
+    ndelta_deflate::zlib::deflate(plain, settings)
+}
+
 /// A PNG's IDAT chunks of `chunk` bytes holding the zlib stream of `plain` (a wrong CRC in
 /// the second chunk when `bad`).
 fn png(plain: &[u8], level: u8, chunk: usize, bad: bool) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    for (k, part) in miniz_oxide::deflate::compress_to_vec_zlib(plain, level)
+    let zlib = if level >= 10 {
+        let mut z = vec![0x78, 0x9c];
+        z.extend_from_slice(&deflate(plain, level));
+        z.extend_from_slice(&adler32(plain).to_be_bytes());
+        z
+    } else {
+        miniz_oxide::deflate::compress_to_vec_zlib(plain, level)
+    };
+    for (k, part) in zlib
         .chunks(chunk)
         .enumerate()
     {
@@ -37,7 +69,7 @@ fn wrap(plain: &[u8], level: u8, zip: bool, kind: u8) -> Vec<u8> {
     if kind & 2 != 0 {
         return png(plain, level, 64 + usize::from(kind >> 2) * 61, kind & 0x0c == 0x0c);
     }
-    let data = miniz_oxide::deflate::compress_to_vec(plain, level);
+    let data = deflate(plain, level);
     if zip {
         let mut out = b"PK\x03\x04".to_vec();
         out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -69,8 +101,9 @@ fuzz_target!(|data: &[u8]| {
     let end = (at + usize::from(*len)).min(new.len());
     new.splice(at..end, rest.iter().rev().copied().take(usize::from(*len) / 2));
     let zip = kind & 1 == 1;
-    let base = [wrap(&old, a % 10, zip, *kind), b"x".repeat(usize::from(kind >> 4))].concat();
-    let target = [wrap(&new, b % 10, zip, *kind), b"tail".to_vec()].concat();
+    // Levels 10 and up: streams zlib's settings rebuild.
+    let base = [wrap(&old, a % 100, zip, *kind), b"x".repeat(usize::from(kind >> 4))].concat();
+    let target = [wrap(&new, b % 100, zip, *kind), b"tail".to_vec()].concat();
     for level in [1, 3, 5] {
         let delta = ndelta::encode_with(&base, &target, ndelta::Options::level(level).threads(2));
         assert_eq!(

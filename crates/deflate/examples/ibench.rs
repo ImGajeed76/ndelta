@@ -15,8 +15,20 @@ fn best(mut f: impl FnMut() -> usize) -> (f64, usize) {
 }
 
 fn main() {
+    let only = std::env::var("IMPL").ok();
     for path in std::env::args().skip(1) {
         let raw = std::fs::read(&path).unwrap();
+        if let Some(which) = &only {
+            for _ in 0..20 {
+                let n = match which.as_str() {
+                    "ours" => ndelta_deflate::inflate::inflate(&raw, 1 << 30).unwrap().plain.len(),
+                    "tokens" => ndelta_deflate::inflate::inflate_tokens(&raw, 1 << 30).unwrap().plain.len(),
+                    _ => miniz_oxide::inflate::decompress_to_vec(&raw).unwrap().len(),
+                };
+                std::hint::black_box(n);
+            }
+            continue;
+        }
         let (a, n) = best(|| ndelta_deflate::inflate::inflate(&raw, 1 << 30).unwrap().plain.len());
         let (b, _) = best(|| ndelta_deflate::inflate::inflate_tokens(&raw, 1 << 30).unwrap().plain.len());
         let (c, m) = best(|| miniz_oxide::inflate::decompress_to_vec(&raw).unwrap().len());

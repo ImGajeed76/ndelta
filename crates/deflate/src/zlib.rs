@@ -98,6 +98,10 @@ const MIN_LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH + 1;
 /// Matches of 3 bytes farther than this are dropped by lazy matching.
 const TOO_FAR: usize = 4096;
 const MAX_STORED: usize = 65535;
+/// [`find_inflated`] reads at most this many times the plain text over all its tries (and at
+/// least `SEARCH_MIN` bytes).
+const SEARCH_WORK: usize = 64;
+const SEARCH_MIN: usize = 64 << 20;
 
 /// Deflates `plain` with `settings` as zlib does.
 ///
@@ -158,17 +162,27 @@ pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
         .map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 })
         .max()
         .unwrap_or(0);
-    candidates()
+    // Tries that agree for long cost a deflate each: a bound on the bytes read over all of
+    // them keeps the search linear in the stream's size.
+    let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
+    for s in candidates()
         .filter(|s| s.level > 0 && mem_fits(s.mem_level) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)
-        .find(|&s| {
-            let mut d = Deflater::new(&inflated.plain, s, Some(stream));
-            // Stored blocks have no tokens: then only the bytes are compared.
-            if !any_stored {
-                d.tokens = Some(&inflated.tokens);
-            }
-            d.run();
-            !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len()
-        })
+    {
+        if budget == 0 {
+            return None;
+        }
+        let mut d = Deflater::new(&inflated.plain, s, Some(stream));
+        // Stored blocks have no tokens: then only the bytes are compared.
+        if !any_stored {
+            d.tokens = Some(&inflated.tokens);
+        }
+        d.run();
+        budget = budget.saturating_sub(d.read.max(1 << 12));
+        if !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len() {
+            return Some(s);
+        }
+    }
+    None
 }
 
 /// Every setting, the common ones first.
