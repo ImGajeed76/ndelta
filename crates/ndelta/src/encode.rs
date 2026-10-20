@@ -3033,10 +3033,15 @@ impl<'a> Shared<'a> {
     /// binary data, where literals are much of the delta. Where little changed, cheaper
     /// literals cost more in the approximate copies chained from the parse than they save.
     fn parses_mixed(&self, cfg: Config, new: &[u8]) -> bool {
+        // Text is priced with them only at level 6: at level 5 a parse priced for mixed
+        // literals came out larger (fair5 data −1.15% without, an exchange-rate CSV 667,279 →
+        // 644,959; fair4 source −0.40%; nothing larger).
+        let textual = self.looks_textual(new);
         cfg.mixes_literals()
             && self.inline_models(cfg, new).mixed
-            && ((cfg.text_order2 && self.looks_textual(new))
-                || self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED))
+            && ((cfg.text_order2 && textual)
+                || (!textual
+                    && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)))
     }
 
     /// The models the parse of `new` prices and codes with.
