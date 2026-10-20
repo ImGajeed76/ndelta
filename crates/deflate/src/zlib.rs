@@ -430,11 +430,16 @@ impl<'a> Deflater<'a> {
             chain >>= 2;
         }
         nice = nice.min(self.lookahead);
-        let w = &self.window;
-        let (mut end1, mut end) = (w[scan + best - 1], w[scan + best]);
+        let w = &self.window[..];
+        let prev = &self.prev[..];
+        let pair = |at: usize| u16::from_le_bytes([w[at], w[at + 1]]);
+        let start = pair(scan);
+        let mut ends = pair(scan + best - 1);
         loop {
             let m = cur;
-            if w[m + best] == end && w[m + best - 1] == end1 && w[m] == w[scan] && w[m + 1] == w[scan + 1] {
+            // The next candidate's load overlaps this one's comparisons.
+            let next = usize::from(prev[m & self.w_mask]);
+            if pair(m + best - 1) == ends && pair(m) == start {
                 // zlib takes the third bytes as equal (same hash) and compares from the fourth.
                 let len = 3 + common(&w[scan + 3..scan + MAX_MATCH], &w[m + 3..m + MAX_MATCH]);
                 if len > best {
@@ -443,11 +448,10 @@ impl<'a> Deflater<'a> {
                     if len >= nice {
                         break;
                     }
-                    end1 = w[scan + best - 1];
-                    end = w[scan + best];
+                    ends = pair(scan + best - 1);
                 }
             }
-            cur = usize::from(self.prev[cur & self.w_mask]);
+            cur = next;
             chain -= 1;
             if cur <= limit || chain == 0 {
                 break;
