@@ -10,7 +10,11 @@ fn main() {
     for path in std::env::args().skip(1) {
         let base = std::fs::read(format!("{path}.base")).unwrap();
         let new = std::fs::read(format!("{path}.new")).unwrap();
-        bytes += ndelta::encode(&base, &new).len();
+        // LEVEL picks the level (default: the default level).
+        bytes += match std::env::var("LEVEL").ok().and_then(|l| l.parse().ok()) {
+            Some(level) => ndelta::encode_with(&base, &new, ndelta::Options::level(level)).len(),
+            None => ndelta::encode(&base, &new).len(),
+        };
         for (t, s) in total.iter_mut().zip(ndelta::stats::take()) {
             *t += s;
         }
