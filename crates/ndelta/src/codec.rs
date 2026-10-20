@@ -687,12 +687,13 @@ impl Model {
     }
 
     /// Uses the models `models` names.
-    pub(crate) fn set_up(&mut self, models: InlineModels, base: &[u8]) {
+    /// Sets the models up for `len` bytes of new data after `base`.
+    pub(crate) fn set_up(&mut self, models: InlineModels, base: &[u8], len: usize) {
         self.p.binary = models.binary;
         self.p.arm64 = models.binary && crate::approx::is_arm64(base);
         self.p.near = !models.exact_targets;
         if models.mixed {
-            self.lit.mix_binary(models.order2, models.cm);
+            self.lit.mix_binary(models.order2, models.cm, len);
         }
     }
 
@@ -1767,7 +1768,7 @@ fn decode_inline_with<const BINARY: bool>(
     let mut out = output_buffer(output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
-    model.set_up(models, base);
+    model.set_up(models, base, new_len);
     model.predict_lengths(approx.is_none());
     let arm64 = model.p.arm64;
     let mut st = State::at(cursor);

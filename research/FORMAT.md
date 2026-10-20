@@ -294,14 +294,15 @@ Bytes before the start of the segment count as 0.
   followers, and at a matched-literal node's eighth bit, it starts at `p1` with count 0.
 - bit 4, **context mixing** (level 6; only with bit 0): the bit's probability comes from
   the order-1 tree's `p1`, the second tree's `p2` (cells start as for bits 0 and 2) and an order-3
-  tree `p3` instead of the table. The order-3 cells are 2^22 probabilities in slots of 16:
+  tree `p3` instead of the table. The order-3 cells are 2^B probabilities in slots of 16, with
+  `B = clamp(log2(L) + 5, 16, 22)` for `L` the stream's new length rounded up to a power of two:
   with `c = ((b1 | b2 << 8 | b3 << 16) + 1) · 0x2545F491` (`b3` the byte three before; 0 before
   the segment; arithmetic mod 2^32), a node at depth `d` < 4 is cell `node` of slot
-  `(c · 0x9E3779B1) >> 14`, and one at depth `d` ≥ 4 cell `(node mod 2^(d−4)) | 2^(d−4)` of slot
-  `((c XOR (node >> (d − 4))) · 0x9E3779B1) >> 14`; a cell found at 0 starts like an order-2 cell, from the
+  `(c · 0x9E3779B1) >> (36 − B)`, and one at depth `d` ≥ 4 cell `(node mod 2^(d−4)) | 2^(d−4)` of slot
+  `((c XOR (node >> (d − 4))) · 0x9E3779B1) >> (36 − B)`; a cell found at 0 starts like an order-2 cell, from the
   wide sample's followers of `b3 b2 b1` within a piece (the first 65,534 triples, each with the
   byte before it in its piece) and `p2` in place of `p1` (at a matched node's eighth bit, and
-  without bit 2, where there is no sample: `p2`, count 0). A word model adds `p4`: 2^22 cells in slots of 16 as for order 3,
+  without bit 2, where there is no sample: `p2`, count 0). A word model adds `p4`: 2^B cells in slots of 16 as for order 3,
   with `c` the FNV-style hash `h = (h XOR lower(b)) · 0x01000193` (from 0) over the bytes before,
   nearest first, while they are ASCII letters or digits or ≥ 0x80 (at most ten), then
   `c = (h + 0x9E3779B9) · 0x2545F491`; a cell found at 0 starts at `p3`, count 0. Stretch `st(p) = ln(p / (1 − p))` and squash are lpaq1's (33 points, 1/256

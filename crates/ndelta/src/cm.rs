@@ -77,6 +77,17 @@ const WEIGHT_START: i32 = 65536 / 3;
 /// fair3 tuning at level 6: −0.25% against a tree of 256 cells per context in the same 8 MB,
 /// 2^20 cells +0.15% but a sixth faster to decode).
 const O3_BITS: u32 = 22;
+
+/// Cells of the hashed tables for `len` bytes of input: 32 per input byte (rounded up to a
+/// power of two), at least 2^16, at most `O3_BITS`/`WORD_BITS`. Smaller inputs fill fewer, and
+/// each page of a fresh table costs a fault when first touched: fair5 documents 0→4 at level 6
+/// decode 13% faster than with full tables (fair3 tuning +0.01%; 16 per byte −25%, +0.05%).
+pub(crate) fn table_bits(len: usize) -> u32 {
+    (len.max(1).next_power_of_two().ilog2() + TABLE_EXTRA_BITS).clamp(16, O3_BITS.max(WORD_BITS))
+}
+
+/// See [`table_bits`].
+const TABLE_EXTRA_BITS: u32 = 5;
 /// Interpolation points of the APM per context.
 const APM_POINTS: usize = 33;
 /// The APM's starting values: the probabilities at its points (×16).
@@ -98,6 +109,8 @@ const O3_SEED_COUNT: u32 = 2;
 /// The model's state besides the mixed model's two trees.
 #[derive(Clone, Debug)]
 pub(crate) struct Cm {
+    o3_bits: u32,
+    word_bits: u32,
     o3: Vec<Prob>,
     /// Bit trees in the context of the word before (hashed): its letters and digits, lower
     /// case, up to ten bytes back; after another byte, the context of none.
@@ -133,14 +146,18 @@ pub(crate) struct Prediction {
 
 impl Cm {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
-    pub(crate) fn new() -> Self {
+    /// A mixer for `len` bytes of input: its hashed tables have `2^table_bits(len)` cells.
+    pub(crate) fn new(len: usize) -> Self {
+        let bits = table_bits(len);
         let mut weights = vec![0; SETS * INPUTS];
         for set in weights.chunks_mut(INPUTS) {
             set[..3].fill(WEIGHT_START);
         }
         Self {
-            o3: vec![0; 1 << O3_BITS],
-            words: vec![0; 1 << WORD_BITS],
+            o3: vec![0; 1 << bits.min(O3_BITS)],
+            words: vec![0; 1 << bits.min(WORD_BITS)],
+            o3_bits: bits.min(O3_BITS),
+            word_bits: bits.min(WORD_BITS),
             weights,
             apm: vec![0; 256 * 256 * APM_POINTS],
             o3_context: 0,
@@ -187,7 +204,7 @@ impl Cm {
             let low = depth - 4;
             (node >> low, (node & ((1 << low) - 1)) | 1 << low)
         };
-        let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (O3_BITS - 4));
+        let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.o3_bits - 4));
         let o3_at = (slot as usize) << 4 | id;
         let mut o3 = self.o3[o3_at];
         if o3 == 0 {
@@ -206,7 +223,7 @@ impl Cm {
         }
         let p3 = crate::rc::get(o3);
         let word_slot =
-            (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (WORD_BITS - 4));
+            (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.word_bits - 4));
         let word_at = (word_slot as usize) << 4 | id;
         let word = match self.words[word_at] {
             // A new cell starts from the order-3 probability.

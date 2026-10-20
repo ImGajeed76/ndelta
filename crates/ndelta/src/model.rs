@@ -345,7 +345,7 @@ struct Mix {
 }
 
 impl Mix {
-    fn new(order2: bool, cm: bool) -> Self {
+    fn new(order2: bool, cm: bool, len: usize) -> Self {
         let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
         let half = 1u32 << (MIX_SHIFT - 1);
         #[allow(clippy::cast_possible_truncation)]
@@ -370,7 +370,7 @@ impl Mix {
             bucket3_start: Vec::new(),
             bucket_start: Vec::new(),
             seeds: Vec::new(),
-            cm: cm.then(|| Box::new(crate::cm::Cm::new())),
+            cm: cm.then(|| Box::new(crate::cm::Cm::new(len))),
         }
     }
 
@@ -606,8 +606,8 @@ impl LitCoder {
     }
 
     /// Mixes in the second model of binary literals ([`Mix`]).
-    pub(crate) fn mix_binary(&mut self, order2: bool, cm: bool) {
-        self.mix = Some(Box::new(Mix::new(order2, cm)));
+    pub(crate) fn mix_binary(&mut self, order2: bool, cm: bool, len: usize) {
+        self.mix = Some(Box::new(Mix::new(order2, cm, len)));
     }
 
     /// Seeds the second model's order-2 nodes from what followed each byte pair in `chunks`.
@@ -1284,7 +1284,7 @@ mod tests {
         let matched = |i: usize| i.is_multiple_of(5).then(|| data[i] ^ 1);
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter(), false, false);
-        coder.mix_binary(false, false);
+        coder.mix_binary(false, false, 1 << 20);
         let mut plain = coder.clone();
         plain.mix = None;
         let mut enc = Encoder::new(Vec::new());
@@ -1310,7 +1310,7 @@ mod tests {
         );
         let mut coder = LitCoder::new();
         coder.seed_from([&base[..]].into_iter(), false, false);
-        coder.mix_binary(false, false);
+        coder.mix_binary(false, false, 1 << 20);
         let mut dec = Decoder::new(&out);
         for (i, &b) in data.iter().enumerate() {
             let before = if i > 0 { data[i - 1] } else { 0 };
@@ -1332,7 +1332,7 @@ mod tests {
         let fresh = || {
             let mut coder = LitCoder::new();
             coder.seed_from([base].into_iter(), false, false);
-            coder.mix_binary(true, cm);
+            coder.mix_binary(true, cm, 1 << 20);
             if seeded {
                 coder.seed_order2(&base.chunks(1024));
             }
