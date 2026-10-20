@@ -293,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndelta-zstd"
+version = "0.1.0"
+dependencies = [
+ "zstd",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

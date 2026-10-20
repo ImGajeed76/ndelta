@@ -1,0 +1,232 @@
+//! Zstandard (RFC 8878) frames decoded without third-party code: what ndelta needs to look
+//! inside `.zst` files and zstd-compressed packages.
+//!
+//! ```
+//! // A frame of one raw block: "hello".
+//! let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x29, 0x00, 0x00, b'h', b'e', b'l', b'l', b'o'];
+//! assert_eq!(ndelta_zstd::decode(&frame, 1 << 20).unwrap(), b"hello");
+//! ```
+//!
+//! The crate is `no_std` (it needs `alloc`).
+
+#![no_std]
+// Sizes and fields here are bounded by the format (blocks of at most 128 KiB, tables of at
+// most 512 states): the casts between integer widths are deliberate.
+#![allow(clippy::cast_possible_truncation)]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+mod bits;
+mod block;
+mod fse;
+mod huffman;
+mod xxhash;
+
+use alloc::vec::Vec;
+
+pub use xxhash::xxh64;
+
+/// Why data could not be decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The data ends inside a frame.
+    Truncated,
+    /// The data is not a valid zstd frame.
+    Corrupt,
+    /// The output would exceed the allowed size.
+    TooLarge,
+    /// A valid frame this decoder does not handle: one that needs a dictionary, or declares a
+    /// window above 2 GiB.
+    Unsupported,
+    /// The content checksum does not match.
+    Checksum,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "zstd data is truncated",
+            Self::Corrupt => "zstd data is corrupt",
+            Self::TooLarge => "zstd output exceeds the allowed size",
+            Self::Unsupported => "zstd frame needs a dictionary",
+            Self::Checksum => "zstd content checksum does not match",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+const MAGIC: u32 = 0xFD2F_B528;
+/// Skippable frames have magic numbers `0x184D2A50` to `0x184D2A5F`.
+const SKIPPABLE: u32 = 0x184D_2A50;
+/// Largest block content.
+pub(crate) const BLOCK_MAX: usize = 128 << 10;
+
+fn u32_le(data: &[u8], at: usize) -> Result<u32, Error> {
+    let b = data.get(at..at + 4).ok_or(Error::Truncated)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Decodes every frame in `data` (zstd frames and skippable frames, one after another, as the
+/// zstd tool writes and reads them): their contents concatenated, at most `limit` bytes.
+///
+/// # Errors
+///
+/// Returns why the data is not a complete, valid sequence of frames of at most `limit` bytes.
+pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    // No frame at all is not a zstd stream (as libzstd has it).
+    if data.is_empty() {
+        return Err(Error::Truncated);
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        at += decode_frame(&data[at..], limit, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Decodes the frame at the start of `data`, appending its content to `out` (at most `limit`
+/// bytes in all); returns the bytes the frame takes.
+///
+/// # Errors
+///
+/// As [`decode`].
+pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
+    let magic = u32_le(data, 0)?;
+    if magic & 0xFFFF_FFF0 == SKIPPABLE {
+        let size = u32_le(data, 4)? as usize;
+        let end = 8usize.checked_add(size).ok_or(Error::Corrupt)?;
+        if end > data.len() {
+            return Err(Error::Truncated);
+        }
+        return Ok(end);
+    }
+    if magic != MAGIC {
+        return Err(Error::Corrupt);
+    }
+    let FrameHeader { mut at, window, content_size, checksum } = frame_header(data)?;
+    let window = window.or(content_size).unwrap_or(0);
+    let block_max = usize::try_from(window).unwrap_or(usize::MAX).min(BLOCK_MAX);
+    let start = out.len();
+    if let Some(size) = content_size {
+        let size = usize::try_from(size).map_err(|_| Error::TooLarge)?;
+        if start.checked_add(size).is_none_or(|end| end > limit) {
+            return Err(Error::TooLarge);
+        }
+        out.reserve(size);
+    }
+    let mut state = block::State::new();
+    loop {
+        let h = data.get(at..at + 3).ok_or(Error::Truncated)?;
+        let header = u32::from(h[0]) | u32::from(h[1]) << 8 | u32::from(h[2]) << 16;
+        at += 3;
+        let last = header & 1 == 1;
+        let size = (header >> 3) as usize;
+        match (header >> 1) & 3 {
+            0 => {
+                if size > block_max {
+                    return Err(Error::Corrupt);
+                }
+                let raw = data.get(at..at + size).ok_or(Error::Truncated)?;
+                grow(out, size, limit)?;
+                out.extend_from_slice(raw);
+                at += size;
+            }
+            1 => {
+                if size > block_max {
+                    return Err(Error::Corrupt);
+                }
+                let byte = *data.get(at).ok_or(Error::Truncated)?;
+                grow(out, size, limit)?;
+                out.resize(out.len() + size, byte);
+                at += 1;
+            }
+            2 => {
+                if size > block_max {
+                    return Err(Error::Corrupt);
+                }
+                let body = data.get(at..at + size).ok_or(Error::Truncated)?;
+                state.decode_block(body, out, start, limit, block_max)?;
+                at += size;
+            }
+            _ => return Err(Error::Corrupt),
+        }
+        if last {
+            break;
+        }
+    }
+    if content_size.is_some_and(|size| size != (out.len() - start) as u64) {
+        return Err(Error::Corrupt);
+    }
+    if checksum {
+        let stored = u32_le(data, at)?;
+        if stored != xxh64(&out[start..], 0) as u32 {
+            return Err(Error::Checksum);
+        }
+        at += 4;
+    }
+    Ok(at)
+}
+
+/// A frame header's fields: where the blocks start, the window and content sizes if given, and
+/// whether a checksum follows.
+struct FrameHeader {
+    at: usize,
+    window: Option<u64>,
+    content_size: Option<u64>,
+    checksum: bool,
+}
+
+fn frame_header(data: &[u8]) -> Result<FrameHeader, Error> {
+    let descriptor = *data.get(4).ok_or(Error::Truncated)?;
+    let fcs_flag = descriptor >> 6;
+    let single_segment = descriptor & 0x20 != 0;
+    let checksum = descriptor & 0x04 != 0;
+    if descriptor & 0x08 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let dict_bytes = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let mut at = 5;
+    let window = if single_segment {
+        None
+    } else {
+        let w = *data.get(at).ok_or(Error::Truncated)?;
+        at += 1;
+        let base = 1u64 << (10 + (w >> 3));
+        let window = base + (base / 8) * u64::from(w & 7);
+        // libzstd decodes windows of at most 2 GiB; nothing writes larger ones.
+        if window > 1 << 31 {
+            return Err(Error::Unsupported);
+        }
+        Some(window)
+    };
+    let dict = data.get(at..at + dict_bytes).ok_or(Error::Truncated)?;
+    if dict.iter().any(|&b| b != 0) {
+        return Err(Error::Unsupported);
+    }
+    at += dict_bytes;
+    let fcs_bytes = match fcs_flag {
+        0 => usize::from(single_segment),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let fcs = data.get(at..at + fcs_bytes).ok_or(Error::Truncated)?;
+    let content_size = (!fcs.is_empty()).then(|| {
+        let v = fcs.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+        if fcs_bytes == 2 { v + 256 } else { v }
+    });
+    at += fcs_bytes;
+    Ok(FrameHeader { at, window, content_size, checksum })
+}
+
+/// Checks that `out` may grow by `more` bytes within `limit`.
+pub(crate) fn grow(out: &[u8], more: usize, limit: usize) -> Result<(), Error> {
+    if out.len().checked_add(more).is_none_or(|end| end > limit) {
+        return Err(Error::TooLarge);
+    }
+    Ok(())
+}

@@ -1,0 +1,23 @@
+[package]
+name = "ndelta-zstd"
+version = "0.1.0"
+description = "Zstandard frames decoded without third-party code (ndelta's own, from RFC 8878)"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["zstd", "zstandard", "decompression"]
+categories = ["compression"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+# Nothing yet besides `Error`'s `std::error::Error`-free Display; without it the crate is `no_std`.
+std = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Differential tests only: frames from libzstd must decode to their input.
+zstd = { version = "=0.13.3", default-features = false }
