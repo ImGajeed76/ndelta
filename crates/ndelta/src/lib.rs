@@ -21,6 +21,8 @@ extern crate std;
 extern crate std;
 
 mod approx;
+#[cfg(feature = "base64")]
+mod base64;
 mod cm;
 mod codec;
 mod dex;
@@ -261,6 +263,8 @@ pub struct Options {
     /// Text literals with seeded order-2 contexts: level 6, also in the lower levels' parses
     /// it tries.
     order2: bool,
+    /// Whether long base64 runs are decoded before the delta (the `base64` feature).
+    base64: bool,
 }
 
 impl Options {
@@ -286,7 +290,16 @@ impl Options {
             threads: 0,
             containers: true,
             order2: level > 5,
+            base64: true,
         }
+    }
+
+    /// Whether long runs of base64 text (images in notebooks and HTML, e-mail attachments) are
+    /// decoded before the delta and encoded again after it (on by default with the `base64`
+    /// feature, from level 2).
+    #[must_use]
+    pub const fn base64(self, base64: bool) -> Self {
+        Self { base64, ..self }
     }
 
     /// Whether the contents of compressed containers (gzip members, zip entries such as in
@@ -349,6 +362,12 @@ const REBUILD_PER_BYTE: usize = 24;
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    if delta.first() == Some(&BASE64_BYTE) {
+        #[cfg(feature = "base64")]
+        return base64::decoded_len(delta);
+        #[cfg(not(feature = "base64"))]
+        return Err(Error::UnsupportedVersion);
+    }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
         if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
@@ -388,9 +407,29 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
     encode_with(base, new, Options::default())
 }
 
+
+/// First byte of a delta of the base64 layer (decoders without the `base64` feature refuse it).
+const BASE64_BYTE: u8 = 0x38;
+
+/// The base64 layer's delta, if `new` has enough base64 text and the layer makes the delta
+/// smaller than the one without it.
+#[cfg(feature = "base64")]
+fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+    if !options.base64 || options.tuned().level < 2 {
+        return None;
+    }
+    let inner = options.base64(false);
+    let layered = base64::encode(base, new, inner)?;
+    let plain = encode_with(base, new, inner);
+    Some(if layered.len() < plain.len() { layered } else { plain })
+}
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "base64")]
+    if let Some(delta) = with_base64(base, new, options) {
+        return delta;
+    }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta) => {
@@ -405,6 +444,10 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "base64")]
+    if let Some(delta) = with_base64(base, new, options) {
+        return delta;
+    }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta) if filter::in_place(choice) => {
@@ -971,6 +1014,12 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if delta.first() == Some(&BASE64_BYTE) {
+        #[cfg(feature = "base64")]
+        return base64::decode(base, delta, limit);
+        #[cfg(not(feature = "base64"))]
+        return Err(Error::UnsupportedVersion);
+    }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
         if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {

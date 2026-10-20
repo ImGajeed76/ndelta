@@ -19,6 +19,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | level 0, raw operations (below) | `0x36` |
 | level 0, raw operations in segments (below) | `0x37` |
 | filter layer, version 1 (below) | `0x33` |
+| base64 layer, version 1 (below) | `0x38` |
 
 ## Header
 
@@ -874,6 +875,40 @@ corrections grow by at most 2% (plus 8 bytes), trying strict following and (for 
 to 8 MiB) loose following; the base stream is the zip entry of the same name, else the base's
 stream of the same kind (PNG or not, not xz) closest in plain length. Decoders skip the
 predictor's search for the taken guesses.
+
+## Base64 layer (`0x38`)
+
+Long runs of base64 text (images in Jupyter notebooks and HTML, e-mail attachments, embedded
+files) are decoded in place, in base and new data, and the delta is taken of the decoded
+data; the decoder writes each run of the new data again, byte for byte. Optional: decoders
+built without the `base64` feature refuse `0x38`.
+
+**Runs** (found in the base by the decoder exactly as by the encoder; this is part of the
+format). Characters are `A–Z a–z 0–9 + /`. A run starts at a character that does not follow a
+character. Its first line is the characters from there, then `=` or `==` if that completes a
+group of four. If the first line has no padding, a multiple of four and at least 16
+characters, and a separator follows (`\r\n`, else `\n`, else the two bytes `\` `n`), further
+lines join while the same separator precedes them: each next line (characters, then padding
+as above) must start with a character and be no longer than the first; a line with padding or shorter
+than the first is the last. With fewer than two lines the run is the first line alone. The
+run is used if its characters (padding and separators left out) number at least 256, decode
+canonically (not one character more than a multiple of four; unused bits of the last
+character zero), and writing the decoded bytes again in the run's layout gives exactly its
+text. The scan goes on after the run (after a rejected candidate too), and after a single
+character otherwise.
+
+**Writing a run:** the decoded bytes in base64 (groups of three bytes as four characters, a
+last group of one byte as two, of two as three), `=` to a multiple of four if padded, cut
+into lines of the line length joined by the separator (one line if the length is 0).
+
+**Delta:** `0x38`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
+of the new data before the run since the previous run's end, decoded length, line length (0:
+one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`; 0 exactly
+when the line length is 0). Then an ordinary delta (any version byte above) of the decoded new
+data against the decoded base. Decoding: rebuild the decoded new data, then copy its bytes
+between runs and write each run's decoded bytes in its layout; the result must be `new_len`
+bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
+the new data, and only if it gives the smaller delta.
 
 ## Level 0: raw operations (`0x36`)
 

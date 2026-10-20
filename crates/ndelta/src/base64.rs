@@ -1,0 +1,444 @@
+//! The base64 layer: long runs of base64 text (images in notebooks and HTML, e-mail
+//! attachments, embedded files) are decoded in place before the delta and written again, byte
+//! for byte, after it. A changed image is then a change of its bytes (which the container
+//! layer may expand further) instead of a change of every character after it.
+//!
+//! A run is found the same way in the base by encoder and decoder ([`runs`]); the new data's
+//! runs are listed in the delta, each with how its text was laid out.
+
+use crate::prelude::*;
+use crate::{Error, Options, read_varint, write_varint};
+
+/// First byte of a delta of this layer.
+pub(crate) const BASE64_BYTE: u8 = crate::BASE64_BYTE;
+/// Runs of fewer characters stay text (a SHA-512 integrity hash is 88).
+const MIN_RUN: usize = 256;
+/// The layer is tried when the new data has at least this many characters in runs.
+const MIN_TOTAL: usize = 4096;
+/// Lines of a multi-line run are at least this long (MIME writes 76, PEM 64).
+const MIN_LINE: usize = 16;
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// The value of each base64 character, `INVALID` for other bytes.
+static VALUES: [u8; 256] = values();
+const INVALID: u8 = 0xff;
+
+const fn values() -> [u8; 256] {
+    let mut v = [INVALID; 256];
+    let mut i = 0;
+    while i < 64 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            v[ALPHABET[i] as usize] = i as u8;
+        }
+        i += 1;
+    }
+    v
+}
+
+#[inline]
+fn is_char(b: u8) -> bool {
+    VALUES[usize::from(b)] != INVALID
+}
+
+/// What separates the lines of a run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Separator {
+    /// One line.
+    None = 0,
+    Lf = 1,
+    CrLf = 2,
+    /// `\n` escaped in a JSON or JavaScript string.
+    Escaped = 3,
+}
+
+impl Separator {
+    const fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::None => b"",
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+            Self::Escaped => b"\\n",
+        }
+    }
+
+    /// The separator at `at`, if any.
+    fn at(data: &[u8], at: usize) -> Option<Self> {
+        let rest = data.get(at..)?;
+        [Self::CrLf, Self::Lf, Self::Escaped]
+            .into_iter()
+            .find(|s| rest.starts_with(s.bytes()))
+    }
+
+    fn from_code(code: u64) -> Result<Self, Error> {
+        Ok(match code {
+            0 => Self::None,
+            1 => Self::Lf,
+            2 => Self::CrLf,
+            3 => Self::Escaped,
+            _ => return Err(Error::Corrupt),
+        })
+    }
+}
+
+/// A run of base64 text: where it is, how its lines are laid out, and its decoded bytes.
+#[derive(Debug)]
+struct Run {
+    start: usize,
+    end: usize,
+    /// Characters per line (padding included); 0 for one line.
+    line: usize,
+    separator: Separator,
+    padded: bool,
+    plain: Vec<u8>,
+}
+
+/// The length of the base64 line at `at`: its characters, then `=` or `==` (only at the end of
+/// a group of four). Returns the characters and the padding.
+fn line_at(data: &[u8], at: usize) -> (usize, usize) {
+    let mut end = at;
+    while end < data.len() && is_char(data[end]) {
+        end += 1;
+    }
+    let chars = end - at;
+    let mut pad = 0;
+    while pad < 2 && data.get(end + pad) == Some(&b'=') {
+        pad += 1;
+    }
+    if pad > 0 && !(chars + pad).is_multiple_of(4) {
+        pad = 0;
+    }
+    (chars, pad)
+}
+
+/// Decodes `text` (characters only, no padding) if it is a canonical encoding: no lone
+/// character in the last group, unused bits zero.
+fn decode_chars(text: &[u8]) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    let (groups, rest) = text.as_chunks::<4>();
+    for g in groups {
+        let v = u32::from(VALUES[usize::from(g[0])]) << 18
+            | u32::from(VALUES[usize::from(g[1])]) << 12
+            | u32::from(VALUES[usize::from(g[2])]) << 6
+            | u32::from(VALUES[usize::from(g[3])]);
+        out.extend_from_slice(&v.to_be_bytes()[1..]);
+    }
+    let v = |k: usize| u32::from(VALUES[usize::from(rest[k])]);
+    match rest.len() {
+        2 => {
+            let x = v(0) << 18 | v(1) << 12;
+            if x & 0xffff != 0 {
+                return None;
+            }
+            out.push(x.to_be_bytes()[1]);
+        }
+        3 => {
+            let x = v(0) << 18 | v(1) << 12 | v(2) << 6;
+            if x & 0xff != 0 {
+                return None;
+            }
+            out.extend_from_slice(&x.to_be_bytes()[1..3]);
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// Writes `plain` as base64 characters (without padding) to `out`.
+fn encode_chars(plain: &[u8], out: &mut Vec<u8>) {
+    let (groups, rest) = plain.as_chunks::<3>();
+    for g in groups {
+        let v = u32::from(g[0]) << 16 | u32::from(g[1]) << 8 | u32::from(g[2]);
+        out.extend([18, 12, 6, 0].map(|s| ALPHABET[(v >> s & 63) as usize]));
+    }
+    match *rest {
+        [a] => {
+            let v = u32::from(a) << 16;
+            out.extend([18, 12].map(|s| ALPHABET[(v >> s & 63) as usize]));
+        }
+        [a, b] => {
+            let v = u32::from(a) << 16 | u32::from(b) << 8;
+            out.extend([18, 12, 6].map(|s| ALPHABET[(v >> s & 63) as usize]));
+        }
+        _ => {}
+    }
+}
+
+/// Writes the text of a run of `plain` laid out as `line`, `separator` and `padded` say.
+fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out: &mut Vec<u8>) {
+    let mut text = Vec::with_capacity(plain.len() / 3 * 4 + 4);
+    encode_chars(plain, &mut text);
+    if padded {
+        text.resize(text.len().next_multiple_of(4), b'=');
+    }
+    if line == 0 {
+        out.extend_from_slice(&text);
+        return;
+    }
+    for (k, chunk) in text.chunks(line).enumerate() {
+        if k > 0 {
+            out.extend_from_slice(separator.bytes());
+        }
+        out.extend_from_slice(chunk);
+    }
+}
+
+/// The base64 runs of `data`: maximal, at least `MIN_RUN` characters, lines of equal length
+/// (a shorter last one) joined by one kind of separator, canonical, and written again exactly
+/// as found. The decoder finds the base's runs with this too: it is part of the format.
+fn runs(data: &[u8]) -> Vec<Run> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        if !is_char(data[i]) || (i > 0 && is_char(data[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let (chars, pad) = line_at(data, start);
+        let mut end = start + chars + pad;
+        // Ordinary words end here, without allocating.
+        if chars < MIN_LINE && chars + pad < MIN_RUN {
+            i = end.max(start + 1);
+            continue;
+        }
+        let mut lines = vec![(start, chars)];
+        let mut padded = pad > 0;
+        let (mut line, mut separator) = (0, Separator::None);
+        if !padded
+            && chars % 4 == 0
+            && let Some(sep) = Separator::at(data, end)
+        {
+            let mut at = end;
+            while !padded && Separator::at(data, at) == Some(sep) {
+                let next = at + sep.bytes().len();
+                let (n, p) = line_at(data, next);
+                // The next line holds characters and is no longer than the first.
+                if n == 0 || n + p > chars {
+                    break;
+                }
+                lines.push((next, n));
+                at = next + n + p;
+                padded = p > 0;
+                if n + p < chars {
+                    break;
+                }
+            }
+            if lines.len() > 1 {
+                (line, separator, end) = (chars, sep, at);
+            }
+        }
+        i = end.max(start + 1);
+        if lines.iter().map(|l| l.1).sum::<usize>() < MIN_RUN {
+            continue;
+        }
+        let mut text = Vec::with_capacity(end - start);
+        for &(at, n) in &lines {
+            text.extend_from_slice(&data[at..at + n]);
+        }
+        let Some(plain) = decode_chars(&text) else {
+            continue;
+        };
+        let mut again = Vec::with_capacity(end - start);
+        write_run(&plain, line, separator, padded, &mut again);
+        if again != data[start..end] {
+            continue;
+        }
+        found.push(Run { start, end, line, separator, padded, plain });
+    }
+    found
+}
+
+/// `data` with its runs replaced by their decoded bytes.
+fn expand(data: &[u8], runs: &[Run]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    for r in runs {
+        out.extend_from_slice(&data[at..r.start]);
+        out.extend_from_slice(&r.plain);
+        at = r.end;
+    }
+    out.extend_from_slice(&data[at..]);
+    out
+}
+
+/// The layer's delta of `new` against `base`, if `new` has enough base64 text: the new data's
+/// runs (gap of other bytes before each, decoded length, layout), then an ordinary delta of
+/// the expanded new data against the expanded base, coded with `options`.
+pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+    let new_runs = runs(new);
+    if new_runs.iter().map(|r| r.end - r.start).sum::<usize>() < MIN_TOTAL {
+        return None;
+    }
+    let base_runs = runs(base);
+    let inner = crate::encode_with(&expand(base, &base_runs), &expand(new, &new_runs), options);
+    let mut out = vec![BASE64_BYTE];
+    write_varint(&mut out, new.len() as u64);
+    write_varint(&mut out, new_runs.len() as u64);
+    let mut at = 0;
+    for r in &new_runs {
+        write_varint(&mut out, (r.start - at) as u64);
+        write_varint(&mut out, r.plain.len() as u64);
+        write_varint(&mut out, r.line as u64);
+        write_varint(&mut out, (r.separator as u64) << 1 | u64::from(r.padded));
+        at = r.end;
+    }
+    out.extend_from_slice(&inner);
+    Some(out)
+}
+
+/// The run list of a delta of this layer and where the inner delta starts.
+struct Header {
+    new_len: usize,
+    /// Gap before the run, decoded length, line length, separator, padding.
+    runs: Vec<(usize, usize, usize, Separator, bool)>,
+    inner: usize,
+}
+
+fn header(delta: &[u8]) -> Result<Header, Error> {
+    let mut pos = 1;
+    let mut next = || -> Result<usize, Error> {
+        let (v, used) = read_varint(delta.get(pos..).ok_or(Error::Truncated)?)?;
+        pos += used;
+        usize::try_from(v).map_err(|_| Error::Corrupt)
+    };
+    let new_len = next()?;
+    let count = next()?;
+    let mut runs = Vec::with_capacity(count.min(delta.len()));
+    for _ in 0..count {
+        let (gap, plain, line, code) = (next()?, next()?, next()?, next()?);
+        let separator = Separator::from_code(u64::try_from(code >> 1).map_err(|_| Error::Corrupt)?)?;
+        if (line == 0) != (separator == Separator::None) {
+            return Err(Error::Corrupt);
+        }
+        runs.push((gap, plain, line, separator, code & 1 == 1));
+    }
+    Ok(Header { new_len, runs, inner: pos })
+}
+
+/// The size of the data a delta of this layer rebuilds.
+pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
+    Ok(header(delta)?.new_len)
+}
+
+/// Decodes a delta of this layer against `base`.
+pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let h = header(delta)?;
+    if h.new_len > limit {
+        return Err(Error::TooLarge);
+    }
+    let expanded_base = expand(base, &runs(base));
+    let expanded = crate::decode_with_limit(&expanded_base, &delta[h.inner..], h.new_len)?;
+    let mut out = Vec::with_capacity(h.new_len);
+    let mut at = 0usize;
+    for &(gap, plain, line, separator, padded) in &h.runs {
+        let gap_end = at.checked_add(gap).ok_or(Error::Corrupt)?;
+        let plain_end = gap_end.checked_add(plain).ok_or(Error::Corrupt)?;
+        let bytes = expanded.get(at..plain_end).ok_or(Error::Corrupt)?;
+        out.extend_from_slice(&bytes[..gap]);
+        write_run(&bytes[gap..], line, separator, padded, &mut out);
+        if out.len() > h.new_len {
+            return Err(Error::Corrupt);
+        }
+        at = plain_end;
+    }
+    out.extend_from_slice(&expanded[at..]);
+    if out.len() != h.new_len {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+
+    fn b64(plain: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_run(plain, 0, Separator::None, true, &mut out);
+        out
+    }
+
+    #[test]
+    fn known_encodings() {
+        assert_eq!(b64(b""), b"");
+        assert_eq!(b64(b"f"), b"Zg==");
+        assert_eq!(b64(b"fo"), b"Zm8=");
+        assert_eq!(b64(b"foo"), b"Zm9v");
+        assert_eq!(b64(b"foobar"), b"Zm9vYmFy");
+        assert_eq!(decode_chars(b"Zm9vYmE").as_deref(), Some(&b"fooba"[..]));
+        // Non-zero unused bits are not canonical.
+        assert_eq!(decode_chars(b"Zh"), None);
+        assert_eq!(decode_chars(b"Z"), None);
+    }
+
+    fn sample(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (x >> 16) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runs_in_every_layout() {
+        let plain = sample(3000, 7);
+        for (line, separator) in [(0, Separator::None), (76, Separator::CrLf), (64, Separator::Lf), (76, Separator::Escaped)] {
+            for padded in [true, false] {
+                let mut text = b"{\"image/png\": \"".to_vec();
+                let start = text.len();
+                write_run(&plain[..2999], line, separator, padded, &mut text);
+                let end = text.len();
+                text.extend_from_slice(b"\\n\"}\n");
+                let found = runs(&text);
+                assert_eq!(found.len(), 1, "{line} {separator:?} {padded}");
+                assert_eq!((found[0].start, found[0].end), (start, end), "{line} {separator:?} {padded}");
+                assert_eq!(found[0].plain, &plain[..2999]);
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_odd_text_is_left_alone() {
+        assert!(runs(b"sha512-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/abcdefghijklmnopqrstuvwxyz==").is_empty());
+        let words = b"the quick brown fox ".repeat(100);
+        assert!(runs(&words).is_empty());
+    }
+
+    #[test]
+    fn layer_roundtrips_and_shrinks_changed_images() {
+        let image = sample(60_000, 1);
+        let mut changed = image.clone();
+        for i in (0..changed.len()).step_by(997) {
+            changed[i] ^= 0x55;
+        }
+        let doc = |img: &[u8], note: &str| {
+            let mut d = format!("{{\"cells\": [\"{note}\"], \"outputs\": {{\"image/png\": \"").into_bytes();
+            write_run(img, 76, Separator::Escaped, true, &mut d);
+            d.extend_from_slice(b"\"}}\n");
+            d
+        };
+        let (base, new) = (doc(&image, "first"), doc(&changed, "second"));
+        let options = Options::level(3);
+        let layered = encode(&base, &new, options.base64(false)).unwrap();
+        assert_eq!(layered[0], BASE64_BYTE);
+        assert_eq!(decoded_len(&layered), Ok(new.len()));
+        assert_eq!(decode(&base, &layered, usize::MAX).unwrap(), new);
+        let plain = crate::encode_with(&base, &new, options.base64(false));
+        assert!(layered.len() < plain.len(), "{} vs {}", layered.len(), plain.len());
+        // Through the public functions.
+        let delta = crate::encode_with(&base, &new, options);
+        assert_eq!(delta.len(), layered.len());
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        // Truncated or damaged deltas fail cleanly.
+        for cut in [1, 5, layered.len() / 2] {
+            assert!(decode(&base, &layered[..cut], usize::MAX).is_err());
+        }
+    }
+}

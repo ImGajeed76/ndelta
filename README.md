@@ -41,7 +41,8 @@ Features: `std` (default) adds threads, the streaming functions (`encode_stream`
 `decode_stream`) and runtime CPU detection through the standard library. Without it the crate
 is `no_std` with `alloc` (built for `x86_64-unknown-none` and `wasm32`) and runs on one thread;
 deltas are the same either way. `containers` (default) expands gzip, zip, PNG, PDF and the like;
-`xz` (default) also xz streams.
+`xz` (default) also xz streams; `base64` (default) decodes long base64 runs (notebook images,
+e-mail attachments, data URIs) before the delta.
 
 ## Results
 
