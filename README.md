@@ -37,6 +37,12 @@ RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 ```
 
+Features: `std` (default) adds threads, the streaming functions (`encode_stream`,
+`decode_stream`) and runtime CPU detection through the standard library. Without it the crate
+is `no_std` with `alloc` (built for `x86_64-unknown-none` and `wasm32`) and runs on one thread;
+deltas are the same either way. `containers` (default) expands gzip, zip, PNG, PDF and the like;
+`xz` (default) also xz streams.
+
 ## Results
 
 **Fifth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR5: 190 files from 129
@@ -342,17 +348,26 @@ is not yet frozen.
 
 ## Safety
 
-`unsafe_code` is denied crate-wide, with one exception: a cache prefetch hint in the encoder's
-index fill (`_mm_prefetch` on an element that is in bounds; it reads nothing). The code is
-lint-clean under `clippy::pedantic`. Decoding validates every operation against the base and
-the output size. Randomized roundtrip tests, corruption tests (bit flips, truncation, random
-garbage) and a synthetic recompiled-binary stress test run with `cargo test` and the examples,
-and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes and for roundtrips at every
-level; the decoder returns an error rather than panicking.
+`unsafe_code` is denied in every crate and allowed only where named:
+
+- prefetch hints (`_mm_prefetch`, reading nothing) in the encoder's index fill and in SA-IS;
+- `ndelta-memmem`'s SIMD loads (SSE2, AVX2 after runtime detection, NEON) on bounds-checked
+  offsets;
+- without `std`: an atomic once-cell and a spin lock in `ndelta`, and the fixed Huffman tables
+  of `ndelta-deflate`, built once through an atomic pointer;
+- the CLI's memory maps of base files (`mmap`, `CreateFileMappingW`, copy-on-write).
+
+The code is lint-clean under `clippy::pedantic`. Decoding validates every operation against
+the base and the output size. Randomized roundtrip tests, corruption tests (bit flips,
+truncation, random garbage) and a synthetic recompiled-binary stress test run with `cargo test`
+and the examples, and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes, roundtrips
+at every level, containers, inflate, deflate and corrections; the decoder returns an error
+rather than panicking.
 
 ## License
 
 MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate and xz streams are
 ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-deflate`,
-`ndelta-xz`); there are no third-party dependencies and no C code. The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+`ndelta-xz`); there are no third-party dependencies and no C code. The compiled library is about 1.4 MB
+(encoder and decoder; the decoder alone 0.9 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).
