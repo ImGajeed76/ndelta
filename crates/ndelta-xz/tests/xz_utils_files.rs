@@ -29,7 +29,7 @@ fn xz_utils_test_files() {
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .expect("tests/files")
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".xz"))
+        .filter(|n| std::path::Path::new(n).extension().is_some_and(|e| e.eq_ignore_ascii_case("xz")))
         .collect();
     names.sort();
     assert!(names.len() > 60, "{} files", names.len());
