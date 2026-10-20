@@ -115,13 +115,12 @@ impl Params {
     /// The settings, and `flags` (how wrong guesses are coded): zlib's table level (or 0 and
     /// the four lengths), a flags byte, the hash and window bits.
     fn write(self, out: &mut Vec<u8>, flags: bool) {
-        match self.table_level() {
-            Some(l) => out.push(l),
-            None => {
-                out.push(0);
-                for v in [self.good, self.lazy, self.nice, self.chain] {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
+        if let Some(l) = self.table_level() {
+            out.push(l);
+        } else {
+            out.push(0);
+            for v in [self.good, self.lazy, self.nice, self.chain] {
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
         out.extend_from_slice(&[
@@ -356,7 +355,7 @@ impl<'a> Predictor<'a> {
             return None;
         }
         // miniz's counts from its level's probe number (`chain` here).
-        let probes_of = |n: usize| 1 + (n + 2) / 3;
+        let probes_of = |n: usize| 1 + n.div_ceil(3);
         let mut probes = if best >= self.good { probes_of(self.chain >> 2) } else { probes_of(self.chain) };
         let mut best_dist = 0;
         let mut link = self.head[self.hash(pos)];
