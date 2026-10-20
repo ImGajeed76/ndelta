@@ -263,6 +263,7 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
 
 /// Encoder settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent switches
 pub struct Options {
     level: u8,
     threads: usize,
@@ -272,6 +273,8 @@ pub struct Options {
     order2: bool,
     /// Whether long base64 runs are decoded before the delta (the `base64` feature).
     base64: bool,
+    /// Whether xz streams are expanded (the `xz` feature, from level 4).
+    xz: bool,
 }
 
 impl Options {
@@ -298,6 +301,7 @@ impl Options {
             containers: true,
             order2: level > 5,
             base64: true,
+            xz: true,
         }
     }
 
@@ -307,6 +311,13 @@ impl Options {
     #[must_use]
     pub const fn base64(self, base64: bool) -> Self {
         Self { base64, ..self }
+    }
+
+    /// Whether xz streams are delta-coded by their contents (on by default with the `xz`
+    /// feature, above the default level). Off for receivers built with `containers` but without `xz`.
+    #[must_use]
+    pub const fn xz(self, xz: bool) -> Self {
+        Self { xz, ..self }
     }
 
     /// Whether the contents of compressed containers (gzip members, zip entries such as in

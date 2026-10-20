@@ -816,7 +816,7 @@ pub(crate) fn encode(
 ) -> Option<(Vec<u8>, usize, bool)> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
-    let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
+    let xz = cfg!(feature = "xz") && options.xz && options.tuned().level > crate::DEFAULT_LEVEL;
     let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false });
     if found.is_empty() {
         return None;
@@ -1462,6 +1462,10 @@ mod tests {
             let quick = crate::encode(&base, &target);
             assert_ne!(quick[0], super::CONTAINER_XZ_BYTE);
             assert_eq!(crate::decode(&base, &quick).unwrap(), target);
+            // So does `Options::xz(false)`, for receivers without the `xz` feature.
+            let without = crate::encode_with(&base, &target, crate::Options::level(5).xz(false));
+            assert!(!matches!(without[0], super::CONTAINER_XZ_BYTE | super::CONTAINER_SCAN_BYTE));
+            assert_eq!(crate::decode(&base, &without).unwrap(), target);
             for i in (1..delta.len()).step_by(7) {
                 let mut bad = delta.clone();
                 bad[i] ^= 0x5a;
