@@ -10,6 +10,9 @@ pub(crate) struct Backward<'a> {
     left: usize,
     /// Bits read past the start (as zeros).
     over: usize,
+    /// Eight bytes of the stream from byte `cache_at` (zeros past its end).
+    cache: u64,
+    cache_at: usize,
 }
 
 impl<'a> Backward<'a> {
@@ -18,32 +21,59 @@ impl<'a> Backward<'a> {
         if last == 0 {
             return Err(Error::Corrupt);
         }
-        Ok(Self { data, left: data.len() * 8 - last.leading_zeros() as usize - 1, over: 0 })
+        let mut r = Self { data, left: data.len() * 8 - last.leading_zeros() as usize - 1, over: 0, cache: 0, cache_at: usize::MAX };
+        r.refill();
+        Ok(r)
     }
 
-    /// The `n` bits (at most 56) below bit `top`, zeros below the start.
-    #[inline]
-    fn window(&self, top: usize, n: u32) -> u64 {
+    /// Loads the eight bytes that hold the next 57 bits or more.
+    #[inline(always)]
+    fn refill(&mut self) {
+        let at = self.left.saturating_sub(57) / 8;
+        let mut w = [0u8; 8];
+        let end = (at + 8).min(self.data.len());
+        if at < end {
+            w[..end - at].copy_from_slice(&self.data[at..end]);
+        }
+        self.cache = u64::from_le_bytes(w);
+        self.cache_at = at;
+    }
+
+    /// The `n` bits (at most 56) below bit `left`, zeros below the start.
+    #[inline(always)]
+    fn window(&mut self, n: u32) -> u64 {
         let n = n as usize;
-        if top >= n {
-            let lo = top - n;
-            let byte = lo / 8;
-            let mut w = [0u8; 8];
-            let end = (byte + 8).min(self.data.len());
-            w[..end - byte].copy_from_slice(&self.data[byte..end]);
-            (u64::from_le_bytes(w) >> (lo % 8)) & ((1u64 << n) - 1)
+        if self.left >= n {
+            let lo = self.left - n;
+            if lo < self.cache_at * 8 {
+                self.refill();
+            }
+            (self.cache >> (lo - self.cache_at * 8)) & ((1u64 << n) - 1)
         } else {
-            self.window(top, top as u32) << (n - top)
+            self.window_past_start(n)
         }
     }
 
+    /// [`Backward::window`] when fewer than `n` bits are left: those bits, then zeros.
+    #[cold]
+    #[inline(never)]
+    fn window_past_start(&mut self, n: usize) -> u64 {
+        if self.left == 0 {
+            return 0;
+        }
+        if self.cache_at != 0 {
+            self.refill();
+        }
+        (self.cache & ((1u64 << self.left) - 1)) << (n - self.left)
+    }
+
     /// Reads `n` bits (at most 56).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn read(&mut self, n: u32) -> u64 {
         if n == 0 {
             return 0;
         }
-        let v = self.window(self.left, n);
+        let v = self.window(n);
         let n = n as usize;
         if self.left >= n {
             self.left -= n;
@@ -55,15 +85,21 @@ impl<'a> Backward<'a> {
     }
 
     /// The next `n` bits without reading them.
-    #[inline]
-    pub(crate) fn peek(&self, n: u32) -> u64 {
-        if n == 0 { 0 } else { self.window(self.left, n) }
+    #[inline(always)]
+    pub(crate) fn peek(&mut self, n: u32) -> u64 {
+        if n == 0 { 0 } else { self.window(n) }
     }
 
     /// Marks `n` bits as read.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn skip(&mut self, n: u32) {
-        let _ = self.read(n);
+        let n = n as usize;
+        if self.left >= n {
+            self.left -= n;
+        } else {
+            self.over += n - self.left;
+            self.left = 0;
+        }
     }
 
     /// Whether reads went past the start of the stream.

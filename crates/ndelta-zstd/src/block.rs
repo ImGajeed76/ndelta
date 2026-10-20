@@ -31,11 +31,13 @@ pub(crate) struct State {
     ml: Option<fse::Table>,
     reps: [usize; 3],
     literals: Vec<u8>,
+    /// The block's sequences: literal length, match length, offset.
+    seqs: Vec<(u32, u32, usize)>,
 }
 
 impl State {
     pub(crate) fn new() -> Self {
-        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new() }
+        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(), seqs: Vec::new() }
     }
 
     /// Decodes the compressed block `body`, appending to `out` (whose frame starts at
@@ -178,7 +180,8 @@ impl State {
         let mut ll_state = fse::State::new(ll, &mut bits);
         let mut of_state = fse::State::new(of, &mut bits);
         let mut ml_state = fse::State::new(ml, &mut bits);
-        let mut lit = 0usize;
+        self.seqs.clear();
+        let mut total = self.literals.len();
         for k in 0..count {
             let of_code = u32::from(of_state.symbol());
             let ll_code = usize::from(ll_state.symbol());
@@ -205,29 +208,66 @@ impl State {
                 ml_state.update(&mut bits);
                 of_state.update(&mut bits);
             }
-            let lits = self.literals.get(lit..lit + lit_len).ok_or(Error::Corrupt)?;
-            grow(out, lit_len + match_len, limit)?;
-            out.extend_from_slice(lits);
-            lit += lit_len;
-            let from = (out.len() - start).checked_sub(offset).ok_or(Error::Corrupt)? + start;
-            if offset >= match_len {
-                out.extend_from_within(from..from + match_len);
-            } else {
-                for i in 0..match_len {
-                    let b = out[from + i];
-                    out.push(b);
-                }
-            }
+            total += match_len;
+            self.seqs.push((lit_len as u32, match_len as u32, offset));
         }
         if !bits.finished() {
             return Err(Error::Corrupt);
         }
-        let rest = &self.literals[lit..];
-        grow(out, rest.len(), limit)?;
-        out.extend_from_slice(rest);
-        Ok(())
+        grow(out, total, limit)?;
+        execute(&self.seqs, &mut self.literals, out, start, total)
     }
 
+}
+
+/// Bytes copied past the end of a run at most (sixteen at a time), as slack in the buffers.
+const WILD: usize = 32;
+
+/// Appends the literal runs and matches of `seqs` (`total` bytes in all) to `out`, whose frame
+/// starts at `start`: copies go sixteen bytes at a time into slack that is cut off at the end.
+fn execute(seqs: &[(u32, u32, usize)], literals: &mut Vec<u8>, out: &mut Vec<u8>, start: usize, total: usize) -> Result<(), Error> {
+    let lit_len = literals.len();
+    literals.resize(lit_len + WILD, 0);
+    let mut at = out.len();
+    let end = at + total;
+    out.resize(end + WILD, 0);
+    let mut lit = 0usize;
+    for &(ll, ml, offset) in seqs {
+        let (ll, ml) = (ll as usize, ml as usize);
+        if lit + ll > lit_len {
+            return Err(Error::Corrupt);
+        }
+        if ll <= 16 {
+            out[at..at + 16].copy_from_slice(&literals[lit..lit + 16]);
+        } else {
+            out[at..at + ll].copy_from_slice(&literals[lit..lit + ll]);
+        }
+        at += ll;
+        lit += ll;
+        let from = (at - start).checked_sub(offset).ok_or(Error::Corrupt)? + start;
+        if offset >= 16 {
+            // Sixteen at a time never reads what this copy writes.
+            let mut k = 0;
+            while k < ml {
+                out.copy_within(from + k..from + k + 16, at + k);
+                k += 16;
+            }
+        } else {
+            for k in 0..ml {
+                out[at + k] = out[from + k];
+            }
+        }
+        at += ml;
+    }
+    let rest = lit_len - lit;
+    out[at..at + rest].copy_from_slice(&literals[lit..lit_len]);
+    at += rest;
+    literals.truncate(lit_len);
+    out.truncate(at);
+    if at != end {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
 }
 
 /// The match offset of `offset_value` after `lit_len` literals, updating the repeats `r`.

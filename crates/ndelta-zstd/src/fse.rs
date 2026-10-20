@@ -154,12 +154,12 @@ impl<'t> State<'t> {
         Self { table, state: bits.read(table.log) as usize }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn symbol(&self) -> u8 {
         self.table.states[self.state].symbol
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn update(&mut self, bits: &mut Backward<'_>) {
         let e = self.table.states[self.state];
         self.state = usize::from(e.base) + bits.read(u32::from(e.bits)) as usize;

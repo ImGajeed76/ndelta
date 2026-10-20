@@ -131,14 +131,35 @@ impl Table {
         let jump = data.get(..6).ok_or(Error::Corrupt)?;
         let len = |k: usize| usize::from(u16::from_le_bytes([jump[2 * k], jump[2 * k + 1]]));
         let (a, b, c) = (len(0), len(1), len(2));
-        let rest = data.len().checked_sub(6 + a + b + c).ok_or(Error::Corrupt)?;
+        if data.len() < 6 + a + b + c {
+            return Err(Error::Corrupt);
+        }
         let part = size.div_ceil(4);
         let last = size.checked_sub(3 * part).ok_or(Error::Corrupt)?;
-        let mut at = 6;
-        for (k, &n) in [a, b, c, rest].iter().enumerate() {
-            self.decode_stream(&data[at..at + n], if k < 3 { part } else { last }, out)?;
-            at += n;
+        let streams = [&data[6..6 + a], &data[6 + a..6 + a + b], &data[6 + a + b..6 + a + b + c], &data[6 + a + b + c..]];
+        let mut readers = [Backward::new(streams[0])?, Backward::new(streams[1])?, Backward::new(streams[2])?, Backward::new(streams[3])?];
+        let start = out.len();
+        out.resize(start + size, 0);
+        let (first, rest) = out[start..].split_at_mut(part);
+        let (second, rest) = rest.split_at_mut(part);
+        let (third, fourth) = rest.split_at_mut(part);
+        let mut parts = [first, second, third, fourth];
+        let mask = self.entries.len() - 1;
+        // The four streams in turn, for as long as all have symbols left (the last is shortest).
+        for i in 0..last {
+            for (r, p) in readers.iter_mut().zip(parts.iter_mut()) {
+                let (symbol, n) = self.entries[r.peek(self.bits) as usize & mask];
+                r.skip(u32::from(n));
+                p[i] = symbol;
+            }
         }
-        Ok(())
+        for (r, p) in readers.iter_mut().zip(parts.iter_mut()).take(3) {
+            for slot in &mut p[last..] {
+                let (symbol, n) = self.entries[r.peek(self.bits) as usize & mask];
+                r.skip(u32::from(n));
+                *slot = symbol;
+            }
+        }
+        if readers.iter().all(Backward::finished) { Ok(()) } else { Err(Error::Corrupt) }
     }
 }
