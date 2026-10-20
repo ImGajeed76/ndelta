@@ -15,10 +15,10 @@ const HEAP_SIZE: usize = 2 * L_CODES + 1;
 const MAX_BITS: usize = 15;
 const MAX_BL_BITS: usize = 7;
 
-const EXTRA_LBITS: [u8; 29] = [
+pub(crate) const EXTRA_LBITS: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
-const EXTRA_DBITS: [u8; 30] = [
+pub(crate) const EXTRA_DBITS: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
 ];
 const EXTRA_BLBITS: [u8; 19] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7];
@@ -26,7 +26,7 @@ const BL_ORDER: [usize; 19] = crate::inflate::CL_ORDER;
 
 /// The length code (0–28) of each match length minus 3, the code of 258 being 28 (not 27
 /// with five extra bits), and the first length minus 3 of each code.
-const LENGTH_CODE: [u8; 256] = {
+pub(crate) const LENGTH_CODE: [u8; 256] = {
     let mut t = [0u8; 256];
     let mut len = 0;
     let mut code = 0;
@@ -42,7 +42,7 @@ const LENGTH_CODE: [u8; 256] = {
     t[255] = 28;
     t
 };
-const BASE_LENGTH: [u16; 29] = {
+pub(crate) const BASE_LENGTH: [u16; 29] = {
     let mut t = [0u16; 29];
     let mut len = 0u16;
     let mut code = 0;
@@ -81,7 +81,7 @@ const DIST_CODE: [u8; 512] = {
     }
     t
 };
-const BASE_DIST: [u16; 30] = {
+pub(crate) const BASE_DIST: [u16; 30] = {
     let mut t = [0u16; 30];
     let mut dist = 0u32;
     let mut code = 0;
@@ -93,12 +93,12 @@ const BASE_DIST: [u16; 30] = {
     t
 };
 
-const fn dist_code(dist: usize) -> usize {
+pub(crate) const fn dist_code(dist: usize) -> usize {
     if dist < 256 { DIST_CODE[dist] as usize } else { DIST_CODE[256 + (dist >> 7)] as usize }
 }
 
 /// The first `len` bits of `code` reversed.
-const fn reverse(code: u16, len: usize) -> u16 {
+pub(crate) const fn reverse(code: u16, len: usize) -> u16 {
     code.reverse_bits() >> (16 - len)
 }
 
@@ -127,7 +127,7 @@ const fn codes<const N: usize>(len: &[u8; N], count: &[u16; MAX_BITS + 1], max_c
 
 /// The fixed literal/length code: lengths and codes of all 288 symbols (286 and 287 take
 /// part in making it canonical).
-const STATIC_LLEN: [u8; 288] = {
+pub(crate) const STATIC_LLEN: [u8; 288] = {
     let mut t = [8u8; 288];
     let mut n = 144;
     while n < 256 {
@@ -140,15 +140,15 @@ const STATIC_LLEN: [u8; 288] = {
     }
     t
 };
-const STATIC_LCODE: [u16; 288] = {
+pub(crate) const STATIC_LCODE: [u16; 288] = {
     let mut count = [0u16; MAX_BITS + 1];
     count[7] = 24;
     count[8] = 152;
     count[9] = 112;
     codes(&STATIC_LLEN, &count, 287)
 };
-const STATIC_DLEN: [u8; 30] = [5; 30];
-const STATIC_DCODE: [u16; 30] = {
+pub(crate) const STATIC_DLEN: [u8; 30] = [5; 30];
+pub(crate) const STATIC_DCODE: [u16; 30] = {
     let mut t = [0u16; 30];
     let mut n = 0;
     while n < 30 {
@@ -178,6 +178,11 @@ impl BitWriter {
             self.buf >>= 32;
             self.n -= 32;
         }
+    }
+
+    /// Bits written so far.
+    pub(crate) fn bit_len(&self) -> usize {
+        self.out.len() * 8 + self.n as usize
     }
 
     /// Pads with zero bits to a byte boundary.
@@ -541,6 +546,68 @@ impl Blocks {
         }
         self.opt_len = self.opt_len.wrapping_add(3 * (max_blindex as u64 + 1) + 5 + 5 + 4);
         max_blindex
+    }
+
+    /// zlib's code lengths for symbol frequencies (literal/length symbols with the end of
+    /// block counted, and distances): `(lit, dist)` up to each tree's largest code, zlib's
+    /// counts of lengths to send.
+    pub(crate) fn zlib_lengths(&mut self, lit_freq: &[u32], dist_freq: &[u32]) -> (Vec<u8>, Vec<u8>) {
+        self.lit.freq[..L_CODES].copy_from_slice(&lit_freq[..L_CODES]);
+        self.dist.freq[..D_CODES].copy_from_slice(&dist_freq[..D_CODES]);
+        self.opt_len = 0;
+        self.static_len = 0;
+        let mut lit = std::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
+        self.build(&mut lit);
+        self.lit = lit;
+        let mut dist = std::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
+        self.build(&mut dist);
+        self.dist = dist;
+        let take = |t: &Tree| t.len[..=t.max_code.max(if t.elems == L_CODES { 256 } else { 0 })].iter().map(|&l| l as u8).collect();
+        (take(&self.lit), take(&self.dist))
+    }
+
+    /// zlib's code-length symbols (with their repeat bits) for the lengths `lit` and `dist`
+    /// (sent apart, as zlib sends them).
+    pub(crate) fn zlib_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
+        let mut out = Vec::new();
+        for lengths in [lit, dist] {
+            let len: Vec<u16> = lengths.iter().map(|&l| u16::from(l)).chain([0]).collect();
+            for run in runs(&len, lengths.len() - 1) {
+                match run {
+                    Run::Each(l, count) => out.extend(std::iter::repeat_n((l as u8, 0), count as usize)),
+                    Run::Repeat(l, count, first) => {
+                        if first {
+                            out.push((l as u8, 0));
+                        }
+                        out.push((16, (count - u32::from(first) - 3) as u8));
+                    }
+                    Run::Zeros(count) if count <= 10 => out.push((17, (count - 3) as u8)),
+                    Run::Zeros(count) => out.push((18, (count - 11) as u8)),
+                }
+            }
+        }
+        out
+    }
+
+    /// zlib's lengths of the code-length code for code-length symbols `syms`, and how many
+    /// of them it sends (4–19, in `BL_ORDER`).
+    pub(crate) fn zlib_cl_lengths(&mut self, syms: &[(u8, u8)]) -> ([u8; 19], usize) {
+        self.bl.freq[..BL_CODES].fill(0);
+        for &(sym, _) in syms {
+            self.bl.freq[usize::from(sym)] += 1;
+        }
+        let mut bl = std::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
+        self.build(&mut bl);
+        self.bl = bl;
+        let mut max_blindex = BL_CODES - 1;
+        while max_blindex >= 3 && self.bl.len[BL_ORDER[max_blindex]] == 0 {
+            max_blindex -= 1;
+        }
+        let mut out = [0u8; 19];
+        for (o, &l) in out.iter_mut().zip(&self.bl.len) {
+            *o = l as u8;
+        }
+        (out, max_blindex + 1)
     }
 
     /// Ends the block (`stored` its plain text, if still in the window), as the last one or

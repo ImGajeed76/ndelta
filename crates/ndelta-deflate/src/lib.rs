@@ -13,7 +13,9 @@
 //! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain), Ok(plain));
 //! ```
 
+pub mod correct;
 pub mod inflate;
+mod rc;
 mod trees;
 pub mod zlib;
 

@@ -383,7 +383,7 @@ pub fn candidates() -> impl Iterator<Item = Settings> {
 /// The length of the common prefix of `a` and `b` (as long as each other), eight bytes at a
 /// time.
 #[inline(always)]
-fn common(left: &[u8], right: &[u8]) -> usize {
+pub(crate) fn common(left: &[u8], right: &[u8]) -> usize {
     let mut n = 0;
     for (x, y) in left.as_chunks::<8>().0.iter().zip(right.as_chunks::<8>().0) {
         let (x, y) = (u64::from_le_bytes(*x), u64::from_le_bytes(*y));
