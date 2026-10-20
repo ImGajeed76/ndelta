@@ -1,9 +1,14 @@
 //! The integrity checks of xz: CRC32 and CRC64 (reflected, as in xz), SHA-256.
 
-/// CRC32 tables (polynomial 0xEDB88320), slicing by 8.
-static CRC32: [[u32; 256]; 8] = crc_tables_32();
-/// CRC64 tables (ECMA-182 polynomial, reflected: 0xC96C5795D7870F42), slicing by 8.
-static CRC64: [[u64; 256]; 8] = crc_tables_64();
+use alloc::boxed::Box;
+
+/// The CRC32 table (polynomial 0xEDB88320). The seven more of slicing by 8 are built per call
+/// on long inputs (`SLICE_MIN`), not stored: 21 KB less in a binary, about 2 µs per call.
+static CRC32: [u32; 256] = crc_tables_32()[0];
+/// The CRC64 table (ECMA-182 polynomial, reflected: 0xC96C5795D7870F42).
+static CRC64: [u64; 256] = crc_tables_64()[0];
+/// Inputs from this long are checked eight bytes at a time.
+const SLICE_MIN: usize = 1 << 16;
 
 const fn crc_tables_32() -> [[u32; 256]; 8] {
     let mut t = [[0u32; 256]; 8];
@@ -59,27 +64,32 @@ const fn crc_tables_64() -> [[u64; 256]; 8] {
 
 /// The CRC32 table (also liblzma's hash for its match finders).
 pub(crate) fn crc32_table() -> &'static [u32; 256] {
-    &CRC32[0]
+    &CRC32
 }
 
 /// The CRC32 of `data`, continuing from `crc` (0 to start).
 #[must_use]
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
     let mut c = !crc;
-    let (words, rest) = data.as_chunks::<8>();
-    for w in words {
-        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
-        c = CRC32[7][(lo & 0xff) as usize]
-            ^ CRC32[6][(lo >> 8 & 0xff) as usize]
-            ^ CRC32[5][(lo >> 16 & 0xff) as usize]
-            ^ CRC32[4][(lo >> 24) as usize]
-            ^ CRC32[3][usize::from(w[4])]
-            ^ CRC32[2][usize::from(w[5])]
-            ^ CRC32[1][usize::from(w[6])]
-            ^ CRC32[0][usize::from(w[7])];
+    let mut rest = data;
+    if data.len() >= SLICE_MIN {
+        let t = Box::new(crc_tables_32());
+        let (words, tail) = data.as_chunks::<8>();
+        for w in words {
+            let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]) ^ c;
+            c = t[7][(lo & 0xff) as usize]
+                ^ t[6][(lo >> 8 & 0xff) as usize]
+                ^ t[5][(lo >> 16 & 0xff) as usize]
+                ^ t[4][(lo >> 24) as usize]
+                ^ t[3][usize::from(w[4])]
+                ^ t[2][usize::from(w[5])]
+                ^ t[1][usize::from(w[6])]
+                ^ t[0][usize::from(w[7])];
+        }
+        rest = tail;
     }
     for &b in rest {
-        c = CRC32[0][((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
+        c = CRC32[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -88,20 +98,25 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 #[must_use]
 pub fn crc64(crc: u64, data: &[u8]) -> u64 {
     let mut c = !crc;
-    let (words, rest) = data.as_chunks::<8>();
-    for w in words {
-        let x = u64::from_le_bytes(*w) ^ c;
-        c = CRC64[7][(x & 0xff) as usize]
-            ^ CRC64[6][(x >> 8 & 0xff) as usize]
-            ^ CRC64[5][(x >> 16 & 0xff) as usize]
-            ^ CRC64[4][(x >> 24 & 0xff) as usize]
-            ^ CRC64[3][(x >> 32 & 0xff) as usize]
-            ^ CRC64[2][(x >> 40 & 0xff) as usize]
-            ^ CRC64[1][(x >> 48 & 0xff) as usize]
-            ^ CRC64[0][(x >> 56) as usize];
+    let mut rest = data;
+    if data.len() >= SLICE_MIN {
+        let t = Box::new(crc_tables_64());
+        let (words, tail) = data.as_chunks::<8>();
+        for w in words {
+            let x = u64::from_le_bytes(*w) ^ c;
+            c = t[7][(x & 0xff) as usize]
+                ^ t[6][(x >> 8 & 0xff) as usize]
+                ^ t[5][(x >> 16 & 0xff) as usize]
+                ^ t[4][(x >> 24 & 0xff) as usize]
+                ^ t[3][(x >> 32 & 0xff) as usize]
+                ^ t[2][(x >> 40 & 0xff) as usize]
+                ^ t[1][(x >> 48 & 0xff) as usize]
+                ^ t[0][(x >> 56) as usize];
+        }
+        rest = tail;
     }
     for &b in rest {
-        c = CRC64[0][((c ^ u64::from(b)) & 0xff) as usize] ^ (c >> 8);
+        c = CRC64[((c ^ u64::from(b)) & 0xff) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -188,6 +203,11 @@ mod tests {
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(super::crc32(super::crc32(0, &data[..333]), &data[333..]), super::crc32(0, &data));
         assert_eq!(super::crc64(super::crc64(0, &data[..333]), &data[333..]), super::crc64(0, &data));
+        // Long inputs take the sliced path, short pieces the bytewise one: the same CRCs.
+        let long: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let (crc32, crc64) = long.chunks(30_000).fold((0, 0), |(a, b), p| (super::crc32(a, p), super::crc64(b, p)));
+        assert_eq!(super::crc32(0, &long), crc32);
+        assert_eq!(super::crc64(0, &long), crc64);
         let hex = |d: [u8; 32]| {
             use core::fmt::Write;
             d.iter().fold(String::new(), |mut s, b| {
