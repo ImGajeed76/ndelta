@@ -17,3 +17,5 @@ ndelta-xz is ndelta's own code, written to give the same bytes as liblzma.
   targets only.
 - `tests/files/` are XZ Utils 5.8.1's test files, unchanged (0BSD; see `tests/files/README`):
   valid, broken and unsupported streams the decoder must handle as liblzma does.
+- `tests/xz_utils_inputs.rs` generates the inputs of XZ Utils' compression tests
+  (`tests/create_compress_files.c`: abc, random, text) and encodes them at every preset.
