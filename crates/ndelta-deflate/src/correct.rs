@@ -161,7 +161,13 @@ struct Predictor<'a> {
     /// The search at the next position made for lazy matching: position, length it had to
     /// beat, result.
     carry: Option<(usize, usize, Option<(usize, usize)>)>,
+    /// Why the last guess is what it is (`WHY` contexts): no match, a match a filter
+    /// dropped, a better one next (lazy), or a match of some length.
+    why: usize,
 }
+
+/// Contexts of the right-guess flags (`Predictor::why`).
+const WHY: usize = 6;
 
 impl<'a> Predictor<'a> {
     fn new(plain: &'a [u8], p: Params) -> Self {
@@ -184,6 +190,7 @@ impl<'a> Predictor<'a> {
             max_dist: (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1),
             p,
             carry: None,
+            why: 0,
         }
     }
 
@@ -289,22 +296,34 @@ impl<'a> Predictor<'a> {
     /// The guess at `pos`: a match (length, distance) or a literal.
     fn predict(&mut self, pos: usize) -> Option<(usize, usize)> {
         let n = self.plain.len();
+        self.why = 0;
         if pos + self.min() > n {
             return None;
         }
         self.insert_upto(pos);
         let m0 = match self.carry.take() {
             Some((at, _, Some(m))) if at == pos => Some(m),
-            _ => self.keep(self.search(pos, MIN_MATCH - 1)),
+            _ => {
+                let found = self.search(pos, MIN_MATCH - 1);
+                let kept = self.keep(found);
+                self.why = usize::from(found.is_some() && kept.is_none());
+                kept
+            }
         };
         let (len, _) = m0?;
+        self.why = 3 + usize::from(len >= 8) + usize::from(len >= 32);
         if !self.slow || len >= self.lazy || pos + 1 + self.min() > n {
             return m0;
         }
         self.insert_upto(pos + 1);
         let m1 = self.keep(self.search(pos + 1, len));
         self.carry = Some((pos + 1, len, m1));
-        if m1.is_some() { None } else { m0 }
+        if m1.is_some() {
+            self.why = 2;
+            None
+        } else {
+            m0
+        }
     }
 
     /// After the token at `pos` of `len` bytes.
@@ -402,6 +421,7 @@ struct Model {
     count: Number,
     count_zeros: Tree,
     run_length: Number,
+    right: [[Prob; 2]; WHY],
     same_stored: Prob,
     padding: Number,
     tail: Number,
@@ -427,6 +447,7 @@ impl Model {
             count: Number::new(),
             count_zeros: Tree::new(5),
             run_length: Number::new(),
+            right: [[prob(); 2]; WHY],
             same_stored: prob(),
             padding: Number::new(),
             tail: Number::new(),
@@ -503,6 +524,10 @@ pub struct Stats {
     pub other_lengths: usize,
     /// The predictor's settings.
     pub settings: String,
+    /// Bytes of runs of right guesses, of wrong guesses, of blocks (kinds, counts), of
+    /// dynamic headers.
+    #[allow(missing_docs)]
+    pub cost: [f64; 4],
 }
 
 /// The make-up of the corrections of `stream` (research).
@@ -510,7 +535,7 @@ pub struct Stats {
 pub fn stats(stream: &Stream) -> Stats {
     let best = choose(stream);
     let mut st = Stats { settings: format!("{best:?}"), ..Stats::default() };
-    encode_inner(stream, best, usize::MAX, &mut st);
+    encode_inner(stream, best, &mut st);
     st
 }
 
@@ -525,13 +550,16 @@ struct Wrong {
     candidates: usize,
 }
 
-/// The predictor's wrong guesses over `stream`'s tokens, up to the plain offset `stop`.
-fn guesses(stream: &Stream, p: Params, stop: usize, st: &mut Stats) -> Vec<Wrong> {
-    guesses_in(stream, p, stop, None, st)
-}
-
-/// As [`guesses`], over the plain ranges `sample` only (if given).
-fn guesses_in(stream: &Stream, p: Params, stop: usize, sample: Option<&[(usize, usize)]>, st: &mut Stats) -> Vec<Wrong> {
+/// The predictor's wrong guesses over `stream`'s tokens up to the plain offset `stop`, over
+/// the plain ranges `sample` only (if given), and each token's guess context (`why`).
+fn guesses_in(
+    stream: &Stream,
+    p: Params,
+    stop: usize,
+    sample: Option<&[(usize, usize)]>,
+    st: &mut Stats,
+    mut why: Option<&mut Vec<u8>>,
+) -> Vec<Wrong> {
     let mut pr = Predictor::new(&stream.plain, p);
     let mut out = Vec::new();
     let mut pos = 0;
@@ -561,6 +589,10 @@ fn guesses_in(stream: &Stream, p: Params, stop: usize, sample: Option<&[(usize, 
                 }
             }
             let guess = pr.predict(pos);
+            if let Some(w) = why.as_mut() {
+                #[allow(clippy::cast_possible_truncation)]
+                w.push(pr.why as u8);
+            }
             let actual = match t {
                 Token::Literal(_) => None,
                 Token::Copy { len, dist } => Some((usize::from(len), usize::from(dist))),
@@ -601,13 +633,6 @@ fn guesses_in(stream: &Stream, p: Params, stop: usize, sample: Option<&[(usize, 
     out
 }
 
-fn encode_with(stream: &Stream, p: Params, stop: usize) -> (Vec<u8>, usize) {
-    if stop < stream.plain.len() {
-        let n = guesses(stream, p, stop, &mut Stats::default()).len();
-        return (Vec::new(), n);
-    }
-    encode_inner(stream, p, stop, &mut Stats::default())
-}
 
 fn encode_count(e: &mut Encoder, m: &mut Model, count: usize) {
     #[allow(clippy::cast_possible_truncation)]
@@ -622,10 +647,29 @@ fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
     (m.count.decode(d) as usize).checked_shl(tz).unwrap_or(usize::MAX)
 }
 
-/// Codes the tokens of `stream` (inflated with its tokens) against the predictor.
-fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Vec<u8>, usize) {
-    let wrongs = guesses(stream, p, usize::MAX, st);
+/// Codes the tokens of `stream` (inflated with its tokens) against the predictor: the
+/// smaller of the two ways to say which guesses are wrong (runs, or a flag per token in the
+/// context of the guess), with the way's byte in front.
+fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> Vec<u8> {
+    let mut why = Vec::new();
+    let wrongs = guesses_in(stream, p, usize::MAX, None, st, Some(&mut why));
+    let mut best: Option<Vec<u8>> = None;
+    for flags in [false, true] {
+        let mut stats = st.clone();
+        let mut out = vec![u8::from(flags)];
+        out.extend_from_slice(&code(stream, &wrongs, &why, flags, &mut stats));
+        if best.as_ref().is_none_or(|b| out.len() < b.len()) {
+            best = Some(out);
+            *st = stats;
+        }
+    }
+    best.unwrap_or_default()
+}
+
+/// [`encode_inner`]'s coding one way.
+fn code(stream: &Stream, wrongs: &[Wrong], why: &[u8], flags: bool, st: &mut Stats) -> Vec<u8> {
     let mut e = Encoder::new();
+    let mut prev_ok = 1usize;
     let mut m = Model::new();
     let mut blocks = Blocks::new(2, false, false);
     let (mut prev_kind, mut prev_count, mut prev_stored) = (3usize, 0usize, 0usize);
@@ -634,6 +678,7 @@ fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Ve
     let mut index = 0usize;
     for b in &stream.blocks {
         let kind = kind_of(&b.coding);
+        let c_block = e.cost;
         st.blocks += 1;
         m.kind[prev_kind].encode(&mut e, kind);
         e.bit(&mut m.last[kind as usize], b.last);
@@ -646,6 +691,7 @@ fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Ve
             }
             prev_stored = usize::from(len);
             m.padding.encode(&mut e, u32::from(padding));
+            st.cost[2] += e.cost - c_block;
             continue;
         }
         let tokens = &stream.tokens[b.tokens.clone()];
@@ -655,16 +701,37 @@ fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Ve
             encode_count(&mut e, &mut m, tokens.len());
         }
         prev_count = tokens.len();
+        let c0 = e.cost;
+        st.cost[2] += c0 - c_block;
         for _ in tokens {
+            if flags {
+                let ok = next_wrong.peek().is_none_or(|w| w.index != index);
+                let c = e.cost;
+                e.bit(&mut m.right[usize::from(why[index])][prev_ok], ok);
+                st.cost[0] += e.cost - c;
+                prev_ok = usize::from(ok);
+                if !ok {
+                    let w = next_wrong.next().unwrap_or_else(|| unreachable!());
+                    let c = e.cost;
+                    encode_wrong(&mut e, &mut m, w);
+                    st.cost[1] += e.cost - c;
+                }
+                index += 1;
+                continue;
+            }
             if left.is_none() {
                 let run = next_wrong.peek().map_or(stream.tokens.len(), |w| w.index) - index;
+                let c = e.cost;
                 #[allow(clippy::cast_possible_truncation)]
                 m.run_length.encode(&mut e, run as u32);
+                st.cost[0] += e.cost - c;
                 left = Some(run);
             }
             if left == Some(0) {
                 let w = next_wrong.next().unwrap_or_else(|| unreachable!());
+                let c = e.cost;
                 encode_wrong(&mut e, &mut m, w);
+                st.cost[1] += e.cost - c;
                 left = None;
             } else {
                 left = left.map(|l| l - 1);
@@ -672,13 +739,18 @@ fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Ve
             index += 1;
         }
         if let Coding::Dynamic(h) = &b.coding {
+            let c = e.cost;
             let (same, same_codes) = encode_header(&mut e, &mut m, &mut blocks, h, tokens);
+            st.cost[3] += e.cost - c;
             st.other_headers += usize::from(!same);
             st.other_lengths += usize::from(!same_codes);
         }
     }
     m.tail.encode(&mut e, u32::from(stream.tail_bits));
-    (e.finish(), wrongs.len())
+    for c in &mut st.cost {
+        *c /= 8.0;
+    }
+    e.finish()
 }
 
 fn encode_wrong(e: &mut Encoder, m: &mut Model, w: &Wrong) {
@@ -773,7 +845,7 @@ fn choose(stream: &Stream) -> Params {
         [0, n / 3, 2 * n / 3, n - n / 10].iter().map(|&at| (at, (at + piece).min(n))).collect()
     };
     let (short, long) = (stretches(TRIAL / 16), stretches(TRIAL / 4));
-    let wrong = |p: Params, ranges: &[(usize, usize)]| guesses_in(stream, p, usize::MAX, Some(ranges), &mut Stats::default()).len();
+    let wrong = |p: Params, ranges: &[(usize, usize)]| guesses_in(stream, p, usize::MAX, Some(ranges), &mut Stats::default(), None).len();
     let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
     let window_bits = (9..15u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(15);
     let mut ranked: Vec<(usize, Params)> = Vec::new();
@@ -870,7 +942,7 @@ pub fn corrections(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
 #[must_use]
 pub fn corrections_inflated(stream: &Stream, raw: &[u8]) -> Option<Vec<u8>> {
     let best = choose(stream);
-    let (body, _) = encode_with(stream, best, usize::MAX);
+    let body = encode_inner(stream, best, &mut Stats::default());
     let mut out = vec![VERSION];
     best.write(&mut out);
     out.extend_from_slice(&body);
@@ -949,7 +1021,13 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Corrupt);
     }
     let p = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
-    let mut d = Decoder::new(&corrections[1 + PARAMS..]);
+    let flags = match corrections.get(1 + PARAMS) {
+        Some(0) => false,
+        Some(1) => true,
+        _ => return Err(Error::Corrupt),
+    };
+    let mut d = Decoder::new(&corrections[2 + PARAMS..]);
+    let mut prev_ok = 1usize;
     let mut m = Model::new();
     let mut pr = Predictor::new(plain, p);
     let mut blocks = Blocks::new(2, false, false);
@@ -999,11 +1077,18 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
             tokens.clear();
             for _ in 0..count {
                 let guess = pr.predict(pos);
-                if left.is_none() {
-                    left = Some(m.run_length.decode(&mut d) as usize);
-                }
-                let ok = left != Some(0);
-                left = if ok { left.map(|l| l - 1) } else { None };
+                let ok = if flags {
+                    let ok = d.bit(&mut m.right[pr.why][prev_ok]);
+                    prev_ok = usize::from(ok);
+                    ok
+                } else {
+                    if left.is_none() {
+                        left = Some(m.run_length.decode(&mut d) as usize);
+                    }
+                    let ok = left != Some(0);
+                    left = if ok { left.map(|l| l - 1) } else { None };
+                    ok
+                };
                 let actual = if ok {
                     guess
                 } else {

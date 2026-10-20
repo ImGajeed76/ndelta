@@ -9,6 +9,8 @@ const MOVE: u32 = 5;
 const TOP: u32 = 1 << 24;
 
 pub(crate) struct Encoder {
+    /// Bits coded so far, by their probabilities (research).
+    pub(crate) cost: f64,
     low: u64,
     range: u32,
     cache: u8,
@@ -18,7 +20,7 @@ pub(crate) struct Encoder {
 
 impl Encoder {
     pub(crate) fn new() -> Self {
-        Self { low: 0, range: u32::MAX, cache: 0, pending: 1, out: Vec::new() }
+        Self { cost: 0.0, low: 0, range: u32::MAX, cache: 0, pending: 1, out: Vec::new() }
     }
 
     fn shift_low(&mut self) {
@@ -44,6 +46,8 @@ impl Encoder {
 
     #[inline]
     pub(crate) fn bit(&mut self, p: &mut Prob, bit: bool) {
+        let zero = f64::from(*p) / f64::from(1u32 << BITS);
+        self.cost -= if bit { (1.0 - zero).log2() } else { zero.log2() };
         let bound = (self.range >> BITS) * u32::from(*p);
         if bit {
             self.low += u64::from(bound);
@@ -61,6 +65,7 @@ impl Encoder {
 
     /// `count` bits of `value` with probability one half each.
     pub(crate) fn direct(&mut self, value: u32, count: u32) {
+        self.cost += f64::from(count);
         for i in (0..count).rev() {
             self.range >>= 1;
             if (value >> i) & 1 == 1 {
