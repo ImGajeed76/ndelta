@@ -118,6 +118,7 @@ enum Input {
 
 /// Files below this size are read: mapping them cost more than copying (documents of 20–70
 /// KB decoded 3% slower).
+#[cfg(all(unix, target_pointer_width = "64"))]
 const MAP_MIN: u64 = 1 << 20;
 
 fn input(path: &str) -> Result<Input, String> {
