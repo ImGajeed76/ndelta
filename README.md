@@ -25,6 +25,8 @@ cargo install --path crates/ndelta
 ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 default, -5, -6 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
+ndelta encode --threads 4 --no-containers -q old.bin new.bin -o patch
+ndelta --help
 ```
 
 For a binary to distribute (no symbols, static; starts about 0.3 ms sooner, which matters on

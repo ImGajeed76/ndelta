@@ -13,13 +13,20 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 usage:
-  ndelta encode [-0|-1|-2|-3|-5|-6] [--stream] BASE NEW [-o DELTA]
+  ndelta encode [-0|-1|-2|-3|-5|-6] [OPTIONS] BASE NEW [-o DELTA]
                                                write a delta that turns BASE into NEW
   ndelta decode BASE DELTA [-o NEW]            rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
+  ndelta --help | --version
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
--2 as -3 with text coded for fast decoding, -3 default, -5 small, -6 smallest (slower to decode). --stream reads NEW window by window
-(bounded memory for huge files), without the archive and executable layers.";
+-2 as -3 with text coded for fast decoding, -3 default, -5 small, -6 smallest (slower to decode).
+Encoding options:
+  --stream          read NEW window by window (bounded memory for huge files), without the
+                    archive and executable layers
+  --threads N       use N threads (default: every core); large inputs are split into segments
+                    by thread count, so the delta can differ with N
+  --no-containers   code gzip, zip, PNG, PDF and xz contents as they are, not expanded
+  -q                no summary line on stderr";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
@@ -139,19 +146,37 @@ fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
     })
 }
 
-/// Positional arguments, the `-o` path, the level flag and `--stream`.
-type Parsed<'a> = (Vec<&'a str>, Option<&'a str>, Option<u8>, bool);
+/// Parsed command line: positional arguments, the `-o` path and the options.
+struct Parsed<'a> {
+    positional: Vec<&'a str>,
+    out: Option<&'a str>,
+    level: Option<u8>,
+    stream: bool,
+    threads: usize,
+    containers: bool,
+    quiet: bool,
+}
 
-/// Splits arguments into positional ones, an optional `-o` path and an optional level flag.
+/// Splits arguments into positional ones, an optional `-o` path and the options.
 fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut positional = Vec::new();
     let mut out = None;
     let mut level = None;
     let mut stream = false;
+    let mut threads = 0;
+    let mut containers = true;
+    let mut quiet = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--stream" {
             stream = true;
+        } else if arg == "--threads" {
+            let n = it.next().ok_or("--threads needs a number")?;
+            threads = n.parse().map_err(|_| format!("--threads: not a number: {n}"))?;
+        } else if arg == "--no-containers" {
+            containers = false;
+        } else if arg == "-q" {
+            quiet = true;
         } else if arg == "-o" {
             out = Some(it.next().ok_or("-o needs a path")?.as_str());
         } else if let Some(digit) = arg.strip_prefix('-').filter(|d| d.len() == 1) {
@@ -164,19 +189,32 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok((positional, out, level, stream))
+    Ok(Parsed { positional, out, level, stream, threads, containers, quiet })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
-    let (positional, out, level, stream) = parse(rest)?;
+    match command.as_str() {
+        "-h" | "--help" | "help" => {
+            println!("{}", USAGE.trim_start_matches("usage:\n"));
+            return Ok(());
+        }
+        "-V" | "--version" => {
+            println!("ndelta {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    let Parsed { positional, out, level, stream, threads, containers, quiet } = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
             let base = bytes(&mut base_file);
             let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
-            let options = ndelta::Options::level(level.unwrap_or(3));
+            let options = ndelta::Options::level(level.unwrap_or(3))
+                .threads(threads)
+                .containers(containers);
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(
@@ -197,11 +235,13 @@ fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| e.to_string())?;
                 delta.len() as u64
             };
-            eprintln!(
-                "{new_len} -> {size} bytes ({:.3}% of new) in {:.2?}",
-                100.0 * size as f64 / new_len.max(1) as f64,
-                start.elapsed()
-            );
+            if !quiet {
+                eprintln!(
+                    "{new_len} -> {size} bytes ({:.3}% of new) in {:.2?}",
+                    100.0 * size as f64 / new_len.max(1) as f64,
+                    start.elapsed()
+                );
+            }
             Ok(())
         }
         ("decode", [base, delta]) => {
