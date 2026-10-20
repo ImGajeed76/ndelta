@@ -1483,7 +1483,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             })
             .collect()
     };
-    let (short, long) = (stretches(TRIAL / 16, STRETCH_GROWTH), stretches(TRIAL / 4, 1));
+    let (short, long) = (stretches(TRIAL / 32, STRETCH_GROWTH), stretches(TRIAL / 4, 1));
     let wrong = |p: Params, ranges: &[(usize, usize)], cap: usize| guesses_in(stream, p, cap, Some(ranges), None, &mut Stats::default(), None).len();
     let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
     let window_bits = (9..16u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(16);
