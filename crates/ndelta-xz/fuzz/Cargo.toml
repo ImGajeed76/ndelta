@@ -1,0 +1,30 @@
+[package]
+name = "ndelta-xz-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ndelta-xz = { path = ".." }
+# Differential only: decoding and encoding must agree with liblzma.
+liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"] }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

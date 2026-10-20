@@ -351,8 +351,8 @@ default `panic = "unwind"`).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Dependencies: `divsufsort` (MIT), and with the default
-`containers` feature `preflate-rs` (Apache-2.0, vendored in `vendor/` with one fix), `miniz_oxide`
-and `memchr` (MIT), and with the default `xz` feature the `liblzma` crate (MIT/Apache-2.0, which
-builds liblzma from source). The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+MIT. See [LICENSE](LICENSE). Suffix arrays, substring search and xz streams are ndelta's own
+crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-xz`; no C code). Third-party
+dependencies, with the default `containers` feature only: `preflate-rs` (Apache-2.0, vendored
+in `vendor/` with one fix) and `miniz_oxide` (MIT); both are being replaced too. The compiled library is about 1.5 MB. The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).

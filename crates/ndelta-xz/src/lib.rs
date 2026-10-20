@@ -1,0 +1,377 @@
+//! xz streams for ndelta: decoding, and encoding that writes what liblzma (XZ Utils 5.8)
+//! writes for the same preset, check and block size, so that a delta can rebuild an xz file
+//! from its contents.
+//!
+//! Only the LZMA2 filter is supported (what the xz tools' presets use).
+
+#![deny(unsafe_code)]
+// Sizes and positions are bounded by the format (LZMA2 chunks of at most 2 MiB, positions in
+// a block below 4 GiB): the casts between integer widths here are deliberate.
+#![allow(clippy::cast_possible_truncation)]
+
+pub mod check;
+mod decode;
+mod encode;
+mod lzma;
+mod mf;
+mod rc;
+
+/// The xz stream header magic.
+const HEADER_MAGIC: [u8; 6] = [0xfd, b'7', b'z', b'X', b'Z', 0];
+/// The xz stream footer magic.
+const FOOTER_MAGIC: [u8; 2] = *b"YZ";
+/// The LZMA2 filter's id.
+const LZMA2: u64 = 0x21;
+
+/// Integrity check ids.
+pub mod checks {
+    /// No check.
+    pub const NONE: u8 = 0;
+    /// CRC32.
+    pub const CRC32: u8 = 1;
+    /// CRC64 (the xz tools' default).
+    pub const CRC64: u8 = 4;
+    /// SHA-256.
+    pub const SHA256: u8 = 10;
+}
+
+/// The size of a check with id `check` (also of those this crate cannot verify).
+fn check_size(check: u8) -> usize {
+    match check {
+        0 => 0,
+        1..=3 => 4,
+        4..=6 => 8,
+        7..=9 => 16,
+        10..=12 => 32,
+        _ => 64,
+    }
+}
+
+/// The check of `data` with id `check`, if supported.
+fn check_of(check: u8, data: &[u8]) -> Option<Vec<u8>> {
+    Some(match check {
+        checks::NONE => Vec::new(),
+        checks::CRC32 => check::crc32(0, data).to_le_bytes().to_vec(),
+        checks::CRC64 => check::crc64(0, data).to_le_bytes().to_vec(),
+        checks::SHA256 => check::sha256(data).to_vec(),
+        _ => return None,
+    })
+}
+
+/// Reads a multibyte integer (7 bits per byte, low first, at most 9 bytes).
+fn read_varint(data: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for i in 0..9 {
+        let byte = *data.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            // No unneeded zero bytes at the end.
+            return (byte != 0 || i == 0).then_some(value);
+        }
+    }
+    None
+}
+
+/// Appends a multibyte integer.
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value & 0x7f) as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Decodes the xz stream at the start of `data`: the bytes it takes and its contents, if it
+/// is a complete, valid stream (LZMA2 only, a check this crate knows) of at most `limit`
+/// bytes of contents.
+#[must_use]
+pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+    let header = data.get(..12)?;
+    if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
+        return None;
+    }
+    if check::crc32(0, &header[6..8]) != u32_at(header, 8)? {
+        return None;
+    }
+    let check = header[7];
+    let check_len = check_size(check);
+    let mut out = Vec::new();
+    let mut at = 12;
+    // (unpadded size, uncompressed size) of each block, for the index.
+    let mut records = Vec::new();
+    loop {
+        let size_byte = *data.get(at)?;
+        if size_byte == 0 {
+            break;
+        }
+        let header_len = (usize::from(size_byte) + 1) * 4;
+        let block_header = data.get(at..at + header_len)?;
+        if check::crc32(0, &block_header[..header_len - 4]) != u32_at(block_header, header_len - 4)? {
+            return None;
+        }
+        let flags = block_header[1];
+        // One filter (LZMA2), no reserved bits.
+        if flags & 0x3f != 0 {
+            return None;
+        }
+        let mut h = 2;
+        let compressed_size = (flags & 0x40 != 0).then(|| read_varint(block_header, &mut h)).flatten();
+        if flags & 0x40 != 0 && compressed_size.is_none() {
+            return None;
+        }
+        let uncompressed_size = (flags & 0x80 != 0).then(|| read_varint(block_header, &mut h)).flatten();
+        if flags & 0x80 != 0 && uncompressed_size.is_none() {
+            return None;
+        }
+        if read_varint(block_header, &mut h)? != LZMA2 || read_varint(block_header, &mut h)? != 1 {
+            return None;
+        }
+        let dict_byte = *block_header.get(h)?;
+        h += 1;
+        if dict_byte > 40 || block_header[h..header_len - 4].iter().any(|&b| b != 0) {
+            return None;
+        }
+        at += header_len;
+        let start = out.len();
+        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, &mut out, limit)?;
+        if compressed_size.is_some_and(|c| c != used as u64)
+            || uncompressed_size.is_some_and(|u| u != (out.len() - start) as u64)
+        {
+            return None;
+        }
+        at += used;
+        // Block padding to a multiple of four.
+        while (at - 12) % 4 != 0 {
+            if *data.get(at)? != 0 {
+                return None;
+            }
+            at += 1;
+        }
+        let stored = data.get(at..at + check_len)?;
+        if stored != check_of(check, &out[start..])?.as_slice() {
+            return None;
+        }
+        at += check_len;
+        records.push(((header_len + used + check_len) as u64, (out.len() - start) as u64));
+    }
+    // The index.
+    let index_start = at;
+    at += 1;
+    if read_varint(data, &mut at)? != records.len() as u64 {
+        return None;
+    }
+    for &(unpadded, uncompressed) in &records {
+        if read_varint(data, &mut at)? != unpadded || read_varint(data, &mut at)? != uncompressed {
+            return None;
+        }
+    }
+    while (at - index_start) % 4 != 0 {
+        if *data.get(at)? != 0 {
+            return None;
+        }
+        at += 1;
+    }
+    if check::crc32(0, data.get(index_start..at)?) != u32_at(data, at)? {
+        return None;
+    }
+    at += 4;
+    let index_len = at - index_start;
+    // The footer.
+    let footer = data.get(at..at + 12)?;
+    if check::crc32(0, &footer[4..10]) != u32_at(footer, 0)?
+        || (u64::from(u32_at(footer, 4)?) + 1) * 4 != index_len as u64
+        || footer[8..10] != header[6..8]
+        || footer[10..12] != FOOTER_MAGIC
+    {
+        return None;
+    }
+    Some((at + 12, out))
+}
+
+/// How an xz stream is made: the xz tools' preset (0–9) and extreme flag, the check, and
+/// the block size of their multithreaded encoder (0: the single-threaded encoder's one block
+/// without sizes in its header).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Params {
+    /// Preset level, 0–9.
+    pub level: u8,
+    /// The extreme flag (`-e`).
+    pub extreme: bool,
+    /// Check id (see [`checks`]).
+    pub check: u8,
+    /// Uncompressed bytes per block of the multithreaded encoder; 0 for single-threaded.
+    pub block_size: u64,
+}
+
+/// Bytes a varint of `value` takes.
+fn varint_len(value: u64) -> usize {
+    let mut len = 1;
+    let mut v = value >> 7;
+    while v != 0 {
+        len += 1;
+        v >>= 7;
+    }
+    len
+}
+
+/// liblzma's bound on an LZMA2 stream of `size` bytes (every 64 KiB chunk stored).
+fn lzma2_bound(size: u64) -> u64 {
+    size + size.div_ceil(encode::CHUNK_MAX as u64) * 3 + 1
+}
+
+/// liblzma's bound on a block of `size` bytes (`lzma_block_buffer_bound`).
+fn block_bound(size: u64) -> u64 {
+    // Headers: block header with two 9-byte sizes and a 3-byte filter, check of 64 bytes.
+    const HEADERS_BOUND: u64 = (1 + 1 + 2 * 9 + 3 + 4 + 64 + 3) & !3;
+    HEADERS_BOUND + ((lzma2_bound(size) + 3) & !3)
+}
+
+/// A block header: with the sizes given, padded to `size` bytes (0: as small as possible).
+fn block_header(compressed: Option<u64>, uncompressed: Option<u64>, dict_byte: u8, size: usize) -> Vec<u8> {
+    let natural = 2 + compressed.map_or(0, varint_len) + uncompressed.map_or(0, varint_len) + 3 + 4;
+    let size = if size == 0 { (natural + 3) & !3 } else { size };
+    let mut h = vec![(size / 4 - 1) as u8, 0];
+    if let Some(c) = compressed {
+        write_varint(&mut h, c);
+        h[1] |= 0x40;
+    }
+    if let Some(u) = uncompressed {
+        write_varint(&mut h, u);
+        h[1] |= 0x80;
+    }
+    h.extend_from_slice(&[LZMA2 as u8, 1, dict_byte]);
+    h.resize(size - 4, 0);
+    let crc = check::crc32(0, &h);
+    h.extend_from_slice(&crc.to_le_bytes());
+    h
+}
+
+/// Encodes `plain` as the xz tools would with `params` (liblzma 5.8's output, byte for
+/// byte); `None` for a check this crate does not compute.
+#[must_use]
+pub fn encode(plain: &[u8], params: Params) -> Option<Vec<u8>> {
+    encode_threads(plain, params, 1, usize::MAX)
+}
+
+/// [`encode`], with the blocks of a multithreaded stream coded on up to `threads` threads,
+/// fewer where their tables would take more than `memory` bytes (the output is the same).
+#[must_use]
+pub fn encode_threads(plain: &[u8], params: Params, threads: usize, memory: usize) -> Option<Vec<u8>> {
+    let options = encode::Options::preset(params.level, params.extreme);
+    let per_block = mf::MatchFinder::memory(options.mf, options.dict_size, plain.len().min(usize::try_from(params.block_size).unwrap_or(usize::MAX).max(1)));
+    let threads = threads.min(memory / per_block.max(1)).max(1);
+    encode_with(plain, options, (params.check, params.block_size), threads)
+}
+
+/// [`encode`] with LZMA2 options of any preset.
+fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize) -> Option<Vec<u8>> {
+    let params = Params { level: 0, extreme: false, check, block_size };
+    check_of(check, b"")?;
+    let check = params.check;
+    let mut out = Vec::with_capacity(plain.len() / 3 + 64);
+    out.extend_from_slice(&HEADER_MAGIC);
+    let flags = [0, check];
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
+    let mut records = Vec::new();
+    let pieces: Vec<&[u8]> = if plain.is_empty() {
+        Vec::new()
+    } else if params.block_size == 0 {
+        vec![plain]
+    } else {
+        plain.chunks(usize::try_from(params.block_size).ok()?).collect()
+    };
+    // The blocks' LZMA2 data, coded independently.
+    let mut datas: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    if threads > 1 && pieces.len() > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(&mut datas);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(pieces.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(piece) = pieces.get(k) else { break };
+                        let data = encode::lzma2(piece, options);
+                        if let Ok(mut results) = results.lock() {
+                            results[k] = Some(data);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    for (k, piece) in pieces.into_iter().enumerate() {
+        let start = out.len();
+        let data = match datas[k].take() {
+            Some(data) => data,
+            None => encode::lzma2(piece, options),
+        };
+        let check_len = check_size(check);
+        let mut header_len;
+        if params.block_size == 0 {
+            let header = block_header(None, None, options.dict_byte(), 0);
+            header_len = header.len();
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&data);
+        } else {
+            // The multithreaded encoder sizes the header for the largest block before coding,
+            // and stores a block that does not fit its buffer.
+            let bound = block_bound(params.block_size);
+            header_len = block_header(Some(bound), Some(params.block_size), 0, 0).len();
+            let padded = (data.len() + 3) & !3;
+            if (header_len + padded + check_len) as u64 > bound {
+                let stored_len = lzma2_bound(piece.len() as u64);
+                let header = block_header(Some(stored_len), Some(piece.len() as u64), 0, 0);
+                header_len = header.len();
+                out.extend_from_slice(&header);
+                for (i, chunk) in piece.chunks(encode::CHUNK_MAX).enumerate() {
+                    out.push(if i == 0 { 1 } else { 2 });
+                    out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
+                    out.extend_from_slice(chunk);
+                }
+                out.push(0);
+            } else {
+                let header = block_header(Some(data.len() as u64), Some(piece.len() as u64), options.dict_byte(), header_len);
+                out.extend_from_slice(&header);
+                out.extend_from_slice(&data);
+            }
+        }
+        let compressed = out.len() - start - header_len;
+        while (out.len() - start) % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&check_of(check, piece)?);
+        records.push(((header_len + compressed + check_len) as u64, piece.len() as u64));
+    }
+    // The index.
+    let index_start = out.len();
+    out.push(0);
+    write_varint(&mut out, records.len() as u64);
+    for &(unpadded, uncompressed) in &records {
+        write_varint(&mut out, unpadded);
+        write_varint(&mut out, uncompressed);
+    }
+    while (out.len() - index_start) % 4 != 0 {
+        out.push(0);
+    }
+    let crc = check::crc32(0, &out[index_start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    let backward = ((out.len() - index_start) / 4 - 1) as u32;
+    // The footer.
+    let mut footer = Vec::with_capacity(12);
+    footer.extend_from_slice(&backward.to_le_bytes());
+    footer.extend_from_slice(&flags);
+    out.extend_from_slice(&check::crc32(0, &footer).to_le_bytes());
+    out.extend_from_slice(&footer);
+    out.extend_from_slice(&FOOTER_MAGIC);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests;

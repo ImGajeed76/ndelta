@@ -218,8 +218,9 @@ const MIN_STREAM: usize = 32;
 /// so that a hostile base cannot make the decoder inflate without end.
 const MAX_STREAM_PLAIN: usize = 256 << 20;
 const MAX_PLAIN: usize = 1 << 30;
-/// The same over all streams in version 2, which also expands xz streams.
-const MAX_PLAIN_XZ: usize = 4 << 30;
+/// The same over all streams in version 2, which also expands xz streams (on 32-bit targets
+/// as much as one allocation can hold: `4 << 30` wrapped to 0 there).
+const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize };
 
 /// How a stream is compressed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -439,32 +440,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
 /// is a complete stream of at most `limit` bytes of plain text.
 #[cfg(feature = "xz")]
 fn xz_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
-    use liblzma::stream::{Action, Status, Stream as Lzma};
-    let mut lzma = Lzma::new_stream_decoder(u64::MAX, 0).ok()?;
-    let mut out: Vec<u8> = Vec::with_capacity((1 << 20).min(limit.max(1)));
-    loop {
-        if out.len() == out.capacity() {
-            if out.len() >= limit {
-                return None;
-            }
-            out.reserve(out.capacity().min(limit - out.len()).max(1 << 16));
-        }
-        let (read, made) = (lzma.total_in(), out.len());
-        let status = lzma
-            .process_vec(
-                data.get(usize::try_from(read).ok()?..)?,
-                &mut out,
-                Action::Finish,
-            )
-            .ok()?;
-        if status == Status::StreamEnd {
-            break;
-        }
-        if lzma.total_in() == read && out.len() == made && out.len() < out.capacity() {
-            return None;
-        }
-    }
-    (out.len() <= limit).then(|| (usize::try_from(lzma.total_in()).unwrap_or(usize::MAX), out))
+    ndelta_xz::decode(data, limit)
 }
 
 #[cfg(not(feature = "xz"))]
@@ -508,41 +484,14 @@ impl XzParams {
 /// multithreaded encoder does not depend on how many).
 #[cfg(feature = "xz")]
 fn xz_deflate(plain: &[u8], params: XzParams, threads: usize) -> Option<Vec<u8>> {
-    use liblzma::stream::{Action, Check, MtStreamBuilder, Status, Stream as Lzma};
-    let check = match params.check {
-        0 => Check::None,
-        1 => Check::Crc32,
-        4 => Check::Crc64,
-        10 => Check::Sha256,
-        _ => return None,
+    let params = ndelta_xz::Params {
+        level: params.preset & 0x7f,
+        extreme: params.preset & 0x80 != 0,
+        check: params.check,
+        block_size: params.block_size,
     };
-    let preset = u32::from(params.preset & 0x7f) | u32::from(params.preset >> 7) << 31;
-    let mut lzma = if params.block_size == 0 {
-        Lzma::new_easy_encoder(preset, check).ok()?
-    } else {
-        MtStreamBuilder::new()
-            .preset(preset)
-            .check(check)
-            .block_size(params.block_size)
-            .threads(u32::try_from(threads.max(1)).unwrap_or(1))
-            // Fewer threads rather than gigabytes at the high presets; the output is the same.
-            .memlimit_threading(XZ_THREADING_MEMORY)
-            .encoder()
-            .ok()?
-    };
-    let mut out = Vec::with_capacity(plain.len() / 4 + (1 << 16));
-    loop {
-        if out.len() == out.capacity() {
-            out.reserve(out.capacity().max(1 << 16));
-        }
-        let read = usize::try_from(lzma.total_in()).ok()?;
-        let status = lzma
-            .process_vec(plain.get(read..)?, &mut out, Action::Finish)
-            .ok()?;
-        if status == Status::StreamEnd {
-            return Some(out);
-        }
-    }
+    // Fewer threads rather than gigabytes at the high presets; the output is the same.
+    ndelta_xz::encode_threads(plain, params, threads.max(1), XZ_THREADING_MEMORY)
 }
 
 #[cfg(not(feature = "xz"))]
@@ -552,7 +501,7 @@ fn xz_deflate(_: &[u8], _: XzParams, _: usize) -> Option<Vec<u8>> {
 
 /// Memory the multithreaded xz encoder may use for more threads.
 #[cfg(feature = "xz")]
-const XZ_THREADING_MEMORY: u64 = 1 << 30;
+const XZ_THREADING_MEMORY: usize = 1 << 30;
 
 /// Presets to try, the likeliest first (`xz -6e` makes the Linux kernel's tarballs).
 const XZ_PRESETS: [u8; 20] = [

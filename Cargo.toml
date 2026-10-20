@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/ndelta", "crates/ndelta-memmem", "crates/ndelta-sais", "bench"]
-exclude = ["fuzz", "crates/ndelta-memmem/fuzz", "crates/ndelta-sais/fuzz"]
+members = ["crates/ndelta", "crates/ndelta-memmem", "crates/ndelta-sais", "crates/ndelta-xz", "bench"]
+exclude = ["fuzz", "crates/ndelta-memmem/fuzz", "crates/ndelta-sais/fuzz", "crates/ndelta-xz/fuzz"]
 
 [workspace.package]
 edition = "2024"

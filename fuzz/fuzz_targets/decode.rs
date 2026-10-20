@@ -9,13 +9,8 @@ fn xz_base() -> &'static [u8] {
     static BASE: OnceLock<Vec<u8>> = OnceLock::new();
     BASE.get_or_init(|| {
         let text: Vec<u8> = b"let y = x + 1;\n".iter().copied().cycle().take(8192).collect();
-        let mut stream =
-            liblzma::stream::Stream::new_easy_encoder(1, liblzma::stream::Check::Crc32).unwrap();
-        let mut out = Vec::with_capacity(1 << 16);
-        stream
-            .process_vec(&text, &mut out, liblzma::stream::Action::Finish)
-            .unwrap();
-        out
+        let params = ndelta_xz::Params { level: 1, extreme: false, check: ndelta_xz::checks::CRC32, block_size: 0 };
+        ndelta_xz::encode(&text, params).unwrap()
     })
 }
 

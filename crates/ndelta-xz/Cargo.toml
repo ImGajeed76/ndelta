@@ -1,0 +1,18 @@
+[package]
+name = "ndelta-xz"
+version = "0.1.0"
+description = "xz streams: decoding, and encoding that matches liblzma byte for byte (ndelta's own)"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["xz", "lzma", "lzma2", "compression"]
+categories = ["compression"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+# Differential tests only: streams must equal liblzma's, byte for byte.
+liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"] }
+
+[lints]
+workspace = true

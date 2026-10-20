@@ -729,18 +729,19 @@ headers and the code ranges read the same before and after.
 As version 1, with these differences:
 
 - **Scan.** At positions holding the xz magic `fd 37 7a 58 5a 00`, a complete xz stream (one
-  stream, decoded by liblzma's stream decoder without concatenation) is a stream too. Its plain
-  text may be up to 2 GiB, and the scan stops at 4 GiB of plain text over all streams instead
-  of 1 GiB. Positions where decoding fails are passed over as with deflate.
+  stream, decoded as liblzma's stream decoder does, without concatenation) is a stream too. Its
+  plain text may be up to 2 GiB, and the scan stops at 4 GiB of plain text over all streams
+  instead of 1 GiB (on 32-bit targets at 2 GiB − 1). Positions where decoding fails are passed over as with deflate.
 - **Manifest.** Each entry is `(gap, kind, plain, extra)`: varint, one byte, varint, varint.
   Kind 0 is deflate, and `extra` bytes of preflate corrections follow as before. Kind 1 is xz,
   and the `extra` bytes are the parameters: a preset byte (bits 0–6 the preset 0–9, bit 7
   *extreme*), the integrity check ID of the xz format (0 none, 1 CRC32, 4 CRC64, 10 SHA-256),
   and a varint block size.
-- **Rebuilding an xz stream.** With block size 0, liblzma's easy encoder at the preset and
-  check. Otherwise, liblzma's multithreaded stream encoder at the preset, check and block size;
-  its output doesn't depend on the thread count. This is liblzma 5.8.x as bundled by the
-  `liblzma-sys` crate 0.4.9, pinned, since the rebuilt bytes must match.
+- **Rebuilding an xz stream.** With block size 0, the bytes liblzma's easy encoder writes at
+  the preset and check. Otherwise, those of liblzma's multithreaded stream encoder at the
+  preset, check and block size (they don't depend on the thread count). This is liblzma
+  5.8.x's output; ndelta's own `ndelta-xz` crate writes it byte for byte (tested and fuzzed
+  against liblzma 5.8 as bundled by the `liblzma-sys` crate 0.4.9).
 
 Encoders write version 2 only when some stream of either side is an xz stream, and only at
 level 5 (levels 4 and up before the levels were reduced to 1, 3 and 5). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
