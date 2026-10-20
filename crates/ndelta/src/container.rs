@@ -299,7 +299,7 @@ impl<'a> Signatures<'a> {
         let mut next = [None; 5];
         for ((next, signature), &wanted) in next.iter_mut().zip(SIGNATURES).zip(&wanted) {
             if wanted {
-                *next = memchr::memmem::find(data, signature);
+                *next = ndelta_memmem::find(data, signature);
             }
         }
         Self { data, next, wanted }
@@ -312,7 +312,7 @@ impl<'a> Signatures<'a> {
                 && let Some(at) = *next
                 && at < from
             {
-                *next = memchr::memmem::find(self.data.get(from..)?, signature).map(|p| from + p);
+                *next = ndelta_memmem::find(self.data.get(from..)?, signature).map(|p| from + p);
             }
         }
         self.next.iter().flatten().min().copied()
@@ -1437,7 +1437,7 @@ mod tests {
         changed[30_000] ^= 1;
         let base = png(&rows, 4096);
         let mut new = png(&changed, 4096);
-        let at = memchr::memmem::find(&new, b"IDAT").unwrap() + 4 + 4096;
+        let at = ndelta_memmem::find(&new, b"IDAT").unwrap() + 4 + 4096;
         new[at] ^= 0xff;
         let delta = crate::encode(&base, &new);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);

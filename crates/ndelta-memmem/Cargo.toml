@@ -1,0 +1,18 @@
+[package]
+name = "ndelta-memmem"
+version = "0.1.0"
+description = "Substring search in safe Rust, vectorized by the compiler (ndelta's own)"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["memmem", "search", "substring"]
+categories = ["algorithms"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dev-dependencies]
+# Differential tests only: results must equal memchr's.
+memchr = "2"
+
+[lints]
+workspace = true

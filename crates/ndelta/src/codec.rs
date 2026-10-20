@@ -636,7 +636,7 @@ impl Search {
             }
         }
         let found = if start < to {
-            memchr::memmem::find(&base[start..to], key).map(|j| start + j)
+            ndelta_memmem::find(&base[start..to], key).map(|j| start + j)
         } else {
             None
         };

@@ -13,16 +13,12 @@ rust-version.workspace = true
 
 [dependencies]
 divsufsort = "2"
-memchr = "2"
+ndelta-memmem = { path = "../ndelta-memmem", version = "0.1.0" }
 miniz_oxide = { version = "0.9", optional = true }
 # Pinned: its corrections are part of the container layer's format.
 preflate-rs = { version = "=0.7.6", optional = true }
 # Pinned: rebuilt xz streams must come out of the same encoder.
 liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"], optional = true }
-
-# The command-line tool maps base files (`src/bin/ndelta.rs`); the library does not use it.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [features]
 default = ["containers", "xz"]

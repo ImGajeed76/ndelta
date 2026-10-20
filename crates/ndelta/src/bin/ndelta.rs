@@ -25,15 +25,35 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Where base files are mapped: 64-bit Unix, where `mmap` takes the same arguments
+/// everywhere (`off_t` is 64 bits; the protection and flag values below are common to Linux,
+/// macOS and the BSDs). Elsewhere they are read.
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod sys {
+    use std::ffi::{c_int, c_void};
+
+    pub(crate) const PROT_READ: c_int = 1;
+    pub(crate) const PROT_WRITE: c_int = 2;
+    pub(crate) const MAP_PRIVATE: c_int = 2;
+    /// `MAP_FAILED`.
+    pub(crate) const FAILED: *mut c_void = usize::MAX as *mut c_void;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        pub(crate) fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
+        pub(crate) fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+}
+
 /// A base file mapped copy-on-write: decoding may rewrite it in place (filters), and reading
 /// it into memory first took a fifth of a level 0 decode (zstd maps its base too).
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 struct Mapped {
     data: *mut u8,
     len: usize,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Mapped {
     fn open(path: &str) -> Result<Self, String> {
@@ -47,16 +67,16 @@ impl Mapped {
         // SAFETY: a private mapping of an open file; writes stay in this process. The file
         // changing meanwhile is outside what the tool promises, as for any reader.
         let data = unsafe {
-            libc::mmap(
+            sys::mmap(
                 std::ptr::null_mut(),
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE,
                 file.as_raw_fd(),
                 0,
             )
         };
-        if data == libc::MAP_FAILED {
+        if data == sys::FAILED {
             return Err(format!("{path}: {}", io::Error::last_os_error()));
         }
         Ok(Self { data: data.cast(), len })
@@ -69,14 +89,14 @@ impl Mapped {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Drop for Mapped {
     fn drop(&mut self) {
         if self.len > 0 {
             // SAFETY: unmaps exactly the mapping made in `open`.
             unsafe {
-                libc::munmap(self.data.cast(), self.len);
+                sys::munmap(self.data.cast(), self.len);
             }
         }
     }
@@ -85,7 +105,7 @@ impl Drop for Mapped {
 /// An input file: mapped from `MAP_MIN` bytes on (where possible), else read.
 enum Input {
     Read(Vec<u8>),
-    #[cfg(unix)]
+    #[cfg(all(unix, target_pointer_width = "64"))]
     Mapped(Mapped),
 }
 
@@ -94,7 +114,7 @@ enum Input {
 const MAP_MIN: u64 = 1 << 20;
 
 fn input(path: &str) -> Result<Input, String> {
-    #[cfg(unix)]
+    #[cfg(all(unix, target_pointer_width = "64"))]
     if fs::metadata(path).is_ok_and(|m| m.len() >= MAP_MIN) {
         return Mapped::open(path).map(Input::Mapped);
     }
@@ -104,7 +124,7 @@ fn input(path: &str) -> Result<Input, String> {
 fn bytes(input: &mut Input) -> &mut [u8] {
     match input {
         Input::Read(data) => data,
-        #[cfg(unix)]
+        #[cfg(all(unix, target_pointer_width = "64"))]
         Input::Mapped(mapped) => mapped.bytes(),
     }
 }

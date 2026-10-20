@@ -250,11 +250,17 @@ name = "ndelta"
 version = "0.1.0"
 dependencies = [
  "divsufsort",
- "libc",
  "liblzma",
- "memchr",
  "miniz_oxide",
+ "ndelta-memmem",
  "preflate-rs",
+]
+
+[[package]]
+name = "ndelta-memmem"
+version = "0.1.0"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
