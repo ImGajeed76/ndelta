@@ -25,6 +25,7 @@ impl Encoder {
 
     fn shift_low(&mut self) {
         if self.low < 0xff00_0000 || self.low >= 1 << 32 {
+            #[allow(clippy::cast_possible_truncation)]
             let carry = (self.low >> 32) as u8;
             let mut byte = self.cache;
             loop {
@@ -227,6 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::many_single_char_names)]
     fn bits_and_numbers() {
         let mut e = Encoder::new();
         let (mut p, mut t, mut n) = (prob(), Tree::new(8), Number::new());

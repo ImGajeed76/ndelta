@@ -1,6 +1,6 @@
 //! Research tool: `agree FILE [N]` for the N-th deflate stream in FILE: how many of its tokens
 //! (ignoring blocks) equal those zlib's levels write, at memory levels 8 and 9.
-#![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout, clippy::cast_precision_loss)]
+#![allow(clippy::unwrap_used, clippy::many_single_char_names, missing_docs, clippy::print_stdout, clippy::cast_precision_loss)]
 
 use ndelta_deflate::inflate::inflate_tokens;
 use ndelta_deflate::zlib::{Settings, Strategy, deflate};

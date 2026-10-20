@@ -47,6 +47,7 @@ const LEVELS: [(usize, usize, usize, usize); 9] = [
 ];
 
 /// The predictor's settings.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Params {
     /// zlib's good, lazy and nice lengths and chain length (`LEVELS`), here free.
@@ -137,6 +138,12 @@ impl Params {
     }
 }
 
+/// A match: length, distance.
+type Match = (usize, usize);
+/// The search lazy matching made at the next position: position, length it had to beat,
+/// result.
+type Carry = (usize, usize, Option<Match>);
+
 /// A zlib-like guess at each token of the plain text.
 struct Predictor<'a> {
     plain: &'a [u8],
@@ -160,7 +167,7 @@ struct Predictor<'a> {
     p: Params,
     /// The search at the next position made for lazy matching: position, length it had to
     /// beat, result.
-    carry: Option<(usize, usize, Option<(usize, usize)>)>,
+    carry: Option<Carry>,
     /// Why the last guess is what it is (`WHY` contexts): no match, a match a filter
     /// dropped, a better one next (lazy), or a match of some length.
     why: usize,
@@ -261,7 +268,7 @@ impl<'a> Predictor<'a> {
             // As zlib: a candidate that differs at the byte that would make it longer is
             // passed over without comparing the rest.
             let at = pos + best;
-            if at < self.plain.len() && self.plain[at] != self.plain[at - dist] {
+            if at < self.plain.len() && (self.plain[at] != self.plain[at - dist] || self.plain[at - 1] != self.plain[at - 1 - dist] || self.plain[pos] != self.plain[pos - dist]) {
                 chain -= 1;
                 link = self.prev[c & (WINDOW - 1)];
                 if link as usize > c {
@@ -993,6 +1000,7 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
                 put_code(w, lcodes, llens, 257 + code)?;
                 let extra = u32::from(EXTRA_LBITS[code]);
                 if extra > 0 {
+                    #[allow(clippy::cast_possible_truncation)]
                     w.put(l as u32 - u32::from(BASE_LENGTH[code]), extra);
                 }
                 let d = usize::from(dist) - 1;
@@ -1000,6 +1008,7 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
                 put_code(w, dcodes, dlens, code)?;
                 let extra = u32::from(EXTRA_DBITS[code]);
                 if extra > 0 {
+                    #[allow(clippy::cast_possible_truncation)]
                     w.put(d as u32 - u32::from(BASE_DIST[code]), extra);
                 }
             }
@@ -1012,6 +1021,7 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
 ///
 /// # Errors
 /// [`Error::Corrupt`] if the corrections are not ones [`corrections`] wrote for this text.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
     if corrections.first() != Some(&VERSION) {
         return Err(Error::Corrupt);

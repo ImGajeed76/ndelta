@@ -11,7 +11,7 @@ use ndelta_deflate::inflate::inflate;
 /// headers, zip local headers (method 8) and zlib headers, wherever they inflate.
 fn streams(name: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    let mut take = |start: usize, out: &mut Vec<Vec<u8>>| -> usize {
+    let take = |start: usize, out: &mut Vec<Vec<u8>>| -> usize {
         match inflate(&data[start..], 1 << 28) {
             Ok(s) if s.consumed >= 2 => {
                 out.push(data[start..start + s.consumed].to_vec());
@@ -20,7 +20,7 @@ fn streams(name: &str, data: &[u8]) -> Vec<Vec<u8>> {
             _ => 1,
         }
     };
-    if name.ends_with(".deflate") {
+    if std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("deflate")) {
         take(0, &mut out);
         return out;
     }
@@ -53,7 +53,7 @@ fn check_dir(dir: &std::path::Path) -> usize {
     names.sort();
     for path in names {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name.starts_with("LICENSE") || name.ends_with(".md") {
+        if name.starts_with("LICENSE") || std::path::Path::new(&name).extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
             continue;
         }
         let data = std::fs::read(&path).unwrap();
