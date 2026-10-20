@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::inflate::{CL_ORDER, Coding, Header, Stream, Token, inflate_tokens};
+use crate::inflate::{CL_ORDER, COPY, Coding, Header, STORED, Stream, Token, inflate_tokens, pack};
 use crate::rc::{Decoder, Encoder, Number, Prob, Tree, prob};
 use crate::trees::{
     BASE_DIST, BASE_LENGTH, BitWriter, Blocks, EXTRA_DBITS, EXTRA_LBITS, LENGTH_CODE, STATIC_DCODE,
@@ -282,6 +282,9 @@ impl<'a> Predictor<'a> {
     }
 
     fn insert_upto(&mut self, end: usize) {
+        // Strings farther back than any search reaches (from `end - 1` on) are left out: the
+        // chains are the same within reach.
+        self.inserted = self.inserted.max(end.saturating_sub(WINDOW + 1));
         while self.inserted < end {
             let at = self.inserted;
             if at + self.min() <= self.plain.len() {
@@ -467,6 +470,8 @@ impl<'a> Predictor<'a> {
     /// The distances of the chain at `pos` (up to `HOPS` of them), then of the three-byte
     /// chain, whose match is at least `len` long, `skip` left out.
     fn candidates(&mut self, pos: usize, len: usize, skip: usize) -> Vec<usize> {
+        // (After a guess from a base stream, the chains are filled only now.)
+        self.insert_upto(pos);
         let mut out = Vec::new();
         let n = self.plain.len();
         if pos + self.min() <= n {
@@ -475,6 +480,7 @@ impl<'a> Predictor<'a> {
         if pos + MIN_MATCH > n {
             return out;
         }
+        self.inserted3 = self.inserted3.max(pos.saturating_sub(WINDOW + 1));
         while self.inserted3 < pos {
             let at = self.inserted3;
             if at + MIN_MATCH <= n {
@@ -666,12 +672,13 @@ pub struct Stats {
     pub untrusted: [usize; 2],
 }
 
-/// A base stream for [`corrections_reusing`]: its plain text, its tokens, where each starts,
-/// and the tokens found by the bytes around their start.
+/// A base stream for [`corrections_reusing`]: its plain text, its tokens (packed, stored
+/// blocks among them: `inflate::inflate_packed`), where every 64th starts, and the tokens
+/// found by the bytes around their start.
 #[derive(Debug)]
 pub struct Base<'a> {
     plain: &'a [u8],
-    tokens: &'a [Token],
+    tokens: Vec<u32>,
     starts: Vec<u32>,
     table: Vec<u32>,
     bits: u32,
@@ -684,34 +691,59 @@ const KEY_AFTER: usize = 8;
 const SAME_BEFORE: usize = 32;
 const SAME_AFTER: usize = 16;
 
+/// The plain bytes of a packed token or stored block.
+const fn packed_len(v: u32) -> usize {
+    if v & COPY != 0 {
+        ((v >> 16) & 0x1ff) as usize
+    } else if v & STORED != 0 {
+        (v & 0xffff) as usize
+    } else {
+        1
+    }
+}
+
 impl<'a> Base<'a> {
     /// The base stream inflated with its tokens (none if it is too large to follow).
     #[must_use]
     pub fn new(stream: &'a Stream) -> Option<Self> {
-        let plain = &stream.plain;
-        u32::try_from(plain.len()).ok()?;
-        u32::try_from(stream.tokens.len()).ok()?;
-        let mut starts = Vec::with_capacity(stream.tokens.len());
+        let mut packed = Vec::with_capacity(stream.tokens.len() + stream.blocks.len());
         for b in &stream.blocks {
-            let mut pos = b.plain.start;
-            for &t in &stream.tokens[b.tokens.clone()] {
-                #[allow(clippy::cast_possible_truncation)]
-                starts.push(pos as u32);
-                pos += token_len(t);
+            if let Coding::Stored { len, .. } = b.coding {
+                packed.push(STORED | u32::from(len));
+            } else {
+                packed.extend(stream.tokens[b.tokens.clone()].iter().map(|&t| pack(t)));
             }
         }
-        let bits = (stream.tokens.len() * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
-        let mut base = Self { plain, tokens: &stream.tokens, starts, table: vec![0; 1 << bits], bits };
+        Self::from_packed(&stream.plain, packed)
+    }
+
+    /// The base stream of plain text `plain` and packed tokens `tokens`
+    /// (`inflate::inflate_packed`), if they make that text's length and it is not too large
+    /// to follow.
+    #[must_use]
+    pub fn from_packed(plain: &'a [u8], tokens: Vec<u32>) -> Option<Self> {
+        u32::try_from(plain.len()).ok()?;
+        u32::try_from(tokens.len()).ok()?;
+        let bits = (tokens.len() * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
+        let mut base = Self { plain, tokens, starts: Vec::new(), table: vec![0; 1 << bits], bits };
+        let mut pos = 0usize;
         for j in 0..base.tokens.len() {
-            let q = base.starts[j] as usize;
-            if let Some(h) = base.key(plain, q) {
+            #[allow(clippy::cast_possible_truncation)]
+            if j % 64 == 0 {
+                base.starts.push(pos as u32);
+            }
+            let v = base.tokens[j];
+            if v & STORED == 0
+                && let Some(h) = base.key(plain, pos)
+            {
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     base.table[h] = j as u32 + 1;
                 }
             }
+            pos += packed_len(v);
         }
-        Some(base)
+        (pos == plain.len()).then_some(base)
     }
 
     fn key(&self, plain: &[u8], at: usize) -> Option<usize> {
@@ -723,11 +755,31 @@ impl<'a> Base<'a> {
         Some((h.wrapping_mul(0x1656_67b1_9e37_79f9) >> (64 - self.bits)) as usize)
     }
 
-    /// The base's token whose start has the bytes around `pos` of `plain`.
-    fn find(&self, plain: &[u8], pos: usize) -> Option<usize> {
+    /// Where token `j` starts in the plain text.
+    fn start(&self, j: usize) -> usize {
+        let first = j / 64 * 64;
+        self.starts[j / 64] as usize + self.tokens[first..j].iter().map(|&v| packed_len(v)).sum::<usize>()
+    }
+
+    /// Token `j` (none for a stored block).
+    fn token(&self, j: usize) -> Option<Token> {
+        let v = self.tokens[j];
+        #[allow(clippy::cast_possible_truncation)]
+        if v & COPY != 0 {
+            Some(Token::Copy { len: ((v >> 16) & 0x1ff) as u16, dist: v as u16 })
+        } else if v & STORED != 0 {
+            None
+        } else {
+            Some(Token::Literal(v as u8))
+        }
+    }
+
+    /// The base's token whose start has the bytes around `pos` of `plain`, and where it
+    /// starts.
+    fn find(&self, plain: &[u8], pos: usize) -> Option<(usize, usize)> {
         let j = (self.table[self.key(plain, pos)?] as usize).checked_sub(1)?;
-        let q = self.starts[j] as usize;
-        (self.plain.get(q - SAME_BEFORE..q + SAME_AFTER)? == &plain[pos - SAME_BEFORE..pos + SAME_AFTER]).then_some(j)
+        let q = self.start(j);
+        (self.plain.get(q - SAME_BEFORE..q + SAME_AFTER)? == &plain[pos - SAME_BEFORE..pos + SAME_AFTER]).then_some((j, q))
     }
 }
 
@@ -769,15 +821,15 @@ impl<'b, 'a> Follower<'b, 'a> {
         let j = if let Some(j) = next {
             j
         } else {
-            let j = base.find(plain, pos)?;
+            let (j, q) = base.find(plain, pos)?;
             // The text has been the base's (at this offset) from as far back as they agree,
             // within a window.
-            let q = base.starts[j] as usize;
             let reach = (WINDOW + MAX_MATCH).min(q).min(pos);
             self.since = pos - common_suffix(&plain[pos - reach..pos], &base.plain[q - reach..q]);
             j
         };
-        let t = base.tokens[j];
+        // (Following stops at a stored block.)
+        let t = base.token(j)?;
         let (fits, trusted) = match t {
             Token::Literal(b) => (plain.get(pos) == Some(&b), pos - self.since >= if self.strict { WINDOW } else { LITERAL_SINCE }),
             Token::Copy { len, dist } => {
@@ -875,10 +927,7 @@ fn guesses_in(
             }
             let from_base = follower.guess(&stream.plain, pos, &pr);
             let (guess, context) = match from_base {
-                Some(g) => {
-                    pr.insert_upto(pos);
-                    (as_guess(g), FOLLOWED)
-                }
+                Some(g) => (as_guess(g), FOLLOWED),
                 None => (pr.predict(pos), pr.why),
             };
             follower.after(t);
@@ -1371,12 +1420,12 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
     let (out, p) = best?;
     if let Some(base) = base.filter(|b| worth_following(stream, b)) {
         // Guesses from the base pay in decoding time: they are taken where they make the
-        // corrections smaller, or where they are many and cost no more than a little. Loose
-        // following is tried first, strict following too unless loose following is taken and
-        // rarely wrong; the smaller is taken.
+        // corrections smaller, or where they are many and cost no more than a little. Strict
+        // following is tried first; loose following too (the smaller taken) in streams up to
+        // `FULL_TRY_MAX` (in larger ones it was always worse).
         let most = out.len() + out.len() / FOLLOW_COST + 8;
         let mut chosen: Option<Vec<u8>> = None;
-        for way in [LOOSE, STRICT] {
+        for way in [STRICT, LOOSE] {
             let mut st = Stats::default();
             let Some((_, flags, body)) = encode_capped(stream, p, usize::MAX, Some((base, way)), &mut st) else { continue };
             let len = body.len() + 2 + p.width();
@@ -1389,7 +1438,7 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
                 followed.extend_from_slice(&body);
                 chosen = Some(followed);
             }
-            if st.followed == 0 || (chosen.is_some() && st.followed_wrong * RARELY_WRONG <= st.followed) {
+            if st.followed + st.untrusted[0] + st.untrusted[1] == 0 || n > FULL_TRY_MAX {
                 break;
             }
         }
@@ -1427,9 +1476,6 @@ fn worth_following(stream: &Stream, base: &Base<'_>) -> bool {
 /// `1 / FOLLOW_COST` larger where they are at least `1 / FOLLOWED_SHARE` of the guesses.
 const FOLLOW_COST: usize = 50;
 const FOLLOWED_SHARE: usize = 8;
-/// Strict following is not tried where loose following is wrong at most once in this many
-/// guesses.
-const RARELY_WRONG: usize = 1024;
 
 /// Canonical codes (bits reversed, as sent) of code `lengths`.
 fn codes_of(lengths: &[u8]) -> Vec<u16> {
@@ -1575,10 +1621,7 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
             for _ in 0..count {
                 let from_base = follower.guess(plain, pos, &pr);
                 let (guess, context) = match from_base {
-                    Some(g) => {
-                        pr.insert_upto(pos);
-                        (as_guess(g), FOLLOWED)
-                    }
+                    Some(g) => (as_guess(g), FOLLOWED),
                     None => (pr.predict(pos), pr.why),
                 };
                 let ok = if flags {

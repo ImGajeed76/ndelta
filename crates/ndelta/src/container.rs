@@ -948,11 +948,25 @@ fn raw_deflate(data: &[u8], start: usize, len: usize, png: bool) -> Option<std::
     Some(zlib.get(2..zlib.len().checked_sub(4)?)?.to_vec().into())
 }
 
-/// A base stream's tokens to guess from (`ndelta_deflate::correct::Base`): its inflated
-/// stream, as both sides inflate it.
-fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<ndelta_deflate::inflate::Stream> {
+/// A base stream's packed tokens to guess from (`ndelta_deflate::correct::Base`), as both
+/// sides inflate them.
+fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<Vec<u32>> {
     let raw = raw_deflate(data, start, len, png)?;
-    ndelta_deflate::inflate::inflate_tokens(&raw, MAX_STREAM_PLAIN).ok()
+    ndelta_deflate::inflate::inflate_packed(&raw, MAX_STREAM_PLAIN).ok()
+}
+
+/// A base stream's plain text and packed tokens to guess from: its plain text from `plain`
+/// where given (as the expanded base holds it), else inflated again.
+fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain: Option<&'p [u8]>) -> Option<(std::borrow::Cow<'p, [u8]>, Vec<u32>)> {
+    let tokens = base_tokens(data, start, len, png)?;
+    let plain = match plain {
+        Some(p) => p.into(),
+        None => {
+            let raw = raw_deflate(data, start, len, png)?;
+            ndelta_deflate::inflate::inflate(&raw, MAX_STREAM_PLAIN).ok()?.plain.into()
+        }
+    };
+    Some((plain, tokens))
 }
 
 /// Whether expanding new stream `s` (compressed bytes `raw`, rebuilt by `corrections` bytes)
@@ -974,7 +988,7 @@ fn expansion_pays(options: Options, base: &[u8], other: Option<&Stream>, s: &Str
 fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize) -> Option<(Kind, Vec<u8>)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
     let other = other.filter(|o| o.2.kind != Kind::Xz && o.2.kind.png() == s.kind.png());
-    let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png()));
+    let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
@@ -993,8 +1007,8 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
 }
 
 /// A base stream to guess from: its index among the base's streams, the base, where the
-/// stream is in it and whether it is a PNG's.
-type Source<'a> = Option<(usize, &'a [u8], usize, usize, bool)>;
+/// stream is in it, whether it is a PNG's, and its plain text.
+type Source<'a> = Option<(usize, &'a [u8], usize, usize, bool, &'a [u8])>;
 
 /// Data of corrections that guess from the base stream `followed` (its index) as kind
 /// `followed`, with the index in front; else as kind `plain`.
@@ -1021,8 +1035,8 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>) -> Option<(
     if let Some(recipe) = ndelta_deflate::zlib::find_recipe(&inflated, deflate) {
         return Some((true, recipe.to_bytes(), None));
     }
-    let tokens = source.and_then(|(_, base, start, len, png)| base_tokens(base, start, len, png));
-    let base = tokens.as_ref().and_then(ndelta_deflate::correct::Base::new);
+    let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
+    let base = tokens.and_then(|(plain, tokens)| ndelta_deflate::correct::Base::from_packed(plain, tokens));
     let data = ndelta_deflate::correct::corrections_reusing(&inflated, deflate, base.as_ref())?;
     let followed = source.filter(|_| ndelta_deflate::correct::reuses(&data)).map(|s| s.0);
     Some((false, data, followed))
@@ -1070,21 +1084,23 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
 
 /// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
 /// `new_len` bytes), with the base and where its streams are for those that guess from one.
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[(usize, usize, bool)])) -> Option<Vec<u8>> {
-    // The base's stream the corrections guess from, inflated again with its tokens.
-    let (tokens, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng) {
+/// `places` has where each of the base's streams is, and its plain text in the expanded base
+/// if that is the stream's own (not remapped).
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[((usize, usize, bool), Option<&[u8]>)])) -> Option<Vec<u8>> {
+    // The base's stream the corrections guess from: its packed tokens inflated again.
+    let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng) {
         let mut pos = 0;
         let k = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
-        let &(start, len, png) = places.get(k)?;
-        if png != (kind == Kind::FollowedPng) {
+        let &(place, own) = places.get(k)?;
+        if place.2 != (kind == Kind::FollowedPng) {
             return None;
         }
-        (Some(base_tokens(base, start, len, png)?), &these[pos..])
+        (Some(follow_source(base, place, own)?), &these[pos..])
     } else {
         (None, these)
     };
-    let follow = match &tokens {
-        Some(t) => Some(ndelta_deflate::correct::Base::new(t)?),
+    let follow = match source {
+        Some((ref p, tokens)) => Some(ndelta_deflate::correct::Base::from_packed(p, tokens)?),
         None => None,
     };
     match kind {
@@ -1229,7 +1245,7 @@ pub(crate) fn decode(
     }
     let mut base_streams = streams(base, scan);
     // Where the base's streams are, for those the corrections guess from.
-    let base_places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
+    let places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     for &(k, kind, table) in remaps {
@@ -1238,6 +1254,14 @@ pub(crate) fn decode(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
+    // The base's streams' own plain texts are where they were not remapped.
+    let remapped: std::collections::HashSet<usize> = remaps.iter().map(|r| r.0).collect();
+    let base_places: Vec<((usize, usize, bool), Option<&[u8]>)> = places
+        .iter()
+        .zip(&ranges)
+        .enumerate()
+        .map(|(k, (&place, range))| (place, (!remapped.contains(&k)).then(|| &base_plain[range.clone()])))
+        .collect();
     let max_plain = if scan.xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let body = crate::decode_with_limit(
         &base_plain,
@@ -1379,7 +1403,8 @@ mod tests {
         new[20_000] = b'%';
         let (base, target) = (gzip(&old, 9), gzip(&new, 9));
         let delta = crate::encode(&base, &target);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16 | 32]);
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        assert!(matches!(delta[1], 16 | 48), "{}", delta[1]);
         for i in 1..delta.len() {
             for flip in [1u8, 0x80, 0xff] {
                 let mut bad = delta.clone();

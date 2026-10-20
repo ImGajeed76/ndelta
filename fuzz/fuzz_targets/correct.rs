@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use ndelta_deflate::correct::{Base, corrections, corrections_reusing, rebuild, rebuild_reusing};
-use ndelta_deflate::inflate::{inflate, inflate_tokens};
+use ndelta_deflate::inflate::{inflate, inflate_packed, inflate_tokens};
 use ndelta_deflate::zlib::{Settings, deflate};
 
 // Any bytes that inflate are a stream the corrections must rebuild bit for bit, also those
@@ -44,5 +44,9 @@ fuzz_target!(|data: &[u8]| {
         let c = corrections_reusing(&tokens, raw, Some(&base)).expect("every stream has corrections");
         assert_eq!(rebuild_reusing(&s.plain, &c, Some(&base)).as_deref(), Ok(raw));
         damage(&c, Some(&base));
+        // As the decoder makes the base: from its packed tokens and plain text.
+        let raw_base = if std::ptr::eq(b, &tokens) { raw.to_vec() } else { deflate(&changed, Settings::default()) };
+        let packed = Base::from_packed(&b.plain, inflate_packed(&raw_base, 1 << 20).expect("inflates")).expect("same text");
+        assert_eq!(rebuild_reusing(&s.plain, &c, Some(&packed)).as_deref(), Ok(raw));
     }
 });

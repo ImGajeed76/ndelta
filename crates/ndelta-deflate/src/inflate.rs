@@ -109,7 +109,7 @@ pub struct Stream {
 /// [`Error::Truncated`] if the data ends inside the stream, [`Error::Corrupt`] if it is not
 /// deflate data, [`Error::Limit`] if the plain text would exceed `limit`.
 pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
-    Inflater::<false>::new(data, limit).run()
+    Inflater::<false, false>::new(data, limit).run().map(|r| r.0)
 }
 
 /// As [`inflate`], recording blocks and tokens.
@@ -117,8 +117,32 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
 /// # Errors
 /// As [`inflate`].
 pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream, Error> {
-    Inflater::<true>::new(data, limit).run()
+    Inflater::<true, false>::new(data, limit).run().map(|r| r.0)
 }
+
+/// The tokens of the raw deflate stream at the start of `data` (of at most `limit` bytes of
+/// plain text), packed into 32 bits each without the plain text ([`pack`]); a stored block
+/// is `STORED | len`.
+///
+/// # Errors
+/// As [`inflate`].
+pub fn inflate_packed(data: &[u8], limit: usize) -> Result<Vec<u32>, Error> {
+    Inflater::<false, true>::new(data, limit).run().map(|r| r.1)
+}
+
+/// A token packed into 32 bits: a literal's byte, or `COPY | len << 16 | dist`.
+#[must_use]
+pub const fn pack(t: Token) -> u32 {
+    match t {
+        Token::Literal(b) => b as u32,
+        Token::Copy { len, dist } => COPY | (len as u32) << 16 | dist as u32,
+    }
+}
+
+/// A packed copy's flag ([`pack`]).
+pub const COPY: u32 = 1 << 31;
+/// A stored block of the low 16 bits' length among packed tokens ([`inflate_packed`]).
+pub const STORED: u32 = 1 << 30;
 
 /// Bits of the input, least significant first.
 struct Bits<'a> {
@@ -357,31 +381,45 @@ fn fixed_tables() -> &'static (Table, Table) {
     }
 }
 
-struct Inflater<'a, const RECORD: bool> {
+/// With `RECORD`, blocks and tokens are recorded; with `PACKED`, packed tokens only (no plain
+/// text).
+struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
     bits: Bits<'a>,
     out: Vec<u8>,
+    /// The plain text's length (`PACKED`).
+    len: usize,
     limit: usize,
     blocks: Vec<Block>,
     tokens: Vec<Token>,
+    packed: Vec<u32>,
 }
 
-impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
+impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
     fn new(data: &'a [u8], limit: usize) -> Self {
+        let guess = data.len().saturating_mul(3).min(limit).min(1 << 26);
         Self {
             bits: Bits::new(data),
-            out: Vec::with_capacity(data.len().saturating_mul(3).min(limit).min(1 << 26)),
+            out: Vec::with_capacity(if PACKED { 0 } else { guess }),
+            len: 0,
             limit,
             blocks: Vec::new(),
             tokens: Vec::new(),
+            packed: Vec::with_capacity(if PACKED { guess / 4 } else { 0 }),
         }
     }
 
-    fn run(mut self) -> Result<Stream, Error> {
+    /// The plain text's length so far.
+    #[inline(always)]
+    fn plain_len(&self) -> usize {
+        if PACKED { self.len } else { self.out.len() }
+    }
+
+    fn run(mut self) -> Result<(Stream, Vec<u32>), Error> {
         loop {
             self.bits.refill();
             let last = self.bits.take(1) == 1;
             let kind = self.bits.take(2);
-            let (start, first_token) = (self.out.len(), self.tokens.len());
+            let (start, first_token) = (self.plain_len(), self.tokens.len());
             let coding = match kind {
                 0 => self.stored()?,
                 1 => {
@@ -404,7 +442,7 @@ impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
                     last,
                     coding,
                     tokens: first_token..self.tokens.len(),
-                    plain: start..self.out.len(),
+                    plain: start..self.plain_len(),
                 });
             }
             if last {
@@ -415,13 +453,16 @@ impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
         let tail = (8 - used % 8) % 8;
         #[allow(clippy::cast_possible_truncation)]
         let tail_bits = if tail == 0 { 0 } else { self.bits.take(tail as u32) as u8 };
-        Ok(Stream {
-            plain: self.out,
-            consumed: used.div_ceil(8),
-            tail_bits,
-            blocks: self.blocks,
-            tokens: self.tokens,
-        })
+        Ok((
+            Stream {
+                plain: self.out,
+                consumed: used.div_ceil(8),
+                tail_bits,
+                blocks: self.blocks,
+                tokens: self.tokens,
+            },
+            self.packed,
+        ))
     }
 
     fn stored(&mut self) -> Result<Coding, Error> {
@@ -437,13 +478,19 @@ impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
             return Err(Error::Corrupt);
         }
         let len = len as usize;
-        if len > self.limit - self.out.len() {
+        if len > self.limit - self.plain_len() {
             return Err(Error::Limit);
         }
         // The bytes left in the bit buffer come first, then the data itself.
         let at = self.bits.used() / 8;
         let bytes = self.bits.data.get(at..at + len).ok_or(Error::Truncated)?;
-        self.out.extend_from_slice(bytes);
+        if PACKED {
+            #[allow(clippy::cast_possible_truncation)]
+            self.packed.push(STORED | len as u32);
+            self.len += len;
+        } else {
+            self.out.extend_from_slice(bytes);
+        }
         self.bits = Bits { data: self.bits.data, pos: at + len, buf: 0, n: 0, over: 0 };
         #[allow(clippy::cast_possible_truncation)]
         Ok(Coding::Stored { padding, len: len as u16 })
@@ -524,11 +571,16 @@ impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
             }
             let sym = lit.decode(&mut self.bits)?;
             if sym < 256 {
-                if self.out.len() == self.limit {
+                if self.plain_len() == self.limit {
                     return Err(Error::Limit);
                 }
                 #[allow(clippy::cast_possible_truncation)]
                 let byte = sym as u8;
+                if PACKED {
+                    self.packed.push(u32::from(byte));
+                    self.len += 1;
+                    continue;
+                }
                 self.out.push(byte);
                 if RECORD {
                     self.tokens.push(Token::Literal(byte));
@@ -547,11 +599,17 @@ impl<'a, const RECORD: bool> Inflater<'a, RECORD> {
             let d = dist.decode(&mut self.bits)?;
             let (&base, &extra) = DIST_BASE.get(d).zip(DIST_EXTRA.get(d)).ok_or(Error::Corrupt)?;
             let d = usize::from(base) + self.bits.bits(u32::from(extra));
-            if d > self.out.len() {
+            if d > self.plain_len() {
                 return Err(Error::Corrupt);
             }
-            if len > self.limit - self.out.len() {
+            if len > self.limit - self.plain_len() {
                 return Err(Error::Limit);
+            }
+            if PACKED {
+                #[allow(clippy::cast_possible_truncation)]
+                self.packed.push(COPY | (len as u32) << 16 | d as u32);
+                self.len += len;
+                continue;
             }
             if RECORD {
                 #[allow(clippy::cast_possible_truncation)]

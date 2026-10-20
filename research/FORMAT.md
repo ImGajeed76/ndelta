@@ -832,32 +832,34 @@ models define the bytes.
 **Corrections that guess from a base stream (bit 5).** Kind 7 is a deflate stream whose `extra`
 is a varint, the index of a stream among the base's (as the scan finds them, from 0), then
 corrections of version 2; kind 8 a PNG stream whose `extra` is that varint and then as kind 6's,
-with corrections of version 2. That base stream (a kind 8's must be a PNG's, a kind 7's not)
-is inflated again with its tokens (a PNG's from its chunks' zlib stream), and the
-corrections take guesses from it (`rebuild_reusing(plain, corrections, base)`). Version 2 is
-the version byte (2), a byte for the way of following (0 loose, 1 strict), then as version 1;
-the guesses differ as follows. Every base token at plain position `q` with `q ≥ 32` and
-`q + 16 ≤` its plain length is entered, in order (a later one replacing an earlier), into a
-table of `2^b` entries, `b = clamp(log2 of the next power of two of 2·tokens, 10, 24)`, at
-`(h · 0x165667B19E3779F9) >> (64 − b)` (64-bit wrapping), where `h = (x · 0x9E3779B97F4A7C15)
-xor rotl(y · 0xC2B2AE3D27D4EB4F, 29)`, `x` the 8 plain bytes before `q` and `y` the 8 from `q`
-(little-endian). At each token's start `pos`, if the last token was guessed from base token
-`j` (taken or not) and was that token, base token `j + 1` is looked at; otherwise the table at
-the same key of the new plain text at `pos` (if `pos ≥ 32` and 16 bytes follow), whose token
-is looked at only if the 32 plain bytes before and 16 from its start are those around `pos`;
-the stream is then the base's since `pos − 32`. A looked-at token fits if it is a literal of
-the byte at `pos`, or a copy within the text (distance at most `pos`) whose bytes match. It is
-taken as the guess, instead of the predictor's (which then guesses nothing), if it fits and
-is: loosely, a copy whose distance is at most `pos − since`, or a literal once
-`pos − since ≥ 4096`; strictly, a copy whose distance is at most `pos − since` and whose length
-is at least the nice length or `pos − since ≥ 32768`, or a literal once `pos − since ≥
-32768`. A taken guess codes as any other, with its flag (when wrong guesses are coded by flags)
-in a seventh context; the chains are filled up to `pos` before a wrong one's candidates are
-counted. Encoders write kinds 7 and 8 where that makes the corrections smaller, or where at
-least an eighth of the tokens are so guessed and the corrections grow by at most 2% (plus 8
-bytes); the base stream is the zip entry of the same name, else the base's stream of the same
-kind (PNG or not, not xz) closest in plain length. Decoders skip the predictor's search for
-the taken guesses.
+with corrections of version 2. That base stream (a kind 8's must be a PNG's, a kind 7's not) is
+inflated again with its tokens (a PNG's from its chunks' zlib stream; its stored blocks count as
+tokens that never fit), and the corrections take guesses from it (`rebuild_reusing(plain,
+corrections, base)`). Version 2 is the version byte (2), a byte for the way of following (0
+loose, 1 strict), then as version 1; the guesses differ as follows. Every base token at plain
+position `q` with `q ≥ 32` and `q + 16 ≤` its plain length is entered, in order (a later one
+replacing an earlier), into a table of `2^b` entries, `b = clamp(log2 of the next power of two
+of 2·(tokens + stored blocks), 10, 24)`, at `(h · 0x165667B19E3779F9) >> (64 − b)` (64-bit
+wrapping), where `h = (x · 0x9E3779B97F4A7C15) xor rotl(y · 0xC2B2AE3D27D4EB4F, 29)`, `x` the 8
+plain bytes before `q` and `y` the 8 from `q` (little-endian). At each token's start `pos`, if
+the last token's look at the base found token `j` fitting (taken or not) and was that token, base
+token `j + 1` is looked at; otherwise the table at the same key of the new plain text at `pos`
+(if `pos ≥ 32` and 16 bytes follow), whose token is looked at only if the 32 plain bytes before
+and 16 from its start `q` are those around `pos`; `since` is then `pos` less the number of bytes
+before `pos` that are those before `q` (counted back up to 33,026 of them, or the start of
+either text). A looked-at token fits if it is a literal of the byte at `pos`, or a copy within
+the text (distance at most `pos`) whose bytes match. It is taken as the guess, instead of the
+predictor's (which then guesses nothing), if it fits and is: loosely, a copy whose distance is
+at most `pos − since`, or a literal once `pos − since ≥ 4096`; strictly, a copy whose distance
+is at most `pos − since` and whose length is at least the nice length or `pos − since ≥ 32768`,
+or a literal once `pos − since ≥ 32768`. A taken guess codes as any other, with its flag (when
+wrong guesses are coded by flags) in a seventh context; the chains are filled up to `pos` before
+a wrong one's candidates are counted. Encoders write kinds 7 and 8 where that makes the
+corrections smaller, or where at least an eighth of the tokens are so guessed and the
+corrections grow by at most 2% (plus 8 bytes), trying strict following and (for plain texts up
+to 8 MiB) loose following; the base stream is the zip entry of the same name, else the base's
+stream of the same kind (PNG or not, not xz) closest in plain length. Decoders skip the
+predictor's search for the taken guesses.
 
 ## Level 0: raw operations (`0x36`)
 
