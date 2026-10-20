@@ -803,7 +803,9 @@ miniz's hash, bit 5 wrong guesses coded by flags rather than runs, bit 6 three-b
 matches dropped from 8192 back rather than 4096, bit 7 the chain counted as miniz counts
 probes (the chain length is then miniz's probe number `n`: `1 + (n + 2) / 3` probes, of
 `n / 4` from the good length on, each a candidate whose two bytes at the end of the best match
-agree, or three chain steps); hash bits 8–16; window bits 9–16), then a binary adaptive range
+agree, or three chain steps); hash bits 8–16, bit 7 of their byte set for miniz's fastest
+level (below); window bits 9–16, bit 7 of their byte set where the dynamic headers are guessed
+as miniz builds them), then a binary adaptive range
 coder's bytes (LZMA's
 coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
 left out).
@@ -823,11 +825,23 @@ wrong one (or a flag per token in the context of why the guess is what it is), t
 one: whether it is a literal, else its length (or the guessed one), its
 distance (the guessed one, or its place among the chain's candidates with a match of that
 length and then those of a second chain of every position by its three bytes, or the distance
-itself in 15 bits). A dynamic header is zlib's for the block's symbol frequencies, or its own
-code lengths (each in the context of zlib's), code-length symbols (unless zlib's run coding of
-those lengths) and code-length code (unless zlib's for those symbols). After the last block, the
+itself in 15 bits). A dynamic header is zlib's (or miniz's: `tdefl_start_dynamic_block`, its code lengths from 16-bit
+symbol counts by `tdefl_optimize_huffman_table`, both codes' lengths run-coded together) for
+the block's symbol frequencies, or its own
+code lengths (each in the context of the guessed one), code-length symbols (unless the guessed
+run coding of those lengths) and code-length code (unless the guessed one for those symbols). After the last block, the
 bits that fill its last byte. `ndelta_deflate::correct` is the reference: its predictor and
 models define the bytes.
+
+miniz's fastest level (hash byte bit 7; not with lazy matching or probes): strings are entered
+as without lazy matching (the lazy length below 3: at each token's start only), and the guess
+is one probe of the table: the distance `(pos − p) mod 65536` from the position `p` the
+table holds for the hash (0 where it holds none), if it is not 0 and at most `pos` and
+`32768 − (r − pos)`, a match of the bytes there (at most `min(258, r − pos)` of them) if
+that is at least 4 long, or 3 from less than 8192 back, else a literal; the table holds the
+last position entered with each hash however far back. `r` is how far miniz has read: at each
+token's start where `r < pos + 4`, `r` becomes `min(pos + 4096, plain length)` (from 0 at the
+start); no match where `pos + 4 > r`.
 
 **Corrections that guess from a base stream (bit 5).** Kind 7 is a deflate stream whose `extra`
 is a varint, the index of a stream among the base's (as the scan finds them, from 0), then

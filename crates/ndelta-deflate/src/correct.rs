@@ -84,6 +84,13 @@ struct Params {
     /// The chain length counts probes as miniz does: a candidate whose two bytes at the end
     /// of the best match agree, or three that do not.
     probes: bool,
+    /// miniz's fastest level: one probe of the hash table (entries of 16-bit positions, 0
+    /// where none), a match of three bytes or more there unless it is three from 8 KiB back,
+    /// none where fewer than four bytes are left. Its strings are entered at each token's
+    /// start only (`lazy` below 3).
+    mfast: bool,
+    /// The dynamic blocks' codes built as miniz builds them (not as zlib does).
+    miniz_trees: bool,
 }
 
 /// The longest chain the predictor walks (twice zlib's level 9): it bounds the rebuild's work.
@@ -108,6 +115,8 @@ impl Params {
             miniz: false,
             far_8k: false,
             probes: false,
+            mfast: false,
+            miniz_trees: false,
         }
     }
 
@@ -139,8 +148,8 @@ impl Params {
                 | u8::from(flags) << 5
                 | u8::from(self.far_8k) << 6
                 | u8::from(self.probes) << 7,
-            self.hash_bits,
-            self.window_bits,
+            self.hash_bits | u8::from(self.mfast) << 7,
+            self.window_bits | u8::from(self.miniz_trees) << 7,
         ]);
     }
 
@@ -159,7 +168,8 @@ impl Params {
         } else {
             (None, 1)
         };
-        let &[flags, hash_bits, window_bits] = data.get(at..)?.first_chunk::<3>()?;
+        let &[flags, hash_byte, window_byte] = data.get(at..)?.first_chunk::<3>()?;
+        let (hash_bits, window_bits) = (hash_byte & 0x7f, window_byte & 0x7f);
         let mut p = Self {
             good: 0,
             lazy: 0,
@@ -174,6 +184,8 @@ impl Params {
             miniz: flags & 16 != 0,
             far_8k: flags & 64 != 0,
             probes: flags & 128 != 0,
+            mfast: hash_byte & 0x80 != 0,
+            miniz_trees: window_byte & 0x80 != 0,
         };
         match lengths {
             Some([good, lazy, nice, chain]) => (p.good, p.lazy, p.nice, p.chain) = (good, lazy, nice, chain),
@@ -187,6 +199,7 @@ impl Params {
             None => return None,
         }
         let ok = !(p.four && p.miniz)
+            && !(p.mfast && (p.slow || p.probes))
             && (8..=16).contains(&hash_bits)
             && (9..=16).contains(&window_bits)
             && usize::from(p.nice) <= MAX_MATCH
@@ -228,6 +241,9 @@ struct Predictor<'a> {
     /// The search at the next position made for lazy matching: position, length it had to
     /// beat, result.
     carry: Option<Carry>,
+    /// The end of the text miniz's fastest level has read ahead (`Params::mfast`): 4096
+    /// bytes from where fewer than four were left.
+    read_end: usize,
     /// Why the last guess is what it is (`WHY` contexts): no match, a match a filter
     /// dropped, a better one next (lazy), or a match of some length.
     why: usize,
@@ -258,6 +274,7 @@ impl<'a> Predictor<'a> {
             max_dist: if p.window_bits > 15 { WINDOW } else { (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1) },
             p,
             carry: None,
+            read_end: 0,
             why: 0,
         }
     }
@@ -283,8 +300,11 @@ impl<'a> Predictor<'a> {
 
     fn insert_upto(&mut self, end: usize) {
         // Strings farther back than any search reaches (from `end - 1` on) are left out: the
-        // chains are the same within reach.
-        self.inserted = self.inserted.max(end.saturating_sub(WINDOW + 1));
+        // chains are the same within reach. (miniz's fastest level reaches all: its table's
+        // positions wrap.)
+        if !self.p.mfast {
+            self.inserted = self.inserted.max(end.saturating_sub(WINDOW + 1));
+        }
         while self.inserted < end {
             let at = self.inserted;
             if at + self.min() <= self.plain.len() {
@@ -313,6 +333,9 @@ impl<'a> Predictor<'a> {
         }
         if self.p.probes {
             return self.search_probes(pos, prev_len);
+        }
+        if self.p.mfast {
+            return self.search_mfast(pos);
         }
         let prev_len = prev_len.max(self.min() - 1);
         let mut chain = if prev_len >= self.good { self.chain >> 2 } else { self.chain };
@@ -358,6 +381,31 @@ impl<'a> Predictor<'a> {
             }
         }
         (best_dist > 0).then_some((best, best_dist))
+    }
+
+    /// At a token's start: miniz's fastest level reads 4096 bytes ahead where fewer than four
+    /// are left.
+    fn read_ahead(&mut self, pos: usize) {
+        if self.p.mfast && self.read_end < pos + 4 {
+            self.read_end = (pos + 4096).min(self.plain.len());
+        }
+    }
+
+    /// miniz's fastest level's one probe ([`Params::mfast`]): the distance from the 16-bit
+    /// position its table holds (wrapped), within the text so far and the window less what
+    /// it has read ahead, the match within what it has read ahead.
+    fn search_mfast(&self, pos: usize) -> Option<(usize, usize)> {
+        if pos + 4 > self.read_end {
+            return None;
+        }
+        let entry = (self.head[self.hash(pos)] as usize).saturating_sub(1);
+        let dist = pos.wrapping_sub(entry) & 0xffff;
+        // Its dictionary holds the window less what it has read ahead.
+        if dist == 0 || dist > pos.min(WINDOW - (self.read_end - pos)) {
+            return None;
+        }
+        let len = self.length_at(pos, dist).min(self.read_end - pos);
+        (len > MIN_MATCH || (len == MIN_MATCH && dist < 2 * TOO_FAR)).then_some((len, dist))
     }
 
     /// miniz's `find_match`: the probes of its probe number `chain` (fewer from the good length
@@ -420,6 +468,7 @@ impl<'a> Predictor<'a> {
 
     /// The guess at `pos`: a match (length, distance) or a literal.
     fn predict(&mut self, pos: usize) -> Option<(usize, usize)> {
+        self.read_ahead(pos);
         let n = self.plain.len();
         self.why = 0;
         if pos + self.min() > n {
@@ -453,6 +502,7 @@ impl<'a> Predictor<'a> {
 
     /// After the token at `pos` of `len` bytes.
     fn advance(&mut self, pos: usize, len: usize) {
+        self.read_ahead(pos);
         if !self.slow && len > self.lazy {
             // zlib's fast levels insert no strings inside long matches.
             self.insert_upto(pos + 1);
@@ -867,7 +917,7 @@ const fn as_guess(t: Token) -> Option<(usize, usize)> {
 /// The make-up of the corrections of `stream` (research).
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
-    let best = choose(stream)[0];
+    let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream)[0] };
     let mut st = Stats { settings: alloc::format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, &mut st);
     st
@@ -1012,7 +1062,7 @@ fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>
     let mut best: Option<(bool, Vec<u8>)> = None;
     for flags in [false, true] {
         let mut stats = st.clone();
-        let out = code(stream, &wrongs, &why, flags, &mut stats);
+        let out = code(stream, &wrongs, &why, flags, p.miniz_trees, &mut stats);
         if best.as_ref().is_none_or(|b| out.len() < b.1.len()) {
             best = Some((flags, out));
             *st = stats;
@@ -1022,11 +1072,11 @@ fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>
 }
 
 /// [`encode_inner`]'s coding one way.
-fn code(stream: &Stream, wrongs: &[Wrong], why: &[u8], flags: bool, st: &mut Stats) -> Vec<u8> {
+fn code(stream: &Stream, wrongs: &[Wrong], why: &[u8], flags: bool, miniz_trees: bool, st: &mut Stats) -> Vec<u8> {
     let mut e = Encoder::new();
     let mut prev_ok = 1usize;
     let mut m = Model::new();
-    let mut blocks = Blocks::new(2, false, false);
+    let mut trees = Trees::new(miniz_trees);
     let (mut prev_kind, mut prev_count, mut prev_stored) = (3usize, 0usize, 0usize);
     let mut next_wrong = wrongs.iter().peekable();
     let mut left: Option<usize> = None;
@@ -1095,7 +1145,7 @@ fn code(stream: &Stream, wrongs: &[Wrong], why: &[u8], flags: bool, st: &mut Sta
         }
         if let Coding::Dynamic(h) = &b.coding {
             let c = e.cost;
-            let (same, same_codes) = encode_header(&mut e, &mut m, &mut blocks, h, tokens);
+            let (same, same_codes) = encode_header(&mut e, &mut m, &mut trees, h, tokens);
             st.cost[3] += e.cost - c;
             st.other_headers += usize::from(!same);
             st.other_lengths += usize::from(!same_codes);
@@ -1135,13 +1185,215 @@ fn encode_wrong(e: &mut Encoder, m: &mut Model, w: &Wrong) {
     }
 }
 
-fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header, tokens: &[Token]) -> (bool, bool) {
+/// How the encoder builds a dynamic block's codes, which the corrections guess: as zlib
+/// does, or as miniz does (`tdefl_start_dynamic_block`).
+struct Trees {
+    blocks: Blocks,
+    miniz: bool,
+}
+
+impl Trees {
+    fn new(miniz: bool) -> Self {
+        Self { blocks: Blocks::new(2, false, false), miniz }
+    }
+
+    /// The code lengths for symbol frequencies (the end of block counted): literal/length
+    /// and distance codes, as many as the header names.
+    fn lengths(&mut self, lit: &[u32], dist: &[u32]) -> (Vec<u8>, Vec<u8>) {
+        if !self.miniz {
+            return self.blocks.zlib_lengths(lit, dist);
+        }
+        let (mut l, mut d) = (miniz_lengths(lit, 15), miniz_lengths(dist, 15));
+        let lit_codes = (258..=286).rev().find(|&n| l[n - 1] != 0).unwrap_or(257);
+        let dist_codes = (2..=30).rev().find(|&n| d[n - 1] != 0).unwrap_or(1);
+        l.truncate(lit_codes);
+        d.truncate(dist_codes);
+        (l, d)
+    }
+
+    /// The code-length symbols (with their repeat bits) for the lengths.
+    fn runs(&self, lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
+        if self.miniz { miniz_runs(lit, dist) } else { Blocks::zlib_runs(lit, dist) }
+    }
+
+    /// The code-length code's lengths for code-length symbols, and how many it sends.
+    fn cl_lengths(&mut self, syms: &[(u8, u8)]) -> ([u8; 19], usize) {
+        if !self.miniz {
+            return self.blocks.zlib_cl_lengths(syms);
+        }
+        let mut freq = [0u32; 19];
+        for &(sym, _) in syms {
+            freq[usize::from(sym)] += 1;
+        }
+        let lengths = miniz_lengths(&freq, 7);
+        let mut out = [0u8; 19];
+        out.copy_from_slice(&lengths[..19]);
+        let last = (0..19).rev().find(|&k| out[CL_ORDER[k]] != 0).map_or(0, |k| k + 1);
+        (out, last.max(4))
+    }
+}
+
+/// miniz's code lengths, at most `limit` long, for the frequencies `freq` (kept in 16 bits,
+/// as miniz keeps them): its sort by frequency (stable), its minimum-redundancy lengths
+/// (Moffat and Katajainen's in-place method), its limiting of the lengths.
+fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
+    #[allow(clippy::cast_possible_truncation)]
+    let mut syms: Vec<(u16, usize)> = freq.iter().enumerate().map(|(i, &f)| (f as u16, i)).filter(|s| s.0 != 0).collect();
+    syms.sort_by_key(|s| s.0);
+    let n = syms.len();
+    let mut out = vec![0u8; freq.len()];
+    if n == 0 {
+        return out;
+    }
+    // Moffat and Katajainen's in-place minimum-redundancy code lengths (keys wrap at 16 bits).
+    let a = &mut syms;
+    if n == 1 {
+        a[0].0 = 1;
+    } else {
+        a[0].0 = a[0].0.wrapping_add(a[1].0);
+        let (mut root, mut leaf) = (0usize, 2usize);
+        for next in 1..n - 1 {
+            #[allow(clippy::cast_possible_truncation)]
+            if leaf >= n || a[root].0 < a[leaf].0 {
+                a[next].0 = a[root].0;
+                a[root].0 = next as u16;
+                root += 1;
+            } else {
+                a[next].0 = a[leaf].0;
+                leaf += 1;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            if leaf >= n || (root < next && a[root].0 < a[leaf].0) {
+                a[next].0 = a[next].0.wrapping_add(a[root].0);
+                a[root].0 = next as u16;
+                root += 1;
+            } else {
+                a[next].0 = a[next].0.wrapping_add(a[leaf].0);
+                leaf += 1;
+            }
+        }
+        a[n - 2].0 = 0;
+        for next in (0..n.saturating_sub(2)).rev() {
+            a[next].0 = a[usize::from(a[next].0)].0 + 1;
+        }
+        // (`root` and `next` one past the entries miniz's indices name.)
+        let (mut avbl, mut used, mut depth) = (1usize, 0usize, 0u16);
+        let (mut root, mut next) = (n - 1, n);
+        while avbl > 0 {
+            while root > 0 && a[root - 1].0 == depth {
+                used += 1;
+                root -= 1;
+            }
+            while avbl > used {
+                next -= 1;
+                a[next].0 = depth;
+                avbl -= 1;
+            }
+            avbl = 2 * used;
+            depth += 1;
+            used = 0;
+        }
+    }
+    // Lengths limited as miniz limits them (`tdefl_huffman_enforce_max_code_size`).
+    let mut count = [0usize; 33];
+    for s in a.iter() {
+        count[usize::from(s.0).min(32)] += 1;
+    }
+    if n > 1 {
+        for i in limit + 1..=32 {
+            count[limit] += count[i];
+            count[i] = 0;
+        }
+        let mut total: u64 = (1..=limit).map(|i| (count[i] as u64) << (limit - i)).sum();
+        while total != 1 << limit {
+            count[limit] -= 1;
+            for i in (1..limit).rev() {
+                if count[i] != 0 {
+                    count[i] -= 1;
+                    count[i + 1] += 2;
+                    break;
+                }
+            }
+            total -= 1;
+        }
+    }
+    // The shortest lengths to the most frequent symbols.
+    let mut j = n;
+    for (len, &c) in count.iter().enumerate().take(limit + 1).skip(1) {
+        for _ in 0..c {
+            j -= 1;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                out[a[j].1] = len as u8;
+            }
+        }
+    }
+    out
+}
+
+/// miniz's code-length symbols for the lengths of both codes (packed together, runs of a
+/// length after it is sent once, of up to 6; runs of zeros of up to 138).
+fn miniz_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
+    let mut out = Vec::new();
+    let (mut zeros, mut repeats, mut prev) = (0u8, 0u8, 0xffu8);
+    let flush_repeats = |out: &mut Vec<(u8, u8)>, repeats: &mut u8, prev: u8| {
+        if *repeats != 0 {
+            if *repeats < 3 {
+                out.extend(std::iter::repeat_n((prev, 0), usize::from(*repeats)));
+            } else {
+                out.push((16, *repeats - 3));
+            }
+            *repeats = 0;
+        }
+    };
+    let flush_zeros = |out: &mut Vec<(u8, u8)>, zeros: &mut u8| {
+        if *zeros != 0 {
+            if *zeros < 3 {
+                out.extend(std::iter::repeat_n((0, 0), usize::from(*zeros)));
+            } else if *zeros <= 10 {
+                out.push((17, *zeros - 3));
+            } else {
+                out.push((18, *zeros - 11));
+            }
+            *zeros = 0;
+        }
+    };
+    for &size in lit.iter().chain(dist) {
+        if size == 0 {
+            flush_repeats(&mut out, &mut repeats, prev);
+            zeros += 1;
+            if zeros == 138 {
+                flush_zeros(&mut out, &mut zeros);
+            }
+        } else {
+            flush_zeros(&mut out, &mut zeros);
+            if size == prev {
+                repeats += 1;
+                if repeats == 6 {
+                    flush_repeats(&mut out, &mut repeats, prev);
+                }
+            } else {
+                flush_repeats(&mut out, &mut repeats, prev);
+                out.push((size, 0));
+            }
+        }
+        prev = size;
+    }
+    if repeats != 0 {
+        flush_repeats(&mut out, &mut repeats, prev);
+    } else {
+        flush_zeros(&mut out, &mut zeros);
+    }
+    out
+}
+
+fn encode_header(e: &mut Encoder, m: &mut Model, trees: &mut Trees, h: &Header, tokens: &[Token]) -> (bool, bool) {
     let (lf, df) = frequencies(tokens);
-    let (pl, pd) = blocks.zlib_lengths(&lf, &df);
+    let (pl, pd) = trees.lengths(&lf, &df);
     let lit = usize::from(h.lit_codes);
     let (al, ad) = h.lengths.split_at(lit);
-    let runs = Blocks::zlib_runs(al, ad);
-    let (cl, cl_codes) = blocks.zlib_cl_lengths(&h.cl_symbols);
+    let runs = trees.runs(al, ad);
+    let (cl, cl_codes) = trees.cl_lengths(&h.cl_symbols);
     let same = al == pl.as_slice()
         && ad == pd.as_slice()
         && h.cl_symbols == runs
@@ -1247,6 +1499,9 @@ fn choose(stream: &Stream) -> Vec<Params> {
     for level in [1u8, 2, 3, 4, 6, 9] {
         rank(Params { miniz: true, ..Params::level(level, 12, true, false, false, window_bits) }, &mut ranked);
     }
+    // miniz's fastest level: one probe of a table of 4096 three-byte hashes.
+    let p = Params::level(1, 12, true, false, false, 16);
+    rank(Params { good: 258, lazy: 2, nice: 258, chain: 1, miniz: true, mfast: true, ..p }, &mut ranked);
     // Greedy encoders that take the first match of the chain or the next few (as one-probe
     // hash tables do), every string inserted.
     for four in [false, true] {
@@ -1394,7 +1649,8 @@ pub fn reuses(corrections: &[u8]) -> bool {
 #[must_use]
 pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>) -> Option<Vec<u8>> {
     let dbg = std::env::var_os("NDCHOOSE").is_some();
-    let finalists = choose(stream);
+    let miniz_trees = miniz_trees(stream);
+    let finalists: Vec<Params> = choose(stream).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
     // A short stream's finalists are all coded (the best `FULL_TRIES` so far in wrong
     // guesses going on to the end); a longer one's best few, each stopped at a quarter more
     // wrong guesses than the best's.
@@ -1449,6 +1705,23 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
         }
     }
     (rebuild(&stream.plain, &out).ok()? == raw).then_some(out)
+}
+
+/// Whether more of the stream's dynamic blocks have the codes miniz builds than zlib's.
+fn miniz_trees(stream: &Stream) -> bool {
+    let (mut zlib, mut miniz) = (Trees::new(false), Trees::new(true));
+    let mut score = 0i64;
+    for b in &stream.blocks {
+        if let Coding::Dynamic(h) = &b.coding {
+            let (lf, df) = frequencies(&stream.tokens[b.tokens.clone()]);
+            let same = |t: &mut Trees| {
+                let (l, d) = t.lengths(&lf, &df);
+                l.len() == usize::from(h.lit_codes) && l.iter().chain(&d).eq(h.lengths.iter())
+            };
+            score += i64::from(same(&mut miniz)) - i64::from(same(&mut zlib));
+        }
+    }
+    score > 0
 }
 
 /// Whether `base` has the bytes around the starts of at least `1 / FOLLOWED_SHARE` of the
@@ -1573,7 +1846,7 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
     let mut m = Model::new();
     let mut follower = Follower::new(if version == Some(VERSION_BASE) { base } else { None }, way);
     let mut pr = Predictor::new(plain, p);
-    let mut blocks = Blocks::new(2, false, false);
+    let mut trees = Trees::new(p.miniz_trees);
     let mut w = BitWriter::default();
     let (mut prev_kind, mut prev_count, mut prev_stored) = (3usize, 0usize, 0usize);
     let mut left: Option<usize> = None;
@@ -1684,7 +1957,7 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
             if kind == 1 {
                 put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN)?;
             } else {
-                let h = decode_header(&mut d, &mut m, &mut blocks, &tokens)?;
+                let h = decode_header(&mut d, &mut m, &mut trees, &tokens)?;
                 write_header(&mut w, &h)?;
                 let lit = usize::from(h.lit_codes);
                 let (ll, dl) = h.lengths.split_at(lit);
@@ -1712,12 +1985,12 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
     Ok(w.out)
 }
 
-fn decode_header(d: &mut Decoder<'_>, m: &mut Model, blocks: &mut Blocks, tokens: &[Token]) -> Result<Header, Error> {
+fn decode_header(d: &mut Decoder<'_>, m: &mut Model, trees: &mut Trees, tokens: &[Token]) -> Result<Header, Error> {
     let (lf, df) = frequencies(tokens);
-    let (pl, pd) = blocks.zlib_lengths(&lf, &df);
+    let (pl, pd) = trees.lengths(&lf, &df);
     if d.bit(&mut m.same_header) {
-        let runs = Blocks::zlib_runs(&pl, &pd);
-        let (cl, cl_codes) = blocks.zlib_cl_lengths(&runs);
+        let runs = trees.runs(&pl, &pd);
+        let (cl, cl_codes) = trees.cl_lengths(&runs);
         #[allow(clippy::cast_possible_truncation)]
         return Ok(Header {
             lit_codes: pl.len() as u16,
@@ -1745,7 +2018,7 @@ fn decode_header(d: &mut Decoder<'_>, m: &mut Model, blocks: &mut Blocks, tokens
         (al, ad)
     };
     let runs = if d.bit(&mut m.same_runs) {
-        Blocks::zlib_runs(&al, &ad)
+        trees.runs(&al, &ad)
     } else {
         let total = al.len() + ad.len();
         let mut runs = Vec::new();
@@ -1779,7 +2052,7 @@ fn decode_header(d: &mut Decoder<'_>, m: &mut Model, blocks: &mut Blocks, tokens
         runs
     };
     let (cl, cl_codes) = if d.bit(&mut m.same_cl) {
-        blocks.zlib_cl_lengths(&runs)
+        trees.cl_lengths(&runs)
     } else {
         let n = d.direct(4) as usize + 4;
         let mut cl = [0u8; 19];
@@ -1841,6 +2114,35 @@ mod tests {
             assert_eq!(rebuild(&text, &c), Ok(raw.clone()));
             assert!(c.len() < 64, "level {level}: {} bytes", c.len());
         }
+    }
+
+    #[test]
+    fn miniz_code_lengths_are_complete_codes() {
+        let mut seed = 7u32;
+        for round in 0..200 {
+            let n = [2usize, 3, 19, 30, 286][round % 5];
+            let freq: Vec<u32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    if seed >> 28 < 4 { 0 } else { (seed >> 8) % [3, 50, 5000, 60000][round % 4] + 1 }
+                })
+                .collect();
+            for limit in [7usize, 15] {
+                if n > 1 << limit {
+                    continue;
+                }
+                let lengths = miniz_lengths(&freq, limit);
+                let used = lengths.iter().filter(|&&l| l != 0).count();
+                assert_eq!(used, freq.iter().filter(|&&f| f as u16 != 0).count());
+                assert!(lengths.iter().all(|&l| usize::from(l) <= limit));
+                if used > 1 {
+                    let kraft: u64 = lengths.iter().filter(|&&l| l != 0).map(|&l| 1u64 << (limit - usize::from(l))).sum();
+                    assert_eq!(kraft, 1 << limit, "{freq:?}");
+                }
+            }
+        }
+        // Runs: a length sent once, then repeated (up to 6 at a time), zeros in runs.
+        assert_eq!(miniz_runs(&[8, 8, 8, 8, 8, 0, 0, 0, 0], &[5]), vec![(8, 0), (16, 1), (17, 1), (5, 0)]);
     }
 
     #[test]

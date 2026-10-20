@@ -959,12 +959,11 @@ fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<Vec<u
 /// where given (as the expanded base holds it), else inflated again.
 fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain: Option<&'p [u8]>) -> Option<(std::borrow::Cow<'p, [u8]>, Vec<u32>)> {
     let tokens = base_tokens(data, start, len, png)?;
-    let plain = match plain {
-        Some(p) => p.into(),
-        None => {
-            let raw = raw_deflate(data, start, len, png)?;
-            ndelta_deflate::inflate::inflate(&raw, MAX_STREAM_PLAIN).ok()?.plain.into()
-        }
+    let plain = if let Some(p) = plain {
+        p.into()
+    } else {
+        let raw = raw_deflate(data, start, len, png)?;
+        ndelta_deflate::inflate::inflate(&raw, MAX_STREAM_PLAIN).ok()?.plain.into()
     };
     Some((plain, tokens))
 }
@@ -1082,11 +1081,26 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     idat_frame(&zlib, &sizes)
 }
 
+/// Where one of the base's streams is (start, length, whether a PNG's), and its plain text
+/// in the expanded base if that is the stream's own (not remapped).
+type Place<'a> = ((usize, usize, bool), Option<&'a [u8]>);
+
+/// The [`Place`]s of the base's streams at `places`, their plain texts at `ranges` of
+/// `base_plain`, the streams `remaps` names remapped.
+fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[std::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
+    let remapped: std::collections::HashSet<usize> = remaps.iter().map(|r| r.0).collect();
+    places
+        .iter()
+        .zip(ranges)
+        .enumerate()
+        .map(|(k, (&place, range))| (place, (!remapped.contains(&k)).then(|| &base_plain[range.clone()])))
+        .collect()
+}
+
 /// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
-/// `new_len` bytes), with the base and where its streams are for those that guess from one.
-/// `places` has where each of the base's streams is, and its plain text in the expanded base
-/// if that is the stream's own (not remapped).
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[((usize, usize, bool), Option<&[u8]>)])) -> Option<Vec<u8>> {
+/// `new_len` bytes), with the base and where its streams are for those that guess from one
+/// (`places` has a [`Place`] for each).
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
     // The base's stream the corrections guess from: its packed tokens inflated again.
     let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng) {
         let mut pos = 0;
@@ -1254,14 +1268,7 @@ pub(crate) fn decode(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    // The base's streams' own plain texts are where they were not remapped.
-    let remapped: std::collections::HashSet<usize> = remaps.iter().map(|r| r.0).collect();
-    let base_places: Vec<((usize, usize, bool), Option<&[u8]>)> = places
-        .iter()
-        .zip(&ranges)
-        .enumerate()
-        .map(|(k, (&place, range))| (place, (!remapped.contains(&k)).then(|| &base_plain[range.clone()])))
-        .collect();
+    let base_places = own_places(&places, &ranges, &base_plain, remaps);
     let max_plain = if scan.xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let body = crate::decode_with_limit(
         &base_plain,
