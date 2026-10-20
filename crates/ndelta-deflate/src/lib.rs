@@ -21,10 +21,27 @@
 #![no_std]
 
 extern crate alloc;
-// Research output (`NDCHOOSE` and the like) is printed with `std`'s macros.
 #[cfg(any(feature = "std", test))]
-#[macro_use]
 extern crate std;
+
+/// Prints research output (`NDCHOOSE`) to standard error; nothing without `std`.
+macro_rules! research_print {
+    ($($arg:tt)*) => {
+        #[cfg(feature = "std")]
+        std::eprintln!($($arg)*);
+    };
+}
+
+/// Whether the research switch `name` is set in the environment (never without `std`).
+pub(crate) fn research_switch(name: &str) -> bool {
+    #[cfg(feature = "std")]
+    return std::env::var_os(name).is_some();
+    #[cfg(not(feature = "std"))]
+    return {
+        let _ = name;
+        false
+    };
+}
 
 pub mod correct;
 pub mod inflate;

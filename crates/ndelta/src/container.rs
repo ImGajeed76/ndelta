@@ -913,7 +913,7 @@ pub(crate) fn encode(
 /// compressed (looked at early, from an estimate, and again).
 fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], options: Options, threads: usize) -> Option<(Kind, Vec<u8>)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
-    let sizes = std::cell::OnceCell::new();
+    let sizes = core::cell::OnceCell::new();
     let pays = |corrections: usize| {
         corrections * DOUBTFUL_SHARE <= raw.len() || {
             let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
@@ -943,7 +943,7 @@ fn counterpart(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> 
 }
 
 /// The raw deflate data of stream `s` of `data` (of a PNG's, inside its zlib stream).
-fn raw_deflate(data: &[u8], start: usize, len: usize, png: bool) -> Option<std::borrow::Cow<'_, [u8]>> {
+fn raw_deflate(data: &[u8], start: usize, len: usize, png: bool) -> Option<alloc::borrow::Cow<'_, [u8]>> {
     let bytes = data.get(start..start + len)?;
     if !png {
         return Some(bytes.into());
@@ -961,7 +961,7 @@ fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<Vec<u
 
 /// A base stream's plain text and packed tokens to guess from: its plain text from `plain`
 /// where given (as the expanded base holds it), else inflated again.
-fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain: Option<&'p [u8]>) -> Option<(std::borrow::Cow<'p, [u8]>, Vec<u32>)> {
+fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain: Option<&'p [u8]>) -> Option<(alloc::borrow::Cow<'p, [u8]>, Vec<u32>)> {
     let tokens = base_tokens(data, start, len, png)?;
     let plain = if let Some(p) = plain {
         p.into()
@@ -1092,8 +1092,8 @@ type Place<'a> = ((usize, usize, bool), Option<&'a [u8]>);
 
 /// The [`Place`]s of the base's streams at `places`, their plain texts at `ranges` of
 /// `base_plain`, the streams `remaps` names remapped.
-fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[std::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
-    let remapped: std::collections::HashSet<usize> = remaps.iter().map(|r| r.0).collect();
+fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
+    let remapped: alloc::collections::BTreeSet<usize> = remaps.iter().map(|r| r.0).collect();
     places
         .iter()
         .zip(ranges)

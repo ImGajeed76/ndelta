@@ -1344,7 +1344,7 @@ fn miniz_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
     let flush_repeats = |out: &mut Vec<(u8, u8)>, repeats: &mut u8, prev: u8| {
         if *repeats != 0 {
             if *repeats < 3 {
-                out.extend(std::iter::repeat_n((prev, 0), usize::from(*repeats)));
+                out.extend(core::iter::repeat_n((prev, 0), usize::from(*repeats)));
             } else {
                 out.push((16, *repeats - 3));
             }
@@ -1354,7 +1354,7 @@ fn miniz_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
     let flush_zeros = |out: &mut Vec<(u8, u8)>, zeros: &mut u8| {
         if *zeros != 0 {
             if *zeros < 3 {
-                out.extend(std::iter::repeat_n((0, 0), usize::from(*zeros)));
+                out.extend(core::iter::repeat_n((0, 0), usize::from(*zeros)));
             } else if *zeros <= 10 {
                 out.push((17, *zeros - 3));
             } else {
@@ -1495,9 +1495,8 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             return;
         }
         let w = wrong(p, &short, kth_best(ranked, RANKED));
-        #[cfg(feature = "std")]
-        if std::env::var_os("NDCHOOSE").is_some() {
-            std::eprintln!("{p:?}: {w}");
+        if crate::research_switch("NDCHOOSE") {
+            research_print!("{p:?}: {w}");
         }
         ranked.push((w, p));
     };
@@ -1603,9 +1602,10 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
         }
     }
     finalists.sort_by_key(|f| f.0);
-    if std::env::var_os("NDCHOOSE").is_some() {
+    #[cfg(feature = "std")]
+    if crate::research_switch("NDCHOOSE") {
         for f in &finalists {
-            eprintln!("final {:?}: {}", f.1, f.0);
+            research_print!("final {:?}: {}", f.1, f.0);
         }
     }
     finalists.into_iter().map(|f| f.1).collect()
@@ -1688,7 +1688,7 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
 /// (estimated early, before most of the work) would not pay.
 #[must_use]
 pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool) -> Option<Vec<u8>> {
-    let dbg = std::env::var_os("NDCHOOSE").is_some();
+    let dbg = crate::research_switch("NDCHOOSE");
     let miniz_trees = miniz_trees(stream);
     let finalists: Vec<Params> = choose(stream, pays).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
     // A short stream's finalists are all coded (the best `FULL_TRIES` so far in wrong
@@ -1707,7 +1707,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
         p.write(&mut out, flags);
         out.extend_from_slice(&body);
         if dbg {
-            eprintln!("full {p:?}: {}", out.len());
+            research_print!("full {p:?}: {}", out.len());
         }
         if best.as_ref().is_none_or(|b| out.len() < b.0.len()) {
             best = Some((out, p));
@@ -1726,7 +1726,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
             let Some((_, flags, body)) = encode_capped(stream, p, usize::MAX, Some((base, way)), &mut st) else { continue };
             let len = body.len() + 2 + p.width();
             if dbg {
-                eprintln!("following {way}: {len} (plain {}), followed {} wrong {} untrusted {:?}", out.len(), st.followed, st.followed_wrong, st.untrusted);
+                research_print!("following {way}: {len} (plain {}), followed {} wrong {} untrusted {:?}", out.len(), st.followed, st.followed_wrong, st.untrusted);
             }
             if (len < out.len() || (len <= most && st.followed * FOLLOWED_SHARE >= stream.tokens.len())) && chosen.as_ref().is_none_or(|c| len < c.len()) {
                 let mut followed = vec![VERSION_BASE, way];
