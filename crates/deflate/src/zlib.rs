@@ -101,7 +101,7 @@ const MAX_STORED: usize = 65535;
 /// [`find_inflated`] reads at most this many times the plain text over all its tries (and at
 /// least `SEARCH_MIN` bytes).
 const SEARCH_WORK: usize = 64;
-const SEARCH_MIN: usize = 64 << 20;
+const SEARCH_MIN: usize = 16 << 20;
 /// Pieces ([`Chunks`]) are at least this large: each costs a deflate's set-up (up to 256 KB
 /// of tables).
 const MIN_CHUNK: usize = 1 << 16;
@@ -336,13 +336,13 @@ pub fn find_recipe(inflated: &Stream, stream: &[u8]) -> Option<Recipe> {
         if budget == 0 {
             return None;
         }
-        budget = budget.saturating_sub(size.max(1 << 12));
         let chunks = Chunks { size, dictionary: false };
         let mut d = piece(&inflated.plain, 0, chunks, settings, Some(stream));
         if !first.blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { len: 1.., .. })) {
             d.tokens = Some(&first.tokens);
         }
         d.run();
+        budget = budget.saturating_sub(d.read.max(1 << 12));
         if d.differs {
             continue;
         }
