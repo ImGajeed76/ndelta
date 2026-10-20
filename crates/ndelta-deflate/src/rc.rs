@@ -206,6 +206,8 @@ impl Number {
         match n {
             0 => 0,
             1 => 1,
+            // Only damaged data has more than 32 bits.
+            33.. => u32::MAX,
             _ => (1 << (n - 1)) | d.direct(n - 1),
         }
     }

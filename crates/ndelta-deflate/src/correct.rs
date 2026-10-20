@@ -49,7 +49,14 @@ const LEVELS: [(usize, usize, usize, usize); 9] = [
 /// The predictor's settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Params {
-    level: u8,
+    /// zlib's good, lazy and nice lengths and chain length (`LEVELS`), here free.
+    good: u16,
+    lazy: u16,
+    nice: u16,
+    chain: u16,
+    /// Lazy matching (zlib's levels 4–9); without it strings inside matches longer than
+    /// `lazy` are not inserted (levels 1–3).
+    slow: bool,
     hash_bits: u8,
     too_far: bool,
     filtered: bool,
@@ -58,28 +65,75 @@ struct Params {
     four: bool,
     /// The window: matches reach `(1 << window_bits) - 262` back (9–15).
     window_bits: u8,
+    /// Three bytes hashed as miniz does (`v ^ v >> 17` of their little-endian value).
+    miniz: bool,
 }
 
+/// Bytes of `Params` after the version byte.
+const PARAMS: usize = 11;
+
 impl Params {
+    /// zlib's level (1–9) with the other settings.
+    #[allow(clippy::cast_possible_truncation)]
+    fn level(level: u8, hash_bits: u8, too_far: bool, filtered: bool, four: bool, window_bits: u8) -> Self {
+        let (good, lazy, nice, chain) = LEVELS[usize::from(level) - 1];
+        Self {
+            good: good as u16,
+            lazy: lazy as u16,
+            nice: nice as u16,
+            chain: chain as u16,
+            slow: level >= 4,
+            hash_bits,
+            too_far,
+            filtered,
+            four,
+            window_bits,
+            miniz: false,
+        }
+    }
+
     fn write(self, out: &mut Vec<u8>) {
+        for v in [self.good, self.lazy, self.nice, self.chain] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
         out.extend_from_slice(&[
-            self.level,
+            u8::from(self.too_far)
+                | u8::from(self.filtered) << 1
+                | u8::from(self.four) << 2
+                | u8::from(self.slow) << 3
+                | u8::from(self.miniz) << 4,
             self.hash_bits,
-            u8::from(self.too_far) | u8::from(self.filtered) << 1 | u8::from(self.four) << 2,
             self.window_bits,
         ]);
     }
 
     fn read(data: &[u8]) -> Option<Self> {
-        let &[level, hash_bits, flags, window_bits] = data.first_chunk::<4>()?;
-        ((1..=9).contains(&level) && (8..=16).contains(&hash_bits) && flags < 8 && (9..=15).contains(&window_bits)).then_some(Self {
-            level,
+        let d = data.first_chunk::<PARAMS>()?;
+        let at = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
+        let (flags, hash_bits, window_bits) = (d[8], d[9], d[10]);
+        let p = Self {
+            good: at(0),
+            lazy: at(1),
+            nice: at(2),
+            chain: at(3),
+            slow: flags & 8 != 0,
             hash_bits,
             too_far: flags & 1 != 0,
             filtered: flags & 2 != 0,
             four: flags & 4 != 0,
             window_bits,
-        })
+            miniz: flags & 16 != 0,
+        };
+        let ok = flags < 32
+            && !(p.four && p.miniz)
+            && (8..=16).contains(&hash_bits)
+            && (9..=15).contains(&window_bits)
+            && usize::from(p.nice) <= MAX_MATCH
+            && p.nice >= 3
+            && usize::from(p.lazy) <= MAX_MATCH
+            && usize::from(p.good) <= MAX_MATCH
+            && p.chain >= 1;
+        ok.then_some(p)
     }
 }
 
@@ -111,7 +165,7 @@ struct Predictor<'a> {
 
 impl<'a> Predictor<'a> {
     fn new(plain: &'a [u8], p: Params) -> Self {
-        let (good, lazy, nice, chain) = LEVELS[usize::from(p.level) - 1];
+        let (good, lazy, nice, chain) = (usize::from(p.good), usize::from(p.lazy), usize::from(p.nice), usize::from(p.chain));
         Self {
             plain,
             head: vec![0; 1 << p.hash_bits],
@@ -126,7 +180,7 @@ impl<'a> Predictor<'a> {
             lazy,
             nice,
             chain,
-            slow: p.level >= 4,
+            slow: p.slow,
             max_dist: (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1),
             p,
             carry: None,
@@ -145,6 +199,10 @@ impl<'a> Predictor<'a> {
             return (b.wrapping_mul(0x9e37_79b1) >> (32 - self.p.hash_bits)) as usize;
         }
         let b = &self.plain[at..at + 3];
+        if self.p.miniz {
+            let v = usize::from(b[0]) | usize::from(b[1]) << 8 | usize::from(b[2]) << 16;
+            return (v ^ (v >> 17)) & self.mask;
+        }
         ((usize::from(b[0]) << (2 * self.shift)) ^ (usize::from(b[1]) << self.shift) ^ usize::from(b[2])) & self.mask
     }
 
@@ -728,26 +786,66 @@ fn choose(stream: &Stream) -> Params {
     };
     for four in [false, true] {
         for level in [9u8, 6, 8, 7, 5, 4, 1, 2, 3] {
-            rank(Params { level, hash_bits: 15, too_far: !four, filtered: false, four, window_bits }, &mut ranked);
+            rank(Params::level(level, 15, !four, false, four, window_bits), &mut ranked);
         }
+    }
+    for level in [1u8, 2, 3, 4, 6, 9] {
+        rank(Params { miniz: true, ..Params::level(level, 12, true, false, false, window_bits) }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
     let base = ranked[0].1;
     for hash_bits in 8..=16 {
         for filtered in [false, true] {
-            if (hash_bits != 15 || filtered) && (!filtered || base.level >= 4) {
+            if (hash_bits != 15 || filtered) && (!filtered || base.slow) {
                 rank(Params { hash_bits, filtered, ..base }, &mut ranked);
             }
         }
     }
-    if base.level >= 4 {
+    if base.slow {
         rank(Params { too_far: !base.too_far, ..base }, &mut ranked);
     }
     if base.window_bits < 15 {
         rank(Params { window_bits: 15, ..base }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
-    let mut best = (usize::MAX, base);
+    // The table's lengths and chain set free, one at a time while that helps.
+    let (mut score, mut cur) = ranked[0];
+    for _ in 0..3 {
+        let mut better = false;
+        let c = cur;
+        let half = |v: u16| (v / 2).max(1);
+        let twice = |v: u16, cap: u16| v.saturating_mul(2).min(cap);
+        let tries = [
+            Params { chain: half(c.chain), ..c },
+            Params { chain: twice(c.chain, 32768), ..c },
+            Params { chain: (c.chain / 4).max(1), ..c },
+            Params { chain: c.chain.saturating_mul(4).min(32768), ..c },
+            Params { nice: half(c.nice).max(3), ..c },
+            Params { nice: twice(c.nice, 258), ..c },
+            Params { nice: 258, ..c },
+            Params { lazy: half(c.lazy), ..c },
+            Params { lazy: twice(c.lazy, 258), ..c },
+            Params { good: half(c.good), ..c },
+            Params { good: twice(c.good, 258), ..c },
+            Params { slow: !c.slow, ..c },
+        ];
+        for t in tries {
+            if t == c {
+                continue;
+            }
+            let w = wrong(t, &short);
+            ranked.push((w, t));
+            if w < score {
+                (score, cur) = (w, t);
+                better = true;
+            }
+        }
+        if !better {
+            break;
+        }
+    }
+    ranked.sort_by_key(|r| r.0);
+    let mut best = (usize::MAX, cur);
     for &(_, p) in ranked.iter().take(4) {
         let w = wrong(p, &long);
         if w < best.0 {
@@ -851,7 +949,7 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Corrupt);
     }
     let p = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
-    let mut d = Decoder::new(&corrections[5..]);
+    let mut d = Decoder::new(&corrections[1 + PARAMS..]);
     let mut m = Model::new();
     let mut pr = Predictor::new(plain, p);
     let mut blocks = Blocks::new(2, false, false);
