@@ -1,0 +1,23 @@
+[package]
+name = "ndelta-sizecheck"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Library size check (budget: encoder + decoder at most 2 MiB, decoder alone at most 1 MiB):
+# three binaries built with LTO, stripped, panic=abort; see check.sh.
+[dependencies]
+ndelta = { path = "../../../crates/ndelta" }
+
+[features]
+encoder = []
+decoder = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[workspace]
