@@ -52,12 +52,35 @@ mod sys {
     }
 }
 
+/// Windows' file mapping calls (kernel32), for [`Mapped`].
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    pub(crate) type Handle = *mut c_void;
+    pub(crate) const PAGE_WRITECOPY: u32 = 0x08;
+    pub(crate) const FILE_MAP_COPY: u32 = 0x01;
+
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub(crate) fn CreateFileMappingW(file: Handle, attributes: *mut c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> Handle;
+        pub(crate) fn MapViewOfFile(mapping: Handle, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
+        pub(crate) fn UnmapViewOfFile(base: *const c_void) -> i32;
+        pub(crate) fn CloseHandle(handle: Handle) -> i32;
+    }
+}
+
 /// A base file mapped copy-on-write: decoding may rewrite it in place (filters), and reading
-/// it into memory first took a fifth of a level 0 decode (zstd maps its base too).
-#[cfg(all(unix, target_pointer_width = "64"))]
+/// it into memory first took a fifth of a level 0 decode (zstd maps its base too). 64-bit Unix
+/// (`mmap`) and Windows (`MapViewOfFile` with `FILE_MAP_COPY`).
+#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
 struct Mapped {
     data: *mut u8,
     len: usize,
+    /// The file mapping object behind the view.
+    #[cfg(windows)]
+    mapping: win::Handle,
 }
 
 #[cfg(all(unix, target_pointer_width = "64"))]
@@ -89,10 +112,65 @@ impl Mapped {
         Ok(Self { data: data.cast(), len })
     }
 
+}
+
+#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+#[allow(unsafe_code)]
+impl Mapped {
     fn bytes(&mut self) -> &mut [u8] {
         // SAFETY: `data` maps `len` bytes (or is dangling for 0), readable and writable, for
         // as long as `self` lives.
         unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Mapped {
+    fn open(path: &str) -> Result<Self, String> {
+        use std::os::windows::io::AsRawHandle;
+        let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let len = usize::try_from(file.metadata().map_err(|e| format!("{path}: {e}"))?.len())
+            .map_err(|_| format!("{path}: too large"))?;
+        if len == 0 {
+            return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len, mapping: std::ptr::null_mut() });
+        }
+        // SAFETY: a copy-on-write view of an open file (the mapping keeps it open); writes stay
+        // in this process. The file changing meanwhile is outside what the tool promises.
+        let mapping = unsafe {
+            win::CreateFileMappingW(file.as_raw_handle().cast(), std::ptr::null_mut(), win::PAGE_WRITECOPY, 0, 0, std::ptr::null())
+        };
+        if mapping.is_null() {
+            return Err(format!("{path}: {}", io::Error::last_os_error()));
+        }
+        // SAFETY: maps the whole file through the mapping object just made.
+        let data = unsafe { win::MapViewOfFile(mapping, win::FILE_MAP_COPY, 0, 0, 0) };
+        if data.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: closes the mapping object made above, which nothing else uses.
+            unsafe {
+                win::CloseHandle(mapping);
+            }
+            return Err(format!("{path}: {error}"));
+        }
+        Ok(Self { data: data.cast(), len, mapping })
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            // SAFETY: unmaps the view made in `open`.
+            unsafe {
+                win::UnmapViewOfFile(self.data.cast());
+            }
+            // SAFETY: closes the mapping object made in `open`; the view is gone.
+            unsafe {
+                win::CloseHandle(self.mapping);
+            }
+        }
     }
 }
 
@@ -112,17 +190,17 @@ impl Drop for Mapped {
 /// An input file: mapped from `MAP_MIN` bytes on (where possible), else read.
 enum Input {
     Read(Vec<u8>),
-    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
     Mapped(Mapped),
 }
 
 /// Files below this size are read: mapping them cost more than copying (documents of 20–70
 /// KB decoded 3% slower).
-#[cfg(all(unix, target_pointer_width = "64"))]
+#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
 const MAP_MIN: u64 = 1 << 20;
 
 fn input(path: &str) -> Result<Input, String> {
-    #[cfg(all(unix, target_pointer_width = "64"))]
+    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
     if fs::metadata(path).is_ok_and(|m| m.len() >= MAP_MIN) {
         return Mapped::open(path).map(Input::Mapped);
     }
@@ -132,7 +210,7 @@ fn input(path: &str) -> Result<Input, String> {
 fn bytes(input: &mut Input) -> &mut [u8] {
     match input {
         Input::Read(data) => data,
-        #[cfg(all(unix, target_pointer_width = "64"))]
+        #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
         Input::Mapped(mapped) => mapped.bytes(),
     }
 }
