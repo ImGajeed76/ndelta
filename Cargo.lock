@@ -254,7 +254,6 @@ dependencies = [
  "ndelta-memmem",
  "ndelta-sais",
  "ndelta-xz",
- "preflate-rs",
 ]
 
 [[package]]
@@ -336,6 +335,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "preflate-rs"
 version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a2e9d0ac8c6cd9bb134681e11b5a32c7c56b89c5958cf785775080def38537c"
 dependencies = [
  "bitcode",
  "byteorder",

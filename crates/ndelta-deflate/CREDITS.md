@@ -24,4 +24,16 @@ This crate's code is written for ndelta. What it does was learned from reading:
   >
   > Jean-loup Gailly, Mark Adler
 
+- **preflate** by Dirk Steinke, and its Rust port **preflate-rs** by Microsoft (Apache
+  License 2.0). The corrections in `src/correct.rs` follow their idea: predict each token of a
+  stream with a deflate-like match finder, record only where the stream differs (block
+  types and token counts, literals or matches where a match or literal was guessed, other
+  lengths, the distance as a place on the hash chain, Huffman trees against the ones a zlib
+  builder would make), and code that with an adaptive binary arithmetic coder; the
+  predictor's settings come from trying them on the stream; hash variants as forks use
+  (four bytes, as Chromium's zlib). The code is ndelta's own. The test files in
+  `tests/preflate-samples` are preflate-rs's, under its licence (Apache License 2.0,
+  `tests/preflate-samples/LICENSE`). preflate-rs is a development dependency only, for the
+  research example comparing the two.
+
 - **RFC 1951** (DEFLATE Compressed Data Format Specification 1.3, P. Deutsch) for inflate.

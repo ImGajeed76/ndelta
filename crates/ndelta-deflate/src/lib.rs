@@ -5,6 +5,8 @@
 //! - [`zlib`]: a deflate that makes the same decisions as zlib 1.3.1 for every level,
 //!   memory level, window size and strategy, so that it writes the same bytes: a stream zlib
 //!   wrote is stored as its plain text and a few bytes of settings ([`zlib::find`]).
+//! - [`correct`]: corrections that rebuild any other deflate stream from its plain text,
+//!   coding where it differs from a zlib-like prediction.
 //!
 //! ```
 //! use ndelta_deflate::zlib::{Settings, Strategy, deflate};

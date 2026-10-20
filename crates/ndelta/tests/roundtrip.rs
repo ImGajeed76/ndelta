@@ -897,7 +897,7 @@ fn stream_decoder_takes_container_deltas() {
     let base = zip_entry("data.bin", &old);
     let new = zip_entry("data.bin", &changed);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x32);
+    assert_eq!(delta[0], 0x35);
     let mut out = Vec::new();
     ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
     assert_eq!(out, new);

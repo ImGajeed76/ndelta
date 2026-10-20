@@ -562,13 +562,13 @@ triple in order, `gap` bytes copied as they are, then `plain` bytes of plain tex
 rest of the bytes as they are; then all corrections, concatenated (their lengths sum to the
 total of the third fields).
 
-**Rebuilding:** each plain text is deflated again with preflate's reconstruction
-(`recreate_whole_deflate_stream` of `preflate-rs` 0.7.6, whose correction data this format
-uses) from its corrections, and the compressed stream takes its place. The result must be
-`new_len` bytes long.
+**Rebuilding:** each plain text was deflated again with preflate's reconstruction
+(`recreate_whole_deflate_stream` of `preflate-rs` 0.7.6) from its corrections. Decoders no
+longer rebuild preflate's corrections: they refuse version 1 deltas and manifest kinds 0 and
+2 (as an unsupported version); encoders write version 3 with kinds 3–6 instead.
 
 The encoder expands only the streams of the new data whose compressed bytes the base does not
-hold as one of its own streams, and only those preflate reproduces exactly; it keeps the plain
+hold as one of its own streams, and only those it can rebuild exactly; it keeps the plain
 delta if that is smaller.
 
 ## Filter layer (`0x33`)
@@ -760,8 +760,8 @@ images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while the
 whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
-Bit 3 (8) allows manifest kinds 3 and 4 (below); it does not change the scan. Other bits are
-invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6 (below); they do not change
+the scan. Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
 uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
@@ -788,8 +788,36 @@ bytes before it (fewer at the start) if the dictionary flag is set and it is not
 `deflate(Z_SYNC_FLUSH)` (a block with what is left, if anything, then an empty stored block),
 the last piece `deflate(Z_FINISH)`; the pieces' bytes are concatenated (as `LibreOffice`'s
 threaded deflater writes zip entries of more than 128 KiB, with dictionaries). Encoders write
-kinds 3 and 4 wherever some recipe rebuilds the stream exactly, preflate corrections
-elsewhere.
+kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 elsewhere.
+
+**Corrections (bit 4).** Kind 5 is a deflate stream (as kind 0) whose `extra` are corrections
+of `ndelta_deflate::correct`, kind 6 a PNG stream (as kind 2) whose header bytes are followed
+by them. Corrections rebuild any deflate stream (one complete stream, all its bits) from its
+plain text, given as `rebuild(plain, corrections)`; the encoder checks that they do. They are a
+version byte (1), the predictor's settings (level 1–9, hash bits 8–16, flags: bit 0 TOO_FAR,
+bit 1 filtered, bit 2 four-byte hashes, other bits invalid; window bits 9–15), then a binary
+adaptive range coder's bytes (LZMA's coder with 15-bit probabilities moved a 32nd of the way;
+the first output byte, always 0, is left out).
+
+The predictor guesses, at each token's start, the token zlib's deflate would take with that
+level's good/lazy/nice/chain table: its longest match by hash chains of every earlier
+position (three bytes hashed as zlib does, or four bytes multiplied by 0x9E3779B1 and shifted;
+the levels 1–3 leave out the strings inside matches longer than the level's lazy length), no
+farther than `2^windowBits − 262`, a literal where none is at least 3 (4) bytes long, where
+lazy matching finds a longer match at the next position (levels 4–9), or where a filter drops
+it (three bytes farther than 4096, or five bytes or less when filtered). The coded sequence
+is, per block: its kind (0 stored, 1 fixed, 2 dynamic), whether it is the last; a stored block's
+length (or the previous one's again) and the value of the bits before its byte boundary; a
+compressed block's token count (or the previous one's again), then its tokens, then for a
+dynamic block its header. Tokens are coded as runs: the number of right guesses before the next
+wrong one, then that one: whether it is a literal, else its length (or the guessed one), its
+distance (the guessed one, or its place among the chain's candidates with a match of that
+length and then those of a second chain of every position by its three bytes, or the distance
+itself in 15 bits). A dynamic header is zlib's for the block's symbol frequencies, or its own
+code lengths (each in the context of zlib's), code-length symbols (unless zlib's run coding of
+those lengths) and code-length code (unless zlib's for those symbols). After the last block, the
+bits that fill its last byte. `ndelta_deflate::correct` is the reference: its predictor and
+models define the bytes.
 
 ## Level 0: raw operations (`0x36`)
 

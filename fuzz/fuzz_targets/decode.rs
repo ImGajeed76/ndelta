@@ -263,9 +263,8 @@ fn check_in_place(base: &[u8], data: &[u8]) {
     }
 }
 
-// Arbitrary bytes as a delta against fixed bases: decoding must return, never panic. Panics
-// that the container layer catches inside preflate are not ours: they turn into errors, so
-// the hook stays quiet and only panics that escape fail the run.
+// Arbitrary bytes as a delta against fixed bases: decoding must return, never panic (the hook
+// stays quiet; a panic still fails the run).
 fuzz_target!(|data: &[u8]| {
     static QUIET: OnceLock<()> = OnceLock::new();
     QUIET.get_or_init(|| std::panic::set_hook(Box::new(|_| {})));

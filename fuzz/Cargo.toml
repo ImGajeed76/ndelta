@@ -49,7 +49,11 @@ test = false
 doc = false
 bench = false
 
-[workspace]
+[[bin]]
+name = "correct"
+path = "fuzz_targets/correct.rs"
+test = false
+doc = false
+bench = false
 
-[patch.crates-io]
-preflate-rs = { path = "../vendor/preflate-rs" }
+[workspace]

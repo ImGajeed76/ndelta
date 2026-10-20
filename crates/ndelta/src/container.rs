@@ -4,13 +4,12 @@
 //! raw bytes of two versions of a `.tar.gz`, `.jar` or `.apk` have little in common. Both
 //! sides inflate every deflate stream they find in the base and append the plain texts to it.
 //! The new data's streams that the base does not hold verbatim are replaced by their plain
-//! text, plus what it takes to deflate them again to exactly the same bytes: the corrections
-//! of preflate (Dirk Steinke's preflate, in Microsoft's Rust port `preflate-rs`), which
-//! predicts the choices of zlib-like encoders and records where the stream differs. The
-//! expanded new data is then an ordinary delta against the expanded base. Streams that zlib's
-//! deflate writes with some setting (most of them: libpng, `LibreOffice`, Java's jar tool,
-//! Android's zip tools) are rebuilt by `ndelta_deflate::zlib` from two bytes naming the setting
-//! instead. Streams neither reproduces, and those the base holds verbatim, stay as they are.
+//! text, plus what it takes to deflate them again to exactly the same bytes: for streams that
+//! zlib's deflate writes with some setting (most of them: libpng, `LibreOffice`, Java's jar
+//! tool, Android's zip tools), two bytes naming the setting (`ndelta_deflate::zlib`); for the
+//! others, corrections to a zlib-like prediction of their tokens (`ndelta_deflate::correct`,
+//! after Dirk Steinke's preflate). The expanded new data is then an ordinary delta against the
+//! expanded base. Streams the base holds verbatim stay as they are.
 //!
 //! PNG images: the zlib stream that their IDAT chunks hold between them is one stream; its
 //! corrections also record the chunk sizes and the zlib header, from which the decoder frames
@@ -24,7 +23,6 @@ use std::collections::HashMap;
 
 use crate::{Error, Options, read_varint, write_varint};
 use ndelta_deflate::zlib::Recipe;
-use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
 
 /// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
 /// delta follows its header.
@@ -53,6 +51,9 @@ struct Scan {
     png: bool,
     /// Whether the manifest may name streams zlib's settings rebuild ([`Kind::Zlib`]).
     zlib: bool,
+    /// Whether it may name streams rebuilt from `ndelta_deflate::correct` corrections
+    /// ([`Kind::Corrected`]).
+    correct: bool,
 }
 
 impl Scan {
@@ -60,16 +61,18 @@ impl Scan {
     const PDF: u64 = 2;
     const PNG: u64 = 4;
     const ZLIB: u64 = 8;
+    const CORRECT: u64 = 16;
 
     fn flags(self) -> u64 {
         (u64::from(self.xz) * Self::XZ)
             | (u64::from(self.pdf) * Self::PDF)
             | (u64::from(self.png) * Self::PNG)
             | (u64::from(self.zlib) * Self::ZLIB)
+            | (u64::from(self.correct) * Self::CORRECT)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -77,6 +80,7 @@ impl Scan {
             pdf: flags & Self::PDF != 0,
             png: flags & Self::PNG != 0,
             zlib: flags & Self::ZLIB != 0,
+            correct: flags & Self::CORRECT != 0,
         })
     }
 }
@@ -164,8 +168,8 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// A PNG's plain bytes cost the decoder this many times as much to rebuild as those of
-/// documents: preflate deflates filtered pixel rows at about 20 ns per byte (a 4.8 MB image
-/// in 95 ms), document text at 2.4–4.4.
+/// documents: deflating filtered pixel rows again took about 20 ns per byte (a 4.8 MB image
+/// in 95 ms), document text 2.4–4.4.
 const PNG_REBUILD_COST: usize = 6;
 
 /// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
@@ -241,6 +245,10 @@ enum Kind {
     Zlib = 3,
     /// A PNG's stream so written: its chunk sizes, zlib header and the settings.
     ZlibPng = 4,
+    /// A deflate stream rebuilt from `ndelta_deflate::correct` corrections ([`Scan::CORRECT`]).
+    Corrected = 5,
+    /// A PNG's stream so rebuilt: its chunk sizes, zlib header and the corrections.
+    CorrectedPng = 6,
 }
 
 /// A compressed stream in the data: where its compressed bytes are, and its plain text.
@@ -703,6 +711,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
         pdf: wanted.pdf && all().any(|s| s.pdf),
         png: wanted.png && all().any(|s| s.kind == Kind::Png),
         zlib: false,
+        correct: false,
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
     if wanted.xz && !used.xz && total >= MAX_PLAIN {
@@ -781,7 +790,7 @@ pub(crate) fn encode(
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false });
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false });
     if found.is_empty() {
         return None;
     }
@@ -789,10 +798,6 @@ pub(crate) fn encode(
         .iter()
         .map(|s| (s.len, hash(&base[s.start..s.start + s.len])))
         .collect();
-    let config = PreflateConfig {
-        plain_text_limit: MAX_STREAM_PLAIN,
-        ..PreflateConfig::default()
-    };
     let changed: Vec<usize> = (0..found.len())
         .filter(|&k| {
             let s = &found[k];
@@ -802,7 +807,7 @@ pub(crate) fn encode(
     let threads = options.thread_count();
     let analysed = parallel_map(&changed, threads, |&k| {
         let s = &found[k];
-        corrections(s, &new[s.start..s.start + s.len], &config, threads)
+        corrections(s, &new[s.start..s.start + s.len], threads)
     });
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -813,6 +818,7 @@ pub(crate) fn encode(
     for (&k, these) in changed.iter().zip(analysed) {
         let Some((kind, these)) = these else { continue };
         scan.zlib |= matches!(kind, Kind::Zlib | Kind::ZlibPng);
+        scan.correct |= matches!(kind, Kind::Corrected | Kind::CorrectedPng);
         let s = &mut found[k];
         s.kind = kind;
         new_names.push(s.name.clone());
@@ -865,7 +871,7 @@ pub(crate) fn encode(
     let rebuilt: usize = plain_ranges
         .iter()
         .zip(&manifest)
-        .map(|(r, m)| if matches!(m.1, Kind::Png | Kind::ZlibPng) { r.len() * PNG_REBUILD_COST } else { r.len() })
+        .map(|(r, m)| if matches!(m.1, Kind::Png | Kind::ZlibPng | Kind::CorrectedPng) { r.len() * PNG_REBUILD_COST } else { r.len() })
         .sum();
     let work = rebuilt + base_plain.len();
     #[cfg(feature = "research")]
@@ -878,50 +884,40 @@ pub(crate) fn encode(
 }
 
 /// What rebuilds the `compressed` bytes of stream `s` from its plain text, if they can be
-/// rebuilt exactly: the kind of rebuild ([`Kind::Zlib`] where zlib's deflate writes them) and
-/// its data.
-fn corrections(
-    s: &Stream,
-    compressed: &[u8],
-    config: &PreflateConfig,
-    threads: usize,
-) -> Option<(Kind, Vec<u8>)> {
+/// rebuilt exactly: the kind of rebuild ([`Kind::Zlib`] where zlib's deflate writes them,
+/// else [`Kind::Corrected`]) and its data.
+fn corrections(s: &Stream, compressed: &[u8], threads: usize) -> Option<(Kind, Vec<u8>)> {
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
-        Kind::Png | Kind::ZlibPng => png_corrections(compressed, &s.plain, config),
-        Kind::Deflate | Kind::Zlib => {
-            if let Some(recipe) = zlib_recipe(compressed, &s.plain) {
-                return Some((Kind::Zlib, recipe.to_bytes()));
-            }
-            // preflate asserts on some inputs it cannot handle; such a stream stays as it is.
-            let (result, plain) =
-                std::panic::catch_unwind(|| preflate_whole_deflate_stream(compressed, config))
-                    .ok()?
-                    .ok()?;
-            (result.compressed_size == s.len && plain.text() == s.plain.as_slice())
-                .then_some((Kind::Deflate, result.corrections))
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng => png_corrections(compressed, &s.plain),
+        Kind::Deflate | Kind::Zlib | Kind::Corrected => {
+            let (zlib, data) = deflate_rebuild(compressed, &s.plain)?;
+            Some((if zlib { Kind::Zlib } else { Kind::Corrected }, data))
         }
     }
 }
 
-/// How zlib's deflate writes `deflate` from `plain` (its settings, in pieces or not), if it
-/// does.
-fn zlib_recipe(deflate: &[u8], plain: &[u8]) -> Option<Recipe> {
+/// What rebuilds the raw deflate stream `deflate` from `plain`: a zlib recipe (`true`) if
+/// zlib's deflate writes it, else corrections.
+fn deflate_rebuild(deflate: &[u8], plain: &[u8]) -> Option<(bool, Vec<u8>)> {
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
     }
-    ndelta_deflate::zlib::find_recipe(&inflated, deflate)
+    if let Some(recipe) = ndelta_deflate::zlib::find_recipe(&inflated, deflate) {
+        return Some((true, recipe.to_bytes()));
+    }
+    Some((false, ndelta_deflate::correct::corrections_inflated(&inflated, deflate)?))
 }
 
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
-/// the chunk sizes, the zlib header and preflate's corrections, if the chunks come out exactly
-/// as they are (their CRCs and the Adler-32 checksum right).
-fn png_corrections(compressed: &[u8], plain: &[u8], config: &PreflateConfig) -> Option<(Kind, Vec<u8>)> {
+/// the chunk sizes, the zlib header and a zlib recipe or corrections, if the chunks come out
+/// exactly as they are (their CRCs and the Adler-32 checksum right).
+fn png_corrections(compressed: &[u8], plain: &[u8]) -> Option<(Kind, Vec<u8>)> {
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
     let adler = adler32(plain);
@@ -931,17 +927,9 @@ fn png_corrections(compressed: &[u8], plain: &[u8], config: &PreflateConfig) -> 
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    if let Some(recipe) = zlib_recipe(deflate, plain) {
-        out.extend_from_slice(&recipe.to_bytes());
-        return Some((Kind::ZlibPng, out));
-    }
-    let (result, text) =
-        std::panic::catch_unwind(|| preflate_whole_deflate_stream(deflate, config)).ok()?.ok()?;
-    if result.compressed_size != deflate.len() || text.text() != plain {
-        return None;
-    }
-    out.extend_from_slice(&result.corrections);
-    Some((Kind::Png, out))
+    let (is_zlib, data) = deflate_rebuild(deflate, plain)?;
+    out.extend_from_slice(&data);
+    Some((if is_zlib { Kind::ZlibPng } else { Kind::CorrectedPng }, out))
 }
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
@@ -950,13 +938,11 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool) -> Option
     let mut pos = 0;
     let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
+    let data = these.get(pos + 2..)?;
     let deflate = if zlib {
-        let recipe = Recipe::from_bytes(these.get(pos + 2..)?)?;
-        ndelta_deflate::zlib::deflate_recipe(plain, recipe)
+        ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(data)?)
     } else {
-        std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, &these[pos + 2..]))
-            .ok()?
-            .ok()?
+        ndelta_deflate::correct::rebuild(plain, data).ok()?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
@@ -1025,6 +1011,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
             pdf: false,
             png: false,
             zlib: false,
+            correct: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),
@@ -1097,15 +1084,18 @@ pub(crate) fn decode(
             let kind = *delta.get(pos).ok_or(Error::Truncated)?;
             pos += 1;
             match kind {
-                0 => Kind::Deflate,
+                // preflate's corrections, which older encoders wrote: not rebuilt any more.
+                0 | 2 => return Err(Error::UnsupportedVersion),
                 1 => Kind::Xz,
-                2 => Kind::Png,
                 3 if scan.zlib => Kind::Zlib,
                 4 if scan.zlib => Kind::ZlibPng,
+                5 if scan.correct => Kind::Corrected,
+                6 if scan.correct => Kind::CorrectedPng,
                 _ => return Err(Error::Corrupt),
             }
         } else {
-            Kind::Deflate
+            // Version 1: every stream with preflate's corrections.
+            return Err(Error::UnsupportedVersion);
         };
         let plain = read_usize(delta, &mut pos)?;
         let corrections = read_usize(delta, &mut pos)?;
@@ -1158,17 +1148,12 @@ pub(crate) fn decode(
         if kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
         }
-        if kind == Kind::Png || kind == Kind::ZlibPng {
-            return png_rebuild(plain, these, new_len, kind == Kind::ZlibPng);
+        match kind {
+            Kind::ZlibPng | Kind::CorrectedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng),
+            Kind::Zlib => Some(ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(these)?)),
+            Kind::Corrected => ndelta_deflate::correct::rebuild(plain, these).ok(),
+            _ => None,
         }
-        if kind == Kind::Zlib {
-            let recipe = Recipe::from_bytes(these)?;
-            return Some(ndelta_deflate::zlib::deflate_recipe(plain, recipe));
-        }
-        // Damaged corrections can trip preflate's assertions: a corrupt delta, not a crash.
-        std::panic::catch_unwind(|| recreate_whole_deflate_stream(plain, these))
-            .ok()
-            .and_then(Result::ok)
     });
     let mut out = Vec::with_capacity(new_len);
     for ((raw, _, _, _), stream) in pieces.iter().zip(streams) {
@@ -1233,7 +1218,7 @@ mod tests {
         let (base, target) = (gzip(&old, 6), gzip(&new, 6));
         let delta = crate::encode(&base, &target);
         let plain = crate::encode_with(&base, &target, crate::Options::default().containers(false));
-        assert_eq!(delta[0], super::CONTAINER_BYTE);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
         assert!(
             delta.len() * 20 < plain.len(),
             "{} vs {}",
@@ -1261,7 +1246,7 @@ mod tests {
         ]
         .concat();
         let delta = crate::encode(&base, &new);
-        assert_eq!(delta[0], super::CONTAINER_BYTE);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
     }
 
@@ -1272,7 +1257,7 @@ mod tests {
         new[20_000] = b'%';
         let (base, target) = (gzip(&old, 9), gzip(&new, 9));
         let delta = crate::encode(&base, &target);
-        assert_eq!(delta[0], super::CONTAINER_BYTE);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
         for i in 1..delta.len() {
             for flip in [1u8, 0x80, 0xff] {
                 let mut bad = delta.clone();
@@ -1350,7 +1335,7 @@ mod tests {
         changed[2].splice(500..500, b"a new sentence ".iter().copied());
         let (base, new) = (pdf(&pages), pdf(&changed));
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 2]);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 2 | 16]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
         let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
@@ -1391,7 +1376,7 @@ mod tests {
         changed[60_000..60_040].copy_from_slice(&[7; 40]);
         let (base, new) = (png(&rows, 8192), png(&changed, 8192));
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4]);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4 | 16]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
         assert!(delta.len() * 5 < plain.len(), "{} vs {}", delta.len(), plain.len());

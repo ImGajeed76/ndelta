@@ -45,7 +45,3 @@ inherits = "release"
 inherits = "release"
 debug = 0
 strip = true
-
-[patch.crates-io]
-# A bound on a loop that damaged input could keep running; see vendor/preflate-rs/NDELTA-CHANGES.md.
-preflate-rs = { path = "vendor/preflate-rs" }
