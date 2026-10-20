@@ -794,23 +794,27 @@ kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 el
 of `ndelta_deflate::correct`, kind 6 a PNG stream (as kind 2) whose header bytes are followed
 by them. Corrections rebuild any deflate stream (one complete stream, all its bits) from its
 plain text, given as `rebuild(plain, corrections)`; the encoder checks that they do. They are a
-version byte (1), the predictor's settings (level 1–9, hash bits 8–16, flags: bit 0 TOO_FAR,
-bit 1 filtered, bit 2 four-byte hashes, other bits invalid; window bits 9–15), then a binary
-adaptive range coder's bytes (LZMA's coder with 15-bit probabilities moved a 32nd of the way;
-the first output byte, always 0, is left out).
+version byte (1), the predictor's settings (11 bytes: zlib's good, lazy and nice lengths and
+chain length as little-endian 16-bit values, nice 3–258, lazy and good at most 258, chain
+1–8192; flags: bit 0 TOO_FAR, bit 1 filtered, bit 2 four-byte hashes, bit 3 lazy matching,
+bit 4 miniz's hash, other bits invalid; hash bits 8–16; window bits 9–15), a byte saying how
+wrong guesses are coded (0 runs, 1 flags), then a binary adaptive range coder's bytes (LZMA's
+coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
+left out).
 
-The predictor guesses, at each token's start, the token zlib's deflate would take with that
-level's good/lazy/nice/chain table: its longest match by hash chains of every earlier
-position (three bytes hashed as zlib does, or four bytes multiplied by 0x9E3779B1 and shifted;
-the levels 1–3 leave out the strings inside matches longer than the level's lazy length), no
-farther than `2^windowBits − 262`, a literal where none is at least 3 (4) bytes long, where
-lazy matching finds a longer match at the next position (levels 4–9), or where a filter drops
-it (three bytes farther than 4096, or five bytes or less when filtered). The coded sequence
+The predictor guesses, at each token's start, the token zlib's deflate would take with those
+lengths and chain: its longest match by hash chains of every earlier position (three bytes
+hashed as zlib does, as miniz does, or four bytes multiplied by 0x9E3779B1 and shifted;
+without lazy matching the strings inside matches longer than the lazy length are left out),
+no farther than `2^windowBits − 262`, a literal where none is at least 3 (4) bytes long, where
+lazy matching finds a longer match at the next position, or where a filter drops it (three
+bytes farther than 4096, or five bytes or less when filtered). The coded sequence
 is, per block: its kind (0 stored, 1 fixed, 2 dynamic), whether it is the last; a stored block's
 length (or the previous one's again) and the value of the bits before its byte boundary; a
 compressed block's token count (or the previous one's again), then its tokens, then for a
 dynamic block its header. Tokens are coded as runs: the number of right guesses before the next
-wrong one, then that one: whether it is a literal, else its length (or the guessed one), its
+wrong one (or a flag per token in the context of why the guess is what it is), then that
+one: whether it is a literal, else its length (or the guessed one), its
 distance (the guessed one, or its place among the chain's candidates with a match of that
 length and then those of a second chain of every position by its three bytes, or the distance
 itself in 15 bits). A dynamic header is zlib's for the block's symbol frequencies, or its own

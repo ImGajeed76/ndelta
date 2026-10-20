@@ -70,6 +70,9 @@ struct Params {
     miniz: bool,
 }
 
+/// The longest chain the predictor walks (twice zlib's level 9): it bounds the rebuild's work.
+const MAX_CHAIN: u16 = 8192;
+
 /// Bytes of `Params` after the version byte.
 const PARAMS: usize = 11;
 
@@ -133,7 +136,7 @@ impl Params {
             && p.nice >= 3
             && usize::from(p.lazy) <= MAX_MATCH
             && usize::from(p.good) <= MAX_MATCH
-            && p.chain >= 1;
+            && (1..=MAX_CHAIN).contains(&p.chain);
         ok.then_some(p)
     }
 }
@@ -892,9 +895,9 @@ fn choose(stream: &Stream) -> Params {
         let twice = |v: u16, cap: u16| v.saturating_mul(2).min(cap);
         let tries = [
             Params { chain: half(c.chain), ..c },
-            Params { chain: twice(c.chain, 32768), ..c },
+            Params { chain: twice(c.chain, MAX_CHAIN), ..c },
             Params { chain: (c.chain / 4).max(1), ..c },
-            Params { chain: c.chain.saturating_mul(4).min(32768), ..c },
+            Params { chain: c.chain.saturating_mul(4).min(MAX_CHAIN), ..c },
             Params { nice: half(c.nice).max(3), ..c },
             Params { nice: twice(c.nice, 258), ..c },
             Params { nice: 258, ..c },
