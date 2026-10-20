@@ -37,6 +37,23 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 
 ## Results
 
+**Fifth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR5: 190 files from 129
+repositories in none of the earlier sets, 760 pairs; TypeScript, Python, Rust, Go, C, Java, Ruby,
+C#, Zig, Swift and shell; Markdown, MDX, AsciiDoc, R Markdown, Bikeshed and reStructuredText
+documents and gettext catalogs; JSON, YAML, CSV, XML and lockfiles as data; same method; ndelta
+`19859d85`, all ten other tools on every pair):
+
+| set | pairs | ndelta -5 / -6 size vs smallest other | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files (72 files) | 288 | 0.94 / 0.88 (brotli -q11 -D) | 0.60–0.62 | 0.90–0.95 |
+| documents (63) | 252 | 0.96 / 0.90 | 0.58–0.61 | 0.90–0.97 |
+| data (55) | 220 | 0.87 / 0.82 | 0.49–0.56 | 0.88–0.94 |
+
+ndelta wins all 36 scenario cells; the closest is documents 1:many at 1 Mbit/s (0.97 against
+brotli). Per file, level 5 is smaller than every other tool on 68 of 72 source files, 50 of 63
+documents and 53 of 55 data files; level 6 on all source files and documents and 54 of 55 data
+files (it decodes about 3× slower than level 5, so it only wins storage).
+
 **Fourth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR4: 144 files from 80
 projects in none of the earlier sets, 576 pairs; Go, JavaScript, C, C++, PHP, Ruby, Haskell,
 Racket, Scala, C#, Python, Java, Swift, Elixir, Zig, Rust and shell; Markdown, reStructuredText,
