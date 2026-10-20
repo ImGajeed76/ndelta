@@ -890,15 +890,18 @@ impl<'a> Deflater<'a> {
     /// with the rest (empty for empty input).
     fn stored(&mut self) {
         let mut chunks = self.input.chunks(MAX_STORED).peekable();
-        if chunks.peek().is_none() {
+        if chunks.peek().is_none() && !self.sync {
             self.blocks.stored_block(&[], true);
         }
         while let Some(chunk) = chunks.next() {
-            self.blocks.stored_block(chunk, chunks.peek().is_none());
+            self.blocks.stored_block(chunk, !self.sync && chunks.peek().is_none());
             self.check();
             if self.differs {
                 return;
             }
+        }
+        if self.sync {
+            self.blocks.stored_block(&[], false);
         }
         self.check();
     }
