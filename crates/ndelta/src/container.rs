@@ -832,21 +832,7 @@ pub(crate) fn encode(
         })
         .collect();
     let threads = options.thread_count();
-    let analysed = parallel_map(&changed, threads, |&k| {
-        let s = &found[k];
-        let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, &base_streams, base));
-        // Large corrections can cost more than they save: then the stream stays compressed
-        // (looked at early, from an estimate, and again).
-        let sizes = std::cell::OnceCell::new();
-        let pays = |corrections: usize| {
-            corrections * DOUBTFUL_SHARE <= raw.len() || {
-                let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
-                plain + corrections < compressed
-            }
-        };
-        let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads, &pays)?;
-        (!kind.corrected() || pays(data.len())).then_some((kind, data))
-    });
+    let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, options, threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
@@ -920,6 +906,22 @@ pub(crate) fn encode(
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
     Some((out, work, scan.png))
+}
+
+/// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth
+/// expanding: large corrections can cost more than they save, and then the stream stays
+/// compressed (looked at early, from an estimate, and again).
+fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], options: Options, threads: usize) -> Option<(Kind, Vec<u8>)> {
+    let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
+    let sizes = std::cell::OnceCell::new();
+    let pays = |corrections: usize| {
+        corrections * DOUBTFUL_SHARE <= raw.len() || {
+            let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
+            plain + corrections < compressed
+        }
+    };
+    let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads, &pays)?;
+    (!kind.corrected() || pays(data.len())).then_some((kind, data))
 }
 
 /// Streams whose corrections are at least `1 / DOUBTFUL_SHARE` of their compressed bytes are
