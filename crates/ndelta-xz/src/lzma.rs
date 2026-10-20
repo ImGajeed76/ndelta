@@ -1,5 +1,9 @@
 //! What the LZMA decoder and encoder share: properties, probabilities, the state machine.
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
 pub(crate) const MATCH_LEN_MIN: u32 = 2;
 pub(crate) const LEN_LOW_SYMBOLS: u32 = 8;
 pub(crate) const LEN_MID_SYMBOLS: u32 = 8;

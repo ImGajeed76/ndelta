@@ -5,7 +5,11 @@
 //! in full. On x86-64 the compares use AVX2 where the processor has it and SSE2 otherwise;
 //! elsewhere plain Rust (which compilers do not vectorize well here).
 
+#![no_std]
 #![deny(unsafe_code)]
+
+#[cfg(any(feature = "std", test))]
+extern crate std;
 
 /// Positions compared per step, one mask bit each.
 const LANES: usize = 32;
@@ -27,11 +31,51 @@ pub fn find_byte(haystack: &[u8], byte: u8) -> Option<usize> {
     dispatch!(find_byte(haystack, byte))
 }
 
+/// Whether the processor has AVX2 (and the OS saves its registers), detected at run time: by
+/// `std` where there is one, else by `cpuid` and `xgetbv` once, cached.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        // 0: not yet known, 1: no, 2: yes.
+        static KNOWN: AtomicU8 = AtomicU8::new(0);
+        match KNOWN.load(Ordering::Relaxed) {
+            0 => {
+                let yes = detect_avx2();
+                KNOWN.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                yes
+            }
+            known => known == 2,
+        }
+    }
+}
+
+/// AVX2 by `cpuid` (leaf 7 EBX bit 5), with AVX and OS-saved YMM state (leaf 1 ECX bits 27
+/// and 28, `xgetbv` bits 1 and 2).
+#[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+fn detect_avx2() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    let leaf1 = __cpuid(1);
+    if leaf1.ecx & (1 << 27) == 0 || leaf1.ecx & (1 << 28) == 0 {
+        return false;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: OSXSAVE (leaf 1 ECX bit 27, checked above) means `xgetbv` is available.
+    let xcr0 = unsafe { _xgetbv(0) };
+    xcr0 & 6 == 6 && __cpuid_count(7, 0).ebx & (1 << 5) != 0
+}
+
 /// Calls the version of a search for this processor.
 #[cfg(target_arch = "x86_64")]
 macro_rules! dispatch {
     ($search:ident($($arg:expr),*)) => {
-        if std::is_x86_feature_detected!("avx2") {
+        if crate::has_avx2() {
             #[allow(unsafe_code)]
             // SAFETY: the processor has AVX2 (detected above).
             unsafe {
@@ -148,7 +192,7 @@ mod plain {
 #[cfg(target_arch = "x86_64")]
 mod sse2 {
     use super::{LANES, rarest};
-    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+    use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
 
     searches!(#[target_feature(enable = "sse2")]);
 
@@ -171,7 +215,7 @@ mod sse2 {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{LANES, rarest};
-    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};
+    use core::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8};
 
     searches!(#[target_feature(enable = "avx2")]);
 
@@ -227,6 +271,8 @@ const RANK: [u8; 256] = [
 
 #[cfg(test)]
 mod tests {
+    use std::vec::Vec;
+    use std::vec;
     /// A search: the needle's first position in the haystack.
     type Find = fn(&[u8], &[u8]) -> Option<usize>;
 

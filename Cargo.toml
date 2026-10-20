@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ndelta", "crates/ndelta-memmem", "crates/ndelta-sais", "crates/ndelta-xz", "crates/ndelta-deflate", "bench"]
+members = ["crates/ndelta", "crates/ndelta-cli", "crates/ndelta-memmem", "crates/ndelta-sais", "crates/ndelta-xz", "crates/ndelta-deflate", "bench"]
 exclude = ["fuzz", "crates/ndelta-memmem/fuzz", "crates/ndelta-sais/fuzz", "crates/ndelta-xz/fuzz"]
 
 [workspace.package]

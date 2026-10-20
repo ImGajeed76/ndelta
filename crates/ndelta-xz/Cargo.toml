@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# Blocks of multithreaded streams coded in parallel; without it the crate is `no_std`.
+std = []
+
 [dev-dependencies]
 # Differential tests only: streams must equal liblzma's, byte for byte.
 liblzma = { version = "=0.4.8", default-features = false, features = ["static", "parallel"] }

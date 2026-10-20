@@ -257,6 +257,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndelta-cli"
+version = "0.1.0"
+dependencies = [
+ "ndelta",
+]
+
+[[package]]
 name = "ndelta-deflate"
 version = "0.1.0"
 dependencies = [

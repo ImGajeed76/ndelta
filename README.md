@@ -21,7 +21,7 @@ let small = ndelta::encode_with(base, new, ndelta::Options::level(5));
 Command line:
 
 ```
-cargo install --path crates/ndelta
+cargo install --path crates/ndelta-cli
 ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 default, -5, -6 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch

@@ -1,5 +1,9 @@
 //! LZMA2 encoding as liblzma does it: the same symbols, prices, parsing and chunks.
 
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::lzma::{
     ALIGN_BITS, ALIGN_SIZE, DIST_SLOTS, DIST_STATES, END_POS_MODEL_INDEX, FULL_DISTANCES, LEN_HIGH_SYMBOLS,
     LEN_LOW_SYMBOLS, LEN_MID_SYMBOLS, LenProbs, MATCH_LEN_MAX, MATCH_LEN_MIN, POS_STATES_MAX, Probs, Props,
@@ -416,7 +420,7 @@ impl<'a> Encoder<'a> {
     }
 
     fn find_matches(&mut self) -> (u32, u32) {
-        let mut matches = std::mem::take(&mut self.matches);
+        let mut matches = core::mem::take(&mut self.matches);
         let len = self.mf.find(&mut matches);
         let count = matches.len() as u32;
         self.matches = matches;

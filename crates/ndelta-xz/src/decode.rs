@@ -1,5 +1,8 @@
 //! LZMA2 decoding (into one output buffer that is also the dictionary).
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::lzma::{
     ALIGN_BITS, END_POS_MODEL_INDEX, LEN_LOW_SYMBOLS, LEN_MID_SYMBOLS, MATCH_LEN_MIN,
     Probs, Props, START_POS_MODEL_INDEX, State, len_to_pos_state,

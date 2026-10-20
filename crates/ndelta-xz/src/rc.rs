@@ -1,5 +1,7 @@
 //! The range encoder and bit prices, as liblzma has them.
 
+use alloc::vec::Vec;
+
 /// Bits of precision of a probability.
 const BIT_MODEL_TOTAL_BITS: u32 = 11;
 const BIT_MODEL_TOTAL: u32 = 1 << BIT_MODEL_TOTAL_BITS;

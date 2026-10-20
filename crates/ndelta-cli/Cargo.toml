@@ -1,0 +1,22 @@
+[package]
+name = "ndelta-cli"
+version = "0.1.0"
+description = "Command-line front end of ndelta: encode, decode and inspect deltas between files"
+repository = "https://github.com/ImGajeed76/ndelta"
+readme = "../../README.md"
+keywords = ["delta", "diff", "patch", "compression", "cli"]
+categories = ["compression", "command-line-utilities"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ndelta"
+path = "src/main.rs"
+
+[dependencies]
+ndelta = { path = "../ndelta", version = "0.1.0" }
+
+[lints]
+workspace = true

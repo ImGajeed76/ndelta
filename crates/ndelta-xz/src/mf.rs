@@ -2,6 +2,9 @@
 //! trees (4 hashed bytes), with their exact hashing, depth limits and position offsets, so
 //! that they find the same matches.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::check::crc32_table;
 use crate::lzma::MATCH_LEN_MAX;
 

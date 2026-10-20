@@ -6,7 +6,15 @@
 //! where those are not all different, the string of their names recursively; the order of
 //! every other suffix is then induced from them in two scans.
 
+#![no_std]
 #![deny(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// Marks an empty slot of the suffix array during construction.
 const EMPTY: u32 = u32::MAX;
@@ -219,12 +227,12 @@ const AHEAD: usize = 32;
 fn prefetch<T>(s: &[T], i: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Some(x) = s.get(i) {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         #[allow(unsafe_code)]
         // SAFETY: SSE is part of every x86-64 processor; a prefetch reads nothing back and
         // changes no memory.
         unsafe {
-            _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(x).cast());
+            _mm_prefetch::<_MM_HINT_T0>(core::ptr::from_ref(x).cast());
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -309,6 +317,8 @@ fn to_u32(i: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
     use super::suffix_array;
 
     /// The suffix array by sorting the suffixes.

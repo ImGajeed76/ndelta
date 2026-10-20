@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# Run-time AVX2 detection through std; without it the crate is `no_std` and detects AVX2 itself.
+std = []
+
 [dev-dependencies]
 # Differential tests only: results must equal memchr's.
 memchr = "2"

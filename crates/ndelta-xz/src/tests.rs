@@ -1,5 +1,8 @@
 //! Differential tests against liblzma.
 
+use std::prelude::rust_2024::*;
+use std::{format, vec};
+
 use liblzma::stream::{Action, Check, MtStreamBuilder, Status, Stream};
 
 /// The xz stream liblzma makes of `plain` with `preset` (`0x80` set: extreme), `check` and

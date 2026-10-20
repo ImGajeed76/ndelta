@@ -4,10 +4,18 @@
 //!
 //! Only the LZMA2 filter is supported (what the xz tools' presets use).
 
+#![no_std]
 #![deny(unsafe_code)]
 // Sizes and positions are bounded by the format (LZMA2 chunks of at most 2 MiB, positions in
 // a block below 4 GiB): the casts between integer widths here are deliberate.
 #![allow(clippy::cast_possible_truncation)]
+
+extern crate alloc;
+#[cfg(any(feature = "std", test))]
+extern crate std;
+
+use alloc::vec;
+use alloc::vec::Vec;
 
 pub mod check;
 mod decode;
@@ -261,7 +269,8 @@ pub fn encode(plain: &[u8], params: Params) -> Option<Vec<u8>> {
 }
 
 /// [`encode`], with the blocks of a multithreaded stream coded on up to `threads` threads,
-/// fewer where their tables would take more than `memory` bytes (the output is the same).
+/// fewer where their tables would take more than `memory` bytes (the output is the same;
+/// without the `std` feature on one thread).
 #[must_use]
 pub fn encode_threads(plain: &[u8], params: Params, threads: usize, memory: usize) -> Option<Vec<u8>> {
     let options = encode::Options::preset(params.level, params.extreme);
@@ -288,8 +297,11 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     } else {
         plain.chunks(usize::try_from(params.block_size).ok()?).collect()
     };
+    #[cfg(not(feature = "std"))]
+    let _ = threads;
     // The blocks' LZMA2 data, coded independently.
     let mut datas: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    #[cfg(feature = "std")]
     if threads > 1 && pieces.len() > 1 {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut datas);

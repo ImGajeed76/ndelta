@@ -179,6 +179,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+    use alloc::vec::Vec;
     #[test]
     fn known_values() {
         assert_eq!(super::crc32(0, b"123456789"), 0xCBF4_3926);
@@ -187,7 +189,7 @@ mod tests {
         assert_eq!(super::crc32(super::crc32(0, &data[..333]), &data[333..]), super::crc32(0, &data));
         assert_eq!(super::crc64(super::crc64(0, &data[..333]), &data[333..]), super::crc64(0, &data));
         let hex = |d: [u8; 32]| {
-            use std::fmt::Write;
+            use core::fmt::Write;
             d.iter().fold(String::new(), |mut s, b| {
                 let _ = write!(s, "{b:02x}");
                 s
