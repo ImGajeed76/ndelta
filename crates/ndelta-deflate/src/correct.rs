@@ -25,11 +25,11 @@ const VERSION: u8 = 1;
 const WINDOW: usize = 1 << 15;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
-/// zlib's farthest match for a 32 KB window.
-const MAX_DIST: usize = WINDOW - (MAX_MATCH + MIN_MATCH + 1);
 const TOO_FAR: usize = 4096;
+/// Size of the three-byte chains' table (`Predictor::head3`).
+const FALLBACK_BITS: u32 = 15;
 /// Candidates walked to place a distance the guess got wrong.
-const HOPS: usize = 4096;
+const HOPS: usize = 256;
 /// Plain bytes over which the predictor's settings are chosen.
 const TRIAL: usize = 1 << 18;
 
@@ -56,6 +56,8 @@ struct Params {
     /// Strings hashed by four bytes, no matches of three (as zlib forks with a CRC hash,
     /// Chromium's, which Node uses).
     four: bool,
+    /// The window: matches reach `(1 << window_bits) - 262` back (9–15).
+    window_bits: u8,
 }
 
 impl Params {
@@ -64,17 +66,19 @@ impl Params {
             self.level,
             self.hash_bits,
             u8::from(self.too_far) | u8::from(self.filtered) << 1 | u8::from(self.four) << 2,
+            self.window_bits,
         ]);
     }
 
     fn read(data: &[u8]) -> Option<Self> {
-        let &[level, hash_bits, flags] = data.first_chunk::<3>()?;
-        ((1..=9).contains(&level) && (8..=16).contains(&hash_bits) && flags < 8).then_some(Self {
+        let &[level, hash_bits, flags, window_bits] = data.first_chunk::<4>()?;
+        ((1..=9).contains(&level) && (8..=16).contains(&hash_bits) && flags < 8 && (9..=15).contains(&window_bits)).then_some(Self {
             level,
             hash_bits,
             too_far: flags & 1 != 0,
             filtered: flags & 2 != 0,
             four: flags & 4 != 0,
+            window_bits,
         })
     }
 }
@@ -84,6 +88,11 @@ struct Predictor<'a> {
     plain: &'a [u8],
     head: Vec<u32>,
     prev: Vec<u32>,
+    /// Chains of every position by its three bytes, apart from the predictor's own: where a
+    /// wrong guess's distance is looked for after them.
+    head3: Vec<u32>,
+    prev3: Vec<u32>,
+    inserted3: usize,
     mask: usize,
     shift: u32,
     /// Positions below this are in the chains (or deliberately left out).
@@ -93,6 +102,7 @@ struct Predictor<'a> {
     nice: usize,
     chain: usize,
     slow: bool,
+    max_dist: usize,
     p: Params,
     /// The search at the next position made for lazy matching: position, length it had to
     /// beat, result.
@@ -106,6 +116,9 @@ impl<'a> Predictor<'a> {
             plain,
             head: vec![0; 1 << p.hash_bits],
             prev: vec![0; WINDOW],
+            head3: vec![0; 1 << FALLBACK_BITS],
+            prev3: vec![0; WINDOW],
+            inserted3: 0,
             mask: (1 << p.hash_bits) - 1,
             shift: u32::from(p.hash_bits).div_ceil(3),
             inserted: 0,
@@ -114,6 +127,7 @@ impl<'a> Predictor<'a> {
             nice,
             chain,
             slow: p.level >= 4,
+            max_dist: (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1),
             p,
             carry: None,
         }
@@ -176,8 +190,19 @@ impl<'a> Predictor<'a> {
                 continue;
             }
             let dist = pos - c;
-            if dist > MAX_DIST {
+            if dist > self.max_dist {
                 break;
+            }
+            // As zlib: a candidate that differs at the byte that would make it longer is
+            // passed over without comparing the rest.
+            let at = pos + best;
+            if at < self.plain.len() && self.plain[at] != self.plain[at - dist] {
+                chain -= 1;
+                link = self.prev[c & (WINDOW - 1)];
+                if link as usize > c {
+                    break;
+                }
+                continue;
             }
             let len = self.length_at(pos, dist);
             if len > best {
@@ -235,12 +260,49 @@ impl<'a> Predictor<'a> {
 
     /// The distances of the chain at `pos` (up to `HOPS` of them) whose match is at least
     /// `len` long, `skip` left out.
-    fn candidates(&self, pos: usize, len: usize, skip: usize) -> Vec<usize> {
+    fn hash3(&self, at: usize) -> usize {
+        let b = u32::from(self.plain[at]) | u32::from(self.plain[at + 1]) << 8 | u32::from(self.plain[at + 2]) << 16;
+        (b.wrapping_mul(0x9e37_79b1) >> (32 - FALLBACK_BITS)) as usize
+    }
+
+    /// The distances of the chain at `pos` (up to `HOPS` of them), then of the three-byte
+    /// chain, whose match is at least `len` long, `skip` left out.
+    fn candidates(&mut self, pos: usize, len: usize, skip: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        if pos + self.min() > self.plain.len() {
+        let n = self.plain.len();
+        if pos + self.min() <= n {
+            self.walk(self.head[self.hash(pos)], &self.prev, pos, len, skip, &mut out);
+        }
+        if pos + MIN_MATCH > n {
             return out;
         }
-        let mut link = self.head[self.hash(pos)];
+        while self.inserted3 < pos {
+            let at = self.inserted3;
+            if at + MIN_MATCH <= n {
+                let h = self.hash3(at);
+                self.prev3[at & (WINDOW - 1)] = self.head3[h];
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    self.head3[h] = at as u32 + 1;
+                }
+            }
+            self.inserted3 += 1;
+        }
+        let mut more = Vec::new();
+        self.walk(self.head3[self.hash3(pos)], &self.prev3, pos, len, skip, &mut more);
+        // The primary chain's in their order, then the others not among them.
+        let mut seen = out.clone();
+        seen.sort_unstable();
+        for d in more {
+            if let Err(at) = seen.binary_search(&d) {
+                out.push(d);
+                seen.insert(at, d);
+            }
+        }
+        out
+    }
+
+    fn walk(&self, mut link: u32, prev: &[u32], pos: usize, len: usize, skip: usize, out: &mut Vec<usize>) {
         let mut hops = 0;
         while link != 0 && hops < HOPS {
             let c = link as usize - 1;
@@ -250,16 +312,17 @@ impl<'a> Predictor<'a> {
                 if dist > WINDOW {
                     break;
                 }
-                if dist != skip && self.length_at(pos, dist) >= len {
+                // The last byte the match needs first: most candidates fail there.
+                let end = pos + len - 1;
+                if dist != skip && end < self.plain.len() && self.plain[end] == self.plain[end - dist] && self.length_at(pos, dist) >= len {
                     out.push(dist);
                 }
             }
-            link = self.prev[c & (WINDOW - 1)];
+            link = prev[c & (WINDOW - 1)];
             if link as usize > c {
                 break;
             }
         }
-        out
     }
 }
 
@@ -387,12 +450,7 @@ pub struct Stats {
 /// The make-up of the corrections of `stream` (research).
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
-    let trial = TRIAL.min(stream.plain.len());
-    let best = settings()
-        .into_iter()
-        .map(|p| (encode_with(stream, p, trial.max(1)).1, p))
-        .min_by_key(|&(wrong, _)| wrong)
-        .map_or(settings()[0], |x| x.1);
+    let best = choose(stream);
     let mut st = Stats { settings: format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, usize::MAX, &mut st);
     st
@@ -411,6 +469,11 @@ struct Wrong {
 
 /// The predictor's wrong guesses over `stream`'s tokens, up to the plain offset `stop`.
 fn guesses(stream: &Stream, p: Params, stop: usize, st: &mut Stats) -> Vec<Wrong> {
+    guesses_in(stream, p, stop, None, st)
+}
+
+/// As [`guesses`], over the plain ranges `sample` only (if given).
+fn guesses_in(stream: &Stream, p: Params, stop: usize, sample: Option<&[(usize, usize)]>, st: &mut Stats) -> Vec<Wrong> {
     let mut pr = Predictor::new(&stream.plain, p);
     let mut out = Vec::new();
     let mut pos = 0;
@@ -421,6 +484,24 @@ fn guesses(stream: &Stream, p: Params, stop: usize, st: &mut Stats) -> Vec<Wrong
             continue;
         }
         for &t in &stream.tokens[b.tokens.clone()] {
+            if let Some(ranges) = sample {
+                // Only the sampled stretches are guessed; the chains of the window before
+                // each are filled.
+                let len = token_len(t);
+                let inside = ranges.iter().any(|&(from, to)| pos >= from && pos < to);
+                if !inside {
+                    if !ranges.iter().any(|&(from, _)| pos < from && pos + WINDOW >= from) {
+                        pr.inserted = pr.inserted.max(pos + len);
+                    }
+                    pr.carry = None;
+                    pos += len;
+                    index += 1;
+                    if ranges.iter().all(|&(_, to)| pos >= to) {
+                        return out;
+                    }
+                    continue;
+                }
+            }
             let guess = pr.predict(pos);
             let actual = match t {
                 Token::Literal(_) => None,
@@ -623,22 +704,57 @@ fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header
     (false, same_codes)
 }
 
-/// Every predictor setting tried, the likely ones first.
-fn settings() -> Vec<Params> {
-    let mut out = Vec::new();
-    for hash_bits in [15u8, 16, 14, 13] {
+/// The predictor's settings with the fewest wrong guesses over the first `TRIAL` plain
+/// bytes: the level (with three- or four-byte hashes), then the hash size, then the filters.
+fn choose(stream: &Stream) -> Params {
+    // Stretches spread over the text (a stream can change its ways after its start): short
+    // ones to rank the settings, longer ones to pick among the best few.
+    let n = stream.plain.len();
+    let stretches = |piece: usize| -> Vec<(usize, usize)> {
+        let piece = piece.min(n / 4).max(1);
+        [0, n / 3, 2 * n / 3, n - n / 10].iter().map(|&at| (at, (at + piece).min(n))).collect()
+    };
+    let (short, long) = (stretches(TRIAL / 16), stretches(TRIAL / 4));
+    let wrong = |p: Params, ranges: &[(usize, usize)]| guesses_in(stream, p, usize::MAX, Some(ranges), &mut Stats::default()).len();
+    let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
+    let window_bits = (9..15u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(15);
+    let mut ranked: Vec<(usize, Params)> = Vec::new();
+    let rank = |p: Params, ranked: &mut Vec<(usize, Params)>| {
+        let w = wrong(p, &short);
+        if std::env::var_os("NDCHOOSE").is_some() {
+            eprintln!("{p:?}: {w}");
+        }
+        ranked.push((w, p));
+    };
+    for four in [false, true] {
         for level in [9u8, 6, 8, 7, 5, 4, 1, 2, 3] {
-            out.push(Params { level, hash_bits, too_far: true, filtered: false, four: false });
+            rank(Params { level, hash_bits: 15, too_far: !four, filtered: false, four, window_bits }, &mut ranked);
         }
     }
-    for level in [9u8, 6, 8, 7, 5, 4] {
-        out.push(Params { level, hash_bits: 15, too_far: true, filtered: true, four: false });
-        out.push(Params { level, hash_bits: 15, too_far: false, filtered: false, four: false });
+    ranked.sort_by_key(|r| r.0);
+    let base = ranked[0].1;
+    for hash_bits in 8..=16 {
+        for filtered in [false, true] {
+            if (hash_bits != 15 || filtered) && (!filtered || base.level >= 4) {
+                rank(Params { hash_bits, filtered, ..base }, &mut ranked);
+            }
+        }
     }
-    for level in [9u8, 6, 8, 7, 5, 4, 1, 2, 3] {
-        out.push(Params { level, hash_bits: 15, too_far: false, filtered: false, four: true });
+    if base.level >= 4 {
+        rank(Params { too_far: !base.too_far, ..base }, &mut ranked);
     }
-    out
+    if base.window_bits < 15 {
+        rank(Params { window_bits: 15, ..base }, &mut ranked);
+    }
+    ranked.sort_by_key(|r| r.0);
+    let mut best = (usize::MAX, base);
+    for &(_, p) in ranked.iter().take(4) {
+        let w = wrong(p, &long);
+        if w < best.0 {
+            best = (w, p);
+        }
+    }
+    best.1
 }
 
 /// The corrections that rebuild the raw deflate stream `raw` from its plain text, if the
@@ -655,12 +771,7 @@ pub fn corrections(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// As [`corrections`], for a stream already inflated with its tokens.
 #[must_use]
 pub fn corrections_inflated(stream: &Stream, raw: &[u8]) -> Option<Vec<u8>> {
-    let trial = TRIAL.min(stream.plain.len());
-    let best = settings()
-        .into_iter()
-        .map(|p| (encode_with(stream, p, trial.max(1)).1, p))
-        .min_by_key(|&(wrong, _)| wrong)?
-        .1;
+    let best = choose(stream);
     let (body, _) = encode_with(stream, best, usize::MAX);
     let mut out = vec![VERSION];
     best.write(&mut out);
@@ -740,7 +851,7 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
         return Err(Error::Corrupt);
     }
     let p = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
-    let mut d = Decoder::new(&corrections[4..]);
+    let mut d = Decoder::new(&corrections[5..]);
     let mut m = Model::new();
     let mut pr = Predictor::new(plain, p);
     let mut blocks = Blocks::new(2, false, false);

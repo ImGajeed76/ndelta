@@ -1,5 +1,6 @@
-//! Research tool: `pcmp LIST [THREADS]` for every deflate stream of the files in LIST that no
-//! zlib recipe rebuilds: this crate's corrections against preflate-rs's (bytes, time to make,
+//! Research tool: `pcmp LIST [THREADS] [all]` for every deflate stream of the files in LIST
+//! (`.deflate` files are one raw stream each) that no zlib recipe rebuilds (with `all`: every
+//! stream): this crate's corrections against preflate-rs's (bytes, time to make,
 //! time to rebuild), each rebuilt and compared. One line per stream, totals at the end.
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout, clippy::cast_precision_loss)]
 
@@ -17,6 +18,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let files: Vec<String> = std::fs::read_to_string(&a[0]).unwrap().lines().map(str::to_owned).collect();
     let threads: usize = a.get(1).map_or(3, |t| t.parse().unwrap());
+    let all = a.get(2).is_some_and(|x| x == "all");
     let seen = Mutex::new(HashSet::new());
     let next = AtomicUsize::new(0);
     let totals = Mutex::new([0f64; 8]);
@@ -27,12 +29,20 @@ fn main() {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(path) = files.get(k) else { break };
                 let Ok(data) = std::fs::read(path) else { continue };
-                for s in streams::streams(&data) {
+                let found = if path.ends_with(".deflate") {
+                    match inflate_tokens(&data, streams::LIMIT) {
+                        Ok(t) => vec![streams::Found { kind: "raw", raw: data[..t.consumed].to_vec(), name: String::new(), hint: String::new() }],
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    streams::streams(&data)
+                };
+                for s in found {
                     if !seen.lock().unwrap().insert(s.raw.clone()) {
                         continue;
                     }
                     let Ok(t) = inflate_tokens(&s.raw, streams::LIMIT) else { continue };
-                    if ndelta_deflate::zlib::find_recipe(&t, &s.raw).is_some() {
+                    if !all && ndelta_deflate::zlib::find_recipe(&t, &s.raw).is_some() {
                         continue;
                     }
                     let t0 = Instant::now();
