@@ -1,0 +1,120 @@
+//! The deflate against zlib 1.3.1: `zlib-1.3.1.txt` holds the length and FNV-1a hash of
+//! zlib's raw deflate output of generated inputs for 225 settings each (written by Python's
+//! `zlib` module), and the deflate must give the same bytes; every stream also inflates back
+//! with the same tokens it was made of.
+#![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::doc_markdown, missing_docs)]
+
+use ndelta_deflate::inflate::{inflate, inflate_tokens};
+use ndelta_deflate::zlib::{Settings, Strategy, deflate, find, reproduces};
+
+fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+    let mut x = seed;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    }
+}
+
+/// The inputs of the vectors: words, binary data with repeats, runs of three bytes.
+fn generated(kind: u64, n: usize) -> Vec<u8> {
+    let mut r = xorshift(0x9E37_79B9_7F4A_7C15 + kind);
+    let words: Vec<Vec<u8>> = (0..64)
+        .map(|_| {
+            let l = r() % 7 + 1;
+            #[allow(clippy::cast_possible_truncation)]
+            (0..l).map(|_| 97 + (r() % 12) as u8).collect()
+        })
+        .collect();
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < n {
+        let v = r();
+        #[allow(clippy::cast_possible_truncation)]
+        match kind {
+            0 => {
+                out.extend_from_slice(&words[(v % 64) as usize]);
+                out.push(b' ');
+            }
+            1 => {
+                if v.is_multiple_of(4) && out.len() > 300 {
+                    let d = 1 + ((v >> 8) % 300) as usize;
+                    let l = 3 + (v >> 20) % 40;
+                    for _ in 0..l {
+                        out.push(out[out.len() - d]);
+                    }
+                } else {
+                    out.push((v >> 32) as u8);
+                }
+            }
+            _ => {
+                let b = ((v >> 16) % 3) as u8;
+                out.extend(std::iter::repeat_n(b, 1 + ((v >> 24) % 300) as usize));
+            }
+        }
+    }
+    out.truncate(n);
+    out
+}
+
+fn fnv(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+#[test]
+fn same_bytes_as_zlib() {
+    let vectors = include_str!("zlib-1.3.1.txt");
+    let mut input = Vec::new();
+    let mut checked = 0;
+    for line in vectors.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f[0] == "input" {
+            input = generated(f[1].parse().unwrap(), f[2].parse().unwrap());
+            assert_eq!(format!("{:016x}", fnv(&input)), f[3], "generator");
+            continue;
+        }
+        let n = |i: usize| f[i].parse::<u8>().unwrap();
+        let s = Settings { level: n(0), mem_level: n(1), window_bits: n(2), strategy: Strategy::ALL[usize::from(n(3))] };
+        let out = deflate(&input, s);
+        assert_eq!((out.len().to_string(), format!("{:016x}", fnv(&out))), (f[4].to_owned(), f[5].to_owned()), "{s:?}");
+        assert!(reproduces(&input, s, &out));
+        let back = inflate_tokens(&out, 1 << 20).unwrap();
+        assert_eq!(back.plain, input);
+        assert_eq!(back.consumed, out.len());
+        checked += 1;
+    }
+    assert_eq!(checked, 900);
+}
+
+#[test]
+fn finds_the_settings() {
+    let input = generated(0, 20000);
+    let s = Settings { level: 4, mem_level: 3, window_bits: 11, strategy: Strategy::Filtered };
+    let out = deflate(&input, s);
+    let found = find(&input, &out).unwrap();
+    // Another setting may give the same bytes; it must, exactly.
+    assert_eq!(deflate(&input, found), out);
+    let mut other = out.clone();
+    let last = other.len() - 1;
+    other[last] ^= 0x40;
+    assert!(!reproduces(&input, s, &other));
+    assert!(!reproduces(&input, s, &out[..out.len() - 1]));
+}
+
+#[test]
+fn settings_bytes() {
+    for s in ndelta_deflate::zlib::candidates() {
+        assert_eq!(Settings::from_bytes(s.to_bytes()), Some(s));
+    }
+}
+
+#[test]
+fn level_zero_and_empty() {
+    for input in [Vec::new(), generated(1, 70000)] {
+        let s = Settings { level: 0, ..Settings::default() };
+        let out = deflate(&input, s);
+        assert_eq!(inflate(&out, 1 << 20).unwrap().plain, input);
+        let out = deflate(&input, Settings::default());
+        assert_eq!(inflate(&out, 1 << 20).unwrap().plain, input);
+    }
+}

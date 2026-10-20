@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 ndelta = { path = "../crates/ndelta" }
+ndelta-deflate = { path = "../crates/deflate" }
 miniz_oxide = "0.9"
 ndelta-xz = { path = "../crates/ndelta-xz" }
 
@@ -30,6 +31,20 @@ bench = false
 [[bin]]
 name = "container"
 path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate"
+path = "fuzz_targets/deflate.rs"
 test = false
 doc = false
 bench = false

@@ -229,6 +229,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndelta-deflate"
+version = "0.1.0"
+
+[[package]]
 name = "ndelta-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -236,6 +240,7 @@ dependencies = [
  "liblzma",
  "miniz_oxide",
  "ndelta",
+ "ndelta-deflate",
 ]
 
 [[package]]

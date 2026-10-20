@@ -257,6 +257,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndelta-deflate"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "preflate-rs",
+]
+
+[[package]]
 name = "ndelta-memmem"
 version = "0.1.0"
 dependencies = [

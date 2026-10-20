@@ -1,0 +1,41 @@
+//! Deflate streams for ndelta's container layer, without third-party code.
+//!
+//! - [`inflate`]: RFC 1951 decoding, optionally recording the blocks, code lengths and
+//!   literals/copies a stream is made of.
+//! - [`zlib`]: a deflate that makes the same decisions as zlib 1.3.1 for every level,
+//!   memory level, window size and strategy, so that it writes the same bytes: a stream zlib
+//!   wrote is stored as its plain text and a few bytes of settings ([`zlib::find`]).
+//!
+//! ```
+//! use ndelta_deflate::zlib::{Settings, Strategy, deflate};
+//! let plain = b"one two three, one two three, one two three".repeat(20);
+//! let stream = deflate(&plain, Settings::default());
+//! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain), Ok(plain));
+//! ```
+
+pub mod inflate;
+mod trees;
+pub mod zlib;
+
+/// Why a stream could not be inflated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The data ends inside the stream.
+    Truncated,
+    /// The data is not a deflate stream.
+    Corrupt,
+    /// The plain text would exceed the limit given.
+    Limit,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "deflate stream truncated",
+            Self::Corrupt => "not a deflate stream",
+            Self::Limit => "deflate stream inflates beyond the limit",
+        })
+    }
+}
+
+impl std::error::Error for Error {}

@@ -1,0 +1,22 @@
+[package]
+name = "ndelta-deflate"
+version = "0.1.0"
+description = "Inflate with its tokens, and a deflate that writes zlib's exact bytes (ndelta's container layer)"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["deflate", "zlib", "inflate", "compression"]
+categories = ["compression"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Research only (examples/scan.rs): the correction sizes this crate is to replace.
+preflate-rs = "=0.7.6"
+# Differential tests and benchmarks against the inflate it replaces.
+miniz_oxide = "0.9"

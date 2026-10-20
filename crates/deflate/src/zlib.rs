@@ -1,0 +1,649 @@
+//! A deflate that makes zlib 1.3.1's decisions: given the same settings it writes the same
+//! raw deflate bytes as `deflateInit2` and `deflate(Z_FINISH)` with all input at once.
+//!
+//! Its window, hash chains, lazy matching and block ends follow `deflate.c`; the blocks are
+//! written by [`crate::trees`]. Output does not depend on how a zlib caller split its input
+//! (zlib only searches with enough lookahead), so one call stands for any sequence of
+//! `Z_NO_FLUSH` calls ending in `Z_FINISH`. Level 0 is modelled with output buffers large
+//! enough for whole stored blocks.
+
+use crate::inflate::{Stream, Token};
+use crate::trees::Blocks;
+
+/// zlib's strategies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Strategy {
+    /// `Z_DEFAULT_STRATEGY`.
+    #[default]
+    Default,
+    /// `Z_FILTERED`: lazy matching drops matches of 5 bytes or less.
+    Filtered,
+    /// `Z_HUFFMAN_ONLY`: literals only.
+    HuffmanOnly,
+    /// `Z_RLE`: matches at distance one only.
+    Rle,
+    /// `Z_FIXED`: the fixed codes (or stored blocks where smaller).
+    Fixed,
+}
+
+impl Strategy {
+    /// All of them, in zlib's numbering (0–4).
+    pub const ALL: [Self; 5] = [Self::Default, Self::Filtered, Self::HuffmanOnly, Self::Rle, Self::Fixed];
+}
+
+/// The settings of `deflateInit2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Settings {
+    /// 0–9.
+    pub level: u8,
+    /// 1–9.
+    pub mem_level: u8,
+    /// 9–15 (zlib turns 8 into 9).
+    pub window_bits: u8,
+    /// The strategy.
+    pub strategy: Strategy,
+}
+
+impl Default for Settings {
+    /// zlib's defaults: level 6, memory level 8, a 32 KB window.
+    fn default() -> Self {
+        Self { level: 6, mem_level: 8, window_bits: 15, strategy: Strategy::Default }
+    }
+}
+
+impl Settings {
+    /// The settings packed in two bytes (level and strategy, memory level and window bits).
+    #[must_use]
+    pub fn to_bytes(self) -> [u8; 2] {
+        let strategy = Strategy::ALL.iter().position(|&s| s == self.strategy).unwrap_or(0);
+        #[allow(clippy::cast_possible_truncation)]
+        [self.level | (strategy as u8) << 4, (self.mem_level - 1) | (self.window_bits - 9) << 4]
+    }
+
+    /// The settings of [`Settings::to_bytes`], if valid.
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 2]) -> Option<Self> {
+        let s = Self {
+            level: bytes[0] & 15,
+            strategy: *Strategy::ALL.get(usize::from(bytes[0] >> 4))?,
+            mem_level: (bytes[1] & 15) + 1,
+            window_bits: (bytes[1] >> 4) + 9,
+        };
+        s.valid().then_some(s)
+    }
+
+    fn valid(self) -> bool {
+        self.level <= 9 && (1..=9).contains(&self.mem_level) && (9..=15).contains(&self.window_bits)
+    }
+}
+
+/// zlib's level table: good, lazy (for levels 1–3 the longest match whose strings are all
+/// inserted), nice, chain; levels 1–3 deflate without lazy matching.
+const CONFIG: [(usize, usize, usize, usize); 10] = [
+    (0, 0, 0, 0),
+    (4, 4, 8, 4),
+    (4, 5, 16, 8),
+    (4, 6, 32, 32),
+    (4, 4, 16, 16),
+    (8, 16, 32, 32),
+    (8, 16, 128, 128),
+    (8, 32, 128, 256),
+    (32, 128, 258, 1024),
+    (32, 258, 258, 4096),
+];
+
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+const MIN_LOOKAHEAD: usize = MAX_MATCH + MIN_MATCH + 1;
+/// Matches of 3 bytes farther than this are dropped by lazy matching.
+const TOO_FAR: usize = 4096;
+const MAX_STORED: usize = 65535;
+
+/// Deflates `plain` with `settings` as zlib does.
+///
+/// # Panics
+/// If the settings are out of range.
+#[must_use]
+pub fn deflate(plain: &[u8], settings: Settings) -> Vec<u8> {
+    assert!(settings.valid(), "settings out of range");
+    let mut d = Deflater::new(plain, settings, None);
+    d.run();
+    d.blocks.bits.out
+}
+
+/// Whether deflating `plain` with `settings` gives exactly `stream`: stops at the first
+/// block whose bytes differ.
+#[must_use]
+pub fn reproduces(plain: &[u8], settings: Settings, stream: &[u8]) -> bool {
+    if !settings.valid() {
+        return false;
+    }
+    let mut d = Deflater::new(plain, settings, Some(stream));
+    d.run();
+    !d.differs && d.blocks.bits.out.len() == stream.len()
+}
+
+/// The first settings, in the order of [`candidates`], that reproduce `stream` from `plain`.
+#[must_use]
+pub fn find(plain: &[u8], stream: &[u8]) -> Option<Settings> {
+    let inflated = crate::inflate::inflate_tokens(stream, plain.len()).ok()?;
+    (inflated.plain == plain).then(|| find_inflated(&inflated, stream)).flatten()
+}
+
+/// As [`find`], for a stream already inflated with its tokens: settings that cannot give its
+/// first block's length or its farthest distance are skipped, and each try stops at the
+/// first token that differs.
+#[must_use]
+pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
+    let blocks = &inflated.blocks;
+    let first = blocks.first()?;
+    if blocks.iter().all(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. })) {
+        return reproduces(&inflated.plain, Settings { level: 0, ..Settings::default() }, stream)
+            .then(|| Settings { level: 0, ..Settings::default() });
+    }
+    // zlib ends a block when it holds `lit_bufsize - 1` symbols (or at the end).
+    let symbols = first.tokens.len();
+    let any_stored = blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }));
+    let stored_first = matches!(first.coding, crate::inflate::Coding::Stored { .. });
+    let mem_fits = |m: u8| {
+        let full = (1usize << (m + 6)) - 1;
+        if first.last || stored_first { symbols <= full } else { symbols == full }
+    };
+    let far = inflated
+        .tokens
+        .iter()
+        .map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 })
+        .max()
+        .unwrap_or(0);
+    candidates()
+        .filter(|s| s.level > 0 && mem_fits(s.mem_level) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)
+        .find(|&s| {
+            let mut d = Deflater::new(&inflated.plain, s, Some(stream));
+            // Stored blocks have no tokens: then only the bytes are compared.
+            if !any_stored {
+                d.tokens = Some(&inflated.tokens);
+            }
+            d.run();
+            !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len()
+        })
+}
+
+/// Every setting, the common ones first.
+pub fn candidates() -> impl Iterator<Item = Settings> {
+    const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
+    let mems = [8u8, 9, 7, 6, 5, 4, 3, 2, 1];
+    mems.into_iter().flat_map(|mem_level| {
+        (9..=15u8).rev().flat_map(move |window_bits| {
+            Strategy::ALL.into_iter().flat_map(move |strategy| {
+                LEVELS
+                    .into_iter()
+                    .filter(move |&level| match strategy {
+                        // The same output at every level but 0.
+                        Strategy::HuffmanOnly | Strategy::Rle => level == 1,
+                        // Only lazy matching drops short matches.
+                        Strategy::Filtered => level >= 4,
+                        _ => true,
+                    })
+                    .filter(move |&level| level > 0 || strategy == Strategy::Default)
+                    .map(move |level| Settings { level, mem_level, window_bits, strategy })
+            })
+        })
+    })
+}
+
+/// zlib's `deflate_state`, for one call with all input.
+struct Deflater<'a> {
+    input: &'a [u8],
+    /// Input bytes read into the window.
+    read: usize,
+    w_size: usize,
+    w_mask: usize,
+    window: Vec<u8>,
+    prev: Vec<u16>,
+    head: Vec<u16>,
+    ins_h: usize,
+    hash_mask: usize,
+    hash_shift: u32,
+    block_start: isize,
+    match_length: usize,
+    prev_match: usize,
+    match_available: bool,
+    strstart: usize,
+    match_start: usize,
+    lookahead: usize,
+    prev_length: usize,
+    max_chain: usize,
+    max_lazy: usize,
+    good_match: usize,
+    nice_match: usize,
+    insert: usize,
+    level: u8,
+    strategy: Strategy,
+    blocks: Blocks,
+    /// The stream to compare with, block by block, and whether it differed.
+    target: Option<&'a [u8]>,
+    /// The target's tokens, compared as they are made (rejects early inside long blocks).
+    tokens: Option<&'a [Token]>,
+    made: usize,
+    checked: usize,
+    differs: bool,
+}
+
+impl<'a> Deflater<'a> {
+    fn new(input: &'a [u8], s: Settings, target: Option<&'a [u8]>) -> Self {
+        let w_size = 1usize << s.window_bits;
+        let hash_bits = u32::from(s.mem_level) + 7;
+        let (good, lazy, nice, chain) = CONFIG[usize::from(s.level)];
+        let lit_bufsize = 1usize << (s.mem_level + 6);
+        Self {
+            input,
+            read: 0,
+            w_size,
+            w_mask: w_size - 1,
+            window: vec![0; 2 * w_size],
+            prev: vec![0; w_size],
+            head: vec![0; 1 << hash_bits],
+            ins_h: 0,
+            hash_mask: (1 << hash_bits) - 1,
+            hash_shift: hash_bits.div_ceil(3),
+            block_start: 0,
+            match_length: MIN_MATCH - 1,
+            prev_match: 0,
+            match_available: false,
+            strstart: 0,
+            match_start: 0,
+            lookahead: 0,
+            prev_length: MIN_MATCH - 1,
+            max_chain: chain,
+            max_lazy: lazy,
+            good_match: good,
+            nice_match: nice,
+            insert: 0,
+            level: s.level,
+            strategy: s.strategy,
+            blocks: Blocks::new(lit_bufsize, s.level == 0, s.strategy == Strategy::Fixed),
+            target,
+            tokens: None,
+            made: 0,
+            checked: 0,
+            differs: false,
+        }
+    }
+
+    /// Tallies a literal, checked against the target's tokens; whether the block is full.
+    #[inline(always)]
+    fn literal(&mut self, byte: u8) -> bool {
+        if let Some(t) = self.tokens {
+            if t.get(self.made) != Some(&Token::Literal(byte)) {
+                self.differs = true;
+            }
+            self.made += 1;
+        }
+        self.blocks.literal(byte)
+    }
+
+    /// Tallies a copy, checked as [`Deflater::literal`].
+    #[inline(always)]
+    fn copy(&mut self, dist: usize, len: usize) -> bool {
+        if let Some(t) = self.tokens {
+            #[allow(clippy::cast_possible_truncation)]
+            if t.get(self.made) != Some(&Token::Copy { len: len as u16, dist: dist as u16 }) {
+                self.differs = true;
+            }
+            self.made += 1;
+        }
+        self.blocks.copy(dist, len)
+    }
+
+    fn run(&mut self) {
+        if self.level == 0 {
+            self.stored();
+            return;
+        }
+        match self.strategy {
+            Strategy::HuffmanOnly => self.huff(),
+            Strategy::Rle => self.rle(),
+            _ if self.level <= 3 => self.fast(),
+            _ => self.slow(),
+        }
+    }
+
+    const fn max_dist(&self) -> usize {
+        self.w_size - MIN_LOOKAHEAD
+    }
+
+    #[inline(always)]
+    fn update_hash(&mut self, c: u8) {
+        self.ins_h = ((self.ins_h << self.hash_shift) ^ usize::from(c)) & self.hash_mask;
+    }
+
+    /// Inserts the string at `at` into its hash chain; the chain's previous head.
+    #[inline(always)]
+    fn insert_string(&mut self, at: usize) -> usize {
+        self.update_hash(self.window[at + MIN_MATCH - 1]);
+        let head = self.head[self.ins_h];
+        self.prev[at & self.w_mask] = head;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.head[self.ins_h] = at as u16;
+        }
+        usize::from(head)
+    }
+
+    fn slide_hash(&mut self) {
+        let w = self.w_size;
+        #[allow(clippy::cast_possible_truncation)]
+        let slide = |p: &mut u16| *p = if usize::from(*p) >= w { (usize::from(*p) - w) as u16 } else { 0 };
+        self.head.iter_mut().for_each(slide);
+        self.prev.iter_mut().for_each(slide);
+    }
+
+    /// zlib's `fill_window`, with all input at hand.
+    fn fill_window(&mut self) {
+        let w = self.w_size;
+        loop {
+            let mut more = self.window.len() - self.lookahead - self.strstart;
+            if self.strstart >= w + self.max_dist() {
+                self.window.copy_within(w..w + (w - more), 0);
+                self.match_start = self.match_start.wrapping_sub(w);
+                self.strstart -= w;
+                #[allow(clippy::cast_possible_wrap)]
+                {
+                    self.block_start -= w as isize;
+                }
+                self.insert = self.insert.min(self.strstart);
+                self.slide_hash();
+                more += w;
+            }
+            if self.read == self.input.len() {
+                break;
+            }
+            let n = more.min(self.input.len() - self.read);
+            let at = self.strstart + self.lookahead;
+            self.window[at..at + n].copy_from_slice(&self.input[self.read..self.read + n]);
+            self.read += n;
+            self.lookahead += n;
+            if self.lookahead + self.insert >= MIN_MATCH {
+                let mut s = self.strstart - self.insert;
+                self.ins_h = usize::from(self.window[s]);
+                self.update_hash(self.window[s + 1]);
+                while self.insert > 0 {
+                    self.update_hash(self.window[s + MIN_MATCH - 1]);
+                    self.prev[s & self.w_mask] = self.head[self.ins_h];
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        self.head[self.ins_h] = s as u16;
+                    }
+                    s += 1;
+                    self.insert -= 1;
+                    if self.lookahead + self.insert < MIN_MATCH {
+                        break;
+                    }
+                }
+            }
+            if self.lookahead >= MIN_LOOKAHEAD || self.read == self.input.len() {
+                break;
+            }
+        }
+    }
+
+    /// zlib's `longest_match` from the chain starting at `cur`.
+    fn longest_match(&mut self, mut cur: usize) -> usize {
+        let mut chain = self.max_chain;
+        let scan = self.strstart;
+        let mut best = self.prev_length;
+        let mut nice = self.nice_match;
+        let limit = scan.saturating_sub(self.max_dist());
+        if self.prev_length >= self.good_match {
+            chain >>= 2;
+        }
+        nice = nice.min(self.lookahead);
+        let w = &self.window;
+        let (mut end1, mut end) = (w[scan + best - 1], w[scan + best]);
+        loop {
+            let m = cur;
+            if w[m + best] == end && w[m + best - 1] == end1 && w[m] == w[scan] && w[m + 1] == w[scan + 1] {
+                // zlib takes the third bytes as equal (same hash) and compares from the fourth.
+                let len = 3 + w[scan + 3..scan + MAX_MATCH]
+                    .iter()
+                    .zip(&w[m + 3..m + MAX_MATCH])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if len > best {
+                    self.match_start = m;
+                    best = len;
+                    if len >= nice {
+                        break;
+                    }
+                    end1 = w[scan + best - 1];
+                    end = w[scan + best];
+                }
+            }
+            cur = usize::from(self.prev[cur & self.w_mask]);
+            chain -= 1;
+            if cur <= limit || chain == 0 {
+                break;
+            }
+        }
+        best.min(self.lookahead)
+    }
+
+    /// Ends the block (`last` or not), then compares what has been written with the target.
+    #[allow(clippy::cast_possible_wrap)]
+    fn flush_block(&mut self, last: bool) {
+        let len = (self.strstart as isize - self.block_start).unsigned_abs();
+        let stored = usize::try_from(self.block_start).ok().map(|b| &self.window[b..b + len]);
+        self.blocks.flush(stored, len, last);
+        self.block_start = self.strstart as isize;
+        self.check();
+    }
+
+    fn check(&mut self) {
+        let Some(target) = self.target else {
+            return;
+        };
+        let out = &self.blocks.bits.out;
+        if target.get(self.checked..out.len()) != out.get(self.checked..) {
+            self.differs = true;
+        }
+        self.checked = out.len();
+    }
+
+    /// Lookahead for the next step; false at the end of the input.
+    fn ensure_lookahead(&mut self, need: usize) -> bool {
+        if self.lookahead < need {
+            self.fill_window();
+            if self.lookahead == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self) {
+        self.insert = self.strstart.min(MIN_MATCH - 1);
+        self.flush_block(true);
+    }
+
+    /// Levels 1–3: no lazy matching; strings inside long matches are not inserted.
+    fn fast(&mut self) {
+        while !self.differs {
+            if !self.ensure_lookahead(MIN_LOOKAHEAD) {
+                break;
+            }
+            let mut hash_head = 0;
+            if self.lookahead >= MIN_MATCH {
+                hash_head = self.insert_string(self.strstart);
+            }
+            if hash_head != 0 && self.strstart - hash_head <= self.max_dist() {
+                self.match_length = self.longest_match(hash_head);
+            }
+            let full;
+            if self.match_length >= MIN_MATCH {
+                full = self.copy(self.strstart - self.match_start, self.match_length);
+                self.lookahead -= self.match_length;
+                if self.match_length <= self.max_lazy && self.lookahead >= MIN_MATCH {
+                    self.match_length -= 1;
+                    while self.match_length > 0 {
+                        self.strstart += 1;
+                        self.insert_string(self.strstart);
+                        self.match_length -= 1;
+                    }
+                    self.strstart += 1;
+                } else {
+                    self.strstart += self.match_length;
+                    self.match_length = 0;
+                    self.ins_h = usize::from(self.window[self.strstart]);
+                    self.update_hash(self.window[self.strstart + 1]);
+                }
+            } else {
+                full = self.literal(self.window[self.strstart]);
+                self.lookahead -= 1;
+                self.strstart += 1;
+            }
+            if full {
+                self.flush_block(false);
+            }
+        }
+        if !self.differs {
+            self.finish();
+        }
+    }
+
+    /// Levels 4–9: lazy matching.
+    fn slow(&mut self) {
+        while !self.differs {
+            if !self.ensure_lookahead(MIN_LOOKAHEAD) {
+                break;
+            }
+            let mut hash_head = 0;
+            if self.lookahead >= MIN_MATCH {
+                hash_head = self.insert_string(self.strstart);
+            }
+            self.prev_length = self.match_length;
+            self.prev_match = self.match_start;
+            self.match_length = MIN_MATCH - 1;
+            if hash_head != 0 && self.prev_length < self.max_lazy && self.strstart - hash_head <= self.max_dist() {
+                self.match_length = self.longest_match(hash_head);
+                if self.match_length <= 5
+                    && (self.strategy == Strategy::Filtered
+                        || (self.match_length == MIN_MATCH && self.strstart.wrapping_sub(self.match_start) > TOO_FAR))
+                {
+                    self.match_length = MIN_MATCH - 1;
+                }
+            }
+            if self.prev_length >= MIN_MATCH && self.match_length <= self.prev_length {
+                let max_insert = self.strstart + self.lookahead - MIN_MATCH;
+                let full = self.copy(self.strstart - 1 - self.prev_match, self.prev_length);
+                self.lookahead -= self.prev_length - 1;
+                self.prev_length -= 2;
+                while self.prev_length > 0 {
+                    self.strstart += 1;
+                    if self.strstart <= max_insert {
+                        self.insert_string(self.strstart);
+                    }
+                    self.prev_length -= 1;
+                }
+                self.match_available = false;
+                self.match_length = MIN_MATCH - 1;
+                self.strstart += 1;
+                if full {
+                    self.flush_block(false);
+                }
+            } else if self.match_available {
+                if self.literal(self.window[self.strstart - 1]) {
+                    self.flush_block(false);
+                }
+                self.strstart += 1;
+                self.lookahead -= 1;
+            } else {
+                self.match_available = true;
+                self.strstart += 1;
+                self.lookahead -= 1;
+            }
+        }
+        if self.differs {
+            return;
+        }
+        if self.match_available {
+            self.literal(self.window[self.strstart - 1]);
+            self.match_available = false;
+        }
+        self.finish();
+    }
+
+    /// `Z_RLE`: runs of the byte before, at distance one.
+    fn rle(&mut self) {
+        while !self.differs {
+            if !self.ensure_lookahead(MAX_MATCH + 1) {
+                break;
+            }
+            self.match_length = 0;
+            if self.lookahead >= MIN_MATCH && self.strstart > 0 {
+                let w = &self.window;
+                let s = self.strstart;
+                let b = w[s - 1];
+                if w[s] == b && w[s + 1] == b && w[s + 2] == b {
+                    let run = 3 + w[s + 3..s + MAX_MATCH].iter().take_while(|&&c| c == b).count();
+                    self.match_length = run.min(self.lookahead);
+                }
+            }
+            let full = if self.match_length >= MIN_MATCH {
+                let full = self.copy(1, self.match_length);
+                self.lookahead -= self.match_length;
+                self.strstart += self.match_length;
+                self.match_length = 0;
+                full
+            } else {
+                let full = self.literal(self.window[self.strstart]);
+                self.lookahead -= 1;
+                self.strstart += 1;
+                full
+            };
+            if full {
+                self.flush_block(false);
+            }
+        }
+        if !self.differs {
+            self.insert = 0;
+            self.flush_block(true);
+        }
+    }
+
+    /// `Z_HUFFMAN_ONLY`: literals only.
+    fn huff(&mut self) {
+        while !self.differs {
+            if !self.ensure_lookahead(1) {
+                break;
+            }
+            self.match_length = 0;
+            let full = self.literal(self.window[self.strstart]);
+            self.lookahead -= 1;
+            self.strstart += 1;
+            if full {
+                self.flush_block(false);
+            }
+        }
+        if !self.differs {
+            self.insert = 0;
+            self.flush_block(true);
+        }
+    }
+
+    /// Level 0, output space for whole blocks: stored blocks of 65535 bytes, the last one
+    /// with the rest (empty for empty input).
+    fn stored(&mut self) {
+        let mut chunks = self.input.chunks(MAX_STORED).peekable();
+        if chunks.peek().is_none() {
+            self.blocks.stored_block(&[], true);
+        }
+        while let Some(chunk) = chunks.next() {
+            self.blocks.stored_block(chunk, chunks.peek().is_none());
+            self.check();
+            if self.differs {
+                return;
+            }
+        }
+        self.check();
+    }
+}
