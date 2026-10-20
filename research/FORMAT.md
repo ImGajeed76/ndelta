@@ -794,11 +794,12 @@ kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 el
 of `ndelta_deflate::correct`, kind 6 a PNG stream (as kind 2) whose header bytes are followed
 by them. Corrections rebuild any deflate stream (one complete stream, all its bits) from its
 plain text, given as `rebuild(plain, corrections)`; the encoder checks that they do. They are a
-version byte (1), the predictor's settings (11 bytes: zlib's good, lazy and nice lengths and
-chain length as little-endian 16-bit values, nice 3–258, lazy and good at most 258, chain
-1–8192; flags: bit 0 TOO_FAR, bit 1 filtered, bit 2 four-byte hashes, bit 3 lazy matching,
-bit 4 miniz's hash, other bits invalid; hash bits 8–16; window bits 9–15), a byte saying how
-wrong guesses are coded (0 runs, 1 flags), then a binary adaptive range coder's bytes (LZMA's
+version byte (1), the predictor's settings (a byte: zlib's level 1–9 whose good, lazy and
+nice lengths and chain length they are, or 0 and those four as little-endian 16-bit values,
+nice 3–258, lazy and good at most 258, chain 1–8192; a flags byte: bit 0 TOO_FAR, bit 1
+filtered, bit 2 four-byte hashes, bit 3 lazy matching (as the level's, if one is named), bit 4
+miniz's hash, bit 5 wrong guesses coded by flags rather than runs, other bits invalid; hash
+bits 8–16; window bits 9–15), then a binary adaptive range coder's bytes (LZMA's
 coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
 left out).
 

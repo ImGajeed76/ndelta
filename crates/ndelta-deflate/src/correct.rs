@@ -30,6 +30,10 @@ const TOO_FAR: usize = 4096;
 const FALLBACK_BITS: u32 = 15;
 /// Candidates walked to place a distance the guess got wrong.
 const HOPS: usize = 256;
+/// Streams with at most this much plain text have their best `FULL_TRIES` settings coded in
+/// full, the smallest kept.
+const FULL_TRY_MAX: usize = 8 << 20;
+const FULL_TRIES: usize = 3;
 /// Plain bytes over which the predictor's settings are chosen.
 const TRIAL: usize = 1 << 18;
 
@@ -73,9 +77,6 @@ struct Params {
 /// The longest chain the predictor walks (twice zlib's level 9): it bounds the rebuild's work.
 const MAX_CHAIN: u16 = 8192;
 
-/// Bytes of `Params` after the version byte.
-const PARAMS: usize = 11;
-
 impl Params {
     /// zlib's level (1–9) with the other settings.
     #[allow(clippy::cast_possible_truncation)]
@@ -96,30 +97,54 @@ impl Params {
         }
     }
 
-    fn write(self, out: &mut Vec<u8>) {
-        for v in [self.good, self.lazy, self.nice, self.chain] {
-            out.extend_from_slice(&v.to_le_bytes());
+    /// The level of zlib's table these lengths, chain and lazy matching are, if any.
+    fn table_level(self) -> Option<u8> {
+        (1..=9u8).find(|&l| {
+            let t = Self::level(l, self.hash_bits, self.too_far, self.filtered, self.four, self.window_bits);
+            (t.good, t.lazy, t.nice, t.chain, t.slow) == (self.good, self.lazy, self.nice, self.chain, self.slow)
+        })
+    }
+
+    /// The settings, and `flags` (how wrong guesses are coded): zlib's table level (or 0 and
+    /// the four lengths), a flags byte, the hash and window bits.
+    fn write(self, out: &mut Vec<u8>, flags: bool) {
+        match self.table_level() {
+            Some(l) => out.push(l),
+            None => {
+                out.push(0);
+                for v in [self.good, self.lazy, self.nice, self.chain] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
         out.extend_from_slice(&[
             u8::from(self.too_far)
                 | u8::from(self.filtered) << 1
                 | u8::from(self.four) << 2
                 | u8::from(self.slow) << 3
-                | u8::from(self.miniz) << 4,
+                | u8::from(self.miniz) << 4
+                | u8::from(flags) << 5,
             self.hash_bits,
             self.window_bits,
         ]);
     }
 
-    fn read(data: &[u8]) -> Option<Self> {
-        let d = data.first_chunk::<PARAMS>()?;
-        let at = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
-        let (flags, hash_bits, window_bits) = (d[8], d[9], d[10]);
-        let p = Self {
-            good: at(0),
-            lazy: at(1),
-            nice: at(2),
-            chain: at(3),
+    /// The settings and the flags of [`Params::write`], and the bytes they took.
+    fn read(data: &[u8]) -> Option<(Self, bool, usize)> {
+        let level = *data.first()?;
+        let (lengths, at) = if level == 0 {
+            let d = data.get(1..9)?;
+            let v = |i: usize| u16::from_le_bytes([d[2 * i], d[2 * i + 1]]);
+            (Some([v(0), v(1), v(2), v(3)]), 9)
+        } else {
+            (None, 1)
+        };
+        let &[flags, hash_bits, window_bits] = data.get(at..)?.first_chunk::<3>()?;
+        let mut p = Self {
+            good: 0,
+            lazy: 0,
+            nice: 0,
+            chain: 0,
             slow: flags & 8 != 0,
             hash_bits,
             too_far: flags & 1 != 0,
@@ -128,7 +153,18 @@ impl Params {
             window_bits,
             miniz: flags & 16 != 0,
         };
-        let ok = flags < 32
+        match lengths {
+            Some([good, lazy, nice, chain]) => (p.good, p.lazy, p.nice, p.chain) = (good, lazy, nice, chain),
+            None if level <= 9 => {
+                let t = Self::level(level, hash_bits, p.too_far, p.filtered, p.four, window_bits);
+                (p.good, p.lazy, p.nice, p.chain) = (t.good, t.lazy, t.nice, t.chain);
+                if p.slow != t.slow {
+                    return None;
+                }
+            }
+            None => return None,
+        }
+        let ok = flags < 64
             && !(p.four && p.miniz)
             && (8..=16).contains(&hash_bits)
             && (9..=15).contains(&window_bits)
@@ -137,7 +173,7 @@ impl Params {
             && usize::from(p.lazy) <= MAX_MATCH
             && usize::from(p.good) <= MAX_MATCH
             && (1..=MAX_CHAIN).contains(&p.chain);
-        ok.then_some(p)
+        ok.then_some((p, flags & 32 != 0, at + 3))
     }
 }
 
@@ -539,7 +575,7 @@ pub struct Stats {
 /// The make-up of the corrections of `stream` (research).
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
-    let best = choose(stream);
+    let best = choose(stream)[0];
     let mut st = Stats { settings: format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, &mut st);
     st
@@ -655,17 +691,16 @@ fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
 
 /// Codes the tokens of `stream` (inflated with its tokens) against the predictor: the
 /// smaller of the two ways to say which guesses are wrong (runs, or a flag per token in the
-/// context of the guess), with the way's byte in front.
-fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> Vec<u8> {
+/// context of the guess), and which it is (flags).
+fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
     let mut why = Vec::new();
     let wrongs = guesses_in(stream, p, usize::MAX, None, st, Some(&mut why));
-    let mut best: Option<Vec<u8>> = None;
+    let mut best: Option<(bool, Vec<u8>)> = None;
     for flags in [false, true] {
         let mut stats = st.clone();
-        let mut out = vec![u8::from(flags)];
-        out.extend_from_slice(&code(stream, &wrongs, &why, flags, &mut stats));
-        if best.as_ref().is_none_or(|b| out.len() < b.len()) {
-            best = Some(out);
+        let out = code(stream, &wrongs, &why, flags, &mut stats);
+        if best.as_ref().is_none_or(|b| out.len() < b.1.len()) {
+            best = Some((flags, out));
             *st = stats;
         }
     }
@@ -842,7 +877,7 @@ fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header
 
 /// The predictor's settings with the fewest wrong guesses over the first `TRIAL` plain
 /// bytes: the level (with three- or four-byte hashes), then the hash size, then the filters.
-fn choose(stream: &Stream) -> Params {
+fn choose(stream: &Stream) -> Vec<Params> {
     // Stretches spread over the text (a stream can change its ways after its start): short
     // ones to rank the settings, longer ones to pick among the best few.
     let n = stream.plain.len();
@@ -886,6 +921,7 @@ fn choose(stream: &Stream) -> Params {
         rank(Params { window_bits: 15, ..base }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
+    let untuned: Vec<Params> = ranked.iter().take(2).map(|r| r.1).collect();
     // The table's lengths and chain set free, one at a time while that helps.
     let (mut score, mut cur) = ranked[0];
     for _ in 0..3 {
@@ -923,14 +959,16 @@ fn choose(stream: &Stream) -> Params {
         }
     }
     ranked.sort_by_key(|r| r.0);
-    let mut best = (usize::MAX, cur);
-    for &(_, p) in ranked.iter().take(4) {
-        let w = wrong(p, &long);
-        if w < best.0 {
-            best = (w, p);
+    // The best few on the short stretches, and the best before tuning (tuning can fit the
+    // short stretches only), ranked on the long ones.
+    let mut finalists: Vec<(usize, Params)> = Vec::new();
+    for p in ranked.iter().take(4).map(|r| r.1).chain(untuned) {
+        if !finalists.iter().any(|f| f.1 == p) {
+            finalists.push((wrong(p, &long), p));
         }
     }
-    best.1
+    finalists.sort_by_key(|f| f.0);
+    finalists.into_iter().map(|f| f.1).collect()
 }
 
 /// The corrections that rebuild the raw deflate stream `raw` from its plain text, if the
@@ -947,11 +985,20 @@ pub fn corrections(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// As [`corrections`], for a stream already inflated with its tokens.
 #[must_use]
 pub fn corrections_inflated(stream: &Stream, raw: &[u8]) -> Option<Vec<u8>> {
-    let best = choose(stream);
-    let body = encode_inner(stream, best, &mut Stats::default());
-    let mut out = vec![VERSION];
-    best.write(&mut out);
-    out.extend_from_slice(&body);
+    // Up to `FULL_TRIES` of the finalists coded in full where the text is small enough.
+    let finalists = choose(stream);
+    let tries = if stream.plain.len() <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
+    let mut best: Option<Vec<u8>> = None;
+    for p in finalists.into_iter().take(tries) {
+        let mut out = vec![VERSION];
+        let (flags, body) = encode_inner(stream, p, &mut Stats::default());
+        p.write(&mut out, flags);
+        out.extend_from_slice(&body);
+        if best.as_ref().is_none_or(|b| out.len() < b.len()) {
+            best = Some(out);
+        }
+    }
+    let out = best?;
     (rebuild(&stream.plain, &out).ok()? == raw).then_some(out)
 }
 
@@ -1029,13 +1076,8 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
     if corrections.first() != Some(&VERSION) {
         return Err(Error::Corrupt);
     }
-    let p = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
-    let flags = match corrections.get(1 + PARAMS) {
-        Some(0) => false,
-        Some(1) => true,
-        _ => return Err(Error::Corrupt),
-    };
-    let mut d = Decoder::new(&corrections[2 + PARAMS..]);
+    let (p, flags, used) = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
+    let mut d = Decoder::new(&corrections[1 + used..]);
     let mut prev_ok = 1usize;
     let mut m = Model::new();
     let mut pr = Predictor::new(plain, p);
