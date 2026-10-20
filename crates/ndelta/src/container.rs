@@ -56,6 +56,9 @@ struct Scan {
     /// Whether it may name streams rebuilt from `ndelta_deflate::correct` corrections
     /// ([`Kind::Corrected`]).
     correct: bool,
+    /// Whether it may name streams whose corrections also guess from a base stream
+    /// ([`Kind::Followed`]).
+    follow: bool,
 }
 
 impl Scan {
@@ -64,6 +67,7 @@ impl Scan {
     const PNG: u64 = 4;
     const ZLIB: u64 = 8;
     const CORRECT: u64 = 16;
+    const FOLLOW: u64 = 32;
 
     fn flags(self) -> u64 {
         (u64::from(self.xz) * Self::XZ)
@@ -71,10 +75,11 @@ impl Scan {
             | (u64::from(self.png) * Self::PNG)
             | (u64::from(self.zlib) * Self::ZLIB)
             | (u64::from(self.correct) * Self::CORRECT)
+            | (u64::from(self.follow) * Self::FOLLOW)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -83,6 +88,7 @@ impl Scan {
             png: flags & Self::PNG != 0,
             zlib: flags & Self::ZLIB != 0,
             correct: flags & Self::CORRECT != 0,
+            follow: flags & Self::FOLLOW != 0,
         })
     }
 }
@@ -251,6 +257,24 @@ enum Kind {
     Corrected = 5,
     /// A PNG's stream so rebuilt: its chunk sizes, zlib header and the corrections.
     CorrectedPng = 6,
+    /// A deflate stream rebuilt from corrections that also guess from a stream of the base
+    /// ([`Scan::FOLLOW`]): the index of that stream among the base's, and the corrections.
+    Followed = 7,
+    /// A PNG's stream so rebuilt: the index of the base's stream, its chunk sizes, zlib header
+    /// and the corrections.
+    FollowedPng = 8,
+}
+
+impl Kind {
+    /// Whether it is a PNG's stream.
+    const fn png(self) -> bool {
+        matches!(self, Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng)
+    }
+
+    /// Whether it is rebuilt from corrections.
+    const fn corrected(self) -> bool {
+        matches!(self, Self::Corrected | Self::CorrectedPng | Self::Followed | Self::FollowedPng)
+    }
 }
 
 /// A compressed stream in the data: where its compressed bytes are, and its plain text.
@@ -714,6 +738,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
         png: wanted.png && all().any(|s| s.kind == Kind::Png),
         zlib: false,
         correct: false,
+        follow: false,
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
     if wanted.xz && !used.xz && total >= MAX_PLAIN {
@@ -792,7 +817,7 @@ pub(crate) fn encode(
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let xz = cfg!(feature = "xz") && options.tuned().level > crate::DEFAULT_LEVEL;
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false });
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false });
     if found.is_empty() {
         return None;
     }
@@ -809,7 +834,16 @@ pub(crate) fn encode(
     let threads = options.thread_count();
     let analysed = parallel_map(&changed, threads, |&k| {
         let s = &found[k];
-        corrections(s, &new[s.start..s.start + s.len], threads)
+        let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, &base_streams, base));
+        let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads)?;
+        // Large corrections can cost more than they save: then the stream stays compressed.
+        if kind.corrected()
+            && data.len() * DOUBTFUL_SHARE > raw.len()
+            && !expansion_pays(options, base, other.map(|k| &base_streams[k]), s, raw, data.len())
+        {
+            return None;
+        }
+        Some((kind, data))
     });
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -820,7 +854,8 @@ pub(crate) fn encode(
     for (&k, these) in changed.iter().zip(analysed) {
         let Some((kind, these)) = these else { continue };
         scan.zlib |= matches!(kind, Kind::Zlib | Kind::ZlibPng);
-        scan.correct |= matches!(kind, Kind::Corrected | Kind::CorrectedPng);
+        scan.correct |= kind.corrected();
+        scan.follow |= matches!(kind, Kind::Followed | Kind::FollowedPng);
         let s = &mut found[k];
         s.kind = kind;
         new_names.push(s.name.clone());
@@ -873,7 +908,7 @@ pub(crate) fn encode(
     let rebuilt: usize = plain_ranges
         .iter()
         .zip(&manifest)
-        .map(|(r, m)| if matches!(m.1, Kind::Png | Kind::ZlibPng | Kind::CorrectedPng) { r.len() * PNG_REBUILD_COST } else { r.len() })
+        .map(|(r, m)| if m.1.png() { r.len() * PNG_REBUILD_COST } else { r.len() })
         .sum();
     let work = rebuilt + base_plain.len();
     #[cfg(feature = "research")]
@@ -885,41 +920,118 @@ pub(crate) fn encode(
     Some((out, work, scan.png))
 }
 
+/// Streams whose corrections are at least `1 / DOUBTFUL_SHARE` of their compressed bytes are
+/// expanded only where [`expansion_pays`].
+const DOUBTFUL_SHARE: usize = 20;
+
+/// The base stream most like new stream `s` (its index): the zip entry of the same name, else
+/// the base's stream of the same kind (PNG or not) whose plain text is closest in length.
+fn counterpart(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> Option<usize> {
+    if let Some(name) = &s.name {
+        let name = &new[name.clone()];
+        if let Some(k) = base_streams.iter().position(|b| b.name.as_ref().is_some_and(|n| &base[n.clone()] == name)) {
+            return Some(k);
+        }
+    }
+    (0..base_streams.len())
+        .filter(|&k| base_streams[k].kind.png() == s.kind.png() && base_streams[k].kind != Kind::Xz)
+        .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
+}
+
+/// The raw deflate data of stream `s` of `data` (of a PNG's, inside its zlib stream).
+fn raw_deflate(data: &[u8], start: usize, len: usize, png: bool) -> Option<std::borrow::Cow<'_, [u8]>> {
+    let bytes = data.get(start..start + len)?;
+    if !png {
+        return Some(bytes.into());
+    }
+    let (_, _, zlib) = idat_chunks(bytes, 4)?;
+    Some(zlib.get(2..zlib.len().checked_sub(4)?)?.to_vec().into())
+}
+
+/// A base stream's tokens to guess from (`ndelta_deflate::correct::Base`): its inflated
+/// stream, as both sides inflate it.
+fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<ndelta_deflate::inflate::Stream> {
+    let raw = raw_deflate(data, start, len, png)?;
+    ndelta_deflate::inflate::inflate_tokens(&raw, MAX_STREAM_PLAIN).ok()
+}
+
+/// Whether expanding new stream `s` (compressed bytes `raw`, rebuilt by `corrections` bytes)
+/// pays: whether a delta of its plain text against `other`'s, plus the corrections, is smaller
+/// than one of its compressed bytes against `other`'s (both at the level asked for).
+fn expansion_pays(options: Options, base: &[u8], other: Option<&Stream>, s: &Stream, raw: &[u8], corrections: usize) -> bool {
+    let quick = options.containers(false).threads(1);
+    let (base_plain, base_raw): (&[u8], &[u8]) = match other {
+        Some(b) => (&b.plain, &base[b.start..b.start + b.len]),
+        None => (&[], &[]),
+    };
+    crate::encode_with(base_plain, &s.plain, quick).len() + corrections < crate::encode_with(base_raw, raw, quick).len()
+}
+
 /// What rebuilds the `compressed` bytes of stream `s` from its plain text, if they can be
 /// rebuilt exactly: the kind of rebuild ([`Kind::Zlib`] where zlib's deflate writes them,
-/// else [`Kind::Corrected`]) and its data.
-fn corrections(s: &Stream, compressed: &[u8], threads: usize) -> Option<(Kind, Vec<u8>)> {
+/// else [`Kind::Corrected`], or [`Kind::Followed`] where the corrections guess from the base
+/// stream `other`: its index, the base and the stream) and its data.
+fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize) -> Option<(Kind, Vec<u8>)> {
+    // The base stream is guessed from if it is a deflate stream of the same kind.
+    let other = other.filter(|o| o.2.kind != Kind::Xz && o.2.kind.png() == s.kind.png());
+    let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png()));
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
-        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng => png_corrections(compressed, &s.plain),
-        Kind::Deflate | Kind::Zlib | Kind::Corrected => {
-            let (zlib, data) = deflate_rebuild(compressed, &s.plain)?;
-            Some((if zlib { Kind::Zlib } else { Kind::Corrected }, data))
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source),
+        Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
+            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source)?;
+            if zlib {
+                return Some((Kind::Zlib, data));
+            }
+            Some(with_base(Kind::Corrected, Kind::Followed, followed, data))
         }
     }
 }
 
+/// A base stream to guess from: its index among the base's streams, the base, where the
+/// stream is in it and whether it is a PNG's.
+type Source<'a> = Option<(usize, &'a [u8], usize, usize, bool)>;
+
+/// Data of corrections that guess from the base stream `followed` (its index) as kind
+/// `followed`, with the index in front; else as kind `plain`.
+fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Vec<u8>) -> (Kind, Vec<u8>) {
+    match followed {
+        Some(k) => {
+            let mut out = Vec::with_capacity(data.len() + 4);
+            write_varint(&mut out, k as u64);
+            out.extend_from_slice(&data);
+            (followed_kind, out)
+        }
+        None => (plain, data),
+    }
+}
+
 /// What rebuilds the raw deflate stream `deflate` from `plain`: a zlib recipe (`true`) if
-/// zlib's deflate writes it, else corrections.
-fn deflate_rebuild(deflate: &[u8], plain: &[u8]) -> Option<(bool, Vec<u8>)> {
+/// zlib's deflate writes it, else corrections, which may guess from the base stream `source`
+/// (then its index).
+fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>) -> Option<(bool, Vec<u8>, Option<usize>)> {
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
     }
     if let Some(recipe) = ndelta_deflate::zlib::find_recipe(&inflated, deflate) {
-        return Some((true, recipe.to_bytes()));
+        return Some((true, recipe.to_bytes(), None));
     }
-    Some((false, ndelta_deflate::correct::corrections_inflated(&inflated, deflate)?))
+    let tokens = source.and_then(|(_, base, start, len, png)| base_tokens(base, start, len, png));
+    let base = tokens.as_ref().and_then(ndelta_deflate::correct::Base::new);
+    let data = ndelta_deflate::correct::corrections_reusing(&inflated, deflate, base.as_ref())?;
+    let followed = source.filter(|_| ndelta_deflate::correct::reuses(&data)).map(|s| s.0);
+    Some((false, data, followed))
 }
 
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
 /// the chunk sizes, the zlib header and a zlib recipe or corrections, if the chunks come out
 /// exactly as they are (their CRCs and the Adler-32 checksum right).
-fn png_corrections(compressed: &[u8], plain: &[u8]) -> Option<(Kind, Vec<u8>)> {
+fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>) -> Option<(Kind, Vec<u8>)> {
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
     let adler = adler32(plain);
@@ -929,14 +1041,17 @@ fn png_corrections(compressed: &[u8], plain: &[u8]) -> Option<(Kind, Vec<u8>)> {
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    let (is_zlib, data) = deflate_rebuild(deflate, plain)?;
+    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source)?;
     out.extend_from_slice(&data);
-    Some((if is_zlib { Kind::ZlibPng } else { Kind::CorrectedPng }, out))
+    if is_zlib {
+        return Some((Kind::ZlibPng, out));
+    }
+    Some(with_base(Kind::CorrectedPng, Kind::FollowedPng, followed, out))
 }
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
 /// new data of `new_len` bytes (12 for each chunk at least).
-fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool) -> Option<Vec<u8>> {
+fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&ndelta_deflate::correct::Base<'_>>) -> Option<Vec<u8>> {
     let mut pos = 0;
     let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
@@ -944,13 +1059,41 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool) -> Option
     let deflate = if zlib {
         ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(data)?)
     } else {
-        ndelta_deflate::correct::rebuild(plain, data).ok()?
+        ndelta_deflate::correct::rebuild_reusing(plain, data, base).ok()?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
     zlib.extend_from_slice(&deflate);
     zlib.extend_from_slice(&adler32(plain).to_be_bytes());
     idat_frame(&zlib, &sizes)
+}
+
+/// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
+/// `new_len` bytes), with the base and where its streams are for those that guess from one.
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[(usize, usize, bool)])) -> Option<Vec<u8>> {
+    // The base's stream the corrections guess from, inflated again with its tokens.
+    let (tokens, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng) {
+        let mut pos = 0;
+        let k = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
+        let &(start, len, png) = places.get(k)?;
+        if png != (kind == Kind::FollowedPng) {
+            return None;
+        }
+        (Some(base_tokens(base, start, len, png)?), &these[pos..])
+    } else {
+        (None, these)
+    };
+    let follow = match &tokens {
+        Some(t) => Some(ndelta_deflate::correct::Base::new(t)?),
+        None => None,
+    };
+    match kind {
+        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
+        Kind::Zlib => Some(ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(these)?)),
+        Kind::Corrected => ndelta_deflate::correct::rebuild(plain, these).ok(),
+        Kind::Followed => ndelta_deflate::correct::rebuild_reusing(plain, these, follow.as_ref()).ok(),
+        _ => None,
+    }
 }
 
 /// `f` of each item, in order, on up to `threads` threads taking the next item as they finish
@@ -989,6 +1132,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
             png: false,
             zlib: false,
             correct: false,
+            follow: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),
@@ -1068,6 +1212,8 @@ pub(crate) fn decode(
                 4 if scan.zlib => Kind::ZlibPng,
                 5 if scan.correct => Kind::Corrected,
                 6 if scan.correct => Kind::CorrectedPng,
+                7 if scan.follow => Kind::Followed,
+                8 if scan.follow => Kind::FollowedPng,
                 _ => return Err(Error::Corrupt),
             }
         } else {
@@ -1082,6 +1228,8 @@ pub(crate) fn decode(
         }
     }
     let mut base_streams = streams(base, scan);
+    // Where the base's streams are, for those the corrections guess from.
+    let base_places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     for &(k, kind, table) in remaps {
@@ -1125,12 +1273,7 @@ pub(crate) fn decode(
         if kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
         }
-        match kind {
-            Kind::ZlibPng | Kind::CorrectedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng),
-            Kind::Zlib => Some(ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(these)?)),
-            Kind::Corrected => ndelta_deflate::correct::rebuild(plain, these).ok(),
-            _ => None,
-        }
+        rebuild_stream(kind, plain, these, new_len, (base, &base_places))
     });
     let mut out = Vec::with_capacity(new_len);
     for ((raw, _, _, _), stream) in pieces.iter().zip(streams) {
@@ -1196,7 +1339,8 @@ mod tests {
         let (base, target) = (gzip(&old, 6), gzip(&new, 6));
         let delta = crate::encode(&base, &target);
         let plain = crate::encode_with(&base, &target, crate::Options::default().containers(false));
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        assert!(matches!(delta[1], 16 | 48), "{}", delta[1]);
         assert!(
             delta.len() * 20 < plain.len(),
             "{} vs {}",
@@ -1224,7 +1368,7 @@ mod tests {
         ]
         .concat();
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16 | 32]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
     }
 
@@ -1235,7 +1379,7 @@ mod tests {
         new[20_000] = b'%';
         let (base, target) = (gzip(&old, 9), gzip(&new, 9));
         let delta = crate::encode(&base, &target);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16]);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16 | 32]);
         for i in 1..delta.len() {
             for flip in [1u8, 0x80, 0xff] {
                 let mut bad = delta.clone();
@@ -1354,7 +1498,7 @@ mod tests {
         changed[60_000..60_040].copy_from_slice(&[7; 40]);
         let (base, new) = (png(&rows, 8192), png(&changed, 8192));
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4 | 16]);
+        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4 | 16 | 32]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
         assert!(delta.len() * 5 < plain.len(), "{} vs {}", delta.len(), plain.len());

@@ -26,6 +26,8 @@ use crate::trees::{
 
 /// First byte of corrections.
 const VERSION: u8 = 1;
+/// The version of corrections that guess from a base stream too.
+const VERSION_BASE: u8 = 2;
 const WINDOW: usize = 1 << 15;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
@@ -142,6 +144,11 @@ impl Params {
         ]);
     }
 
+    /// The bytes [`Params::write`] writes.
+    fn width(self) -> usize {
+        if self.table_level().is_some() { 4 } else { 12 }
+    }
+
     /// The settings and the flags of [`Params::write`], and the bytes they took.
     fn read(data: &[u8]) -> Option<(Self, bool, usize)> {
         let level = *data.first()?;
@@ -226,8 +233,9 @@ struct Predictor<'a> {
     why: usize,
 }
 
-/// Contexts of the right-guess flags (`Predictor::why`).
-const WHY: usize = 6;
+/// Contexts of the right-guess flags (`Predictor::why`, and guesses from a base stream).
+const WHY: usize = 7;
+const FOLLOWED: usize = 6;
 
 impl<'a> Predictor<'a> {
     fn new(plain: &'a [u8], p: Params) -> Self {
@@ -513,6 +521,18 @@ impl<'a> Predictor<'a> {
     }
 }
 
+/// The length of the bytes `a` and `b` (of the same length) end with alike.
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let mut n = 0;
+    for (x, y) in a.rchunks(8).zip(b.rchunks(8)) {
+        if x != y {
+            return n + x.iter().rev().zip(y.iter().rev()).take_while(|(p, q)| p == q).count();
+        }
+        n += x.len();
+    }
+    n
+}
+
 fn common(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     crate::zlib::common(&a[..n], &b[..n])
@@ -638,6 +658,158 @@ pub struct Stats {
     /// dynamic headers.
     #[allow(missing_docs)]
     pub cost: [f64; 4],
+    #[allow(missing_docs)]
+    pub followed: usize,
+    #[allow(missing_docs)]
+    pub followed_wrong: usize,
+    #[allow(missing_docs)]
+    pub untrusted: [usize; 2],
+}
+
+/// A base stream for [`corrections_reusing`]: its plain text, its tokens, where each starts,
+/// and the tokens found by the bytes around their start.
+#[derive(Debug)]
+pub struct Base<'a> {
+    plain: &'a [u8],
+    tokens: &'a [Token],
+    starts: Vec<u32>,
+    table: Vec<u32>,
+    bits: u32,
+}
+
+/// Bytes before and after a token's start that find it ...
+const KEY_BEFORE: usize = 8;
+const KEY_AFTER: usize = 8;
+/// ... and that must be the same where it is followed from.
+const SAME_BEFORE: usize = 32;
+const SAME_AFTER: usize = 16;
+
+impl<'a> Base<'a> {
+    /// The base stream inflated with its tokens (none if it is too large to follow).
+    #[must_use]
+    pub fn new(stream: &'a Stream) -> Option<Self> {
+        let plain = &stream.plain;
+        u32::try_from(plain.len()).ok()?;
+        u32::try_from(stream.tokens.len()).ok()?;
+        let mut starts = Vec::with_capacity(stream.tokens.len());
+        for b in &stream.blocks {
+            let mut pos = b.plain.start;
+            for &t in &stream.tokens[b.tokens.clone()] {
+                #[allow(clippy::cast_possible_truncation)]
+                starts.push(pos as u32);
+                pos += token_len(t);
+            }
+        }
+        let bits = (stream.tokens.len() * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
+        let mut base = Self { plain, tokens: &stream.tokens, starts, table: vec![0; 1 << bits], bits };
+        for j in 0..base.tokens.len() {
+            let q = base.starts[j] as usize;
+            if let Some(h) = base.key(plain, q) {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    base.table[h] = j as u32 + 1;
+                }
+            }
+        }
+        Some(base)
+    }
+
+    fn key(&self, plain: &[u8], at: usize) -> Option<usize> {
+        let bytes = plain.get(at.checked_sub(SAME_BEFORE)?..at + SAME_AFTER)?;
+        let a = u64::from_le_bytes(bytes[SAME_BEFORE - KEY_BEFORE..SAME_BEFORE].try_into().ok()?);
+        let b = u64::from_le_bytes(bytes[SAME_BEFORE..SAME_BEFORE + KEY_AFTER].try_into().ok()?);
+        let h = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(29);
+        #[allow(clippy::cast_possible_truncation)]
+        Some((h.wrapping_mul(0x1656_67b1_9e37_79f9) >> (64 - self.bits)) as usize)
+    }
+
+    /// The base's token whose start has the bytes around `pos` of `plain`.
+    fn find(&self, plain: &[u8], pos: usize) -> Option<usize> {
+        let j = (self.table[self.key(plain, pos)?] as usize).checked_sub(1)?;
+        let q = self.starts[j] as usize;
+        (self.plain.get(q - SAME_BEFORE..q + SAME_AFTER)? == &plain[pos - SAME_BEFORE..pos + SAME_AFTER]).then_some(j)
+    }
+}
+
+/// The guesses from a base stream: where the bytes around a position are those around the
+/// start of one of its tokens, that token, and while the tokens are the base's, the base's
+/// next tokens. Guesses are taken only where the stream is likely to have the base's token:
+/// a copy from where it has been the base's since (it could have had other matches), a
+/// literal once it has been for long; following `STRICT`ly, a copy only of the predictor's
+/// nice length or once the whole window is the base's.
+struct Follower<'b, 'a> {
+    base: Option<&'b Base<'a>>,
+    /// The base token at the last position, if it fits there.
+    last: Option<(usize, Token)>,
+    /// Where the stream has been the base's from (while it is).
+    since: usize,
+    strict: bool,
+    /// Tokens whose base token fit but was not taken: literals, copies (research).
+    untrusted: [usize; 2],
+}
+
+/// Ways of following a base stream ([`Follower`]).
+const LOOSE: u8 = 0;
+const STRICT: u8 = 1;
+
+/// Bytes of the base the stream has to have had before a literal of the base is guessed
+/// (following loosely).
+const LITERAL_SINCE: usize = 4096;
+
+impl<'b, 'a> Follower<'b, 'a> {
+    const fn new(base: Option<&'b Base<'a>>, way: u8) -> Self {
+        Self { base, last: None, since: 0, strict: way == STRICT, untrusted: [0; 2] }
+    }
+
+    /// The base's guess at the token at `pos` of `plain`, if it has one that fits there.
+    #[inline]
+    fn guess(&mut self, plain: &[u8], pos: usize, pr: &Predictor<'_>) -> Option<Token> {
+        let base = self.base?;
+        let next = self.last.take().map(|(j, _)| j + 1).filter(|&j| j < base.tokens.len());
+        let j = if let Some(j) = next {
+            j
+        } else {
+            let j = base.find(plain, pos)?;
+            // The text has been the base's (at this offset) from as far back as they agree,
+            // within a window.
+            let q = base.starts[j] as usize;
+            let reach = (WINDOW + MAX_MATCH).min(q).min(pos);
+            self.since = pos - common_suffix(&plain[pos - reach..pos], &base.plain[q - reach..q]);
+            j
+        };
+        let t = base.tokens[j];
+        let (fits, trusted) = match t {
+            Token::Literal(b) => (plain.get(pos) == Some(&b), pos - self.since >= if self.strict { WINDOW } else { LITERAL_SINCE }),
+            Token::Copy { len, dist } => {
+                let (len, dist) = (usize::from(len), usize::from(dist));
+                let fits = dist <= pos && len <= plain.len() - pos && pr.length_at(pos, dist) >= len;
+                (fits, dist <= pos - self.since && (!self.strict || len >= pr.nice || pos - self.since >= WINDOW))
+            }
+        };
+        if !fits {
+            return None;
+        }
+        self.last = Some((j, t));
+        if !trusted {
+            self.untrusted[usize::from(matches!(t, Token::Copy { .. }))] += 1;
+        }
+        trusted.then_some(t)
+    }
+
+    /// After the token `actual`: the base followed on only if it is the base's.
+    #[inline]
+    fn after(&mut self, actual: Token) {
+        if self.last.is_some_and(|(_, t)| t != actual) {
+            self.last = None;
+        }
+    }
+}
+
+const fn as_guess(t: Token) -> Option<(usize, usize)> {
+    match t {
+        Token::Literal(_) => None,
+        Token::Copy { len, dist } => Some((len as usize, dist as usize)),
+    }
 }
 
 /// The make-up of the corrections of `stream` (research).
@@ -660,17 +832,20 @@ struct Wrong {
     candidates: usize,
 }
 
-/// The predictor's wrong guesses over `stream`'s tokens up to the plain offset `stop`, over
-/// the plain ranges `sample` only (if given), and each token's guess context (`why`).
+/// The predictor's wrong guesses over `stream`'s tokens (only the first `cap + 1` of them:
+/// trials stop once they cannot rank), over the plain ranges `sample` only (if given), and
+/// each token's guess context (`why`).
 fn guesses_in(
     stream: &Stream,
     p: Params,
-    stop: usize,
+    cap: usize,
     sample: Option<&[(usize, usize)]>,
+    base: Option<(&Base<'_>, u8)>,
     st: &mut Stats,
     mut why: Option<&mut Vec<u8>>,
 ) -> Vec<Wrong> {
     let mut pr = Predictor::new(&stream.plain, p);
+    let mut follower = Follower::new(base.map(|b| b.0), base.map_or(LOOSE, |b| b.1));
     let mut out = Vec::new();
     let mut pos = 0;
     let mut index = 0;
@@ -698,10 +873,22 @@ fn guesses_in(
                     continue;
                 }
             }
-            let guess = pr.predict(pos);
+            let from_base = follower.guess(&stream.plain, pos, &pr);
+            let (guess, context) = match from_base {
+                Some(g) => {
+                    pr.insert_upto(pos);
+                    (as_guess(g), FOLLOWED)
+                }
+                None => (pr.predict(pos), pr.why),
+            };
+            follower.after(t);
+            if from_base.is_some() {
+                st.followed += 1;
+                st.followed_wrong += usize::from(from_base != Some(t));
+            }
             if let Some(w) = why.as_mut() {
                 #[allow(clippy::cast_possible_truncation)]
-                w.push(pr.why as u8);
+                w.push(context as u8);
             }
             let actual = match t {
                 Token::Literal(_) => None,
@@ -730,16 +917,17 @@ fn guesses_in(
                     }
                 }
                 out.push(w);
+                if out.len() > cap {
+                    return out;
+                }
             }
             let len = token_len(t);
             pr.advance(pos, len);
             pos += len;
             index += 1;
-            if pos >= stop {
-                return out;
-            }
         }
     }
+    st.untrusted = follower.untrusted;
     out
 }
 
@@ -761,8 +949,17 @@ fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
 /// smaller of the two ways to say which guesses are wrong (runs, or a flag per token in the
 /// context of the guess), and which it is (flags).
 fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
+    encode_capped(stream, p, usize::MAX, None, st).map(|e| (e.1, e.2)).unwrap_or_default()
+}
+
+/// As [`encode_inner`], with the count of wrong guesses, unless there are more than `cap`;
+/// guessing from `base` where it can.
+fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats) -> Option<(usize, bool, Vec<u8>)> {
     let mut why = Vec::new();
-    let wrongs = guesses_in(stream, p, usize::MAX, None, st, Some(&mut why));
+    let wrongs = guesses_in(stream, p, cap, None, base, st, Some(&mut why));
+    if wrongs.len() > cap {
+        return None;
+    }
     let mut best: Option<(bool, Vec<u8>)> = None;
     for flags in [false, true] {
         let mut stats = st.clone();
@@ -772,7 +969,7 @@ fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
             *st = stats;
         }
     }
-    best.unwrap_or_default()
+    best.map(|(flags, out)| (wrongs.len(), flags, out))
 }
 
 /// [`encode_inner`]'s coding one way.
@@ -945,21 +1142,48 @@ fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header
 
 /// The predictor's settings with the fewest wrong guesses over the first `TRIAL` plain
 /// bytes: the level (with three- or four-byte hashes), then the hash size, then the filters.
+#[allow(clippy::too_many_lines)]
 fn choose(stream: &Stream) -> Vec<Params> {
     // Stretches spread over the text (a stream can change its ways after its start): short
     // ones to rank the settings, longer ones to pick among the best few.
     let n = stream.plain.len();
-    let stretches = |piece: usize| -> Vec<(usize, usize)> {
+    // Where every 64th token starts: a stretch of long matches is made longer (up to
+    // `STRETCH_GROWTH` times) to hold a quarter as many tokens as bytes.
+    let mut sparse = Vec::new();
+    let (mut pos, mut index) = (0usize, 0usize);
+    for b in &stream.blocks {
+        if let Coding::Stored { len, .. } = b.coding {
+            pos += usize::from(len);
+            continue;
+        }
+        for &t in &stream.tokens[b.tokens.clone()] {
+            if index % 64 == 0 {
+                sparse.push(pos);
+            }
+            pos += token_len(t);
+            index += 1;
+        }
+    }
+    let stretches = |piece: usize, growth: usize| -> Vec<(usize, usize)> {
         let piece = piece.min(n / 4).max(1);
-        [0, n / 3, 2 * n / 3, n - n / 10].iter().map(|&at| (at, (at + piece).min(n))).collect()
+        [0, n / 3, 2 * n / 3, n - n / 10]
+            .iter()
+            .map(|&at| {
+                let first = sparse.partition_point(|&p| p < at);
+                let tokens_end = sparse.get(first + piece / 4 / 64).copied().unwrap_or(n);
+                (at, tokens_end.min(at + growth * piece).max(at + piece).min(n))
+            })
+            .collect()
     };
-    let (short, long) = (stretches(TRIAL / 16), stretches(TRIAL / 4));
-    let wrong = |p: Params, ranges: &[(usize, usize)]| guesses_in(stream, p, usize::MAX, Some(ranges), &mut Stats::default(), None).len();
+    let (short, long) = (stretches(TRIAL / 16, STRETCH_GROWTH), stretches(TRIAL / 4, 1));
+    let wrong = |p: Params, ranges: &[(usize, usize)], cap: usize| guesses_in(stream, p, cap, Some(ranges), None, &mut Stats::default(), None).len();
     let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
     let window_bits = (9..16u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(16);
     let mut ranked: Vec<(usize, Params)> = Vec::new();
+    // Only the best `RANKED` on the short stretches go on: a trial stops once it is worse
+    // than that many already.
     let rank = |p: Params, ranked: &mut Vec<(usize, Params)>| {
-        let w = wrong(p, &short);
+        let w = wrong(p, &short, kth_best(ranked, RANKED));
         #[cfg(feature = "std")]
         if std::env::var_os("NDCHOOSE").is_some() {
             std::eprintln!("{p:?}: {w}");
@@ -1005,8 +1229,10 @@ fn choose(stream: &Stream) -> Vec<Params> {
     if base.window_bits < 15 {
         rank(Params { window_bits: 15, ..base }, &mut ranked);
     }
-    if base.window_bits == 15 {
-        rank(Params { window_bits: 16, ..base }, &mut ranked);
+    // Either window when matches reach the end of zlib's: some encoders that go that far
+    // do so rarely.
+    if base.window_bits >= 15 {
+        rank(Params { window_bits: 31 - base.window_bits, ..base }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
     let untuned: Vec<Params> = ranked.iter().take(2).map(|r| r.1).collect();
@@ -1035,7 +1261,7 @@ fn choose(stream: &Stream) -> Vec<Params> {
             if t == c {
                 continue;
             }
-            let w = wrong(t, &short);
+            let w = wrong(t, &short, kth_best(&ranked, RANKED));
             ranked.push((w, t));
             if w < score {
                 (score, cur) = (w, t);
@@ -1048,15 +1274,44 @@ fn choose(stream: &Stream) -> Vec<Params> {
     }
     ranked.sort_by_key(|r| r.0);
     // The best few on the short stretches, and the best before tuning (tuning can fit the
-    // short stretches only), ranked on the long ones.
+    // short stretches only), ranked on the long ones (a short stream's are all of it: they
+    // are left to the full codings).
     let mut finalists: Vec<(usize, Params)> = Vec::new();
-    for p in ranked.iter().take(4).map(|r| r.1).chain(untuned) {
+    let kept = if n <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
+    for p in ranked.iter().take(RANKED).map(|r| r.1).chain(untuned) {
         if !finalists.iter().any(|f| f.1 == p) {
-            finalists.push((wrong(p, &long), p));
+            let w = if n <= SHORT_STREAM { 0 } else { wrong(p, &long, kth_best(&finalists, kept)) };
+            finalists.push((w, p));
         }
     }
     finalists.sort_by_key(|f| f.0);
+    if std::env::var_os("NDCHOOSE").is_some() {
+        for f in &finalists {
+            eprintln!("final {:?}: {}", f.1, f.0);
+        }
+    }
     finalists.into_iter().map(|f| f.1).collect()
+}
+
+/// How much longer than its bytes a short stretch of long matches can be made (the long
+/// ones gained nothing so).
+const STRETCH_GROWTH: usize = 4;
+
+/// Streams of at most this much plain text code all finalists in full (their long
+/// stretches would be most of the stream).
+const SHORT_STREAM: usize = 2 * TRIAL;
+
+/// Settings ranked on the short stretches that go on to the long ones (with the best two
+/// before tuning).
+const RANKED: usize = 4;
+
+/// The `k`th smallest count of wrong guesses of `ranked` (none if there are fewer).
+fn kth_best(ranked: &[(usize, Params)], k: usize) -> usize {
+    if ranked.len() < k {
+        return usize::MAX;
+    }
+    let mut scores: Vec<usize> = ranked.iter().map(|r| r.0).collect();
+    *scores.select_nth_unstable(k - 1).1
 }
 
 /// The corrections that rebuild the raw deflate stream `raw` from its plain text, if the
@@ -1073,22 +1328,108 @@ pub fn corrections(raw: &[u8], limit: usize) -> Option<Vec<u8>> {
 /// As [`corrections`], for a stream already inflated with its tokens.
 #[must_use]
 pub fn corrections_inflated(stream: &Stream, raw: &[u8]) -> Option<Vec<u8>> {
-    // Up to `FULL_TRIES` of the finalists coded in full where the text is small enough.
+    corrections_reusing(stream, raw, None)
+}
+
+/// Whether `corrections` take tokens of a base stream (and [`rebuild_reusing`] needs them).
+#[must_use]
+pub fn reuses(corrections: &[u8]) -> bool {
+    corrections.first() == Some(&VERSION_BASE)
+}
+
+/// As [`corrections_inflated`], guessing from `base` (a stream like this one) where that
+/// does not make them more than a little larger: where the bytes around a position are those
+/// around one of its tokens, that token and the ones after it, which cost no search for
+/// matches. Such corrections need the same base to rebuild the stream ([`reuses`],
+/// [`rebuild_reusing`]).
+#[must_use]
+pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>) -> Option<Vec<u8>> {
+    let dbg = std::env::var_os("NDCHOOSE").is_some();
     let finalists = choose(stream);
-    let tries = if stream.plain.len() <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
-    let mut best: Option<Vec<u8>> = None;
+    // A short stream's finalists are all coded (the best `FULL_TRIES` so far in wrong
+    // guesses going on to the end); a longer one's best few, each stopped at a quarter more
+    // wrong guesses than the best's.
+    let n = stream.plain.len();
+    let short = n <= SHORT_STREAM;
+    let tries = if short { usize::MAX } else if n <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
+    let mut best: Option<(Vec<u8>, Params)> = None;
+    let mut counts: Vec<(usize, Params)> = Vec::new();
     for p in finalists.into_iter().take(tries) {
+        let cap = if short { kth_best(&counts, FULL_TRIES) } else { counts.first().map_or(usize::MAX, |c| c.0 + c.0 / 4 + 16) };
+        let Some((wrongs, flags, body)) = encode_capped(stream, p, cap, None, &mut Stats::default()) else { continue };
+        counts.push((wrongs, p));
         let mut out = vec![VERSION];
-        let (flags, body) = encode_inner(stream, p, &mut Stats::default());
         p.write(&mut out, flags);
         out.extend_from_slice(&body);
-        if best.as_ref().is_none_or(|b| out.len() < b.len()) {
-            best = Some(out);
+        if dbg {
+            eprintln!("full {p:?}: {}", out.len());
+        }
+        if best.as_ref().is_none_or(|b| out.len() < b.0.len()) {
+            best = Some((out, p));
         }
     }
-    let out = best?;
+    let (out, p) = best?;
+    if let Some(base) = base.filter(|b| worth_following(stream, b)) {
+        // Guesses from the base pay in decoding time: they are taken where they make the
+        // corrections smaller, or where they are many and cost no more than a little. Loose
+        // following is tried first, strict following too unless loose following is taken and
+        // rarely wrong; the smaller is taken.
+        let most = out.len() + out.len() / FOLLOW_COST + 8;
+        let mut chosen: Option<Vec<u8>> = None;
+        for way in [LOOSE, STRICT] {
+            let mut st = Stats::default();
+            let Some((_, flags, body)) = encode_capped(stream, p, usize::MAX, Some((base, way)), &mut st) else { continue };
+            let len = body.len() + 2 + p.width();
+            if dbg {
+                eprintln!("following {way}: {len} (plain {}), followed {} wrong {} untrusted {:?}", out.len(), st.followed, st.followed_wrong, st.untrusted);
+            }
+            if (len < out.len() || (len <= most && st.followed * FOLLOWED_SHARE >= stream.tokens.len())) && chosen.as_ref().is_none_or(|c| len < c.len()) {
+                let mut followed = vec![VERSION_BASE, way];
+                p.write(&mut followed, flags);
+                followed.extend_from_slice(&body);
+                chosen = Some(followed);
+            }
+            if st.followed == 0 || (chosen.is_some() && st.followed_wrong * RARELY_WRONG <= st.followed) {
+                break;
+            }
+        }
+        if let Some(followed) = chosen
+            && rebuild_reusing(&stream.plain, &followed, Some(base)).is_ok_and(|back| back == raw)
+        {
+            return Some(followed);
+        }
+    }
     (rebuild(&stream.plain, &out).ok()? == raw).then_some(out)
 }
+
+/// Whether `base` has the bytes around the starts of at least `1 / FOLLOWED_SHARE` of the
+/// stream's tokens (every 16th looked at).
+fn worth_following(stream: &Stream, base: &Base<'_>) -> bool {
+    let (mut pos, mut index, mut looked, mut found) = (0, 0, 0, 0);
+    for b in &stream.blocks {
+        if let Coding::Stored { len, .. } = b.coding {
+            pos += usize::from(len);
+            continue;
+        }
+        for &t in &stream.tokens[b.tokens.clone()] {
+            if index % 16 == 0 {
+                looked += 1;
+                found += usize::from(base.find(&stream.plain, pos).is_some());
+            }
+            pos += token_len(t);
+            index += 1;
+        }
+    }
+    found * FOLLOWED_SHARE >= looked && found > 0
+}
+
+/// Guesses from a base stream are taken if they make the corrections smaller, or at most
+/// `1 / FOLLOW_COST` larger where they are at least `1 / FOLLOWED_SHARE` of the guesses.
+const FOLLOW_COST: usize = 50;
+const FOLLOWED_SHARE: usize = 8;
+/// Strict following is not tried where loose following is wrong at most once in this many
+/// guesses.
+const RARELY_WRONG: usize = 1024;
 
 /// Canonical codes (bits reversed, as sent) of code `lengths`.
 fn codes_of(lengths: &[u8]) -> Vec<u16> {
@@ -1161,13 +1502,30 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
 /// [`Error::Corrupt`] if the corrections are not ones [`corrections`] wrote for this text.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
-    if corrections.first() != Some(&VERSION) {
+    rebuild_reusing(plain, corrections, None)
+}
+
+/// As [`rebuild`], for corrections that may take tokens of the stream `base` (the tokens of
+/// the base stream they were made with: [`corrections_reusing`]).
+///
+/// # Errors
+/// [`Error::Corrupt`] if the corrections are not ones [`corrections_reusing`] wrote for this
+/// text and base.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>) -> Result<Vec<u8>, Error> {
+    let version = corrections.first().copied();
+    if version != Some(VERSION) && (version != Some(VERSION_BASE) || base.is_none()) {
         return Err(Error::Corrupt);
     }
-    let (p, flags, used) = Params::read(&corrections[1..]).ok_or(Error::Corrupt)?;
-    let mut d = Decoder::new(&corrections[1 + used..]);
+    let (way, at) = if version == Some(VERSION_BASE) { (*corrections.get(1).ok_or(Error::Corrupt)?, 2) } else { (LOOSE, 1) };
+    if way > STRICT {
+        return Err(Error::Corrupt);
+    }
+    let (p, flags, used) = Params::read(&corrections[at..]).ok_or(Error::Corrupt)?;
+    let mut d = Decoder::new(&corrections[at + used..]);
     let mut prev_ok = 1usize;
     let mut m = Model::new();
+    let mut follower = Follower::new(if version == Some(VERSION_BASE) { base } else { None }, way);
     let mut pr = Predictor::new(plain, p);
     let mut blocks = Blocks::new(2, false, false);
     let mut w = BitWriter::default();
@@ -1215,9 +1573,16 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
             prev_count = count;
             tokens.clear();
             for _ in 0..count {
-                let guess = pr.predict(pos);
+                let from_base = follower.guess(plain, pos, &pr);
+                let (guess, context) = match from_base {
+                    Some(g) => {
+                        pr.insert_upto(pos);
+                        (as_guess(g), FOLLOWED)
+                    }
+                    None => (pr.predict(pos), pr.why),
+                };
                 let ok = if flags {
-                    let ok = d.bit(&mut m.right[pr.why][prev_ok]);
+                    let ok = d.bit(&mut m.right[context][prev_ok]);
                     prev_ok = usize::from(ok);
                     ok
                 } else {
@@ -1267,6 +1632,7 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
                     #[allow(clippy::cast_possible_truncation)]
                     Some((len, dist)) => Token::Copy { len: len as u16, dist: dist as u16 },
                 };
+                follower.after(t);
                 let len = token_len(t);
                 pr.advance(pos, len);
                 pos += len;
@@ -1432,5 +1798,31 @@ mod tests {
             assert_eq!(rebuild(&text, &c), Ok(raw.clone()));
             assert!(c.len() < 64, "level {level}: {} bytes", c.len());
         }
+    }
+
+    #[test]
+    fn guesses_from_a_base_stream() {
+        // Literals only (zlib's Huffman-only strategy): the predictor guesses matches, the
+        // base's tokens are right.
+        let old: Vec<u8> = (0..40_000u32).flat_map(|i| format!("entry {} = {};\n", i % 501, i * 7 % 1003).into_bytes()).collect();
+        let mut new = old.clone();
+        new.splice(20_000..20_000, b"some inserted text".iter().copied());
+        new[300_000] ^= 1;
+        let settings = Settings { strategy: crate::zlib::Strategy::HuffmanOnly, ..Settings::default() };
+        let (base_raw, raw) = (deflate(&old, settings), deflate(&new, settings));
+        let stream = inflate_tokens(&raw, 1 << 24).expect("inflates");
+        let base_stream = inflate_tokens(&base_raw, 1 << 24).expect("inflates");
+        let base = Base::new(&base_stream).expect("small enough");
+        let plain = corrections_inflated(&stream, &raw).expect("corrections");
+        let c = corrections_reusing(&stream, &raw, Some(&base)).expect("corrections");
+        assert!(reuses(&c) && !reuses(&plain));
+        assert!(c.len() < plain.len(), "{} vs {}", c.len(), plain.len());
+        assert_eq!(rebuild_reusing(&new, &c, Some(&base)), Ok(raw.clone()));
+        assert_eq!(rebuild(&new, &c), Err(Error::Corrupt));
+        // Another base gives other guesses: never a panic.
+        let other = inflate_tokens(&deflate(&new[1000..], settings), 1 << 24).expect("inflates");
+        let _ = rebuild_reusing(&new, &c, Base::new(&other).as_ref());
+        // Without its base, a stream's corrections are as before.
+        assert_eq!(corrections_reusing(&stream, &raw, None), Some(plain));
     }
 }

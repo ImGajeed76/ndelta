@@ -21,7 +21,9 @@
 #![no_std]
 
 extern crate alloc;
+// Research output (`NDCHOOSE` and the like) is printed with `std`'s macros.
 #[cfg(any(feature = "std", test))]
+#[macro_use]
 extern crate std;
 
 pub mod correct;

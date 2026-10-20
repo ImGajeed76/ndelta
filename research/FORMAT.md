@@ -761,8 +761,8 @@ images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while the
 whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
-Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6 (below); they do not change
-the scan. Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
+(below); they do not change the scan. Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
 uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
@@ -803,7 +803,7 @@ miniz's hash, bit 5 wrong guesses coded by flags rather than runs, bit 6 three-b
 matches dropped from 8192 back rather than 4096, bit 7 the chain counted as miniz counts
 probes (the chain length is then miniz's probe number `n`: `1 + (n + 2) / 3` probes, of
 `n / 4` from the good length on, each a candidate whose two bytes at the end of the best match
-agree, or three chain steps); hash bits 8–16; window bits 9–15), then a binary adaptive range
+agree, or three chain steps); hash bits 8–16; window bits 9–16), then a binary adaptive range
 coder's bytes (LZMA's
 coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
 left out).
@@ -812,7 +812,7 @@ The predictor guesses, at each token's start, the token zlib's deflate would tak
 lengths and chain: its longest match by hash chains of every earlier position (three bytes
 hashed as zlib does, as miniz does, or four bytes multiplied by 0x9E3779B1 and shifted;
 without lazy matching the strings inside matches longer than the lazy length are left out),
-no farther than `2^windowBits − 262`, a literal where none is at least 3 (4) bytes long, where
+no farther than `2^windowBits − 262` (window bits 16: 32,768, all of deflate's window), a literal where none is at least 3 (4) bytes long, where
 lazy matching finds a longer match at the next position, or where a filter drops it (three
 bytes farther than 4096, or five bytes or less when filtered). The coded sequence
 is, per block: its kind (0 stored, 1 fixed, 2 dynamic), whether it is the last; a stored block's
@@ -828,6 +828,36 @@ code lengths (each in the context of zlib's), code-length symbols (unless zlib's
 those lengths) and code-length code (unless zlib's for those symbols). After the last block, the
 bits that fill its last byte. `ndelta_deflate::correct` is the reference: its predictor and
 models define the bytes.
+
+**Corrections that guess from a base stream (bit 5).** Kind 7 is a deflate stream whose `extra`
+is a varint, the index of a stream among the base's (as the scan finds them, from 0), then
+corrections of version 2; kind 8 a PNG stream whose `extra` is that varint and then as kind 6's,
+with corrections of version 2. That base stream (a kind 8's must be a PNG's, a kind 7's not)
+is inflated again with its tokens (a PNG's from its chunks' zlib stream), and the
+corrections take guesses from it (`rebuild_reusing(plain, corrections, base)`). Version 2 is
+the version byte (2), a byte for the way of following (0 loose, 1 strict), then as version 1;
+the guesses differ as follows. Every base token at plain position `q` with `q ≥ 32` and
+`q + 16 ≤` its plain length is entered, in order (a later one replacing an earlier), into a
+table of `2^b` entries, `b = clamp(log2 of the next power of two of 2·tokens, 10, 24)`, at
+`(h · 0x165667B19E3779F9) >> (64 − b)` (64-bit wrapping), where `h = (x · 0x9E3779B97F4A7C15)
+xor rotl(y · 0xC2B2AE3D27D4EB4F, 29)`, `x` the 8 plain bytes before `q` and `y` the 8 from `q`
+(little-endian). At each token's start `pos`, if the last token was guessed from base token
+`j` (taken or not) and was that token, base token `j + 1` is looked at; otherwise the table at
+the same key of the new plain text at `pos` (if `pos ≥ 32` and 16 bytes follow), whose token
+is looked at only if the 32 plain bytes before and 16 from its start are those around `pos`;
+the stream is then the base's since `pos − 32`. A looked-at token fits if it is a literal of
+the byte at `pos`, or a copy within the text (distance at most `pos`) whose bytes match. It is
+taken as the guess, instead of the predictor's (which then guesses nothing), if it fits and
+is: loosely, a copy whose distance is at most `pos − since`, or a literal once
+`pos − since ≥ 4096`; strictly, a copy whose distance is at most `pos − since` and whose length
+is at least the nice length or `pos − since ≥ 32768`, or a literal once `pos − since ≥
+32768`. A taken guess codes as any other, with its flag (when wrong guesses are coded by flags)
+in a seventh context; the chains are filled up to `pos` before a wrong one's candidates are
+counted. Encoders write kinds 7 and 8 where that makes the corrections smaller, or where at
+least an eighth of the tokens are so guessed and the corrections grow by at most 2% (plus 8
+bytes); the base stream is the zip entry of the same name, else the base's stream of the same
+kind (PNG or not, not xz) closest in plain length. Decoders skip the predictor's search for
+the taken guesses.
 
 ## Level 0: raw operations (`0x36`)
 
