@@ -72,7 +72,8 @@ struct Params {
     /// Strings hashed by four bytes, no matches of three (as zlib forks with a CRC hash,
     /// Chromium's, which Node uses).
     four: bool,
-    /// The window: matches reach `(1 << window_bits) - 262` back (9–15).
+    /// The window: matches reach `(1 << window_bits) - 262` back (9–15), or all of 32 KiB
+    /// (16: encoders that keep no lookahead margin, as libdeflate).
     window_bits: u8,
     /// Three bytes hashed as miniz does (`v ^ v >> 17` of their little-endian value).
     miniz: bool,
@@ -180,7 +181,7 @@ impl Params {
         }
         let ok = !(p.four && p.miniz)
             && (8..=16).contains(&hash_bits)
-            && (9..=15).contains(&window_bits)
+            && (9..=16).contains(&window_bits)
             && usize::from(p.nice) <= MAX_MATCH
             && p.nice >= 3
             && usize::from(p.lazy) <= MAX_MATCH
@@ -246,7 +247,7 @@ impl<'a> Predictor<'a> {
             nice,
             chain,
             slow: p.slow,
-            max_dist: (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1),
+            max_dist: if p.window_bits > 15 { WINDOW } else { (1 << p.window_bits) - (MAX_MATCH + MIN_MATCH + 1) },
             p,
             carry: None,
             why: 0,
@@ -955,7 +956,7 @@ fn choose(stream: &Stream) -> Vec<Params> {
     let (short, long) = (stretches(TRIAL / 16), stretches(TRIAL / 4));
     let wrong = |p: Params, ranges: &[(usize, usize)]| guesses_in(stream, p, usize::MAX, Some(ranges), &mut Stats::default(), None).len();
     let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
-    let window_bits = (9..15u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(15);
+    let window_bits = (9..16u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(16);
     let mut ranked: Vec<(usize, Params)> = Vec::new();
     let rank = |p: Params, ranked: &mut Vec<(usize, Params)>| {
         let w = wrong(p, &short);
@@ -972,6 +973,14 @@ fn choose(stream: &Stream) -> Vec<Params> {
     }
     for level in [1u8, 2, 3, 4, 6, 9] {
         rank(Params { miniz: true, ..Params::level(level, 12, true, false, false, window_bits) }, &mut ranked);
+    }
+    // Greedy encoders that take the first match of the chain or the next few (as one-probe
+    // hash tables do), every string inserted.
+    for four in [false, true] {
+        for chain in [1u16, 2, 4] {
+            let p = Params::level(1, 15, !four, false, four, window_bits);
+            rank(Params { good: 258, lazy: 258, nice: 258, chain, ..p }, &mut ranked);
+        }
     }
     // miniz's normal levels: lazy matching up to 128, 32 as zlib's good, no nice length,
     // three-byte matches dropped from 8 KiB, probes (about a chain step each) by level.
@@ -995,6 +1004,9 @@ fn choose(stream: &Stream) -> Vec<Params> {
     }
     if base.window_bits < 15 {
         rank(Params { window_bits: 15, ..base }, &mut ranked);
+    }
+    if base.window_bits == 15 {
+        rank(Params { window_bits: 16, ..base }, &mut ranked);
     }
     ranked.sort_by_key(|r| r.0);
     let untuned: Vec<Params> = ranked.iter().take(2).map(|r| r.1).collect();
