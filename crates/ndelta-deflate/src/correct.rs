@@ -53,20 +53,28 @@ struct Params {
     hash_bits: u8,
     too_far: bool,
     filtered: bool,
+    /// Strings hashed by four bytes, no matches of three (as zlib forks with a CRC hash,
+    /// Chromium's, which Node uses).
+    four: bool,
 }
 
 impl Params {
     fn write(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&[self.level, self.hash_bits, u8::from(self.too_far) | u8::from(self.filtered) << 1]);
+        out.extend_from_slice(&[
+            self.level,
+            self.hash_bits,
+            u8::from(self.too_far) | u8::from(self.filtered) << 1 | u8::from(self.four) << 2,
+        ]);
     }
 
     fn read(data: &[u8]) -> Option<Self> {
         let &[level, hash_bits, flags] = data.first_chunk::<3>()?;
-        ((1..=9).contains(&level) && (8..=16).contains(&hash_bits) && flags < 4).then_some(Self {
+        ((1..=9).contains(&level) && (8..=16).contains(&hash_bits) && flags < 8).then_some(Self {
             level,
             hash_bits,
             too_far: flags & 1 != 0,
             filtered: flags & 2 != 0,
+            four: flags & 4 != 0,
         })
     }
 }
@@ -111,8 +119,17 @@ impl<'a> Predictor<'a> {
         }
     }
 
+    /// Bytes a string needs to be hashed (and a match to be found).
+    const fn min(&self) -> usize {
+        if self.p.four { 4 } else { MIN_MATCH }
+    }
+
     #[inline(always)]
     fn hash(&self, at: usize) -> usize {
+        if self.p.four {
+            let b = u32::from_le_bytes([self.plain[at], self.plain[at + 1], self.plain[at + 2], self.plain[at + 3]]);
+            return (b.wrapping_mul(0x9e37_79b1) >> (32 - self.p.hash_bits)) as usize;
+        }
         let b = &self.plain[at..at + 3];
         ((usize::from(b[0]) << (2 * self.shift)) ^ (usize::from(b[1]) << self.shift) ^ usize::from(b[2])) & self.mask
     }
@@ -120,7 +137,7 @@ impl<'a> Predictor<'a> {
     fn insert_upto(&mut self, end: usize) {
         while self.inserted < end {
             let at = self.inserted;
-            if at + MIN_MATCH <= self.plain.len() {
+            if at + self.min() <= self.plain.len() {
                 let h = self.hash(at);
                 self.prev[at & (WINDOW - 1)] = self.head[h];
                 #[allow(clippy::cast_possible_truncation)]
@@ -141,9 +158,10 @@ impl<'a> Predictor<'a> {
     /// zlib's `longest_match`: the first candidate of the longest match longer than
     /// `prev_len`.
     fn search(&self, pos: usize, prev_len: usize) -> Option<(usize, usize)> {
-        if pos + MIN_MATCH > self.plain.len() {
+        if pos + self.min() > self.plain.len() {
             return None;
         }
+        let prev_len = prev_len.max(self.min() - 1);
         let mut chain = if prev_len >= self.good { self.chain >> 2 } else { self.chain };
         let nice = self.nice.min(self.plain.len() - pos);
         let (mut best, mut best_dist) = (prev_len, 0);
@@ -188,7 +206,7 @@ impl<'a> Predictor<'a> {
     /// The guess at `pos`: a match (length, distance) or a literal.
     fn predict(&mut self, pos: usize) -> Option<(usize, usize)> {
         let n = self.plain.len();
-        if pos + MIN_MATCH > n {
+        if pos + self.min() > n {
             return None;
         }
         self.insert_upto(pos);
@@ -197,7 +215,7 @@ impl<'a> Predictor<'a> {
             _ => self.keep(self.search(pos, MIN_MATCH - 1)),
         };
         let (len, _) = m0?;
-        if !self.slow || len >= self.lazy || pos + 1 + MIN_MATCH > n {
+        if !self.slow || len >= self.lazy || pos + 1 + self.min() > n {
             return m0;
         }
         self.insert_upto(pos + 1);
@@ -219,7 +237,7 @@ impl<'a> Predictor<'a> {
     /// `len` long, `skip` left out.
     fn candidates(&self, pos: usize, len: usize, skip: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        if pos + MIN_MATCH > self.plain.len() {
+        if pos + self.min() > self.plain.len() {
             return out;
         }
         let mut link = self.head[self.hash(pos)];
@@ -252,7 +270,6 @@ fn common(a: &[u8], b: &[u8]) -> usize {
 
 /// Adaptive probabilities of the corrections.
 struct Model {
-    ok: [[Prob; 2]; 3],
     is_literal: [Prob; 2],
     same_len: [Prob; 2],
     len: [Tree; 2],
@@ -262,6 +279,8 @@ struct Model {
     last: [Prob; 3],
     same_count: [Prob; 3],
     count: Number,
+    count_zeros: Tree,
+    run_length: Number,
     same_stored: Prob,
     padding: Number,
     tail: Number,
@@ -276,7 +295,6 @@ struct Model {
 impl Model {
     fn new() -> Self {
         Self {
-            ok: [[prob(); 2]; 3],
             is_literal: [prob(); 2],
             same_len: [prob(); 2],
             len: [Tree::new(8), Tree::new(8)],
@@ -286,6 +304,8 @@ impl Model {
             last: [prob(); 3],
             same_count: [prob(); 3],
             count: Number::new(),
+            count_zeros: Tree::new(5),
+            run_length: Number::new(),
             same_stored: prob(),
             padding: Number::new(),
             tail: Number::new(),
@@ -338,17 +358,144 @@ fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
     (lit, dist)
 }
 
-/// Codes the tokens of `stream` (inflated with its tokens) against the predictor.
+/// What the corrections of a stream are made of (research).
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    /// Tokens, and the wrong guesses: literal guessed, match came; match guessed, literal
+    /// came; match guessed, another length; another distance; distances not on the chain.
+    pub tokens: usize,
+    #[allow(missing_docs)]
+    pub lit_for_match: usize,
+    #[allow(missing_docs)]
+    pub match_for_lit: usize,
+    #[allow(missing_docs)]
+    pub other_len: usize,
+    #[allow(missing_docs)]
+    pub other_dist: usize,
+    #[allow(missing_docs)]
+    pub off_chain: usize,
+    /// Blocks, dynamic headers not zlib's, of those with other code lengths.
+    pub blocks: usize,
+    #[allow(missing_docs)]
+    pub other_headers: usize,
+    #[allow(missing_docs)]
+    pub other_lengths: usize,
+    /// The predictor's settings.
+    pub settings: String,
+}
+
+/// The make-up of the corrections of `stream` (research).
+#[must_use]
+pub fn stats(stream: &Stream) -> Stats {
+    let trial = TRIAL.min(stream.plain.len());
+    let best = settings()
+        .into_iter()
+        .map(|p| (encode_with(stream, p, trial.max(1)).1, p))
+        .min_by_key(|&(wrong, _)| wrong)
+        .map_or(settings()[0], |x| x.1);
+    let mut st = Stats { settings: format!("{best:?}"), ..Stats::default() };
+    encode_inner(stream, best, usize::MAX, &mut st);
+    st
+}
+
+/// A wrong guess: the token's index, the guess, the token, whether the guessed distance
+/// was offered, the distance's place among the chain's other candidates and their count.
+struct Wrong {
+    index: usize,
+    guess: Option<(usize, usize)>,
+    actual: Option<(usize, usize)>,
+    try_guess: bool,
+    hop: usize,
+    candidates: usize,
+}
+
+/// The predictor's wrong guesses over `stream`'s tokens, up to the plain offset `stop`.
+fn guesses(stream: &Stream, p: Params, stop: usize, st: &mut Stats) -> Vec<Wrong> {
+    let mut pr = Predictor::new(&stream.plain, p);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut index = 0;
+    for b in &stream.blocks {
+        if let Coding::Stored { len, .. } = b.coding {
+            pos += usize::from(len);
+            continue;
+        }
+        for &t in &stream.tokens[b.tokens.clone()] {
+            let guess = pr.predict(pos);
+            let actual = match t {
+                Token::Literal(_) => None,
+                Token::Copy { len, dist } => Some((usize::from(len), usize::from(dist))),
+            };
+            st.tokens += 1;
+            if guess != actual {
+                let mut w = Wrong { index, guess, actual, try_guess: false, hop: 0, candidates: 0 };
+                match (guess, actual) {
+                    (None, Some(_)) => st.match_for_lit += 1,
+                    (Some(_), None) => st.lit_for_match += 1,
+                    (Some((gl, gd)), Some((al, ad))) => {
+                        st.other_len += usize::from(gl != al);
+                        st.other_dist += usize::from(gd != ad);
+                    }
+                    _ => {}
+                }
+                if let Some((len, dist)) = actual {
+                    let gdist = guess.map_or(0, |g| g.1);
+                    w.try_guess = guess.is_some() && gdist <= pos && pr.length_at(pos, gdist) >= len;
+                    if !w.try_guess || dist != gdist {
+                        let cands = pr.candidates(pos, len, if w.try_guess { gdist } else { 0 });
+                        w.candidates = cands.len();
+                        w.hop = cands.iter().position(|&d| d == dist).unwrap_or(cands.len());
+                        st.off_chain += usize::from(w.hop == cands.len());
+                    }
+                }
+                out.push(w);
+            }
+            let len = token_len(t);
+            pr.advance(pos, len);
+            pos += len;
+            index += 1;
+            if pos >= stop {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn encode_with(stream: &Stream, p: Params, stop: usize) -> (Vec<u8>, usize) {
+    if stop < stream.plain.len() {
+        let n = guesses(stream, p, stop, &mut Stats::default()).len();
+        return (Vec::new(), n);
+    }
+    encode_inner(stream, p, stop, &mut Stats::default())
+}
+
+fn encode_count(e: &mut Encoder, m: &mut Model, count: usize) {
+    #[allow(clippy::cast_possible_truncation)]
+    let tz = if count == 0 { 0 } else { count.trailing_zeros().min(31) };
+    m.count_zeros.encode(e, tz);
+    #[allow(clippy::cast_possible_truncation)]
+    m.count.encode(e, (count >> tz) as u32);
+}
+
+fn decode_count(d: &mut Decoder<'_>, m: &mut Model) -> usize {
+    let tz = m.count_zeros.decode(d);
+    (m.count.decode(d) as usize).checked_shl(tz).unwrap_or(usize::MAX)
+}
+
+/// Codes the tokens of `stream` (inflated with its tokens) against the predictor.
+fn encode_inner(stream: &Stream, p: Params, _stop: usize, st: &mut Stats) -> (Vec<u8>, usize) {
+    let wrongs = guesses(stream, p, usize::MAX, st);
     let mut e = Encoder::new();
     let mut m = Model::new();
-    let mut pr = Predictor::new(&stream.plain, p);
     let mut blocks = Blocks::new(2, false, false);
-    let (mut prev_kind, mut prev_count, mut prev_stored, mut prev_ok) = (3usize, 0usize, 0usize, 1usize);
-    let mut wrong = 0;
-    let mut pos = 0;
+    let (mut prev_kind, mut prev_count, mut prev_stored) = (3usize, 0usize, 0usize);
+    let mut next_wrong = wrongs.iter().peekable();
+    let mut left: Option<usize> = None;
+    let mut index = 0usize;
     for b in &stream.blocks {
         let kind = kind_of(&b.coding);
+        st.blocks += 1;
         m.kind[prev_kind].encode(&mut e, kind);
         e.bit(&mut m.last[kind as usize], b.last);
         prev_kind = kind as usize;
@@ -360,74 +507,69 @@ fn encode_with(stream: &Stream, p: Params, stop: usize) -> (Vec<u8>, usize) {
             }
             prev_stored = usize::from(len);
             m.padding.encode(&mut e, u32::from(padding));
-            pos += usize::from(len);
             continue;
         }
         let tokens = &stream.tokens[b.tokens.clone()];
         let same = tokens.len() == prev_count;
         e.bit(&mut m.same_count[kind as usize], same);
         if !same {
-            #[allow(clippy::cast_possible_truncation)]
-            m.count.encode(&mut e, tokens.len() as u32);
+            encode_count(&mut e, &mut m, tokens.len());
         }
         prev_count = tokens.len();
-        for &t in tokens {
-            let guess = pr.predict(pos);
-            let gk = guess_kind(guess);
-            let actual = match t {
-                Token::Literal(_) => None,
-                Token::Copy { len, dist } => Some((usize::from(len), usize::from(dist))),
-            };
-            let ok = guess == actual;
-            e.bit(&mut m.ok[gk][prev_ok], ok);
-            prev_ok = usize::from(ok);
-            if !ok {
-                wrong += 1;
-                let g = usize::from(guess.is_some());
-                if guess.is_some() {
-                    e.bit(&mut m.is_literal[0], actual.is_none());
-                }
-                if let Some((len, dist)) = actual {
-                    let (glen, gdist) = guess.unwrap_or((0, 0));
-                    if guess.is_some() {
-                        e.bit(&mut m.same_len[0], len == glen);
-                    }
-                    if guess.is_none() || len != glen {
-                        #[allow(clippy::cast_possible_truncation)]
-                        m.len[g].encode(&mut e, (len - MIN_MATCH) as u32);
-                    }
-                    let try_guess = guess.is_some() && gdist <= pos && pr.length_at(pos, gdist) >= len;
-                    if try_guess {
-                        e.bit(&mut m.same_dist[0], dist == gdist);
-                    }
-                    if !try_guess || dist != gdist {
-                        let cands = pr.candidates(pos, len, if try_guess { gdist } else { 0 });
-                        let k = cands.iter().position(|&d| d == dist).unwrap_or(cands.len());
-                        #[allow(clippy::cast_possible_truncation)]
-                        m.hop[g].encode(&mut e, k as u32);
-                        if k == cands.len() {
-                            #[allow(clippy::cast_possible_truncation)]
-                            e.direct((dist - 1) as u32, 15);
-                        }
-                    }
-                }
+        for _ in tokens {
+            if left.is_none() {
+                let run = next_wrong.peek().map_or(stream.tokens.len(), |w| w.index) - index;
+                #[allow(clippy::cast_possible_truncation)]
+                m.run_length.encode(&mut e, run as u32);
+                left = Some(run);
             }
-            let len = token_len(t);
-            pr.advance(pos, len);
-            pos += len;
-            if pos >= stop {
-                return (Vec::new(), wrong);
+            if left == Some(0) {
+                let w = next_wrong.next().unwrap_or_else(|| unreachable!());
+                encode_wrong(&mut e, &mut m, w);
+                left = None;
+            } else {
+                left = left.map(|l| l - 1);
             }
+            index += 1;
         }
         if let Coding::Dynamic(h) = &b.coding {
-            encode_header(&mut e, &mut m, &mut blocks, h, tokens);
+            let (same, same_codes) = encode_header(&mut e, &mut m, &mut blocks, h, tokens);
+            st.other_headers += usize::from(!same);
+            st.other_lengths += usize::from(!same_codes);
         }
     }
     m.tail.encode(&mut e, u32::from(stream.tail_bits));
-    (e.finish(), wrong)
+    (e.finish(), wrongs.len())
 }
 
-fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header, tokens: &[Token]) {
+fn encode_wrong(e: &mut Encoder, m: &mut Model, w: &Wrong) {
+    let g = usize::from(w.guess.is_some());
+    if w.guess.is_some() {
+        e.bit(&mut m.is_literal[guess_kind(w.guess) - 1], w.actual.is_none());
+    }
+    let Some((len, dist)) = w.actual else { return };
+    let (glen, gdist) = w.guess.unwrap_or((0, 0));
+    if w.guess.is_some() {
+        e.bit(&mut m.same_len[0], len == glen);
+    }
+    if w.guess.is_none() || len != glen {
+        #[allow(clippy::cast_possible_truncation)]
+        m.len[g].encode(e, (len - MIN_MATCH) as u32);
+    }
+    if w.try_guess {
+        e.bit(&mut m.same_dist[0], dist == gdist);
+    }
+    if !w.try_guess || dist != gdist {
+        #[allow(clippy::cast_possible_truncation)]
+        m.hop[g].encode(e, w.hop as u32);
+        if w.hop == w.candidates {
+            #[allow(clippy::cast_possible_truncation)]
+            e.direct((dist - 1) as u32, 15);
+        }
+    }
+}
+
+fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header, tokens: &[Token]) -> (bool, bool) {
     let (lf, df) = frequencies(tokens);
     let (pl, pd) = blocks.zlib_lengths(&lf, &df);
     let lit = usize::from(h.lit_codes);
@@ -441,7 +583,7 @@ fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header
         && usize::from(h.cl_codes) == cl_codes;
     e.bit(&mut m.same_header, same);
     if same {
-        return;
+        return (true, true);
     }
     let same_codes = al == pl.as_slice() && ad == pd.as_slice();
     e.bit(&mut m.same_codes, same_codes);
@@ -478,6 +620,7 @@ fn encode_header(e: &mut Encoder, m: &mut Model, blocks: &mut Blocks, h: &Header
             e.direct(u32::from(h.cl_lengths[k]), 3);
         }
     }
+    (false, same_codes)
 }
 
 /// Every predictor setting tried, the likely ones first.
@@ -485,12 +628,15 @@ fn settings() -> Vec<Params> {
     let mut out = Vec::new();
     for hash_bits in [15u8, 16, 14, 13] {
         for level in [9u8, 6, 8, 7, 5, 4, 1, 2, 3] {
-            out.push(Params { level, hash_bits, too_far: true, filtered: false });
+            out.push(Params { level, hash_bits, too_far: true, filtered: false, four: false });
         }
     }
     for level in [9u8, 6, 8, 7, 5, 4] {
-        out.push(Params { level, hash_bits: 15, too_far: true, filtered: true });
-        out.push(Params { level, hash_bits: 15, too_far: false, filtered: false });
+        out.push(Params { level, hash_bits: 15, too_far: true, filtered: true, four: false });
+        out.push(Params { level, hash_bits: 15, too_far: false, filtered: false, four: false });
+    }
+    for level in [9u8, 6, 8, 7, 5, 4, 1, 2, 3] {
+        out.push(Params { level, hash_bits: 15, too_far: false, filtered: false, four: true });
     }
     out
 }
@@ -599,7 +745,8 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
     let mut pr = Predictor::new(plain, p);
     let mut blocks = Blocks::new(2, false, false);
     let mut w = BitWriter::default();
-    let (mut prev_kind, mut prev_count, mut prev_stored, mut prev_ok) = (3usize, 0usize, 0usize, 1usize);
+    let (mut prev_kind, mut prev_count, mut prev_stored) = (3usize, 0usize, 0usize);
+    let mut left: Option<usize> = None;
     let mut pos = 0;
     let mut tokens = Vec::new();
     let mut count_blocks = 0usize;
@@ -635,7 +782,7 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
             w.out.extend_from_slice(bytes);
             pos += len;
         } else {
-            let count = if d.bit(&mut m.same_count[kind as usize]) { prev_count } else { m.count.decode(&mut d) as usize };
+            let count = if d.bit(&mut m.same_count[kind as usize]) { prev_count } else { decode_count(&mut d, &mut m) };
             if count > plain.len() - pos + 1 {
                 return Err(Error::Corrupt);
             }
@@ -643,14 +790,16 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
             tokens.clear();
             for _ in 0..count {
                 let guess = pr.predict(pos);
-                let gk = guess_kind(guess);
-                let ok = d.bit(&mut m.ok[gk][prev_ok]);
-                prev_ok = usize::from(ok);
+                if left.is_none() {
+                    left = Some(m.run_length.decode(&mut d) as usize);
+                }
+                let ok = left != Some(0);
+                left = if ok { left.map(|l| l - 1) } else { None };
                 let actual = if ok {
                     guess
                 } else {
                     let g = usize::from(guess.is_some());
-                    if guess.is_some() && d.bit(&mut m.is_literal[0]) {
+                    if guess.is_some() && d.bit(&mut m.is_literal[guess_kind(guess) - 1]) {
                         None
                     } else {
                         let (glen, gdist) = guess.unwrap_or((0, 0));
