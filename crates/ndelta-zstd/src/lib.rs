@@ -27,6 +27,7 @@ mod xxhash;
 
 use alloc::vec::Vec;
 
+pub use enc::{Libzstd, compress_stream};
 pub use xxhash::xxh64;
 
 /// Why data could not be decoded.
@@ -59,7 +60,7 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-const MAGIC: u32 = 0xFD2F_B528;
+pub(crate) const MAGIC: u32 = 0xFD2F_B528;
 /// Skippable frames have magic numbers `0x184D2A50` to `0x184D2A5F`.
 const SKIPPABLE: u32 = 0x184D_2A50;
 /// Largest block content.

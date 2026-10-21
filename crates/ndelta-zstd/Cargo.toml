@@ -22,4 +22,4 @@ workspace = true
 # Differential tests only: frames from libzstd must decode to their input.
 zstd = { version = "=0.13.3", default-features = false }
 # The encoder's differential tests: libzstd's own sequences and parameters.
-zstd-sys = { version = "=2.1.1", default-features = false, features = ["experimental"] }
+zstd-sys = { version = "=2.1.1", default-features = false, features = ["experimental", "zstdmt"] }

@@ -12,8 +12,6 @@ pub(crate) struct Parsed {
     pub(crate) literals: Vec<u8>,
 }
 
-// Used once frames are written whole (next step).
-#[allow(dead_code)]
 /// Writes a frame header: window log (when not single segment), content size, checksum flag.
 pub(crate) fn header(out: &mut Vec<u8>, window_log: u32, content_size: Option<u64>, checksum: bool) {
     out.extend_from_slice(&crate::MAGIC.to_le_bytes());
@@ -64,21 +62,23 @@ impl Blocks {
         }
     }
 
-    /// Compresses `src` as blocks (the last one marked if `last`); `parse` finds a block's
-    /// sequences (given its start in `src`, its size and the repeat offsets to update).
+    /// Compresses `data[begin..end]` as blocks (the last one marked if `last`); `parse` finds
+    /// a block's sequences (given its start in `data`, its size and the repeat offsets to
+    /// update).
     pub(crate) fn compress(
         &mut self,
-        src: &[u8],
+        data: &[u8],
+        (begin, end): (usize, usize),
         last: bool,
         out: &mut Vec<u8>,
         parse: &mut impl FnMut(usize, usize, &mut [u32; 3]) -> Parsed,
     ) {
-        let mut at = 0;
-        while at < src.len() {
+        let mut at = begin;
+        while at < end {
             let savings = if self.presplit { self.savings } else { 0 };
-            let size = split::block_size(&src[at..], crate::BLOCK_MAX, self.strategy, savings);
-            let is_last = last && at + size == src.len();
-            let block = &src[at..at + size];
+            let size = split::block_size(&data[at..end], crate::BLOCK_MAX, self.strategy, savings);
+            let is_last = last && at + size == end;
+            let block = &data[at..at + size];
             let start = out.len();
             if block.len() < 7 {
                 // Blocks this small are not even parsed.

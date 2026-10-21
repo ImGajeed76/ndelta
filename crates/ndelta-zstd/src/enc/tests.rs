@@ -108,7 +108,7 @@ fn ours(src: &[u8], level: i32, reference: &[u8]) -> Vec<u8> {
         assert_eq!(at, start + size, "block of {size} at {start}");
         Parsed { seqs, literals }
     };
-    blocks.compress(src, true, &mut out, &mut parse);
+    blocks.compress(src, (0, src.len()), true, &mut out, &mut parse);
     out
 }
 
@@ -293,7 +293,7 @@ fn ours_opt(src: &[u8], level: i32, reference: &[u8]) -> Vec<u8> {
         let (seqs, literals) = ms.compress_block(src, start, start + size, reps);
         Parsed { seqs, literals }
     };
-    blocks.compress(src, true, &mut out, &mut parse);
+    blocks.compress(src, (0, src.len()), true, &mut out, &mut parse);
     out
 }
 
@@ -333,6 +333,59 @@ fn files_match_libzstd() {
             if !same {
                 let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
                 panic!("first difference at {at} (ours {} bytes)", o.len());
+            }
+        }
+    }
+}
+
+/// What the zstd tool writes for `src` read from a pipe at `level` with one worker thread or
+/// more: the content size unknown, the checksum on.
+fn reference_stream(src: &[u8], level: i32) -> Vec<u8> {
+    // SAFETY: allocating a context.
+    let cctx = unsafe { z::ZSTD_createCCtx() };
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_checksumFlag, 1);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_nbWorkers, 2);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 17];
+    // The input in pieces, as read from a pipe, then the end.
+    for (k, piece) in src.chunks(1 << 16).map(Some).chain(core::iter::once(None)).enumerate() {
+        let (data, mode) = match piece {
+            Some(p) => (p, z::ZSTD_EndDirective::ZSTD_e_continue),
+            None => (&[][..], z::ZSTD_EndDirective::ZSTD_e_end),
+        };
+        let mut input = z::ZSTD_inBuffer { src: data.as_ptr().cast::<c_void>(), size: data.len(), pos: 0 };
+        loop {
+            let mut output = z::ZSTD_outBuffer { dst: buf.as_mut_ptr().cast::<c_void>(), size: buf.len(), pos: 0 };
+            // SAFETY: buffers of the given sizes.
+            let left = unsafe { z::ZSTD_compressStream2(cctx, &raw mut output, &raw mut input, mode) };
+            // SAFETY: a pure function of the code.
+            assert_eq!(unsafe { z::ZSTD_isError(left) }, 0, "piece {k}");
+            out.extend_from_slice(&buf[..output.pos]);
+            let done = if piece.is_some() { input.pos == input.size } else { left == 0 };
+            if done {
+                break;
+            }
+        }
+    }
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    out
+}
+
+#[test]
+fn streams_match_the_zstd_tool() {
+    for level in [16, 19, 20] {
+        for kind in 0..4 {
+            for (k, len) in [0usize, 5000, 700_000, 1_300_000].into_iter().enumerate() {
+                let mut src = sample(kind, len / 2, k as u64 + 21);
+                src.extend_from_slice(&sample((kind + 2) % 4, len - len / 2, k as u64 + 22));
+                let r = reference_stream(&src, level);
+                let o = super::compress_stream(&src, level, super::Libzstd::V1_5_7).expect("a supported level");
+                if o != r {
+                    let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+                    panic!("level {level} kind {kind}, {} bytes: ours {} vs libzstd {} bytes, first difference at {at}", src.len(), o.len(), r.len());
+                }
             }
         }
     }

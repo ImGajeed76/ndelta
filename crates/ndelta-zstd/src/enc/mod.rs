@@ -93,3 +93,77 @@ pub(crate) mod split;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
+
+use block::Strategy;
+use frame::{Blocks, Parsed};
+use opt::{MatchState, Params};
+
+/// libzstd's parameters for `level` when the source size is unknown, for the levels whose
+/// parsers are here (16 to 21: btopt and up, without long-distance matching).
+fn stream_params(level: i32) -> Option<Params> {
+    let (window_log, chain_log, hash_log, search_log, min_match, target_length, strategy) = match level {
+        16 => (22, 22, 22, 5, 5, 48, Strategy::BtOpt),
+        17 => (23, 23, 22, 5, 4, 64, Strategy::BtOpt),
+        18 => (23, 23, 22, 6, 3, 64, Strategy::BtUltra),
+        19 => (23, 24, 22, 7, 3, 256, Strategy::BtUltra2),
+        20 => (25, 25, 23, 7, 3, 256, Strategy::BtUltra2),
+        21 => (26, 26, 24, 7, 3, 512, Strategy::BtUltra2),
+        _ => return None,
+    };
+    Some(Params { window_log, chain_log, hash_log, search_log, min_match, target_length, strategy })
+}
+
+/// Bytes a job of libzstd's multithreaded compression takes.
+fn job_size(p: &Params) -> usize {
+    1 << (p.window_log + 2).clamp(20, 30)
+}
+
+/// Which libzstd's choices to reproduce: they differ between releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Libzstd {
+    /// 1.5.6 (March 2024): as 1.5.7 for the levels here, without the pre-splitter.
+    V1_5_6,
+    /// 1.5.7 (February 2025).
+    V1_5_7,
+}
+
+/// The frame `zstd -<level> -T<threads>` (libzstd `version`) writes for `src` read from a
+/// pipe (content size unknown, checksum on), byte for byte; `None` for levels other than 16
+/// to 21, or sources larger than one job (`1 << (window log + 2)` bytes).
+#[must_use]
+pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u8>> {
+    const CHUNK: usize = 4 << 17;
+    let params = stream_params(level)?;
+    if src.len() > job_size(&params) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(src.len() / 3 + 64);
+    // With nothing read before the end, the size is known: zero.
+    frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
+    let mut ms = MatchState::new(params);
+    let mut blocks = Blocks::new(params.strategy, false);
+    blocks.post_split = params.window_log >= 17;
+    blocks.presplit = version == Libzstd::V1_5_7;
+    let mut parse = |start: usize, size: usize, reps: &mut [u32; 3]| {
+        ms.enforce_max_dist(start);
+        let (seqs, literals) = ms.compress_block(src, start, start + size, reps);
+        Parsed { seqs, literals }
+    };
+    let (mut consumed, mut produced) = (0i64, out.len() as i64);
+    let mut at = 0;
+    while at < src.len() {
+        let end = (at + CHUNK).min(src.len());
+        // Each chunk starts from the bytes saved so far, frame header included.
+        blocks.savings = consumed - produced;
+        let before = out.len();
+        blocks.compress(src, (at, end), end == src.len(), &mut out, &mut parse);
+        consumed += (end - at) as i64;
+        produced += (out.len() - before) as i64;
+        at = end;
+    }
+    if src.is_empty() {
+        out.extend_from_slice(&[1, 0, 0]);
+    }
+    out.extend_from_slice(&(crate::xxh64(src, 0) as u32).to_le_bytes());
+    Some(out)
+}
