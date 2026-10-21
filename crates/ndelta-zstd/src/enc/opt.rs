@@ -51,6 +51,12 @@ struct Stats {
     ml_base: u32,
     of_base: u32,
     price_type: PriceType,
+    /// Prices that only change with the statistics, refreshed with the base prices: one
+    /// literal by value, and the parts of a sequence's price by code.
+    lit_one: [u32; 256],
+    ll_code_price: [u32; 36],
+    of_code_price: [u32; 32],
+    ml_code_price: [u32; 53],
 }
 
 fn bit_weight(stat: u32) -> u32 {
@@ -103,6 +109,10 @@ impl Stats {
             ml_base: 0,
             of_base: 0,
             price_type: PriceType::Dynamic,
+            lit_one: [0; 256],
+            ll_code_price: [0; 36],
+            of_code_price: [0; 32],
+            ml_code_price: [0; 53],
         }
     }
 
@@ -111,6 +121,28 @@ impl Stats {
         self.ll_base = weight(self.ll_sum, level);
         self.ml_base = weight(self.ml_sum, level);
         self.of_base = weight(self.of_sum, level);
+        if self.price_type == PriceType::Predef {
+            self.lit_one = [6 * BITCOST_MULTIPLIER; 256];
+            return;
+        }
+        let max = self.lit_base.wrapping_sub(BITCOST_MULTIPLIER);
+        for (p, &f) in self.lit_one.iter_mut().zip(&self.lit) {
+            *p = self.lit_base.wrapping_sub(weight(f, level).min(max));
+        }
+        for (code, p) in self.ll_code_price.iter_mut().enumerate() {
+            *p = (ll_bits(code as u32) * BITCOST_MULTIPLIER).wrapping_add(self.ll_base).wrapping_sub(weight(self.ll[code], level));
+        }
+        for (code, p) in self.of_code_price.iter_mut().enumerate() {
+            let code = code as u32;
+            let mut price = (code * BITCOST_MULTIPLIER).wrapping_add(self.of_base.wrapping_sub(weight(self.of[code as usize], level)));
+            if level < 2 && code >= 20 {
+                price = price.wrapping_add((code - 19) * 2 * BITCOST_MULTIPLIER);
+            }
+            *p = price;
+        }
+        for (code, p) in self.ml_code_price.iter_mut().enumerate() {
+            *p = (ml_bits(code as u32) * BITCOST_MULTIPLIER).wrapping_add(self.ml_base.wrapping_sub(weight(self.ml[code], level)));
+        }
     }
 
     /// Statistics for a new block: seeded on the frame's first, scaled down after.
@@ -143,21 +175,7 @@ impl Stats {
         self.set_base_prices(level);
     }
 
-    fn literals_price(&self, literals: &[u8], level: u32) -> u32 {
-        if literals.is_empty() {
-            return 0;
-        }
-        if self.price_type == PriceType::Predef {
-            return literals.len() as u32 * 6 * BITCOST_MULTIPLIER;
-        }
-        let mut price = self.lit_base.wrapping_mul(literals.len() as u32);
-        let max = self.lit_base - BITCOST_MULTIPLIER;
-        for &b in literals {
-            price = price.wrapping_sub(weight(self.lit[usize::from(b)], level).min(max));
-        }
-        price
-    }
-
+    #[inline]
     fn lit_length_price(&self, ll: u32, level: u32) -> u32 {
         if self.price_type == PriceType::Predef {
             return weight(ll, level);
@@ -165,8 +183,14 @@ impl Stats {
         if ll == crate::BLOCK_MAX as u32 {
             return BITCOST_MULTIPLIER + self.lit_length_price(ll - 1, level);
         }
-        let code = ll_code(ll);
-        ll_bits(code) * BITCOST_MULTIPLIER + self.ll_base - weight(self.ll[code as usize], level)
+        self.ll_code_price[ll_code(ll) as usize]
+    }
+
+    /// The price of the literal `b`: the base price less its weight (at most the base less one
+    /// bit), or six bits with fixed prices.
+    #[inline]
+    fn literal_price(&self, b: u8) -> u32 {
+        self.lit_one[usize::from(b)]
     }
 
     #[inline]
@@ -176,13 +200,9 @@ impl Stats {
         if self.price_type == PriceType::Predef {
             return weight(ml_base, level) + (16 + off_code) * BITCOST_MULTIPLIER;
         }
-        let mut price = off_code * BITCOST_MULTIPLIER + (self.of_base - weight(self.of[off_code as usize], level));
-        if level < 2 && off_code >= 20 {
-            price += (off_code - 19) * 2 * BITCOST_MULTIPLIER;
-        }
-        let ml = ml_code(ml_base);
-        price += ml_bits(ml) * BITCOST_MULTIPLIER + (self.ml_base - weight(self.ml[ml as usize], level));
-        price + BITCOST_MULTIPLIER / 5
+        self.of_code_price[off_code as usize]
+            .wrapping_add(self.ml_code_price[ml_code(ml_base) as usize])
+            .wrapping_add(BITCOST_MULTIPLIER / 5)
     }
 
     fn update(&mut self, literals: &[u8], off_base: u32, len: u32) {
@@ -284,18 +304,17 @@ fn hash3(d: &[u8], p: usize, bits: u32) -> usize {
 /// Equal bytes at `a` and `b` (`b` before `a`), not past `end`.
 #[inline]
 fn count(data: &[u8], at: usize, back: usize, end: usize) -> usize {
+    let a = &data[at..end];
+    let b = &data[back..back + a.len()];
     let mut len = 0;
-    while at + len + 8 <= end {
-        let diff = read64(data, at + len) ^ read64(data, back + len);
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y);
         if diff != 0 {
             return len + (diff.trailing_zeros() / 8) as usize;
         }
         len += 8;
     }
-    while at + len < end && data[at + len] == data[back + len] {
-        len += 1;
-    }
-    len
+    len + a[len..].iter().zip(&b[len..]).take_while(|(x, y)| x == y).count()
 }
 
 impl MatchState {
@@ -595,7 +614,7 @@ impl MatchState {
                     {
                         let litlen = cells[c - 1].litlen + 1;
                         let price = cells[c - 1].price
-                            + self.stats.literals_price(core::slice::from_ref(&d[ip + c - 1]), level) as i32
+                            + self.stats.literal_price(d[ip + c - 1]) as i32
                             + self.ll_inc(litlen, level);
                         if price <= cells[c].price {
                             let prev_match = cells[c];
@@ -603,7 +622,7 @@ impl MatchState {
                             cells[c].litlen = litlen;
                             cells[c].price = price;
                             if level >= 1 && prev_match.litlen == 0 && self.ll_inc(1, level) < 0 && ip + c < end {
-                                let lit = self.stats.literals_price(core::slice::from_ref(&d[ip + c]), level) as i32;
+                                let lit = self.stats.literal_price(d[ip + c]) as i32;
                                 let with1 = prev_match.price + lit + self.ll_inc(1, level);
                                 let with_more = price + lit + self.ll_inc(litlen + 1, level);
                                 if with1 < with_more && with1 < cells[c + 1].price {
