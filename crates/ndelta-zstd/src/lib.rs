@@ -175,6 +175,71 @@ pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usiz
     Ok(at)
 }
 
+/// Where each block of the frame at the start of `data` starts, compressed and decoded (for
+/// research tools).
+#[doc(hidden)]
+#[must_use]
+pub fn block_starts(data: &[u8]) -> Vec<(usize, usize)> {
+    block_walk(data, usize::MAX).0
+}
+
+/// The sequences (literal length, match length, offset) of block `k` of the frame at the
+/// start of `data` (for research tools).
+#[doc(hidden)]
+#[must_use]
+pub fn block_sequences(data: &[u8], k: usize) -> Sequences {
+    block_walk(data, k).1
+}
+
+/// A block's sequences: literal length, match length, offset.
+type Sequences = Vec<(u32, u32, usize)>;
+
+fn block_walk(data: &[u8], wanted: usize) -> (Vec<(usize, usize)>, Sequences) {
+    let mut seqs = Vec::new();
+    let out = block_walk_inner(data, wanted, &mut seqs);
+    (out, seqs)
+}
+
+fn block_walk_inner(data: &[u8], wanted: usize, seqs: &mut Sequences) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let Ok(FrameHeader { mut at, .. }) = frame_header(data) else { return out };
+    let mut state = block::State::new();
+    let mut content = Vec::new();
+    loop {
+        let Some(h) = data.get(at..at + 3) else { return out };
+        let header = u32::from(h[0]) | u32::from(h[1]) << 8 | u32::from(h[2]) << 16;
+        let size = (header >> 3) as usize;
+        out.push((at, content.len()));
+        at += 3;
+        match (header >> 1) & 3 {
+            0 => {
+                let Some(raw) = data.get(at..at + size) else { return out };
+                content.extend_from_slice(raw);
+                at += size;
+            }
+            1 => {
+                let Some(&b) = data.get(at) else { return out };
+                content.resize(content.len() + size, b);
+                at += 1;
+            }
+            _ => {
+                let Some(body) = data.get(at..at + size) else { return out };
+                if state.decode_block(body, &mut content, 0, usize::MAX, BLOCK_MAX).is_err() {
+                    return out;
+                }
+                if out.len() == wanted + 1 {
+                    seqs.clone_from(&state.seqs);
+                    return out;
+                }
+                at += size;
+            }
+        }
+        if header & 1 == 1 {
+            return out;
+        }
+    }
+}
+
 /// A frame header's fields: where the blocks start, the window and content sizes if given, and
 /// whether a checksum follows.
 struct FrameHeader {

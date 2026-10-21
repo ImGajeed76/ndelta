@@ -32,7 +32,7 @@ pub(crate) struct State {
     reps: [usize; 3],
     literals: Vec<u8>,
     /// The block's sequences: literal length, match length, offset.
-    seqs: Vec<(u32, u32, usize)>,
+    pub(crate) seqs: Vec<(u32, u32, usize)>,
 }
 
 impl State {

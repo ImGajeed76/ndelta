@@ -812,10 +812,12 @@ impl MatchState {
         }
         if self.params.strategy == Strategy::DFast {
             self.fill_double_hash(d, end);
-            return;
+        } else {
+            // The tree is filled with the minimum match as given (libzstd's `ZSTD_updateTree`).
+            self.update_tree(d, end - 8, end, self.params.min_match);
         }
-        // The tree is filled with the minimum match as given (libzstd's `ZSTD_updateTree`).
-        self.update_tree(d, end - 8, end, self.params.min_match);
+        // The prefix's last 8 positions are never inserted.
+        self.next_to_update = self.idx(end);
     }
 
     /// Moves the window's low end up to `max` before `block_start` (libzstd's

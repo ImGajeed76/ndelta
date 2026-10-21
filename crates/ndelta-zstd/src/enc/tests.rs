@@ -471,9 +471,7 @@ fn v156_matches_zstd_1_5_6() {
     src.extend_from_slice(&sample(0, 1 << 20, 62));
     src.extend_from_slice(&sample(2, 1 << 19, 63));
     for p in [[17u32, 16, 15, 1, 5, 0, 2], [12, 10, 11, 1, 4, 0, 2], [16, 14, 13, 1, 7, 0, 2], [17, 16, 15, 4, 3, 64, 9], [16, 16, 15, 3, 4, 32, 7]] {
-        // Known gap: 1.5.6's btopt differs from ours from its second job on (levels 16 and
-        // 17 of 1.5.6 over 16 MiB); single jobs match.
-        for len in [100_000, 700_000, src.len()].into_iter().filter(|&n| p[6] != 7 || n < 1 << 20) {
+        for len in [100_000, 700_000, src.len()] {
             let src = &src[..len];
             let arg = std::format!("--zstd=wlog={},clog={},hlog={},slog={},mml={},tlen={},strat={}", p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
             let mut child = std::process::Command::new(&tool)
@@ -519,4 +517,34 @@ fn blocks_of_many_sequences_decode() {
     assert_eq!(crate::decode(&frame, data.len()).expect("the frame decodes"), data);
     // libzstd agrees.
     assert_eq!(zstd::bulk::decompress(&frame, data.len()).expect("libzstd decodes"), data);
+}
+
+/// Matches that start in the last bytes of a job's prefix, which libzstd never puts in its
+/// tables: the second job repeats a stretch from 5 bytes before its start.
+#[test]
+fn jobs_matching_the_prefix_end() {
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut random = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    let job = 1 << 20;
+    let mut src = random(job + 3000);
+    for back in [5usize, 1, 7, 3] {
+        let stretch = src[job - back..job + 150].to_vec();
+        src.extend_from_slice(&stretch);
+        let filler = random(500);
+        src.extend_from_slice(&filler);
+    }
+    for p in [[17u32, 16, 15, 4, 3, 64, 9], [17, 17, 16, 5, 3, 48, 7], [17, 16, 15, 1, 5, 0, 2]] {
+        let r = reference_stream_params(&src, p, false);
+        let o = super::compress_stream_params(&src, p, super::Libzstd::V1_5_7).expect("valid parameters");
+        assert!(o == r, "{p:?}: ours {} vs libzstd {} bytes", o.len(), r.len());
+    }
 }
