@@ -326,7 +326,7 @@ impl Table {
     }
 
     /// Whether every symbol present in `count` has a code.
-    fn valid_for(&self, count: &[u32], max_symbol: u32) -> bool {
+    pub(crate) fn valid_for(&self, count: &[u32], max_symbol: u32) -> bool {
         self.max_symbol >= max_symbol && (0..=max_symbol as usize).all(|s| count[s] == 0 || self.bits[s] != 0)
     }
 
@@ -405,7 +405,7 @@ fn compress_weights(weights: &[u8], out: &mut Vec<u8>) -> Result<usize, fse::Fai
 
 /// The code length to build for `count` (libzstd's `HUF_optimalTableLog`); with `search`,
 /// tries each from the least that fits and keeps the smallest estimate.
-fn optimal_log(max_log: u32, total: usize, max_symbol: u32, count: &[u32], search: bool) -> u32 {
+pub(crate) fn optimal_log(max_log: u32, total: usize, max_symbol: u32, count: &[u32], search: bool) -> u32 {
     if !search {
         return fse::optimal_log_minus(max_log, total, max_symbol, 1);
     }

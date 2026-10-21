@@ -43,7 +43,7 @@ const OFF_LOG: u32 = 8;
 const LL_EXTRA: [u32; 20] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const ML_EXTRA: [u32; 21] = [1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
-fn ll_code(ll: u32) -> u32 {
+pub(crate) fn ll_code(ll: u32) -> u32 {
     const CODES: [u8; 64] = [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 20,
         20, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24,
@@ -52,7 +52,7 @@ fn ll_code(ll: u32) -> u32 {
     if ll > 63 { fse::high_bit(ll) + 19 } else { u32::from(CODES[ll as usize]) }
 }
 
-fn ml_code(ml_base: u32) -> u32 {
+pub(crate) fn ml_code(ml_base: u32) -> u32 {
     if ml_base > 127 {
         return fse::high_bit(ml_base) + 36;
     }
@@ -75,11 +75,11 @@ fn ml_code(ml_base: u32) -> u32 {
     }
 }
 
-fn ll_bits(code: u32) -> u32 {
+pub(crate) fn ll_bits(code: u32) -> u32 {
     if code < 16 { 0 } else { LL_EXTRA[code as usize - 16] }
 }
 
-fn ml_bits(code: u32) -> u32 {
+pub(crate) fn ml_bits(code: u32) -> u32 {
     if code < 32 { 0 } else { ML_EXTRA[code as usize - 32] }
 }
 
@@ -127,7 +127,7 @@ pub(crate) fn min_gain(size: usize, strategy: Strategy) -> usize {
     (size >> log) + 2
 }
 
-fn raw_literals(out: &mut Vec<u8>, src: &[u8]) {
+pub(crate) fn raw_literals(out: &mut Vec<u8>, src: &[u8]) {
     let n = src.len() as u32;
     match 1 + usize::from(n > 31) + usize::from(n > 4095) {
         1 => out.push((n << 3) as u8),
@@ -206,14 +206,14 @@ fn compress_literals(
 }
 
 /// Which table of each kind: its predefined distribution, accuracy and limits.
-struct Kind {
-    default: &'static [i16],
-    default_log: u32,
-    max: u32,
-    log: u32,
+pub(crate) struct Kind {
+    pub(crate) default: &'static [i16],
+    pub(crate) default_log: u32,
+    pub(crate) max: u32,
+    pub(crate) log: u32,
 }
 
-const KINDS: [Kind; 3] = [
+pub(crate) const KINDS: [Kind; 3] = [
     Kind { default: &LL_DEFAULT, default_log: 6, max: MAX_LL, log: LL_LOG },
     Kind { default: &OF_DEFAULT, default_log: 5, max: MAX_OFF, log: OFF_LOG },
     Kind { default: &ML_DEFAULT, default_log: 6, max: MAX_ML, log: ML_LOG },
@@ -267,31 +267,20 @@ fn select_mode(
 }
 
 /// Codes of one sequence: literal length, offset, match length.
-fn codes(s: &Seq) -> [u32; 3] {
+pub(crate) fn codes(s: &Seq) -> [u32; 3] {
     [ll_code(s.lit_len), fse::high_bit(s.off_base), ml_code(s.match_len - 3)]
 }
 
-/// Writes the sequences section (header, table descriptions, bitstream); returns the size of
-/// the last compressed table description (for libzstd's old-decoder workaround).
-fn compress_sequences(out: &mut Vec<u8>, seqs: &[Seq], prev: &Entropy, next: &mut Entropy, strategy: Strategy) -> Result<usize, fse::Failed> {
-    let n = seqs.len();
-    if n < 128 {
-        out.push(n as u8);
-    } else if n < 0x7F00 {
-        out.push(((n >> 8) + 0x80) as u8);
-        out.push(n as u8);
-    } else {
-        out.push(0xFF);
-        out.extend_from_slice(&((n - 0x7F00) as u16).to_le_bytes());
-    }
-    if n == 0 {
-        next.fse.clone_from(&prev.fse);
-        next.fse_repeat = prev.fse_repeat;
-        return Ok(0);
-    }
-    let table_codes: Vec<[u32; 3]> = seqs.iter().map(codes).collect();
-    let head_at = out.len();
-    out.push(0);
+/// Chooses each table's mode and writes the RLE symbols and table descriptions (libzstd's
+/// `ZSTD_buildSequencesStatistics`); returns the modes and the size of the last description.
+pub(crate) fn sequence_tables(
+    out: &mut Vec<u8>,
+    table_codes: &[[u32; 3]],
+    prev: &Entropy,
+    next: &mut Entropy,
+    strategy: Strategy,
+) -> Result<([u8; 3], usize), fse::Failed> {
+    let n = table_codes.len();
     let mut modes = [0u8; 3];
     let mut last_count_size = 0;
     for (k, kind) in KINDS.iter().enumerate() {
@@ -326,6 +315,31 @@ fn compress_sequences(out: &mut Vec<u8>, seqs: &[Seq], prev: &Entropy, next: &mu
             }
         }
     }
+    Ok((modes, last_count_size))
+}
+
+/// Writes the sequences section (header, table descriptions, bitstream); returns the size of
+/// the last compressed table description (for libzstd's old-decoder workaround).
+fn compress_sequences(out: &mut Vec<u8>, seqs: &[Seq], prev: &Entropy, next: &mut Entropy, strategy: Strategy) -> Result<usize, fse::Failed> {
+    let n = seqs.len();
+    if n < 128 {
+        out.push(n as u8);
+    } else if n < 0x7F00 {
+        out.push(((n >> 8) + 0x80) as u8);
+        out.push(n as u8);
+    } else {
+        out.push(0xFF);
+        out.extend_from_slice(&((n - 0x7F00) as u16).to_le_bytes());
+    }
+    if n == 0 {
+        next.fse.clone_from(&prev.fse);
+        next.fse_repeat = prev.fse_repeat;
+        return Ok(0);
+    }
+    let table_codes: Vec<[u32; 3]> = seqs.iter().map(codes).collect();
+    let head_at = out.len();
+    out.push(0);
+    let (modes, last_count_size) = sequence_tables(out, &table_codes, prev, next, strategy)?;
     out[head_at] = (modes[0] << 6) + (modes[1] << 4) + (modes[2] << 2);
     let [ll, of, ml] = &next.fse;
     let (Some(ll), Some(of), Some(ml)) = (ll, of, ml) else { return Err(fse::Failed) };

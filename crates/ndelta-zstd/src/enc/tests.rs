@@ -249,3 +249,91 @@ fn presplit_matches_libzstd() {
     }
     assert!(cut > 20, "only {cut} blocks were cut");
 }
+
+/// libzstd's parameters for `level` and a source of `size` bytes.
+fn params_of(level: i32, size: usize) -> super::opt::Params {
+    // SAFETY: a pure function of its arguments.
+    let p = unsafe { z::ZSTD_getCParams(level, size as u64, 0) };
+    super::opt::Params {
+        window_log: p.windowLog,
+        chain_log: p.chainLog,
+        hash_log: p.hashLog,
+        search_log: p.searchLog,
+        min_match: p.minMatch,
+        target_length: p.targetLength,
+        strategy: strategy_of(level, size),
+    }
+}
+
+/// libzstd's frame with every default but the checksum (off).
+fn reference_plain(src: &[u8], level: i32) -> Vec<u8> {
+    // SAFETY: allocating a context.
+    let cctx = unsafe { z::ZSTD_createCCtx() };
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_checksumFlag, 0);
+    // SAFETY: a bound for the size.
+    let mut out = vec![0u8; unsafe { z::ZSTD_compressBound(src.len()) }];
+    // SAFETY: buffers of the given sizes.
+    let n = unsafe { z::ZSTD_compress2(cctx, out.as_mut_ptr().cast::<c_void>(), out.len(), src.as_ptr().cast::<c_void>(), src.len()) };
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    out.truncate(n);
+    out
+}
+
+/// Our frame with our own parser (btopt and up), libzstd's frame header copied.
+fn ours_opt(src: &[u8], level: i32, reference: &[u8]) -> Vec<u8> {
+    let params = params_of(level, src.len());
+    let mut out = reference[..header_len(reference)].to_vec();
+    let mut ms = super::opt::MatchState::new(params);
+    let mut blocks = Blocks::new(params.strategy, false);
+    blocks.post_split = params.window_log >= 17;
+    let mut parse = |start: usize, size: usize, reps: &mut [u32; 3]| {
+        ms.enforce_max_dist(start);
+        let (seqs, literals) = ms.compress_block(src, start, start + size, reps);
+        Parsed { seqs, literals }
+    };
+    blocks.compress(src, true, &mut out, &mut parse);
+    out
+}
+
+#[test]
+fn optimal_parser_matches_libzstd() {
+    for level in [16, 18, 19, 20] {
+        for kind in 0..4 {
+            for (k, len) in [100usize, 3000, 40_000, 200_000, 600_000].into_iter().enumerate() {
+                let src = sample(kind, len, k as u64 + 11);
+                let r = reference_plain(&src, level);
+                let o = ours_opt(&src, level, &r);
+                if o != r {
+                    let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+                    panic!("level {level} kind {kind}, {} bytes: ours {} vs libzstd {} bytes, first difference at {at}", src.len(), o.len(), r.len());
+                }
+            }
+        }
+    }
+}
+
+/// Real files (paths in `NDZ_FILES`, separated by `:`) at `NDZ_LEVELS` (default 19): run with
+/// `--ignored`.
+#[test]
+#[ignore = "needs files"]
+#[allow(clippy::print_stdout)]
+fn files_match_libzstd() {
+    let files = std::env::var("NDZ_FILES").unwrap_or_default();
+    let levels = std::env::var("NDZ_LEVELS").unwrap_or_else(|_| "19".into());
+    for path in files.split(':').filter(|p| !p.is_empty()) {
+        let src = std::fs::read(path).expect("readable file");
+        for level in levels.split(',').map(|l| l.parse::<i32>().expect("a level")) {
+            let r = reference_plain(&src, level);
+            let o = ours_opt(&src, level, &r);
+            let blocks = blocks_of(&r).len();
+            let same = o == r;
+            std::println!("{path} level {level}: {} -> {} bytes, {blocks} blocks, {}", src.len(), r.len(), if same { "same" } else { "DIFFERENT" });
+            if !same {
+                let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+                panic!("first difference at {at} (ours {} bytes)", o.len());
+            }
+        }
+    }
+}

@@ -85,6 +85,8 @@ pub(crate) fn histogram(count: &mut [u32], max: &mut u32, src: &[u8]) -> u32 {
 }
 
 pub(crate) mod frame;
+pub(crate) mod opt;
+pub(crate) mod postsplit;
 pub(crate) mod split;
 
 // The differential tests call libzstd through its C interface.

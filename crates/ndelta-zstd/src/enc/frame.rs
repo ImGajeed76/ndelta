@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::block::{BlockState, Seq, Strategy, compress_block_body};
-use super::split;
+use super::{postsplit, split};
 
 /// What a match finder returns for a block: its sequences and literals.
 pub(crate) struct Parsed {
@@ -37,6 +37,7 @@ pub(crate) fn header(out: &mut Vec<u8>, window_log: u32, content_size: Option<u6
 }
 
 /// The blocks of one chunk of a frame and the state they carry.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Blocks {
     pub(crate) state: BlockState,
     pub(crate) strategy: Strategy,
@@ -46,11 +47,21 @@ pub(crate) struct Blocks {
     pub(crate) savings: i64,
     /// Whether full blocks may be cut by the pre-splitter (libzstd's default).
     pub(crate) presplit: bool,
+    /// Whether parsed blocks may be split (btopt and up, windows of 128 KiB or more).
+    pub(crate) post_split: bool,
 }
 
 impl Blocks {
     pub(crate) fn new(strategy: Strategy, literals_disabled: bool) -> Self {
-        Self { state: BlockState::new(), strategy, literals_disabled, first_block: true, savings: 0, presplit: true }
+        Self {
+            state: BlockState::new(),
+            strategy,
+            literals_disabled,
+            first_block: true,
+            savings: 0,
+            presplit: true,
+            post_split: false,
+        }
     }
 
     /// Compresses `src` as blocks (the last one marked if `last`); `parse` finds a block's
@@ -69,18 +80,17 @@ impl Blocks {
             let is_last = last && at + size == src.len();
             let block = &src[at..at + size];
             let start = out.len();
-            match self.compress_block(at, block, parse) {
-                Some(body) if body.len() == 1 => {
-                    out.extend_from_slice(&(u32::from(is_last) + (1 << 1) + ((size as u32) << 3)).to_le_bytes()[..3]);
-                    out.push(body[0]);
-                }
-                Some(body) => {
-                    out.extend_from_slice(&(u32::from(is_last) + (2 << 1) + ((body.len() as u32) << 3)).to_le_bytes()[..3]);
-                    out.extend_from_slice(&body);
-                }
-                None => {
-                    out.extend_from_slice(&(u32::from(is_last) + ((size as u32) << 3)).to_le_bytes()[..3]);
-                    out.extend_from_slice(block);
+            if block.len() < 7 {
+                // Blocks this small are not even parsed.
+                emit(out, None, block, is_last);
+            } else {
+                let mut next = self.state.clone();
+                let parsed = parse(at, block.len(), &mut next.reps);
+                if self.post_split {
+                    self.compress_split(parsed, next, block, is_last, out);
+                } else {
+                    let body = self.compress_part(&parsed.literals, &parsed.seqs, block, &mut next);
+                    emit(out, body.as_deref(), block, is_last);
                 }
             }
             self.savings += size as i64 - (out.len() - start) as i64;
@@ -89,30 +99,70 @@ impl Blocks {
         }
     }
 
-    /// One block's body: compressed, a single byte (RLE), or `None` (raw).
-    fn compress_block(&mut self, at: usize, block: &[u8], parse: &mut impl FnMut(usize, usize, &mut [u32; 3]) -> Parsed) -> Option<Vec<u8>> {
-        // Blocks this small are not even parsed.
-        if block.len() < 7 {
-            return None;
-        }
-        let mut next = self.state.clone();
-        let parsed = parse(at, block.len(), &mut next.reps);
-        let body = compress_block_body(
-            &parsed.literals,
-            &parsed.seqs,
-            block.len(),
-            &self.state.entropy,
-            &mut next.entropy,
-            self.strategy,
-            self.literals_disabled,
-        );
+    /// A block (or partition) body: compressed, one byte (RLE), or `None` (raw); a compressed
+    /// one makes `next` the state.
+    fn compress_part(&mut self, literals: &[u8], seqs: &[Seq], src: &[u8], next: &mut BlockState) -> Option<Vec<u8>> {
+        let body = compress_block_body(literals, seqs, src.len(), &self.state.entropy, &mut next.entropy, self.strategy, self.literals_disabled);
         let size = body.as_ref().map_or(0, Vec::len);
-        if !self.first_block && size < 25 && block.iter().all(|&b| b == block[0]) {
-            return Some(alloc::vec![block[0]]);
+        if !self.first_block && size < 25 && src.iter().all(|&b| b == src[0]) {
+            return Some(alloc::vec![src[0]]);
         }
         if size > 1 {
-            self.state = next;
+            core::mem::swap(&mut self.state, next);
         }
         body
+    }
+
+    /// A parsed block through libzstd's splitter after parsing.
+    fn compress_split(&mut self, mut parsed: Parsed, mut next: BlockState, block: &[u8], is_last: bool, out: &mut Vec<u8>) {
+        let cuts = postsplit::splits(&parsed.seqs, &parsed.literals, &self.state.entropy, self.strategy);
+        if cuts.is_empty() {
+            let body = self.compress_part(&parsed.literals, &parsed.seqs, block, &mut next);
+            emit(out, body.as_deref(), block, is_last);
+            return;
+        }
+        let mut d_rep = self.state.reps;
+        let mut c_rep = self.state.reps;
+        let parts = postsplit::partitions(&parsed.seqs, &parsed.literals, &cuts);
+        let mut at = 0;
+        let count = parts.len();
+        for (k, (s0, s1, l0, l1)) in parts.into_iter().enumerate() {
+            let last_part = k + 1 == count;
+            let mut size = postsplit::covered(&parsed.seqs[s0..s1]);
+            if last_part {
+                size = block.len() - at;
+            }
+            let src = &block[at..at + size];
+            let d_original = d_rep;
+            postsplit::resolve_offsets(&mut d_rep, &mut c_rep, &mut parsed.seqs[s0..s1]);
+            let mut part_next = next.clone();
+            let body = self.compress_part(&parsed.literals[l0..l1], &parsed.seqs[s0..s1], src, &mut part_next);
+            if body.as_ref().is_none_or(|b| b.len() == 1) {
+                d_rep = d_original;
+            }
+            emit(out, body.as_deref(), src, is_last && last_part);
+            next = part_next;
+            at += size;
+        }
+        self.state.reps = d_rep;
+    }
+}
+
+/// Writes a block: compressed `body`, RLE (a body of one byte) or raw (`None`).
+fn emit(out: &mut Vec<u8>, body: Option<&[u8]>, src: &[u8], last: bool) {
+    let last = u32::from(last);
+    match body {
+        Some(b) if b.len() == 1 => {
+            out.extend_from_slice(&(last + (1 << 1) + ((src.len() as u32) << 3)).to_le_bytes()[..3]);
+            out.push(b[0]);
+        }
+        Some(b) => {
+            out.extend_from_slice(&(last + (2 << 1) + ((b.len() as u32) << 3)).to_le_bytes()[..3]);
+            out.extend_from_slice(b);
+        }
+        None => {
+            out.extend_from_slice(&(last + ((src.len() as u32) << 3)).to_le_bytes()[..3]);
+            out.extend_from_slice(src);
+        }
     }
 }
