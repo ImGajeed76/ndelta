@@ -205,77 +205,76 @@ struct Outline {
     end: usize,
 }
 
-/// Parses a simple glyph `g` with `n` contours.
-fn outline(g: &[u8], n: usize) -> Option<Outline> {
-    let mut p = 10;
-    let mut contours = Vec::with_capacity(n);
-    let mut last = None::<usize>;
-    for _ in 0..n {
-        let e = u16_at(g, p)?;
-        // End points must increase: each contour has a point.
-        let count = match last {
-            Some(l) if e <= l => return None,
-            Some(l) => e - l,
-            None => e + 1,
-        };
-        contours.push(count);
-        last = Some(e);
-        p += 2;
+impl Outline {
+    fn new() -> Self {
+        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, end: 0 }
     }
-    let points = last.map_or(0, |l| l + 1);
-    let il = u16_at(g, p)?;
-    let instructions = (p + 2, il);
-    p += 2 + il;
-    let mut flags = Vec::with_capacity(points);
-    while flags.len() < points {
-        let f = *g.get(p)?;
-        p += 1;
-        let mut run = 1;
-        if f & 8 != 0 {
-            run += usize::from(*g.get(p)?);
-            p += 1;
-        }
-        flags.extend(core::iter::repeat_n(f, run));
-    }
-    if flags.len() != points {
-        return None;
-    }
-    let coords = |short: u8, same: u8, p: &mut usize| -> Option<Vec<i32>> {
-        let mut out = Vec::with_capacity(points);
-        for &f in &flags {
-            let v = if f & short != 0 {
-                let b = i32::from(*g.get(*p)?);
-                *p += 1;
-                if f & same != 0 { b } else { -b }
-            } else if f & same != 0 {
-                0
-            } else {
-                let v = i16_at(g, *p)?;
-                *p += 2;
-                v
+
+    /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
+    fn parse(&mut self, g: &[u8], n: usize, flags: &mut Vec<u8>) -> Option<()> {
+        let mut p = 10;
+        self.contours.clear();
+        let mut last = None::<usize>;
+        for _ in 0..n {
+            let e = u16_at(g, p)?;
+            // End points must increase: each contour has a point.
+            let count = match last {
+                Some(l) if e <= l => return None,
+                Some(l) => e - l,
+                None => e + 1,
             };
-            out.push(v);
+            self.contours.push(count);
+            last = Some(e);
+            p += 2;
         }
-        Some(out)
-    };
-    let dx = coords(2, 16, &mut p)?;
-    let dy = coords(4, 32, &mut p)?;
-    Some(Outline {
-        contours,
-        instructions,
-        on: flags.iter().map(|f| f & 1 != 0).collect(),
-        overlap: flags.first().is_some_and(|f| f & 0x40 != 0),
-        dx,
-        dy,
-        end: p,
-    })
+        let points = last.map_or(0, |l| l + 1);
+        let il = u16_at(g, p)?;
+        self.instructions = (p + 2, il);
+        p += 2 + il;
+        flags.clear();
+        while flags.len() < points {
+            let f = *g.get(p)?;
+            p += 1;
+            let mut run = 1;
+            if f & 8 != 0 {
+                run += usize::from(*g.get(p)?);
+                p += 1;
+            }
+            flags.extend(core::iter::repeat_n(f, run));
+        }
+        if flags.len() != points {
+            return None;
+        }
+        for (axis, short, same) in [(&mut self.dx, 2u8, 16u8), (&mut self.dy, 4, 32)] {
+            axis.clear();
+            for &f in flags.iter() {
+                let v = if f & short != 0 {
+                    let b = i32::from(*g.get(p)?);
+                    p += 1;
+                    if f & same != 0 { b } else { -b }
+                } else if f & same != 0 {
+                    0
+                } else {
+                    let v = i16_at(g, p)?;
+                    p += 2;
+                    v
+                };
+                axis.push(v);
+            }
+        }
+        self.on.clear();
+        self.on.extend(flags.iter().map(|f| f & 1 != 0));
+        self.overlap = flags.first().is_some_and(|f| f & 0x40 != 0);
+        self.end = p;
+        Some(())
+    }
 }
 
 /// The flags and coordinates of `o` as a compiler writes them, runs of equal flags from
 /// `min_run` on folded with the repeat bit.
-fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>) {
+fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>, flags: &mut Vec<u8>) {
     let n = o.on.len();
-    let mut flags = Vec::with_capacity(n);
+    flags.clear();
     for k in 0..n {
         let mut f = u8::from(o.on[k]);
         if k == 0 && o.overlap {
@@ -421,7 +420,7 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams
     };
     let mut st = Streams::default();
     let mut lengths = Vec::with_capacity(s.glyphs);
-    let mut again = Vec::new();
+    let (mut again, mut scratch, mut o) = (Vec::new(), Vec::new(), Outline::new());
     for k in 0..glyphs {
         let (a, b) = (offset(k)?, offset(k + 1)?);
         if b < a || b > s.glyf.1 {
@@ -435,13 +434,13 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams
         }
         let n = if g.len() >= 10 { i16_at(g, 0)? } else { -2 };
         let (kind, end) = if n > 0 {
-            match outline(g, n as usize) {
-                Some(o) => {
+            match o.parse(g, n as usize, &mut scratch) {
+                Some(()) => {
                     again.clear();
-                    again.extend_from_slice(&g[..o.instructions.0 + o.instructions.1]);
-                    encode_points(&o, min_run, &mut again);
+                    encode_points(&o, min_run, &mut again, &mut scratch);
                     let b = bounds(&o.dx, &o.dy);
-                    if again[10..] == g[10..o.end] && b.iter().all(|v| i16::try_from(*v).is_ok()) {
+                    let points_at = o.instructions.0 + o.instructions.1;
+                    if again[..] == g[points_at..o.end] && b.iter().all(|v| i16::try_from(*v).is_ok()) {
                         st.contours.extend_from_slice(&g[..2]);
                         for &c in &o.contours {
                             put_u255(&mut st.points, c);
@@ -450,15 +449,18 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams
                             let f = triplet(o.dx[k], o.dy[k], &mut st.triplets);
                             st.flags.push(f | if o.on[k] { 0 } else { 128 });
                         }
-                        let computed: Vec<u8> = b.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect();
-                        if computed == g[2..10] {
+                        let mut computed = [0u8; 8];
+                        for (k, v) in b.iter().enumerate() {
+                            computed[2 * k..2 * k + 2].copy_from_slice(&(*v as i16).to_be_bytes());
+                        }
+                        if computed[..] == g[2..10] {
                             st.box_bits.push(0);
                         } else {
                             st.box_bits.push(1);
                             st.boxes.extend_from_slice(&g[2..10]);
                         }
                         put_u255(&mut st.instruction_lengths, o.instructions.1);
-                        st.instructions.extend_from_slice(&g[o.instructions.0..o.instructions.0 + o.instructions.1]);
+                        st.instructions.extend_from_slice(&g[o.instructions.0..points_at]);
                         (if o.overlap { 2 } else { 1 }, o.end)
                     } else {
                         (4, g.len())
@@ -593,6 +595,7 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     };
     let mut glyf = Vec::with_capacity(glyf_len);
     let mut offsets = Vec::with_capacity(glyphs + 1);
+    let (mut o, mut scratch) = (Outline::new(), Vec::new());
     for _ in 0..glyphs {
         offsets.push(glyf.len());
         let kind = kinds.byte()?;
@@ -607,15 +610,10 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
                     total = total.checked_add(points.u255()?).ok_or(Error::Corrupt)?;
                     ends.push(total.checked_sub(1).ok_or(Error::Corrupt)?);
                 }
-                let mut o = Outline {
-                    contours: Vec::new(),
-                    instructions: (0, 0),
-                    on: Vec::with_capacity(total),
-                    dx: Vec::with_capacity(total),
-                    dy: Vec::with_capacity(total),
-                    overlap: kind == 2,
-                    end: 0,
-                };
+                o.on.clear();
+                o.dx.clear();
+                o.dy.clear();
+                o.overlap = kind == 2;
                 for _ in 0..total {
                     let f = point_flags.byte()?;
                     let (x, y) = untriplet(f & 0x7F, triplets)?;
@@ -640,7 +638,7 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
                 let il = ins_len.u255()?;
                 glyf.extend_from_slice(&(il as u16).to_be_bytes());
                 glyf.extend_from_slice(ins.bytes(il)?);
-                encode_points(&o, min_run, &mut glyf);
+                encode_points(&o, min_run, &mut glyf, &mut scratch);
             }
             3 => {
                 glyf.extend_from_slice(contours.bytes(2)?);
@@ -803,7 +801,7 @@ mod tests {
         let il = r.below(6) as usize;
         g.extend_from_slice(&(il as u16).to_be_bytes());
         g.extend((0..il).map(|k| k as u8 * 7));
-        encode_points(&o, min_run, &mut g);
+        encode_points(&o, min_run, &mut g, &mut Vec::new());
         g
     }
 
