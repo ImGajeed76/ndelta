@@ -46,6 +46,39 @@ e-mail attachments, data URIs) before the delta.
 
 ## Results
 
+**Milestone 4: three fresh held-out sets** (2026-10-21, ndelta `004e737f`, all other tools on
+every pair, each set looked at once; c = ndelta's total size ÷ the smallest other tool's, the
+scenario columns = ndelta's time ÷ the fastest other tool's for the whole update):
+
+Text (`fair.py` table FAIR6: 157 files from projects in none of the earlier sets, 628 pairs):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| source files (89 files) | 356 | 0.92 / 0.86 (brotli -q11 -D) | 0.63–0.64 | 0.88–0.91 |
+| documents (37) | 148 | 0.90 / 0.85 | 0.54–0.59 | 0.89–0.94 |
+| data (31) | 124 | 0.98 / 0.96 | 0.52–0.55 | 0.87–0.92 |
+
+Fonts and images (table EVERYDAY3: 69 files, 258 pairs):
+
+| set | pairs | c at -5 / -6 | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+|---|---|---|---|---|
+| fonts (31 files) | 119 | 0.97 / 0.96 (brotli -q11 -D) | 0.45–0.64 | 0.78–0.99 |
+| images (38) | 139 | 0.47 / 0.45 (brotli -q11 -D) | 0.29–0.65 | 0.89–**1.00** |
+
+Executables (33 programs, 99 pairs of consecutive releases):
+
+| platform | pairs | c at -5 / -6 | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| Linux x64 (11 programs) | 33 | 0.71 / 0.70 (hdiffz) | 0.37–0.45 | 0.70–0.83 |
+| Linux arm64 (11) | 33 | 0.69 / 0.68 (hdiffz) | 0.39–0.48 | 0.68–0.85 |
+| Windows x64 (11) | 33 | 0.86 / 0.84 (Zucchini + xz -9e) | 0.37–0.43 | 0.74–0.85 |
+
+ndelta wins 94 of the 96 scenario cells; it loses fonts 1:many at 10 Mbit/s (1.04 against
+brotli: level 5 decodes fonts more slowly) and ties images 1:many at 100 Mbit/s (1.00 against
+hdiffz: rebuilding PNG streams). Data is closer than on the fifth set (0.98 against 0.87) because
+of its files: lockfiles' fresh hashes cost every tool the same; the previous build writes the
+same deltas on this set.
+
 **Fifth held-out set** (`research/tools/bigcorpus/fair.py`, table FAIR5: 190 files from 129
 repositories in none of the earlier sets, 760 pairs; TypeScript, Python, Rust, Go, C, Java, Ruby,
 C#, Zig, Swift and shell; Markdown, MDX, AsciiDoc, R Markdown, Bikeshed and reStructuredText
