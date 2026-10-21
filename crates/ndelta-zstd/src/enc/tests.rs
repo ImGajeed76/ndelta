@@ -448,3 +448,14 @@ fn jobs_match_the_zstd_tool() {
         }
     }
 }
+
+#[test]
+fn jobs_on_threads_give_the_same_frame() {
+    let mut src = sample(3, 1 << 20, 51);
+    src.extend_from_slice(&sample(1, 3 << 19, 52));
+    let params = super::opt::Params { window_log: 16, chain_log: 15, hash_log: 15, search_log: 3, min_match: 3, target_length: 64, strategy: Strategy::BtUltra2 };
+    let one = super::stream_threads(&src, params, super::Libzstd::V1_5_7, 1);
+    let three = super::stream_threads(&src, params, super::Libzstd::V1_5_7, 3);
+    assert_eq!(one, three);
+    assert_eq!(crate::decode(&one, src.len()).expect("our frame decodes"), src);
+}

@@ -27,6 +27,8 @@ mod xxhash;
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "std")]
+pub use enc::compress_stream_threads;
 pub use enc::{Libzstd, compress_stream, compress_stream_params};
 pub use xxhash::xxh64;
 

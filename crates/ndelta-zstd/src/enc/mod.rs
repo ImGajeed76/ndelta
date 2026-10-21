@@ -202,31 +202,88 @@ pub fn compress_stream_params(src: &[u8], p: [u32; 7], version: Libzstd) -> Opti
 }
 
 fn stream(src: &[u8], params: Params, version: Libzstd) -> Vec<u8> {
-    let job = job_size(&params);
-    let mut out = Vec::with_capacity(src.len() / 3 + 64);
-    // With nothing read before the end, the size is known: zero.
-    frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
-    let header = out.len();
+    stream_threads(src, params, version, 1)
+}
+
+/// [`compress_stream`] on up to `threads` threads, one job each (the frame is the same).
+#[cfg(feature = "std")]
+#[must_use]
+pub fn compress_stream_threads(src: &[u8], level: i32, version: Libzstd, threads: usize) -> Option<Vec<u8>> {
+    Some(stream_threads(src, stream_params(level)?, version, threads))
+}
+
+/// The jobs of `src`: (prefix start, start, end, last).
+fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
+    let job = job_size(params);
+    let mut out = Vec::new();
     let mut start = 0;
     loop {
         let end = (start + job).min(src.len());
         if start > 0 && start == end {
-            // Input of whole jobs ends with an empty last block.
-            out.extend_from_slice(&[1, 0, 0]);
             break;
         }
-        let prefix = if start == 0 { 0 } else { job.min(overlap(&params)) };
+        let prefix = if start == 0 { 0 } else { job.min(overlap(params)) };
         // A full job is made while the input still streams in: not the last one.
         let last = end == src.len() && end - start < job;
-        compress_job(src, (start - prefix, start, end), last, params, version, header, &mut out);
+        out.push((start - prefix, start, end, last));
         if last {
             break;
         }
         start = end;
     }
-    if src.is_empty() {
+    out
+}
+
+fn stream_threads(src: &[u8], params: Params, version: Libzstd, threads: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() / 3 + 64);
+    // With nothing read before the end, the size is known: zero.
+    frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
+    let header = out.len();
+    let jobs = jobs(src, &params);
+    let parts = run_jobs(&jobs, threads, |&(prefix, start, end, last)| {
+        let mut part = Vec::new();
+        compress_job(src, (prefix, start, end), last, params, version, header, &mut part);
+        part
+    });
+    for part in parts {
+        out.extend_from_slice(&part);
+    }
+    if src.is_empty() || !jobs.last().is_some_and(|j| j.3) {
+        // Input of whole jobs ends with an empty last block, as does empty input.
         out.extend_from_slice(&[1, 0, 0]);
     }
     out.extend_from_slice(&(crate::xxh64(src, 0) as u32).to_le_bytes());
     out
+}
+
+/// `f` of each job, in order, on up to `threads` threads.
+#[cfg(feature = "std")]
+fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f: F) -> Vec<Vec<u8>> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let threads = threads.clamp(1, jobs.len().max(1));
+    if threads == 1 {
+        return jobs.iter().map(&f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<(usize, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(k) else { break };
+                    let part = f(job);
+                    done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k, part));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+#[cfg(not(feature = "std"))]
+fn run_jobs<J, F: Fn(&J) -> Vec<u8>>(jobs: &[J], _: usize, f: F) -> Vec<Vec<u8>> {
+    jobs.iter().map(f).collect()
 }

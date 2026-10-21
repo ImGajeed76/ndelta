@@ -523,15 +523,23 @@ fn zstd_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
 #[cfg(feature = "zstd")]
 const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; 2] = [ndelta_zstd::Libzstd::V1_5_7, ndelta_zstd::Libzstd::V1_5_6];
 
-/// The zstd frame of `plain` the zstd tool writes at `params`: level and libzstd release.
+/// The zstd frame of `plain` the zstd tool writes at `params`: level and libzstd release (on
+/// up to `threads` threads, one per job of the tool's; the frame is the same).
 #[cfg(feature = "zstd")]
-fn zstd_deflate(plain: &[u8], params: &[u8]) -> Option<Vec<u8>> {
+fn zstd_deflate(plain: &[u8], params: &[u8], threads: usize) -> Option<Vec<u8>> {
     let [level, version] = *params else { return None };
-    ndelta_zstd::compress_stream(plain, i32::from(level), *ZSTD_VERSIONS.get(usize::from(version))?)
+    let version = *ZSTD_VERSIONS.get(usize::from(version))?;
+    #[cfg(feature = "std")]
+    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, threads);
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = threads;
+        ndelta_zstd::compress_stream(plain, i32::from(level), version)
+    }
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_deflate(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
+fn zstd_deflate(_: &[u8], _: &[u8], _: usize) -> Option<Vec<u8>> {
     None
 }
 
@@ -539,7 +547,7 @@ fn zstd_deflate(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
 /// from `plain`, if any does: the levels whose window its header names, the latest release
 /// first.
 #[cfg(feature = "zstd")]
-fn zstd_params(frame: &[u8], plain: &[u8]) -> Option<[u8; 2]> {
+fn zstd_params(frame: &[u8], plain: &[u8], threads: usize) -> Option<[u8; 2]> {
     // Frames of the zstd tool reading a pipe: a checksum, no content size, a window.
     let descriptor = *frame.get(4)?;
     if descriptor != 0x04 {
@@ -556,7 +564,7 @@ fn zstd_params(frame: &[u8], plain: &[u8]) -> Option<[u8; 2]> {
     for &level in levels {
         for version in [0u8, 1] {
             let params = [level, version];
-            if zstd_deflate(plain, &params).as_deref() == Some(frame) {
+            if zstd_deflate(plain, &params, threads).as_deref() == Some(frame) {
                 return Some(params);
             }
         }
@@ -565,7 +573,7 @@ fn zstd_params(frame: &[u8], plain: &[u8]) -> Option<[u8; 2]> {
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_params(_: &[u8], _: &[u8]) -> Option<[u8; 2]> {
+fn zstd_params(_: &[u8], _: &[u8], _: usize) -> Option<[u8; 2]> {
     None
 }
 
@@ -1100,7 +1108,7 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
-        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain)?.to_vec())),
+        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads)?.to_vec())),
         Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, pays),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
             let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, pays)?;
@@ -1417,7 +1425,7 @@ pub(crate) fn decode(
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
         }
         if kind == Kind::Zstd {
-            return zstd_deflate(plain, these);
+            return zstd_deflate(plain, these, threads);
         }
         rebuild_stream(kind, plain, these, new_len, (base, &base_places))
     });
