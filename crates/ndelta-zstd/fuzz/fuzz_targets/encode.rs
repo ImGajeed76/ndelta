@@ -59,8 +59,9 @@ fuzz_target!(|data: &[u8]| {
     };
     let h = h.map(u32::from);
     const TARGETS: [u32; 8] = [0, 1, 3, 8, 32, 64, 256, 999];
-    let p = [10 + h[0] % 8, 6 + h[1] % 12, 6 + h[2] % 12, 1 + h[3] % 6, 3 + h[4] % 5, TARGETS[(h[5] % 8) as usize], 7 + h[6] % 3];
-    let v156 = h[7] & 1 != 0;
+    let p = [10 + h[0] % 8, 6 + h[1] % 12, 6 + h[2] % 12, 1 + h[3] % 6, 3 + h[4] % 5, TARGETS[(h[5] % 8) as usize], [2, 7, 8, 9][(h[6] % 4) as usize]];
+    // libzstd 1.5.7 without the pre-splitter is 1.5.6 only from btopt up.
+    let v156 = h[7] & 1 != 0 && p[6] >= 7;
     let version = if v156 { ndelta_zstd::Libzstd::V1_5_6 } else { ndelta_zstd::Libzstd::V1_5_7 };
     let Some(ours) = ndelta_zstd::compress_stream_params(src, p, version) else {
         return;

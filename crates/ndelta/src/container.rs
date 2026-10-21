@@ -547,7 +547,7 @@ fn zstd_deflate(_: &[u8], _: &[u8], _: usize) -> Option<Vec<u8>> {
 /// from `plain`, if any does: the levels whose window its header names, the latest release
 /// first.
 #[cfg(feature = "zstd")]
-fn zstd_params(frame: &[u8], plain: &[u8], threads: usize) -> Option<[u8; 2]> {
+fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option<[u8; 2]> {
     // Frames of the zstd tool reading a pipe: a checksum, no content size, a window.
     let descriptor = *frame.get(4)?;
     if descriptor != 0x04 {
@@ -555,6 +555,10 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize) -> Option<[u8; 2]> {
     }
     let window_log = u32::from(*frame.get(5)? >> 3) + 10;
     let levels: &[u8] = match window_log {
+        // Its default level (3) and level 4 rebuild at about 150 MB/s, the high levels at
+        // 3–6 MB/s: those only where encoding is slow anyway.
+        21 => &[3, 4],
+        _ if !slow => return None,
         22 => &[16],
         23 => &[19, 18, 17],
         25 => &[20],
@@ -573,7 +577,7 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize) -> Option<[u8; 2]> {
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_params(_: &[u8], _: &[u8], _: usize) -> Option<[u8; 2]> {
+fn zstd_params(_: &[u8], _: &[u8], _: usize, _: bool) -> Option<[u8; 2]> {
     None
 }
 
@@ -924,8 +928,8 @@ pub(crate) fn encode(
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
     let xz = cfg!(feature = "xz") && options.xz && slow;
-    // zstd frames as well (the tool's high levels).
-    let zstd = cfg!(feature = "zstd") && options.zstd && slow;
+    // zstd frames as well (the tool's high levels only from level 4: `zstd_params`).
+    let zstd = cfg!(feature = "zstd") && options.zstd;
     let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd });
     if found.is_empty() {
         return None;
@@ -1029,7 +1033,8 @@ fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], opt
             plain + corrections < compressed
         }
     };
-    let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), threads, &pays)?;
+    let slow = options.tuned().level > crate::DEFAULT_LEVEL;
+    let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow), &pays)?;
     (!kind.corrected() || pays(data.len())).then_some((kind, data))
 }
 
@@ -1097,8 +1102,9 @@ fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &St
 /// rebuilt exactly: the kind of rebuild ([`Kind::Zlib`] where zlib's deflate writes them,
 /// else [`Kind::Corrected`], or [`Kind::Followed`] where the corrections guess from the base
 /// stream `other`: its index, the base and the stream) and its data.
-/// `pays` says whether corrections of a size would pay (asked early, from an estimate).
-fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
+/// `pays` says whether corrections of a size would pay (asked early, from an estimate); `slow`
+/// whether rebuilds as slow as the zstd tool's high levels are allowed.
+fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, (threads, slow): (usize, bool), pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
     let other = other.filter(|o| !o.2.kind.other_method() && o.2.kind.png() == s.kind.png());
     let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
@@ -1108,7 +1114,7 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
-        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads)?.to_vec())),
+        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads, slow)?.to_vec())),
         Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, pays),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
             let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, pays)?;
@@ -1573,6 +1579,17 @@ mod tests {
                 bad[i] ^= 0x5a;
                 let _ = crate::decode(&base, &bad);
                 let _ = crate::decode(&base, &delta[..i]);
+            }
+        }
+        // The tool's default level rebuilds fast: expanded from level 2 (both releases).
+        for version in [ndelta_zstd::Libzstd::V1_5_7, ndelta_zstd::Libzstd::V1_5_6] {
+            let base = ndelta_zstd::compress_stream(&old, 3, version).unwrap();
+            let target = ndelta_zstd::compress_stream(&new, 3, version).unwrap();
+            for level in [2, 3] {
+                let delta = crate::encode_with(&base, &target, crate::Options::level(level));
+                assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE, "level {level} {version:?}");
+                assert!(delta.len() < 1_000, "level {level}: {}", delta.len());
+                assert_eq!(crate::decode(&base, &delta).unwrap(), target);
             }
         }
         // A frame the zstd tool did not write stays as it is.

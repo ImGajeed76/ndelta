@@ -375,7 +375,7 @@ fn reference_stream(src: &[u8], level: i32) -> Vec<u8> {
 
 #[test]
 fn streams_match_the_zstd_tool() {
-    for level in [16, 19, 20] {
+    for level in [3, 4, 16, 19, 20] {
         for kind in 0..4 {
             for (k, len) in [0usize, 5000, 700_000, 1_300_000].into_iter().enumerate() {
                 let mut src = sample(kind, len / 2, k as u64 + 21);
@@ -435,8 +435,9 @@ fn jobs_match_the_zstd_tool() {
     let mut src = sample(3, 1 << 20, 41);
     src.extend_from_slice(&sample(0, 1 << 20, 42));
     src.extend_from_slice(&sample(2, 1 << 19, 43));
-    for p in [[17, 16, 15, 4, 3, 64, 9], [16, 15, 15, 3, 4, 32, 9], [17, 17, 16, 5, 5, 48, 7], [15, 16, 14, 4, 3, 64, 8], [10, 12, 10, 2, 7, 8, 9]] {
-        for (len, v156) in [(2 << 20, false), (src.len(), false), (src.len() - 1000, true)] {
+    for p in [[17, 16, 15, 4, 3, 64, 9], [16, 15, 15, 3, 4, 32, 9], [17, 17, 16, 5, 5, 48, 7], [15, 16, 14, 4, 3, 64, 8], [10, 12, 10, 2, 7, 8, 9], [17, 16, 15, 1, 5, 0, 2], [12, 10, 11, 1, 4, 0, 2], [16, 14, 13, 1, 7, 0, 2], [16, 16, 15, 3, 4, 32, 7]] {
+        // 1.5.6 is libzstd 1.5.7 without the pre-splitter only from btopt up.
+        for (len, v156) in [(2 << 20, false), (src.len(), false), (src.len() - 1000, p[6] >= 7)] {
             let src = &src[..len];
             let r = reference_stream_params(src, p, v156);
             let version = if v156 { super::Libzstd::V1_5_6 } else { super::Libzstd::V1_5_7 };
@@ -458,4 +459,44 @@ fn jobs_on_threads_give_the_same_frame() {
     let three = super::stream_threads(&src, params, super::Libzstd::V1_5_7, 3);
     assert_eq!(one, three);
     assert_eq!(crate::decode(&one, src.len()).expect("our frame decodes"), src);
+}
+
+/// Our 1.5.6 frames against the zstd 1.5.6 tool (its path in `ZSTD156`) reading a pipe, at
+/// small explicit parameters: run with `--ignored`.
+#[test]
+#[ignore = "needs the zstd 1.5.6 tool"]
+fn v156_matches_zstd_1_5_6() {
+    let tool = std::env::var("ZSTD156").expect("ZSTD156: path of zstd 1.5.6");
+    let mut src = sample(3, 1 << 20, 61);
+    src.extend_from_slice(&sample(0, 1 << 20, 62));
+    src.extend_from_slice(&sample(2, 1 << 19, 63));
+    for p in [[17u32, 16, 15, 1, 5, 0, 2], [12, 10, 11, 1, 4, 0, 2], [16, 14, 13, 1, 7, 0, 2], [17, 16, 15, 4, 3, 64, 9], [16, 16, 15, 3, 4, 32, 7]] {
+        // Known gap: 1.5.6's btopt differs from ours from its second job on (levels 16 and
+        // 17 of 1.5.6 over 16 MiB); single jobs match.
+        for len in [100_000, 700_000, src.len()].into_iter().filter(|&n| p[6] != 7 || n < 1 << 20) {
+            let src = &src[..len];
+            let arg = std::format!("--zstd=wlog={},clog={},hlog={},slog={},mml={},tlen={},strat={}", p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+            let mut child = std::process::Command::new(&tool)
+                .args(["-q", "-c", "-T1", &arg, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("zstd 1.5.6 runs");
+            let mut stdin = child.stdin.take().expect("a pipe");
+            let input = src.to_vec();
+            let writer = std::thread::spawn(move || std::io::Write::write_all(&mut stdin, &input));
+            let r = child.wait_with_output().expect("zstd 1.5.6 output").stdout;
+            writer.join().expect("writer").expect("written");
+            let o = super::compress_stream_params(src, p, super::Libzstd::V1_5_6).expect("valid parameters");
+            if o != r {
+                if let Ok(dir) = std::env::var("NDZ_DUMP") {
+                    std::fs::write(std::format!("{dir}/ours.zst"), &o).expect("dump");
+                    std::fs::write(std::format!("{dir}/theirs.zst"), &r).expect("dump");
+                    std::fs::write(std::format!("{dir}/src"), src).expect("dump");
+                }
+                let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+                panic!("{p:?}, {} bytes: ours {} vs zstd 1.5.6 {} bytes, first difference at {at}", src.len(), o.len(), r.len());
+            }
+        }
+    }
 }

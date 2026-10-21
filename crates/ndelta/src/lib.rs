@@ -275,7 +275,7 @@ pub struct Options {
     base64: bool,
     /// Whether xz streams are expanded (the `xz` feature, from level 4).
     xz: bool,
-    /// Whether zstd frames are expanded (the `zstd` feature, from level 4).
+    /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
@@ -330,9 +330,9 @@ impl Options {
     }
 
     /// Whether zstd frames are delta-coded by their contents (on by default with the `zstd`
-    /// feature, above the default level): frames the zstd tool wrote at levels 16 to 21 (as
-    /// `.pkg.tar.zst` packages are) are rebuilt byte for byte. Off for receivers built with
-    /// `containers` but without `zstd`.
+    /// feature): frames the zstd tool wrote at its default level 3 or level 4 (from level 2)
+    /// or at levels 16 to 21 (from level 4; `.pkg.tar.zst` packages are level 20) are rebuilt
+    /// byte for byte. Off for receivers built with `containers` but without `zstd`.
     #[must_use]
     pub const fn zstd(self, zstd: bool) -> Self {
         Self { zstd, ..self }

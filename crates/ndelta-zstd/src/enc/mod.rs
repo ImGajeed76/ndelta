@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod block;
+pub(crate) mod dfast;
 pub(crate) mod fse;
 pub(crate) mod huf;
 
@@ -99,9 +100,12 @@ use frame::{Blocks, Parsed};
 use opt::{MatchState, Params};
 
 /// libzstd's parameters for `level` when the source size is unknown, for the levels whose
-/// parsers are here (16 to 21: btopt and up, without long-distance matching).
+/// parsers are here (3 and 4: dfast; 16 to 21: btopt and up, without long-distance
+/// matching).
 fn stream_params(level: i32) -> Option<Params> {
     let (window_log, chain_log, hash_log, search_log, min_match, target_length, strategy) = match level {
+        3 => (21, 16, 17, 1, 5, 0, Strategy::DFast),
+        4 => (21, 18, 18, 1, 5, 0, Strategy::DFast),
         16 => (22, 22, 22, 5, 5, 48, Strategy::BtOpt),
         17 => (23, 23, 22, 5, 4, 64, Strategy::BtOpt),
         18 => (23, 23, 22, 6, 3, 64, Strategy::BtUltra),
@@ -119,10 +123,16 @@ fn job_size(p: &Params) -> usize {
 }
 
 /// Bytes of the previous job each job after the first starts from (libzstd's overlap: the
-/// whole window for btultra2, half of it for btopt and btultra).
+/// whole window for btultra2, half of it for btopt and btultra, a quarter for btlazy2 and
+/// lazy2, an eighth for the others).
 fn overlap(p: &Params) -> usize {
-    let r_log = 9 - if p.strategy == Strategy::BtUltra2 { 9 } else { 8 };
-    1 << (p.window_log - r_log)
+    let overlap_log = match p.strategy {
+        Strategy::BtUltra2 => 9,
+        Strategy::BtUltra | Strategy::BtOpt => 8,
+        Strategy::BtLazy2 | Strategy::Lazy2 => 7,
+        _ => 6,
+    };
+    1 << (p.window_log - (9 - overlap_log))
 }
 
 /// One job of libzstd's multithreaded compression: `src[begin..end]` after the prefix
@@ -132,8 +142,9 @@ fn overlap(p: &Params) -> usize {
 fn compress_job(src: &[u8], (prefix, begin, end): (usize, usize, usize), last: bool, params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>) {
     const CHUNK: usize = 4 << 17;
     let mut ms = MatchState::new(params);
+    ms.v156 = version == Libzstd::V1_5_6;
     let mut blocks = Blocks::new(params.strategy, false);
-    blocks.post_split = params.window_log >= 17;
+    blocks.post_split = params.strategy >= Strategy::BtOpt && params.window_log >= 17;
     blocks.presplit = version == Libzstd::V1_5_7;
     blocks.block_max = crate::BLOCK_MAX.min(1 << params.window_log);
     let produced_header = if begin == 0 {
@@ -175,20 +186,21 @@ pub enum Libzstd {
 }
 
 /// The frame `zstd -<level> -T<threads>` (libzstd `version`) writes for `src` read from a
-/// pipe (content size unknown, checksum on), byte for byte; `None` for levels other than 16
-/// to 21.
+/// pipe (content size unknown, checksum on), byte for byte; `None` for levels other than 3,
+/// 4 and 16 to 21.
 #[must_use]
 pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u8>> {
     Some(stream(src, stream_params(level)?, version))
 }
 
 /// [`compress_stream`] with libzstd's parameters given (window, chain, hash and search logs,
-/// minimum match, target length, strategy 7 to 9) as `zstd --zstd=...` sets them: for
+/// minimum match, target length, strategy 2 or 7 to 9) as `zstd --zstd=...` sets them: for
 /// differential fuzzing with small tables.
 #[doc(hidden)]
 #[must_use]
 pub fn compress_stream_params(src: &[u8], p: [u32; 7], version: Libzstd) -> Option<Vec<u8>> {
     let strategy = match p[6] {
+        2 => Strategy::DFast,
         7 => Strategy::BtOpt,
         8 => Strategy::BtUltra,
         9 => Strategy::BtUltra2,

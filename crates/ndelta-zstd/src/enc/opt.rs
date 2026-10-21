@@ -267,27 +267,31 @@ pub(crate) struct MatchState {
     pub(crate) dict_limit: u32,
     pub(crate) low_limit: u32,
     pub(crate) next_to_update: u32,
-    hash: Vec<u32>,
-    bt: Vec<u32>,
+    /// The hash table (dfast: of 8-byte hashes).
+    pub(crate) hash: Vec<u32>,
+    /// The binary tree (btopt and up) or the second hash table (dfast: short hashes).
+    pub(crate) bt: Vec<u32>,
     hash3: Vec<u32>,
     hash_log3: u32,
     stats: Stats,
+    /// Whether to make libzstd 1.5.6's choices where they differ from 1.5.7's (dfast).
+    pub(crate) v156: bool,
     cells: Vec<Cell>,
     matches: Vec<Candidate>,
 }
 
-fn read32(d: &[u8], p: usize) -> u32 {
+pub(crate) fn read32(d: &[u8], p: usize) -> u32 {
     u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]])
 }
 
-fn read64(d: &[u8], p: usize) -> u64 {
+pub(crate) fn read64(d: &[u8], p: usize) -> u64 {
     let mut b = [0u8; 8];
     b.copy_from_slice(&d[p..p + 8]);
     u64::from_le_bytes(b)
 }
 
 /// libzstd's hash of the `mls` bytes at `p` in `bits` bits.
-fn hash(d: &[u8], p: usize, bits: u32, mls: u32) -> usize {
+pub(crate) fn hash(d: &[u8], p: usize, bits: u32, mls: u32) -> usize {
     match mls {
         5 => ((read64(d, p) << 24).wrapping_mul(889_523_592_379) >> (64 - bits)) as usize,
         6 => ((read64(d, p) << 16).wrapping_mul(227_718_039_650_203) >> (64 - bits)) as usize,
@@ -303,7 +307,7 @@ fn hash3(d: &[u8], p: usize, bits: u32) -> usize {
 
 /// Equal bytes at `a` and `b` (`b` before `a`), not past `end`.
 #[inline]
-fn count(data: &[u8], at: usize, back: usize, end: usize) -> usize {
+pub(crate) fn count(data: &[u8], at: usize, back: usize, end: usize) -> usize {
     let a = &data[at..end];
     let b = &data[back..back + a.len()];
     let mut len = 0;
@@ -331,6 +335,7 @@ impl MatchState {
             hash3: if hash_log3 > 0 { vec![0; 1 << hash_log3] } else { Vec::new() },
             hash_log3,
             stats: Stats::new(),
+            v156: false,
             cells: vec![Cell::default(); OPT_SIZE],
             matches: vec![Candidate::default(); OPT_SIZE],
         }
@@ -338,13 +343,13 @@ impl MatchState {
 
     /// The index of input position `pos`.
     #[inline]
-    fn idx(&self, pos: usize) -> u32 {
+    pub(crate) fn idx(&self, pos: usize) -> u32 {
         (pos as i64 + self.offset) as u32
     }
 
     /// The input position of index `idx`.
     #[inline]
-    fn pos(&self, idx: u32) -> usize {
+    pub(crate) fn pos(&self, idx: u32) -> usize {
         (i64::from(idx) - self.offset) as usize
     }
 
@@ -765,6 +770,7 @@ impl MatchState {
         let mut seqs = Vec::new();
         let mut literals = Vec::new();
         match self.params.strategy {
+            Strategy::DFast => self.double_fast(d, start, end, rep, &mut seqs, &mut literals),
             Strategy::BtOpt => self.parse(d, start, end, rep, 0, &mut seqs, &mut literals),
             Strategy::BtUltra => self.parse(d, start, end, rep, 2, &mut seqs, &mut literals),
             _ => {
@@ -791,10 +797,21 @@ impl MatchState {
     pub(crate) fn load_prefix(&mut self, d: &[u8], start: usize, end: usize) {
         self.offset = 2 - start as i64;
         let p = &self.params;
-        let max = 1usize << (p.hash_log + 3).max(p.chain_log + 1).min(31);
+        // As much as the tables index (1.5.6: below btultra only, by another rule).
+        let max = if !self.v156 {
+            1usize << (p.hash_log + 3).max(p.chain_log + 1).min(31)
+        } else if p.strategy < Strategy::BtUltra {
+            8usize << p.hash_log.max(p.chain_log).min(28)
+        } else {
+            usize::MAX
+        };
         let from = if end - start > max { end - max } else { start };
         self.next_to_update = self.idx(from);
         if end - from <= 8 {
+            return;
+        }
+        if self.params.strategy == Strategy::DFast {
+            self.fill_double_hash(d, end);
             return;
         }
         // The tree is filled with the minimum match as given (libzstd's `ZSTD_updateTree`).
