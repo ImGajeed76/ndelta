@@ -955,6 +955,10 @@ impl Config {
     /// The settings with text literals coded in seeded order-2 contexts wherever smaller
     /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
     /// tuning L4 parse of a few new sentences was smaller than L5's).
+    pub(crate) const fn without_mixed_literals(self) -> Self {
+        Self { mixed_literals: false, ..self }
+    }
+
     pub(crate) const fn with_text_order2(self) -> Self {
         Self {
             mixed_literals: true,

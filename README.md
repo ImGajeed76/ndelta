@@ -14,7 +14,7 @@ let delta = ndelta::encode(base, new);
 assert_eq!(ndelta::decode(base, &delta).unwrap(), new);
 
 // Levels: 0 (fastest to decode), 1 (fastest compressed), 2 (as 3, text decodes faster),
-// 3 (default), 5 (small), 6 (smallest; text decodes more slowly).
+// 3 (default), 4 (level 5's parse once), 5 (small), 6 (smallest; text decodes more slowly).
 let small = ndelta::encode_with(base, new, ndelta::Options::level(5));
 ```
 
@@ -22,7 +22,7 @@ Command line:
 
 ```
 cargo install --path crates/ndelta-cli
-ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 default, -5, -6 smallest
+ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 default, -4, -5, -6 smallest
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ndelta encode --threads 4 --no-containers -q old.bin new.bin -o patch

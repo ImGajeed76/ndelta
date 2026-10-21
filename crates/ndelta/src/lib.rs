@@ -275,6 +275,8 @@ pub struct Options {
     base64: bool,
     /// Whether xz streams are expanded (the `xz` feature, from level 4).
     xz: bool,
+    /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
+    single: bool,
 }
 
 impl Options {
@@ -284,19 +286,23 @@ impl Options {
     /// Effort: 0 decodes fastest (raw operations, about half of gdelta's size), 1 is the
     /// fastest of the compressed levels, 2 parses as 3 but codes for fast decoding as level 1
     /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
-    /// default, 5 makes small deltas (it also expands xz archives and rewrites ARM64
+    /// default, 4 parses as 5 once and codes literals as 3 does (text as small as level 5's
+    /// at about 1.5 times its encoding speed; fonts and images 1–2% larger, decoded about 1.5
+    /// times as fast), 5 makes small deltas (it also expands xz archives and rewrites ARM64
     /// branches) and 6 the smallest, coding text literals by context mixing (deltas of
-    /// changed text about 4% smaller, decoded two to six times as slowly). 4 means 5, and
-    /// above 6 6. The decoder does not need to know the level.
+    /// changed text about 4% smaller, decoded two to six times as slowly). Above 6 means 6.
+    /// The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
-        let level = match level {
-            0..=3 => level,
-            4 | 5 => 5,
-            _ => Self::MAX_LEVEL,
+        let (level, single) = match level {
+            0..=3 => (level, false),
+            4 => (5, true),
+            5 => (5, false),
+            _ => (Self::MAX_LEVEL, false),
         };
         Self {
             level,
+            single,
             threads: 0,
             containers: true,
             order2: level > 5,
@@ -354,6 +360,7 @@ impl Options {
 
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level);
+        let cfg = if self.single { cfg.without_mixed_literals() } else { cfg };
         if self.order2 { cfg.with_text_order2() } else { cfg }
     }
 }
@@ -651,7 +658,7 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
     // straight to level 3.
     let fallback = tune::get("FALLBACK", usize::from(level) - 1);
-    if level <= 2 || level == DEFAULT_LEVEL || fallback == 0 {
+    if level <= 2 || level == DEFAULT_LEVEL || fallback == 0 || options.single {
         return body;
     }
     let lower = Options {

@@ -19,7 +19,8 @@ usage:
   ndelta info BASE DELTA                       show the size DELTA rebuilds
   ndelta --help | --version
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
--2 as -3 with text coded for fast decoding, -3 default, -5 small, -6 smallest (slower to decode).
+-2 as -3 with text coded for fast decoding, -3 default, -4 between -3 and -5 (faster to encode than
+-5, faster to decode on fonts and images), -5 small, -6 smallest (slower to decode).
 Encoding options:
   --stream          read NEW window by window (bounded memory for huge files), without the
                     archive and executable layers
@@ -271,7 +272,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
         } else if let Some(digit) = arg.strip_prefix('-').filter(|d| d.len() == 1) {
             let l: u8 = digit.parse().map_err(|_| format!("unknown option {arg}"))?;
             if l > 6 {
-                return Err("level must be -0, -1, -2, -3, -5 or -6".to_owned());
+                return Err("level must be -0 to -6".to_owned());
             }
             level = Some(l);
         } else {
