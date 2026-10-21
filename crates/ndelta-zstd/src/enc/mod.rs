@@ -118,6 +118,53 @@ fn job_size(p: &Params) -> usize {
     1 << (p.window_log + 2).clamp(20, 30)
 }
 
+/// Bytes of the previous job each job after the first starts from (libzstd's overlap: the
+/// whole window for btultra2, half of it for btopt and btultra).
+fn overlap(p: &Params) -> usize {
+    let r_log = 9 - if p.strategy == Strategy::BtUltra2 { 9 } else { 8 };
+    1 << (p.window_log - r_log)
+}
+
+/// One job of libzstd's multithreaded compression: `src[begin..end]` after the prefix
+/// `src[prefix..begin]`, in chunks of 512 KiB; its blocks (the last one marked if `last`)
+/// appended to `out`. The first job's savings count the frame header (`header`
+/// bytes); the others' a header of their own that is written over.
+fn compress_job(src: &[u8], (prefix, begin, end): (usize, usize, usize), last: bool, params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>) {
+    const CHUNK: usize = 4 << 17;
+    let mut ms = MatchState::new(params);
+    let mut blocks = Blocks::new(params.strategy, false);
+    blocks.post_split = params.window_log >= 17;
+    blocks.presplit = version == Libzstd::V1_5_7;
+    blocks.block_max = crate::BLOCK_MAX.min(1 << params.window_log);
+    let produced_header = if begin == 0 {
+        header
+    } else {
+        ms.load_prefix(src, prefix, begin);
+        blocks.state.reps = [0; 3];
+        // The job's own header: its size known, no checksum.
+        let mut own = Vec::new();
+        frame::header(&mut own, params.window_log, Some((end - begin) as u64), false);
+        own.len()
+    };
+    let mut parse = |start: usize, size: usize, reps: &mut [u32; 3]| {
+        ms.enforce_max_dist(start);
+        let (seqs, literals) = ms.compress_block(src, start, start + size, reps);
+        Parsed { seqs, literals }
+    };
+    let (mut consumed, mut produced) = (0i64, produced_header as i64);
+    let mut at = begin;
+    while at < end {
+        let chunk_end = (at + CHUNK).min(end);
+        // Each chunk starts from the bytes saved so far, frame header included.
+        blocks.savings = consumed - produced;
+        let before = out.len();
+        blocks.compress(src, (at, chunk_end), last && chunk_end == end, out, &mut parse);
+        consumed += (chunk_end - at) as i64;
+        produced += (out.len() - before) as i64;
+        at = chunk_end;
+    }
+}
+
 /// Which libzstd's choices to reproduce: they differ between releases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Libzstd {
@@ -129,10 +176,10 @@ pub enum Libzstd {
 
 /// The frame `zstd -<level> -T<threads>` (libzstd `version`) writes for `src` read from a
 /// pipe (content size unknown, checksum on), byte for byte; `None` for levels other than 16
-/// to 21, or sources larger than one job (`1 << (window log + 2)` bytes).
+/// to 21.
 #[must_use]
 pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u8>> {
-    stream(src, stream_params(level)?, version)
+    Some(stream(src, stream_params(level)?, version))
 }
 
 /// [`compress_stream`] with libzstd's parameters given (window, chain, hash and search logs,
@@ -151,42 +198,35 @@ pub fn compress_stream_params(src: &[u8], p: [u32; 7], version: Libzstd) -> Opti
     if !(10..=27).contains(&window_log) || !(6..=28).contains(&chain_log) || !(6..=28).contains(&hash_log) || !(1..=26).contains(&search_log) || !(3..=7).contains(&min_match) {
         return None;
     }
-    stream(src, Params { window_log, chain_log, hash_log, search_log, min_match, target_length, strategy }, version)
+    Some(stream(src, Params { window_log, chain_log, hash_log, search_log, min_match, target_length, strategy }, version))
 }
 
-fn stream(src: &[u8], params: Params, version: Libzstd) -> Option<Vec<u8>> {
-    const CHUNK: usize = 4 << 17;
-    if src.len() > job_size(&params) {
-        return None;
-    }
+fn stream(src: &[u8], params: Params, version: Libzstd) -> Vec<u8> {
+    let job = job_size(&params);
     let mut out = Vec::with_capacity(src.len() / 3 + 64);
     // With nothing read before the end, the size is known: zero.
     frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
-    let mut ms = MatchState::new(params);
-    let mut blocks = Blocks::new(params.strategy, false);
-    blocks.post_split = params.window_log >= 17;
-    blocks.presplit = version == Libzstd::V1_5_7;
-    blocks.block_max = crate::BLOCK_MAX.min(1 << params.window_log);
-    let mut parse = |start: usize, size: usize, reps: &mut [u32; 3]| {
-        ms.enforce_max_dist(start);
-        let (seqs, literals) = ms.compress_block(src, start, start + size, reps);
-        Parsed { seqs, literals }
-    };
-    let (mut consumed, mut produced) = (0i64, out.len() as i64);
-    let mut at = 0;
-    while at < src.len() {
-        let end = (at + CHUNK).min(src.len());
-        // Each chunk starts from the bytes saved so far, frame header included.
-        blocks.savings = consumed - produced;
-        let before = out.len();
-        blocks.compress(src, (at, end), end == src.len(), &mut out, &mut parse);
-        consumed += (end - at) as i64;
-        produced += (out.len() - before) as i64;
-        at = end;
+    let header = out.len();
+    let mut start = 0;
+    loop {
+        let end = (start + job).min(src.len());
+        if start > 0 && start == end {
+            // Input of whole jobs ends with an empty last block.
+            out.extend_from_slice(&[1, 0, 0]);
+            break;
+        }
+        let prefix = if start == 0 { 0 } else { job.min(overlap(&params)) };
+        // A full job is made while the input still streams in: not the last one.
+        let last = end == src.len() && end - start < job;
+        compress_job(src, (start - prefix, start, end), last, params, version, header, &mut out);
+        if last {
+            break;
+        }
+        start = end;
     }
     if src.is_empty() {
         out.extend_from_slice(&[1, 0, 0]);
     }
     out.extend_from_slice(&(crate::xxh64(src, 0) as u32).to_le_bytes());
-    Some(out)
+    out
 }

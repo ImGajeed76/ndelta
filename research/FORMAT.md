@@ -776,9 +776,8 @@ tool (`zstd -<level> -T<n>`, n ≥ 1) of that release writes reading the plain t
 a header with a checksum and no content size (content size 0 for empty plain text), blocks
 of libzstd's choosing at that level for an unknown source size, the XXH64 checksum's low 32
 bits; `ndelta_zstd::compress_stream`, tested against libzstd's multithreaded streaming
-(bundled by the `zstd-sys` crate 2.1.1). Only plain texts of at most one job of the tool's
-multithreading (`1 << (windowLog + 2)` bytes: 16 MiB to 256 MiB by level) are rebuilt.
-Encoders write kind 9 from level 4, where a frame's header names a window of one of those
+(bundled by the `zstd-sys` crate 2.1.1), including its jobs of `1 << (windowLog + 2)` bytes
+(16 MiB to 256 MiB by level) for larger plain texts. Encoders write kind 9 from level 4, where a frame's header names a window of one of those
 levels and the rebuild gives back its bytes.
 
 A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |

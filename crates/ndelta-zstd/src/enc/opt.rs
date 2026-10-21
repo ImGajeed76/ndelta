@@ -241,8 +241,9 @@ const NOWHERE: usize = usize::MAX;
 /// The window, tables and statistics of one frame's compression.
 pub(crate) struct MatchState {
     pub(crate) params: Params,
-    /// Index of the input's byte 0 (libzstd's indices start at 2 and move on a restart).
-    pub(crate) offset: u32,
+    /// Index of the input's byte 0 (libzstd's indices start at 2 where the window starts, and
+    /// move on a restart; negative where the window starts later in the input).
+    pub(crate) offset: i64,
     pub(crate) dict_limit: u32,
     pub(crate) low_limit: u32,
     pub(crate) next_to_update: u32,
@@ -316,6 +317,18 @@ impl MatchState {
         }
     }
 
+    /// The index of input position `pos`.
+    #[inline]
+    fn idx(&self, pos: usize) -> u32 {
+        (pos as i64 + self.offset) as u32
+    }
+
+    /// The input position of index `idx`.
+    #[inline]
+    fn pos(&self, idx: u32) -> usize {
+        (i64::from(idx) - self.offset) as usize
+    }
+
     fn mls(&self) -> u32 {
         self.params.min_match.clamp(3, 6)
     }
@@ -331,7 +344,7 @@ impl MatchState {
         let bt_mask = (1u32 << (self.params.chain_log - 1)) - 1;
         let mut match_index = self.hash[h];
         let (mut common_smaller, mut common_larger) = (0usize, 0usize);
-        let curr = ip as u32 + self.offset;
+        let curr = self.idx(ip);
         let bt_low = curr.saturating_sub(bt_mask);
         let mut smaller = 2 * (curr & bt_mask) as usize;
         let mut larger = smaller + 1;
@@ -343,7 +356,7 @@ impl MatchState {
         while compares > 0 && match_index >= window_low {
             let next = 2 * (match_index & bt_mask) as usize;
             let mut len = common_smaller.min(common_larger);
-            let m = (match_index - self.offset) as usize;
+            let m = self.pos(match_index);
             len += count(d, ip + len, m + len, iend);
             if len > best {
                 best = len;
@@ -386,10 +399,10 @@ impl MatchState {
     }
 
     fn update_tree(&mut self, d: &[u8], ip: usize, iend: usize, mls: u32) {
-        let target = ip as u32 + self.offset;
+        let target = self.idx(ip);
         let mut idx = self.next_to_update;
         while idx < target {
-            idx += self.insert_bt1(d, (idx - self.offset) as usize, iend, target, mls);
+            idx += self.insert_bt1(d, self.pos(idx), iend, target, mls);
         }
         self.next_to_update = target;
     }
@@ -398,12 +411,12 @@ impl MatchState {
     /// `ZSTD_insertBtAndGetAllMatches`); returns how many.
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn all_matches(&mut self, d: &[u8], next3: &mut u32, ip: usize, iend: usize, rep: &[u32; 3], ll0: bool, to_beat: u32, mls: u32) -> usize {
-        if ip as u32 + self.offset < self.next_to_update {
+        if self.idx(ip) < self.next_to_update {
             return 0;
         }
         self.update_tree(d, ip, iend, mls);
         let sufficient = self.params.target_length.min(OPT_NUM - 1) as usize;
-        let curr = ip as u32 + self.offset;
+        let curr = self.idx(ip);
         let min_match = if mls == 3 { 3 } else { 4 };
         let h = hash(d, ip, self.params.hash_log, mls);
         let mut match_index = self.hash[h];
@@ -444,7 +457,7 @@ impl MatchState {
         if mls == 3 && best < 3 {
             let index3 = self.insert_hash3(d, next3, ip);
             if index3 >= match_low && curr - index3 < 1 << 18 {
-                let len = count(d, ip, (index3 - self.offset) as usize, iend);
+                let len = count(d, ip, self.pos(index3), iend);
                 if len >= 3 {
                     best = len;
                     self.matches[0] = Candidate { off: curr - index3 + 3, len: len as u32 };
@@ -461,7 +474,7 @@ impl MatchState {
         while compares > 0 && match_index >= match_low {
             let next = 2 * (match_index & bt_mask) as usize;
             let mut len = common_smaller.min(common_larger);
-            let m = (match_index - self.offset) as usize;
+            let m = self.pos(match_index);
             len += count(d, ip + len, m + len, iend);
             if len > best {
                 if len as u32 > match_end - match_index {
@@ -506,10 +519,11 @@ impl MatchState {
     }
 
     fn insert_hash3(&mut self, d: &[u8], next3: &mut u32, ip: usize) -> u32 {
-        let target = ip as u32 + self.offset;
+        let target = self.idx(ip);
         let mut idx = *next3;
         while idx < target {
-            self.hash3[hash3(d, (idx - self.offset) as usize, self.hash_log3)] = idx;
+            let h = hash3(d, self.pos(idx), self.hash_log3);
+            self.hash3[h] = idx;
             idx += 1;
         }
         *next3 = target;
@@ -523,7 +537,7 @@ impl MatchState {
         let mut ip = start;
         let mut anchor = start;
         let ilimit = end - 8;
-        let prefix_start = (self.dict_limit - self.offset) as usize;
+        let prefix_start = self.pos(self.dict_limit);
         let sufficient = self.params.target_length.min(OPT_NUM - 1);
         let min_match = if self.params.min_match == 3 { 3 } else { 4 };
         let mls = self.mls();
@@ -724,7 +738,7 @@ impl MatchState {
     /// Parses the block `d[start..end]` with the strategy's parser; the block must be at
     /// least 7 bytes and follow the previous one.
     pub(crate) fn compress_block(&mut self, d: &[u8], start: usize, end: usize, rep: &mut [u32; 3]) -> (Vec<Seq>, Vec<u8>) {
-        let curr = start as u32 + self.offset;
+        let curr = self.idx(start);
         // Limited update after a very long match.
         if curr > self.next_to_update + 384 {
             self.next_to_update = curr - 192u32.min(curr - self.next_to_update - 384);
@@ -741,7 +755,7 @@ impl MatchState {
                     let (mut s, mut l) = (Vec::new(), Vec::new());
                     self.parse(d, start, end, &mut tmp, 2, &mut s, &mut l);
                     let size = (end - start) as u32;
-                    self.offset += size;
+                    self.offset += i64::from(size);
                     self.dict_limit += size;
                     self.low_limit = self.dict_limit;
                     self.next_to_update = self.dict_limit;
@@ -752,11 +766,27 @@ impl MatchState {
         (seqs, literals)
     }
 
+    /// Starts the window at `d[start..end]`, a prefix of what follows, its positions in the tree
+    /// (libzstd's `ZSTD_loadDictionaryContent` for raw content, as each job but the first of
+    /// its multithreaded compression starts).
+    pub(crate) fn load_prefix(&mut self, d: &[u8], start: usize, end: usize) {
+        self.offset = 2 - start as i64;
+        let p = &self.params;
+        let max = 1usize << (p.hash_log + 3).max(p.chain_log + 1).min(31);
+        let from = if end - start > max { end - max } else { start };
+        self.next_to_update = self.idx(from);
+        if end - from <= 8 {
+            return;
+        }
+        // The tree is filled with the minimum match as given (libzstd's `ZSTD_updateTree`).
+        self.update_tree(d, end - 8, end, self.params.min_match);
+    }
+
     /// Moves the window's low end up to `max` before `block_start` (libzstd's
     /// `ZSTD_window_enforceMaxDist`, without dictionaries).
     pub(crate) fn enforce_max_dist(&mut self, block_start: usize) {
         let max = 1u32 << self.params.window_log;
-        let end = block_start as u32 + self.offset;
+        let end = self.idx(block_start);
         if end > max {
             let low = end - max;
             if self.low_limit < low {

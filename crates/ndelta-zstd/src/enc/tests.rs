@@ -390,3 +390,61 @@ fn streams_match_the_zstd_tool() {
         }
     }
 }
+
+/// libzstd's multithreaded streaming with explicit parameters (window, chain, hash, search,
+/// minimum match, target length, strategy).
+fn reference_stream_params(src: &[u8], p: [u32; 7], v156: bool) -> Vec<u8> {
+    use z::ZSTD_cParameter::*;
+    // SAFETY: allocating a context.
+    let cctx = unsafe { z::ZSTD_createCCtx() };
+    for (param, value) in [ZSTD_c_windowLog, ZSTD_c_chainLog, ZSTD_c_hashLog, ZSTD_c_searchLog, ZSTD_c_minMatch, ZSTD_c_targetLength, ZSTD_c_strategy].into_iter().zip(p) {
+        set(cctx, param, value as i32);
+    }
+    set(cctx, ZSTD_c_checksumFlag, 1);
+    set(cctx, ZSTD_c_nbWorkers, 3);
+    if v156 {
+        set(cctx, ZSTD_c_experimentalParam20, 1);
+    }
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 17];
+    for piece in src.chunks(1 << 16).map(Some).chain(core::iter::once(None)) {
+        let (data, mode) = match piece {
+            Some(p) => (p, z::ZSTD_EndDirective::ZSTD_e_continue),
+            None => (&[][..], z::ZSTD_EndDirective::ZSTD_e_end),
+        };
+        let mut input = z::ZSTD_inBuffer { src: data.as_ptr().cast::<c_void>(), size: data.len(), pos: 0 };
+        loop {
+            let mut output = z::ZSTD_outBuffer { dst: buf.as_mut_ptr().cast::<c_void>(), size: buf.len(), pos: 0 };
+            // SAFETY: buffers of the given sizes.
+            let left = unsafe { z::ZSTD_compressStream2(cctx, &raw mut output, &raw mut input, mode) };
+            // SAFETY: a pure function of the code.
+            assert_eq!(unsafe { z::ZSTD_isError(left) }, 0);
+            out.extend_from_slice(&buf[..output.pos]);
+            if if piece.is_some() { input.pos == input.size } else { left == 0 } {
+                break;
+            }
+        }
+    }
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    out
+}
+
+#[test]
+fn jobs_match_the_zstd_tool() {
+    let mut src = sample(3, 1 << 20, 41);
+    src.extend_from_slice(&sample(0, 1 << 20, 42));
+    src.extend_from_slice(&sample(2, 1 << 19, 43));
+    for p in [[17, 16, 15, 4, 3, 64, 9], [16, 15, 15, 3, 4, 32, 9], [17, 17, 16, 5, 5, 48, 7], [15, 16, 14, 4, 3, 64, 8], [10, 12, 10, 2, 7, 8, 9]] {
+        for (len, v156) in [(2 << 20, false), (src.len(), false), (src.len() - 1000, true)] {
+            let src = &src[..len];
+            let r = reference_stream_params(src, p, v156);
+            let version = if v156 { super::Libzstd::V1_5_6 } else { super::Libzstd::V1_5_7 };
+            let o = super::compress_stream_params(src, p, version).expect("valid parameters");
+            if o != r {
+                let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+                panic!("{p:?} {version:?}, {} bytes: ours {} vs libzstd {} bytes, first difference at {at}", src.len(), o.len(), r.len());
+            }
+        }
+    }
+}
