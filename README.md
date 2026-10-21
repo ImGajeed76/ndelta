@@ -56,7 +56,7 @@ CLI has them all), so a library user builds only what their files need:
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`;
 encoders for such decoders switch it off (`Options::containers`, `::corrections`, `::xz`,
 `::zstd`, `::jvm`, `::base64`, `::cm`; CLI `--no-...`). The core (levels 0–6, the filters for
-executables) is always built: 0.39 MB of decoder.
+executables) is always built: 0.60 MB of decoder with `std`, 0.48 MB without.
 
 ## Results
 
