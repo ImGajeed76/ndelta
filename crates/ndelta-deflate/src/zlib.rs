@@ -576,11 +576,16 @@ impl<'a> Deflater<'a> {
     }
 
     fn slide_hash(&mut self) {
-        let w = self.w_size;
+        // Positions below the window become 0 (nil): a saturating subtraction, which
+        // vectorizes (the window is at most 32 KiB, so its size fits a u16).
         #[allow(clippy::cast_possible_truncation)]
-        let slide = |p: &mut u16| *p = if usize::from(*p) >= w { (usize::from(*p) - w) as u16 } else { 0 };
-        self.head.iter_mut().for_each(slide);
-        self.prev.iter_mut().for_each(slide);
+        let w = self.w_size as u16;
+        for p in &mut self.head {
+            *p = p.saturating_sub(w);
+        }
+        for p in &mut self.prev {
+            *p = p.saturating_sub(w);
+        }
     }
 
     /// zlib's `fill_window`, with all input at hand.
