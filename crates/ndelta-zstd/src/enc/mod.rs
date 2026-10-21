@@ -132,8 +132,30 @@ pub enum Libzstd {
 /// to 21, or sources larger than one job (`1 << (window log + 2)` bytes).
 #[must_use]
 pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u8>> {
+    stream(src, stream_params(level)?, version)
+}
+
+/// [`compress_stream`] with libzstd's parameters given (window, chain, hash and search logs,
+/// minimum match, target length, strategy 7 to 9) as `zstd --zstd=...` sets them: for
+/// differential fuzzing with small tables.
+#[doc(hidden)]
+#[must_use]
+pub fn compress_stream_params(src: &[u8], p: [u32; 7], version: Libzstd) -> Option<Vec<u8>> {
+    let strategy = match p[6] {
+        7 => Strategy::BtOpt,
+        8 => Strategy::BtUltra,
+        9 => Strategy::BtUltra2,
+        _ => return None,
+    };
+    let [window_log, chain_log, hash_log, search_log, min_match, target_length, _] = p;
+    if !(10..=27).contains(&window_log) || !(6..=28).contains(&chain_log) || !(6..=28).contains(&hash_log) || !(1..=26).contains(&search_log) || !(3..=7).contains(&min_match) {
+        return None;
+    }
+    stream(src, Params { window_log, chain_log, hash_log, search_log, min_match, target_length, strategy }, version)
+}
+
+fn stream(src: &[u8], params: Params, version: Libzstd) -> Option<Vec<u8>> {
     const CHUNK: usize = 4 << 17;
-    let params = stream_params(level)?;
     if src.len() > job_size(&params) {
         return None;
     }
@@ -144,6 +166,7 @@ pub fn compress_stream(src: &[u8], level: i32, version: Libzstd) -> Option<Vec<u
     let mut blocks = Blocks::new(params.strategy, false);
     blocks.post_split = params.window_log >= 17;
     blocks.presplit = version == Libzstd::V1_5_7;
+    blocks.block_max = crate::BLOCK_MAX.min(1 << params.window_log);
     let mut parse = |start: usize, size: usize, reps: &mut [u32; 3]| {
         ms.enforce_max_dist(start);
         let (seqs, literals) = ms.compress_block(src, start, start + size, reps);

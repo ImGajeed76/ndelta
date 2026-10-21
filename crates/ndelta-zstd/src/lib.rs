@@ -27,7 +27,7 @@ mod xxhash;
 
 use alloc::vec::Vec;
 
-pub use enc::{Libzstd, compress_stream};
+pub use enc::{Libzstd, compress_stream, compress_stream_params};
 pub use xxhash::xxh64;
 
 /// Why data could not be decoded.

@@ -47,6 +47,8 @@ pub(crate) struct Blocks {
     pub(crate) presplit: bool,
     /// Whether parsed blocks may be split (btopt and up, windows of 128 KiB or more).
     pub(crate) post_split: bool,
+    /// The largest block: 128 KiB, or the window if smaller.
+    pub(crate) block_max: usize,
 }
 
 impl Blocks {
@@ -59,6 +61,7 @@ impl Blocks {
             savings: 0,
             presplit: true,
             post_split: false,
+            block_max: crate::BLOCK_MAX,
         }
     }
 
@@ -76,7 +79,7 @@ impl Blocks {
         let mut at = begin;
         while at < end {
             let savings = if self.presplit { self.savings } else { 0 };
-            let size = split::block_size(&data[at..end], crate::BLOCK_MAX, self.strategy, savings);
+            let size = split::block_size(&data[at..end], self.block_max, self.strategy, savings);
             let is_last = last && at + size == end;
             let block = &data[at..at + size];
             let start = out.len();

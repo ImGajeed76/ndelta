@@ -12,6 +12,8 @@ libfuzzer-sys = "0.4"
 ndelta-zstd = { path = ".." }
 # Differential only: what we accept, libzstd must decode to the same contents.
 zstd = { version = "=0.13.3", default-features = false }
+# The encoder's reference: libzstd's multithreaded streaming with explicit parameters.
+zstd-sys = { version = "=2.1.1", default-features = false, features = ["experimental", "zstdmt"] }
 
 [[bin]]
 name = "decode"
@@ -23,6 +25,13 @@ bench = false
 [[bin]]
 name = "roundtrip"
 path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
 test = false
 doc = false
 bench = false
