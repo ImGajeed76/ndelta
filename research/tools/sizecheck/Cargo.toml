@@ -14,7 +14,7 @@ default = ["lib-default"]
 encoder = []
 decoder = []
 # The library's features, forwarded (check.sh switches them off one at a time).
-lib-default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jvm"]
+lib-default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jvm", "fonts"]
 std = ["ndelta/std"]
 cm = ["ndelta/cm"]
 containers = ["ndelta/containers"]
@@ -23,6 +23,7 @@ xz = ["ndelta/xz"]
 zstd = ["ndelta/zstd"]
 base64 = ["ndelta/base64"]
 jvm = ["ndelta/jvm"]
+fonts = ["ndelta/fonts"]
 
 [profile.release]
 opt-level = 3

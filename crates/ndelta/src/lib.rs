@@ -23,6 +23,13 @@ extern crate std;
 mod approx;
 #[cfg(feature = "base64")]
 mod base64;
+// The layer byte is known everywhere (to name the feature a decoder lacks).
+#[cfg(feature = "fonts")]
+mod font;
+#[cfg(not(feature = "fonts"))]
+mod font {
+    pub(crate) const FONT_BYTE: u8 = 0x39;
+}
 #[cfg(feature = "cm")]
 mod cm;
 #[cfg(not(feature = "cm"))]
@@ -292,6 +299,8 @@ pub struct Options {
     zstd: bool,
     /// Whether DEX and class files are renumbered (the `jvm` feature).
     jvm: bool,
+    /// Whether TrueType outlines are transformed (the `fonts` feature).
+    fonts: bool,
     /// Whether deflate streams zlib did not write are rebuilt from corrections (the
     /// `corrections` feature).
     corrections: bool,
@@ -332,6 +341,7 @@ impl Options {
             xz: true,
             zstd: true,
             jvm: true,
+            fonts: true,
             corrections: true,
             cm: true,
         }
@@ -391,6 +401,14 @@ impl Options {
     #[cfg_attr(not(feature = "containers"), allow(dead_code))]
     pub(crate) const fn corrections_ok(self) -> bool {
         self.corrections && cfg!(feature = "corrections")
+    }
+
+    /// Whether TrueType fonts have their outlines (`glyf` and `loca`) turned into streams by
+    /// field, as WOFF2 does, before the delta (on by default with the `fonts` feature; kept
+    /// only where the delta comes out smaller). Off for receivers built without `fonts`.
+    #[must_use]
+    pub const fn fonts(self, fonts: bool) -> Self {
+        Self { fonts, ..self }
     }
 
     /// Whether the DEX and class maps may be used: asked for and built in.
@@ -460,6 +478,12 @@ const REBUILD_PER_BYTE: usize = 24;
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    if delta.first() == Some(&font::FONT_BYTE) {
+        #[cfg(feature = "fonts")]
+        return font::decoded_len(delta);
+        #[cfg(not(feature = "fonts"))]
+        return Err(Error::MissingFeature("fonts"));
+    }
     if delta.first() == Some(&BASE64_BYTE) {
         #[cfg(feature = "base64")]
         return base64::decoded_len(delta);
@@ -520,6 +544,35 @@ fn container_layer(delta: &[u8]) -> bool {
     matches!(delta.first(), Some(&(0x32 | 0x34 | 0x35)))
 }
 
+/// The data of a delta of a layer that transforms its inputs (fonts, base64), if it is one.
+fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize) -> Option<Result<Vec<u8>, Error>> {
+    let _ = (base, limit);
+    match *delta.first()? {
+        #[cfg(feature = "fonts")]
+        font::FONT_BYTE => Some(font::decode(base, delta, limit)),
+        #[cfg(not(feature = "fonts"))]
+        font::FONT_BYTE => Some(Err(Error::MissingFeature("fonts"))),
+        #[cfg(feature = "base64")]
+        BASE64_BYTE => Some(base64::decode(base, delta, limit)),
+        #[cfg(not(feature = "base64"))]
+        BASE64_BYTE => Some(Err(Error::MissingFeature("base64"))),
+        _ => None,
+    }
+}
+
+/// The delta through the font layer, if `new` is a TrueType font and that is smaller.
+#[cfg(feature = "fonts")]
+fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+    // From level 3: the transform costs decoding time (about 70 MB/s each way).
+    if !options.fonts || options.tuned().level < 3 {
+        return None;
+    }
+    let inner = options.fonts(false);
+    let layered = font::encode(base, new, inner)?;
+    let plain = encode_with(base, new, inner);
+    Some(if layered.len() < plain.len() { layered } else { plain })
+}
+
 /// The base64 layer's delta, if `new` has enough base64 text and the layer makes the delta
 /// smaller than the one without it.
 #[cfg(feature = "base64")]
@@ -532,9 +585,14 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let plain = encode_with(base, new, inner);
     Some(if layered.len() < plain.len() { layered } else { plain })
 }
+
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "fonts")]
+    if let Some(delta) = with_fonts(base, new, options) {
+        return delta;
+    }
     #[cfg(feature = "base64")]
     if let Some(delta) = with_base64(base, new, options) {
         return delta;
@@ -553,6 +611,10 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "fonts")]
+    if let Some(delta) = with_fonts(base, new, options) {
+        return delta;
+    }
     #[cfg(feature = "base64")]
     if let Some(delta) = with_base64(base, new, options) {
         return delta;
@@ -1123,11 +1185,8 @@ pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
 /// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
 /// delta is malformed or does not belong to `base`.
 pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    if delta.first() == Some(&BASE64_BYTE) {
-        #[cfg(feature = "base64")]
-        return base64::decode(base, delta, limit);
-        #[cfg(not(feature = "base64"))]
-        return Err(Error::MissingFeature("base64"));
+    if let Some(out) = decode_transform_layer(base, delta, limit) {
+        return out;
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;

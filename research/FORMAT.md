@@ -20,6 +20,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | level 0, raw operations in segments (below) | `0x37` |
 | filter layer, version 1 (below) | `0x33` |
 | base64 layer, version 1 (below) | `0x38` |
+| font layer, version 1: TrueType outlines (below) | `0x39` |
 
 ## Header
 
@@ -948,3 +949,53 @@ Each segment's operations are as above for its own `len` bytes, with its own cur
 0, and copies from the output reach only within the segment, so segments decode independently
 (in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
 windows on several threads.
+
+
+## Font layer (`0x39`)
+
+`0x39`, a varint of the new data's length, a varint of flags (bit 0: the base is transformed
+too; other bits invalid), then a delta (version byte first) of the transformed new data
+against the transformed base (or the base as it is). The decoder transforms the base as below
+(it must be a font the transform takes), decodes the inner delta to the transformed new data
+and turns that back into the font.
+
+**Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
+`glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping;
+`indexToLocFormat` (i16 at `head` + 50) 0 (short offsets: u16 halves) or 1 (u32); glyph count
+= `loca` length / entry size − 1.
+
+**The transformed form.** Varints: the font's length, `glyf` offset and length, `loca`
+offset and length, glyph count, flags (bit 0: long offsets; bit 1: `loca` is rebuilt; bits
+2–3: the repeat threshold, 2 or 3); then the font without the bytes of `glyf` and `loca` (in
+their order in the file); then 13 varint stream lengths and the streams:
+
+1. kinds, a byte per glyph: 0 empty (no bytes), 1 simple, 2 simple whose first flag has bit 6
+   (overlap) set, 3 composite, 4 raw;
+2. contour counts of simple and composite glyphs (big-endian i16);
+3. points per contour of simple glyphs (WOFF2's 255UInt16);
+4. a flag byte per point: bit 7 set if off-curve, bits 0–6 the class of its coordinate delta
+   pair as WOFF2's glyf transform encodes it ("triplet" flags, W3C WOFF2 5.2);
+5. the pairs' data bytes for those classes;
+6. per simple glyph, 1 if its bounding box is stored, 0 if it is the box of its points;
+7. stored boxes (8 bytes each; composites always store theirs);
+8. instruction lengths of simple glyphs (255UInt16);
+9. instructions;
+10. composite glyphs after their 10-byte header: components and, if one has flag 0x100, an
+    instruction length and instructions (the component flags 1, 8, 0x40, 0x80 and 0x20 say
+    how long each is);
+11. raw glyphs (varint length, bytes), then, if `loca` is not rebuilt, `loca` as it is;
+12. per non-empty, non-raw glyph its padding length (a byte);
+13. the padding bytes.
+
+A simple glyph is its contour count, box, end points (running sums of the points per contour,
+minus one), instruction length (u16) and instructions, then its flags and coordinates as
+TrueType compilers write them: per point a flag of the on-curve bit, 0x40 on the first point
+of kind 2, and per axis a delta of 0 as "same" (0x10 for x, 0x20 for y), one of magnitude
+below 256 as "short" (0x02 / 0x04) with the "same" bit as the sign (set: positive), else two
+bytes; runs of equal flags of at least the threshold (and at most 256) are written as the flag
+with 0x08 and the run length − 1, others one by one; then the x bytes, then the y bytes. Then
+its padding. A glyph the encoder cannot write back so is raw. With `loca` rebuilt, each
+glyph's offset is the sum of the lengths before it (halved for short offsets). The encoder
+chooses the threshold with fewer raw glyphs among the first 256 glyphs, and writes the layer
+only where the transform gives the font back exactly and the delta comes out smaller (from
+level 3).

@@ -1280,6 +1280,11 @@ fn missing_features_are_named() {
     // A container scan allowing corrected streams (flag 16).
     #[cfg(all(feature = "containers", not(feature = "corrections")))]
     assert_eq!(ndelta::decode(base, &[0x35, 16, 4, 0]), Err(ndelta::Error::MissingFeature("corrections")));
+        #[cfg(not(feature = "fonts"))]
+    {
+        assert_eq!(ndelta::decode(base, &[0x39, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
+        assert_eq!(ndelta::decoded_len(base.len(), &[0x39, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
+    }
         // A DEX filter (3) with a map table of one byte.
     #[cfg(not(feature = "jvm"))]
     assert_eq!(ndelta::decode(base, &[0x33, 3, 1, 0, 0x31]), Err(ndelta::Error::MissingFeature("jvm")));

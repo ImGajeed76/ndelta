@@ -51,11 +51,12 @@ CLI has them all), so a library user builds only what their files need:
 | `zstd` | zstd frames, rebuilt as the zstd tool writes them (e.g. `.pkg.tar.zst`) | 117 KB |
 | `jvm` | DEX and Java class files renumbered before the delta | 42 KB |
 | `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 9 KB |
+| `fonts` | TrueType outlines turned into streams by field (as WOFF2 does) before the delta | 28 KB |
 | `cm` | level 6's context-mixing literal coder (without it level 6 codes them as level 5) | 17 KB |
 
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`;
 encoders for such decoders switch it off (`Options::containers`, `::corrections`, `::xz`,
-`::zstd`, `::jvm`, `::base64`, `::cm`; CLI `--no-...`). The core (levels 0–6, the filters for
+`::zstd`, `::jvm`, `::base64`, `::cm`, `::fonts`; CLI `--no-...`). The core (levels 0–6, the filters for
 executables) is always built: 0.60 MB of decoder with `std`, 0.48 MB without.
 
 ## Results
@@ -422,5 +423,5 @@ MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate, xz and zs
 ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-deflate`,
 `ndelta-xz`, `ndelta-zstd`); there are no third-party dependencies and no C code. The compiled
 library is about 1.5 MB (encoder and decoder with the default features; the decoder alone
-0.99 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+1.04 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).

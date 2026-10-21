@@ -1,0 +1,927 @@
+//! TrueType outlines in a delta-friendly form (layer `0x39`, the `fonts` feature).
+//!
+//! A TrueType font keeps its glyphs in the `glyf` table, each one's coordinates as deltas in
+//! one or two bytes whose meaning its flags give, and their offsets in `loca`: a glyph that
+//! grows moves every offset after it, and a new glyph's coordinates compress badly as bytes.
+//! Both sides here turn `glyf` and `loca` into streams by field, as WOFF2 (W3C, 2018) does:
+//! contour and point counts, one flag byte per point with the coordinate pair packed by size
+//! ("triplets"), bounding boxes only where the points do not give them, instructions,
+//! composite glyphs as they are. `loca` is dropped where the glyph lengths rebuild it.
+//!
+//! The transform must give back the font byte for byte. A glyph's flags and coordinates are
+//! written again the way TrueType compilers write them: runs of equal flags folded with the
+//! repeat bit from two or from three on (one of the two per font, found by trying), a
+//! coordinate delta of 0 as "same", below 256 as one byte. A glyph that does not come out
+//! the same is kept as it is (a "raw" glyph). The transform runs its own inverse before it
+//! is used, so a font it cannot give back is left alone.
+
+// The format packs fields into bytes and 16-bit words whose ranges the parsing checks.
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::many_single_char_names)]
+
+use crate::prelude::*;
+
+use crate::{Error, read_varint, write_varint};
+
+/// First byte of a delta whose new data (and base, if it is a TrueType font too) went through
+/// this transform; then a flags varint (bit 0: the base did) and the inner delta.
+pub(crate) const FONT_BYTE: u8 = 0x39;
+
+/// Glyphs tried with each repeat threshold before the font's is chosen.
+const PROBE_GLYPHS: usize = 256;
+
+/// Fonts smaller than this are left alone.
+const MIN_FONT: usize = 4 << 10;
+
+/// The tables the transform needs.
+struct Sfnt {
+    glyf: (usize, usize),
+    loca: (usize, usize),
+    long_loca: bool,
+    glyphs: usize,
+}
+
+fn u16_at(d: &[u8], at: usize) -> Option<usize> {
+    Some(usize::from(u16::from_be_bytes(*d.get(at..)?.first_chunk()?)))
+}
+
+fn u32_at(d: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(*d.get(at..)?.first_chunk()?)).ok()
+}
+
+fn i16_at(d: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from(i16::from_be_bytes(*d.get(at..)?.first_chunk()?)))
+}
+
+/// The `glyf`, `loca` and `head` facts of a TrueType font (sfnt version 1.0 or `true`).
+fn sfnt(d: &[u8]) -> Option<Sfnt> {
+    if !matches!(d.get(..4)?, [0, 1, 0, 0] | b"true") {
+        return None;
+    }
+    let tables = u16_at(d, 4)?;
+    let (mut glyf, mut loca, mut head) = (None, None, None);
+    for k in 0..tables {
+        let at = 12 + 16 * k;
+        let tag = d.get(at..at + 4)?;
+        let place = (u32_at(d, at + 8)?, u32_at(d, at + 12)?);
+        if place.0.checked_add(place.1)? > d.len() {
+            return None;
+        }
+        match tag {
+            b"glyf" => glyf = Some(place),
+            b"loca" => loca = Some(place),
+            b"head" => head = Some(place),
+            _ => {}
+        }
+    }
+    let (glyf, loca, head) = (glyf?, loca?, head?);
+    // The two tables must not overlap.
+    if glyf.0 < loca.0 + loca.1 && loca.0 < glyf.0 + glyf.1 {
+        return None;
+    }
+    let long_loca = match i16_at(d, head.0 + 50)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let entry = if long_loca { 4 } else { 2 };
+    let glyphs = (loca.1 / entry).checked_sub(1)?;
+    Some(Sfnt { glyf, loca, long_loca, glyphs })
+}
+
+/// WOFF2's 255UInt16: one byte below 253, else a code and one or two bytes.
+fn put_u255(out: &mut Vec<u8>, v: usize) {
+    if v < 253 {
+        out.push(v as u8);
+    } else if v < 506 {
+        out.extend_from_slice(&[255, (v - 253) as u8]);
+    } else if v < 762 {
+        out.extend_from_slice(&[254, (v - 506) as u8]);
+    } else {
+        out.push(253);
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+    }
+}
+
+/// A stream being read.
+struct Reader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> {
+        let b = *self.data.get(self.at).ok_or(Error::Corrupt)?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self.at.checked_add(n).ok_or(Error::Corrupt)?;
+        let b = self.data.get(self.at..end).ok_or(Error::Corrupt)?;
+        self.at = end;
+        Ok(b)
+    }
+
+    fn u255(&mut self) -> Result<usize, Error> {
+        Ok(match self.byte()? {
+            253 => usize::from(u16::from_be_bytes([self.byte()?, self.byte()?])),
+            254 => usize::from(self.byte()?) + 506,
+            255 => usize::from(self.byte()?) + 253,
+            b => usize::from(b),
+        })
+    }
+
+    fn varint(&mut self) -> Result<usize, Error> {
+        let (v, used) = read_varint(self.data.get(self.at..).ok_or(Error::Corrupt)?)?;
+        self.at += used;
+        usize::try_from(v).map_err(|_| Error::Corrupt)
+    }
+
+    fn done(&self) -> bool {
+        self.at == self.data.len()
+    }
+}
+
+/// The streams of the transformed `glyf`.
+#[derive(Default)]
+struct Streams {
+    /// Per glyph: 0 empty, 1 simple, 2 simple whose first flag has the overlap bit, 3
+    /// composite, 4 raw.
+    kinds: Vec<u8>,
+    /// Contour counts of simple and composite glyphs (big-endian i16).
+    contours: Vec<u8>,
+    /// Points per contour (255UInt16).
+    points: Vec<u8>,
+    /// One per point: off-curve bit and the triplet class.
+    flags: Vec<u8>,
+    triplets: Vec<u8>,
+    /// Per simple glyph: whether its bounding box is stored (1) or computed (0).
+    box_bits: Vec<u8>,
+    boxes: Vec<u8>,
+    instruction_lengths: Vec<u8>,
+    instructions: Vec<u8>,
+    /// Composite glyphs after their header, as they are.
+    composites: Vec<u8>,
+    /// Raw glyphs: length (varint) and bytes.
+    raw: Vec<u8>,
+    /// Per non-empty glyph: padding length, and the padding bytes.
+    pad_lengths: Vec<u8>,
+    pads: Vec<u8>,
+}
+
+impl Streams {
+    fn all(&self) -> [&Vec<u8>; 13] {
+        [
+            &self.kinds,
+            &self.contours,
+            &self.points,
+            &self.flags,
+            &self.triplets,
+            &self.box_bits,
+            &self.boxes,
+            &self.instruction_lengths,
+            &self.instructions,
+            &self.composites,
+            &self.raw,
+            &self.pad_lengths,
+            &self.pads,
+        ]
+    }
+}
+
+/// A simple glyph's points: on-curve bits and coordinate deltas.
+struct Outline {
+    contours: Vec<usize>,
+    instructions: (usize, usize),
+    on: Vec<bool>,
+    dx: Vec<i32>,
+    dy: Vec<i32>,
+    overlap: bool,
+    /// Where the glyph's data ends (before padding).
+    end: usize,
+}
+
+/// Parses a simple glyph `g` with `n` contours.
+fn outline(g: &[u8], n: usize) -> Option<Outline> {
+    let mut p = 10;
+    let mut contours = Vec::with_capacity(n);
+    let mut last = None::<usize>;
+    for _ in 0..n {
+        let e = u16_at(g, p)?;
+        // End points must increase: each contour has a point.
+        let count = match last {
+            Some(l) if e <= l => return None,
+            Some(l) => e - l,
+            None => e + 1,
+        };
+        contours.push(count);
+        last = Some(e);
+        p += 2;
+    }
+    let points = last.map_or(0, |l| l + 1);
+    let il = u16_at(g, p)?;
+    let instructions = (p + 2, il);
+    p += 2 + il;
+    let mut flags = Vec::with_capacity(points);
+    while flags.len() < points {
+        let f = *g.get(p)?;
+        p += 1;
+        let mut run = 1;
+        if f & 8 != 0 {
+            run += usize::from(*g.get(p)?);
+            p += 1;
+        }
+        flags.extend(core::iter::repeat_n(f, run));
+    }
+    if flags.len() != points {
+        return None;
+    }
+    let coords = |short: u8, same: u8, p: &mut usize| -> Option<Vec<i32>> {
+        let mut out = Vec::with_capacity(points);
+        for &f in &flags {
+            let v = if f & short != 0 {
+                let b = i32::from(*g.get(*p)?);
+                *p += 1;
+                if f & same != 0 { b } else { -b }
+            } else if f & same != 0 {
+                0
+            } else {
+                let v = i16_at(g, *p)?;
+                *p += 2;
+                v
+            };
+            out.push(v);
+        }
+        Some(out)
+    };
+    let dx = coords(2, 16, &mut p)?;
+    let dy = coords(4, 32, &mut p)?;
+    Some(Outline {
+        contours,
+        instructions,
+        on: flags.iter().map(|f| f & 1 != 0).collect(),
+        overlap: flags.first().is_some_and(|f| f & 0x40 != 0),
+        dx,
+        dy,
+        end: p,
+    })
+}
+
+/// The flags and coordinates of `o` as a compiler writes them, runs of equal flags from
+/// `min_run` on folded with the repeat bit.
+fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>) {
+    let n = o.on.len();
+    let mut flags = Vec::with_capacity(n);
+    for k in 0..n {
+        let mut f = u8::from(o.on[k]);
+        if k == 0 && o.overlap {
+            f |= 0x40;
+        }
+        let (x, y) = (o.dx[k], o.dy[k]);
+        if x == 0 {
+            f |= 16;
+        } else if x.abs() < 256 {
+            f |= 2 | if x > 0 { 16 } else { 0 };
+        }
+        if y == 0 {
+            f |= 32;
+        } else if y.abs() < 256 {
+            f |= 4 | if y > 0 { 32 } else { 0 };
+        }
+        flags.push(f);
+    }
+    let mut k = 0;
+    while k < n {
+        let mut run = 1;
+        while k + run < n && flags[k + run] == flags[k] && run < 256 {
+            run += 1;
+        }
+        if run >= min_run {
+            out.push(flags[k] | 8);
+            out.push((run - 1) as u8);
+            k += run;
+        } else {
+            out.push(flags[k]);
+            k += 1;
+        }
+    }
+    for (axis, short, same) in [(&o.dx, 2u8, 16u8), (&o.dy, 4, 32)] {
+        for (&f, &v) in flags.iter().zip(axis.iter()) {
+            if f & short != 0 {
+                out.push(v.unsigned_abs() as u8);
+            } else if f & same == 0 {
+                out.extend_from_slice(&(v as i16).to_be_bytes());
+            }
+        }
+    }
+}
+
+/// A point delta as WOFF2 packs it: its flag byte (without the on-curve bit) and data.
+fn triplet(dx: i32, dy: i32, out: &mut Vec<u8>) -> u8 {
+    let (ax, ay) = (dx.unsigned_abs(), dy.unsigned_abs());
+    let xs = u8::from(dx >= 0);
+    let ys = u8::from(dy >= 0);
+    let signs = xs + 2 * ys;
+    if dx == 0 && ay < 1280 {
+        out.push(ay as u8);
+        ((ay & 0xF00) >> 7) as u8 + ys
+    } else if dy == 0 && ax < 1280 {
+        out.push(ax as u8);
+        10 + ((ax & 0xF00) >> 7) as u8 + xs
+    } else if ax < 65 && ay < 65 {
+        out.push(((((ax - 1) & 0xF) << 4) | ((ay - 1) & 0xF)) as u8);
+        20 + ((ax - 1) & 0x30) as u8 + (((ay - 1) & 0x30) >> 2) as u8 + signs
+    } else if ax < 769 && ay < 769 {
+        out.push((ax - 1) as u8);
+        out.push((ay - 1) as u8);
+        84 + 12 * (((ax - 1) & 0x300) >> 8) as u8 + (((ay - 1) & 0x300) >> 6) as u8 + signs
+    } else if ax < 4096 && ay < 4096 {
+        out.extend_from_slice(&[(ax >> 4) as u8, (((ax & 0xF) << 4) | (ay >> 8)) as u8, ay as u8]);
+        120 + signs
+    } else {
+        out.extend_from_slice(&[(ax >> 8) as u8, ax as u8, (ay >> 8) as u8, ay as u8]);
+        124 + signs
+    }
+}
+
+/// The point delta of flag `flag` (without the on-curve bit), reading its data from `r`.
+fn untriplet(flag: u8, r: &mut Reader<'_>) -> Result<(i32, i32), Error> {
+    let sign = |bit: u8, v: u32| if bit & 1 != 0 { v as i32 } else { -(v as i32) };
+    Ok(if flag < 10 {
+        (0, sign(flag, ((u32::from(flag) & 0x0E) << 7) + u32::from(r.byte()?)))
+    } else if flag < 20 {
+        (sign(flag, (((u32::from(flag) - 10) & 0x0E) << 7) + u32::from(r.byte()?)), 0)
+    } else if flag < 84 {
+        let b0 = u32::from(flag - 20);
+        let b1 = u32::from(r.byte()?);
+        (sign(flag, 1 + (b0 & 0x30) + (b1 >> 4)), sign(flag >> 1, 1 + ((b0 & 0x0C) << 2) + (b1 & 0x0F)))
+    } else if flag < 120 {
+        let b0 = u32::from(flag - 84);
+        let (x, y) = (u32::from(r.byte()?), u32::from(r.byte()?));
+        (sign(flag, 1 + ((b0 / 12) << 8) + x), sign(flag >> 1, 1 + (((b0 % 12) >> 2) << 8) + y))
+    } else if flag < 124 {
+        let (a, b, c) = (u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?));
+        (sign(flag, (a << 4) + (b >> 4)), sign(flag >> 1, ((b & 0x0F) << 8) + c))
+    } else {
+        let (a, b, c, e) = (u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?));
+        (sign(flag, (a << 8) + b), sign(flag >> 1, (c << 8) + e))
+    })
+}
+
+/// The bounding box of points given as deltas from 0.
+fn bounds(dx: &[i32], dy: &[i32]) -> [i32; 4] {
+    let (mut x, mut y) = (0, 0);
+    let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for (&a, &c) in dx.iter().zip(dy) {
+        x += a;
+        y += c;
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    b
+}
+
+/// The length of a composite glyph's components (and instructions, if one asks for them) at
+/// the start of `c`.
+fn components_len(c: &[u8]) -> Option<usize> {
+    let mut p = 0;
+    let mut instructions = false;
+    loop {
+        let flags = u16_at(c, p)?;
+        p += 4 + if flags & 1 != 0 { 4 } else { 2 };
+        p += if flags & 8 != 0 {
+            2
+        } else if flags & 0x40 != 0 {
+            4
+        } else if flags & 0x80 != 0 {
+            8
+        } else {
+            0
+        };
+        instructions |= flags & 0x100 != 0;
+        if flags & 0x20 == 0 {
+            break;
+        }
+    }
+    if instructions {
+        p += 2 + u16_at(c, p)?;
+    }
+    (p <= c.len()).then_some(p)
+}
+
+/// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`.
+fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams, Vec<usize>)> {
+    let entry = if s.long_loca { 4 } else { 2 };
+    let offset = |k: usize| -> Option<usize> {
+        let at = s.loca.0 + entry * k;
+        Some(if s.long_loca { u32_at(d, at)? } else { u16_at(d, at)? * 2 })
+    };
+    let mut st = Streams::default();
+    let mut lengths = Vec::with_capacity(s.glyphs);
+    let mut again = Vec::new();
+    for k in 0..glyphs {
+        let (a, b) = (offset(k)?, offset(k + 1)?);
+        if b < a || b > s.glyf.1 {
+            return None;
+        }
+        let g = &d[s.glyf.0 + a..s.glyf.0 + b];
+        lengths.push(g.len());
+        if g.is_empty() {
+            st.kinds.push(0);
+            continue;
+        }
+        let n = if g.len() >= 10 { i16_at(g, 0)? } else { -2 };
+        let (kind, end) = if n > 0 {
+            match outline(g, n as usize) {
+                Some(o) => {
+                    again.clear();
+                    again.extend_from_slice(&g[..o.instructions.0 + o.instructions.1]);
+                    encode_points(&o, min_run, &mut again);
+                    let b = bounds(&o.dx, &o.dy);
+                    if again[10..] == g[10..o.end] && b.iter().all(|v| i16::try_from(*v).is_ok()) {
+                        st.contours.extend_from_slice(&g[..2]);
+                        for &c in &o.contours {
+                            put_u255(&mut st.points, c);
+                        }
+                        for k in 0..o.on.len() {
+                            let f = triplet(o.dx[k], o.dy[k], &mut st.triplets);
+                            st.flags.push(f | if o.on[k] { 0 } else { 128 });
+                        }
+                        let computed: Vec<u8> = b.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect();
+                        if computed == g[2..10] {
+                            st.box_bits.push(0);
+                        } else {
+                            st.box_bits.push(1);
+                            st.boxes.extend_from_slice(&g[2..10]);
+                        }
+                        put_u255(&mut st.instruction_lengths, o.instructions.1);
+                        st.instructions.extend_from_slice(&g[o.instructions.0..o.instructions.0 + o.instructions.1]);
+                        (if o.overlap { 2 } else { 1 }, o.end)
+                    } else {
+                        (4, g.len())
+                    }
+                }
+                None => (4, g.len()),
+            }
+        } else if n < 0 && n != -2 {
+            match components_len(&g[10..]).map(|n| 10 + n) {
+                Some(end) => {
+                    st.contours.extend_from_slice(&g[..2]);
+                    st.boxes.extend_from_slice(&g[2..10]);
+                    st.composites.extend_from_slice(&g[10..end]);
+                    (3, end)
+                }
+                None => (4, g.len()),
+            }
+        } else {
+            (4, g.len())
+        };
+        st.kinds.push(kind);
+        if kind == 4 {
+            write_varint(&mut st.raw, g.len() as u64);
+            st.raw.extend_from_slice(g);
+        } else {
+            // Padding, usually zeros to an even or a 4-byte length.
+            let pad = g.len() - end;
+            st.pad_lengths.push(u8::try_from(pad).ok()?);
+            st.pads.extend_from_slice(&g[end..]);
+        }
+    }
+    Some((st, lengths))
+}
+
+/// The font `d` in transformed form, if it is a TrueType font the transform gives back.
+pub(crate) fn transform(d: &[u8]) -> Option<Vec<u8>> {
+    let out = transform_unchecked(d)?;
+    (untransform(&out, d.len()).ok()? == d).then_some(out)
+}
+
+/// [`transform`] without the check that it gives the font back (the decoder's, for a base the
+/// encoder checked: the same bytes either way).
+fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
+    if d.len() < MIN_FONT {
+        return None;
+    }
+    let s = sfnt(d)?;
+    // The repeat threshold the font's compiler used: the one with fewer raw glyphs among the
+    // first ones (fonts keep to one).
+    let probe = s.glyphs.min(PROBE_GLYPHS);
+    let min_run = [3usize, 2]
+        .into_iter()
+        .filter_map(|m| streams(d, &s, m, probe).map(|(st, _)| (st.raw.len(), m)))
+        .min()?
+        .1;
+    let (mut st, lengths) = streams(d, &s, min_run, s.glyphs)?;
+    // `loca` from the lengths, where that gives it back.
+    let mut loca = Vec::with_capacity(s.loca.1);
+    let mut at = 0usize;
+    let rebuilt = (|| {
+        for &len in lengths.iter().chain(core::iter::once(&0)) {
+            if s.long_loca {
+                loca.extend_from_slice(&u32::try_from(at).ok()?.to_be_bytes());
+            } else {
+                if !at.is_multiple_of(2) {
+                    return None;
+                }
+                loca.extend_from_slice(&u16::try_from(at / 2).ok()?.to_be_bytes());
+            }
+            at += len;
+        }
+        Some(())
+    })()
+    .is_some()
+        && loca == d[s.loca.0..s.loca.0 + s.loca.1];
+    let mut out = Vec::with_capacity(d.len());
+    write_varint(&mut out, d.len() as u64);
+    for v in [s.glyf.0, s.glyf.1, s.loca.0, s.loca.1, s.glyphs] {
+        write_varint(&mut out, v as u64);
+    }
+    write_varint(&mut out, u64::from(s.long_loca) | u64::from(rebuilt) << 1 | ((min_run as u64) << 2));
+    // Everything but the two tables, in order.
+    let mut cuts = [s.glyf, s.loca];
+    cuts.sort_unstable();
+    let mut from = 0;
+    for (start, len) in cuts {
+        out.extend_from_slice(&d[from..start]);
+        from = start + len;
+    }
+    out.extend_from_slice(&d[from..]);
+    if !rebuilt {
+        st.raw.extend_from_slice(&d[s.loca.0..s.loca.0 + s.loca.1]);
+    }
+    for stream in st.all() {
+        write_varint(&mut out, stream.len() as u64);
+    }
+    for stream in st.all() {
+        out.extend_from_slice(stream);
+    }
+    Some(out)
+}
+
+/// The font a transformed form `t` gives back, at most `limit` bytes.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut h = Reader::new(t);
+    let len = h.varint()?;
+    if len > limit {
+        return Err(Error::TooLarge);
+    }
+    let (glyf_at, glyf_len, loca_at, loca_len, glyphs) = (h.varint()?, h.varint()?, h.varint()?, h.varint()?, h.varint()?);
+    let flags = h.varint()?;
+    let (long_loca, rebuilt, min_run) = (flags & 1 != 0, flags & 2 != 0, flags >> 2);
+    if !(2..=3).contains(&min_run) || flags >> 4 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let rest_len = len.checked_sub(glyf_len).and_then(|l| l.checked_sub(loca_len)).ok_or(Error::Corrupt)?;
+    let rest = h.bytes(rest_len)?;
+    let mut sizes = [0usize; 13];
+    for s in &mut sizes {
+        *s = h.varint()?;
+    }
+    let mut readers: Vec<Reader<'_>> = Vec::with_capacity(13);
+    for &s in &sizes {
+        readers.push(Reader::new(h.bytes(s)?));
+    }
+    if !h.done() {
+        return Err(Error::Corrupt);
+    }
+    let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = &mut readers[..] else {
+        return Err(Error::Corrupt);
+    };
+    let mut glyf = Vec::with_capacity(glyf_len);
+    let mut offsets = Vec::with_capacity(glyphs + 1);
+    for _ in 0..glyphs {
+        offsets.push(glyf.len());
+        let kind = kinds.byte()?;
+        match kind {
+            0 => continue,
+            1 | 2 => {
+                let n_bytes = contours.bytes(2)?;
+                let n = usize::try_from(i16::from_be_bytes([n_bytes[0], n_bytes[1]])).map_err(|_| Error::Corrupt)?;
+                let mut ends = Vec::with_capacity(n);
+                let mut total = 0usize;
+                for _ in 0..n {
+                    total = total.checked_add(points.u255()?).ok_or(Error::Corrupt)?;
+                    ends.push(total.checked_sub(1).ok_or(Error::Corrupt)?);
+                }
+                let mut o = Outline {
+                    contours: Vec::new(),
+                    instructions: (0, 0),
+                    on: Vec::with_capacity(total),
+                    dx: Vec::with_capacity(total),
+                    dy: Vec::with_capacity(total),
+                    overlap: kind == 2,
+                    end: 0,
+                };
+                for _ in 0..total {
+                    let f = point_flags.byte()?;
+                    let (x, y) = untriplet(f & 0x7F, triplets)?;
+                    o.on.push(f & 0x80 == 0);
+                    o.dx.push(x);
+                    o.dy.push(y);
+                }
+                if total > 0xFFFF || o.dx.iter().chain(&o.dy).any(|v| i16::try_from(*v).is_err()) {
+                    return Err(Error::Corrupt);
+                }
+                glyf.extend_from_slice(n_bytes);
+                if box_bits.byte()? != 0 {
+                    glyf.extend_from_slice(boxes.bytes(8)?);
+                } else {
+                    for v in bounds(&o.dx, &o.dy) {
+                        glyf.extend_from_slice(&(v as i16).to_be_bytes());
+                    }
+                }
+                for e in ends {
+                    glyf.extend_from_slice(&u16::try_from(e).map_err(|_| Error::Corrupt)?.to_be_bytes());
+                }
+                let il = ins_len.u255()?;
+                glyf.extend_from_slice(&(il as u16).to_be_bytes());
+                glyf.extend_from_slice(ins.bytes(il)?);
+                encode_points(&o, min_run, &mut glyf);
+            }
+            3 => {
+                glyf.extend_from_slice(contours.bytes(2)?);
+                glyf.extend_from_slice(boxes.bytes(8)?);
+                let n = components_len(&comps.data[comps.at..]).ok_or(Error::Corrupt)?;
+                glyf.extend_from_slice(comps.bytes(n)?);
+            }
+            4 => {
+                let n = raw.varint()?;
+                glyf.extend_from_slice(raw.bytes(n)?);
+                continue;
+            }
+            _ => return Err(Error::Corrupt),
+        }
+        let pad = usize::from(pad_len.byte()?);
+        glyf.extend_from_slice(pads.bytes(pad)?);
+        if glyf.len() > glyf_len {
+            return Err(Error::Corrupt);
+        }
+    }
+    offsets.push(glyf.len());
+    if glyf.len() != glyf_len {
+        return Err(Error::Corrupt);
+    }
+    let loca = if rebuilt {
+        let mut loca = Vec::with_capacity(loca_len);
+        for o in offsets {
+            if long_loca {
+                loca.extend_from_slice(&u32::try_from(o).map_err(|_| Error::Corrupt)?.to_be_bytes());
+            } else {
+                loca.extend_from_slice(&u16::try_from(o / 2).map_err(|_| Error::Corrupt)?.to_be_bytes());
+            }
+        }
+        loca
+    } else {
+        raw.bytes(loca_len)?.to_vec()
+    };
+    if loca.len() != loca_len || !raw.done() || !kinds.done() {
+        return Err(Error::Corrupt);
+    }
+    // The two tables back in their places.
+    let mut parts = [(glyf_at, glyf), (loca_at, loca)];
+    parts.sort_unstable_by_key(|p| p.0);
+    let mut out = Vec::with_capacity(len);
+    let mut from = 0;
+    for (at, bytes) in parts {
+        let take = at.checked_sub(out.len()).ok_or(Error::Corrupt)?;
+        out.extend_from_slice(rest.get(from..from + take).ok_or(Error::Corrupt)?);
+        from += take;
+        out.extend_from_slice(&bytes);
+    }
+    out.extend_from_slice(rest.get(from..).ok_or(Error::Corrupt)?);
+    if out.len() != len {
+        return Err(Error::Corrupt);
+    }
+    Ok(out)
+}
+
+/// A delta of `new` against `base` through the transform, if `new` is a TrueType font it gives
+/// back (`inner` codes the transformed forms).
+pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<Vec<u8>> {
+    let t_new = transform(new)?;
+    let t_base = transform(base);
+    let mut out = vec![FONT_BYTE];
+    write_varint(&mut out, new.len() as u64);
+    write_varint(&mut out, u64::from(t_base.is_some()));
+    out.extend_from_slice(&crate::encode_with(t_base.as_deref().unwrap_or(base), &t_new, inner));
+    Some(out)
+}
+
+/// Splits a font delta: the new data's length, whether the base is transformed, the inner delta.
+fn header(delta: &[u8]) -> Result<(usize, bool, &[u8]), Error> {
+    let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
+    let len = r.varint()?;
+    let flags = r.varint()?;
+    if flags > 1 {
+        return Err(Error::Corrupt);
+    }
+    Ok((len, flags == 1, &r.data[r.at..]))
+}
+
+/// The length of the data a font delta rebuilds.
+pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
+    Ok(header(delta)?.0)
+}
+
+/// Rebuilds the new data of a font delta, at most `limit` bytes.
+pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let (len, transformed, inner) = header(delta)?;
+    if len > limit {
+        return Err(Error::TooLarge);
+    }
+    let t_base;
+    let base = if transformed {
+        t_base = transform_unchecked(base).ok_or(Error::Corrupt)?;
+        &t_base[..]
+    } else {
+        base
+    };
+    // The transformed form runs to a little more than the font at most (triplets, counts).
+    let t = crate::decode_with_limit(base, inner, len.saturating_mul(2).saturating_add(1 << 16))?;
+    untransform(&t, len)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+
+    /// A deterministic generator.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A simple glyph compiled as a TrueType compiler would (runs from `min_run`).
+    fn simple_glyph(r: &mut Rng, min_run: usize, overlap: bool) -> Vec<u8> {
+        let contours = 1 + r.below(4) as usize;
+        let mut sizes = Vec::new();
+        for _ in 0..contours {
+            sizes.push(1 + r.below(30) as usize);
+        }
+        let n: usize = sizes.iter().sum();
+        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, end: 0 };
+        for _ in 0..n {
+            o.on.push(r.below(3) != 0);
+            // Every size class: 0, short, medium, long.
+            let mut v = || match r.below(5) {
+                0 => 0,
+                1 => r.below(255) as i32 - 127,
+                2 => r.below(1500) as i32 - 750,
+                3 => r.below(9000) as i32 - 4500,
+                _ => 5,
+            };
+            let (x, y) = (v(), v());
+            o.dx.push(x);
+            o.dy.push(y);
+        }
+        let b = bounds(&o.dx, &o.dy);
+        let mut g = Vec::new();
+        g.extend_from_slice(&(contours as i16).to_be_bytes());
+        for v in b {
+            g.extend_from_slice(&(v as i16).to_be_bytes());
+        }
+        let mut end = 0usize;
+        for s in sizes {
+            end += s;
+            g.extend_from_slice(&((end - 1) as u16).to_be_bytes());
+        }
+        let il = r.below(6) as usize;
+        g.extend_from_slice(&(il as u16).to_be_bytes());
+        g.extend((0..il).map(|k| k as u8 * 7));
+        encode_points(&o, min_run, &mut g);
+        g
+    }
+
+    fn composite_glyph() -> Vec<u8> {
+        let mut g = vec![0xFF, 0xFF, 0, 1, 0, 2, 0, 3, 0, 4];
+        // Two components: words as arguments, a scale, then one with instructions.
+        g.extend_from_slice(&[0x00, 0x29, 0, 5, 0, 10, 0, 20, 0x40, 0]);
+        g.extend_from_slice(&[0x01, 0x00, 0, 6, 3, 4]);
+        g.extend_from_slice(&[0, 2, 0xB0, 0x01]);
+        g
+    }
+
+    /// An sfnt with `head`, `loca` and `glyf` (short or long offsets), its glyphs padded to
+    /// even lengths.
+    fn font(glyphs: &[Vec<u8>], long: bool) -> Vec<u8> {
+        let mut glyf = Vec::new();
+        let mut offsets = vec![0usize];
+        for g in glyphs {
+            glyf.extend_from_slice(g);
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+            offsets.push(glyf.len());
+        }
+        let mut loca = Vec::new();
+        for o in offsets {
+            if long {
+                loca.extend_from_slice(&(o as u32).to_be_bytes());
+            } else {
+                loca.extend_from_slice(&((o / 2) as u16).to_be_bytes());
+            }
+        }
+        let mut head = vec![0u8; 54];
+        head[51] = u8::from(long);
+        let tables: [(&[u8; 4], &Vec<u8>); 3] = [(b"glyf", &glyf), (b"head", &head), (b"loca", &loca)];
+        let mut out = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+        let mut at = 12 + 16 * tables.len();
+        for (tag, t) in tables {
+            out.extend_from_slice(&tag[..]);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(at as u32).to_be_bytes());
+            out.extend_from_slice(&(t.len() as u32).to_be_bytes());
+            at += t.len().next_multiple_of(4);
+        }
+        for (_, t) in tables {
+            out.extend_from_slice(t);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    fn glyphs(seed: u64, n: usize, min_run: usize) -> Vec<Vec<u8>> {
+        let mut r = Rng(seed);
+        (0..n)
+            .map(|k| match k % 17 {
+                0 => Vec::new(),
+                5 => composite_glyph(),
+                // A glyph no compiler writes so: kept raw.
+                9 => {
+                    let mut g = simple_glyph(&mut r, min_run, false);
+                    let flags_at = 10 + 2 * usize::from(g[1]);
+                    let il = usize::from(u16::from_be_bytes([g[flags_at], g[flags_at + 1]]));
+                    g[flags_at + 2 + il] |= 0x80;
+                    g
+                }
+                12 => simple_glyph(&mut r, min_run, true),
+                _ => simple_glyph(&mut r, min_run, false),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fonts_come_back_byte_for_byte() {
+        for (seed, long, min_run) in [(1, false, 3), (2, true, 3), (3, false, 2), (4, true, 2)] {
+            let f = font(&glyphs(seed, 400, min_run), long);
+            let t = transform(&f).expect("a transformable font");
+            assert_eq!(untransform(&t, f.len()).unwrap(), f);
+            assert_eq!(transform_unchecked(&f).unwrap(), t);
+        }
+    }
+
+    #[test]
+    fn font_deltas_are_smaller_and_round_trip() {
+        let mut g = glyphs(7, 600, 3);
+        let base = font(&g, false);
+        // New glyphs in the middle and one changed: every offset after them moves.
+        let mut more = glyphs(8, 40, 3);
+        g.splice(300..300, more.drain(..));
+        g[100] = glyphs(9, 2, 3).pop().unwrap();
+        let new = font(&g, false);
+        let delta = crate::encode_with(&base, &new, crate::Options::level(3));
+        assert_eq!(delta[0], FONT_BYTE);
+        let plain = crate::encode_with(&base, &new, crate::Options::level(3).fonts(false));
+        assert!(delta.len() < plain.len(), "{} vs {}", delta.len(), plain.len());
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
+        // A base that is not a font.
+        let other = crate::encode_with(b"not a font at all", &new, crate::Options::level(3));
+        assert_eq!(crate::decode(b"not a font at all", &other).unwrap(), new);
+        for i in (1..delta.len()).step_by(13) {
+            let mut bad = delta.clone();
+            bad[i] ^= 0x5a;
+            let _ = crate::decode(&base, &bad);
+            let _ = crate::decode(&base, &delta[..i]);
+        }
+    }
+
+    #[test]
+    fn damaged_transforms_fail_cleanly() {
+        let f = font(&glyphs(11, 120, 3), true);
+        let t = transform(&f).unwrap();
+        for i in 0..t.len() {
+            let mut bad = t.clone();
+            bad[i] ^= 0x41;
+            let _ = untransform(&bad, f.len() * 2);
+        }
+        for i in (0..t.len()).step_by(3) {
+            let _ = untransform(&t[..i], f.len());
+        }
+    }
+}
