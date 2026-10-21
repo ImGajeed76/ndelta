@@ -144,3 +144,75 @@ impl<'a> Forward<'a> {
         self.pos.div_ceil(8)
     }
 }
+
+/// A backward reader for the sequences, as zstd's: 64 bits at a time, refilled where the
+/// caller says (at most 57 bits are read between refills, the format's widest sequence parts).
+pub(crate) struct Container<'a> {
+    data: &'a [u8],
+    /// Eight bytes of the stream from byte `pos` (or the whole stream, zero-padded below).
+    bits: u64,
+    /// Bits of `bits` read, from the top.
+    consumed: u32,
+    pos: usize,
+    /// Bits at the bottom of `bits` before the stream's start (short streams).
+    pad: u32,
+}
+
+impl<'a> Container<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Result<Self, Error> {
+        let last = *data.last().ok_or(Error::Corrupt)?;
+        if last == 0 {
+            return Err(Error::Corrupt);
+        }
+        let skip = last.leading_zeros() + 1;
+        if data.len() >= 8 {
+            let pos = data.len() - 8;
+            Ok(Self { data, bits: load(data, pos), consumed: skip, pos, pad: 0 })
+        } else {
+            let mut w = [0u8; 8];
+            w[8 - data.len()..].copy_from_slice(data);
+            let pad = (8 - data.len() as u32) * 8;
+            Ok(Self { data, bits: u64::from_le_bytes(w), consumed: skip, pos: 0, pad })
+        }
+    }
+
+    /// Reads `n` bits (at most 57 since the last refill).
+    #[inline(always)]
+    pub(crate) fn read(&mut self, n: u32) -> u64 {
+        let v = if n == 0 || self.consumed >= 64 { 0 } else { (self.bits << self.consumed) >> (64 - n) };
+        self.consumed += n;
+        v
+    }
+
+    /// Moves the window down so that at least 57 unread bits are in it, where the stream has
+    /// them.
+    #[inline(always)]
+    pub(crate) fn refill(&mut self) {
+        if self.pad != 0 || self.consumed > 64 {
+            return;
+        }
+        let back = (self.consumed / 8) as usize;
+        if self.pos >= back {
+            if back == 0 {
+                return;
+            }
+            self.pos -= back;
+            self.consumed -= back as u32 * 8;
+        } else {
+            self.consumed -= self.pos as u32 * 8;
+            self.pos = 0;
+        }
+        self.bits = load(self.data, self.pos);
+    }
+
+    /// Whether every bit was read, and no more.
+    pub(crate) fn finished(&self) -> bool {
+        self.pos == 0 && self.consumed == 64 - self.pad
+    }
+}
+
+#[inline(always)]
+fn load(data: &[u8], pos: usize) -> u64 {
+    let b = &data[pos..pos + 8];
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}

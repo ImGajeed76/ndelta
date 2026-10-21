@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::bits::Backward;
+use crate::bits::Container;
 use crate::{Error, fse, grow, huffman};
 
 /// Literal lengths' codes from 16: (baseline, extra bits).
@@ -176,10 +176,11 @@ impl State {
         let (Some(ll), Some(of), Some(ml)) = (&self.ll, &self.of, &self.ml) else {
             return Err(Error::Corrupt);
         };
-        let mut bits = Backward::new(data.get(at..).ok_or(Error::Truncated)?)?;
+        let mut bits = Container::new(data.get(at..).ok_or(Error::Truncated)?)?;
         let mut ll_state = fse::State::new(ll, &mut bits);
         let mut of_state = fse::State::new(of, &mut bits);
         let mut ml_state = fse::State::new(ml, &mut bits);
+        bits.refill();
         self.seqs.clear();
         let mut total = self.literals.len();
         for k in 0..count {
@@ -190,6 +191,7 @@ impl State {
                 return Err(Error::Corrupt);
             }
             let offset_value = (1u64 << of_code) + bits.read(of_code);
+            bits.refill();
             let match_len = if ml_code < 32 {
                 ml_code + 3
             } else {
@@ -203,10 +205,12 @@ impl State {
                 base as usize + bits.read(extra) as usize
             };
             let offset = repeat_offset(&mut self.reps, offset_value, lit_len)?;
+            bits.refill();
             if k + 1 < count {
                 ll_state.update(&mut bits);
                 ml_state.update(&mut bits);
                 of_state.update(&mut bits);
+                bits.refill();
             }
             total += match_len;
             self.seqs.push((lit_len as u32, match_len as u32, offset));

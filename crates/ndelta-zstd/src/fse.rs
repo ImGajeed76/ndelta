@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::bits::{Backward, Forward};
+use crate::bits::Forward;
 
 /// One state of a decoding table: its symbol, the bits to read, and the next state's base.
 #[derive(Clone, Copy, Default, Debug)]
@@ -143,6 +143,25 @@ impl Table {
     }
 }
 
+/// A backward bit reader states read from.
+pub(crate) trait Bits {
+    fn read(&mut self, n: u32) -> u64;
+}
+
+impl Bits for crate::bits::Backward<'_> {
+    #[inline(always)]
+    fn read(&mut self, n: u32) -> u64 {
+        crate::bits::Backward::read(self, n)
+    }
+}
+
+impl Bits for crate::bits::Container<'_> {
+    #[inline(always)]
+    fn read(&mut self, n: u32) -> u64 {
+        crate::bits::Container::read(self, n)
+    }
+}
+
 /// A decoder state in a table.
 pub(crate) struct State<'t> {
     table: &'t Table,
@@ -150,7 +169,7 @@ pub(crate) struct State<'t> {
 }
 
 impl<'t> State<'t> {
-    pub(crate) fn new(table: &'t Table, bits: &mut Backward<'_>) -> Self {
+    pub(crate) fn new(table: &'t Table, bits: &mut impl Bits) -> Self {
         Self { table, state: bits.read(table.log) as usize }
     }
 
@@ -160,7 +179,7 @@ impl<'t> State<'t> {
     }
 
     #[inline(always)]
-    pub(crate) fn update(&mut self, bits: &mut Backward<'_>) {
+    pub(crate) fn update(&mut self, bits: &mut impl Bits) {
         let e = self.table.states[self.state];
         self.state = usize::from(e.base) + bits.read(u32::from(e.bits)) as usize;
     }
