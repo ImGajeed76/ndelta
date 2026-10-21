@@ -20,6 +20,7 @@ extern crate std;
 
 mod bits;
 mod block;
+mod enc;
 mod fse;
 mod huffman;
 mod xxhash;

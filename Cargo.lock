@@ -297,6 +297,7 @@ name = "ndelta-zstd"
 version = "0.1.0"
 dependencies = [
  "zstd",
+ "zstd-sys",
 ]
 
 [[package]]

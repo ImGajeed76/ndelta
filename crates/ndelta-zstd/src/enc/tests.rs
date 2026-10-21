@@ -1,0 +1,251 @@
+//! Differential tests: libzstd's own sequences, coded by our entropy stage and block loop, must
+//! give libzstd's frames byte for byte.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+
+use zstd_sys as z;
+
+use super::block::{Seq, Strategy};
+use super::frame::{Blocks, Parsed};
+
+fn set(cctx: *mut z::ZSTD_CCtx, p: z::ZSTD_cParameter, v: i32) {
+    // SAFETY: a valid context; libzstd checks the parameter and value.
+    let r = unsafe { z::ZSTD_CCtx_setParameter(cctx, p, v) };
+    // SAFETY: a pure function of the code.
+    assert_eq!(unsafe { z::ZSTD_isError(r) }, 0, "parameter {p:?} = {v}");
+}
+
+fn context(level: i32) -> *mut z::ZSTD_CCtx {
+    // SAFETY: allocating a context.
+    let cctx = unsafe { z::ZSTD_createCCtx() };
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_checksumFlag, 0);
+    // Whole 128 KiB blocks (the pre-splitter is tested apart) and no splitting after parsing.
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_experimentalParam20, 1);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_experimentalParam13, 2);
+    cctx
+}
+
+fn reference(src: &[u8], level: i32) -> Vec<u8> {
+    let cctx = context(level);
+    // SAFETY: a bound for the size.
+    let mut out = vec![0u8; unsafe { z::ZSTD_compressBound(src.len()) }];
+    // SAFETY: buffers of the given sizes.
+    let n = unsafe { z::ZSTD_compress2(cctx, out.as_mut_ptr().cast::<c_void>(), out.len(), src.as_ptr().cast::<c_void>(), src.len()) };
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    // SAFETY: a pure function of the code.
+    assert_eq!(unsafe { z::ZSTD_isError(n) }, 0);
+    out.truncate(n);
+    out
+}
+
+fn sequences(src: &[u8], level: i32) -> Vec<z::ZSTD_Sequence> {
+    let cctx = context(level);
+    // SAFETY: a pure function of the size.
+    let cap = unsafe { z::ZSTD_sequenceBound(src.len()) };
+    let mut seqs = vec![z::ZSTD_Sequence { offset: 0, litLength: 0, matchLength: 0, rep: 0 }; cap];
+    // SAFETY: buffers of the given sizes.
+    let n = unsafe { z::ZSTD_generateSequences(cctx, seqs.as_mut_ptr(), cap, src.as_ptr().cast::<c_void>(), src.len()) };
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    // SAFETY: a pure function of the code.
+    assert_eq!(unsafe { z::ZSTD_isError(n) }, 0);
+    seqs.truncate(n);
+    seqs
+}
+
+fn strategy_of(level: i32, size: usize) -> Strategy {
+    // SAFETY: a pure function of its arguments.
+    let p = unsafe { z::ZSTD_getCParams(level, size as u64, 0) };
+    [
+        Strategy::Fast,
+        Strategy::DFast,
+        Strategy::Greedy,
+        Strategy::Lazy,
+        Strategy::Lazy2,
+        Strategy::BtLazy2,
+        Strategy::BtOpt,
+        Strategy::BtUltra,
+        Strategy::BtUltra2,
+    ][p.strategy as usize - 1]
+}
+
+/// The length of the frame header at the start of `frame`.
+fn header_len(frame: &[u8]) -> usize {
+    let d = frame[4];
+    let single = d & 0x20 != 0;
+    let fcs = [usize::from(single), 2, 4, 8][usize::from(d >> 6)];
+    5 + usize::from(!single) + [0, 1, 2, 4][usize::from(d & 3)] + fcs
+}
+
+/// Our frame from libzstd's sequences.
+fn ours(src: &[u8], level: i32, reference: &[u8]) -> Vec<u8> {
+    let generated = sequences(src, level);
+    let mut out = reference[..header_len(reference)].to_vec();
+    let mut blocks = Blocks::new(strategy_of(level, src.len()), false);
+    blocks.presplit = false;
+    let mut next = 0usize;
+    let mut parse = |start: usize, size: usize, _reps: &mut [u32; 3]| {
+        let mut seqs = Vec::new();
+        let mut literals = Vec::new();
+        let mut at = start;
+        loop {
+            let s = generated[next];
+            next += 1;
+            let ll = s.litLength as usize;
+            literals.extend_from_slice(&src[at..at + ll]);
+            at += ll;
+            if s.matchLength == 0 {
+                break;
+            }
+            let off_base = if s.rep != 0 { s.rep } else { s.offset + 3 };
+            seqs.push(Seq { lit_len: s.litLength, off_base, match_len: s.matchLength });
+            at += s.matchLength as usize;
+        }
+        assert_eq!(at, start + size, "block of {size} at {start}");
+        Parsed { seqs, literals }
+    };
+    blocks.compress(src, true, &mut out, &mut parse);
+    out
+}
+
+const WORDS: [&[u8]; 16] = [
+    b"the ", b"delta ", b"of ", b"compression ", b"and ", b"zstd ", b"block ", b"literal ", b"match ",
+    b"offset\n", b"length ", b"table ", b"huffman ", b"state ", b"frame ", b"window ",
+];
+
+/// Deterministic test data: `kind` 0 text-like, 1 binary records, 2 skewed bytes, 3 mixed.
+fn sample(kind: u32, len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rand = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        match kind {
+            0 => out.extend_from_slice(WORDS[(rand() % 16) as usize]),
+            1 => {
+                let id = (rand() % 500) as u32;
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&[(rand() % 4) as u8, 0, 0, 1]);
+            }
+            2 => {
+                let r = rand();
+                out.push((r % 7) as u8 * ((r >> 8) % 3) as u8 + b'a');
+            }
+            _ => {
+                if rand() % 4 == 0 {
+                    for _ in 0..(rand() % 64) {
+                        out.push(rand() as u8);
+                    }
+                } else {
+                    out.extend_from_slice(WORDS[(rand() % 16) as usize]);
+                }
+            }
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+fn check(src: &[u8], level: i32) {
+    let r = reference(src, level);
+    let o = ours(src, level, &r);
+    if o != r {
+        let at = o.iter().zip(&r).position(|(a, b)| a != b).unwrap_or(o.len().min(r.len()));
+        panic!("level {level}, {} bytes: ours {} vs libzstd {} bytes, first difference at {at}", src.len(), o.len(), r.len());
+    }
+}
+
+#[test]
+fn entropy_stage_matches_libzstd() {
+    for level in [1, 3, 5, 6, 8, 13, 16, 18, 19] {
+        for kind in 0..4 {
+            for (k, len) in [100usize, 3000, 40_000, 200_000, 600_000].into_iter().enumerate() {
+                check(&sample(kind, len, k as u64 + 7), level);
+            }
+        }
+    }
+}
+
+/// libzstd's frame of `src` with the pre-splitter on (its default).
+fn reference_default(src: &[u8], level: i32) -> Vec<u8> {
+    // SAFETY: allocating a context.
+    let cctx = unsafe { z::ZSTD_createCCtx() };
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_compressionLevel, level);
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_checksumFlag, 0);
+    // The splitter after parsing (btopt and up) is tested apart.
+    set(cctx, z::ZSTD_cParameter::ZSTD_c_experimentalParam13, 2);
+    // SAFETY: a bound for the size.
+    let mut out = vec![0u8; unsafe { z::ZSTD_compressBound(src.len()) }];
+    // SAFETY: buffers of the given sizes.
+    let n = unsafe { z::ZSTD_compress2(cctx, out.as_mut_ptr().cast::<c_void>(), out.len(), src.as_ptr().cast::<c_void>(), src.len()) };
+    // SAFETY: freeing the context made above.
+    unsafe { z::ZSTD_freeCCtx(cctx) };
+    out.truncate(n);
+    out
+}
+
+/// The blocks of `frame`: (content size, stored size with header).
+fn blocks_of(frame: &[u8]) -> Vec<(usize, usize)> {
+    let mut at = header_len(frame);
+    let mut out = Vec::new();
+    let mut state = crate::block::State::new();
+    let mut content = Vec::new();
+    loop {
+        let h = u32::from(frame[at]) | u32::from(frame[at + 1]) << 8 | u32::from(frame[at + 2]) << 16;
+        let size = (h >> 3) as usize;
+        let before = content.len();
+        let stored = match (h >> 1) & 3 {
+            0 => {
+                content.extend_from_slice(&frame[at + 3..at + 3 + size]);
+                size
+            }
+            1 => {
+                content.resize(before + size, frame[at + 3]);
+                1
+            }
+            _ => {
+                state.decode_block(&frame[at + 3..at + 3 + size], &mut content, 0, usize::MAX, crate::BLOCK_MAX).expect("libzstd's block decodes");
+                size
+            }
+        };
+        out.push((content.len() - before, 3 + stored));
+        at += 3 + stored;
+        if h & 1 == 1 {
+            return out;
+        }
+    }
+}
+
+#[test]
+fn presplit_matches_libzstd() {
+    let mut cut = 0;
+    for level in [1, 2, 3, 5, 6, 8, 13, 16, 19] {
+        for kind in 0..4 {
+            for (k, len) in [300_000usize, 1_000_000].into_iter().enumerate() {
+                // Halves of different kinds, so that there is something to split.
+                let mut src = sample(kind, len / 2, k as u64 + 1);
+                src.extend_from_slice(&sample((kind + 1) % 4, len / 2, k as u64 + 2));
+                let frame = reference_default(&src, level);
+                let strategy = strategy_of(level, src.len());
+                let (mut at, mut savings) = (0usize, 0i64);
+                for (size, stored) in blocks_of(&frame) {
+                    let ours = super::split::block_size(&src[at..], crate::BLOCK_MAX, strategy, savings);
+                    assert_eq!(ours, size, "level {level} kind {kind} len {len}: block at {at}");
+                    cut += usize::from(size < crate::BLOCK_MAX && at + size < src.len());
+                    savings += size as i64 - stored as i64;
+                    at += size;
+                }
+                assert_eq!(at, src.len());
+            }
+        }
+    }
+    assert!(cut > 20, "only {cut} blocks were cut");
+}
