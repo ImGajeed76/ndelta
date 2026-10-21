@@ -52,18 +52,18 @@ scenario columns = ndelta's time ÷ the fastest other tool's for the whole updat
 
 Text (`fair.py` table FAIR6: 157 files from projects in none of the earlier sets, 628 pairs):
 
-| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
 |---|---|---|---|---|
-| source files (89 files) | 356 | 0.92 / 0.86 (brotli -q11 -D) | 0.63–0.64 | 0.88–0.91 |
-| documents (37) | 148 | 0.90 / 0.85 | 0.54–0.59 | 0.89–0.94 |
-| data (31) | 124 | 0.98 / 0.96 | 0.52–0.55 | 0.87–0.92 |
+| source files (89 files) | 356 | 0.92 / 0.86 (brotli -q11 -D) | 0.63–0.64 | 0.86–0.93 |
+| documents (37) | 148 | 0.90 / 0.85 | 0.54–0.59 | 0.85–0.98 |
+| data (31) | 124 | 0.98 / 0.96 | 0.52–0.55 | 0.87–0.98 |
 
 Fonts and images (table EVERYDAY3: 69 files, 258 pairs):
 
-| set | pairs | c at -5 / -6 | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many and chain decode |
+| set | pairs | c at -5 / -6 | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
 |---|---|---|---|---|
-| fonts (31 files) | 119 | 0.97 / 0.96 (brotli -q11 -D) | 0.45–0.64 | 0.78–0.99 |
-| images (38) | 139 | 0.47 / 0.45 (brotli -q11 -D) | 0.29–0.65 | 0.89–**1.00** |
+| fonts (31 files) | 119 | 0.97 / 0.96 (brotli -q11 -D) | 0.45–0.64 | 0.78–**1.04** |
+| images (38) | 139 | 0.47 / 0.45 (brotli -q11 -D) | 0.29–0.65 | 0.45–**1.00** |
 
 Executables (33 programs, 99 pairs of consecutive releases):
 
