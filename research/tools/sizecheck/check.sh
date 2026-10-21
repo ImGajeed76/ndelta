@@ -9,4 +9,17 @@ empty=$(size "")
 full=$(( $(size "--features encoder") - empty ))
 dec=$(( $(size "--features decoder") - empty ))
 echo "encoder + decoder $full bytes (budget 2097152), decoder alone $dec bytes (budget 1048576)"
-[ $full -le 2097152 ] && [ $dec -le 1048576 ]
+ok=$([ $full -le 2097152 ] && [ $dec -le 1048576 ] && echo 1 || echo 0)
+# What each feature costs: the default features less that one (PER_FEATURE=1).
+if [ -n "$PER_FEATURE" ]; then
+  all="std containers corrections xz zstd base64 jvm"
+  for f in $all; do
+    rest=$(echo $all | tr ' ' '\n' | grep -vx $f | grep -v '^$' | tr '\n' ',')
+    # Features that need the one switched off go too.
+    case $f in containers) rest=$(echo $rest | sed 's/corrections,//;s/xz,//;s/zstd,//');; esac
+    fe=$(( full - ($(size "--no-default-features --features encoder,$rest") - empty) ))
+    fd=$(( dec - ($(size "--no-default-features --features decoder,$rest") - empty) ))
+    echo "  without $f: encoder + decoder -$fe, decoder -$fd"
+  done
+fi
+[ $ok = 1 ]

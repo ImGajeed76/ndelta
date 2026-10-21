@@ -40,10 +40,21 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 Features: `std` (default) adds threads, the streaming functions (`encode_stream`,
 `decode_stream`) and runtime CPU detection through the standard library. Without it the crate
 is `no_std` with `alloc` (built for `x86_64-unknown-none` and `wasm32`) and runs on one thread;
-deltas are the same either way. `containers` (default) expands gzip, zip, PNG, PDF and the like;
-`xz` (default) also xz streams; `zstd` (default) also zstd frames (as in `.pkg.tar.zst`
-packages); `base64` (default) decodes long base64 runs (notebook images, e-mail attachments,
-data URIs) before the delta.
+deltas are the same either way. The format layers are features too, all on by default (the
+CLI has them all), so a library user builds only what their files need:
+
+| feature | what it adds | decoder size |
+|---|---|---|
+| `containers` | expands gzip, zip, PNG and PDF streams that zlib wrote | 365 KB with the three below |
+| `corrections` | also deflate streams other compressors wrote (rebuilt from corrections) | 62 KB |
+| `xz` | xz streams, rebuilt as liblzma 5.8 writes them | 81 KB |
+| `zstd` | zstd frames, rebuilt as the zstd tool writes them (e.g. `.pkg.tar.zst`) | 117 KB |
+| `jvm` | DEX and Java class files renumbered before the delta | 42 KB |
+| `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 9 KB |
+
+A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`;
+encoders for such decoders switch it off (`Options::containers`, `::corrections`, `::xz`,
+`::zstd`, `::jvm`, `::base64`; CLI `--no-...`).
 
 ## Results
 

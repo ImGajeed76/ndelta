@@ -457,10 +457,11 @@ fn has_rela(data: &[u8]) -> bool {
 }
 
 /// The filter that may help `base` and `new` at `level`, if any: the DEX one for DEX files
+/// (if `jvm`)
 /// and the PE one for x86-64 Windows images (at every level: they never lost), the ARM64 one
 /// above the default level.
-pub(crate) fn choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
-    if crate::dex::is_dex(base) && crate::dex::is_dex(new) {
+pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<u64> {
+    if jvm && crate::dex::is_dex(base) && crate::dex::is_dex(new) {
         Some(DEX)
     } else if [base, new]
         .iter()

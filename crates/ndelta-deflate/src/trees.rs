@@ -185,6 +185,7 @@ impl BitWriter {
     }
 
     /// Bits written so far.
+    #[cfg(feature = "correct")]
     pub(crate) fn bit_len(&self) -> usize {
         self.out.len() * 8 + self.n as usize
     }
@@ -555,6 +556,7 @@ impl Blocks {
     /// zlib's code lengths for symbol frequencies (literal/length symbols with the end of
     /// block counted, and distances): `(lit, dist)` up to each tree's largest code, zlib's
     /// counts of lengths to send.
+    #[cfg(feature = "correct")]
     pub(crate) fn zlib_lengths(&mut self, lit_freq: &[u32], dist_freq: &[u32]) -> (Vec<u8>, Vec<u8>) {
         self.lit.freq[..L_CODES].copy_from_slice(&lit_freq[..L_CODES]);
         self.dist.freq[..D_CODES].copy_from_slice(&dist_freq[..D_CODES]);
@@ -572,6 +574,7 @@ impl Blocks {
 
     /// zlib's code-length symbols (with their repeat bits) for the lengths `lit` and `dist`
     /// (sent apart, as zlib sends them).
+    #[cfg(feature = "correct")]
     pub(crate) fn zlib_runs(lit: &[u8], dist: &[u8]) -> Vec<(u8, u8)> {
         let mut out = Vec::new();
         for lengths in [lit, dist] {
@@ -595,6 +598,7 @@ impl Blocks {
 
     /// zlib's lengths of the code-length code for code-length symbols `syms`, and how many
     /// of them it sends (4–19, in `BL_ORDER`).
+    #[cfg(feature = "correct")]
     pub(crate) fn zlib_cl_lengths(&mut self, syms: &[(u8, u8)]) -> ([u8; 19], usize) {
         self.bl.freq[..BL_CODES].fill(0);
         for &(sym, _) in syms {

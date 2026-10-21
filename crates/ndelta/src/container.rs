@@ -25,6 +25,10 @@ use alloc::collections::BTreeMap;
 
 use crate::{Error, Options, read_varint, write_varint};
 use ndelta_deflate::zlib::Recipe;
+#[cfg(feature = "corrections")]
+use ndelta_deflate::correct;
+#[cfg(not(feature = "corrections"))]
+use crate::correct_stub as correct;
 
 /// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
 /// delta follows its header.
@@ -990,18 +994,22 @@ pub(crate) fn encode(
             .iter()
             .map(|r| r.clone().map(|r| &new[r]))
             .collect();
-        let mut pairs: Vec<(usize, Maps)> = dex_pairs(&base_plains, &plains, threads)
-            .into_iter()
-            .map(|(k, maps)| (k, Maps::Dex(maps)))
-            .collect();
-        let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
-        pairs.extend(
-            class_pairs((&base_plains, &base_names), (&plains, &names), threads)
+        if options.jvm_maps() {
+            let mut pairs: Vec<(usize, Maps)> = dex_pairs(&base_plains, &plains, threads)
                 .into_iter()
-                .filter(|p| !taken.contains(&p.0)),
-        );
-        pairs.sort_unstable_by_key(|p| p.0);
-        pairs
+                .map(|(k, maps)| (k, Maps::Dex(maps)))
+                .collect();
+            let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
+            pairs.extend(
+                class_pairs((&base_plains, &base_names), (&plains, &names), threads)
+                    .into_iter()
+                    .filter(|p| !taken.contains(&p.0)),
+            );
+            pairs.sort_unstable_by_key(|p| p.0);
+            pairs
+        } else {
+            Vec::new()
+        }
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
@@ -1027,11 +1035,13 @@ pub(crate) fn encode(
 fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], options: Options, threads: usize) -> Option<(Kind, Vec<u8>)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
     let sizes = core::cell::OnceCell::new();
+    // Corrections only where the receiver can apply them (`Options::corrections`).
     let pays = |corrections: usize| {
-        corrections * DOUBTFUL_SHARE <= raw.len() || {
-            let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
-            plain + corrections < compressed
-        }
+        options.corrections_ok()
+            && (corrections * DOUBTFUL_SHARE <= raw.len() || {
+                let (plain, compressed) = *sizes.get_or_init(|| expansion_sizes(options, base, other.map(|k| &base_streams[k]), s, raw));
+                plain + corrections < compressed
+            })
     };
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
     let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow), &pays)?;
@@ -1156,9 +1166,9 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn 
         return Some((true, recipe.to_bytes(), None));
     }
     let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
-    let base = tokens.and_then(|(plain, tokens)| ndelta_deflate::correct::Base::from_packed(plain, tokens));
-    let data = ndelta_deflate::correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
-    let followed = source.filter(|_| ndelta_deflate::correct::reuses(&data)).map(|s| s.0);
+    let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
+    let data = correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
+    let followed = source.filter(|_| correct::reuses(&data)).map(|s| s.0);
     Some((false, data, followed))
 }
 
@@ -1185,7 +1195,7 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, pays: &d
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
 /// new data of `new_len` bytes (12 for each chunk at least).
-fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&ndelta_deflate::correct::Base<'_>>) -> Option<Vec<u8>> {
+fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
     let mut pos = 0;
     let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
@@ -1193,7 +1203,7 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     let deflate = if zlib {
         ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(data)?)
     } else {
-        ndelta_deflate::correct::rebuild_reusing(plain, data, base).ok()?
+        correct::rebuild_reusing(plain, data, base).ok()?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
@@ -1235,14 +1245,14 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
         (None, these)
     };
     let follow = match source {
-        Some((ref p, tokens)) => Some(ndelta_deflate::correct::Base::from_packed(p, tokens)?),
+        Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens)?),
         None => None,
     };
     match kind {
         Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
         Kind::Zlib => Some(ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(these)?)),
-        Kind::Corrected => ndelta_deflate::correct::rebuild(plain, these).ok(),
-        Kind::Followed => ndelta_deflate::correct::rebuild_reusing(plain, these, follow.as_ref()).ok(),
+        Kind::Corrected => correct::rebuild(plain, these).ok(),
+        Kind::Followed => correct::rebuild_reusing(plain, these, follow.as_ref()).ok(),
         _ => None,
     }
 }
@@ -1294,6 +1304,9 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
     }
     if scan.zstd && !cfg!(feature = "zstd") {
         return Err(Error::MissingFeature("zstd"));
+    }
+    if (scan.correct || scan.follow) && !cfg!(feature = "corrections") {
+        return Err(Error::MissingFeature("corrections"));
     }
     Ok((scan, pos))
 }
@@ -1490,6 +1503,8 @@ mod tests {
         out
     }
 
+    // Streams made by miniz_oxide: rebuilt from corrections.
+    #[cfg(feature = "corrections")]
     #[test]
     fn gzip_contents_are_delta_coded() {
         let old = text(1, 200_000);
@@ -1514,6 +1529,8 @@ mod tests {
         );
     }
 
+    // Streams made by miniz_oxide: rebuilt from corrections.
+    #[cfg(feature = "corrections")]
     #[test]
     fn zip_entries_changed_and_unchanged() {
         let a = text(2, 50_000);
@@ -1532,6 +1549,8 @@ mod tests {
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
     }
 
+    // Streams made by miniz_oxide: rebuilt from corrections.
+    #[cfg(feature = "corrections")]
     #[test]
     fn damaged_container_deltas_fail_cleanly() {
         let old = text(4, 30_000);
@@ -1646,6 +1665,8 @@ mod tests {
             }
         }
     }
+    // Streams made by miniz_oxide: rebuilt from corrections.
+    #[cfg(feature = "corrections")]
     #[test]
     fn pdf_streams_are_delta_coded() {
         let pdf = |pages: &[Vec<u8>]| {
@@ -1704,6 +1725,8 @@ mod tests {
         out
     }
 
+    // Streams made by miniz_oxide: rebuilt from corrections.
+    #[cfg(feature = "corrections")]
     #[test]
     fn png_image_data_is_delta_coded_through_its_chunks() {
         let rows = text(31, 120_000);

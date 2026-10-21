@@ -7,11 +7,21 @@ publish = false
 # Library size check (budget: encoder + decoder at most 2 MiB, decoder alone at most 1 MiB):
 # three binaries built with LTO, stripped, panic=abort; see check.sh.
 [dependencies]
-ndelta = { path = "../../../crates/ndelta" }
+ndelta = { path = "../../../crates/ndelta", default-features = false }
 
 [features]
+default = ["lib-default"]
 encoder = []
 decoder = []
+# The library's features, forwarded (check.sh switches them off one at a time).
+lib-default = ["std", "containers", "corrections", "xz", "zstd", "base64", "jvm"]
+std = ["ndelta/std"]
+containers = ["ndelta/containers"]
+corrections = ["ndelta/corrections"]
+xz = ["ndelta/xz"]
+zstd = ["ndelta/zstd"]
+base64 = ["ndelta/base64"]
+jvm = ["ndelta/jvm"]
 
 [profile.release]
 opt-level = 3

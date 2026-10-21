@@ -583,6 +583,7 @@ fn dex(strings: &[String], seed: u64) -> Vec<u8> {
 
 /// DEX files where new names were inserted into the sorted tables: every later index
 /// shifts, in the code and in the tables, and the maps of the filter layer undo that.
+#[cfg(feature = "jvm")]
 #[test]
 fn dex_indices_shift_after_insertions() {
     let names: Vec<String> = (0..600).map(|i| format!("name{i:05}")).collect();
@@ -627,7 +628,7 @@ fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
 
 /// Zip archives (an APK) of two DEX files that swapped places, with names inserted into
 /// both: the container layer pairs them by size and remaps the base's (filter 4).
-#[cfg(feature = "containers")]
+#[cfg(all(feature = "corrections", feature = "jvm"))]
 #[test]
 fn dex_files_in_zip_archives_are_remapped() {
     let names: Vec<String> = (0..700).map(|i| format!("name{i:05}")).collect();
@@ -858,7 +859,7 @@ fn records_changing_in_the_same_places() {
 
 /// Two versions of a recompiled Java class in jars: the base class's constant pool is remapped
 /// into the new numbering (filter 5), and damaged deltas fail cleanly.
-#[cfg(feature = "containers")]
+#[cfg(all(feature = "corrections", feature = "jvm"))]
 #[test]
 fn java_classes_in_jars_are_remapped() {
     let old = include_bytes!("data/DefaultLoggingEventBuilder-2.0.12.class");
@@ -890,7 +891,7 @@ fn java_classes_in_jars_are_remapped() {
 
 /// Container and filter deltas decode through the streaming decoder too (the command line
 /// uses it), not only through `decode`.
-#[cfg(feature = "containers")]
+#[cfg(feature = "corrections")]
 #[cfg(feature = "std")]
 #[test]
 fn stream_decoder_takes_container_deltas() {
@@ -1274,5 +1275,13 @@ fn missing_features_are_named() {
     assert_eq!(ndelta::decode(base, &[0x38, 4, 0]), Err(ndelta::Error::MissingFeature("base64")));
     #[cfg(all(feature = "containers", not(feature = "xz")))]
     assert_eq!(ndelta::decode(base, &[0x34, 4, 0]), Err(ndelta::Error::MissingFeature("xz")));
+    #[cfg(all(feature = "containers", not(feature = "zstd")))]
+    assert_eq!(ndelta::decode(base, &[0x35, 64, 4, 0]), Err(ndelta::Error::MissingFeature("zstd")));
+    // A container scan allowing corrected streams (flag 16).
+    #[cfg(all(feature = "containers", not(feature = "corrections")))]
+    assert_eq!(ndelta::decode(base, &[0x35, 16, 4, 0]), Err(ndelta::Error::MissingFeature("corrections")));
+        // A DEX filter (3) with a map table of one byte.
+    #[cfg(not(feature = "jvm"))]
+    assert_eq!(ndelta::decode(base, &[0x33, 3, 1, 0, 0x31]), Err(ndelta::Error::MissingFeature("jvm")));
     assert_eq!(ndelta::decode(base, &[0x7f]), Err(ndelta::Error::UnsupportedVersion));
 }

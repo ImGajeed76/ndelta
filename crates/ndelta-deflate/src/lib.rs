@@ -25,6 +25,7 @@ extern crate alloc;
 extern crate std;
 
 /// Prints research output (`NDCHOOSE`) to standard error; nothing without `std`.
+#[cfg(feature = "correct")]
 macro_rules! research_print {
     ($($arg:tt)*) => {
         #[cfg(feature = "std")]
@@ -33,6 +34,7 @@ macro_rules! research_print {
 }
 
 /// Whether the research switch `name` is set in the environment (never without `std`).
+#[cfg(feature = "correct")]
 pub(crate) fn research_switch(name: &str) -> bool {
     #[cfg(feature = "std")]
     return std::env::var_os(name).is_some();
@@ -43,8 +45,10 @@ pub(crate) fn research_switch(name: &str) -> bool {
     };
 }
 
+#[cfg(feature = "correct")]
 pub mod correct;
 pub mod inflate;
+#[cfg(feature = "correct")]
 mod rc;
 mod trees;
 pub mod zlib;

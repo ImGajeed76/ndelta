@@ -25,11 +25,20 @@ mod approx;
 mod base64;
 mod cm;
 mod codec;
+#[cfg(feature = "jvm")]
 mod dex;
-#[cfg(feature = "containers")]
+#[cfg(all(feature = "containers", feature = "jvm"))]
 mod jclass;
+#[cfg(not(feature = "jvm"))]
+mod jvm_stub;
+#[cfg(not(feature = "jvm"))]
+use jvm_stub::dex;
+#[cfg(all(feature = "containers", not(feature = "jvm")))]
+use jvm_stub::jclass;
 #[cfg(feature = "containers")]
 mod container;
+#[cfg(all(feature = "containers", not(feature = "corrections")))]
+mod correct_stub;
 mod encode;
 mod fast;
 mod fast2;
@@ -277,6 +286,11 @@ pub struct Options {
     xz: bool,
     /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
+    /// Whether DEX and class files are renumbered (the `jvm` feature).
+    jvm: bool,
+    /// Whether deflate streams zlib did not write are rebuilt from corrections (the
+    /// `corrections` feature).
+    corrections: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
 }
@@ -311,6 +325,8 @@ impl Options {
             base64: true,
             xz: true,
             zstd: true,
+            jvm: true,
+            corrections: true,
         }
     }
 
@@ -336,6 +352,35 @@ impl Options {
     #[must_use]
     pub const fn zstd(self, zstd: bool) -> Self {
         Self { zstd, ..self }
+    }
+
+    /// Whether DEX files (Android) and Java class files (in jars and apks) have the base's
+    /// references renumbered as the new file numbers them before the delta (on by default
+    /// with the `jvm` feature). Off for receivers built without `jvm`.
+    #[must_use]
+    pub const fn jvm(self, jvm: bool) -> Self {
+        Self { jvm, ..self }
+    }
+
+    /// Whether deflate streams that zlib did not write (other compressors' gzip and zip
+    /// entries, about a quarter of the bytes in the corpora's archives) are rebuilt from
+    /// corrections to a prediction of their tokens (on by default with the `corrections`
+    /// feature); without, only streams zlib wrote are expanded. Off for receivers built
+    /// without `corrections`.
+    #[must_use]
+    pub const fn corrections(self, corrections: bool) -> Self {
+        Self { corrections, ..self }
+    }
+
+    /// Whether corrections may be used: asked for and built in.
+    #[cfg_attr(not(feature = "containers"), allow(dead_code))]
+    pub(crate) const fn corrections_ok(self) -> bool {
+        self.corrections && cfg!(feature = "corrections")
+    }
+
+    /// Whether the DEX and class maps may be used: asked for and built in.
+    pub(crate) const fn jvm_maps(self) -> bool {
+        self.jvm && cfg!(feature = "jvm")
     }
 
     /// Whether the contents of compressed containers (gzip members, zip entries such as in
@@ -539,7 +584,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
         return Unfiltered::Done(encode_raw(base, new, options));
     }
-    let choice = filter::choice(base, new, options.tuned().level);
+    let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps());
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice == Some(filter::DEX)
         && let Some(maps) = dex::maps(base, new).filter(|maps| !maps.is_identity())
