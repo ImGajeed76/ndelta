@@ -41,8 +41,9 @@ Features: `std` (default) adds threads, the streaming functions (`encode_stream`
 `decode_stream`) and runtime CPU detection through the standard library. Without it the crate
 is `no_std` with `alloc` (built for `x86_64-unknown-none` and `wasm32`) and runs on one thread;
 deltas are the same either way. `containers` (default) expands gzip, zip, PNG, PDF and the like;
-`xz` (default) also xz streams; `base64` (default) decodes long base64 runs (notebook images,
-e-mail attachments, data URIs) before the delta.
+`xz` (default) also xz streams; `zstd` (default) also zstd frames (as in `.pkg.tar.zst`
+packages); `base64` (default) decodes long base64 runs (notebook images, e-mail attachments,
+data URIs) before the delta.
 
 ## Results
 
@@ -357,7 +358,10 @@ recompressing costs more time than it saves on fast networks. At level 5, `.xz` 
 xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
 `xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
 update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute
-and a half on 8 cores).
+and a half on 8 cores). zstd frames that the zstd tool wrote at levels 16 to 21 (Arch Linux
+packages are `zstd -T0 --ultra -20`) are expanded the same way, rebuilt byte for byte by
+ndelta's own libzstd-exact encoder (`ndelta-zstd`): on 20 Arch package updates the deltas are
+half the size (13.7 MB → 7.1 MB at level 5), decoded in up to 1.2 s.
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed
@@ -373,8 +377,9 @@ holds the size difference and the mode:
 - **splice**, which is prefix length, removed length and inserted bytes;
 - **insert-or-remove**.
 
-Optional layers wrap an ordinary delta: `0x32` and `0x34` for compressed archives (which streams
-of the new file were expanded, and how to rebuild them; `0x34` adds xz) and `0x33` for filters
+Optional layers wrap an ordinary delta: `0x32`, `0x34` and `0x35` for compressed archives (which
+streams of the new file were expanded, and how to rebuild them; `0x34` adds xz, `0x35` names
+its scan by flags: PDF and PNG streams, zstd frames) and `0x33` for filters
 (ARM64 branches, PE exception tables, DEX and Java class renumbering).
 
 The range-coded body has no further framing and is trimmed to the bytes it needs. The format
@@ -400,8 +405,9 @@ rather than panicking.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate and xz streams are
+MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate, xz and zstd streams are
 ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-deflate`,
-`ndelta-xz`); there are no third-party dependencies and no C code. The compiled library is about 1.4 MB
-(encoder and decoder; the decoder alone 0.9 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
+`ndelta-xz`, `ndelta-zstd`); there are no third-party dependencies and no C code. The compiled
+library is about 1.5 MB (encoder and decoder with the default features; the decoder alone
+0.99 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md).

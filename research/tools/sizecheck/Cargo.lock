@@ -10,6 +10,7 @@ dependencies = [
  "ndelta-memmem",
  "ndelta-sais",
  "ndelta-xz",
+ "ndelta-zstd",
 ]
 
 [[package]]
@@ -33,4 +34,8 @@ dependencies = [
 
 [[package]]
 name = "ndelta-xz"
+version = "0.1.0"
+
+[[package]]
+name = "ndelta-zstd"
 version = "0.1.0"

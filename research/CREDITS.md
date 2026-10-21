@@ -33,6 +33,11 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **Sequences of literal-run, offset and match-length codes with raw extra bits, and
   predefined tables for small inputs**: zstd (Yann Collet, Nick Terrell and contributors).
   ndelta's fast layout follows that structure with its own source alphabet and contexts.
+- **libzstd's compressor** (Yann Collet, Nick Terrell and the zstd contributors, Meta; BSD):
+  `ndelta-zstd`'s encoder makes the same decisions as libzstd 1.5.7 and 1.5.6 (FSE and
+  Huffman table building, optimal parser and its statistics, block splitters, the tool's
+  multithreaded framing), so that zstd frames in the container layer are rebuilt byte for
+  byte; written after reading libzstd's source, see that crate's CREDITS.md.
 - **Training corpora**: tokio, rust-analyzer, mdn/content, React, pandas, Rails and
   PostgreSQL histories (their respective authors and licences).
 - **preflate**: Dirk Steinke (original C++ preflate); Microsoft's Rust port `preflate-rs`

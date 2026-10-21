@@ -59,6 +59,8 @@ struct Scan {
     /// Whether it may name streams whose corrections also guess from a base stream
     /// ([`Kind::Followed`]).
     follow: bool,
+    /// Whether zstd frames are expanded ([`Kind::Zstd`]).
+    zstd: bool,
 }
 
 impl Scan {
@@ -68,6 +70,7 @@ impl Scan {
     const ZLIB: u64 = 8;
     const CORRECT: u64 = 16;
     const FOLLOW: u64 = 32;
+    const ZSTD: u64 = 64;
 
     fn flags(self) -> u64 {
         (u64::from(self.xz) * Self::XZ)
@@ -76,10 +79,11 @@ impl Scan {
             | (u64::from(self.zlib) * Self::ZLIB)
             | (u64::from(self.correct) * Self::CORRECT)
             | (u64::from(self.follow) * Self::FOLLOW)
+            | (u64::from(self.zstd) * Self::ZSTD)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -89,6 +93,7 @@ impl Scan {
             zlib: flags & Self::ZLIB != 0,
             correct: flags & Self::CORRECT != 0,
             follow: flags & Self::FOLLOW != 0,
+            zstd: flags & Self::ZSTD != 0,
         })
     }
 }
@@ -263,12 +268,20 @@ enum Kind {
     /// A PNG's stream so rebuilt: the index of the base's stream, its chunk sizes, zlib header
     /// and the corrections.
     FollowedPng = 8,
+    /// A zstd frame, rebuilt as the zstd tool writes it at the level and libzstd release its
+    /// two bytes name ([`Scan::ZSTD`]).
+    Zstd = 9,
 }
 
 impl Kind {
     /// Whether it is a PNG's stream.
     const fn png(self) -> bool {
         matches!(self, Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng)
+    }
+
+    /// Whether it is compressed by another method than deflate (xz or zstd).
+    const fn other_method(self) -> bool {
+        matches!(self, Self::Xz | Self::Zstd)
     }
 
     /// Whether it is rebuilt from corrections.
@@ -292,8 +305,11 @@ struct Stream {
 /// An xz stream's magic bytes.
 const XZ_MAGIC: &[u8] = b"\xfd7zXZ\0";
 /// Plain text of xz streams is limited to this per stream (xz archives of whole source trees
-/// run to gigabytes; their deflate counterparts stay below `MAX_STREAM_PLAIN`).
+/// run to gigabytes; their deflate counterparts stay below `MAX_STREAM_PLAIN`); zstd frames'
+/// too.
 const MAX_XZ_PLAIN: usize = 2 << 30;
+/// A zstd frame's magic bytes.
+const ZSTD_MAGIC: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd];
 
 fn u16_at(data: &[u8], i: usize) -> usize {
     usize::from(data[i]) | usize::from(data[i + 1]) << 8
@@ -332,18 +348,18 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
 /// with a vectorized substring search that runs at most once over every byte.
 struct Signatures<'a> {
     data: &'a [u8],
-    next: [Option<usize>; 5],
-    /// Which of `SIGNATURES` are searched for: the xz magic, PDF streams and PNG chunks only
-    /// if the scan includes them.
-    wanted: [bool; 5],
+    next: [Option<usize>; 6],
+    /// Which of `SIGNATURES` are searched for: the xz and zstd magics, PDF streams and PNG
+    /// chunks only if the scan includes them.
+    wanted: [bool; 6],
 }
 
-const SIGNATURES: [&[u8]; 5] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream", b"IDAT"];
+const SIGNATURES: [&[u8]; 6] = [&[0x1f, 0x8b, 8], b"PK\x03\x04", XZ_MAGIC, b"stream", b"IDAT", ZSTD_MAGIC];
 
 impl<'a> Signatures<'a> {
     fn new(data: &'a [u8], scan: Scan) -> Self {
-        let wanted = [true, true, scan.xz, scan.pdf, scan.png];
-        let mut next = [None; 5];
+        let wanted = [true, true, scan.xz, scan.pdf, scan.png, scan.zstd];
+        let mut next = [None; 6];
         for ((next, signature), &wanted) in next.iter_mut().zip(SIGNATURES).zip(&wanted) {
             if wanted {
                 *next = ndelta_memmem::find(data, signature);
@@ -381,7 +397,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
     let xz = scan.xz;
     let mut found = Vec::new();
     let mut total = 0;
-    let max_plain = if xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    let max_plain = if xz || scan.zstd { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let mut signatures = Signatures::new(data, scan);
     let mut i = 0;
     while i < data.len() && total < max_plain {
@@ -398,6 +414,23 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
                     len,
                     plain,
                     kind: Kind::Xz,
+                    name: None,
+                    pdf: false,
+                });
+                i += len;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
+            if let Some((len, plain)) = zstd_inflate(&data[i..], MAX_XZ_PLAIN.min(max_plain - total)) {
+                total += plain.len();
+                found.push(Stream {
+                    start: i,
+                    len,
+                    plain,
+                    kind: Kind::Zstd,
                     name: None,
                     pdf: false,
                 });
@@ -469,6 +502,70 @@ fn xz_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 
 #[cfg(not(feature = "xz"))]
 fn xz_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
+    None
+}
+
+/// Decodes the zstd frame at the start of `data`: the bytes it takes and its content, if it is
+/// a complete frame of at most `limit` bytes of content.
+#[cfg(feature = "zstd")]
+fn zstd_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+    let mut plain = Vec::new();
+    let len = ndelta_zstd::decode_frame(data, limit, &mut plain).ok()?;
+    Some((len, plain))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
+    None
+}
+
+/// The libzstd releases whose frames are rebuilt, by the byte that names them.
+#[cfg(feature = "zstd")]
+const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; 2] = [ndelta_zstd::Libzstd::V1_5_7, ndelta_zstd::Libzstd::V1_5_6];
+
+/// The zstd frame of `plain` the zstd tool writes at `params`: level and libzstd release.
+#[cfg(feature = "zstd")]
+fn zstd_deflate(plain: &[u8], params: &[u8]) -> Option<Vec<u8>> {
+    let [level, version] = *params else { return None };
+    ndelta_zstd::compress_stream(plain, i32::from(level), *ZSTD_VERSIONS.get(usize::from(version))?)
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd_deflate(_: &[u8], _: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// The level and release (as [`zstd_deflate`] takes them) that make the zstd `frame` again
+/// from `plain`, if any does: the levels whose window its header names, the latest release
+/// first.
+#[cfg(feature = "zstd")]
+fn zstd_params(frame: &[u8], plain: &[u8]) -> Option<[u8; 2]> {
+    // Frames of the zstd tool reading a pipe: a checksum, no content size, a window.
+    let descriptor = *frame.get(4)?;
+    if descriptor != 0x04 {
+        return None;
+    }
+    let window_log = u32::from(*frame.get(5)? >> 3) + 10;
+    let levels: &[u8] = match window_log {
+        22 => &[16],
+        23 => &[19, 18, 17],
+        25 => &[20],
+        26 => &[21],
+        _ => return None,
+    };
+    for &level in levels {
+        for version in [0u8, 1] {
+            let params = [level, version];
+            if zstd_deflate(plain, &params).as_deref() == Some(frame) {
+                return Some(params);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd_params(_: &[u8], _: &[u8]) -> Option<[u8; 2]> {
     None
 }
 
@@ -739,10 +836,11 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
         zlib: false,
         correct: false,
         follow: false,
+        zstd: wanted.zstd && all().any(|s| s.kind == Kind::Zstd),
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
-    if wanted.xz && !used.xz && total >= MAX_PLAIN {
-        // Without xz streams the scan stops at less plain text.
+    if (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
+        // Without xz streams or zstd frames the scan stops at less plain text.
         return (streams(new, used), streams(base, used), used);
     }
     (found, base_streams, used)
@@ -816,8 +914,11 @@ pub(crate) fn encode(
 ) -> Option<(Vec<u8>, usize, bool)> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
-    let xz = cfg!(feature = "xz") && options.xz && options.tuned().level > crate::DEFAULT_LEVEL;
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false });
+    let slow = options.tuned().level > crate::DEFAULT_LEVEL;
+    let xz = cfg!(feature = "xz") && options.xz && slow;
+    // zstd frames as well (the tool's high levels).
+    let zstd = cfg!(feature = "zstd") && options.zstd && slow;
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd });
     if found.is_empty() {
         return None;
     }
@@ -938,7 +1039,7 @@ fn counterpart(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> 
         }
     }
     (0..base_streams.len())
-        .filter(|&k| base_streams[k].kind.png() == s.kind.png() && base_streams[k].kind != Kind::Xz)
+        .filter(|&k| base_streams[k].kind.png() == s.kind.png() && !base_streams[k].kind.other_method())
         .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
 }
 
@@ -991,7 +1092,7 @@ fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &St
 /// `pays` says whether corrections of a size would pay (asked early, from an estimate).
 fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
-    let other = other.filter(|o| o.2.kind != Kind::Xz && o.2.kind.png() == s.kind.png());
+    let other = other.filter(|o| !o.2.kind.other_method() && o.2.kind.png() == s.kind.png());
     let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
     match s.kind {
         Kind::Xz => {
@@ -999,6 +1100,7 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some((Kind::Xz, params))
         }
+        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain)?.to_vec())),
         Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, pays),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
             let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, pays)?;
@@ -1168,12 +1270,16 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
             zlib: false,
             correct: false,
             follow: false,
+            zstd: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),
     };
     if scan.xz && !cfg!(feature = "xz") {
         return Err(Error::MissingFeature("xz"));
+    }
+    if scan.zstd && !cfg!(feature = "zstd") {
+        return Err(Error::MissingFeature("zstd"));
     }
     Ok((scan, pos))
 }
@@ -1249,6 +1355,7 @@ pub(crate) fn decode(
                 6 if scan.correct => Kind::CorrectedPng,
                 7 if scan.follow => Kind::Followed,
                 8 if scan.follow => Kind::FollowedPng,
+                9 if scan.zstd => Kind::Zstd,
                 _ => return Err(Error::Corrupt),
             }
         } else {
@@ -1274,7 +1381,7 @@ pub(crate) fn decode(
         base_plain[range].copy_from_slice(&remapped);
     }
     let base_places = own_places(&places, &ranges, &base_plain, remaps);
-    let max_plain = if scan.xz { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    let max_plain = if scan.xz || scan.zstd { MAX_PLAIN_XZ } else { MAX_PLAIN };
     let body = crate::decode_with_limit(
         &base_plain,
         delta.get(pos..).ok_or(Error::Truncated)?,
@@ -1308,6 +1415,9 @@ pub(crate) fn decode(
     let streams = parallel_map(&pieces, threads, |&(_, kind, plain, these)| {
         if kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
+        }
+        if kind == Kind::Zstd {
+            return zstd_deflate(plain, these);
         }
         rebuild_stream(kind, plain, these, new_len, (base, &base_places))
     });
@@ -1428,6 +1538,43 @@ mod tests {
             let _ = crate::decode(&base, &delta[..i]);
         }
     }
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_frames_are_delta_coded_from_level_4() {
+        let old = text(9, 400_000);
+        let mut new = old.clone();
+        new.splice(7_000..7_000, b"an inserted line\n".iter().copied());
+        new[300_000] = b'@';
+        for (level, version) in [(20, ndelta_zstd::Libzstd::V1_5_7), (19, ndelta_zstd::Libzstd::V1_5_6), (16, ndelta_zstd::Libzstd::V1_5_7)] {
+            let base = ndelta_zstd::compress_stream(&old, level, version).unwrap();
+            let target = ndelta_zstd::compress_stream(&new, level, version).unwrap();
+            let delta = crate::encode_with(&base, &target, crate::Options::level(4));
+            assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE, "level {level}");
+            assert!(delta.len() < 1_000, "level {level}: {}", delta.len());
+            assert_eq!(crate::decode(&base, &delta).unwrap(), target);
+            assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), target.len());
+            // The default level leaves zstd frames alone, as does `Options::zstd(false)`.
+            let quick = crate::encode(&base, &target);
+            assert_eq!(crate::decode(&base, &quick).unwrap(), target);
+            assert!(quick.len() > 10 * delta.len());
+            let without = crate::encode_with(&base, &target, crate::Options::level(5).zstd(false));
+            assert!(!matches!(without[0], super::CONTAINER_SCAN_BYTE));
+            assert_eq!(crate::decode(&base, &without).unwrap(), target);
+            for i in (1..delta.len()).step_by(11) {
+                let mut bad = delta.clone();
+                bad[i] ^= 0x5a;
+                let _ = crate::decode(&base, &bad);
+                let _ = crate::decode(&base, &delta[..i]);
+            }
+        }
+        // A frame the zstd tool did not write stays as it is.
+        let other = ndelta_zstd::compress_stream(&old, 18, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+        let mut odd = other.clone();
+        odd[4] = 0x00;
+        let delta = crate::encode_with(&other, &odd, crate::Options::level(5));
+        assert_eq!(crate::decode(&other, &delta).unwrap(), odd);
+    }
+
     #[cfg(feature = "xz")]
     #[test]
     fn xz_contents_are_delta_coded_from_level_4() {

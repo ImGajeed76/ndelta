@@ -254,6 +254,7 @@ dependencies = [
  "ndelta-memmem",
  "ndelta-sais",
  "ndelta-xz",
+ "ndelta-zstd",
 ]
 
 [[package]]

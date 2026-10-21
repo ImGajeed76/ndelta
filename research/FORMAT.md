@@ -763,7 +763,23 @@ whose data joined is a zlib header as above, a complete raw deflate stream and 4
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
 Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
-(below); they do not change the scan. Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+(below); they do not change the scan. Bit 6 (64) adds zstd frames to the scan and allows
+manifest kind 9 (below). Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+
+**zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
+dictionary, window at most 2 GiB) that decodes completely within the plain-text limits (at
+most 2 GiB per frame, 4 GiB over all streams, as with xz) is a stream: its plain text is the
+frame's content, and the scan goes on after it; otherwise at `i + 1`. Kind 9 is such a frame
+rebuilt by compressing its plain text again; its `extra` is 2 bytes, the level (16–21) and the
+libzstd release (0: 1.5.7, 1: 1.5.6), all bytes used. The decoder writes the frame the zstd
+tool (`zstd -<level> -T<n>`, n ≥ 1) of that release writes reading the plain text from a pipe:
+a header with a checksum and no content size (content size 0 for empty plain text), blocks
+of libzstd's choosing at that level for an unknown source size, the XXH64 checksum's low 32
+bits; `ndelta_zstd::compress_stream`, tested against libzstd's multithreaded streaming
+(bundled by the `zstd-sys` crate 2.1.1). Only plain texts of at most one job of the tool's
+multithreading (`1 << (windowLog + 2)` bytes: 16 MiB to 256 MiB by level) are rebuilt.
+Encoders write kind 9 from level 4, where a frame's header names a window of one of those
+levels and the rebuild gives back its bytes.
 
 A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
 uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
