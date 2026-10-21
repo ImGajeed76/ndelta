@@ -500,3 +500,23 @@ fn v156_matches_zstd_1_5_6() {
         }
     }
 }
+
+/// A block of more than 0x8100 sequences (its count's high byte overlapping 0x7F00) decodes.
+#[test]
+fn blocks_of_many_sequences_decode() {
+    let n = 33_100usize;
+    let data = vec![b'a'; 1 + 3 * n];
+    let mut seqs = vec![Seq { lit_len: 1, off_base: 4, match_len: 3 }];
+    seqs.extend(core::iter::repeat_n(Seq { lit_len: 0, off_base: 4, match_len: 3 }, n - 1));
+    let prev = super::block::BlockState::new();
+    let mut next = prev.clone();
+    let body = super::block::compress_block_body(b"a", &seqs, data.len(), &prev.entropy, &mut next.entropy, Strategy::BtUltra2, false)
+        .expect("a compressed block");
+    let mut frame = Vec::new();
+    super::frame::header(&mut frame, 17, Some(data.len() as u64), false);
+    frame.extend_from_slice(&(1 + (2 << 1) + ((body.len() as u32) << 3)).to_le_bytes()[..3]);
+    frame.extend_from_slice(&body);
+    assert_eq!(crate::decode(&frame, data.len()).expect("the frame decodes"), data);
+    // libzstd agrees.
+    assert_eq!(zstd::bulk::decompress(&frame, data.len()).expect("libzstd decodes"), data);
+}
