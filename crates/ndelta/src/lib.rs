@@ -23,6 +23,10 @@ extern crate std;
 mod approx;
 #[cfg(feature = "base64")]
 mod base64;
+#[cfg(feature = "cm")]
+mod cm;
+#[cfg(not(feature = "cm"))]
+#[path = "cm_stub.rs"]
 mod cm;
 mod codec;
 #[cfg(feature = "jvm")]
@@ -291,6 +295,8 @@ pub struct Options {
     /// Whether deflate streams zlib did not write are rebuilt from corrections (the
     /// `corrections` feature).
     corrections: bool,
+    /// Whether level 6 may code literals by context mixing (the `cm` feature).
+    cm: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
 }
@@ -327,6 +333,7 @@ impl Options {
             zstd: true,
             jvm: true,
             corrections: true,
+            cm: true,
         }
     }
 
@@ -370,6 +377,14 @@ impl Options {
     #[must_use]
     pub const fn corrections(self, corrections: bool) -> Self {
         Self { corrections, ..self }
+    }
+
+    /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
+    /// without it level 6 codes them as level 5 does, decoding faster). Off for receivers
+    /// built without `cm`.
+    #[must_use]
+    pub const fn cm(self, cm: bool) -> Self {
+        Self { cm, ..self }
     }
 
     /// Whether corrections may be used: asked for and built in.
@@ -418,6 +433,7 @@ impl Options {
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level);
         let cfg = if self.single { cfg.without_mixed_literals() } else { cfg };
+        let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         if self.order2 { cfg.with_text_order2() } else { cfg }
     }
 }

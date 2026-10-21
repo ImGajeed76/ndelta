@@ -693,6 +693,9 @@ pub(crate) struct Config {
     /// Text literals of every segment are coded with the mixed model's seeded order-2
     /// contexts ([`crate::model::LitCoder::seed_order2`]), wherever smaller.
     text_order2: bool,
+    /// Whether level 6's literals may be coded by context mixing (the `cm` feature,
+    /// `Options::cm`).
+    cm: bool,
     /// The `nice` length for text that is mostly digits and structure (JSON, CSV, YAML; at
     /// least `STRUCTURED_SHARE`%), whose long repeats the optimal parse codes better than
     /// taking them whole (fair3 tuning data L5 at 512: −0.37% for 9% more instructions, 8 MB
@@ -959,6 +962,11 @@ impl Config {
         Self { mixed_literals: false, ..self }
     }
 
+    /// The same without context mixing.
+    pub(crate) const fn without_cm(self) -> Self {
+        Self { cm: false, ..self }
+    }
+
     pub(crate) const fn with_text_order2(self) -> Self {
         Self {
             mixed_literals: true,
@@ -1030,6 +1038,7 @@ impl Config {
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
                 text_order2: false,
+                cm: cfg!(feature = "cm"),
                 structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
@@ -1103,6 +1112,7 @@ impl Config {
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
                 text_order2: false,
+                cm: cfg!(feature = "cm"),
                 structured_nice: 0,
                 text_window_prefix: false,
                 approximate_runs: 0,
@@ -3083,6 +3093,7 @@ impl<'a> Shared<'a> {
             predicted: cfg.predicted_flags,
             cm: mixed
                 && cfg.text_order2
+                && cfg.cm
                 // Binary too (level 6: fonts −1.0…−1.8%, small executables −0.85%, images
                 // −0.2%).
                 && (textual || crate::tune::get("CMBIN", 1) == 1)

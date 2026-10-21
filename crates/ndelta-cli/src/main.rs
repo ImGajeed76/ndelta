@@ -31,6 +31,7 @@ Encoding options:
   --no-zstd         code zstd frames as they are (for decoders built without zstd)
   --no-jvm          leave DEX and class files unrenumbered (for decoders built without jvm)
   --no-corrections  expand only deflate streams zlib wrote (for decoders built without corrections)
+  --no-cm           level 6 without context mixing (for decoders built without cm)
   --no-base64       code base64 text as it is, not decoded
   -q                no summary line on stderr";
 
@@ -244,6 +245,7 @@ struct Parsed<'a> {
     zstd: bool,
     jvm: bool,
     corrections: bool,
+    cm: bool,
     base64: bool,
     quiet: bool,
 }
@@ -256,7 +258,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut stream = false;
     let mut threads = 0;
     let mut containers = true;
-    let (mut xz, mut zstd, mut jvm, mut corrections, mut base64) = (true, true, true, true, true);
+    let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut base64) = (true, true, true, true, true, true);
     let mut quiet = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -275,6 +277,8 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             jvm = false;
         } else if arg == "--no-corrections" {
             corrections = false;
+        } else if arg == "--no-cm" {
+            cm = false;
         } else if arg == "--no-base64" {
             base64 = false;
         } else if arg == "-q" {
@@ -291,7 +295,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, base64, quiet })
+    Ok(Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, cm, base64, quiet })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -307,7 +311,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, base64, quiet } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, cm, base64, quiet } = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
@@ -321,6 +325,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .zstd(zstd)
                 .jvm(jvm)
                 .corrections(corrections)
+                .cm(cm)
                 .base64(base64);
             let start = Instant::now();
             let size = if stream {

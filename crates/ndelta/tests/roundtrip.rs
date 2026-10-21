@@ -1285,3 +1285,19 @@ fn missing_features_are_named() {
     assert_eq!(ndelta::decode(base, &[0x33, 3, 1, 0, 0x31]), Err(ndelta::Error::MissingFeature("jvm")));
     assert_eq!(ndelta::decode(base, &[0x7f]), Err(ndelta::Error::UnsupportedVersion));
 }
+
+/// A level-6 delta coding literals by context mixing (written by a build with `cm`) decodes
+/// with the feature and is refused, by name, without it.
+#[test]
+fn context_mixing_needs_its_feature() {
+    let base = include_bytes!("data/cm-base.txt");
+    let new = include_bytes!("data/cm-new.txt");
+    let delta = include_bytes!("data/cm-level6.delta");
+    #[cfg(feature = "cm")]
+    assert_eq!(ndelta::decode(base, delta).unwrap(), new);
+    #[cfg(not(feature = "cm"))]
+    {
+        let _ = new;
+        assert_eq!(ndelta::decode(base, delta), Err(ndelta::Error::MissingFeature("cm")));
+    }
+}

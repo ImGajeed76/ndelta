@@ -1970,6 +1970,9 @@ pub(crate) fn decode_separated(
     if mode.inline() {
         // Inline modes code no separate literals; their count says which models they use.
         let models = InlineModels::from_bits(count).ok_or(Error::Corrupt)?;
+        if models.cm && !cfg!(feature = "cm") {
+            return Err(Error::MissingFeature("cm"));
+        }
         return decode_inline(
             base,
             &data[used..],

@@ -372,7 +372,14 @@ impl Mix {
             bucket3_start: Vec::new(),
             bucket_start: Vec::new(),
             seeds: Vec::new(),
+            #[cfg(feature = "cm")]
             cm: cm.then(|| Box::new(crate::cm::Cm::new(len))),
+            // Never asked for without the feature (`InlineModels`).
+            #[cfg(not(feature = "cm"))]
+            cm: {
+                let _ = (cm, len);
+                None
+            },
         }
     }
 
@@ -1381,9 +1388,13 @@ mod tests {
         assert!(seeded * 20 < unseeded * 19, "{seeded} vs {unseeded}");
         // One pair followed by the same byte more often than its counts can hold.
         order2_size(&vec![0; 70 << 10], &data, true);
-        let mixed = order2_size_with(&base, &data, true, true);
-        assert!(mixed < seeded, "{mixed} vs {seeded}");
-        order2_size_with(&vec![0; 70 << 10], &data, true, true);
+        // Context mixing (the `cm` feature) codes it smaller still.
+        #[cfg(feature = "cm")]
+        {
+            let mixed = order2_size_with(&base, &data, true, true);
+            assert!(mixed < seeded, "{mixed} vs {seeded}");
+            order2_size_with(&vec![0; 70 << 10], &data, true, true);
+        }
     }
 
 }

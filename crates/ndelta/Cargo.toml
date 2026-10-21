@@ -21,11 +21,13 @@ ndelta-xz = { path = "../ndelta-xz", version = "0.1.0", optional = true, default
 ndelta-zstd = { path = "../ndelta-zstd", version = "0.1.0", optional = true, default-features = false }
 
 [features]
-default = ["std", "containers", "corrections", "xz", "zstd", "base64", "jvm"]
+default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jvm"]
 # Threads, streaming over `std::io`, research switches read from the environment, and
 # feature detection through the standard library. Without it the crate is `no_std` (it needs
 # `alloc`) and runs on one thread.
 std = ["ndelta-memmem/std", "ndelta-deflate?/std", "ndelta-xz?/std", "ndelta-zstd?/std"]
+# Level 6's context-mixing literal coder (without it level 6 codes literals as level 5).
+cm = []
 # Deltas of the contents of gzip members and zip entries (`container.rs`).
 containers = ["dep:ndelta-deflate"]
 # Deflate streams that zlib did not write, rebuilt from corrections to a prediction of their
@@ -34,7 +36,7 @@ corrections = ["containers", "ndelta-deflate/correct"]
 # xz streams in the container layer (version 2), rebuilt as liblzma 5.8 writes them.
 xz = ["containers", "dep:ndelta-xz"]
 # zstd frames in the container layer (version 3), rebuilt as the zstd tool writes them
-# (levels 16 to 21, libzstd 1.5.6 and 1.5.7).
+# (levels 3, 4 and 16 to 21; libzstd 1.5.6 and 1.5.7).
 zstd = ["containers", "dep:ndelta-zstd"]
 # DEX files (Android) and Java class files (in jars and apks): the base's references renumbered
 # as the new file numbers them before the delta.

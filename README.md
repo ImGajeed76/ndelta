@@ -51,10 +51,12 @@ CLI has them all), so a library user builds only what their files need:
 | `zstd` | zstd frames, rebuilt as the zstd tool writes them (e.g. `.pkg.tar.zst`) | 117 KB |
 | `jvm` | DEX and Java class files renumbered before the delta | 42 KB |
 | `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 9 KB |
+| `cm` | level 6's context-mixing literal coder (without it level 6 codes them as level 5) | 17 KB |
 
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`;
 encoders for such decoders switch it off (`Options::containers`, `::corrections`, `::xz`,
-`::zstd`, `::jvm`, `::base64`; CLI `--no-...`).
+`::zstd`, `::jvm`, `::base64`, `::cm`; CLI `--no-...`). The core (levels 0–6, the filters for
+executables) is always built: 0.39 MB of decoder.
 
 ## Results
 

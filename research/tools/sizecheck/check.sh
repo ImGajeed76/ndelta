@@ -12,7 +12,7 @@ echo "encoder + decoder $full bytes (budget 2097152), decoder alone $dec bytes (
 ok=$([ $full -le 2097152 ] && [ $dec -le 1048576 ] && echo 1 || echo 0)
 # What each feature costs: the default features less that one (PER_FEATURE=1).
 if [ -n "$PER_FEATURE" ]; then
-  all="std containers corrections xz zstd base64 jvm"
+  all="std cm containers corrections xz zstd base64 jvm"
   for f in $all; do
     rest=$(echo $all | tr ' ' '\n' | grep -vx $f | grep -v '^$' | tr '\n' ',')
     # Features that need the one switched off go too.
