@@ -760,6 +760,20 @@ pub(crate) const MAX_LEVEL: u8 = 6;
 /// `1 << SKIP_SHIFT` further misses, so incompressible stretches are crossed quickly.
 const SKIP_SHIFT: u32 = 5;
 
+/// The search step after `beyond` misses past `skip_after`, at most `SKIP_MAX`. Unbounded,
+/// it crossed hundreds of kilobytes of compressed data in kilobyte steps and missed the
+/// matches between its frames (Arch packages at level 2: sdl2 1,015,404 → 1,008,465 bytes,
+/// hdiffz 1,008,701; packages2 L1/L2 −2.6%/−0.16%, executables L1 −0.6…−0.9%, L2 −0.12…−0.15%,
+/// fonts L1 −2.0%, text identical).
+fn skip_step(beyond: usize) -> usize {
+    (1 + (beyond >> SKIP_SHIFT)).min(SKIP_MAX)
+}
+
+/// See [`skip_step`]. Odd, so that the searched positions move through every alignment: 16
+/// sampled one phase of aligned machine code and missed a moved copy for 40 KB (the arm64
+/// insertion test at level 1: 40,819 bytes, 7,636 with 15).
+const SKIP_MAX: usize = 15;
+
 /// Positions outside the changed region the target index is sized for: the parser indexes
 /// those only at the edges of copies. Clearing a table sized for all of the new data took
 /// longer than the rest of a single edit's encode.
@@ -1869,7 +1883,7 @@ impl Parser<'_> {
                     return self.take_approximate(start, j, len);
                 }
                 let search = self.misses < self.cfg.skip_after
-                    || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
+                    || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after));
                 if self.candidates(&self.states[j], i, start, search, &mut cands, &mut runs) {
                     self.misses = 0;
                 } else {
@@ -2534,7 +2548,7 @@ impl Parser<'_> {
                 break;
             }
             let search = self.misses < self.cfg.skip_after
-                || i.is_multiple_of(1 + ((self.misses - self.cfg.skip_after) >> SKIP_SHIFT));
+                || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after));
             let aligned = anchor.map(|(b, o)| b + (i - o));
             if search && let Some(near) = self.near.as_mut() {
                 near.touch(self.base, self.st.diagonal_start() + (i - pending));
@@ -2812,7 +2826,7 @@ impl Parser<'_> {
             self.target_index.insert(new, i);
             let Some(found) = found else {
                 let run = i - pending;
-                i += 1 + (run.saturating_sub(self.cfg.skip_after) >> SKIP_SHIFT);
+                i += skip_step(run.saturating_sub(self.cfg.skip_after));
                 continue;
             };
             if found.3 < self.cfg.nice {
