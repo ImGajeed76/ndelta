@@ -103,6 +103,7 @@ fn put_u255(out: &mut Vec<u8>, v: usize) {
 }
 
 /// A stream being read.
+#[derive(Clone, Copy)]
 struct Reader<'a> {
     data: &'a [u8],
     at: usize,
@@ -174,6 +175,24 @@ struct Streams {
 }
 
 impl Streams {
+    fn all_mut(&mut self) -> [&mut Vec<u8>; 13] {
+        [
+            &mut self.kinds,
+            &mut self.contours,
+            &mut self.points,
+            &mut self.flags,
+            &mut self.triplets,
+            &mut self.box_bits,
+            &mut self.boxes,
+            &mut self.instruction_lengths,
+            &mut self.instructions,
+            &mut self.composites,
+            &mut self.raw,
+            &mut self.pad_lengths,
+            &mut self.pads,
+        ]
+    }
+
     fn all(&self) -> [&Vec<u8>; 13] {
         [
             &self.kinds,
@@ -275,6 +294,9 @@ impl Outline {
 fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>, flags: &mut Vec<u8>) {
     let n = o.on.len();
     flags.clear();
+    flags.reserve(n);
+    // Bytes of the coordinates: one for short values, none for zeros, two otherwise.
+    let mut coords = 0;
     for k in 0..n {
         let mut f = u8::from(o.on[k]);
         if k == 0 && o.overlap {
@@ -285,14 +307,21 @@ fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>, flags: &mut Vec
             f |= 16;
         } else if x.abs() < 256 {
             f |= 2 | if x > 0 { 16 } else { 0 };
+            coords += 1;
+        } else {
+            coords += 2;
         }
         if y == 0 {
             f |= 32;
         } else if y.abs() < 256 {
             f |= 4 | if y > 0 { 32 } else { 0 };
+            coords += 1;
+        } else {
+            coords += 2;
         }
         flags.push(f);
     }
+    out.reserve(n + coords);
     let mut k = 0;
     while k < n {
         let mut run = 1;
@@ -411,17 +440,43 @@ fn components_len(c: &[u8]) -> Option<usize> {
     (p <= c.len()).then_some(p)
 }
 
-/// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`.
+/// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`:
+/// in pieces of `STREAM_PIECE` glyphs on all threads, joined stream by stream (each glyph's
+/// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding).
 fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams, Vec<usize>)> {
+    let pieces = glyphs.div_ceil(STREAM_PIECE);
+    if pieces < 2 {
+        return streams_of(d, s, min_run, 0..glyphs);
+    }
+    let parts = crate::parallel(pieces, crate::threads_available(), |k| {
+        streams_of(d, s, min_run, k * STREAM_PIECE..((k + 1) * STREAM_PIECE).min(glyphs))
+    });
+    let mut parts = parts.into_iter();
+    let (mut st, mut lengths) = parts.next()??;
+    for part in parts {
+        let (mut more, more_lengths) = part?;
+        for (to, from) in st.all_mut().into_iter().zip(more.all_mut()) {
+            to.append(from);
+        }
+        lengths.extend_from_slice(&more_lengths);
+    }
+    Some((st, lengths))
+}
+
+/// Glyphs per piece of [`streams`].
+const STREAM_PIECE: usize = 2048;
+
+/// [`streams`] of the glyphs `range`.
+fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>) -> Option<(Streams, Vec<usize>)> {
     let entry = if s.long_loca { 4 } else { 2 };
     let offset = |k: usize| -> Option<usize> {
         let at = s.loca.0 + entry * k;
         Some(if s.long_loca { u32_at(d, at)? } else { u16_at(d, at)? * 2 })
     };
     let mut st = Streams::default();
-    let mut lengths = Vec::with_capacity(s.glyphs);
+    let mut lengths = Vec::with_capacity(range.len());
     let (mut again, mut scratch, mut o) = (Vec::new(), Vec::new(), Outline::new());
-    for k in 0..glyphs {
+    for k in range {
         let (a, b) = (offset(k)?, offset(k + 1)?);
         if b < a || b > s.glyf.1 {
             return None;
@@ -563,40 +618,12 @@ fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The font a transformed form `t` gives back, at most `limit` bytes.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut h = Reader::new(t);
-    let len = h.varint()?;
-    if len > limit {
-        return Err(Error::TooLarge);
-    }
-    let (glyf_at, glyf_len, loca_at, loca_len, glyphs) = (h.varint()?, h.varint()?, h.varint()?, h.varint()?, h.varint()?);
-    let flags = h.varint()?;
-    let (long_loca, rebuilt, min_run) = (flags & 1 != 0, flags & 2 != 0, flags >> 2);
-    if !(2..=3).contains(&min_run) || flags >> 4 != 0 {
-        return Err(Error::Corrupt);
-    }
-    let rest_len = len.checked_sub(glyf_len).and_then(|l| l.checked_sub(loca_len)).ok_or(Error::Corrupt)?;
-    let rest = h.bytes(rest_len)?;
-    let mut sizes = [0usize; 13];
-    for s in &mut sizes {
-        *s = h.varint()?;
-    }
-    let mut readers: Vec<Reader<'_>> = Vec::with_capacity(13);
-    for &s in &sizes {
-        readers.push(Reader::new(h.bytes(s)?));
-    }
-    if !h.done() {
-        return Err(Error::Corrupt);
-    }
-    let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = &mut readers[..] else {
-        return Err(Error::Corrupt);
-    };
-    let mut glyf = Vec::with_capacity(glyf_len);
-    let mut offsets = Vec::with_capacity(glyphs + 1);
+/// The glyphs from the streams `r`: `count` of them appended to `glyf` (at most `glyf_len`
+/// bytes), each one's start in `offsets`.
+fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mut Vec<u8>, offsets: &mut Vec<usize>, glyf_len: usize) -> Result<(), Error> {
+    let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = r;
     let (mut o, mut scratch) = (Outline::new(), Vec::new());
-    for _ in 0..glyphs {
+    for _ in 0..count {
         offsets.push(glyf.len());
         let kind = kinds.byte()?;
         match kind {
@@ -638,7 +665,7 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
                 let il = ins_len.u255()?;
                 glyf.extend_from_slice(&(il as u16).to_be_bytes());
                 glyf.extend_from_slice(ins.bytes(il)?);
-                encode_points(&o, min_run, &mut glyf, &mut scratch);
+                encode_points(&o, min_run, glyf, &mut scratch);
             }
             3 => {
                 glyf.extend_from_slice(contours.bytes(2)?);
@@ -659,11 +686,147 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
             return Err(Error::Corrupt);
         }
     }
+    Ok(())
+}
+
+/// Moves the streams `r` past one glyph, as [`glyphs_back`] reads it.
+fn skip_glyph(r: &mut [Reader<'_>; 13]) -> Result<(), Error> {
+    let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = r;
+    match kinds.byte()? {
+        0 => return Ok(()),
+        1 | 2 => {
+            let n_bytes = contours.bytes(2)?;
+            let n = usize::try_from(i16::from_be_bytes([n_bytes[0], n_bytes[1]])).map_err(|_| Error::Corrupt)?;
+            let mut total = 0usize;
+            for _ in 0..n {
+                total = total.checked_add(points.u255()?).ok_or(Error::Corrupt)?;
+            }
+            let flags = point_flags.bytes(total)?;
+            triplets.bytes(flags.iter().map(|&f| usize::from(TRIPLET_BYTES[usize::from(f & 0x7F)])).sum())?;
+            if box_bits.byte()? != 0 {
+                boxes.bytes(8)?;
+            }
+            let il = ins_len.u255()?;
+            ins.bytes(il)?;
+        }
+        3 => {
+            contours.bytes(2)?;
+            boxes.bytes(8)?;
+            let n = components_len(&comps.data[comps.at..]).ok_or(Error::Corrupt)?;
+            comps.bytes(n)?;
+        }
+        4 => {
+            let n = raw.varint()?;
+            raw.bytes(n)?;
+            return Ok(());
+        }
+        _ => return Err(Error::Corrupt),
+    }
+    let pad = usize::from(pad_len.byte()?);
+    pads.bytes(pad)?;
+    Ok(())
+}
+
+/// Bytes after each triplet flag ([`untriplet`]).
+const TRIPLET_BYTES: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut f = 0;
+    while f < 128 {
+        t[f] = if f < 84 {
+            1
+        } else if f < 120 {
+            2
+        } else if f < 124 {
+            3
+        } else {
+            4
+        };
+        f += 1;
+    }
+    t
+};
+
+/// [`glyphs_back`] for all `glyphs`: in pieces of `GLYPH_PIECE` glyphs on all threads, each
+/// piece's place in the streams found by a first pass that only skips (rebuilding the glyphs
+/// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread).
+fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize) -> Result<(Vec<u8>, Vec<usize>), Error> {
+    let pieces = glyphs.div_ceil(GLYPH_PIECE);
+    let threads = crate::threads_available();
+    let mut glyf = Vec::with_capacity(glyf_len);
+    let mut offsets = Vec::with_capacity(glyphs + 1);
+    if pieces < 2 || threads < 2 {
+        glyphs_back(r, glyphs, min_run, &mut glyf, &mut offsets, glyf_len)?;
+        return Ok((glyf, offsets));
+    }
+    let mut starts = Vec::with_capacity(pieces + 1);
+    let mut at = *r;
+    for k in 0..pieces {
+        starts.push(at);
+        for _ in k * GLYPH_PIECE..((k + 1) * GLYPH_PIECE).min(glyphs) {
+            skip_glyph(&mut at)?;
+        }
+    }
+    starts.push(at);
+    let parts = crate::parallel(pieces, threads, |k| {
+        let mut here = starts[k];
+        let count = ((k + 1) * GLYPH_PIECE).min(glyphs) - k * GLYPH_PIECE;
+        let (mut g, mut o) = (Vec::new(), Vec::with_capacity(count));
+        glyphs_back(&mut here, count, min_run, &mut g, &mut o, glyf_len)?;
+        // Each piece must end where the next one starts.
+        if here.iter().zip(&starts[k + 1]).any(|(a, b)| a.at != b.at) {
+            return Err(Error::Corrupt);
+        }
+        Ok((g, o))
+    });
+    for part in parts {
+        let (g, o) = part?;
+        let shift = glyf.len();
+        offsets.extend(o.into_iter().map(|x| x + shift));
+        glyf.extend_from_slice(&g);
+        if glyf.len() > glyf_len {
+            return Err(Error::Corrupt);
+        }
+    }
+    *r = at;
+    Ok((glyf, offsets))
+}
+
+/// Glyphs per piece of [`glyphs_back_parallel`].
+const GLYPH_PIECE: usize = 2048;
+
+/// The font a transformed form `t` gives back, at most `limit` bytes.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut h = Reader::new(t);
+    let len = h.varint()?;
+    if len > limit {
+        return Err(Error::TooLarge);
+    }
+    let (glyf_at, glyf_len, loca_at, loca_len, glyphs) = (h.varint()?, h.varint()?, h.varint()?, h.varint()?, h.varint()?);
+    let flags = h.varint()?;
+    let (long_loca, rebuilt, min_run) = (flags & 1 != 0, flags & 2 != 0, flags >> 2);
+    if !(2..=3).contains(&min_run) || flags >> 4 != 0 {
+        return Err(Error::Corrupt);
+    }
+    let rest_len = len.checked_sub(glyf_len).and_then(|l| l.checked_sub(loca_len)).ok_or(Error::Corrupt)?;
+    let rest = h.bytes(rest_len)?;
+    let mut sizes = [0usize; 13];
+    for s in &mut sizes {
+        *s = h.varint()?;
+    }
+    let mut readers = [Reader::new(&[]); 13];
+    for (r, &s) in readers.iter_mut().zip(&sizes) {
+        *r = Reader::new(h.bytes(s)?);
+    }
+    if !h.done() {
+        return Err(Error::Corrupt);
+    }
+    let (glyf, mut offsets) = glyphs_back_parallel(&mut readers, glyphs, min_run, glyf_len)?;
+    let [kinds, .., raw, _, _] = &mut readers;
     offsets.push(glyf.len());
     if glyf.len() != glyf_len {
         return Err(Error::Corrupt);
-    }
-    let loca = if rebuilt {
+    }    let loca = if rebuilt {
         let mut loca = Vec::with_capacity(loca_len);
         for o in offsets {
             if long_loca {
