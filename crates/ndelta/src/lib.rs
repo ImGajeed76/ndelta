@@ -490,6 +490,16 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         #[cfg(not(feature = "base64"))]
         return Err(Error::MissingFeature("base64"));
     }
+    if delta.first() == Some(&ZSTD_AFTER_BYTE) {
+        #[cfg(feature = "zstd")]
+        return ndelta_zstd::content_size(&delta[1..])
+            .ok()
+            .flatten()
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(Error::Corrupt);
+        #[cfg(not(feature = "zstd"))]
+        return Err(Error::MissingFeature("zstd"));
+    }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
         if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
@@ -537,6 +547,10 @@ pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
 /// First byte of a delta of the base64 layer (decoders without the `base64` feature refuse it).
 const BASE64_BYTE: u8 = 0x38;
 
+/// First byte of a delta that is one zstd frame of the new data compressed after the base
+/// (its matches reach into the base, as `zstd --patch-from` writes; see [`zstd_after`]).
+const ZSTD_AFTER_BYTE: u8 = 0x3a;
+
 /// Whether `delta` starts with a container layer (versions 1–3), for decoders built without
 /// the `containers` feature.
 #[cfg(not(feature = "containers"))]
@@ -556,6 +570,10 @@ fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize) -> Option<Res
         BASE64_BYTE => Some(base64::decode(base, delta, limit)),
         #[cfg(not(feature = "base64"))]
         BASE64_BYTE => Some(Err(Error::MissingFeature("base64"))),
+        #[cfg(feature = "zstd")]
+        ZSTD_AFTER_BYTE => Some(ndelta_zstd::decode_after(base, &delta[1..], limit).map_err(|_| Error::Corrupt)),
+        #[cfg(not(feature = "zstd"))]
+        ZSTD_AFTER_BYTE => Some(Err(Error::MissingFeature("zstd"))),
         _ => None,
     }
 }
@@ -743,10 +761,58 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     };
     match choice {
         Some(choice) => Unfiltered::Filter(choice, delta),
-        None if options.tuned().level == 2 => Unfiltered::Done(raw_if_faster(base, new, delta, options)),
+        None if options.tuned().level == 2 => {
+            let delta = raw_if_faster(base, new, delta, options);
+            Unfiltered::Done(zstd_after(base, new, options, &delta).unwrap_or(delta))
+        }
         None => Unfiltered::Done(delta),
     }
 }
+
+/// Level 2's choice for mostly new binary data (fonts with new outlines, variable fonts): one
+/// zstd frame compressed after the base, where clearly smaller than `delta`. zstd's optimal
+/// parse and entropy coding fit such data better than the fast layout's static tables, at the
+/// same decoding speed or better (Playfair Italic VF 0→4, 1.9 MB: 864,625 bytes decoded in
+/// 10 ms against 774,000 in 4 ms; a 15.7 MB CJK font 0→4: 5.10 MB against 4.59 MB).
+#[cfg(feature = "zstd")]
+fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
+    if !options.zstd
+        || new.len() < ZSTD_AFTER_MIN
+        || base.len() + new.len() > ZSTD_AFTER_MAX
+        || delta.len() * ZSTD_AFTER_SHARE < new.len()
+        || encode::looks_textual(new)
+        || encode::looks_random(new)
+    {
+        return None;
+    }
+    let frame = ndelta_zstd::compress_after(base, new, ZSTD_AFTER_LEVEL)?;
+    (frame.len() + 1 < delta.len() / 100 * ZSTD_AFTER_PERCENT).then(|| {
+        let mut out = Vec::with_capacity(frame.len() + 1);
+        out.push(ZSTD_AFTER_BYTE);
+        out.extend_from_slice(&frame);
+        out
+    })
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd_after(_: &[u8], _: &[u8], _: Options, _: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// [`zstd_after`] is tried for new data of at least `ZSTD_AFTER_MIN` bytes (with the base at
+/// most `ZSTD_AFTER_MAX`: the tables grow with the window) whose delta is at least
+/// `1 / ZSTD_AFTER_SHARE` of it, and kept if at most `ZSTD_AFTER_PERCENT` percent of the delta.
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_MIN: usize = 1 << 20;
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_MAX: usize = 32 << 20;
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_SHARE: usize = 8;
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_PERCENT: usize = 97;
+/// libzstd's level 19 parser (btultra2).
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_LEVEL: i32 = 19;
 
 /// Level 2's choice for small edits of large data: the level 0 delta where it is barely larger
 /// and decodes as pieces of the base and delta written straight out. Decoding then builds no
@@ -1311,6 +1377,27 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A zstd frame after the base decodes, its size is read from it, and a cut frame or a
+    /// frame for another base is refused or decodes to other data, never panics.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_after_layer() {
+        let base: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let mut new = base[1000..200_000].to_vec();
+        new.extend((0..50_000u32).map(|i| (i % 251) as u8));
+        new.extend_from_slice(&base[100..90_000]);
+        let mut delta = vec![ZSTD_AFTER_BYTE];
+        delta.extend(ndelta_zstd::compress_after(&base, &new, ZSTD_AFTER_LEVEL).unwrap());
+        assert!(delta.len() < 60_000, "{}", delta.len());
+        assert_eq!(decode(&base, &delta).unwrap(), new);
+        assert_eq!(decoded_len(base.len(), &delta).unwrap(), new.len());
+        for cut in [1, 5, delta.len() / 2, delta.len() - 1] {
+            assert!(decode(&base, &delta[..cut]).is_err());
+        }
+        let _ = decode(&base[..10], &delta);
+        assert!(decode_with_limit(&base, &delta, new.len() - 1).is_err());
+    }
 
     /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first
     /// `joined` segments coded as one entry, the others alone.

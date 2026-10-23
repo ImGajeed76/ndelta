@@ -21,6 +21,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | filter layer, version 1 (below) | `0x33` |
 | base64 layer, version 1 (below) | `0x38` |
 | font layer, version 1: TrueType outlines (below) | `0x39` |
+| zstd frame after the base (below) | `0x3a` |
 
 ## Header
 
@@ -950,6 +951,16 @@ Each segment's operations are as above for its own `len` bytes, with its own cur
 (in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
 windows on several threads.
 
+
+## zstd frame after the base (`0x3a`)
+
+**Delta:** `0x3a`, then one zstd frame (RFC 8878) of the new data, with its content size
+declared and no dictionary ID, whose matches may reach back past the frame's start into the
+base: the frame is decoded as if the base were output already, and the new data is what it
+appends (as `zstd --patch-from` writes; libzstd decodes it with the base as reference prefix).
+The window must cover the base and the new data. Level 2 writes it for mostly new binary data
+of 1 to 32 MiB where it is clearly smaller than the coded delta. Optional: decoders built
+without the `zstd` feature refuse `0x3a`.
 
 ## Font layer (`0x39`)
 

@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
 pub use enc::compress_stream_threads;
-pub use enc::{Libzstd, compress_stream, compress_stream_params};
+pub use enc::{Libzstd, compress_after, compress_stream, compress_stream_params};
 pub use xxhash::xxh64;
 
 /// Why data could not be decoded.
@@ -99,6 +99,41 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 ///
 /// As [`decode`].
 pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
+    let start = out.len();
+    decode_frame_from(data, limit, out, start)
+}
+
+/// Decodes the zstd frame `data` whose matches may also reach into `prefix`, the content the
+/// frame was compressed after (as `zstd --patch-from` and [`compress_after`] write): the
+/// content, at most `limit` bytes.
+///
+/// # Errors
+///
+/// As [`decode`], for the one frame.
+pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(prefix.len() + data.len() * 3);
+    out.extend_from_slice(prefix);
+    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0)?;
+    if used != data.len() {
+        return Err(Error::Corrupt);
+    }
+    Ok(out.split_off(prefix.len()))
+}
+
+/// The content size the zstd frame at the start of `data` declares, if it does.
+///
+/// # Errors
+///
+/// Returns why the frame header is not valid.
+pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
+    if u32_le(data, 0)? != MAGIC {
+        return Err(Error::Corrupt);
+    }
+    Ok(frame_header(data)?.content_size)
+}
+
+/// [`decode_frame`] with matches reaching back to `out[refs..]`.
+fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) -> Result<usize, Error> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
         let size = u32_le(data, 4)? as usize;
@@ -153,7 +188,7 @@ pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usiz
                     return Err(Error::Corrupt);
                 }
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
-                state.decode_block(body, out, start, limit, block_max)?;
+                state.decode_block(body, out, refs, limit, block_max)?;
                 at += size;
             }
             _ => return Err(Error::Corrupt),

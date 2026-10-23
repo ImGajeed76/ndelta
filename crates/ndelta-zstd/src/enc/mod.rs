@@ -224,6 +224,39 @@ pub fn compress_stream_threads(src: &[u8], level: i32, version: Libzstd, threads
     Some(stream_threads(src, stream_params(level)?, version, threads))
 }
 
+/// A zstd frame of `src` whose matches may reach into `prefix` (as `zstd --patch-from`
+/// writes: the prefix is raw content before the frame, not a dictionary with an ID), with
+/// libzstd's parser at `level` (16 to 21) and a window covering both; its content size given,
+/// no checksum. [`crate::decode_after`] decodes it. `None` for other levels, or when the two
+/// need a window above 1 GiB.
+#[must_use]
+pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> {
+    let mut params = stream_params(level).filter(|p| p.strategy >= Strategy::BtOpt)?;
+    let total = prefix.len() + src.len();
+    let need = total.max(1).next_power_of_two().trailing_zeros().max(10);
+    if need > 30 {
+        return None;
+    }
+    if need > params.window_log {
+        // The tables grow with the window, as libzstd sizes them for a long prefix.
+        let grow = need - params.window_log;
+        params.window_log = need;
+        params.chain_log = (params.chain_log + grow).min(30);
+        params.hash_log = (params.hash_log + grow).min(30);
+    }
+    let mut concat = Vec::with_capacity(total);
+    concat.extend_from_slice(prefix);
+    concat.extend_from_slice(src);
+    let mut out = Vec::with_capacity(src.len() / 3 + 64);
+    frame::header(&mut out, params.window_log, Some(src.len() as u64), false);
+    if src.is_empty() {
+        out.extend_from_slice(&[1, 0, 0]);
+        return Some(out);
+    }
+    compress_job(&concat, (0, prefix.len(), total), true, params, Libzstd::V1_5_7, 0, &mut out);
+    Some(out)
+}
+
 /// The jobs of `src`: (prefix start, start, end, last).
 fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
     let job = job_size(params);

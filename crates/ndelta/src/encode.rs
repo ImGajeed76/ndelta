@@ -909,7 +909,7 @@ const ONE_STREAM_MAX: usize = 32 << 20;
 /// Whether the byte frequencies over a sample of `data` are nearly uniform: at least
 /// `RANDOM_BITS` bits of order-0 entropy per byte (random 1 MiB: 7.99).
 #[allow(clippy::cast_precision_loss)]
-fn looks_random(data: &[u8]) -> bool {
+pub(crate) fn looks_random(data: &[u8]) -> bool {
     let mut counts = [0u32; 256];
     let step = (data.len() / TEXT_SAMPLE_CHUNK / RANDOM_SAMPLE_CHUNKS).max(1);
     let mut n = 0u32;
