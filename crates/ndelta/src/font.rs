@@ -1072,6 +1072,24 @@ mod tests {
         }
     }
 
+    /// Fonts of several pieces ([`STREAM_PIECE`], [`GLYPH_PIECE`]) come back, and damage
+    /// within any piece fails cleanly.
+    #[test]
+    fn large_fonts_in_pieces() {
+        let f = font(&glyphs(21, 5000, 3), true);
+        let t = transform(&f).expect("a transformable font");
+        assert_eq!(untransform(&t, f.len()).unwrap(), f);
+        assert_eq!(transform_unchecked(&f).unwrap(), t);
+        for i in (0..t.len()).step_by(t.len() / 97) {
+            let mut bad = t.clone();
+            bad[i] ^= 0x41;
+            if let Ok(back) = untransform(&bad, f.len() * 2) {
+                assert_ne!(back, f);
+            }
+            let _ = untransform(&t[..i], f.len());
+        }
+    }
+
     #[test]
     fn damaged_transforms_fail_cleanly() {
         let f = font(&glyphs(11, 120, 3), true);
