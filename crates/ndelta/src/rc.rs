@@ -155,6 +155,10 @@ const fn neg_log2_fixed(num: u64, den: u64) -> u32 {
     (den.ilog2() << PRICE_FRAC) - log
 }
 
+/// Zero bytes the encoder may leave off the end of a stream and the decoder reads in their
+/// place before it calls the stream damaged.
+const PADDING: usize = 8;
+
 #[derive(Debug)]
 pub(crate) struct Encoder {
     low: u64,
@@ -345,8 +349,13 @@ impl Encoder {
         // The first byte the encoder emits is the empty initial cache, always zero.
         debug_assert_eq!(out.get(start), Some(&0));
         out.remove(start);
-        while out.len() > start && out.last() == Some(&0) {
+        // The decoder reads every byte written here and zeros past the end, but takes reading
+        // more than PADDING of them for a damaged stream: a stream that ends in a long run of
+        // zero bytes (a long tail coded at near-certain odds) keeps the rest of the run.
+        let mut dropped = 0;
+        while dropped < PADDING && out.len() > start && out.last() == Some(&0) {
             out.pop();
+            dropped += 1;
         }
         out
     }
@@ -523,7 +532,7 @@ impl<'a> Decoder<'a> {
 
     /// True once the decoder has consumed more padding than any valid stream needs.
     pub(crate) fn overrun(&self) -> bool {
-        self.pos > self.data.len() + 8
+        self.pos > self.data.len() + PADDING
     }
 }
 
@@ -612,6 +621,28 @@ mod tests {
                 u64::from(dec.static_bit(n as u32))
             };
             assert_eq!(got, v, "item {i}");
+        }
+    }
+
+    #[test]
+    fn long_zero_tail_is_not_an_overrun() {
+        // Values of zero code as zero bytes: 100 of them at the end leave a run of zeros that
+        // the encoder must not drop beyond what the decoder accepts (macho-x64/etcd at -4).
+        let mut enc = Encoder::new(Vec::new());
+        for v in [7, 200, 13] {
+            enc.uniform(v, 256);
+        }
+        for _ in 0..100 {
+            enc.uniform(0, 256);
+        }
+        let out = enc.finish(0);
+        let mut dec = Decoder::new(&out);
+        for v in [7, 200, 13] {
+            assert_eq!(dec.uniform(256), v);
+        }
+        for i in 0..100 {
+            assert_eq!(dec.uniform(256), 0, "zero {i}");
+            assert!(!dec.overrun(), "overrun at zero {i} of 100, stream {} bytes", out.len());
         }
     }
 
