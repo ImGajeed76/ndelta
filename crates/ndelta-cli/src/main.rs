@@ -20,7 +20,8 @@ usage:
   ndelta --help | --version
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
 -2 as -3 with text coded for fast decoding, -3 default, -4 between -3 and -5 (faster to encode than
--5, faster to decode on fonts and images), -5 small, -6 smallest (slower to decode).
+-5, faster to decode on fonts and images), -5 small, -6 smallest (slower to decode; also expands
+zstd frames of the tool's high levels, see --zstd-high).
 Encoding options:
   --stream          read NEW window by window (bounded memory for huge files), without the
                     archive and executable layers
@@ -29,6 +30,8 @@ Encoding options:
   --no-containers   code gzip, zip, PNG, PDF, xz and zstd contents as they are, not expanded
   --no-xz           code xz streams as they are (for decoders built without xz)
   --no-zstd         code zstd frames as they are (for decoders built without zstd)
+  --zstd-high       also expand zstd frames of the tool's levels 16-21 (.pkg.tar.zst) below -6:
+                    about a third of the size, decoded at 1-6 MB/s
   --no-jvm          leave DEX and class files unrenumbered (for decoders built without jvm)
   --no-corrections  expand only deflate streams zlib wrote (for decoders built without corrections)
   --no-cm           level 6 without context mixing (for decoders built without cm)
@@ -244,6 +247,7 @@ struct Parsed<'a> {
     containers: bool,
     xz: bool,
     zstd: bool,
+    zstd_high: bool,
     jvm: bool,
     corrections: bool,
     cm: bool,
@@ -262,6 +266,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut containers = true;
     let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64) = (true, true, true, true, true, true, true);
     let mut quiet = false;
+    let mut zstd_high = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--stream" {
@@ -275,6 +280,8 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             xz = false;
         } else if arg == "--no-zstd" {
             zstd = false;
+        } else if arg == "--zstd-high" {
+            zstd_high = true;
         } else if arg == "--no-jvm" {
             jvm = false;
         } else if arg == "--no-corrections" {
@@ -299,7 +306,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, cm, fonts, base64, quiet })
+    Ok(Parsed { positional, out, level, stream, threads, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -315,7 +322,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, containers, xz, zstd, jvm, corrections, cm, fonts, base64, quiet } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet } = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
@@ -332,6 +339,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .cm(cm)
                 .fonts(fonts)
                 .base64(base64);
+            let options = if zstd_high { options.zstd_high(true) } else { options };
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(

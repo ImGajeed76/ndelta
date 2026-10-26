@@ -374,8 +374,10 @@ xz preset, check and block size that rebuild a stream exactly (Linux kernel tarb
 update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute
 and a half on 8 cores). zstd frames that the zstd tool wrote at levels 16 to 21 (Arch Linux
 packages are `zstd -T0 --ultra -20`) are expanded the same way, rebuilt byte for byte by
-ndelta's own libzstd-exact encoder (`ndelta-zstd`): on 20 Arch package updates the deltas are
-half the size (13.7 MB → 7.1 MB at level 5), decoded in up to 1.2 s.
+ndelta's own libzstd-exact encoder (`ndelta-zstd`), at level 6 or with `--zstd-high`
+(`Options::zstd_high`): on 20 Arch package updates the deltas are half the size (13.7 MB →
+7.1 MB), but the decoder compresses the frames again at 1–6 MB/s, which pays only on links
+slower than about 10 Mbit/s.
 
 **Choosing the representation.** Single-hunk edits are stored as a bare splice (a few bytes
 for a one-character change). Incompressible input falls back to a splice of the changed

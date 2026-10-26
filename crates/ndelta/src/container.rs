@@ -560,7 +560,7 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option
     let window_log = u32::from(*frame.get(5)? >> 3) + 10;
     let levels: &[u8] = match window_log {
         // Its default level (3) and level 4 rebuild at about 150 MB/s, the high levels at
-        // 3–6 MB/s: those only where encoding is slow anyway.
+        // 1–6 MB/s: those only where asked (`Options::zstd_high`).
         21 => &[3, 4],
         _ if !slow => return None,
         22 => &[16],
@@ -932,7 +932,7 @@ pub(crate) fn encode(
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
     let xz = cfg!(feature = "xz") && options.xz && slow;
-    // zstd frames as well (the tool's high levels only from level 4: `zstd_params`).
+    // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd });
     if found.is_empty() {
@@ -1043,7 +1043,7 @@ fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], opt
                 plain + corrections < compressed
             })
     };
-    let slow = options.tuned().level > crate::DEFAULT_LEVEL;
+    let slow = options.zstd_high;
     let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow), &pays)?;
     (!kind.corrected() || pays(data.len())).then_some((kind, data))
 }
@@ -1573,7 +1573,7 @@ mod tests {
     }
     #[cfg(feature = "zstd")]
     #[test]
-    fn zstd_frames_are_delta_coded_from_level_4() {
+    fn zstd_high_frames_are_delta_coded_at_level_6_or_when_asked() {
         let old = text(9, 400_000);
         let mut new = old.clone();
         new.splice(7_000..7_000, b"an inserted line\n".iter().copied());
@@ -1581,8 +1581,15 @@ mod tests {
         for (level, version) in [(20, ndelta_zstd::Libzstd::V1_5_7), (19, ndelta_zstd::Libzstd::V1_5_6), (16, ndelta_zstd::Libzstd::V1_5_7)] {
             let base = ndelta_zstd::compress_stream(&old, level, version).unwrap();
             let target = ndelta_zstd::compress_stream(&new, level, version).unwrap();
-            let delta = crate::encode_with(&base, &target, crate::Options::level(4));
+            let delta = crate::encode_with(&base, &target, crate::Options::level(6));
             assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE, "level {level}");
+            let asked = crate::encode_with(&base, &target, crate::Options::level(4).zstd_high(true));
+            assert_eq!(asked[0], super::CONTAINER_SCAN_BYTE, "level {level}");
+            assert_eq!(crate::decode(&base, &asked).unwrap(), target);
+            // Level 5 leaves them alone unless asked.
+            let five = crate::encode_with(&base, &target, crate::Options::level(5));
+            assert!(five.len() > 10 * delta.len(), "level {level}: {}", five.len());
+            assert_eq!(crate::decode(&base, &five).unwrap(), target);
             assert!(delta.len() < 1_000, "level {level}: {}", delta.len());
             assert_eq!(crate::decode(&base, &delta).unwrap(), target);
             assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), target.len());

@@ -297,6 +297,8 @@ pub struct Options {
     xz: bool,
     /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
+    /// Whether zstd frames of the tool's high levels are expanded too (level 6, or asked for).
+    zstd_high: bool,
     /// Whether DEX and class files are renumbered (the `jvm` feature).
     jvm: bool,
     /// Whether TrueType outlines are transformed (the `fonts` feature).
@@ -340,6 +342,7 @@ impl Options {
             base64: true,
             xz: true,
             zstd: true,
+            zstd_high: level >= Self::MAX_LEVEL,
             jvm: true,
             fonts: true,
             corrections: true,
@@ -364,11 +367,22 @@ impl Options {
 
     /// Whether zstd frames are delta-coded by their contents (on by default with the `zstd`
     /// feature): frames the zstd tool wrote at its default level 3 or level 4 (from level 2)
-    /// or at levels 16 to 21 (from level 4; `.pkg.tar.zst` packages are level 20) are rebuilt
-    /// byte for byte. Off for receivers built with `containers` but without `zstd`.
+    /// or at levels 16 to 21 (see [`Options::zstd_high`]) are rebuilt byte for byte. Off for
+    /// receivers built with `containers` but without `zstd`.
     #[must_use]
     pub const fn zstd(self, zstd: bool) -> Self {
         Self { zstd, ..self }
+    }
+
+    /// Whether zstd frames the tool wrote at its high levels, 16 to 21 (`.pkg.tar.zst`
+    /// packages are level 20), are delta-coded by their contents too: on at level 6, off
+    /// below unless asked for. Their deltas are about a third of the size (28 Arch package
+    /// updates at level 5: 0.28x), but the decoder compresses the frames again as the zstd
+    /// tool did, at 1–6 MB/s against about 300 MB/s for the plain delta, which pays only on
+    /// links slower than about 10 Mbit/s. Needs [`Options::zstd`].
+    #[must_use]
+    pub const fn zstd_high(self, zstd_high: bool) -> Self {
+        Self { zstd_high, ..self }
     }
 
     /// Whether DEX files (Android) and Java class files (in jars and apks) have the base's
