@@ -206,6 +206,11 @@ const JOIN_MARGIN: usize = 100;
 /// prices the decode time of the rest (see `Config::join_share`).
 const JOIN_FREE: usize = 8 << 10;
 
+/// Binary segments coded in at most this many bytes are also tried as one stream where it is
+/// priced and gives up decoding threads (see `Config::price_binary_stream`): a 27 MB CJK
+/// font after a rebuild, 90 bytes in segments decoded in 125 ms, 29 as one stream in 33.
+const BINARY_STREAM_TRY: usize = 4 * JOIN_FREE;
+
 /// The same for binary data, whose parse is slower and gains from more threads.
 const MIN_BINARY_SEGMENT_LOG: u32 = 20;
 
@@ -1074,36 +1079,11 @@ fn code(
         } else {
             coded = segmented;
         }
-    } else if ((threads > 1 && !one_stream) || (shared.small_binary_segments() && !textual))
+    } else if ((threads > 1 && (!one_stream || !textual))
+        || (shared.small_binary_segments() && !textual))
         && new.len() >= 2 * segment
     {
-        // Binary data at the levels with small segments is coded alike on any number of
-        // threads: one stream lost to segments on gh by 33%.
-        coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
-        write_varint(&mut coded, u64::from(segment_log));
-        let count = new.len().div_ceil(segment);
-        let window = |k: usize| &new[k * segment..((k + 1) * segment).min(new.len())];
-        let cursors: Vec<usize> = (0..count)
-            .map(|k| shared.cursor_for(window(k), k * segment))
-            .collect();
-        let (parts, shift) = shared.encode_segments(new, segment, &cursors, threads);
-        if shift > 0 {
-            coded.clear();
-            coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
-            write_varint(&mut coded, u64::from(segment_log + shift));
-        }
-        for (body, layout, cursor, units) in &parts {
-            write_varint(&mut coded, *cursor as u64);
-            if *units == 1 {
-                write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
-            } else {
-                // A group of segments coded as one: its size in segments and its layout.
-                write_varint(&mut coded, ((body.len() as u64) << 2) | LAYOUT_SEGMENTED);
-                write_varint(&mut coded, *units as u64);
-                write_varint(&mut coded, layout_code(*layout));
-            }
-            coded.extend_from_slice(body);
-        }
+        coded = binary_segments(base, new, shared, threads, segment_log, one_stream);
     } else {
         let (body, layout) = shared.encode_segment(new, 0, 0);
         coded_header(&mut coded, base, new, layout_code(layout));
@@ -1121,6 +1101,71 @@ fn code(
         }
         _ => coded,
     }
+}
+
+/// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
+/// one stream (`one_stream`), also so, kept where smaller (see `Config::price_binary_stream`).
+fn binary_segments(
+    base: &[u8],
+    new: &[u8],
+    shared: &encode::Shared<'_>,
+    threads: usize,
+    segment_log: u32,
+    one_stream: bool,
+) -> Vec<u8> {
+    let segment = 1usize << segment_log;
+    let mut coded = Vec::with_capacity(16 + new.len() / 8);
+    // Binary data at the levels with small segments is coded alike on any number of
+    // threads: one stream lost to segments on gh by 33%.
+    coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
+    write_varint(&mut coded, u64::from(segment_log));
+    let count = new.len().div_ceil(segment);
+    let window = |k: usize| &new[k * segment..((k + 1) * segment).min(new.len())];
+    let cursors: Vec<usize> = (0..count)
+        .map(|k| shared.cursor_for(window(k), k * segment))
+        .collect();
+    let (parts, shift) = shared.encode_segments(new, segment, &cursors, threads);
+    if shift > 0 {
+        coded.clear();
+        coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
+        write_varint(&mut coded, u64::from(segment_log + shift));
+    }
+    for (body, layout, cursor, units) in &parts {
+        write_varint(&mut coded, *cursor as u64);
+        if *units == 1 {
+            write_varint(&mut coded, ((body.len() as u64) << 2) | layout_code(*layout));
+        } else {
+            // A group of segments coded as one: its size in segments and its layout.
+            write_varint(&mut coded, ((body.len() as u64) << 2) | LAYOUT_SEGMENTED);
+            write_varint(&mut coded, *units as u64);
+            write_varint(&mut coded, layout_code(*layout));
+        }
+        coded.extend_from_slice(body);
+    }
+    if one_stream {
+        // Binary data the level would code as one stream: coded so too, and kept where
+        // smaller, priced like text's (see `Config::price_binary_stream`). Priced, it is tried
+        // only where it gives up no decoding thread or the segments are a few kilobytes:
+        // elsewhere the decode time it gives up was never bought back.
+        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
+        let given_up = parallel - 1;
+        let priced = shared.price_binary_stream();
+        if !priced || given_up == 0 || coded.len() <= BINARY_STREAM_TRY {
+            let (body, layout) = shared.encode_segment(new, 0, 0);
+            let worth = if priced {
+                body.len().saturating_sub(JOIN_FREE) * given_up / parallel
+            } else {
+                0
+            };
+            let margin = if given_up == 0 { 0 } else { (body.len() / JOIN_MARGIN).max(worth) };
+            if body.len() + margin < coded.len() {
+                coded.clear();
+                coded_header(&mut coded, base, new, layout_code(layout));
+                coded.extend_from_slice(&body);
+            }
+        }
+    }
+    coded
 }
 
 /// The largest segment size from `1 << lo` up to `1 << hi` with which `threads` threads
