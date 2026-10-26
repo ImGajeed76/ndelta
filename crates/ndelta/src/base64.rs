@@ -13,8 +13,18 @@ use crate::{Error, Options, read_varint, write_varint};
 pub(crate) const BASE64_BYTE: u8 = crate::BASE64_BYTE;
 /// Runs of fewer characters stay text (a SHA-512 integrity hash is 88).
 const MIN_RUN: usize = 256;
-/// The layer is tried when the new data has at least this many characters in runs.
+/// The layer is tried when the new data has at least this many characters in runs that look
+/// encoded ([`looks_encoded`]), and they are at least 1 / `MIN_SHARE` of it. Trying costs a
+/// second whole encode. Where the layer paid (notebooks, SVG images; 392 pairs, level 3) such
+/// runs were 15-100% of the new data; in executables and large JSON at most 0.6%, and their
+/// 1-8% "gains" came from shifted segment boundaries (yq: +-6% from zero padding alone).
 const MIN_TOTAL: usize = 4096;
+const MIN_SHARE: usize = 32;
+/// Bits per character (order 0) from which a run looks like encoded data: base64 of binary
+/// data is near 6 (notebooks 5.7-6.0, SVG images 5.9, JSON 5.4-6.0), while the string tables
+/// of executables that happen to be canonical base64 (`StructPtrHeadOmitEmpty...`, lists of
+/// digits, upper-case codes) are mostly 3.7-4.6.
+const MIN_BITS: f64 = 5.0;
 /// Lines of a multi-line run are at least this long (MIME writes 76, PEM 64).
 const MIN_LINE: usize = 16;
 
@@ -265,12 +275,78 @@ fn expand(data: &[u8], runs: &[Run]) -> Vec<u8> {
     out
 }
 
+/// Data from which [`may_have_enough`] samples instead of reading it all.
+const SAMPLE_FROM: usize = 1 << 20;
+/// It reads one block of `SAMPLE_BLOCK` bytes in every `SAMPLE_STRIDE`.
+const SAMPLE_BLOCK: usize = 4096;
+const SAMPLE_STRIDE: usize = 1 << 16;
+
+/// Whether `data` may have enough base64 for the layer: false when blocks sampled from large
+/// data hold less than half of `1 / MIN_SHARE` in stretches of characters as long as a run's
+/// lines. Finding runs reads every byte on one thread before the encode (about 1 GB/s);
+/// where the layer paid, encoded runs were at least 15% of the data, elsewhere below 1%.
+fn may_have_enough(data: &[u8]) -> bool {
+    if data.len() < SAMPLE_FROM {
+        return true;
+    }
+    let (mut sampled, mut inside) = (0, 0);
+    for block in data.chunks(SAMPLE_STRIDE).map(|c| &c[..c.len().min(SAMPLE_BLOCK)]) {
+        sampled += block.len();
+        let mut stretch = 0;
+        for &b in block {
+            if is_char(b) {
+                stretch += 1;
+            } else {
+                if stretch >= MIN_LINE {
+                    inside += stretch;
+                }
+                stretch = 0;
+            }
+        }
+        if stretch >= MIN_LINE {
+            inside += stretch;
+        }
+    }
+    inside * 2 * MIN_SHARE >= sampled
+}
+
+/// Whether the base64 characters of `text` carry at least `MIN_BITS` each (order 0).
+fn looks_encoded(text: &[u8]) -> bool {
+    let mut count = [0u32; 64];
+    let mut n = 0u32;
+    for &c in text {
+        let v = VALUES[usize::from(c)];
+        if v != INVALID {
+            count[usize::from(v)] += 1;
+            n += 1;
+        }
+    }
+    let n = f64::from(n.max(1));
+    let bits: f64 = count
+        .iter()
+        .filter(|&&k| k > 0)
+        .map(|&k| {
+            let p = f64::from(k) / n;
+            -p * crate::math::log2(p)
+        })
+        .sum();
+    bits >= MIN_BITS
+}
+
 /// The layer's delta of `new` against `base`, if `new` has enough base64 text: the new data's
 /// runs (gap of other bytes before each, decoded length, layout), then an ordinary delta of
 /// the expanded new data against the expanded base, coded with `options`.
 pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+    if !may_have_enough(new) {
+        return None;
+    }
     let new_runs = runs(new);
-    if new_runs.iter().map(|r| r.end - r.start).sum::<usize>() < MIN_TOTAL {
+    let encoded = new_runs
+        .iter()
+        .filter(|r| looks_encoded(&new[r.start..r.end]))
+        .map(|r| r.end - r.start)
+        .sum::<usize>();
+    if encoded < MIN_TOTAL || encoded < new.len() / MIN_SHARE {
         return None;
     }
     let base_runs = runs(base);
