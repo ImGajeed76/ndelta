@@ -206,11 +206,6 @@ const JOIN_MARGIN: usize = 100;
 /// prices the decode time of the rest (see `Config::join_share`).
 const JOIN_FREE: usize = 8 << 10;
 
-/// Binary segments coded in at most this many bytes are also tried as one stream where it is
-/// priced and gives up decoding threads (see `Config::price_binary_stream`): a 27 MB CJK
-/// font after a rebuild, 90 bytes in segments decoded in 125 ms, 29 as one stream in 33.
-const BINARY_STREAM_TRY: usize = 4 * JOIN_FREE;
-
 /// The same for binary data, whose parse is slower and gains from more threads.
 const MIN_BINARY_SEGMENT_LOG: u32 = 20;
 
@@ -1104,7 +1099,7 @@ fn code(
 }
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
-/// one stream (`one_stream`), also so, kept where smaller (see `Config::price_binary_stream`).
+/// one stream (`one_stream`), also so, kept where smaller (see `Config::binary_stream_share`).
 fn binary_segments(
     base: &[u8],
     new: &[u8],
@@ -1143,26 +1138,20 @@ fn binary_segments(
         coded.extend_from_slice(body);
     }
     if one_stream {
-        // Binary data the level would code as one stream: coded so too, and kept where
-        // smaller, priced like text's (see `Config::price_binary_stream`). Priced, it is tried
-        // only where it gives up no decoding thread or the segments are a few kilobytes:
-        // elsewhere the decode time it gives up was never bought back.
+        // Binary data the level would code as one stream: coded so too, and kept where smaller
+        // by the decode time it gives up (see `Config::binary_stream_share`).
+        let (body, layout) = shared.encode_segment(new, 0, 0);
         let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
         let given_up = parallel - 1;
-        let priced = shared.price_binary_stream();
-        if !priced || given_up == 0 || coded.len() <= BINARY_STREAM_TRY {
-            let (body, layout) = shared.encode_segment(new, 0, 0);
-            let worth = if priced {
-                body.len().saturating_sub(JOIN_FREE) * given_up / parallel
-            } else {
-                0
-            };
-            let margin = if given_up == 0 { 0 } else { (body.len() / JOIN_MARGIN).max(worth) };
-            if body.len() + margin < coded.len() {
-                coded.clear();
-                coded_header(&mut coded, base, new, layout_code(layout));
-                coded.extend_from_slice(&body);
-            }
+        let worth = match shared.binary_stream_share() {
+            0 => 0,
+            share => body.len().saturating_sub(JOIN_FREE) * given_up / (share * parallel),
+        };
+        let margin = if given_up == 0 { 0 } else { (body.len() / JOIN_MARGIN).max(worth) };
+        if body.len() + margin < coded.len() {
+            coded.clear();
+            coded_header(&mut coded, base, new, layout_code(layout));
+            coded.extend_from_slice(&body);
         }
     }
     coded

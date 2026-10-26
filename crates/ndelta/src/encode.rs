@@ -740,12 +740,12 @@ pub(crate) struct Config {
     /// (a 25 MB SVG font joined: 11% smaller, decoded in 0.18 s against 0.03).
     join_share: usize,
     /// Binary data the level would code as one stream (`Shared::one_stream`) is coded both
-    /// ways and the one stream kept where smaller: by `1/JOIN_MARGIN` here, by the decode
-    /// time it gives up when priced (`join_share` 1). Level 5 prices it: of 43 held-out
-    /// executables, 12 (10–31 MB) were up to 8% smaller as one stream and 3 up to 39% larger,
-    /// decoded 1.6–3.3x slower and encoded 2.5x slower; fonts with edits of tens of bytes
-    /// and images on one decoding thread kept theirs (35–68% and 2–30% smaller).
-    price_binary_stream: bool,
+    /// ways and the one stream kept where smaller by the decode time it gives up, priced as
+    /// `join_share` prices text at this many times its link speed (0: by `1/JOIN_MARGIN`).
+    /// Level 5 at 10 (10 Mbit/s): of 43 held-out executables, 12 (10–31 MB) were up to 8%
+    /// smaller as one stream and 3 up to 39% larger, decoded 1.6–3.3x slower; a 27 MB CJK
+    /// font 7% smaller as one stream decoded in 0.64 s against 0.29 (break-even ~9 Mbit/s).
+    binary_stream_share: usize,
     /// Price added to every copy the optimal parse offers, in `1 / 2^PRICE_FRAC` bits.
     /// Level 2 at 2 bits for text: the second form's fitted tables made copies dearer than
     /// the parse priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source
@@ -801,6 +801,9 @@ const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 
 /// [`Config::join_share`] at level 2.
 const JOIN_SHARE: usize = 1;
+
+/// [`Config::binary_stream_share`] at level 5.
+const BINARY_STREAM_SHARE: usize = 10;
 
 /// Positions [`Shared::unmatched_share`] samples, and the bytes it looks up at each.
 const UNMATCHED_SAMPLES: usize = 1024;
@@ -1082,7 +1085,7 @@ impl Config {
                 text_touch: false,
                 good: 0,
                 join_share: 0,
-                price_binary_stream: false,
+                binary_stream_share: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
             },
@@ -1158,7 +1161,7 @@ impl Config {
                 text_touch: false,
                 good: 0,
                 join_share: 0,
-                price_binary_stream: false,
+                binary_stream_share: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
             },
@@ -1174,12 +1177,12 @@ impl Config {
                 predicted_flags: true,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
                 text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
-                price_binary_stream: true,
+                binary_stream_share: BINARY_STREAM_SHARE,
                 structured_nice: STRUCTURED_NICE,
                 ..Self::level(4)
             },
             _ => Self {
-                price_binary_stream: false,
+                binary_stream_share: 0,
                 base_ways: 8,
                 sa_side: 8,
                 sa_steps: 128,
@@ -3172,9 +3175,9 @@ impl<'a> Shared<'a> {
         self.cfg.join_share
     }
 
-    /// See `Config::price_binary_stream`.
-    pub(crate) const fn price_binary_stream(&self) -> bool {
-        self.cfg.price_binary_stream
+    /// See `Config::binary_stream_share`.
+    pub(crate) const fn binary_stream_share(&self) -> usize {
+        self.cfg.binary_stream_share
     }
 
     /// Whether `new` is parsed as one stream: text where the level says so, and at that level
@@ -3184,16 +3187,18 @@ impl<'a> Shared<'a> {
     /// bytes in segments, 3,226,112 as one stream; xz -9e 3,282,464), or that repeats itself
     /// across windows (at least `ONE_STREAM_SELF`% of samples found before their window: a
     /// 25.6 MB CJK font 66% unmatched, 13% self-repeating, 5,917,855 → 5,065,660 bytes, brotli
-    /// -D 5,335,708; gtk4 −4.5%). Executables' new versions are 30–61% unmatched and repeat
-    /// themselves across windows at 0–7% in the tuning sets (dotnet corelib and ffmpeg 13–18%
-    /// larger as one stream), up to 13% in held-out ones: binary data is coded both ways
-    /// (see `Config::price_binary_stream`).
+    /// -D 5,335,708; PNG pixels and PDFs 35–93%, 2–35% smaller), except executables: they
+    /// repeat themselves across windows at 10–17% (protoc for macOS 23–34%) and were 0.92–2.6x
+    /// the size as one stream on 106 matrix and held-out pairs, 1.03x at the median, parsed on
+    /// one thread in 2.5x the encode time. Both are coded both ways (see
+    /// `Config::binary_stream_share`).
     pub(crate) fn one_stream(&self, new: &[u8], textual: bool, segment: usize) -> bool {
         self.cfg.text_one_stream
             && (textual
                 || new.len() <= ONE_STREAM_MAX
                     && (self.unmatched_share(new) >= ONE_STREAM_UNMATCHED
-                        || self_share(new, segment) >= ONE_STREAM_SELF))
+                        || !crate::filter::executable(new)
+                            && self_share(new, segment) >= ONE_STREAM_SELF))
     }
 
     /// The smallest segment size of binary data, from the usual `1 << log`.

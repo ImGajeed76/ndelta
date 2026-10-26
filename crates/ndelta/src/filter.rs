@@ -50,6 +50,17 @@ fn u64_at(data: &[u8], i: usize) -> Option<usize> {
     usize::try_from(u64::from_le_bytes(*data.get(i..)?.first_chunk()?)).ok()
 }
 
+/// Whether `data` starts like an executable: ELF, PE (with .NET assemblies) or thin Mach-O.
+pub(crate) fn executable(data: &[u8]) -> bool {
+    let pe = u32_at(data, 0x3c)
+        .and_then(|at| data.get(at as usize..)?.get(..4))
+        .is_some_and(|sig| sig == b"PE\0\0");
+    data.starts_with(b"\x7fELF")
+        || data.starts_with(b"MZ") && pe
+        || data.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+        || data.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+}
+
 /// The executable file ranges of an `AArch64` ELF or ARM64 Mach-O image, after its headers
 /// (which the filter must leave as they are: the decoder reads them from its output).
 fn code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
