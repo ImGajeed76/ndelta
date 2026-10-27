@@ -3354,7 +3354,12 @@ impl<'a> Shared<'a> {
     }
 
     /// Percentage of `UNMATCHED_SAMPLES` positions spread over `new` whose next
-    /// `UNMATCHED_LEN` bytes the base index finds nowhere in the base.
+    /// `UNMATCHED_LEN` bytes the base index finds nowhere in the base. Looked up at each
+    /// sample's own position only, so where the index holds every 2nd or 8th base position it
+    /// reads more than is really missing (see [`Self::missing_share`]), but it reads what the
+    /// parse, searching the same index, will find: the binary gates do better on it (switched to
+    /// a reading that looks around, 150 executable pairs at level 3: thresholds 40/30/20 +0.07/
+    /// +0.13/+0.36% geo).
     fn unmatched_share(&self, new: &[u8]) -> usize {
         let last = new.len().saturating_sub(UNMATCHED_LEN);
         if last == 0 {
