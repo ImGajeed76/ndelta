@@ -237,7 +237,8 @@ struct Group {
 }
 
 /// Walks the local headers of a zip stream as its segments arrive, and plans a [`Group`] for
-/// each deflated entry that differs from the one of its name in the base's central directory.
+/// each stored or deflated entry that differs from the one of its name in the base's central
+/// directory.
 /// Gives up at anything else than a local header where one should be (the central directory,
 /// or not a zip at all).
 struct Walker<'a> {
@@ -335,14 +336,16 @@ impl<'a> Walker<'a> {
     }
 
     /// The group for `entry` (local header at `at`, data ending at `data_end`), if it is a
-    /// changed deflated entry whose counterpart can be found.
+    /// changed stored or deflated entry whose counterpart can be found. Stored ones too: coded
+    /// in memory, the 1.7 GB kernel tar of a 20 GB stored zip takes 3.9 MB, in 8 MiB segments
+    /// 4.3 MB.
     fn plan(&self, entry: &crate::zip::Entry, at: usize, data_end: usize) -> Option<Group> {
         // By name; else the base's entry at the same place in the directory (linux-7.2.tar
         // replaced by linux-7.3.tar). A stream's own directory comes last, too late to check
         // that the base's name is gone from it.
         let old = self.by_name.get(&entry.name).or_else(|| self.in_order.get(self.index))?;
         let changed = old.crc != entry.crc || old.compressed != entry.compressed;
-        let fits = entry.method == 8 && old.method == 8 && entry.compressed >= ARCHIVE_MIN
+        let fits = matches!(entry.method, 0 | 8) && matches!(old.method, 0 | 8) && entry.compressed >= ARCHIVE_MIN
             && entry.size <= ARCHIVE_MAX_PLAIN && old.size <= ARCHIVE_MAX_PLAIN;
         if !changed || !fits {
             return None;
@@ -1036,5 +1039,29 @@ mod tests {
             assert!(crate::decode(&base, &with).unwrap() == new);
             assert!(with.len() * 20 < without.len(), "{name}: {} vs {}", with.len(), without.len());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "containers")]
+    #[allow(clippy::manual_assert_eq)] // the data is megabytes
+    fn changed_stored_zip_entry_is_coded_as_a_group() {
+        let (left, right) = (noise(3 << 20, 4), noise(2 << 20, 5));
+        let old_text = text(60_000, 6);
+        let mut new_text = old_text.clone();
+        new_text.splice(700_000..700_000, b"inserted words\n".iter().copied());
+        new_text.drain(1_500_000..1_500_100);
+        let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, false), ("right.bin", &right, false)]);
+        let new = zip(&[("left.bin", &left, false), ("notes-2.txt", &new_text, false), ("right.bin", &right, false)]);
+        let encode = |options: Options| {
+            let mut delta = Vec::new();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+            delta
+        };
+        let (with, without) = (encode(Options::default()), encode(Options::default().containers(false)));
+        let mut back = Vec::new();
+        decode_stream(&base, &with[..], &mut back).unwrap();
+        assert!(back == new);
+        assert!(crate::decode(&base, &with).unwrap() == new);
+        assert!(with.len() < without.len(), "{} vs {}", with.len(), without.len());
     }
 }
