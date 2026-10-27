@@ -50,6 +50,12 @@ const LOCATE_LEN: usize = 32;
 /// A locator samples at most this many blocks (16 bytes each in a table twice as large).
 const LOCATE_SAMPLES: usize = 1 << 23;
 
+/// A locator samples the base at most every this many bytes, and each probe looks this far
+/// for a sampled block. Denser sampling read every page of the base once more; on 20 GB zips
+/// (-1 / -3 --stream) every 2.4 KB took 50.9 / 84.5 s for 12.85 / 4.31 MB, 64 KiB 45.5 / 72.6 s
+/// for 11.88 / 4.31 MB, 256 KiB placed too few windows (40.0 / 28.0 MB).
+const LOCATE_STEP: usize = 1 << 16;
+
 /// Positions a locator keeps per block hash.
 const LOCATE_WAYS: usize = 4;
 
@@ -89,7 +95,7 @@ fn on_base(pos: usize, diagonal: i128, len: usize) -> usize {
 
 impl<'a> Locator<'a> {
     fn new(base: &'a [u8], threads: usize) -> Self {
-        let step = (base.len() / LOCATE_SAMPLES).max(LOCATE_LEN);
+        let step = (base.len() / LOCATE_SAMPLES).max(LOCATE_STEP);
         let count = base.len().saturating_sub(LOCATE_LEN) / step + 1;
         let size = (2 * count).next_power_of_two();
         let chunk = count.div_ceil(threads.max(1)).max(1);
