@@ -222,9 +222,18 @@ impl<'a> Placer<'a> {
         }
         let (from, to) = (on_base(offsets[0], self.diagonal, len), on_base(end, self.diagonal, len));
         let quarter = self.span / 4;
-        let fits = self.indexed.as_ref().is_some_and(|((lo, hi), _)| {
-            *lo <= from.saturating_sub(quarter) && to.saturating_add(quarter).min(len) <= *hi
-        });
+        let (want_lo, want_hi) = (from.saturating_sub(quarter), to.saturating_add(quarter).min(len));
+        // Forward within reach: the window slides, indexing only the base it newly covers.
+        if let Some((window, shared)) = self.indexed.as_mut()
+            && window.0 <= want_lo
+            && window.1 < want_hi
+            && want_hi - window.1 <= self.span / 2
+            && let Some(shared) = Arc::get_mut(shared)
+        {
+            shared.slide_to(want_hi, self.threads);
+            *window = shared.window().unwrap_or(*window);
+        }
+        let fits = self.indexed.as_ref().is_some_and(|((lo, hi), _)| *lo <= want_lo && want_hi <= *hi);
         if !fits {
             let middle = from / 2 + to / 2;
             let lo = middle.saturating_sub(self.span / 2).min(len.saturating_sub(self.span));

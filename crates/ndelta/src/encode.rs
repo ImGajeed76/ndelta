@@ -288,6 +288,8 @@ struct Index<const LEN: usize> {
     ways: usize,
     floor: u32,
     shift: u32,
+    /// Positions below this are not offered (a stream's sliding base window has left them).
+    low: usize,
     /// Bound on the values this table may hold: `floor` plus the data length plus one.
     top: u32,
 }
@@ -346,8 +348,14 @@ impl<const LEN: usize> Index<LEN> {
             ways,
             floor,
             shift,
+            low: 0,
             top,
         }
+    }
+
+    /// Stops offering positions below `low`.
+    fn set_low(&mut self, low: usize) {
+        self.low = low;
     }
 
     /// The slot value of `pos` (a multiple of `1 << shift`).
@@ -524,10 +532,11 @@ impl<const LEN: usize> Index<LEN> {
 
     #[inline]
     fn bucket_at(&self, h: usize) -> impl Iterator<Item = usize> + '_ {
-        let (floor, shift) = (self.floor as usize + 1, self.shift);
+        let (floor, shift, low) = (self.floor as usize + 1, self.shift, self.low);
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
             .map_while(move |&slot| (slot as usize).checked_sub(floor).map(|p| p << shift))
+            .filter(move |&p| p >= low)
     }
 }
 
@@ -3034,6 +3043,42 @@ pub(crate) struct Shared<'a> {
     x86: Vec<(usize, usize)>,
     /// The widest step between positions the base index holds.
     index_step: usize,
+    /// A stream's base window: what [`Shared::slide_to`] extends.
+    slide: Option<Slide>,
+}
+
+/// A base window indexed as it slides: its span and bounds, the strides of the base and long
+/// indexes, and the next position each would take.
+#[derive(Clone, Copy)]
+struct Slide {
+    span: usize,
+    lo: usize,
+    hi: usize,
+    dense: usize,
+    long: usize,
+    next_dense: usize,
+    next_long: usize,
+}
+
+impl Slide {
+    /// The window from `lo` to `hi`, its base index `dense` apart, as `build_in` filled it.
+    fn new((lo, hi): (usize, usize), dense: usize) -> Self {
+        // The first grid position past the last one each index took.
+        let next = |stride: usize, len: usize| {
+            let last = hi.saturating_sub(len);
+            if last < lo { lo } else { lo + ((last - lo) / stride + 1) * stride }
+        };
+        let long = long_stride(hi - lo);
+        Self {
+            span: hi - lo,
+            lo,
+            hi,
+            dense,
+            long,
+            next_dense: next(dense, BASE_HASH_LEN),
+            next_long: next(long, LONG_HASH_LEN),
+        }
+    }
 }
 
 impl<'a> Shared<'a> {
@@ -3173,11 +3218,49 @@ impl<'a> Shared<'a> {
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
+            slide: window.map(|window| Slide::new(window, dense)),
         };
         match new {
             Some(new) if text_sa => shared.with_text_sa(new),
             _ => shared,
         }
+    }
+
+    /// Moves a stream's base window on to end at `hi`: the base up to there is indexed, and
+    /// positions more than its span before it are no longer offered. Each base byte is
+    /// indexed once as the window slides (rebuilding a 2 GiB window at every move was half of
+    /// a 20 GB streamed encode).
+    pub(crate) fn slide_to(&mut self, hi: usize, threads: usize) {
+        let Some(mut slide) = self.slide else { return };
+        let hi = hi.min(self.base.len());
+        if hi <= slide.hi {
+            return;
+        }
+        let run = |next: usize, stride: usize, len: usize| {
+            let last = hi.saturating_sub(len);
+            let count = if last < next { 0 } else { (last - next) / stride + 1 };
+            (next, stride, count)
+        };
+        let dense = run(slide.next_dense, slide.dense, BASE_HASH_LEN);
+        self.base_index.fill(self.base, &[dense], threads);
+        slide.next_dense += dense.2 * slide.dense;
+        if let Some(long) = self.long_index.as_mut() {
+            let more = run(slide.next_long, slide.long, LONG_HASH_LEN);
+            long.fill(self.base, &[more], threads);
+            slide.next_long += more.2 * slide.long;
+        }
+        slide.hi = hi;
+        slide.lo = hi.saturating_sub(slide.span).max(slide.lo);
+        self.base_index.set_low(slide.lo);
+        if let Some(long) = self.long_index.as_mut() {
+            long.set_low(slide.lo);
+        }
+        self.slide = Some(slide);
+    }
+
+    /// The base window a stream's index covers now, if it slides.
+    pub(crate) fn window(&self) -> Option<(usize, usize)> {
+        self.slide.map(|s| (s.lo, s.hi))
     }
 
     /// With level 2's suffix array of text, only where much of the new text is new (the base
