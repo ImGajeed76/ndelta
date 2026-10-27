@@ -794,6 +794,7 @@ fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option
         || new.len() < ZSTD_AFTER_MIN
         || base.len() + new.len() > ZSTD_AFTER_MAX
         || delta.len() * ZSTD_AFTER_SHARE < new.len()
+        || delta.len() >= new.len() - new.len() / ZSTD_AFTER_FRESH
         || encode::looks_textual(new)
         || encode::looks_random(new)
     {
@@ -815,7 +816,10 @@ fn zstd_after(_: &[u8], _: &[u8], _: Options, _: &[u8]) -> Option<Vec<u8>> {
 
 /// [`zstd_after`] is tried for new data of at least `ZSTD_AFTER_MIN` bytes (with the base at
 /// most `ZSTD_AFTER_MAX`: the tables grow with the window) whose delta is at least
-/// `1 / ZSTD_AFTER_SHARE` of it, and kept if at most `ZSTD_AFTER_PERCENT` percent of the delta.
+/// `1 / ZSTD_AFTER_SHARE` of it, and less than all but `1 / ZSTD_AFTER_FRESH` (nearly all of it
+/// new and already compressed: on 760 matrix pairs the frame won on none of the 51 above 0.8),
+/// and kept if at most `ZSTD_AFTER_PERCENT` percent of the delta. Its frames were kept for
+/// deltas 0.14-0.46 of the new data (fonts with new outlines, executables) and 0.65-0.78 (PDFs).
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_MIN: usize = 1 << 20;
 #[cfg(feature = "zstd")]
@@ -823,10 +827,13 @@ const ZSTD_AFTER_MAX: usize = 32 << 20;
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_SHARE: usize = 8;
 #[cfg(feature = "zstd")]
-const ZSTD_AFTER_PERCENT: usize = 97;
-/// libzstd's level 19 parser (btultra2).
+const ZSTD_AFTER_FRESH: usize = 8;
 #[cfg(feature = "zstd")]
-const ZSTD_AFTER_LEVEL: i32 = 19;
+const ZSTD_AFTER_PERCENT: usize = 97;
+/// libzstd's level 18 parser (btultra): level 19's (btultra2, a second pass) made the frames
+/// 0.01-0.08% smaller in total (95 fonts, 216 executables) for 10-15% more encode time.
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_LEVEL: i32 = 18;
 
 /// Level 2's choice for small edits of large data: the level 0 delta where it is barely larger
 /// and decodes as pieces of the base and delta written straight out. Decoding then builds no
