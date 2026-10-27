@@ -448,7 +448,7 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams
     if pieces < 2 {
         return streams_of(d, s, min_run, 0..glyphs);
     }
-    let parts = crate::parallel(pieces, crate::threads_available(), |k| {
+    let parts = crate::parallel(pieces, crate::decode_cores(), |k| {
         streams_of(d, s, min_run, k * STREAM_PIECE..((k + 1) * STREAM_PIECE).min(glyphs))
     });
     let mut parts = parts.into_iter();
@@ -751,7 +751,7 @@ const TRIPLET_BYTES: [u8; 128] = {
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread).
 fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize) -> Result<(Vec<u8>, Vec<usize>), Error> {
     let pieces = glyphs.div_ceil(GLYPH_PIECE);
-    let threads = crate::threads_available();
+    let threads = crate::decode_cores();
     let mut glyf = Vec::with_capacity(glyf_len);
     let mut offsets = Vec::with_capacity(glyphs + 1);
     if pieces < 2 || threads < 2 {

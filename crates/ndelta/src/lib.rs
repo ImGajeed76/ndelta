@@ -253,14 +253,38 @@ fn parse_header(head: u64) -> (u64, u64, u64) {
     }
 }
 
-/// Threads decoding `segments` segments: one per `SEGMENTS_PER_THREAD` of them, at most all
-/// available (`NDT_DTHREADS` sets the count, research). Each thread costs CPU time: its own
-/// output buffers and maps (page faults) and cold caches. 25 binaries' level 2 deltas (5
-/// platforms, 3–50 MB): one thread 839 ms of CPU in 982 ms, four 1,061 ms in 599, sixteen
-/// 1,172 ms in 609.
+/// Threads decoding `segments` segments: as many as [`set_decode_threads`] asked for, else one
+/// per `SEGMENTS_PER_THREAD` of them, at most all available (`NDT_DTHREADS` sets the count,
+/// research). Each thread costs CPU time: its own output buffers and maps (page faults) and
+/// cold caches. 25 binaries' level 2 deltas (5 platforms, 3–50 MB): one thread 839 ms of CPU
+/// in 982 ms, four 1,061 ms in 599, sixteen 1,172 ms in 609.
 pub(crate) fn decode_threads(segments: usize) -> usize {
-    let threads = segments.div_ceil(SEGMENTS_PER_THREAD).min(threads_available());
+    let threads = match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => segments.div_ceil(SEGMENTS_PER_THREAD).min(threads_available()),
+        asked => asked.min(segments),
+    };
     tune::get("DTHREADS", threads).max(1)
+}
+
+/// Threads a decoding step that splits its work by core may use: as many as
+/// [`set_decode_threads`] asked for, else one per core.
+pub(crate) fn decode_cores() -> usize {
+    match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => threads_available(),
+        asked => asked,
+    }
+}
+
+/// See [`set_decode_threads`].
+static DECODE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Sets how many threads every decode in this process may use from now on. 0, the default:
+/// one per 8 segments of the delta, at most one per core, which saves CPU time (for servers
+/// decoding many deltas at once) at some wall time on large deltas; a count: up to that many
+/// (one per core: the shortest wall time). Deltas are the same either way. Without the `std`
+/// feature decoding uses one thread.
+pub fn set_decode_threads(threads: usize) {
+    DECODE_THREADS.store(threads, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// See [`decode_threads`].

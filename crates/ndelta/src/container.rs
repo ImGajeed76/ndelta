@@ -1538,7 +1538,7 @@ pub(crate) fn decode(
         corrections = rest;
         pieces.push((raw, kind, plain, these));
     }
-    let threads = crate::threads_available();
+    let threads = crate::decode_cores();
     let streams = parallel_map(&pieces, threads, |&(_, kind, plain, these)| {
         if kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);

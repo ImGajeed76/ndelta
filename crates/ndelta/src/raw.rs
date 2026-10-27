@@ -219,7 +219,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     if new_len > limit {
         return Err(Error::TooLarge);
     }
-    let threads = crate::threads_available().min(new_len / PARALLEL_SPLIT);
+    let threads = crate::decode_cores().min(new_len / PARALLEL_SPLIT);
     if threads > 1 {
         return decode_parallel(base, delta, pos, new_len, threads);
     }
@@ -294,7 +294,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
         pos += body;
         rest = tail;
     }
-    let per = count.div_ceil(crate::threads_available()).max(1);
+    let per = count.div_ceil(crate::decode_cores()).max(1);
     let jobs: Vec<_> = parts
         .chunks_mut(per)
         .map(|group| move || group.iter_mut().try_for_each(|(part, body)| decode_into(base, body, part)))

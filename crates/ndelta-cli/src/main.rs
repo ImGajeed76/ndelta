@@ -15,7 +15,8 @@ const USAGE: &str = "\
 usage:
   ndelta encode [-0|-1|-2|-3|-5|-6] [OPTIONS] BASE NEW [-o DELTA]
                                                write a delta that turns BASE into NEW
-  ndelta decode BASE DELTA [-o NEW]            rebuild NEW from BASE and DELTA
+  ndelta decode [--threads N] BASE DELTA [-o NEW]
+                                               rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
   ndelta --help | --version
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
@@ -37,7 +38,10 @@ Encoding options:
   --no-cm           level 6 without context mixing (for decoders built without cm)
   --no-fonts        leave TrueType outlines as they are (for decoders built without fonts)
   --no-base64       code base64 text as it is, not decoded
-  -q                no summary line on stderr";
+  -q                no summary line on stderr
+Decoding options:
+  --threads N       use up to N threads (default: one per 8 segments of the delta, at most
+                    every core: less CPU time; every core decodes large deltas soonest)";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
@@ -377,6 +381,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ("decode", [base, delta]) => {
+            ndelta::set_decode_threads(threads);
             let mut base = input(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
             ndelta::decode_stream_mut(bytes(&mut base), io::BufReader::new(file), output(out)?)
