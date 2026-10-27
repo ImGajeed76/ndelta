@@ -608,8 +608,17 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let inner = options.fonts(false);
     let layered = font::encode(base, new, inner)?;
     let plain = encode_with(base, new, inner);
-    Some(if layered.len() < plain.len() { layered } else { plain })
+    // Below level 6 the layer must also save what its decoding costs at 1 Mbit/s: about 4 ns
+    // per font byte (median of 390 pairs at level 3), 1/`FONT_MARGIN` byte of delta per byte.
+    // Near-ties are left plain (2 bytes saved for 2.8 ms more): 45 of 390 pairs, font deltas
+    // +0.02% in all, decoding of those that use the layer 5.7% faster.
+    let margin = if options.tuned().level < 6 { new.len() / FONT_MARGIN } else { 0 };
+    Some(if layered.len() + margin < plain.len() { layered } else { plain })
 }
+
+/// See [`with_fonts`].
+#[cfg(feature = "fonts")]
+const FONT_MARGIN: usize = 2000;
 
 /// The base64 layer's delta, if `new` has enough base64 text and the layer makes the delta
 /// smaller than the one without it.
