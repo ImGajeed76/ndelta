@@ -869,6 +869,12 @@ const SKIP_MAX: usize = 15;
 /// and fonts gained little time from any cap. Odd, as [`SKIP_MAX`].
 const RANDOM_SKIP_MAX: usize = 63;
 
+/// [`RANDOM_SKIP_MAX`] applies to new data of at least this size (all of it, not the segment:
+/// level 1 parses a 2 MiB package in 128 KiB segments): in small PNGs and
+/// office files (medians 70 and 150 KiB) it cost 0.2-0.4% at levels 0/1 for 1.03-1.05x the
+/// speed, while packages under 1 MiB gained 0.11 s over 69 pairs.
+const RANDOM_SKIP_MIN: usize = 1 << 20;
+
 /// Positions outside the changed region the target index is sized for: the parser indexes
 /// those only at the edges of copies. Clearing a table sized for all of the new data took
 /// longer than the rest of a single edit's encode.
@@ -3628,7 +3634,7 @@ impl<'a> Shared<'a> {
         {
             cfg.scan = true;
         }
-        if cfg.random_skip_max != cfg.skip_max && !self.looks_textual(new) && looks_random(new) {
+        if cfg.random_skip_max != cfg.skip_max && self.new_len >= RANDOM_SKIP_MIN && !self.looks_textual(new) && looks_random(new) {
             cfg.skip_max = cfg.random_skip_max;
         }
         if cfg.structured_nice > cfg.nice
