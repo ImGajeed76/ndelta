@@ -178,9 +178,10 @@ fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
     }
 }
 
-/// Index tables up to this many slots (16 MiB) are kept for reuse, at most `SPARE_TABLES`
-/// per thread.
-const SPARE_MAX_SLOTS: usize = 4 << 20;
+/// Index tables up to this many slots (128 MiB) are kept for reuse, at most `SPARE_TABLES`
+/// per thread: up to 16 MiB, the target index of every 8 MiB stream segment (32 M slots) was
+/// allocated and zeroed afresh, a third of the time of a 20 GB streamed encode.
+const SPARE_MAX_SLOTS: usize = 32 << 20;
 const SPARE_TABLES: usize = 4;
 
 /// The greedy parser's choice among the candidates offered at one position `i`.

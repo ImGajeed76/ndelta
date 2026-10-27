@@ -10,6 +10,7 @@
 use crate::prelude::*;
 
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::{
     Error, Options, decode_segment, encode, layout_code, parallel, segmented_header,
@@ -163,6 +164,86 @@ impl<'a> Locator<'a> {
     }
 }
 
+/// A segment for a stream worker: its index among the round's, the base index, the new
+/// data, where it starts, and its cursor if the locator placed it.
+type Job<'a> = (usize, Arc<encode::Shared<'a>>, Vec<u8>, usize, Option<usize>);
+/// A worker's result: the segment's index, and its cursor and coding (none if it panicked).
+type Done = (usize, Option<(usize, (Vec<u8>, encode::Layout))>);
+
+/// Which part of the base a stream's segments are parsed against: all of a base up to
+/// `span` bytes, else a window of `span` bytes around where the [`Locator`] finds each round
+/// of new data, moved when that leaves its middle half.
+struct Placer<'a> {
+    base: &'a [u8],
+    span: usize,
+    new_len: usize,
+    cfg: encode::Config,
+    threads: usize,
+    locator: Option<Locator<'a>>,
+    /// The base window indexed now and its index.
+    indexed: Option<((usize, usize), Arc<encode::Shared<'a>>)>,
+    /// Base position minus new position, from the last windows the locator placed.
+    diagonal: i128,
+}
+
+impl<'a> Placer<'a> {
+    fn new(base: &'a [u8], span: usize, new_len: usize, cfg: encode::Config, threads: usize) -> Self {
+        let whole = base.len() <= span;
+        Self {
+            base,
+            span,
+            new_len,
+            cfg,
+            threads,
+            locator: (!whole).then(|| Locator::new(base, threads)),
+            indexed: whole.then(|| ((0, base.len()), Arc::new(encode::Shared::build(base, None, None, new_len, cfg, threads)))),
+            diagonal: 0,
+        }
+    }
+
+    /// The index for a round of `windows` (new data at `offsets`, ending at `end`) and each
+    /// window's cursor if placed here (else the index's own guess).
+    fn round(&mut self, windows: &[Vec<u8>], offsets: &[usize], end: usize) -> (Arc<encode::Shared<'a>>, Vec<Option<usize>>) {
+        let len = self.base.len();
+        let Some(locator) = &self.locator else {
+            let shared = self.indexed.as_ref().map(|i| Arc::clone(&i.1));
+            return (shared.unwrap_or_else(|| Arc::new(encode::Shared::build(self.base, None, None, self.new_len, self.cfg, self.threads))), vec![None; windows.len()]);
+        };
+        let placed: Vec<(Option<usize>, Option<usize>)> =
+            windows.iter().zip(offsets).map(|(w, &o)| locator.find(w, on_base(o, self.diagonal, len))).collect();
+        let mut found: Vec<i128> = placed
+            .iter()
+            .zip(offsets)
+            .filter_map(|(p, &o)| p.1.map(|p| i128::try_from(p).unwrap_or(0) - i128::try_from(o).unwrap_or(0)))
+            .collect();
+        if !found.is_empty() {
+            found.sort_unstable();
+            self.diagonal = found[found.len() / 2];
+        }
+        let (from, to) = (on_base(offsets[0], self.diagonal, len), on_base(end, self.diagonal, len));
+        let quarter = self.span / 4;
+        let fits = self.indexed.as_ref().is_some_and(|((lo, hi), _)| {
+            *lo <= from.saturating_sub(quarter) && to.saturating_add(quarter).min(len) <= *hi
+        });
+        if !fits {
+            let middle = from / 2 + to / 2;
+            let lo = middle.saturating_sub(self.span / 2).min(len.saturating_sub(self.span));
+            let window = (lo, (lo + self.span).min(len));
+            // The old index goes before the new one is built: two would not fit the budget.
+            drop(self.indexed.take());
+            let shared = encode::Shared::build_window(self.base, window, self.new_len, self.cfg, self.threads);
+            self.indexed = Some((window, Arc::new(shared)));
+        }
+        let cursors = placed
+            .iter()
+            .zip(offsets)
+            .map(|(&(first, voted), &o)| Some(first.or(voted).unwrap_or_else(|| on_base(o, self.diagonal, len))))
+            .collect();
+        let shared = self.indexed.as_ref().map(|i| Arc::clone(&i.1));
+        (shared.unwrap_or_else(|| Arc::new(encode::Shared::build(self.base, None, None, self.new_len, self.cfg, self.threads))), cursors)
+    }
+}
+
 /// Bytes [`read_window`] reserves at most before reading.
 const WINDOW_RESERVE: usize = 1 << 24;
 
@@ -204,87 +285,81 @@ pub fn encode_stream(
     let threads = options.thread_count();
     let cfg = options.tuned().config();
     let span = BASE_WINDOW.max(ROUNDS_PER_WINDOW * threads.max(1) * segment);
-    let whole = base.len() <= span;
-    let locator = (!whole).then(|| Locator::new(base, threads));
-    // The base window indexed now, and where in the base the new data runs (base position
-    // minus new position), from the last windows the locator placed.
-    let mut indexed: Option<((usize, usize), encode::Shared<'_>)> =
-        whole.then(|| ((0, base.len()), encode::Shared::build(base, None, None, total, cfg, threads)));
-    let mut diagonal: i128 = 0;
+    let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = vec![crate::VERSION_BYTE];
     segmented_header(&mut head, base.len() as u64, new_len);
     write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
     out.write_all(&head)?;
     let mut written = head.len() as u64;
-    let mut start = 0;
-    while start < total {
-        let mut windows = Vec::with_capacity(threads);
-        let mut offsets = Vec::with_capacity(threads);
-        while windows.len() < threads && start < total {
-            let window = read_window(&mut new, segment.min(total - start))?;
-            if window.len() != segment.min(total - start) {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            offsets.push(start);
-            start += window.len();
-            windows.push(window);
-        }
-        let placed: Vec<(Option<usize>, Option<usize>)> = match &locator {
-            Some(locator) => windows
-                .iter()
-                .zip(&offsets)
-                .map(|(w, &o)| locator.find(w, on_base(o, diagonal, base.len())))
-                .collect(),
-            None => vec![(None, None); windows.len()],
-        };
-        if let Some(locator) = &locator {
-            let mut found: Vec<i128> = placed
-                .iter()
-                .zip(&offsets)
-                .filter_map(|(p, &o)| p.1.map(|p| i128::try_from(p).unwrap_or(0) - i128::try_from(o).unwrap_or(0)))
-                .collect();
-            if !found.is_empty() {
-                found.sort_unstable();
-                diagonal = found[found.len() / 2];
-            }
-            let (from, to) = (on_base(offsets[0], diagonal, base.len()), on_base(start, diagonal, base.len()));
-            let quarter = span / 4;
-            let fits = indexed.as_ref().is_some_and(|((lo, hi), _)| {
-                *lo <= from.saturating_sub(quarter) && to.saturating_add(quarter).min(base.len()) <= *hi
+    // Workers live for the whole stream: each keeps its spare index tables (a segment's
+    // target index is up to 128 MiB; allocated afresh for each segment, zeroing them was a
+    // third of a 20 GB encode).
+    let (jobs, job_queue) = mpsc::channel::<Job<'_>>();
+    let job_queue = Mutex::new(job_queue);
+    let (done, results) = mpsc::channel::<Done>();
+    std::thread::scope(|scope| -> io::Result<u64> {
+        // Owned here, so that leaving (also early, on an error) lets the workers finish.
+        let (jobs, results) = (jobs, results);
+        for _ in 0..threads.max(1) {
+            let (job_queue, done) = (&job_queue, done.clone());
+            scope.spawn(move || {
+                loop {
+                    let job = match job_queue.lock() {
+                        Ok(queue) => queue.recv(),
+                        Err(_) => break,
+                    };
+                    let Ok((k, shared, window, offset, cursor)) = job else { break };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let cursor = cursor.unwrap_or_else(|| shared.cursor_for(&window, offset));
+                        (cursor, shared.encode_segment(&window, offset, cursor))
+                    }));
+                    drop(shared);
+                    if done.send((k, result.ok())).is_err() {
+                        break;
+                    }
+                }
             });
-            if !fits {
-                let middle = from / 2 + to / 2;
-                let lo = middle.saturating_sub(span / 2).min(base.len().saturating_sub(span));
-                let window = (lo, (lo + span).min(base.len()));
-                // The old index goes before the new one is built: two would not fit the budget.
-                drop(indexed.take());
-                indexed = Some((window, encode::Shared::build_window(locator.base, window, total, cfg, threads)));
+        }
+        drop(done);
+        let mut start = 0;
+        while start < total {
+            let mut windows = Vec::with_capacity(threads);
+            let mut offsets = Vec::with_capacity(threads);
+            while windows.len() < threads && start < total {
+                let window = read_window(&mut new, segment.min(total - start))?;
+                if window.len() != segment.min(total - start) {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                offsets.push(start);
+                start += window.len();
+                windows.push(window);
+            }
+            let (shared, cursors) = placer.round(&windows, &offsets, start);
+            let count = windows.len();
+            for (k, (window, offset)) in windows.into_iter().zip(offsets).enumerate() {
+                jobs.send((k, Arc::clone(&shared), window, offset, cursors[k]))
+                    .map_err(|_| io::Error::other("stream worker stopped"))?;
+            }
+            drop(shared);
+            let mut parts: Vec<Done> = Vec::with_capacity(count);
+            for _ in 0..count {
+                parts.push(results.recv().map_err(|_| io::Error::other("stream worker stopped"))?);
+            }
+            parts.sort_unstable_by_key(|p| p.0);
+            for (_, part) in parts {
+                let (cursor, (body, layout)) = part.ok_or_else(|| io::Error::other("stream worker failed"))?;
+                let mut frame = Vec::with_capacity(20);
+                write_varint(&mut frame, cursor as u64);
+                write_varint(&mut frame, ((body.len() as u64) << 2) | layout_code(layout));
+                out.write_all(&frame)?;
+                out.write_all(&body)?;
+                written += (frame.len() + body.len()) as u64;
             }
         }
-        let Some((_, shared)) = &indexed else {
-            return Err(io::ErrorKind::Other.into());
-        };
-        let parts = parallel(windows.len(), threads, |k| {
-            let cursor = match (&locator, placed[k]) {
-                (None, _) => shared.cursor_for(&windows[k], offsets[k]),
-                (Some(_), (Some(p), _) | (None, Some(p))) => p,
-                (Some(_), (None, None)) => on_base(offsets[k], diagonal, base.len()),
-            };
-            (
-                cursor,
-                shared.encode_segment(&windows[k], offsets[k], cursor),
-            )
-        });
-        for (cursor, (body, layout)) in parts {
-            let mut frame = Vec::with_capacity(20);
-            write_varint(&mut frame, cursor as u64);
-            write_varint(&mut frame, ((body.len() as u64) << 2) | layout_code(layout));
-            out.write_all(&frame)?;
-            out.write_all(&body)?;
-            written += (frame.len() + body.len()) as u64;
-        }
-    }
-    Ok(written)
+        drop(jobs);
+        Ok(written)
+    })
+
 }
 
 fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
@@ -448,13 +523,13 @@ fn decode_in_order(
     // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
     let ahead = 2 * threads;
     let buffers = crate::Buffers::default();
-    let (jobs, queue) = std::sync::mpsc::channel::<(usize, Segment)>();
-    let queue = std::sync::Mutex::new(queue);
+    let (jobs, queue) = mpsc::channel::<(usize, Segment)>();
+    let queue = Mutex::new(queue);
     std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
         let jobs = jobs;
         let buffers = &buffers;
-        let (results, decoded) = std::sync::mpsc::channel();
+        let (results, decoded) = mpsc::channel();
         // Workers start with the jobs, one per job up to `threads`: a delta of a few segments
         // spawned all of them (a 2.5 MB font in 3 segments: 16 threads, a third of its time).
         let mut workers = 0;
