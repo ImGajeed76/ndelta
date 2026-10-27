@@ -53,6 +53,13 @@ mod sys {
     pub(crate) const PROT_READ: c_int = 1;
     pub(crate) const PROT_WRITE: c_int = 2;
     pub(crate) const MAP_PRIVATE: c_int = 2;
+    /// Linux charges a private writable mapping its whole length against the memory it will
+    /// commit unless told not to: a 20 GB base was refused on an 11 GB machine (ENOMEM). Only
+    /// pages a filter rewrites need memory. Elsewhere 0 (macOS ignores the flag).
+    #[cfg(target_os = "linux")]
+    pub(crate) const MAP_NORESERVE: c_int = 0x4000;
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) const MAP_NORESERVE: c_int = 0;
     /// `MAP_FAILED`.
     pub(crate) const FAILED: *mut c_void = usize::MAX as *mut c_void;
 
@@ -112,7 +119,7 @@ impl Mapped {
                 std::ptr::null_mut(),
                 len,
                 sys::PROT_READ | sys::PROT_WRITE,
-                sys::MAP_PRIVATE,
+                sys::MAP_PRIVATE | sys::MAP_NORESERVE,
                 file.as_raw_fd(),
                 0,
             )

@@ -137,8 +137,22 @@ const PARALLEL_INDEX_MIN: usize = 1 << 25;
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
 
-/// Positions are stored as `u32`; data beyond this is reached only through reps and target copies.
+/// Positions are stored as `u32`, up to this many; longer data is indexed at multiples of a
+/// power of two ([`index_shift`]).
 const MAX_INDEXED: usize = u32::MAX as usize - 1;
+
+/// The power of two that positions of data `len` bytes long are divided by in an index: 0 up
+/// to `MAX_INDEXED` bytes. Before, an index reached only the first 4 GiB: zips of 20 GB that
+/// differ in one file came to a 1.99 GB delta (xdelta3: 8.5 MB), the rest found only by reps.
+/// Such data is indexed every few hundred bytes anyway, so rounding the positions down costs
+/// nothing.
+const fn index_shift(len: usize) -> u32 {
+    let mut shift = 0;
+    while len >> shift >= MAX_INDEXED {
+        shift += 1;
+    }
+    shift
+}
 
 /// Dropped index tables, reused so that a new one is cleared in memory already mapped
 /// instead of faulting in fresh zeroed pages; each with a bound on the slot values it holds.
@@ -262,12 +276,14 @@ fn word_match(src: &[u8], p: usize, new: &[u8], i: usize, here: u64, limit: usiz
 ///
 /// A slot holds a position plus `floor + 1`; values up to `floor` are empty. A reused table
 /// starts with its floor above every value it held, so it needs no clearing: for a small edit
-/// in a large file, clearing took longer than the rest of the encode.
+/// in a large file, clearing took longer than the rest of the encode. Data longer than
+/// `MAX_INDEXED` holds positions divided by `1 << shift`, inserted at multiples of it.
 struct Index<const LEN: usize> {
     slots: Vec<u32>,
     bits: u32,
     ways: usize,
     floor: u32,
+    shift: u32,
     /// Bound on the values this table may hold: `floor` plus the data length plus one.
     top: u32,
 }
@@ -303,7 +319,8 @@ impl<const LEN: usize> Index<LEN> {
             let pick = fits.or_else(|| (0..spare.len()).max_by_key(|&k| spare[k].0.capacity()));
             pick.map(|k| spare.swap_remove(k)).unwrap_or_default()
         });
-        let indexed = len.min(MAX_INDEXED);
+        let shift = index_shift(len);
+        let indexed = (len >> shift).min(MAX_INDEXED);
         // In 64 bits: on 32-bit targets the sum may not fit `usize` either.
         let floor = match u32::try_from(u64::from(used) + indexed as u64 + 1) {
             Ok(_) if slots.capacity() >= size => {
@@ -324,25 +341,27 @@ impl<const LEN: usize> Index<LEN> {
             bits,
             ways,
             floor,
+            shift,
             top,
         }
     }
 
-    /// The slot value of `pos`.
+    /// The slot value of `pos` (a multiple of `1 << shift`).
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn value(floor: u32, pos: usize) -> u32 {
-        pos as u32 + floor + 1
+    fn value(floor: u32, shift: u32, pos: usize) -> u32 {
+        (pos >> shift) as u32 + floor + 1
     }
 
     #[inline]
     fn insert(&mut self, data: &[u8], pos: usize) {
-        if pos + LEN <= data.len() && pos < MAX_INDEXED {
+        let pos = pos >> self.shift << self.shift;
+        if pos + LEN <= data.len() && pos >> self.shift < MAX_INDEXED {
             let h = slot_hash::<LEN>(data, pos, self.bits);
             let at = h * self.ways;
             push_front(
                 &mut self.slots[at..at + self.ways],
-                Self::value(self.floor, pos),
+                Self::value(self.floor, self.shift, pos),
             );
         }
     }
@@ -356,17 +375,18 @@ impl<const LEN: usize> Index<LEN> {
         let mut n = 0;
         let stop = end
             .min((data.len() + 1).saturating_sub(LEN))
-            .min(MAX_INDEXED);
+            .min(MAX_INDEXED.saturating_mul(1 << self.shift));
         let mut pos = start.next_multiple_of(dense);
         // `pos % far`, kept up to date without dividing.
         let mut rem = pos % far;
         while pos < stop && n < NEAR_BATCH {
             if rem != 0 {
-                let h = slot_hash::<LEN>(data, pos, self.bits);
+                let at = pos >> self.shift << self.shift;
+                let h = slot_hash::<LEN>(data, at, self.bits);
                 prefetch(&self.slots, h * self.ways);
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    batch[n] = (h as u32, Self::value(self.floor, pos));
+                    batch[n] = (h as u32, Self::value(self.floor, self.shift, at));
                 }
                 n += 1;
             }
@@ -393,12 +413,13 @@ impl<const LEN: usize> Index<LEN> {
             1
         };
         let parts = threads.next_power_of_two().min(1 << self.bits);
-        let (ways, bits, floor) = (self.ways, self.bits, self.floor);
+        let (ways, bits, floor, shift) = (self.ways, self.bits, self.floor, self.shift);
         let hashed = move |pos: usize| {
-            (pos + LEN <= data.len() && pos < MAX_INDEXED)
-                .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos)))
+            let pos = pos >> shift << shift;
+            (pos + LEN <= data.len() && pos >> shift < MAX_INDEXED)
+                .then(|| (slot_hash::<LEN>(data, pos, bits), Self::value(floor, shift, pos)))
         };
-        if parts <= 1 {
+        if parts <= 1 && shift == 0 {
             // Positions whose hashed bytes lie inside the data first, read without the
             // checks for the end; then the rest.
             let inside = data.len().saturating_sub(LEN.max(8)).min(MAX_INDEXED - 1);
@@ -410,7 +431,7 @@ impl<const LEN: usize> Index<LEN> {
                 };
                 let body_run = (0..body).map(|k| {
                     let pos = start + k * step;
-                    (slot_hash::<LEN>(data, pos, bits), Self::value(floor, pos))
+                    (slot_hash::<LEN>(data, pos, bits), Self::value(floor, 0, pos))
                 });
                 fill_slots(&mut self.slots, ways, body_run);
                 let run = (body..count).map(|k| start + k * step);
@@ -474,10 +495,10 @@ impl<const LEN: usize> Index<LEN> {
 
     #[inline]
     fn bucket_at(&self, h: usize) -> impl Iterator<Item = usize> + '_ {
-        let floor = self.floor as usize + 1;
+        let (floor, shift) = (self.floor as usize + 1, self.shift);
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
-            .map_while(move |&slot| (slot as usize).checked_sub(floor))
+            .map_while(move |&slot| (slot as usize).checked_sub(floor).map(|p| p << shift))
     }
 }
 
