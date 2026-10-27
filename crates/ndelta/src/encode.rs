@@ -641,6 +641,10 @@ pub(crate) struct Config {
     /// −1.16%, source −1.08%, for 2–5% more encode instructions).
     all_lengths: usize,
     skip_after: usize,
+    /// The largest search step ([`skip_step`]): [`SKIP_MAX`], or `random_skip_max` in data
+    /// that looks random ([`Shared::config_for`]).
+    skip_max: usize,
+    random_skip_max: usize,
     greedy: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
@@ -774,14 +778,22 @@ const SKIP_SHIFT: u32 = 5;
 /// matches between its frames (Arch packages at level 2: sdl2 1,015,404 → 1,008,465 bytes,
 /// hdiffz 1,008,701; packages2 L1/L2 −2.6%/−0.16%, executables L1 −0.6…−0.9%, L2 −0.12…−0.15%,
 /// fonts L1 −2.0%, text identical).
-fn skip_step(beyond: usize) -> usize {
-    (1 + (beyond >> SKIP_SHIFT)).min(SKIP_MAX)
+fn skip_step(beyond: usize, max: usize) -> usize {
+    (1 + (beyond >> SKIP_SHIFT)).min(max)
 }
 
 /// See [`skip_step`]. Odd, so that the searched positions move through every alignment: 16
 /// sampled one phase of aligned machine code and missed a moved copy for 40 KB (the arm64
 /// insertion test at level 1: 40,819 bytes, 7,636 with 15).
 const SKIP_MAX: usize = 15;
+
+/// Levels 0 and 1 cross random-looking data (compressed packages) in steps of up to this:
+/// the lookups every 15 bytes, each a cache miss in a large index, were most of their encode
+/// time (thunderbird's 86 MB package at level 0: 1.13 s CPU, 0.21 s with unbounded steps).
+/// Sweep over 237 package pairs: 31, 63, 255 made the deltas 0.10/0.23/0.62% larger for
+/// 0.56/0.37/0.24x the CPU at level 0 (level 1 0.08/0.19/0.49%, 0.70/0.50/0.38x); executables
+/// and fonts gained little time from any cap. Odd, as [`SKIP_MAX`].
+const RANDOM_SKIP_MAX: usize = 63;
 
 /// Positions outside the changed region the target index is sized for: the parser indexes
 /// those only at the edges of copies. Clearing a table sized for all of the new data took
@@ -1055,6 +1067,8 @@ impl Config {
                 nice: 64,
                 all_lengths: 2,
                 skip_after: 32,
+                skip_max: SKIP_MAX,
+                random_skip_max: RANDOM_SKIP_MAX,
                 greedy: true,
                 fast: true,
                 fast_slack: 25,
@@ -1131,6 +1145,8 @@ impl Config {
                 nice: 128,
                 all_lengths: 128,
                 skip_after: 256,
+                skip_max: SKIP_MAX,
+                random_skip_max: SKIP_MAX,
                 greedy: false,
                 fast: false,
                 fast_slack: 0,
@@ -1913,7 +1929,7 @@ impl Parser<'_> {
                     return self.take_approximate(start, j, len);
                 }
                 let search = self.misses < self.cfg.skip_after
-                    || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after));
+                    || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after, self.cfg.skip_max));
                 if self.candidates(&self.states[j], i, start, search, &mut cands, &mut runs) {
                     self.misses = 0;
                 } else {
@@ -2578,7 +2594,7 @@ impl Parser<'_> {
                 break;
             }
             let search = self.misses < self.cfg.skip_after
-                || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after));
+                || i.is_multiple_of(skip_step(self.misses - self.cfg.skip_after, self.cfg.skip_max));
             let aligned = anchor.map(|(b, o)| b + (i - o));
             if search && let Some(near) = self.near.as_mut() {
                 near.touch(self.base, self.st.diagonal_start() + (i - pending));
@@ -2856,7 +2872,7 @@ impl Parser<'_> {
             self.target_index.insert(new, i);
             let Some(found) = found else {
                 let run = i - pending;
-                i += skip_step(run.saturating_sub(self.cfg.skip_after));
+                i += skip_step(run.saturating_sub(self.cfg.skip_after), self.cfg.skip_max);
                 continue;
             };
             if found.3 < self.cfg.nice {
@@ -3435,6 +3451,9 @@ impl<'a> Shared<'a> {
             && looks_random(new)
         {
             cfg.scan = true;
+        }
+        if cfg.random_skip_max != cfg.skip_max && !self.looks_textual(new) && looks_random(new) {
+            cfg.skip_max = cfg.random_skip_max;
         }
         if cfg.structured_nice > cfg.nice
             && self.looks_textual(new)
