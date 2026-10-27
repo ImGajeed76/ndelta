@@ -76,6 +76,8 @@ mod stream;
 mod math;
 mod sync;
 mod tune;
+#[cfg(all(feature = "std", feature = "containers"))]
+mod zip;
 
 /// What `std`'s prelude has and `core`'s lacks.
 #[allow(unused_imports)]
@@ -287,6 +289,9 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
 pub struct Options {
     level: u8,
     threads: usize,
+    /// Whether the container layer may expand streams of up to 4 GiB plain text (else 256 MiB,
+    /// 1 GiB over all): for a stream's changed archive entries.
+    pub(crate) big_streams: bool,
     containers: bool,
     /// Text literals with seeded order-2 contexts: level 6, also in the lower levels' parses
     /// it tries.
@@ -337,6 +342,7 @@ impl Options {
             level,
             single,
             threads: 0,
+            big_streams: false,
             containers: true,
             order2: level > 5,
             base64: true,
@@ -1215,6 +1221,7 @@ fn decode_segment(
         LAYOUT_INLINE => codec::decode(base, body, len, cursor),
         LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
         LAYOUT_FAST => fast::decode_into(base, body, len, cursor, buffer),
+        LAYOUT_SEGMENTED => archive_entry(base, body, len, cursor),
         _ => Err(Error::Corrupt),
     }?;
     // Both decoders (in memory and streaming) rely on this.
@@ -1222,6 +1229,29 @@ fn decode_segment(
         return Err(Error::Corrupt);
     }
     Ok(part)
+}
+
+/// A group of segments holding a changed archive entry (inner layout `LAYOUT_SEGMENTED`): the
+/// base slice's length, then a delta of the group's bytes against `base[cursor..]` of that
+/// length, a container-layer delta wherever the entry was expanded.
+fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+    let (slice, used) = read_varint(body)?;
+    let end = usize::try_from(slice)
+        .ok()
+        .and_then(|s| cursor.checked_add(s))
+        .filter(|&e| e <= base.len())
+        .ok_or(Error::Corrupt)?;
+    decode_with_limit(&base[cursor..end], &body[used..], len)
+}
+
+/// Whether a group of `units` segments with inner layout `layout` is valid: a group of one of
+/// the coding layouts covers at least two segments; an archive entry at least one.
+pub(crate) fn group_valid(units: usize, layout: u64) -> bool {
+    match layout {
+        LAYOUT_INLINE | LAYOUT_SEPARATED | LAYOUT_FAST => units >= 2,
+        LAYOUT_SEGMENTED => units >= 1,
+        _ => false,
+    }
 }
 
 /// Decoded segments' memory, for the next segments to decode into (see
@@ -1266,10 +1296,10 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         let (units, layout) = if word & 3 == LAYOUT_SEGMENTED {
             let units = usize::try_from(next(&mut pos)?)
                 .ok()
-                .filter(|&u| u >= 2 && u <= count - covered)
+                .filter(|&u| u <= count - covered)
                 .ok_or(Error::Corrupt)?;
             let layout = next(&mut pos)?;
-            if layout > LAYOUT_FAST || layout == LAYOUT_SEGMENTED {
+            if !group_valid(units, layout) {
                 return Err(Error::Corrupt);
             }
             (units, layout)

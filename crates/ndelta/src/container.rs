@@ -65,6 +65,9 @@ struct Scan {
     follow: bool,
     /// Whether zstd frames are expanded ([`Kind::Zstd`]).
     zstd: bool,
+    /// Whether streams of up to `MAX_STREAM_PLAIN_BIG` plain bytes are expanded (a stream's
+    /// changed archive entry, where one stream may be a 1.7 GB tar).
+    big: bool,
 }
 
 impl Scan {
@@ -75,6 +78,7 @@ impl Scan {
     const CORRECT: u64 = 16;
     const FOLLOW: u64 = 32;
     const ZSTD: u64 = 64;
+    const BIG: u64 = 128;
 
     fn flags(self) -> u64 {
         (u64::from(self.xz) * Self::XZ)
@@ -84,10 +88,11 @@ impl Scan {
             | (u64::from(self.correct) * Self::CORRECT)
             | (u64::from(self.follow) * Self::FOLLOW)
             | (u64::from(self.zstd) * Self::ZSTD)
+            | (u64::from(self.big) * Self::BIG)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD | Self::BIG) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -98,6 +103,7 @@ impl Scan {
             correct: flags & Self::CORRECT != 0,
             follow: flags & Self::FOLLOW != 0,
             zstd: flags & Self::ZSTD != 0,
+            big: flags & Self::BIG != 0,
         })
     }
 }
@@ -251,6 +257,9 @@ const MIN_STREAM: usize = 32;
 /// so that a hostile base cannot make the decoder inflate without end.
 const MAX_STREAM_PLAIN: usize = 256 << 20;
 const MAX_PLAIN: usize = 1 << 30;
+/// With [`Scan::big`], per stream and over all (bounded by memory: the decoder holds the base's
+/// and the new data's plain texts).
+const MAX_STREAM_PLAIN_BIG: usize = if usize::BITS > 32 { 4 << 30 } else { MAX_STREAM_PLAIN };
 /// The same over all streams in version 2, which also expands xz streams (on 32-bit targets
 /// as much as one allocation can hold: `4 << 30` wrapped to 0 there).
 const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as usize };
@@ -399,6 +408,17 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
     Some((s.consumed, s.plain))
 }
 
+/// Plain text a scan expands per stream and over all streams.
+const fn limits(scan: Scan) -> (usize, usize) {
+    if scan.big {
+        (MAX_STREAM_PLAIN_BIG, MAX_STREAM_PLAIN_BIG)
+    } else if scan.xz || scan.zstd {
+        (MAX_STREAM_PLAIN, MAX_PLAIN_XZ)
+    } else {
+        (MAX_STREAM_PLAIN, MAX_PLAIN)
+    }
+}
+
 /// The compressed streams of `data`, found by the same scan on both sides: deflate streams of
 /// gzip members and zip entries, and as `scan` says xz streams, the zlib streams of PDFs and
 /// those of PNG images.
@@ -406,7 +426,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
     let xz = scan.xz;
     let mut found = Vec::new();
     let mut total = 0;
-    let max_plain = if xz || scan.zstd { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    let (stream_max, max_plain) = limits(scan);
     let mut signatures = Signatures::new(data, scan);
     let mut i = 0;
     while i < data.len() && total < max_plain {
@@ -454,7 +474,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
                 && zlib.len() >= 6 + MIN_STREAM
                 && zlib_header(zlib[0], zlib[1])
                 && let Some((len, plain)) =
-                    inflate(&zlib[2..], MAX_STREAM_PLAIN.min(max_plain - total))
+                    inflate(&zlib[2..], stream_max.min(max_plain - total))
                 && len + 6 == zlib.len()
             {
                 total += plain.len();
@@ -480,7 +500,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
         };
         if let Some(start) = start
             && let Some((len, plain)) =
-                inflate(&data[start..], MAX_STREAM_PLAIN.min(max_plain - total))
+                inflate(&data[start..], stream_max.min(max_plain - total))
             && len >= MIN_STREAM
         {
             total += plain.len();
@@ -858,9 +878,10 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
         correct: false,
         follow: false,
         zstd: wanted.zstd && all().any(|s| s.kind == Kind::Zstd),
+        big: wanted.big,
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
-    if (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
+    if !wanted.big && (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
         // Without xz streams or zstd frames the scan stops at less plain text.
         return (streams(new, used), streams(base, used), used);
     }
@@ -939,7 +960,8 @@ pub(crate) fn encode(
     let xz = cfg!(feature = "xz") && options.xz && slow;
     // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd });
+    let big = options.big_streams;
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big });
     if found.is_empty() {
         return None;
     }
@@ -1308,6 +1330,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
             correct: false,
             follow: false,
             zstd: false,
+            big: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),

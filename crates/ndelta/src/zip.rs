@@ -1,0 +1,183 @@
+//! Zip structure for streams: local headers read as new data arrives, and the base's central
+//! directory, so that a changed entry can be expanded against its counterpart in the base.
+
+use crate::prelude::*;
+
+/// A zip entry: where its local header and its data start, and what the headers say of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) name: Vec<u8>,
+    pub(crate) header: u64,
+    pub(crate) method: u16,
+    pub(crate) crc: u32,
+    pub(crate) compressed: u64,
+    pub(crate) size: u64,
+}
+
+const LOCAL: &[u8; 4] = b"PK\x03\x04";
+const CENTRAL: &[u8; 4] = b"PK\x01\x02";
+const END: &[u8; 4] = b"PK\x05\x06";
+const END64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
+const END64: &[u8; 4] = b"PK\x06\x06";
+
+/// Bytes a local header takes before its name.
+pub(crate) const LOCAL_FIXED: usize = 30;
+
+fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn u64_at(data: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// The ZIP64 extra field's values for the fields that were `0xffff_ffff`, in their order.
+fn zip64(extra: &[u8], wanted: usize) -> Option<Vec<u64>> {
+    let mut at = 0;
+    while at + 4 <= extra.len() {
+        let (id, len) = (u16_at(extra, at)?, usize::from(u16_at(extra, at + 2)?));
+        if id == 1 {
+            let field = extra.get(at + 4..at + 4 + len)?;
+            return (0..wanted).map(|k| u64_at(field, 8 * k)).collect();
+        }
+        at += 4 + len;
+    }
+    None
+}
+
+/// The length of the local header at the start of `data` (its fixed part, name and extra), if
+/// `data` holds that much.
+pub(crate) fn local_header_len(data: &[u8]) -> Option<usize> {
+    if data.get(..4)? != LOCAL {
+        return None;
+    }
+    Some(LOCAL_FIXED + usize::from(u16_at(data, 26)?) + usize::from(u16_at(data, 28)?))
+}
+
+/// The entry whose local header starts `data` (found at `header`), if its sizes are in the
+/// header (not only in a data descriptor after the data).
+pub(crate) fn local_entry(data: &[u8], header: u64) -> Option<Entry> {
+    let len = local_header_len(data)?;
+    let fixed = data.get(..len)?;
+    let flags = u16_at(fixed, 6)?;
+    let (mut compressed, mut size) = (u64::from(u32_at(fixed, 18)?), u64::from(u32_at(fixed, 22)?));
+    let name_len = usize::from(u16_at(fixed, 26)?);
+    let name = fixed.get(LOCAL_FIXED..LOCAL_FIXED + name_len)?.to_vec();
+    let extra = fixed.get(LOCAL_FIXED + name_len..)?;
+    if size == u64::from(u32::MAX) || compressed == u64::from(u32::MAX) {
+        let values = zip64(extra, 2)?;
+        (size, compressed) = (values[0], values[1]);
+    }
+    if flags & 8 != 0 && compressed == 0 {
+        return None;
+    }
+    Some(Entry { name, header, method: u16_at(fixed, 8)?, crc: u32_at(fixed, 14)?, compressed, size })
+}
+
+/// The entries of the central directory at the end of `data`, if it has one.
+pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
+    let tail = data.len().saturating_sub(65_536 + 22);
+    let end = (tail..data.len().saturating_sub(21)).rev().find(|&i| &data[i..i + 4] == END)?;
+    let (mut count, mut offset) = (u64::from(u16_at(data, end + 10)?), u64::from(u32_at(data, end + 16)?));
+    if offset == u64::from(u32::MAX) || count == 0xffff {
+        let locator = end.checked_sub(20)?;
+        if data.get(locator..locator + 4)? != END64_LOCATOR {
+            return None;
+        }
+        let at = usize::try_from(u64_at(data, locator + 8)?).ok()?;
+        if data.get(at..at + 4)? != END64 {
+            return None;
+        }
+        (count, offset) = (u64_at(data, at + 32)?, u64_at(data, at + 48)?);
+    }
+    let mut at = usize::try_from(offset).ok()?;
+    let mut entries = Vec::with_capacity(usize::try_from(count).ok()?.min(1 << 20));
+    for _ in 0..count {
+        if data.get(at..at + 4)? != CENTRAL {
+            return None;
+        }
+        let (name_len, extra_len, comment_len) =
+            (usize::from(u16_at(data, at + 28)?), usize::from(u16_at(data, at + 30)?), usize::from(u16_at(data, at + 32)?));
+        let name = data.get(at + 46..at + 46 + name_len)?.to_vec();
+        let extra = data.get(at + 46 + name_len..at + 46 + name_len + extra_len)?;
+        let (mut size, mut compressed, mut header) =
+            (u64::from(u32_at(data, at + 24)?), u64::from(u32_at(data, at + 20)?), u64::from(u32_at(data, at + 42)?));
+        // ZIP64 holds, in order, those of these that did not fit.
+        let big = [size, compressed, header].iter().filter(|&&v| v == u64::from(u32::MAX)).count();
+        if big > 0 {
+            let mut values = zip64(extra, big)?.into_iter();
+            for v in [&mut size, &mut compressed, &mut header] {
+                if *v == u64::from(u32::MAX) {
+                    *v = values.next()?;
+                }
+            }
+        }
+        entries.push(Entry { name, header, method: u16_at(data, at + 10)?, crc: u32_at(data, at + 16)?, compressed, size });
+        at += 46 + name_len + extra_len + comment_len;
+    }
+    Some(entries)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A zip of stored `files` (name, data): its bytes and where each local header starts.
+    #[allow(clippy::cast_possible_truncation)] // test files are small
+    fn zip(files: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<u64>) {
+        let (mut out, mut central, mut at) = (Vec::new(), Vec::new(), Vec::new());
+        for &(name, data) in files {
+            at.push(out.len() as u64);
+            let crc = 0x1234_5678u32 ^ data.len() as u32;
+            let fixed = |sig: &[u8]| {
+                let mut h = sig.to_vec();
+                h.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                h.extend_from_slice(&crc.to_le_bytes());
+                h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                h
+            };
+            let mut local = fixed(LOCAL);
+            local.extend_from_slice(&[0, 0]);
+            local.extend_from_slice(name);
+            let mut c = CENTRAL.to_vec();
+            c.extend_from_slice(&[20, 0]);
+            c.extend_from_slice(&fixed(LOCAL)[4..]);
+            c.extend_from_slice(&[0; 12]);
+            c.extend_from_slice(&(*at.last().unwrap() as u32).to_le_bytes());
+            c.extend_from_slice(name);
+            out.extend_from_slice(&local);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&c);
+        }
+        let offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(END);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        (out, at)
+    }
+
+    #[test]
+    fn local_headers_and_central_directory_agree() {
+        let (data, at) = zip(&[(b"a.txt", b"hello"), (b"dir/b.bin", &[7; 300])]);
+        let central = central_directory(&data).unwrap();
+        assert_eq!(central.len(), 2);
+        for (entry, &header) in central.iter().zip(&at) {
+            let local = local_entry(&data[usize::try_from(header).unwrap()..], header).unwrap();
+            assert_eq!(&local, entry);
+        }
+        assert_eq!(central[1].name, b"dir/b.bin");
+        assert_eq!(central[1].compressed, 300);
+    }
+}

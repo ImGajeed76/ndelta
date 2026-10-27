@@ -10,6 +10,7 @@
 use crate::prelude::*;
 
 use std::io::{self, Read, Write};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::{
@@ -168,6 +169,256 @@ impl<'a> Locator<'a> {
         }
         (first, pick.map(|(_, start)| start))
     }
+}
+
+
+/// The new data as read so far: where reading has got to, and the segments read but not yet
+/// coded (where each starts, its bytes).
+struct Reader<'r, R: Read> {
+    new: &'r mut R,
+    start: usize,
+    total: usize,
+    segment: usize,
+    pending: VecDeque<(usize, Vec<u8>)>,
+}
+
+impl<R: Read> Reader<'_, R> {
+    /// Reads segments until new position `at` has been read or the stream has ended.
+    fn fill_past(&mut self, at: usize) -> io::Result<()> {
+        while self.start <= at && self.start < self.total {
+            let count = self.pending.len() + 1;
+            self.fill(count)?;
+        }
+        Ok(())
+    }
+
+    /// Reads segments until `count` are pending or the stream has ended.
+    fn fill(&mut self, count: usize) -> io::Result<()> {
+        while self.pending.len() < count && self.start < self.total {
+            let want = self.segment.min(self.total - self.start);
+            let window = read_window(self.new, want)?;
+            if window.len() != want {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.pending.push_back((self.start, window));
+            self.start += want;
+        }
+        Ok(())
+    }
+
+    /// The pending segments up to the one that covers new position `end - 1`, joined (reading
+    /// as many as that takes).
+    fn take_until(&mut self, end: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            if self.pending.is_empty() {
+                self.fill(1)?;
+            }
+            let Some((at, window)) = self.pending.pop_front() else { break };
+            out.extend_from_slice(&window);
+            if at + window.len() >= end {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A changed entry of a zip stream: the new positions its segments run over (`start` is the
+/// first segment's, `end` the entry's end), where its local header is, and its counterpart's
+/// local header and length in the base (header and data).
+#[derive(Clone)]
+struct Group {
+    start: usize,
+    end: usize,
+    header: usize,
+    base_header: usize,
+    base_len: usize,
+}
+
+/// Walks the local headers of a zip stream as its segments arrive, and plans a [`Group`] for
+/// each deflated entry that differs from the one of its name in the base's central directory.
+/// Gives up at anything else than a local header where one should be (the central directory,
+/// or not a zip at all).
+struct Walker<'a> {
+    base: &'a [u8],
+    by_name: HashMap<Vec<u8>, crate::zip::Entry>,
+    /// The base's entries in directory order, for entries renamed (a version in the name).
+    in_order: Vec<crate::zip::Entry>,
+    /// Local headers walked so far.
+    index: usize,
+    /// Where the next local header should start; `None` once walking stopped.
+    next: Option<usize>,
+    /// A local header the segments read so far end in the middle of.
+    waiting: Option<usize>,
+    segment: usize,
+    groups: VecDeque<Group>,
+}
+
+/// Archive entries are expanded only from this compressed size: below it, plain segments
+/// lose little (in tests 4 KiB).
+const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
+
+/// Plain text an expanded archive entry may have: the group is coded in memory at about 8
+/// bytes per byte of plain text (both plain texts as the archive layer holds them, the deflate
+/// tokens its recipe search reads, per-thread target indexes): a 256 MiB entry of a kernel tar
+/// peaked at 2.0 GB, and a 1.7 GB one ran out of a 7 GB cap. Larger entries stay compressed
+/// until entries are expanded segment by segment.
+const ARCHIVE_MAX_PLAIN: u64 = 512 << 20;
+
+impl<'a> Walker<'a> {
+    fn new(base: &'a [u8], options: Options) -> Self {
+        let on = options.containers && options.tuned().level >= 2 && cfg!(feature = "containers");
+        let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
+        let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
+        Self {
+            base,
+            in_order,
+            index: 0,
+            next: (!by_name.is_empty()).then_some(0),
+            waiting: None,
+            by_name,
+            segment: 1 << STREAM_SEGMENT_LOG,
+            groups: VecDeque::new(),
+        }
+    }
+
+    fn walk(&mut self, pending: &VecDeque<(usize, Vec<u8>)>) {
+        let (Some(&(first, _)), Some((last, window))) = (pending.front(), pending.back()) else { return };
+        let end = last + window.len();
+        self.waiting = None;
+        while let Some(at) = self.next {
+            if at < first {
+                // Coded already (it was in a group's segments): nothing to plan.
+                self.next = None;
+                return;
+            }
+            if at >= end {
+                return;
+            }
+            let Some(head) = gather(pending, at, crate::zip::LOCAL_FIXED) else {
+                self.waiting = Some(at);
+                return;
+            };
+            let Some(len) = crate::zip::local_header_len(&head) else {
+                self.next = None;
+                return;
+            };
+            let Some(full) = gather(pending, at, len) else {
+                self.waiting = Some(at);
+                return;
+            };
+            let Some(entry) = crate::zip::local_entry(&full, at as u64) else {
+                self.next = None;
+                return;
+            };
+            let Ok(data_end) = usize::try_from(at as u64 + len as u64 + entry.compressed) else {
+                self.next = None;
+                return;
+            };
+            if let Some(group) = self.plan(&entry, at, data_end) {
+                self.groups.push_back(group);
+            }
+            self.index += 1;
+            self.next = Some(data_end);
+            if data_end >= end {
+                return;
+            }
+        }
+    }
+
+    /// How many of the pending segments a round of up to `threads` may take: none from the
+    /// first one of a planned group, or from the one holding a header not yet read in full.
+    fn round_size(&self, pending: &VecDeque<(usize, Vec<u8>)>, threads: usize) -> usize {
+        let waiting = self.waiting.map_or(usize::MAX, |at| at / self.segment * self.segment);
+        let limit = self.groups.front().map_or(usize::MAX, |g| g.start).min(waiting);
+        pending.iter().take(threads).take_while(|p| p.0 < limit).count()
+    }
+
+    /// The group for `entry` (local header at `at`, data ending at `data_end`), if it is a
+    /// changed deflated entry whose counterpart can be found.
+    fn plan(&self, entry: &crate::zip::Entry, at: usize, data_end: usize) -> Option<Group> {
+        // By name; else the base's entry at the same place in the directory (linux-7.2.tar
+        // replaced by linux-7.3.tar). A stream's own directory comes last, too late to check
+        // that the base's name is gone from it.
+        let old = self.by_name.get(&entry.name).or_else(|| self.in_order.get(self.index))?;
+        let changed = old.crc != entry.crc || old.compressed != entry.compressed;
+        let fits = entry.method == 8 && old.method == 8 && entry.compressed >= ARCHIVE_MIN
+            && entry.size <= ARCHIVE_MAX_PLAIN && old.size <= ARCHIVE_MAX_PLAIN;
+        if !changed || !fits {
+            return None;
+        }
+        let base_header = usize::try_from(old.header).ok()?;
+        let base_head = crate::zip::local_header_len(self.base.get(base_header..)?)?;
+        let base_len = base_head.checked_add(usize::try_from(old.compressed).ok()?)?;
+        (base_header + base_len <= self.base.len()).then_some(Group {
+            start: at / self.segment * self.segment,
+            end: data_end,
+            header: at,
+            base_header,
+            base_len,
+        })
+    }
+}
+
+/// `len` bytes of the pending segments from new position `at`, if they have been read.
+fn gather(pending: &VecDeque<(usize, Vec<u8>)>, at: usize, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    for (start, window) in pending {
+        let end = start + window.len();
+        if end <= at + out.len() || *start > at + out.len() {
+            continue;
+        }
+        let from = at + out.len() - start;
+        let take = (len - out.len()).min(window.len() - from);
+        out.extend_from_slice(&window[from..from + take]);
+        if out.len() == len {
+            return Some(out);
+        }
+    }
+    None
+}
+
+/// The frame of an archive group: the segments `range` (new data from `first`) coded in memory
+/// against the base around the entry's counterpart, with the archive layer allowed streams as
+/// large as the entry. Returns the frame's head (cursor, length and layout, segments, inner
+/// layout) and its body (the base slice's length, then the delta).
+fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> (Vec<u8>, Vec<u8>) {
+    // The base around the counterpart as far as the segments reach around the entry, so the
+    // neighbouring entries they hold (in the same order) copy too.
+    let before = group.header - first;
+    let after = (first + range.len()).saturating_sub(group.end);
+    let lo = group.base_header.saturating_sub(before + ARCHIVE_SLACK);
+    let hi = (group.base_header + group.base_len + after + ARCHIVE_SLACK).min(base.len());
+    let delta = crate::encode_with(&base[lo..hi], range, Options { big_streams: true, ..options });
+    let mut body = Vec::with_capacity(delta.len() + 10);
+    write_varint(&mut body, (hi - lo) as u64);
+    body.extend_from_slice(&delta);
+    let mut frame = Vec::with_capacity(30);
+    write_varint(&mut frame, lo as u64);
+    write_varint(&mut frame, ((body.len() as u64) << 2) | crate::LAYOUT_SEGMENTED);
+    write_varint(&mut frame, range.len().div_ceil(segment) as u64);
+    write_varint(&mut frame, crate::LAYOUT_SEGMENTED);
+    (frame, body)
+}
+
+/// Base bytes an archive group's slice takes beyond the segments' reach on each side.
+const ARCHIVE_SLACK: usize = 1 << 16;
+
+/// Writes the workers' segments in order; returns the bytes written.
+fn write_parts(out: &mut impl Write, mut parts: Vec<Done>) -> io::Result<u64> {
+    parts.sort_unstable_by_key(|p| p.0);
+    let mut written = 0;
+    for (_, part) in parts {
+        let (cursor, (body, layout)) = part.ok_or_else(|| io::Error::other("stream worker failed"))?;
+        let mut frame = Vec::with_capacity(20);
+        write_varint(&mut frame, cursor as u64);
+        write_varint(&mut frame, ((body.len() as u64) << 2) | layout_code(layout));
+        out.write_all(&frame)?;
+        out.write_all(&body)?;
+        written += (frame.len() + body.len()) as u64;
+    }
+    Ok(written)
 }
 
 /// A segment for a stream worker: its index among the round's, the base index, the new
@@ -336,40 +587,59 @@ pub fn encode_stream(
             });
         }
         drop(done);
-        let mut start = 0;
-        while start < total {
-            let mut windows = Vec::with_capacity(threads);
-            let mut offsets = Vec::with_capacity(threads);
-            while windows.len() < threads && start < total {
-                let window = read_window(&mut new, segment.min(total - start))?;
-                if window.len() != segment.min(total - start) {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                offsets.push(start);
-                start += window.len();
-                windows.push(window);
+        let mut reader = Reader { new: &mut new, start: 0, total, segment, pending: VecDeque::new() };
+        let mut walker = Walker::new(base, options);
+        loop {
+            reader.fill(threads.max(1))?;
+            let Some(&(first, _)) = reader.pending.front() else { break };
+            walker.walk(&reader.pending);
+            // An archive entry that starts in the next segment is coded on its own; segments
+            // before it, and any the walker has looked past, go to the workers.
+            let group = walker.groups.front().filter(|g| g.start <= first).cloned();
+            if let Some(group) = group {
+                walker.groups.pop_front();
+                // The headers after the entry, up to a segment on, are walked first: the next
+                // one is often in its last segment, which goes with it. Entries whose headers
+                // that segment holds are coded with it, unexpanded.
+                reader.fill_past(group.end + segment)?;
+                walker.walk(&reader.pending);
+                let reach = group.end.div_ceil(segment) * segment;
+                walker.groups.retain(|g| g.header >= reach);
+                let range = reader.take_until(group.end)?;
+                let (frame, body) = archive_group(base, &range, first, &group, segment, options);
+                out.write_all(&frame)?;
+                out.write_all(&body)?;
+                written += (frame.len() + body.len()) as u64;
+                continue;
             }
-            let (shared, cursors) = placer.round(&windows, &offsets, start);
+            let mut take = walker.round_size(&reader.pending, threads.max(1));
+            // The walker waits on a header the segments read so far end in the middle of: one
+            // more segment, unless the stream ends here (then the header is not a zip's).
+            if take == 0 {
+                if reader.start < total {
+                    reader.fill(reader.pending.len() + 1)?;
+                    continue;
+                }
+                take = 1;
+            }
+            let round: Vec<(usize, Vec<u8>)> = reader.pending.drain(..take).collect();
+            let offsets: Vec<usize> = round.iter().map(|r| r.0).collect();
+            let windows: Vec<Vec<u8>> = round.into_iter().map(|r| r.1).collect();
+            let end = offsets.last().map_or(0, |&o| o + windows.last().map_or(0, Vec::len));
+            let (shared, cursors) = placer.round(&windows, &offsets, end);
             let count = windows.len();
             for (k, (window, offset)) in windows.into_iter().zip(offsets).enumerate() {
                 jobs.send((k, Arc::clone(&shared), window, offset, cursors[k]))
                     .map_err(|_| io::Error::other("stream worker stopped"))?;
             }
             drop(shared);
+            // The next round is read while this one is coded.
+            reader.fill(threads.max(1))?;
             let mut parts: Vec<Done> = Vec::with_capacity(count);
             for _ in 0..count {
                 parts.push(results.recv().map_err(|_| io::Error::other("stream worker stopped"))?);
             }
-            parts.sort_unstable_by_key(|p| p.0);
-            for (_, part) in parts {
-                let (cursor, (body, layout)) = part.ok_or_else(|| io::Error::other("stream worker failed"))?;
-                let mut frame = Vec::with_capacity(20);
-                write_varint(&mut frame, cursor as u64);
-                write_varint(&mut frame, ((body.len() as u64) << 2) | layout_code(layout));
-                out.write_all(&frame)?;
-                out.write_all(&body)?;
-                written += (frame.len() + body.len()) as u64;
-            }
+            written += write_parts(&mut out, parts)?;
         }
         drop(jobs);
         Ok(written)
@@ -489,10 +759,10 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
             let units = usize::try_from(read_varint_io(&mut delta)?)
                 .ok()
-                .filter(|&u| u >= 2 && u <= (new_len - at).div_ceil(segment))
+                .filter(|&u| u <= (new_len - at).div_ceil(segment))
                 .ok_or_else(|| invalid(Error::Corrupt))?;
             let layout = read_varint_io(&mut delta)?;
-            if layout > crate::LAYOUT_FAST || layout == crate::LAYOUT_SEGMENTED {
+            if !crate::group_valid(units, layout) {
                 return Err(invalid(Error::Corrupt));
             }
             (units, layout)
@@ -639,5 +909,90 @@ mod tests {
         let mut back = Vec::new();
         decode_stream(&base, &delta[..], &mut back).unwrap();
         assert!(back == new);
+    }
+
+    /// A zip of `files` (name, data, deflated?), with a central directory.
+    #[cfg(feature = "containers")]
+    #[allow(clippy::cast_possible_truncation)] // test files are small
+    fn zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        for &(name, data, deflated) in files {
+            let at = out.len() as u32;
+            let stored = if deflated {
+                ndelta_deflate::zlib::deflate(data, ndelta_deflate::zlib::Settings::default())
+            } else {
+                data.to_vec()
+            };
+            let crc = data.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+            let mut fixed = vec![20, 0, 0, 0, if deflated { 8 } else { 0 }, 0, 0, 0, 0, 0];
+            fixed.extend_from_slice(&crc.to_le_bytes());
+            fixed.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+            fixed.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            fixed.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&fixed);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&stored);
+            central.extend_from_slice(b"PK\x01\x02\x14\x00");
+            central.extend_from_slice(&fixed);
+            central.extend_from_slice(&[0; 12]);
+            central.extend_from_slice(&at.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    /// Text of numbered lines of pseudo-random words.
+    #[cfg(feature = "containers")]
+    fn text(lines: usize, seed: u64) -> Vec<u8> {
+        let words = noise(lines * 8, seed);
+        let mut out = Vec::new();
+        for (k, w) in words.chunks(8).enumerate() {
+            out.extend_from_slice(format!("{k}: ").as_bytes());
+            for &b in w {
+                out.extend_from_slice(["alpha ", "beta ", "gamma ", "delta ", "kernel ", "zip "][usize::from(b) % 6].as_bytes());
+            }
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// A zip stream whose deflated text entry changed: the entry is expanded against its
+    /// counterpart (an archive group), and the delta is far smaller than without it.
+    #[test]
+    #[cfg(feature = "containers")]
+    #[allow(clippy::manual_assert_eq)] // the data is megabytes
+    fn changed_zip_entry_is_expanded_in_a_stream() {
+        let (left, right) = (noise(3 << 20, 1), noise(2 << 20, 2));
+        let old_text = text(60_000, 3);
+        let mut new_text = old_text.clone();
+        new_text.splice(500_000..500_000, b"a few new words here\n".iter().copied());
+        new_text[1_200_000] = b'#';
+        // The same name, and a new version's name (matched by its place in the directory).
+        for name in ["notes-1.txt", "notes-2.txt"] {
+            let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, true), ("right.bin", &right, false)]);
+            let new = zip(&[("left.bin", &left, false), (name, &new_text, true), ("right.bin", &right, false)]);
+            let encode = |options: Options| {
+                let mut delta = Vec::new();
+                encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+                delta
+            };
+            let with = encode(Options::default());
+            let without = encode(Options::default().containers(false));
+            let mut back = Vec::new();
+            decode_stream(&base, &with[..], &mut back).unwrap();
+            assert!(back == new);
+            assert!(crate::decode(&base, &with).unwrap() == new);
+            assert!(with.len() * 20 < without.len(), "{name}: {} vs {}", with.len(), without.len());
+        }
     }
 }
