@@ -76,7 +76,7 @@ mod stream;
 mod math;
 mod sync;
 mod tune;
-#[cfg(all(feature = "std", feature = "containers"))]
+#[cfg(feature = "containers")]
 mod zip;
 
 /// What `std`'s prelude has and `core`'s lacks.

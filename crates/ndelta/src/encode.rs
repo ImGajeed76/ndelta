@@ -169,6 +169,7 @@ std::thread_local! {
 
 /// Drops this thread's spare tables (a stream's workers before an archive entry is coded in
 /// memory: eight workers kept up to 4 GiB of them).
+#[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
 pub(crate) fn clear_spare() {
     with_spare(|spare| *spare = Vec::new());
 }
@@ -360,6 +361,7 @@ impl<const LEN: usize> Index<LEN> {
     }
 
     /// Stops offering positions below `low`.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     fn set_low(&mut self, low: usize) {
         self.low = low;
     }
@@ -3050,11 +3052,13 @@ pub(crate) struct Shared<'a> {
     /// The widest step between positions the base index holds.
     index_step: usize,
     /// A stream's base window: what [`Shared::slide_to`] extends.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     slide: Option<Slide>,
 }
 
 /// A base window indexed as it slides: its span and bounds, the strides of the base and long
 /// indexes, and the next position each would take.
+#[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
 #[derive(Clone, Copy)]
 struct Slide {
     span: usize,
@@ -3107,6 +3111,7 @@ impl<'a> Shared<'a> {
     /// that long would be), so that its parses read no other part of the base: over all of
     /// a 20 GB base, checking candidates read pages from anywhere in it, and the encode spent
     /// 95% of its time in page faults. Copies keep their positions in the whole base.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn build_window(base: &'a [u8], (lo, hi): (usize, usize), new_len: usize, cfg: Config, threads: usize) -> Self {
         let cfg = Config { far: false, touch: false, text_touch: false, ..cfg };
         Self::build_in(base, None, None, Some((lo, hi.min(base.len()).max(lo))), new_len, cfg, threads)
@@ -3236,6 +3241,7 @@ impl<'a> Shared<'a> {
     /// positions more than its span before it are no longer offered. Each base byte is
     /// indexed once as the window slides (rebuilding a 2 GiB window at every move was half of
     /// a 20 GB streamed encode).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn slide_to(&mut self, hi: usize, threads: usize) {
         let Some(mut slide) = self.slide else { return };
         let hi = hi.min(self.base.len());
@@ -3265,6 +3271,7 @@ impl<'a> Shared<'a> {
     }
 
     /// The base window a stream's index covers now, if it slides.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn window(&self) -> Option<(usize, usize)> {
         self.slide.map(|s| (s.lo, s.hi))
     }

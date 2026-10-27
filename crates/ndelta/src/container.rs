@@ -408,6 +408,18 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
     Some((s.consumed, s.plain))
 }
 
+/// Plain text the deflate stream found at `i` may have. With large streams allowed, a zip
+/// entry's may be as large as its header says, any other only the usual size: candidates that
+/// fail after inflating gigabytes (a stream inside an executable of a zip) took 2.4 GB on their
+/// way to failing.
+fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> usize {
+    if !scan.big {
+        return stream_max;
+    }
+    let stated = if pdf { None } else { crate::zip::local_entry(&data[i..], 0) };
+    stated.and_then(|e| usize::try_from(e.size).ok()).map_or(MAX_STREAM_PLAIN, |size| size.min(stream_max))
+}
+
 /// Plain text a scan expands per stream and over all streams.
 const fn limits(scan: Scan) -> (usize, usize) {
     if scan.big {
@@ -498,9 +510,10 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
         } else {
             deflate_start(data, i)
         };
+        let limit = stream_limit(data, i, pdf, scan, stream_max);
         if let Some(start) = start
             && let Some((len, plain)) =
-                inflate(&data[start..], stream_max.min(max_plain - total))
+                inflate(&data[start..], limit.min(max_plain - total))
             && len >= MIN_STREAM
         {
             total += plain.len();
@@ -1193,6 +1206,9 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 /// zlib's deflate writes it, else corrections, which may guess from the base stream `source`
 /// (then its index).
 fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn Fn(usize) -> bool) -> Option<(bool, Vec<u8>, Option<usize>)> {
+    if plain.len() > MAX_STREAM_PLAIN {
+        return direct_recipe(deflate, plain).map(|recipe| (true, recipe.to_bytes(), None));
+    }
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
@@ -1206,6 +1222,33 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn 
     let followed = source.filter(|_| correct::reuses(&data)).map(|s| s.0);
     Some((false, data, followed))
 }
+
+/// The zlib settings that write `deflate` from `plain`, tried directly: for streams larger than
+/// `MAX_STREAM_PLAIN` (`Scan::big`), whose token list and second plain copy for
+/// [`ndelta_deflate::zlib::find_recipe`] took 3 GB more for a 1.7 GB kernel tar. Each setting is
+/// tried on a prefix first (all of its output but the last block agrees with the stream's start
+/// when the setting is right), then on all of it. None: the stream stays compressed (corrections
+/// of that size would need that memory again).
+fn direct_recipe(deflate: &[u8], plain: &[u8]) -> Option<Recipe> {
+    use ndelta_deflate::zlib::{Settings, deflate as zlib_deflate};
+    for level in [6u8, 9, 1, 2, 3, 4, 5, 7, 8] {
+        let settings = Settings { level, ..Settings::default() };
+        let probe = zlib_deflate(&plain[..plain.len().min(RECIPE_PROBE)], settings);
+        let agree = probe.len().saturating_sub(RECIPE_PROBE_TAIL);
+        if agree == 0 || deflate.get(..agree) != probe.get(..agree) {
+            continue;
+        }
+        if zlib_deflate(plain, settings) == deflate {
+            return Some(Recipe { settings, chunks: None });
+        }
+    }
+    None
+}
+
+/// Plain bytes [`direct_recipe`] tries a setting on first, and the output bytes at its end it
+/// leaves out of the comparison (the last block, which the rest of the stream changes).
+const RECIPE_PROBE: usize = 8 << 20;
+const RECIPE_PROBE_TAIL: usize = 1 << 16;
 
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
 /// the chunk sizes, the zlib header and a zlib recipe or corrections, if the chunks come out

@@ -559,7 +559,7 @@ header), the deflate data starts after the header:
 
 If the raw deflate data there inflates completely, its compressed length is at least 32 bytes,
 and its plain text is at most 256 MiB (and at most what is left of 1 GiB over all streams found
-so far; with scan flag 128, 4 GiB for both on 64-bit decoders), it is a stream: the scan continues after its last compressed byte. Otherwise the scan
+so far; scan flag 128 changes these, see version 3), it is a stream: the scan continues after its last compressed byte. Otherwise the scan
 continues at `i + 1`. Only positions holding `1f` or `P` are tried, and the scan stops once 1
 GiB of plain text has been found.
 
@@ -772,9 +772,11 @@ The stream spans the chunks (from the first one's length to the last one's CRC);
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
 Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
 (below); they do not change the scan. Bit 6 (64) adds zstd frames to the scan and allows
-manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain text per
-stream and 4 GiB over all (64-bit decoders; others keep the version 1 limits): encoders set it
-for a stream's archive entries (segmented layout). Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain text over
+all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
+may then have as much plain text as its local header states (the 32-bit size, or the ZIP64
+extra field's when that is `0xffffffff`), at most 4 GiB, and other streams 256 MiB as before.
+Encoders set it for a stream's archive entries (segmented layout). Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
 dictionary, window at most 2 GiB) that decodes completely within the plain-text limits (at
