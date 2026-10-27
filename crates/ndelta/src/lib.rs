@@ -859,10 +859,14 @@ fn zstd_after(_: &[u8], _: &[u8], _: Options, _: &[u8]) -> Option<Vec<u8>> {
 /// new and already compressed: on 760 matrix pairs the frame won on none of the 51 above 0.8),
 /// and kept if at most `ZSTD_AFTER_PERCENT` percent of the delta. Its frames were kept for
 /// deltas 0.14-0.46 of the new data (fonts with new outlines, executables) and 0.65-0.78 (PDFs).
+/// Only where it is cheap (user, 2026-10-27): about 0.2 s per MiB of base and new data. Up to
+/// 32 MiB, on 599 matrix pairs it ran on 42 for 57.8 s and was kept on 15 fonts (3.08 MB
+/// saved); up to 8 MiB 5.2 s, 9 kept (0.58 MB). Above, it lost on every executable (yq, kind:
+/// 3.2-4.1 s each for a frame 6-7% larger) and won ~10% on six CJK and icon fonts in 2.5-5.8 s.
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_MIN: usize = 1 << 20;
 #[cfg(feature = "zstd")]
-const ZSTD_AFTER_MAX: usize = 32 << 20;
+const ZSTD_AFTER_MAX: usize = 8 << 20;
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_SHARE: usize = 8;
 #[cfg(feature = "zstd")]
