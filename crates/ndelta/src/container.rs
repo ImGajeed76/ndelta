@@ -139,16 +139,27 @@ fn u32_be(data: &[u8], i: usize) -> Option<usize> {
 /// The IDAT chunks of a PNG from the one whose type is at `i` on: where they end, the sizes of
 /// their data and the data joined (a zlib stream).
 fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
+    // The chunks are walked first and joined only if their data starts as a zlib stream: the
+    // text `IDAT` in other data (executables in a 5 GB zip) is followed by any length, and
+    // joining gigabytes for each took the scan over half an hour.
     let mut at = i.checked_sub(4)?;
-    let (mut sizes, mut joined) = (Vec::new(), Vec::new());
+    let (mut spans, mut head) = (Vec::new(), Vec::with_capacity(2));
     while data.get(at + 4..at + 8) == Some(b"IDAT") {
         let len = u32_be(data, at)?;
         let end = (at + 8).checked_add(len)?;
-        joined.extend_from_slice(data.get(at + 8..end)?);
-        sizes.push(len);
+        let chunk = data.get(at + 8..end)?;
+        head.extend(chunk.iter().take(2 - head.len()));
+        spans.push((at + 8, len));
         at = end.checked_add(4).filter(|&e| e <= data.len())?;
     }
-    Some((at, sizes, joined))
+    if head.len() == 2 && !zlib_header(head[0], head[1]) {
+        return None;
+    }
+    let mut joined = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
+    for &(from, len) in &spans {
+        joined.extend_from_slice(&data[from..from + len]);
+    }
+    Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
 }
 
 /// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
