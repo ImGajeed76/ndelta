@@ -167,6 +167,12 @@ std::thread_local! {
     static SPARE_SLOTS: core::cell::RefCell<Spare> = const { core::cell::RefCell::new(Vec::new()) };
 }
 
+/// Drops this thread's spare tables (a stream's workers before an archive entry is coded in
+/// memory: eight workers kept up to 4 GiB of them).
+pub(crate) fn clear_spare() {
+    with_spare(|spare| *spare = Vec::new());
+}
+
 /// Runs `f` on the spare tables: this thread's with `std`, else the program's.
 fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
     #[cfg(feature = "std")]

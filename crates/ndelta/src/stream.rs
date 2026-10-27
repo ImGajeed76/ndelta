@@ -259,12 +259,11 @@ struct Walker<'a> {
 /// lose little (in tests 4 KiB).
 const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 
-/// Plain text an expanded archive entry may have: the group is coded in memory at about 8
-/// bytes per byte of plain text (both plain texts as the archive layer holds them, the deflate
-/// tokens its recipe search reads, per-thread target indexes): a 256 MiB entry of a kernel tar
-/// peaked at 2.0 GB, and a 1.7 GB one ran out of a 7 GB cap. Larger entries stay compressed
-/// until entries are expanded segment by segment.
-const ARCHIVE_MAX_PLAIN: u64 = 512 << 20;
+/// Plain text an expanded archive entry may have: the group is coded in memory, at about 4 bytes
+/// per byte of plain text (both plain texts, then the in-memory delta of one against the other):
+/// the 1.7 GB kernel tar of a 7 GB deflate zip peaked at 6.7 GB (its decode at 4.4 GB). Larger
+/// entries stay compressed until entries are expanded segment by segment.
+const ARCHIVE_MAX_PLAIN: u64 = 2 << 30;
 
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], options: Options) -> Self {
@@ -381,9 +380,9 @@ fn gather(pending: &VecDeque<(usize, Vec<u8>)>, at: usize, len: usize) -> Option
 
 /// The frame of an archive group: the segments `range` (new data from `first`) coded in memory
 /// against the base around the entry's counterpart, with the archive layer allowed streams as
-/// large as the entry. Returns the frame's head (cursor, length and layout, segments, inner
-/// layout) and its body (the base slice's length, then the delta).
-fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> (Vec<u8>, Vec<u8>) {
+/// large as the entry. Returns the frame: its head (cursor, length and layout, segments, inner
+/// layout), then its body (the base slice's length, then the delta).
+fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> Vec<u8> {
     // The base around the counterpart as far as the segments reach around the entry, so the
     // neighbouring entries they hold (in the same order) copy too.
     let before = group.header - first;
@@ -399,7 +398,46 @@ fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment
     write_varint(&mut frame, ((body.len() as u64) << 2) | crate::LAYOUT_SEGMENTED);
     write_varint(&mut frame, range.len().div_ceil(segment) as u64);
     write_varint(&mut frame, crate::LAYOUT_SEGMENTED);
-    (frame, body)
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// A stream worker: codes the segments it is sent until the queue closes; drops its spare
+/// tables when told to.
+fn work(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
+    loop {
+        let job = match queue.lock() {
+            Ok(queue) => queue.recv(),
+            Err(_) => break,
+        };
+        let (k, shared, window, offset, cursor) = match job {
+            Ok(Work::Segment(job)) => job,
+            Ok(Work::Clear(barrier)) => {
+                encode::clear_spare();
+                barrier.wait();
+                continue;
+            }
+            Err(_) => break,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let cursor = cursor.unwrap_or_else(|| shared.cursor_for(&window, offset));
+            (cursor, shared.encode_segment(&window, offset, cursor))
+        }));
+        drop(shared);
+        if done.send((k, result.ok())).is_err() {
+            break;
+        }
+    }
+}
+
+/// Has each of the `workers` drop its spare tables, and waits until all have.
+fn clear_workers(jobs: &mpsc::Sender<Work<'_>>, workers: usize) -> io::Result<()> {
+    let barrier = Arc::new(std::sync::Barrier::new(workers + 1));
+    for _ in 0..workers {
+        jobs.send(Work::Clear(Arc::clone(&barrier))).map_err(|_| io::Error::other("stream worker stopped"))?;
+    }
+    barrier.wait();
+    Ok(())
 }
 
 /// Base bytes an archive group's slice takes beyond the segments' reach on each side.
@@ -424,6 +462,13 @@ fn write_parts(out: &mut impl Write, mut parts: Vec<Done>) -> io::Result<u64> {
 /// A segment for a stream worker: its index among the round's, the base index, the new
 /// data, where it starts, and its cursor if the locator placed it.
 type Job<'a> = (usize, Arc<encode::Shared<'a>>, Vec<u8>, usize, Option<usize>);
+
+/// What a stream worker is sent: a segment, or to drop its spare tables and wait at the
+/// barrier (each worker takes exactly one of these, as the others wait).
+enum Work<'a> {
+    Segment(Job<'a>),
+    Clear(Arc<std::sync::Barrier>),
+}
 /// A worker's result: the segment's index, and its cursor and coding (none if it panicked).
 type Done = (usize, Option<(usize, (Vec<u8>, encode::Layout))>);
 
@@ -444,6 +489,11 @@ struct Placer<'a> {
 }
 
 impl<'a> Placer<'a> {
+    /// Drops the base index; the next round builds it again.
+    fn release(&mut self) {
+        drop(self.indexed.take());
+    }
+
     fn new(base: &'a [u8], span: usize, new_len: usize, cfg: encode::Config, threads: usize) -> Self {
         let whole = base.len() <= span;
         Self {
@@ -463,8 +513,12 @@ impl<'a> Placer<'a> {
     fn round(&mut self, windows: &[Vec<u8>], offsets: &[usize], end: usize) -> (Arc<encode::Shared<'a>>, Vec<Option<usize>>) {
         let len = self.base.len();
         let Some(locator) = &self.locator else {
-            let shared = self.indexed.as_ref().map(|i| Arc::clone(&i.1));
-            return (shared.unwrap_or_else(|| Arc::new(encode::Shared::build(self.base, None, None, self.new_len, self.cfg, self.threads))), vec![None; windows.len()]);
+            // A whole base, indexed again after a release.
+            let (base, new_len, cfg, threads) = (self.base, self.new_len, self.cfg, self.threads);
+            let (_, shared) = self.indexed.get_or_insert_with(|| {
+                ((0, base.len()), Arc::new(encode::Shared::build(base, None, None, new_len, cfg, threads)))
+            });
+            return (Arc::clone(shared), vec![None; windows.len()]);
         };
         let placed: Vec<(Option<usize>, Option<usize>)> =
             windows.iter().zip(offsets).map(|(w, &o)| locator.find(w, on_base(o, self.diagonal, len))).collect();
@@ -560,31 +614,16 @@ pub fn encode_stream(
     // Workers live for the whole stream: each keeps its spare index tables (a segment's
     // target index is up to 128 MiB; allocated afresh for each segment, zeroing them was a
     // third of a 20 GB encode).
-    let (jobs, job_queue) = mpsc::channel::<Job<'_>>();
+    let (jobs, job_queue) = mpsc::channel::<Work<'_>>();
     let job_queue = Mutex::new(job_queue);
     let (done, results) = mpsc::channel::<Done>();
     std::thread::scope(|scope| -> io::Result<u64> {
         // Owned here, so that leaving (also early, on an error) lets the workers finish.
         let (jobs, results) = (jobs, results);
-        for _ in 0..threads.max(1) {
+        let workers = threads.max(1);
+        for _ in 0..workers {
             let (job_queue, done) = (&job_queue, done.clone());
-            scope.spawn(move || {
-                loop {
-                    let job = match job_queue.lock() {
-                        Ok(queue) => queue.recv(),
-                        Err(_) => break,
-                    };
-                    let Ok((k, shared, window, offset, cursor)) = job else { break };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let cursor = cursor.unwrap_or_else(|| shared.cursor_for(&window, offset));
-                        (cursor, shared.encode_segment(&window, offset, cursor))
-                    }));
-                    drop(shared);
-                    if done.send((k, result.ok())).is_err() {
-                        break;
-                    }
-                }
-            });
+            scope.spawn(move || work(job_queue, &done));
         }
         drop(done);
         let mut reader = Reader { new: &mut new, start: 0, total, segment, pending: VecDeque::new() };
@@ -606,10 +645,13 @@ pub fn encode_stream(
                 let reach = group.end.div_ceil(segment) * segment;
                 walker.groups.retain(|g| g.header >= reach);
                 let range = reader.take_until(group.end)?;
-                let (frame, body) = archive_group(base, &range, first, &group, segment, options);
-                out.write_all(&frame)?;
-                out.write_all(&body)?;
-                written += (frame.len() + body.len()) as u64;
+                // The entry is coded in memory: the workers' spare tables and the stream's base
+                // index give it the room (the index is rebuilt for the next round).
+                clear_workers(&jobs, workers)?;
+                placer.release();
+                let coded = archive_group(base, &range, first, &group, segment, options);
+                out.write_all(&coded)?;
+                written += coded.len() as u64;
                 continue;
             }
             let mut take = walker.round_size(&reader.pending, threads.max(1));
@@ -629,7 +671,7 @@ pub fn encode_stream(
             let (shared, cursors) = placer.round(&windows, &offsets, end);
             let count = windows.len();
             for (k, (window, offset)) in windows.into_iter().zip(offsets).enumerate() {
-                jobs.send((k, Arc::clone(&shared), window, offset, cursors[k]))
+                jobs.send(Work::Segment((k, Arc::clone(&shared), window, offset, cursors[k])))
                     .map_err(|_| io::Error::other("stream worker stopped"))?;
             }
             drop(shared);

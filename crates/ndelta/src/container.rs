@@ -1444,7 +1444,8 @@ pub(crate) fn decode(
         base_plain[range].copy_from_slice(&remapped);
     }
     let base_places = own_places(&places, &ranges, &base_plain, remaps);
-    let max_plain = if scan.xz || scan.zstd { MAX_PLAIN_XZ } else { MAX_PLAIN };
+    // The same bound as the scan's (`Scan::big` raises it).
+    let (_, max_plain) = limits(scan);
     let body = crate::decode_with_limit(
         &base_plain,
         delta.get(pos..).ok_or(Error::Truncated)?,
