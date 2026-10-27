@@ -484,7 +484,7 @@ const CONTAINER_SURE: usize = 16;
 
 /// Bytes of streams a container decoder inflates or deflates per byte of delta they are worth
 /// at 100 Mbit/s: 2.4–4.4 ns per stream byte (docx, ods, PDF pairs), 80 ns per delta byte.
-const REBUILD_PER_BYTE: usize = 24;
+pub(crate) const REBUILD_PER_BYTE: usize = 24;
 
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
 ///

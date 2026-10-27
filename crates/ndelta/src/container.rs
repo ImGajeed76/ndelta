@@ -189,6 +189,11 @@ fn adler32(data: &[u8]) -> u32 {
 /// in 95 ms), document text 2.4–4.4.
 const PNG_REBUILD_COST: usize = 6;
 
+/// The decoder's work rebuilding a stream of `plain` bytes, in document bytes.
+const fn rebuild_work(plain: usize, png: bool) -> usize {
+    if png { plain * PNG_REBUILD_COST } else { plain }
+}
+
 /// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
 /// to its length.
 fn idat_frame(zlib: &[u8], sizes: &[usize]) -> Option<Vec<u8>> {
@@ -1017,7 +1022,7 @@ pub(crate) fn encode(
     let rebuilt: usize = plain_ranges
         .iter()
         .zip(&manifest)
-        .map(|(r, m)| if m.1.png() { r.len() * PNG_REBUILD_COST } else { r.len() })
+        .map(|(r, m)| rebuild_work(r.len(), m.1.png()))
         .sum();
     let work = rebuilt + base_plain.len();
     #[cfg(feature = "research")]
@@ -1034,6 +1039,14 @@ pub(crate) fn encode(
 /// compressed (looked at early, from an estimate, and again).
 fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], options: Options, threads: usize) -> Option<(Kind, Vec<u8>)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
+    // Level 2 charges the decoder's rebuild against the bytes saved (`REBUILD_PER_BYTE`): a
+    // stream charged its compressed size or more cannot pay, and is not looked at (a 382 KB
+    // PNG of 5.6 MB pixels took the corrections predictor 8.4 s, and then lost).
+    if options.tuned().level == 2
+        && rebuild_work(s.plain.len(), s.kind.png()) / crate::tune::get("REBUILD", crate::REBUILD_PER_BYTE) >= raw.len()
+    {
+        return None;
+    }
     let sizes = core::cell::OnceCell::new();
     // Corrections only where the receiver can apply them (`Options::corrections`).
     let pays = |corrections: usize| {
