@@ -746,19 +746,29 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
 /// The base with the plain texts of its `streams` appended (taken out of them), and where
 /// each one went.
 fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
-    let plain: usize = streams.iter().map(|s| s.plain.len()).sum();
-    let mut out = Vec::with_capacity(base.len() + plain);
-    out.extend_from_slice(base);
+    let mut out = base.to_vec();
     let ranges = streams
         .iter_mut()
         .map(|s| {
             let at = out.len();
-            // Plain texts can run to gigabytes: each is freed once it is in place.
-            out.extend_from_slice(&core::mem::take(&mut s.plain));
+            append_plain(&mut out, core::mem::take(&mut s.plain));
             at..out.len()
         })
         .collect();
     (out, ranges)
+}
+
+/// Appends a stream's plain text to `out`. Plain texts can run to gigabytes: one larger than
+/// what is in `out` keeps its own memory, with `out` moved in front of it, instead of being
+/// copied while both exist (a 1.7 GB kernel tar: 1.7 GB less at the peak).
+fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>) {
+    if plain.len() > out.len() {
+        let mut whole = plain;
+        whole.splice(0..0, out.iter().copied());
+        *out = whole;
+    } else {
+        out.extend_from_slice(&plain);
+    }
 }
 
 /// The maps of one base stream in filters 4 and 5: its index, their kind and their bytes.
@@ -1006,8 +1016,7 @@ pub(crate) fn encode(
         new_names.push(s.name.clone());
         body.extend_from_slice(&new[raw_from..s.start]);
         let at = body.len();
-        // Plain texts can run to gigabytes: each is freed once it is in place.
-        body.extend_from_slice(&core::mem::take(&mut s.plain));
+        append_plain(&mut body, core::mem::take(&mut s.plain));
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
         corrections.extend_from_slice(&these);
