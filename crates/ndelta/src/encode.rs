@@ -134,6 +134,9 @@ const MAX_SLOTS_LOG2: u32 = 26;
 /// index, paged in anew for every encode (data, 3 MB: 12 ms on 3 threads, 7 ms on one).
 const PARALLEL_INDEX_MIN: usize = 1 << 25;
 
+/// Positions an index takes in one round of [`Index::fill`] (8 bytes each while buffered).
+const FILL_ROUND: usize = 1 << 26;
+
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
 
@@ -402,10 +405,35 @@ impl<const LEN: usize> Index<LEN> {
         }
     }
 
-    /// Inserts every position of `runs` in order, as repeated `insert` calls would. With
-    /// several threads, each hashes a share of the positions, sorted out by the range of
-    /// buckets they fall in, and each range is then filled by one thread.
+    /// Inserts every position of `runs` in order, as repeated `insert` calls would, at most
+    /// `FILL_ROUND` positions at a time: the positions handed between threads are buffered,
+    /// and over a 20 GB base the long index's took 20 GB.
     fn fill(&mut self, data: &[u8], runs: &[Run], threads: usize) {
+        let mut round: Vec<Run> = Vec::new();
+        let mut room = FILL_ROUND;
+        for &(mut start, step, mut count) in runs {
+            while count > 0 {
+                let take = count.min(room);
+                round.push((start, step, take));
+                start += take * step;
+                count -= take;
+                room -= take;
+                if room == 0 {
+                    self.fill_round(data, &round, threads);
+                    round.clear();
+                    room = FILL_ROUND;
+                }
+            }
+        }
+        if !round.is_empty() {
+            self.fill_round(data, &round, threads);
+        }
+    }
+
+    /// [`Index::fill`] in one go. With several threads, each hashes a share of the
+    /// positions, sorted out by the range of buckets they fall in, and each range is then
+    /// filled by one thread.
+    fn fill_round(&mut self, data: &[u8], runs: &[Run], threads: usize) {
         let total: usize = runs.iter().map(|r| r.2).sum();
         let threads = if total >= PARALLEL_INDEX_MIN {
             threads
@@ -623,6 +651,13 @@ type BaseIndex = Index<BASE_HASH_LEN>;
 type LongIndex = Index<LONG_HASH_LEN>;
 const LONG_HASH_LEN: usize = 16;
 const LONG_STRIDE: usize = 8;
+
+/// The long index's stride over `len` bytes of base: `LONG_STRIDE` up to 512 MiB, beyond that
+/// no more positions than its table holds (more were overwritten, after costing the time).
+const fn long_stride(len: usize) -> usize {
+    let fit = len >> MAX_SLOTS_LOG2;
+    if fit > LONG_STRIDE { fit } else { LONG_STRIDE }
+}
 /// Changed regions of the base from this size on get the long index.
 const LONG_MIN_REGION: usize = 1 << 20;
 type TargetIndex = Index<{ MIN_TARGET_COPY + 1 }>;
@@ -3013,14 +3048,36 @@ impl<'a> Shared<'a> {
         cfg: Config,
         threads: usize,
     ) -> Self {
+        Self::build_in(base, new, edges, None, new_len, cfg, threads)
+    }
+
+    /// A stream's index of only the base between `lo` and `hi` (indexed as densely as a base
+    /// that long would be), so that its parses read no other part of the base: over all of
+    /// a 20 GB base, checking candidates read pages from anywhere in it, and the encode spent
+    /// 95% of its time in page faults. Copies keep their positions in the whole base.
+    pub(crate) fn build_window(base: &'a [u8], (lo, hi): (usize, usize), new_len: usize, cfg: Config, threads: usize) -> Self {
+        let cfg = Config { far: false, touch: false, text_touch: false, ..cfg };
+        Self::build_in(base, None, None, Some((lo, hi.min(base.len()).max(lo))), new_len, cfg, threads)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_in(
+        base: &'a [u8],
+        new: Option<&[u8]>,
+        edges: Option<(usize, usize)>,
+        window: Option<(usize, usize)>,
+        new_len: usize,
+        cfg: Config,
+        threads: usize,
+    ) -> Self {
         // Without the edits' location (streaming), all of the base may have changed.
-        let (lo, hi) = edges.map_or((0, base.len()), |(prefix, suffix)| {
+        let (lo, hi) = window.unwrap_or_else(|| edges.map_or((0, base.len()), |(prefix, suffix)| {
             let lo = prefix.saturating_sub(cfg.margin);
             (
                 lo,
                 (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
             )
-        });
+        }));
         let textual = new.map(looks_textual);
         let cfg = if cfg.text_touch && textual == Some(true) {
             Config {
@@ -3044,7 +3101,7 @@ impl<'a> Shared<'a> {
             && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
         let region = hi - lo;
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
-        let scale = (base.len() >> HUGE_SHIFT).max(1);
+        let scale = (window.map_or(base.len(), |(lo, hi)| hi - lo) >> HUGE_SHIFT).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         // At the fast levels, small edits in a large base index the rest of it more sparsely:
         // the far index cost more than the parse (1 MB changelog, 2 KB edit: level 0 encodes
@@ -3081,14 +3138,15 @@ impl<'a> Shared<'a> {
                 } else {
                     (first, last)
                 };
-                let mut index = LongIndex::new((hi - lo) / LONG_STRIDE, 2, base.len());
+                let stride = long_stride(hi - lo);
+                let mut index = LongIndex::new((hi - lo) / stride, 2, base.len());
                 let end = hi.min(base.len() - LONG_HASH_LEN);
                 let count = if end < lo {
                     0
                 } else {
-                    (end - lo) / LONG_STRIDE + 1
+                    (end - lo) / stride + 1
                 };
-                index.fill(base, &[(lo, LONG_STRIDE, count)], threads);
+                index.fill(base, &[(lo, stride, count)], threads);
                 index
             });
         // Level 2 searches text with the suffix array too (`Config::text_suffix_array`).
