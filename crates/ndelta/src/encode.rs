@@ -899,8 +899,10 @@ fn self_share(new: &[u8], segment: usize) -> usize {
 }
 
 /// Percentage of sampled places of new text that the base must miss for level 2 to
-/// build the suffix array (see `Config::text_suffix_array`).
-const TEXT_SA_UNMATCHED: usize = 50;
+/// build the suffix array (see `Config::text_suffix_array`, `Shared::missing_share`). Over
+/// 4,400 level-2 text pairs of the matrix, the array saved by missing share: 0–19% 0.05–0.15%,
+/// 20–29% 0.35%, 30–39% 1.2%, 40–49% 5.4% (godot uk.po 0→4, 49%: 1,627,204 → 1,474,366).
+const TEXT_SA_UNMATCHED: usize = 30;
 /// The shortest match the suffix array adds for text: shorter ones it finds far away cost
 /// more than they save (owid co2 csv 0->4 at level 2: 3,323,271 bytes without the suffix
 /// array, 3,403,418 with all its matches from 3 bytes, 3,328,409 from 12; ru.po 0->4
@@ -2957,6 +2959,8 @@ pub(crate) struct Shared<'a> {
     /// parsing, as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries
     /// −0.35%).
     x86: Vec<(usize, usize)>,
+    /// The widest step between positions the base index holds.
+    index_step: usize,
 }
 
 impl<'a> Shared<'a> {
@@ -3055,7 +3059,7 @@ impl<'a> Shared<'a> {
         let sa = new
             .filter(|_| cfg.suffix_array)
             .and_then(|new| crate::sa::SaIndex::build(base, new));
-        let mut shared = Self {
+        let shared = Self {
             base,
             new_len,
             changed: edges.map_or(new_len, |(prefix, suffix)| {
@@ -3072,19 +3076,25 @@ impl<'a> Shared<'a> {
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
+            index_step: if cfg.far { dense.max(far) } else { dense },
         };
-        // Only where much of the new text is new (the base matches few of its places):
-        // building the array over a large base cost seconds for small edits. Not for tables
-        // of numbers (`TEXT_SA_STRUCTURED`).
-        if let Some(new) = new
-            && text_sa
-            && shared.sa.is_none()
-            && shared.unmatched_share(new) >= TEXT_SA_UNMATCHED
+        match new {
+            Some(new) if text_sa => shared.with_text_sa(new),
+            _ => shared,
+        }
+    }
+
+    /// With level 2's suffix array of text, only where much of the new text is new (the base
+    /// misses many of its places): building the array over a large base cost seconds for small
+    /// edits. Not for tables of numbers (`TEXT_SA_STRUCTURED`).
+    fn with_text_sa(mut self, new: &[u8]) -> Self {
+        if self.sa.is_none()
+            && self.missing_share(new) >= TEXT_SA_UNMATCHED
             && structured_share(new) < TEXT_SA_STRUCTURED
         {
-            shared.sa = crate::sa::SaIndex::build(base, new);
+            self.sa = crate::sa::SaIndex::build(self.base, new);
         }
-        shared
+        self
     }
 
     /// Whether the parse of `new` prices literals with the mixed model: in heavily changed
@@ -3159,6 +3169,35 @@ impl<'a> Shared<'a> {
                 .base_index
                 .bucket(new, i)
                 .any(|p| match_len(&self.base[p..], &new[i..i + UNMATCHED_LEN]) == UNMATCHED_LEN);
+            tried += 1;
+            missed += usize::from(!found);
+        }
+        missed * 100 / tried
+    }
+
+    /// Percentage of `UNMATCHED_SAMPLES` positions spread over `new` whose next
+    /// `UNMATCHED_LEN` bytes are nowhere in the base: as `unmatched_share`, but samples in the
+    /// common prefix and suffix count as found, and the others are also looked up from the
+    /// next `index_step - 1` positions, so that an index of every `index_step`th base position
+    /// finds them. (`unmatched_share` looks up each sample's own position in whatever the
+    /// index holds: text's index of every 8th position at levels 2 and 3, or one of only the
+    /// base around the edits, reported 11 MB of YAML with a 61-byte edit as 62–87% unmatched,
+    /// and level 2 built the suffix array over all of it: 17 ms became 0.68 s.)
+    fn missing_share(&self, new: &[u8]) -> usize {
+        let last = new.len().saturating_sub(UNMATCHED_LEN + self.index_step);
+        if last == 0 {
+            return 0;
+        }
+        let step = (last / UNMATCHED_SAMPLES).max(1);
+        let (mut tried, mut missed) = (0, 0);
+        for i in (0..last).step_by(step) {
+            let want = &new[i..i + UNMATCHED_LEN];
+            let kept = i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
+            let found = kept || (0..self.index_step).any(|j| {
+                self.base_index.bucket(new, i + j).any(|p| {
+                    p >= j && match_len(&self.base[p - j..], want) == UNMATCHED_LEN
+                })
+            });
             tried += 1;
             missed += usize::from(!found);
         }
