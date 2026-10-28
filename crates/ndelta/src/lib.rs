@@ -657,9 +657,35 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     Some(if layered.len() < plain.len() { layered } else { plain })
 }
 
+/// Archives at least this large whose changed entries the stream encoder codes as groups
+/// ([`stream::plans_groups`]) are encoded by it in memory too: the group codes the changed
+/// entry against its counterpart alone, where the whole-input parse thins its index over all
+/// the others: a 5 GB stored zip whose 1.7 GB kernel tar changed took 4,555,312 bytes in memory
+/// and takes 3,871,120 (the tars alone 3,879,240), CPU 75 -> 55 s, peak heap 1.4 -> 5.5 GB (the
+/// entry on both sides). Smaller archives are not measured; `NDT_ARCHSTREAM` sets the size.
+#[cfg(feature = "std")]
+const ARCHIVE_STREAM_FROM: usize = if cfg!(test) { 1 << 22 } else { 1 << 30 };
+
+/// The stream encoder's delta of an archive [`ARCHIVE_STREAM_FROM`] or larger with a changed
+/// entry it codes as a group, else `None`. Groups' own encodes (`big_streams`) never stream.
+#[cfg(feature = "std")]
+fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+    let from = tune::get("ARCHSTREAM", ARCHIVE_STREAM_FROM);
+    if new.len() < from.max(stream::MIN_STREAMED) || options.big_streams || !stream::plans_groups(base, new, options) {
+        return None;
+    }
+    let mut out = Vec::new();
+    encode_stream(base, new, new.len() as u64, &mut out, options).ok()?;
+    Some(out)
+}
+
 /// Encodes `new` as a delta against `base` with the given options.
 #[must_use]
 pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "std")]
+    if let Some(delta) = as_stream(base, new, options) {
+        return delta;
+    }
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;
@@ -682,6 +708,10 @@ pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    #[cfg(feature = "std")]
+    if let Some(delta) = as_stream(base, new, options) {
+        return delta;
+    }
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;

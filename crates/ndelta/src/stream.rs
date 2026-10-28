@@ -22,6 +22,9 @@ use crate::{
 /// enough windows to keep every thread busy, and each picks its own layout (in tests 1 MiB).
 const STREAM_SEGMENT_LOG: u32 = if cfg!(test) { 20 } else { 23 };
 
+/// New data shorter than this is not streamed: [`encode_stream`] codes it in memory.
+pub(crate) const MIN_STREAMED: usize = 2 << STREAM_SEGMENT_LOG;
+
 fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
@@ -363,6 +366,28 @@ impl<'a> Walker<'a> {
     }
 }
 
+/// Whether streaming `new` would code a changed archive entry of it as a group: the walk of
+/// [`Walker::walk`] over data already in memory.
+pub(crate) fn plans_groups(base: &[u8], new: &[u8], options: Options) -> bool {
+    let mut walker = Walker::new(base, options);
+    let mut at = 0;
+    while walker.next.is_some() {
+        let Some(len) = new.get(at..).and_then(crate::zip::local_header_len) else { return false };
+        let Some(entry) = new.get(at..at + len).and_then(|head| crate::zip::local_entry(head, at as u64)) else {
+            return false;
+        };
+        let Some(data_end) = usize::try_from(entry.compressed).ok().and_then(|n| (at + len).checked_add(n)) else {
+            return false;
+        };
+        if walker.plan(&entry, at, data_end).is_some() {
+            return true;
+        }
+        walker.index += 1;
+        at = data_end;
+    }
+    false
+}
+
 /// `len` bytes of the pending segments from new position `at`, if they have been read.
 fn gather(pending: &VecDeque<(usize, Vec<u8>)>, at: usize, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
@@ -596,7 +621,7 @@ pub fn encode_stream(
     let segment = 1usize << STREAM_SEGMENT_LOG;
     let total =
         usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    if total < 2 * segment {
+    if total < MIN_STREAMED {
         let data = read_window(&mut new, total)?;
         if data.len() != total {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -1063,5 +1088,10 @@ mod tests {
         assert!(back == new);
         assert!(crate::decode(&base, &with).unwrap() == new);
         assert!(with.len() < without.len(), "{} vs {}", with.len(), without.len());
+        // In memory the archive takes the same path (it is above the test's
+        // `ARCHIVE_STREAM_FROM`).
+        let options = Options::default().threads(2);
+        assert!(crate::encode_with(&base, &new, options) == with);
+        assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
     }
 }
