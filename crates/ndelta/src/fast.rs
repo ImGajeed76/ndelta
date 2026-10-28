@@ -1666,7 +1666,7 @@ pub(crate) fn decode_into(
             return crate::fast2::decode(base, r, new_len, cursor, out);
         }
     }
-    let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout)?;
+    let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout, new_len)?;
     let t = set_tables(set);
     let field_tables = approx
         .as_mut()
@@ -1858,13 +1858,14 @@ fn read_header<'a>(
     base: &[u8],
     set: usize,
     approx_layout: bool,
+    new_len: usize,
 ) -> Result<(Fitted, Option<ApproxDecoder<'a>>), Error> {
     if set >= SETS.len() {
         return Err(Error::Corrupt);
     }
     let fitted = read_tables(r)?;
     let approx = if approx_layout {
-        Some(read_approx(r, base)?)
+        Some(read_approx(r, base, new_len)?)
     } else {
         None
     };
@@ -1899,6 +1900,7 @@ fn field_slots(tables: &[Vec<Option<Table>>], left: u32) -> Vec<Slot<'_>> {
 fn read_approx<'a>(
     r: &mut crate::fse::Reader<'a>,
     base: &[u8],
+    new_len: usize,
 ) -> Result<ApproxDecoder<'a>, Error> {
     let repeats = read_gamma(r)?;
     let gaps = repeats == GAPS_MARK;
@@ -1944,8 +1946,10 @@ fn read_approx<'a>(
     let front = r.split_front(decisions.checked_add(coded).ok_or(Error::Corrupt)?)?;
     let (decisions, coded) = front.split_at(decisions);
     let mut pos = 0;
-    // Literals take at least a bit each in any coding.
-    if count > coded.len().saturating_mul(8).saturating_add(64) {
+    // Each literal is a byte of the output. (Not "at least a bit each": rANS codes a run of
+    // one byte in less, and pe-x64 dasel 3.11.0 -> 3.11.1 at -2 on 8 threads had a segment
+    // with 481 literals in 40 bytes, which that bound refused.)
+    if count > new_len {
         return Err(Error::Corrupt);
     }
     let literals = crate::rans::decode(coded, &mut pos, count)?;
@@ -2086,6 +2090,22 @@ mod tests {
         }
         let both = encode_approx(&base, &new, &ops, 0, true);
         assert_eq!(decode(&base, &both, new.len(), 0).ok(), Some(new));
+    }
+
+    /// Literals coded in less than a bit each (a run of one byte) decode.
+    #[test]
+    fn approximate_layout_takes_literals_below_a_bit() {
+        let (base, _) = recompiled();
+        let mut new = base[..30_000].to_vec();
+        new.resize(34_000, 0);
+        new.extend_from_slice(&base[30_000..]);
+        let ops = [
+            (Some(Src::Rep(0)), 30_000),
+            (None, 4000),
+            (Some(Src::Rep(0)), base.len() - 30_000),
+        ];
+        let delta = encode_approx_in(&base, &new, &ops, 0, false).0;
+        assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new));
     }
 
     /// Decodes damaged and cut copies of `delta`, which must not panic.
