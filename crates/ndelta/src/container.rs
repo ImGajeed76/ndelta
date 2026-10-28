@@ -206,6 +206,11 @@ fn adler32(data: &[u8]) -> u32 {
 /// in 95 ms), document text 2.4–4.4.
 const PNG_REBUILD_COST: usize = 6;
 
+/// Percent of level 1's inner delta that level 2's is assumed to reach at least (see
+/// [`encode`]): 288 container pairs at level 2 had 0.178-1.0 of it (median 0.957); 15 kept
+/// every pair the container won and skipped 74% of the expanded data's coding.
+const INNER_FLOOR_PERCENT: usize = 15;
+
 /// The decoder's work rebuilding a stream of `plain` bytes, in document bytes.
 const fn rebuild_work(plain: usize, png: bool) -> usize {
     if png { plain * PNG_REBUILD_COST } else { plain }
@@ -987,7 +992,8 @@ pub(crate) fn encode(
     new: &[u8],
     options: Options,
     png: bool,
-) -> Option<(Vec<u8>, usize, bool)> {
+    budget: usize,
+) -> Result<(Vec<u8>, usize, bool), bool> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
@@ -997,7 +1003,7 @@ pub(crate) fn encode(
     let big = options.big_streams;
     let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big });
     if found.is_empty() {
-        return None;
+        return Err(false);
     }
     let verbatim: alloc::collections::BTreeSet<(usize, u64)> = base_streams
         .iter()
@@ -1035,7 +1041,7 @@ pub(crate) fn encode(
     }
     drop(found);
     if manifest.is_empty() {
-        return None;
+        return Err(false);
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
@@ -1073,20 +1079,38 @@ pub(crate) fn encode(
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
-    let inner = crate::encode_with(&base_plain, &body, options.containers(false));
     let rebuilt: usize = plain_ranges
         .iter()
         .zip(&manifest)
         .map(|(r, m)| rebuild_work(r.len(), m.1.png()))
         .sum();
     let work = rebuilt + base_plain.len();
+    if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
+        return Err(scan.png);
+    }
+    let inner = crate::encode_with(&base_plain, &body, options.containers(false));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: new {rebuilt} base {} delta {}", base_plain.len(), inner.len());
     }
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
-    Some((out, work, scan.png))
+    Ok((out, work, scan.png))
+}
+
+/// Whether level 2 would refuse a container whose expanded data is `plains` (base, new) and
+/// whose decoder rebuilds `work` bytes, against `budget`, the plain delta. Before the inner
+/// delta, level 1's of the same data bounds it from below (no level 2 inner delta was under
+/// 0.178 of it, 288 container pairs): where the charge and that bound already reach the plain
+/// delta and the container could not be sure (`CONTAINER_SURE`), it is not coded.
+fn beyond_budget((base, new): (&[u8], &[u8]), work: usize, budget: usize, new_len: usize, options: Options) -> bool {
+    if options.tuned().level != 2 || budget == usize::MAX {
+        return false;
+    }
+    let charge = work / crate::tune::get("REBUILD", crate::REBUILD_PER_BYTE);
+    let quick = crate::encode_with(base, new, Options { level: 1, ..options.containers(false) });
+    let floor = charge + quick.len() * INNER_FLOOR_PERCENT / 100;
+    floor >= budget && floor.saturating_mul(crate::CONTAINER_SURE) > new_len
 }
 
 /// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth

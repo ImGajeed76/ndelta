@@ -6,7 +6,17 @@
 //! the parse (stats example, `NDOPS=1`); copies of at least LONG bytes (default 32) stay copies
 //! at COPY_BITS each (default 24), plus 2 bits per switch between copies and modelled bytes.
 
-#![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::bool_to_int_with_if,
+    clippy::needless_range_loop,
+    clippy::doc_markdown
+)]
 
 const ORDERS: [usize; 5] = [1, 2, 3, 4, 6];
 const TABLE_BITS: u32 = 22;

@@ -512,7 +512,7 @@ pub(crate) const DEFAULT_LEVEL: u8 = 3;
 
 /// A container delta at most `1 / CONTAINER_SURE` of the new data's size is kept without
 /// computing the plain delta.
-const CONTAINER_SURE: usize = 16;
+pub(crate) const CONTAINER_SURE: usize = 16;
 
 /// Bytes of streams a container decoder inflates or deflates per byte of delta they are worth
 /// at 100 Mbit/s: 2.4–4.4 ns per stream byte (docx, ods, PDF pairs), 80 ns per delta byte.
@@ -799,19 +799,27 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // paid for their rebuild there (0 of 162 matrix pairs smaller, 37% of the CPU time;
         // gitea 28.0.0 -> 28.1.0 11.0 -> 2.8 s for the same bytes); level 3 keeps them (11 of
         // 162 smaller, gitea 1.93x).
-        let expanded = (options.containers
+        let expand = options.containers
             && options.tuned().level > 1
             && !(options.tuned().level == 2 && filter::executable(new))
-            && tune::get("CONTAINERS", 1) == 1)
-            .then(|| container::encode(base, new, options, true))
-            .flatten();
+            && tune::get("CONTAINERS", 1) == 1;
+        #[cfg(not(feature = "containers"))]
+        let expand = false;
+        // Level 2 codes the plain delta first, the budget a container must beat with its
+        // rebuild charge (`container::encode`; office documents' level 2 encode 22x level 1's
+        // for containers that then lost).
+        let level2 = options.tuned().level == 2;
+        let plain = (expand && level2).then(|| plain_delta(base, new, options));
+        #[cfg(feature = "containers")]
+        let budget = plain.as_ref().map_or(usize::MAX, Vec::len);
+        #[cfg(feature = "containers")]
+        let expanded = if expand { container::encode(base, new, options, true, budget) } else { Err(false) };
         #[cfg(not(feature = "containers"))]
         let expanded: Option<(Vec<u8>, usize, bool)> = None;
         // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds
         // against the bytes saved, as at 100 Mbit/s (an arXiv paper's PDF: 1,177,246 bytes
         // decoded in 420 ms, through 204 MB of streams; plain, 1,591,311 in 13 ms). Where
         // bandwidth is scarcer, levels 3 and up keep the containers.
-        let level2 = options.tuned().level == 2;
         let weigh = |(delta, work, _): (Vec<u8>, usize, bool)| {
             let weight = if level2 { work / tune::get("REBUILD", REBUILD_PER_BYTE) } else { 0 };
             (delta, weight)
@@ -821,9 +829,11 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // too (odt edits of 295 bytes otherwise came to 22,682, plain).
         #[cfg(feature = "containers")]
         let without_png = match &expanded {
-            Some((_, _, true)) if level2 => container::encode(base, new, options, false).map(weigh),
+            Ok((_, _, true)) | Err(true) if level2 => container::encode(base, new, options, false, budget).ok().map(weigh),
             _ => None,
         };
+        #[cfg(feature = "containers")]
+        let expanded = expanded.ok();
         #[cfg(not(feature = "containers"))]
         let without_png: Option<(Vec<u8>, usize)> = None;
         let expanded = match (expanded.map(weigh), without_png) {
@@ -838,10 +848,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             // The table filters lost only where the container layer found streams.
             None if matches!(choice, Some(filter::ELF_RELA | filter::PE_TABLES)) => Vec::new(),
             expanded => {
-                let body = encode_at_least_as_small(base, new, options.tuned());
-                let mut delta = Vec::with_capacity(1 + body.len());
-                delta.push(VERSION_BYTE);
-                delta.extend_from_slice(&body);
+                let delta = plain.unwrap_or_else(|| plain_delta(base, new, options));
                 match expanded {
                     Some((expanded, weight)) if expanded.len() + weight < delta.len() => expanded,
                     _ => delta,
@@ -857,6 +864,15 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         }
         None => Unfiltered::Done(delta),
     }
+}
+
+/// The delta without the container layer.
+fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let body = encode_at_least_as_small(base, new, options.tuned());
+    let mut delta = Vec::with_capacity(1 + body.len());
+    delta.push(VERSION_BYTE);
+    delta.extend_from_slice(&body);
+    delta
 }
 
 /// Level 2's choice for mostly new binary data (fonts with new outlines, variable fonts): one
