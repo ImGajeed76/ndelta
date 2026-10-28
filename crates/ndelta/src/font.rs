@@ -869,7 +869,7 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 /// A delta of `new` against `base` through the transform, if `new` is a TrueType font it gives
 /// back (`inner` codes the transformed forms).
 pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<Vec<u8>> {
-    let t_new = transform(new)?;
+    let t_new = transform(new).filter(|t| t.len() <= transformed_limit(new.len()))?;
     let t_base = transform(base);
     let mut out = vec![FONT_BYTE];
     write_varint(&mut out, new.len() as u64);
@@ -907,9 +907,15 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     } else {
         base
     };
-    // The transformed form runs to a little more than the font at most (triplets, counts).
-    let t = crate::decode_with_limit(base, inner, len.saturating_mul(2).saturating_add(1 << 16))?;
+    let t = crate::decode_with_limit(base, inner, transformed_limit(len))?;
     untransform(&t, len)
+}
+
+/// The most a font of `len` bytes may take transformed: a little more than the font for real
+/// ones (triplets, counts), but repeated flags and zero coordinates of a degenerate one cost
+/// a byte a point there; the encoder codes such a font as it is.
+fn transformed_limit(len: usize) -> usize {
+    len.saturating_mul(2).saturating_add(1 << 16)
 }
 
 #[cfg(test)]
@@ -1076,6 +1082,29 @@ mod tests {
             let _ = crate::decode(&base, &bad);
             let _ = crate::decode(&base, &delta[..i]);
         }
+    }
+
+    /// A degenerate font (thousands of points that do not move, a byte of flags per 128) that
+    /// transforms to more than its decoder accepts is coded as it is, and decodes.
+    #[test]
+    fn fonts_transforming_too_large_are_coded_as_they_are() {
+        let glyph = |n: usize, il: usize| {
+            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, end: 0 };
+            let mut g = Vec::new();
+            g.extend_from_slice(&1i16.to_be_bytes());
+            g.extend_from_slice(&[0; 8]);
+            g.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+            g.extend_from_slice(&(il as u16).to_be_bytes());
+            g.extend((0..il).map(|k| k as u8));
+            encode_points(&o, 3, &mut g, &mut Vec::new());
+            g
+        };
+        let base = font(&(0..60).map(|k| glyph(20_000 + k, 0)).collect::<Vec<_>>(), true);
+        let new = font(&(0..60).map(|k| glyph(20_000 + k, k % 3)).collect::<Vec<_>>(), true);
+        let t = transform(&new).expect("a transformable font");
+        assert!(t.len() > transformed_limit(new.len()), "{} of {}", t.len(), new.len());
+        let delta = crate::encode_with(&base, &new, crate::Options::level(3));
+        assert_eq!(crate::decode(&base, &delta).ok(), Some(new));
     }
 
     /// Fonts of several pieces ([`STREAM_PIECE`], [`GLYPH_PIECE`]) come back, and damage
