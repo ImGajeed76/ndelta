@@ -380,14 +380,14 @@ mod tests {
             let alphabet = [2, 3, 4, 16, 256][round % 5];
             let len = rng.below(if round % 7 == 0 { 600 } else { 90 });
             #[allow(clippy::cast_possible_truncation)]
-            let haystack: Vec<u8> = (0..len).map(|_| rng.below(alphabet) as u8 + b'a').collect();
+            let haystack: Vec<u8> = (0..len).map(|_| (rng.below(alphabet) as u8).wrapping_add(b'a')).collect();
             let n = rng.below(if round % 11 == 0 { 70 } else { 12 });
             let needle: Vec<u8> = if len > n && rng.below(2) == 0 {
                 let at = rng.below(len - n + 1);
                 haystack[at..at + n].to_vec()
             } else {
                 #[allow(clippy::cast_possible_truncation)]
-                (0..n).map(|_| rng.below(alphabet) as u8 + b'a').collect()
+                (0..n).map(|_| (rng.below(alphabet) as u8).wrapping_add(b'a')).collect()
             };
             let expected = memchr::memmem::find(&haystack, &needle);
             for (name, find) in &versions {
