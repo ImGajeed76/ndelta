@@ -1045,6 +1045,8 @@ pub(crate) fn encode(
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
+    // The decoder's bound: corrections pay against a stream's delta, not its length.
+    if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(false); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
