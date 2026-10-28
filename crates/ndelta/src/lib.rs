@@ -76,7 +76,9 @@ mod stream;
 mod math;
 mod sync;
 mod tune;
-#[cfg(feature = "containers")]
+// Also with `std` alone: the stream encoder walks zip headers (and does nothing with them
+// without the `containers` feature).
+#[cfg(any(feature = "containers", feature = "std"))]
 mod zip;
 
 /// What `std`'s prelude has and `core`'s lacks.
