@@ -631,9 +631,21 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     if !options.fonts || options.tuned().level < 3 {
         return None;
     }
+    if !font::may_be_font(new) {
+        return None;
+    }
     let inner = options.fonts(false);
-    let layered = font::encode(base, new, inner)?;
-    let plain = encode_with(base, new, inner);
+    // Both deltas at once: a font is one or two segments, so either alone leaves most threads
+    // idle (Cascadia Code VTT sources, 1.1-1.6 MB: level 3 took 0.15-0.66 s, hdiffz 0.04-0.16).
+    // Where the font does not transform, the plain delta is the one the caller would code.
+    let mut both = parallel(2, options.thread_count().min(2), |k| match k {
+        0 => font::encode(base, new, inner),
+        _ => Some(encode_with(base, new, inner)),
+    });
+    let plain = both.pop().flatten()?;
+    let Some(layered) = both.pop().flatten() else {
+        return Some(plain);
+    };
     // Below level 6 the layer must also save what its decoding costs at 1 Mbit/s: about 4 ns
     // per font byte (median of 390 pairs at level 3), 1/`FONT_MARGIN` byte of delta per byte.
     // Near-ties are left plain (2 bytes saved for 2.8 ms more): 45 of 390 pairs, font deltas

@@ -551,6 +551,12 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
 }
 
 /// The font `d` in transformed form, if it is a TrueType font the transform gives back.
+/// Whether `d` has a TrueType font's table directory with `glyf`, `loca` and `head` (cheap: no
+/// glyph is read).
+pub(crate) fn may_be_font(d: &[u8]) -> bool {
+    d.len() >= MIN_FONT && sfnt(d).is_some()
+}
+
 pub(crate) fn transform(d: &[u8]) -> Option<Vec<u8>> {
     let out = transform_unchecked(d)?;
     (untransform(&out, d.len()).ok()? == d).then_some(out)
