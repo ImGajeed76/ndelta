@@ -992,27 +992,45 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     } else {
         options
     };
-    let body = encode_body(base, new, options);
+    // The levels coded, highest first; the smallest delta wins, a higher level on ties.
+    let mut chain = vec![options];
     // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
     // parse, sometimes smaller (fonts: 12,433 against 14,224 bytes); on text level 1 decoded
     // slower (a CSV in 12 ms against 6).
     if level == 2 && !encode::looks_textual(new) {
-        let below = encode_body(base, new, Options { level: 1, ..options });
-        return if below.len() < body.len() { below } else { body };
+        chain.push(Options { level: 1, ..options });
     }
     // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
     // straight to level 3.
-    let fallback = tune::get("FALLBACK", usize::from(level) - 1);
-    if level <= 2 || level == DEFAULT_LEVEL || fallback == 0 || options.single {
-        return body;
+    if !options.single {
+        loop {
+            let last = chain[chain.len() - 1].level.min(Options::MAX_LEVEL);
+            let fallback = tune::get("FALLBACK", usize::from(last) - 1);
+            if last <= 2 || last == DEFAULT_LEVEL || fallback == 0 {
+                break;
+            }
+            let lower = u8::try_from(fallback.min(usize::from(last) - 1)).unwrap_or(DEFAULT_LEVEL);
+            // Level 6's level 5 takes the random-data rule above too, and then stops there.
+            if lower == 5 && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
+                chain.push(Options { level: lower, single: true, ..options });
+                break;
+            }
+            chain.push(Options { level: lower, ..options });
+        }
     }
-    let lower = Options {
-        level: u8::try_from(fallback.min(usize::from(level) - 1)).unwrap_or(DEFAULT_LEVEL),
-        ..options
-    };
-    let below = encode_at_least_as_small(base, new, lower);
-    if below.len() < body.len() { below } else { body }
+    // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
+    // coded at once (larger ones fill every thread on their own).
+    let threads = if new.len() < PARALLEL_BODIES_BELOW { options.thread_count().min(chain.len()) } else { 1 };
+    let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k]));
+    bodies
+        .into_iter()
+        .rev()
+        .reduce(|below, body| if below.len() < body.len() { below } else { body })
+        .unwrap_or_default()
 }
+
+/// Inputs below this size code the bodies of [`encode_at_least_as_small`] in parallel.
+const PARALLEL_BODIES_BELOW: usize = 4 << 20;
 
 /// A delta without its version byte.
 fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
