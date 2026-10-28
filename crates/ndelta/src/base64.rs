@@ -14,10 +14,14 @@ pub(crate) const BASE64_BYTE: u8 = crate::BASE64_BYTE;
 /// Runs of fewer characters stay text (a SHA-512 integrity hash is 88).
 const MIN_RUN: usize = 256;
 /// The layer is tried when the new data has at least this many characters in runs that look
-/// encoded ([`looks_encoded`]), and they are at least 1 / `MIN_SHARE` of it. Trying costs a
-/// second whole encode. Where the layer paid (notebooks, SVG images; 392 pairs, level 3) such
-/// runs were 15-100% of the new data; in executables and large JSON at most 0.6%, and their
-/// 1-8% "gains" came from shifted segment boundaries (yq: +-6% from zero padding alone).
+/// encoded ([`looks_encoded`]) and that the base does not hold as they are, and they are at
+/// least 1 / `MIN_SHARE` of it. Trying costs a second whole encode. Where the layer paid
+/// (notebooks, SVG images; 392 pairs, level 3) such runs were 15-100% of the new data; in
+/// executables and large JSON at most 0.6%, and their 1-8% "gains" came from shifted segment
+/// boundaries (yq: +-6% from zero padding alone). Runs the base holds as they are cost the plain
+/// delta a copy each: of 103 pairs that tried the layer (20 from text sets, 83 notebooks), all
+/// 48 whose encoded runs were all in the base lost with it (bip-0174: 34 against 358 bytes),
+/// and all 49 wins had 6-3,092 KB of runs the base did not hold.
 const MIN_TOTAL: usize = 4096;
 const MIN_SHARE: usize = 32;
 /// Bits per character (order 0) from which a run looks like encoded data: base64 of binary
@@ -277,13 +281,18 @@ fn expand(data: &[u8], runs: &[Run]) -> Vec<u8> {
 
 /// Data from which [`may_have_enough`] samples instead of reading it all.
 const SAMPLE_FROM: usize = 1 << 20;
+/// Stretches of characters it counts are at least this long: base64 comes in lines of 64 or
+/// 76 characters or in one line, while long identifiers and paths are 16-31 (the WHATWG HTML
+/// source: 1.8 times the share that passes from 16 characters, 0.06 from 32; notebooks 50-63
+/// either way).
+const SAMPLE_STRETCH: usize = 32;
 /// It reads one block of `SAMPLE_BLOCK` bytes in every `SAMPLE_STRIDE`.
 const SAMPLE_BLOCK: usize = 4096;
 const SAMPLE_STRIDE: usize = 1 << 16;
 
 /// Whether `data` may have enough base64 for the layer: false when blocks sampled from large
-/// data hold less than half of `1 / MIN_SHARE` in stretches of characters as long as a run's
-/// lines. Finding runs reads every byte on one thread before the encode (about 1 GB/s);
+/// data hold less than half of `1 / MIN_SHARE` in stretches of `SAMPLE_STRETCH` characters.
+/// Finding runs reads every byte on one thread before the encode (about 0.5 GB/s on text);
 /// where the layer paid, encoded runs were at least 15% of the data, elsewhere below 1%.
 fn may_have_enough(data: &[u8]) -> bool {
     if data.len() < SAMPLE_FROM {
@@ -297,13 +306,13 @@ fn may_have_enough(data: &[u8]) -> bool {
             if is_char(b) {
                 stretch += 1;
             } else {
-                if stretch >= MIN_LINE {
+                if stretch >= SAMPLE_STRETCH {
                     inside += stretch;
                 }
                 stretch = 0;
             }
         }
-        if stretch >= MIN_LINE {
+        if stretch >= SAMPLE_STRETCH {
             inside += stretch;
         }
     }
@@ -340,16 +349,22 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     if !may_have_enough(new) {
         return None;
     }
+    let enough = |chars: usize| chars >= MIN_TOTAL && chars >= new.len() / MIN_SHARE;
     let new_runs = runs(new);
-    let encoded = new_runs
+    let encoded: Vec<&[u8]> = new_runs
         .iter()
-        .filter(|r| looks_encoded(&new[r.start..r.end]))
-        .map(|r| r.end - r.start)
-        .sum::<usize>();
-    if encoded < MIN_TOTAL || encoded < new.len() / MIN_SHARE {
+        .map(|r| &new[r.start..r.end])
+        .filter(|text| looks_encoded(text))
+        .collect();
+    if !enough(encoded.iter().map(|text| text.len()).sum()) {
         return None;
     }
     let base_runs = runs(base);
+    let in_base: alloc::collections::BTreeSet<&[u8]> =
+        base_runs.iter().map(|r| &base[r.start..r.end]).collect();
+    if !enough(encoded.iter().filter(|text| !in_base.contains(*text)).map(|text| text.len()).sum()) {
+        return None;
+    }
     let inner = crate::encode_with(&expand(base, &base_runs), &expand(new, &new_runs), options);
     let mut out = vec![BASE64_BYTE];
     write_varint(&mut out, new.len() as u64);
