@@ -916,8 +916,17 @@ const DEX_PLAIN_BELOW: usize = 4096;
 /// default does not, to keep its speed, nor level 2, whose deltas are for fast decoding (level
 /// 1's of a CSV were smaller but decoded half as fast).
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    let body = encode_body(base, new, options);
     let level = options.level.min(Options::MAX_LEVEL);
+    // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
+    // level 4 does: its own body and the lower levels' came within 0.07% of level 4's at 2.5x
+    // the time (72 package pairs: CPU 1,244 -> 504 s, +0.07%, nftables +0.33%; 432 images
+    // 0.94x, +0.01%; fonts unchanged). Level 6 keeps all three.
+    let options = if level == 5 && !options.single && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
+        Options { single: true, ..options }
+    } else {
+        options
+    };
+    let body = encode_body(base, new, options);
     // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
     // parse, sometimes smaller (fonts: 12,433 against 14,224 bytes); on text level 1 decoded
     // slower (a CSV in 12 ms against 6).
