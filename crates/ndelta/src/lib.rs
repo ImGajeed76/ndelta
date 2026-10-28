@@ -762,9 +762,14 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     let delta = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
-        // as much as compressing them again, which loses wherever bandwidth is plentiful.
+        // as much as compressing them again, which loses wherever bandwidth is plentiful. So
+        // does level 2 in executables: their embedded streams (Go's compressed assets) never
+        // paid for their rebuild there (0 of 162 matrix pairs smaller, 37% of the CPU time;
+        // gitea 28.0.0 -> 28.1.0 11.0 -> 2.8 s for the same bytes); level 3 keeps them (11 of
+        // 162 smaller, gitea 1.93x).
         let expanded = (options.containers
             && options.tuned().level > 1
+            && !(options.tuned().level == 2 && filter::executable(new))
             && tune::get("CONTAINERS", 1) == 1)
             .then(|| container::encode(base, new, options, true))
             .flatten();
