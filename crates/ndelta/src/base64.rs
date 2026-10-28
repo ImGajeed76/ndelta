@@ -342,10 +342,14 @@ fn looks_encoded(text: &[u8]) -> bool {
     bits >= MIN_BITS
 }
 
-/// The layer's delta of `new` against `base`, if `new` has enough base64 text: the new data's
-/// runs (gap of other bytes before each, decoded length, layout), then an ordinary delta of
-/// the expanded new data against the expanded base, coded with `options`.
-pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+/// The runs of both inputs, where the layer is worth trying ([`plan`]).
+pub(crate) struct Plan {
+    new_runs: Vec<Run>,
+    base_runs: Vec<Run>,
+}
+
+/// The runs of `base` and `new` if `new` has enough encoded runs the base does not hold.
+pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
     if !may_have_enough(new) {
         return None;
     }
@@ -365,12 +369,20 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
     if !enough(encoded.iter().filter(|text| !in_base.contains(*text)).map(|text| text.len()).sum()) {
         return None;
     }
-    let inner = crate::encode_with(&expand(base, &base_runs), &expand(new, &new_runs), options);
+    Some(Plan { new_runs, base_runs })
+}
+
+/// The layer's delta of `new` against `base` along `plan`: the new data's runs (gap of other
+/// bytes before each, decoded length, layout), then an ordinary delta of the expanded new data
+/// against the expanded base, coded with `options`.
+pub(crate) fn encode_planned(base: &[u8], new: &[u8], plan: &Plan, options: Options) -> Vec<u8> {
+    let Plan { new_runs, base_runs } = plan;
+    let inner = crate::encode_with(&expand(base, base_runs), &expand(new, new_runs), options);
     let mut out = vec![BASE64_BYTE];
     write_varint(&mut out, new.len() as u64);
     write_varint(&mut out, new_runs.len() as u64);
     let mut at = 0;
-    for r in &new_runs {
+    for r in new_runs {
         write_varint(&mut out, (r.start - at) as u64);
         write_varint(&mut out, r.plain.len() as u64);
         write_varint(&mut out, r.line as u64);
@@ -378,7 +390,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8
         at = r.end;
     }
     out.extend_from_slice(&inner);
-    Some(out)
+    out
 }
 
 /// The run list of a delta of this layer and where the inner delta starts.
@@ -517,7 +529,7 @@ mod tests {
         };
         let (base, new) = (doc(&image, "first"), doc(&changed, "second"));
         let options = Options::level(3);
-        let layered = encode(&base, &new, options.base64(false)).unwrap();
+        let layered = encode_planned(&base, &new, &plan(&base, &new).unwrap(), options.base64(false));
         assert_eq!(layered[0], BASE64_BYTE);
         assert_eq!(decoded_len(&layered), Ok(new.len()));
         assert_eq!(decode(&base, &layered, usize::MAX).unwrap(), new);
