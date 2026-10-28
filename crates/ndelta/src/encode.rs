@@ -3718,8 +3718,8 @@ impl<'a> Shared<'a> {
         if crate::sync::env("NDCOST") {
             let b = crate::rc::cost::take();
             eprintln!(
-                "cost KB: copy flags {:.1} source {:.1} distances {:.1} lengths {:.1} literals {:.1}",
-                b[0] / 8e3, b[1] / 8e3, b[2] / 8e3, b[3] / 8e3, b[4] / 8e3
+                "cost bytes: copy flags {:.0} source {:.0} distances {:.0} lengths {:.0} literals {:.0}",
+                b[0] / 8.0, b[1] / 8.0, b[2] / 8.0, b[3] / 8.0, b[4] / 8.0
             );
         }
         cfg.approx_parse = parser.inexact;
