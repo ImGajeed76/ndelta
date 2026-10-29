@@ -155,8 +155,12 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
         if start.checked_add(size).is_none_or(|end| end > limit) {
             return Err(Error::TooLarge);
         }
-        out.reserve(size);
+        // With slack for the block decoder's sixteen-byte copies, so that the last block
+        // does not move the whole output.
+        out.reserve(size + 64);
     }
+    // Blocks never write past the declared size (they would be corrupt): their room ends there.
+    let cap = content_size.map_or(limit, |size| start + size as usize);
     let mut state = block::State::new();
     loop {
         let h = data.get(at..at + 3).ok_or(Error::Truncated)?;
@@ -188,7 +192,9 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
                     return Err(Error::Corrupt);
                 }
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
-                state.decode_block(body, out, refs, limit, block_max)?;
+                state.decode_block(body, out, refs, cap, block_max).map_err(|e| {
+                    if e == Error::TooLarge && cap < limit { Error::Corrupt } else { e }
+                })?;
                 at += size;
             }
             _ => return Err(Error::Corrupt),
@@ -239,6 +245,7 @@ fn block_walk_inner(data: &[u8], wanted: usize, seqs: &mut Sequences) -> Vec<(us
     let mut out = Vec::new();
     let Ok(FrameHeader { mut at, .. }) = frame_header(data) else { return out };
     let mut state = block::State::new();
+    state.record = true;
     let mut content = Vec::new();
     loop {
         let Some(h) = data.get(at..at + 3) else { return out };

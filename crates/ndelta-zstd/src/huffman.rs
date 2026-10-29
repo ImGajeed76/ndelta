@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
-use crate::bits::Backward;
+use crate::bits::{Backward, Container};
 use crate::fse;
 
 /// Longest code.
@@ -109,24 +109,51 @@ impl Table {
         Ok(Self { bits, entries })
     }
 
-    /// Decodes `count` symbols from the stream `data`, which they must use up exactly.
-    fn decode_stream(&self, data: &[u8], count: usize, out: &mut Vec<u8>) -> Result<(), Error> {
-        let mut bits = Backward::new(data)?;
-        for _ in 0..count {
-            let (symbol, len) = self.entries[bits.peek(self.bits) as usize];
-            bits.skip(u32::from(len));
-            out.push(symbol);
+    /// Decodes `out.len()` symbols from the stream `data`, which they must use up exactly.
+    fn decode_stream(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let mut r = Container::new(data)?;
+        let mut parts = [out];
+        self.run(core::slice::from_mut(&mut r), &mut parts);
+        if r.finished() { Ok(()) } else { Err(Error::Corrupt) }
+    }
+
+    /// Decodes the symbols of `parts[k]` from `readers[k]`: the streams in turn, four symbols
+    /// each per refill (four codes of at most eleven bits fit the 57 bits a refill gives),
+    /// for as long as all have symbols left (the last part is shortest), then the rest.
+    #[inline(always)]
+    fn run<const N: usize>(&self, readers: &mut [Container<'_>], parts: &mut [&mut [u8]; N]) {
+        let entries = &self.entries[..];
+        let mask = entries.len() - 1;
+        let bits = self.bits;
+        let last = parts[N - 1].len();
+        let mut i = 0;
+        while i + 4 <= last {
+            for (r, p) in readers.iter_mut().zip(parts.iter_mut()) {
+                r.refill();
+                for slot in &mut p[i..i + 4] {
+                    let (symbol, n) = entries[r.peek(bits) & mask];
+                    r.skip(u32::from(n));
+                    *slot = symbol;
+                }
+            }
+            i += 4;
         }
-        if !bits.finished() {
-            return Err(Error::Corrupt);
+        for (r, p) in readers.iter_mut().zip(parts.iter_mut()) {
+            for slot in &mut p[i..] {
+                r.refill();
+                let (symbol, n) = entries[r.peek(bits) & mask];
+                r.skip(u32::from(n));
+                *slot = symbol;
+            }
         }
-        Ok(())
     }
 
     /// Decodes `size` literals from `data`, in one stream or in four (after a jump table).
     pub(crate) fn decode(&self, data: &[u8], size: usize, four: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+        let start = out.len();
+        out.resize(start + size, 0);
         if !four {
-            return self.decode_stream(data, size, out);
+            return self.decode_stream(data, &mut out[start..]);
         }
         let jump = data.get(..6).ok_or(Error::Corrupt)?;
         let len = |k: usize| usize::from(u16::from_le_bytes([jump[2 * k], jump[2 * k + 1]]));
@@ -135,31 +162,13 @@ impl Table {
             return Err(Error::Corrupt);
         }
         let part = size.div_ceil(4);
-        let last = size.checked_sub(3 * part).ok_or(Error::Corrupt)?;
+        size.checked_sub(3 * part).ok_or(Error::Corrupt)?;
         let streams = [&data[6..6 + a], &data[6 + a..6 + a + b], &data[6 + a + b..6 + a + b + c], &data[6 + a + b + c..]];
-        let mut readers = [Backward::new(streams[0])?, Backward::new(streams[1])?, Backward::new(streams[2])?, Backward::new(streams[3])?];
-        let start = out.len();
-        out.resize(start + size, 0);
+        let mut readers = [Container::new(streams[0])?, Container::new(streams[1])?, Container::new(streams[2])?, Container::new(streams[3])?];
         let (first, rest) = out[start..].split_at_mut(part);
         let (second, rest) = rest.split_at_mut(part);
         let (third, fourth) = rest.split_at_mut(part);
-        let mut parts = [first, second, third, fourth];
-        let mask = self.entries.len() - 1;
-        // The four streams in turn, for as long as all have symbols left (the last is shortest).
-        for i in 0..last {
-            for (r, p) in readers.iter_mut().zip(parts.iter_mut()) {
-                let (symbol, n) = self.entries[r.peek(self.bits) as usize & mask];
-                r.skip(u32::from(n));
-                p[i] = symbol;
-            }
-        }
-        for (r, p) in readers.iter_mut().zip(parts.iter_mut()).take(3) {
-            for slot in &mut p[last..] {
-                let (symbol, n) = self.entries[r.peek(self.bits) as usize & mask];
-                r.skip(u32::from(n));
-                *slot = symbol;
-            }
-        }
-        if readers.iter().all(Backward::finished) { Ok(()) } else { Err(Error::Corrupt) }
+        self.run(&mut readers, &mut [first, second, third, fourth]);
+        if readers.iter().all(Container::finished) { Ok(()) } else { Err(Error::Corrupt) }
     }
 }

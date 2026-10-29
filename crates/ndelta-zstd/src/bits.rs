@@ -84,32 +84,9 @@ impl<'a> Backward<'a> {
         v
     }
 
-    /// The next `n` bits without reading them.
-    #[inline(always)]
-    pub(crate) fn peek(&mut self, n: u32) -> u64 {
-        if n == 0 { 0 } else { self.window(n) }
-    }
-
-    /// Marks `n` bits as read.
-    #[inline(always)]
-    pub(crate) fn skip(&mut self, n: u32) {
-        let n = n as usize;
-        if self.left >= n {
-            self.left -= n;
-        } else {
-            self.over += n - self.left;
-            self.left = 0;
-        }
-    }
-
     /// Whether reads went past the start of the stream.
     pub(crate) fn overflowed(&self) -> bool {
         self.over > 0
-    }
-
-    /// Whether every bit was read, and no more.
-    pub(crate) fn finished(&self) -> bool {
-        self.left == 0 && self.over == 0
     }
 }
 
@@ -176,12 +153,27 @@ impl<'a> Container<'a> {
         }
     }
 
-    /// Reads `n` bits (at most 57 since the last refill).
+    /// Reads `n` bits (at most 57 since the last refill). Past the stream's start the value
+    /// is meaningless; [`Container::finished`] then fails.
     #[inline(always)]
     pub(crate) fn read(&mut self, n: u32) -> u64 {
-        let v = if n == 0 || self.consumed >= 64 { 0 } else { (self.bits << self.consumed) >> (64 - n) };
+        // Shifted in two steps so that `n == 0` gives 0 (as libzstd's `BIT_lookBits`).
+        let v = ((self.bits << (self.consumed & 63)) >> 1) >> ((63 - n) & 63);
         self.consumed += n;
         v
+    }
+
+    /// The next `n` bits (1 to 57 since the last refill) without reading them; zeros past the
+    /// stream's start.
+    #[inline(always)]
+    pub(crate) fn peek(&self, n: u32) -> usize {
+        ((self.bits << (self.consumed & 63)) >> (64 - n)) as usize
+    }
+
+    /// Marks `n` bits as read.
+    #[inline(always)]
+    pub(crate) fn skip(&mut self, n: u32) {
+        self.consumed += n;
     }
 
     /// Moves the window down so that at least 57 unread bits are in it, where the stream has

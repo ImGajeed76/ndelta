@@ -26,18 +26,19 @@ const MAX_OF: usize = 31;
 /// What a frame's blocks carry over: the last Huffman and sequence tables, repeat offsets.
 pub(crate) struct State {
     huffman: Option<huffman::Table>,
-    ll: Option<fse::Table>,
-    of: Option<fse::Table>,
-    ml: Option<fse::Table>,
+    ll: Option<SeqTable>,
+    of: Option<SeqTable>,
+    ml: Option<SeqTable>,
     reps: [usize; 3],
     literals: Vec<u8>,
-    /// The block's sequences: literal length, match length, offset.
+    /// The block's sequences (literal length, match length, offset), kept when `record`.
     pub(crate) seqs: Vec<(u32, u32, usize)>,
+    pub(crate) record: bool,
 }
 
 impl State {
     pub(crate) fn new() -> Self {
-        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(), seqs: Vec::new() }
+        Self { huffman: None, ll: None, of: None, ml: None, reps: [1, 4, 8], literals: Vec::new(), seqs: Vec::new(), record: false }
     }
 
     /// Decodes the compressed block `body`, appending to `out` (whose frame starts at
@@ -52,7 +53,7 @@ impl State {
     ) -> Result<(), Error> {
         let used = self.read_literals(body)?;
         let block_start = out.len();
-        self.sequences(&body[used..], out, start, limit)?;
+        self.sequences(&body[used..], out, start, limit, block_max)?;
         if out.len() - block_start > block_max {
             return Err(Error::Corrupt);
         }
@@ -112,17 +113,19 @@ impl State {
         Ok(header + compressed)
     }
 
-    /// Reads one sequence table description (mode `mode`) at the start of `data` into `slot`.
+    /// Reads one sequence table description (mode `mode`) at the start of `data` into `slot`,
+    /// with `value` giving each code's baseline and extra bits.
     fn table(
-        slot: &mut Option<fse::Table>,
+        slot: &mut Option<SeqTable>,
         mode: u8,
         data: &[u8],
         default: (&[i16], u32),
         (max_symbol, max_log): (usize, u32),
+        value: fn(usize) -> (u32, u8),
     ) -> Result<usize, Error> {
         match mode {
             0 => {
-                *slot = Some(fse::Table::new(default.0, default.1)?);
+                *slot = Some(SeqTable::new(&fse::Table::new(default.0, default.1)?, value));
                 Ok(0)
             }
             1 => {
@@ -130,12 +133,12 @@ impl State {
                 if usize::from(symbol) > max_symbol {
                     return Err(Error::Corrupt);
                 }
-                *slot = Some(fse::Table::rle(symbol));
+                *slot = Some(SeqTable::new(&fse::Table::rle(symbol), value));
                 Ok(1)
             }
             2 => {
                 let (table, used) = fse::Table::read(data, max_symbol, max_log)?;
-                *slot = Some(table);
+                *slot = Some(SeqTable::new(&table, value));
                 Ok(used)
             }
             _ => {
@@ -147,8 +150,9 @@ impl State {
         }
     }
 
-    /// Decodes the sequences section `data` and executes it.
-    fn sequences(&mut self, data: &[u8], out: &mut Vec<u8>, start: usize, limit: usize) -> Result<(), Error> {
+    /// Decodes the sequences section `data` and executes each sequence as it comes (at most
+    /// `block_max` bytes).
+    fn sequences(&mut self, data: &[u8], out: &mut Vec<u8>, start: usize, limit: usize, block_max: usize) -> Result<(), Error> {
         let byte = |k: usize| data.get(k).map(|&b| usize::from(b)).ok_or(Error::Truncated);
         let b0 = byte(0)?;
         let (count, mut at) = match b0 {
@@ -170,111 +174,175 @@ impl State {
         if modes & 3 != 0 {
             return Err(Error::Corrupt);
         }
-        at += Self::table(&mut self.ll, modes >> 6, &data[at..], (&fse::LL_DEFAULT, 6), (MAX_LL, 9))?;
-        at += Self::table(&mut self.of, (modes >> 4) & 3, &data[at..], (&fse::OF_DEFAULT, 5), (MAX_OF, 8))?;
-        at += Self::table(&mut self.ml, (modes >> 2) & 3, &data[at..], (&fse::ML_DEFAULT, 6), (MAX_ML, 9))?;
+        at += Self::table(&mut self.ll, modes >> 6, &data[at..], (&fse::LL_DEFAULT, 6), (MAX_LL, 9), ll_value)?;
+        at += Self::table(&mut self.of, (modes >> 4) & 3, &data[at..], (&fse::OF_DEFAULT, 5), (MAX_OF, 8), of_value)?;
+        at += Self::table(&mut self.ml, (modes >> 2) & 3, &data[at..], (&fse::ML_DEFAULT, 6), (MAX_ML, 9), ml_value)?;
         let (Some(ll), Some(of), Some(ml)) = (&self.ll, &self.of, &self.ml) else {
             return Err(Error::Corrupt);
         };
         let mut bits = Container::new(data.get(at..).ok_or(Error::Truncated)?)?;
-        let mut ll_state = fse::State::new(ll, &mut bits);
-        let mut of_state = fse::State::new(of, &mut bits);
-        let mut ml_state = fse::State::new(ml, &mut bits);
+        let mut ll_state = bits.read(ll.log) as usize;
+        let mut of_state = bits.read(of.log) as usize;
+        let mut ml_state = bits.read(ml.log) as usize;
         bits.refill();
         self.seqs.clear();
-        let mut total = self.literals.len();
+        let (ll, of, ml) = (&ll.states[..], &of.states[..], &ml.states[..]);
+        let mut reps = self.reps;
+        // Room for the block, and slack: copies go sixteen bytes at a time and are cut off.
+        let literals = &mut self.literals;
+        let lit_len = literals.len();
+        literals.resize(lit_len + WILD, 0);
+        let base = out.len();
+        let max_end = base + block_max.min(limit.saturating_sub(base));
+        // A guess at the block's size (blocks are often much smaller than the largest), widened
+        // when a sequence needs more: zeroing the room costs time.
+        let mut end = (base + lit_len + count * 32 + 4096).min(max_end);
+        out.resize(end + WILD, 0);
+        let (mut at, mut lit) = (base, 0usize);
         for k in 0..count {
-            let of_code = u32::from(of_state.symbol());
-            let ll_code = usize::from(ll_state.symbol());
-            let ml_code = usize::from(ml_state.symbol());
-            if of_code > MAX_OF as u32 || ll_code > MAX_LL || ml_code > MAX_ML {
+            // The states index tables of their size (`log` bits, bases below it), so these
+            // never miss; the codes were checked when the tables were read.
+            let (l, o, m) = (ll[ll_state & (ll.len() - 1)], of[of_state & (of.len() - 1)], ml[ml_state & (ml.len() - 1)]);
+            let offset_value = u64::from(o.value) + bits.read(u32::from(o.extra));
+            let match_len = m.value as usize + bits.read(u32::from(m.extra)) as usize;
+            bits.refill();
+            let lit_run = l.value as usize + bits.read(u32::from(l.extra)) as usize;
+            let offset = repeat_offset(&mut reps, offset_value, lit_run)?;
+            if k + 1 < count {
+                ll_state = usize::from(l.next) + bits.read(u32::from(l.bits)) as usize;
+                ml_state = usize::from(m.next) + bits.read(u32::from(m.bits)) as usize;
+                of_state = usize::from(o.next) + bits.read(u32::from(o.bits)) as usize;
+            }
+            bits.refill();
+            if self.record {
+                self.seqs.push((lit_run as u32, match_len as u32, offset));
+            }
+            if lit_run > lit_len - lit {
                 return Err(Error::Corrupt);
             }
-            let offset_value = (1u64 << of_code) + bits.read(of_code);
-            bits.refill();
-            let match_len = if ml_code < 32 {
-                ml_code + 3
-            } else {
-                let (base, extra) = ML_CODES[ml_code - 32];
-                base as usize + bits.read(extra) as usize
-            };
-            let lit_len = if ll_code < 16 {
-                ll_code
-            } else {
-                let (base, extra) = LL_CODES[ll_code - 16];
-                base as usize + bits.read(extra) as usize
-            };
-            let offset = repeat_offset(&mut self.reps, offset_value, lit_len)?;
-            bits.refill();
-            if k + 1 < count {
-                ll_state.update(&mut bits);
-                ml_state.update(&mut bits);
-                of_state.update(&mut bits);
-                bits.refill();
+            if lit_run + match_len > end - at {
+                end = widen(out, base, end, at + lit_run + match_len, max_end, limit)?;
             }
-            total += match_len;
-            self.seqs.push((lit_len as u32, match_len as u32, offset));
+            at = copy_sequence(literals, lit, lit_run, out, at, start, offset, match_len)?;
+            lit += lit_run;
         }
+        self.reps = reps;
         if !bits.finished() {
             return Err(Error::Corrupt);
         }
-        grow(out, total, limit)?;
-        execute(&self.seqs, &mut self.literals, out, start, total)
+        let rest = lit_len - lit;
+        if rest > end - at {
+            widen(out, base, end, at + rest, max_end, limit)?;
+        }
+        out[at..at + rest].copy_from_slice(&literals[lit..lit_len]);
+        literals.truncate(lit_len);
+        out.truncate(at + rest);
+        Ok(())
     }
 
+}
+
+/// A decoding table of sequence codes: per state the code's baseline and extra bits, and
+/// the next state's base and bits (as libzstd's `ZSTD_seqSymbol`).
+#[derive(Clone, Debug)]
+pub(crate) struct SeqTable {
+    log: u32,
+    states: Vec<SeqEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeqEntry {
+    value: u32,
+    extra: u8,
+    bits: u8,
+    next: u16,
+}
+
+impl SeqTable {
+    fn new(t: &fse::Table, value: fn(usize) -> (u32, u8)) -> Self {
+        let states = t
+            .states
+            .iter()
+            .map(|e| {
+                let (value, extra) = value(usize::from(e.symbol));
+                SeqEntry { value, extra, bits: e.bits, next: e.base }
+            })
+            .collect();
+        Self { log: t.log, states }
+    }
+}
+
+/// Literal length code `c` (at most [`MAX_LL`]): baseline and extra bits.
+fn ll_value(c: usize) -> (u32, u8) {
+    if c < 16 { (c as u32, 0) } else { (LL_CODES[c - 16].0, LL_CODES[c - 16].1 as u8) }
+}
+
+/// Match length code `c` (at most [`MAX_ML`]).
+fn ml_value(c: usize) -> (u32, u8) {
+    if c < 32 { (c as u32 + 3, 0) } else { (ML_CODES[c - 32].0, ML_CODES[c - 32].1 as u8) }
+}
+
+/// Offset code `c` (at most [`MAX_OF`]): the offset value is `1 << c` plus `c` bits.
+fn of_value(c: usize) -> (u32, u8) {
+    (1 << c, c as u8)
 }
 
 /// Bytes copied past the end of a run at most (sixteen at a time), as slack in the buffers.
 const WILD: usize = 32;
 
-/// Appends the literal runs and matches of `seqs` (`total` bytes in all) to `out`, whose frame
-/// starts at `start`: copies go sixteen bytes at a time into slack that is cut off at the end.
-fn execute(seqs: &[(u32, u32, usize)], literals: &mut Vec<u8>, out: &mut Vec<u8>, start: usize, total: usize) -> Result<(), Error> {
-    let lit_len = literals.len();
-    literals.resize(lit_len + WILD, 0);
-    let mut at = out.len();
-    let end = at + total;
+/// Makes room in `out` for the output of a block starting at `base` up to `needed`, at least
+/// twice the room up to `end` (at most `max_end`, else the block is corrupt or over `limit`);
+/// returns the new end of the room.
+#[cold]
+#[inline(never)]
+fn widen(out: &mut Vec<u8>, base: usize, end: usize, needed: usize, max_end: usize, limit: usize) -> Result<usize, Error> {
+    if needed > max_end {
+        return Err(if needed > limit { Error::TooLarge } else { Error::Corrupt });
+    }
+    let end = max_end.min(needed.max(base + 2 * (end - base)));
     out.resize(end + WILD, 0);
-    let mut lit = 0usize;
-    for &(ll, ml, offset) in seqs {
-        let (ll, ml) = (ll as usize, ml as usize);
-        if lit + ll > lit_len {
-            return Err(Error::Corrupt);
-        }
-        if ll <= 16 {
-            out[at..at + 16].copy_from_slice(&literals[lit..lit + 16]);
-        } else {
-            out[at..at + ll].copy_from_slice(&literals[lit..lit + ll]);
-        }
-        at += ll;
-        lit += ll;
-        let from = (at - start).checked_sub(offset).ok_or(Error::Corrupt)? + start;
-        if offset >= 16 {
-            // Sixteen at a time never reads what this copy writes.
-            let mut k = 0;
-            while k < ml {
-                out.copy_within(from + k..from + k + 16, at + k);
-                k += 16;
-            }
-        } else {
-            for k in 0..ml {
-                out[at + k] = out[from + k];
-            }
-        }
-        at += ml;
+    Ok(end)
+}
+
+/// Writes `run` literals from `literals[lit..]` and then a match of `len` bytes from `offset`
+/// back to `out[at..]` (whose frame starts at `start`), sixteen bytes at a time into slack
+/// past them; returns where the sequence ends.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn copy_sequence(literals: &[u8], lit: usize, run: usize, out: &mut [u8], mut at: usize, start: usize, offset: usize, len: usize) -> Result<usize, Error> {
+    if run <= 16 {
+        out[at..at + 16].copy_from_slice(&literals[lit..lit + 16]);
+    } else {
+        out[at..at + run].copy_from_slice(&literals[lit..lit + run]);
     }
-    let rest = lit_len - lit;
-    out[at..at + rest].copy_from_slice(&literals[lit..lit_len]);
-    at += rest;
-    literals.truncate(lit_len);
-    out.truncate(at);
-    if at != end {
-        return Err(Error::Corrupt);
+    at += run;
+    let from = (at - start).checked_sub(offset).ok_or(Error::Corrupt)? + start;
+    if offset >= 16 {
+        // Sixteen at a time never reads what this copy writes.
+        let mut k = 0;
+        while k < len {
+            out.copy_within(from + k..from + k + 16, at + k);
+            k += 16;
+        }
+    } else {
+        // The first bytes one at a time (they overlap what they read), then sixteen at a time
+        // from a multiple of the offset at least sixteen back: the same pattern.
+        let first = len.min(16);
+        for k in 0..first {
+            out[at + k] = out[from + k];
+        }
+        let back = offset * 16usize.div_ceil(offset);
+        let mut k = first;
+        while k < len {
+            out.copy_within(at + k - back..at + k - back + 16, at + k);
+            k += 16;
+        }
     }
-    Ok(())
+    Ok(at + len)
 }
 
 /// The match offset of `offset_value` after `lit_len` literals, updating the repeats `r`.
+#[inline(always)]
 fn repeat_offset(r: &mut [usize; 3], offset_value: u64, lit_len: usize) -> Result<usize, Error> {
     if offset_value > 3 {
         let offset = usize::try_from(offset_value - 3).map_err(|_| Error::Corrupt)?;

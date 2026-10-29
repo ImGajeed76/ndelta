@@ -108,6 +108,7 @@ dependencies = [
  "ndelta",
  "ndelta-deflate",
  "ndelta-xz",
+ "ndelta-zstd",
 ]
 
 [[package]]

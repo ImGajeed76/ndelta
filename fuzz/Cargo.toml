@@ -13,6 +13,7 @@ ndelta = { path = "../crates/ndelta" }
 ndelta-deflate = { path = "../crates/ndelta-deflate" }
 miniz_oxide = "0.9"
 ndelta-xz = { path = "../crates/ndelta-xz" }
+ndelta-zstd = { path = "../crates/ndelta-zstd" }
 
 [[bin]]
 name = "decode"
@@ -61,6 +62,13 @@ bench = false
 [[bin]]
 name = "base64"
 path = "fuzz_targets/base64.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd"
+path = "fuzz_targets/zstd.rs"
 test = false
 doc = false
 bench = false
