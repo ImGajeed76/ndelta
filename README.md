@@ -45,21 +45,63 @@ CLI has them all), so a library user builds only what their files need:
 
 | feature | what it adds | decoder size |
 |---|---|---|
-| `containers` | expands gzip, zip, PNG and PDF streams that zlib wrote | 365 KB with the three below |
-| `corrections` | also deflate streams other compressors wrote (rebuilt from corrections) | 62 KB |
+| `containers` | expands gzip, zip, PNG and PDF streams that zlib wrote | 386 KB with the three below |
+| `corrections` | also deflate streams other compressors wrote (rebuilt from corrections) | 67 KB |
 | `xz` | xz streams, rebuilt as liblzma 5.8 writes them | 81 KB |
-| `zstd` | zstd frames, rebuilt as the zstd tool writes them (e.g. `.pkg.tar.zst`) | 117 KB |
+| `zstd` | zstd frames, rebuilt as the zstd tool writes them (e.g. `.pkg.tar.zst`) | 122 KB |
 | `jvm` | DEX and Java class files renumbered before the delta | 42 KB |
-| `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 9 KB |
-| `fonts` | TrueType outlines turned into streams by field (as WOFF2 does) before the delta | 28 KB |
+| `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 8 KB |
+| `fonts` | TrueType outlines turned into streams by field (as WOFF2 does) before the delta | 43 KB |
 | `cm` | level 6's context-mixing literal coder (without it level 6 codes them as level 5) | 17 KB |
 
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`;
 encoders for such decoders switch it off (`Options::containers`, `::corrections`, `::xz`,
 `::zstd`, `::jvm`, `::base64`, `::cm`, `::fonts`; CLI `--no-...`). The core (levels 0–6, the filters for
-executables) is always built: 0.60 MB of decoder with `std`, 0.48 MB without.
+executables) is always built: 0.52 MB of decoder with `std`, 0.42 MB without; with every
+feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). Off by default:
+`knobs` (research switches read from `NDT_*` environment variables).
 
 ## Results
+
+**Milestone 8: four fresh held-out sets** (2026-10-29, ndelta `dc999c10`, every other tool on
+every pair, each set looked at once; c = ndelta's total size ÷ the smallest other tool's, the
+scenario columns = ndelta's time ÷ the fastest other tool's for the whole update; pairs above
+1 MiB timed once):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (257 files) | 1,028 | 0.96 / 0.90 (brotli -q11 -D) | 0.55–0.58 | 0.90–0.96 |
+| documents (38) | 152 | 0.96 / 0.90 (brotli -q11 -D) | 0.52–0.55 | 0.90–0.99 |
+| data (57) | 228 | 0.93 / – (brotli -q11 -D) | 0.54–0.65 | 0.93–0.99 |
+| fonts (23) | 91 | 0.72 / 0.70 (brotli -q11 -D) | 0.40–0.59 | 0.70–**1.01** |
+| images (29) | 105 | 0.34 / 0.33 (zstd -19 --patch-from) | 0.37–0.66 | 0.33–**1.00** |
+| Linux x64 executables (19 programs) | 57 | 0.83 / 0.83 (Zucchini + xz -9e) | 0.58–0.62 | 0.69–0.90 |
+| Windows x64 executables (19) | 57 | 0.93 / 0.92 (Zucchini + xz -9e) | 0.59–0.65 | 0.69–0.95 |
+| Arch packages (49) | 147 | 1.00 / 0.38 (brotli -q11 -D) | 0.39–0.85 | 0.38–**1.00** |
+
+ndelta wins 93 of the 96 scenario cells. It loses three 1:many cells at 100 Mbit/s against
+hdiffz, which decodes small deltas faster: fonts 1.014, images 1.0005, packages 1.0003. Data's
+level 6 is left out (its 44 MB JSON is over the run's level 6 bound). Packages are delta-coded
+as the `.zst` files they are up to level 5; level 6 rebuilds the zstd frames exactly.
+A recheck of ndelta alone after two decode-speed commits (`cf42099e`: inputs mapped from 64 KiB,
+small decodes' output pages populated at once; same sets and machine, the other tools' rows
+from the milestone) won all 96: fonts 0.988, images 0.991, packages 0.998.
+
+Tools, versions and exact command lines (`{b}` base, `{n}` new, `{d}` delta, `{o}` output, `{w}`
+the base size clamped to 64 MiB–2 GiB); each runs as `/usr/bin/time -f %M sh -c CMD` and every
+decoded file is compared with the new one (`research/tools/bigcorpus/bench.py`):
+
+| tool | version | encode | decode |
+|---|---|---|---|
+| ndelta -0 … -6 | static `dist` build | `ndelta encode -L {b} {n} -o {d}` | `ndelta decode {b} {d} -o {o}` |
+| gdelta, gdelta + zstd | 0.2.1 | `gdelta encode -q -f [-c zstd] {b} {n} -o {d}` | `gdelta decode -q -f {b} {d} -o {o}` |
+| xpatch | 0.4.2 | `xpatch encode -q -f -y -z {b} {n} -o {d}` | `xpatch decode -q -f -y {b} {d} -o {o}` |
+| xdelta3 (also `-9 -S lzma`) | 3.0.11 | `xdelta3 -e -f -D -R -B {w} -s {b} {n} {d}` | `xdelta3 -d -f -D -R -B {w} -s {b} {d} {o}` |
+| zstd --patch-from | 1.5.7 | `zstd -q -f -19 --long=31 --patch-from={b} {n} -o {d}` | `zstd -d -q -f --long=31 --memory=2048MB --patch-from={b} {d} -o {o}` |
+| bsdiff | 4.3 (Debian 4.3-23) | `bsdiff {b} {n} {d}` | `bspatch {b} {o} {d}` |
+| hdiffz | HDiffPatch 5.1.3 | `hdiffz -f -d -c-zstd {b} {n} {d}` | `hpatchz -f {b} {d} {o}` |
+| brotli -D | 1.1.0 | `brotli -q 11 --large_window=30 -f -D {b} -o {d} {n}` | `brotli -d --large_window=30 -f -D {b} -o {o} {d}` |
+| Zucchini + xz | Mozilla CI build, xz 5.8.1 | `zucchini -gen {b} {n} {d}.raw && xz -9e -c {d}.raw > {d}` | `xz -d -c {d} > {d}.raw && zucchini -apply {b} {d}.raw {o}` |
 
 **Milestone 4: three fresh held-out sets** (2026-10-21, ndelta `004e737f`, all other tools on
 every pair, each set looked at once; c = ndelta's total size ÷ the smallest other tool's, the
