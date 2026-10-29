@@ -289,6 +289,25 @@ pub fn set_decode_threads(threads: usize) {
     DECODE_THREADS.store(threads, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// See [`set_output_pages`].
+static OUTPUT_PAGES: sync::Once<fn(&mut [core::mem::MaybeUninit<u8>])> = sync::Once::new();
+
+/// Sets a function that decodes in this process call on the room they reserve for decoded
+/// output, before writing it; the first call sets it, later ones change nothing. A program
+/// can have the system back that room with memory at once (on Linux,
+/// `madvise(MADV_POPULATE_WRITE)`) rather than page by page as it is written. Output and
+/// deltas are the same either way.
+pub fn set_output_pages(prepare: fn(&mut [core::mem::MaybeUninit<u8>])) {
+    OUTPUT_PAGES.get_or_init(|| prepare);
+}
+
+/// Calls the function [`set_output_pages`] set, if any, on `room`.
+pub(crate) fn prepare_output(room: &mut [core::mem::MaybeUninit<u8>]) {
+    if let Some(prepare) = OUTPUT_PAGES.get() {
+        prepare(room);
+    }
+}
+
 /// See [`decode_threads`].
 pub(crate) const SEGMENTS_PER_THREAD: usize = 8;
 

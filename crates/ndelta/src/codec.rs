@@ -1520,6 +1520,7 @@ pub(crate) fn output_buffer(capacity: usize) -> Vec<u8> {
 /// Reserves room in `out` for `capacity` more bytes of decoded output, as [`output_buffer`].
 pub(crate) fn reserve_output(out: &mut Vec<u8>, capacity: usize) {
     out.reserve(if capacity >= HUGE_OUTPUT { capacity + HUGE_PAGE } else { capacity });
+    crate::prepare_output(&mut out.spare_capacity_mut()[..capacity]);
 }
 
 /// Output sizes from which [`output_buffer`] makes room for a huge page, and its size.
