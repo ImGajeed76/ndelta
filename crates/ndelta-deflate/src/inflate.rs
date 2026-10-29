@@ -115,6 +115,18 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
     Inflater::<false, false>::new(data, limit).run().map(|r| r.0)
 }
 
+/// As [`inflate`], for a stream whose plain text is said to be `size` bytes (a zip entry's
+/// header): room for that much is made at once, not grown by doubling (a 1.7 GB entry moved
+/// about 2 GB on its way).
+///
+/// # Errors
+/// As [`inflate`].
+pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream, Error> {
+    let mut i = Inflater::<false, false>::new(data, limit);
+    i.out.reserve(size.min(limit).saturating_sub(i.out.capacity()));
+    i.run().map(|r| r.0)
+}
+
 /// As [`inflate`], recording blocks and tokens.
 ///
 /// # Errors

@@ -190,6 +190,12 @@ impl BitWriter {
         self.out.len() * 8 + self.n as usize
     }
 
+    /// A writer whose first `bit` (below 8) bits are already taken: zero bits for the byte it
+    /// shares with what comes before.
+    pub(crate) fn starting_at(bit: u32) -> Self {
+        Self { out: Vec::new(), buf: 0, n: bit }
+    }
+
     /// Pads with zero bits to a byte boundary.
     pub(crate) fn align(&mut self) {
         while self.n > 0 {
@@ -234,6 +240,16 @@ impl Tree {
             fixed,
         }
     }
+}
+
+/// How a block is coded, and its bits (zlib's `opt_len` and `static_len`, which count every
+/// bit the block writes but its 3-bit header; a stored block's depend on where it starts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Choice {
+    Stored,
+    Fixed(u64),
+    /// And the last code length code sent (`max_blindex`).
+    Dynamic(u64, usize),
 }
 
 /// The block being collected and the stream written so far.
@@ -284,7 +300,7 @@ impl Blocks {
         b
     }
 
-    fn init_block(&mut self) {
+    pub(crate) fn init_block(&mut self) {
         self.lit.freq[..L_CODES].fill(0);
         self.dist.freq[..D_CODES].fill(0);
         self.bl.freq[..BL_CODES].fill(0);
@@ -621,6 +637,13 @@ impl Blocks {
     /// Ends the block (`stored` its plain text, if still in the window), as the last one or
     /// not, choosing the smallest of stored, fixed and dynamic coding as zlib does.
     pub(crate) fn flush(&mut self, stored: Option<&[u8]>, stored_len: usize, last: bool) {
+        let coding = self.choose(stored.is_some(), stored_len);
+        self.emit(coding, stored, last);
+    }
+
+    /// The coding zlib chooses for the block (stored only if `stored` may be), with the
+    /// trees built for it; its bits but for a stored block's.
+    pub(crate) fn choose(&mut self, stored: bool, stored_len: usize) -> Choice {
         let stored_len = stored_len as u64;
         let (mut opt_lenb, static_lenb, max_blindex);
         if self.stored_only {
@@ -641,25 +664,38 @@ impl Blocks {
                 opt_lenb = static_lenb;
             }
         }
-        if let Some(plain) = stored.filter(|_| stored_len + 4 <= opt_lenb) {
-            self.stored_block(plain, last);
+        if stored && stored_len + 4 <= opt_lenb {
+            Choice::Stored
         } else if static_lenb == opt_lenb {
-            self.bits.put(2 + u32::from(last), 3);
-            self.compress(true);
+            Choice::Fixed(3 + self.static_len)
         } else {
-            self.bits.put(4 + u32::from(last), 3);
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                self.bits.put(self.lit.max_code as u32 + 1 - 257, 5);
-                self.bits.put(self.dist.max_code as u32, 5);
-                self.bits.put(max_blindex as u32 + 1 - 4, 4);
+            Choice::Dynamic(3 + self.opt_len, max_blindex)
+        }
+    }
+
+    /// Writes the block as `choice` ([`Blocks::choose`]'s) says.
+    pub(crate) fn emit(&mut self, choice: Choice, stored: Option<&[u8]>, last: bool) {
+        match (choice, stored) {
+            (Choice::Stored, Some(plain)) => self.stored_block(plain, last),
+            (Choice::Stored | Choice::Fixed(_), _) => {
+                self.bits.put(2 + u32::from(last), 3);
+                self.compress(true);
             }
-            for &k in &BL_ORDER[..=max_blindex] {
-                self.bits.put(u32::from(self.bl.len[k]), 3);
+            (Choice::Dynamic(_, max_blindex), _) => {
+                self.bits.put(4 + u32::from(last), 3);
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    self.bits.put(self.lit.max_code as u32 + 1 - 257, 5);
+                    self.bits.put(self.dist.max_code as u32, 5);
+                    self.bits.put(max_blindex as u32 + 1 - 4, 4);
+                }
+                for &k in &BL_ORDER[..=max_blindex] {
+                    self.bits.put(u32::from(self.bl.len[k]), 3);
+                }
+                self.send_lengths(true);
+                self.send_lengths(false);
+                self.compress(false);
             }
-            self.send_lengths(true);
-            self.send_lengths(false);
-            self.compress(false);
         }
         self.init_block();
         if last {

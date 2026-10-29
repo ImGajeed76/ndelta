@@ -417,9 +417,15 @@ impl<'a> Signatures<'a> {
 }
 
 /// Inflates the raw deflate stream at the start of `data`: the bytes it takes and its plain
-/// text, if it is a complete stream of at most `limit` bytes of plain text.
-fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
-    let mut s = ndelta_deflate::inflate::inflate(data, limit).ok()?;
+/// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: that is
+/// what its zip header says it holds).
+fn inflate(data: &[u8], limit: usize, stated: bool) -> Option<(usize, Vec<u8>)> {
+    let mut s = if stated {
+        ndelta_deflate::inflate::inflate_sized(data, limit, limit)
+    } else {
+        ndelta_deflate::inflate::inflate(data, limit)
+    }
+    .ok()?;
     s.plain.shrink_to_fit();
     Some((s.consumed, s.plain))
 }
@@ -428,12 +434,12 @@ fn inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 /// entry's may be as large as its header says, any other only the usual size: candidates that
 /// fail after inflating gigabytes (a stream inside an executable of a zip) took 2.4 GB on their
 /// way to failing.
-fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> usize {
+fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> (usize, bool) {
     if !scan.big {
-        return stream_max;
+        return (stream_max, false);
     }
     let stated = if pdf { None } else { crate::zip::local_entry(&data[i..], 0) };
-    stated.and_then(|e| usize::try_from(e.size).ok()).map_or(MAX_STREAM_PLAIN, |size| size.min(stream_max))
+    stated.and_then(|e| usize::try_from(e.size).ok()).map_or((MAX_STREAM_PLAIN, false), |size| (size.min(stream_max), true))
 }
 
 /// Plain text a scan expands per stream and over all streams.
@@ -502,7 +508,7 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
                 && zlib.len() >= 6 + MIN_STREAM
                 && zlib_header(zlib[0], zlib[1])
                 && let Some((len, plain)) =
-                    inflate(&zlib[2..], stream_max.min(max_plain - total))
+                    inflate(&zlib[2..], stream_max.min(max_plain - total), false)
                 && len + 6 == zlib.len()
             {
                 total += plain.len();
@@ -526,10 +532,10 @@ fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
         } else {
             deflate_start(data, i)
         };
-        let limit = stream_limit(data, i, pdf, scan, stream_max);
+        let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
         if let Some(start) = start
             && let Some((len, plain)) =
-                inflate(&data[start..], limit.min(max_plain - total))
+                inflate(&data[start..], limit.min(max_plain - total), stated)
             && len >= MIN_STREAM
         {
             total += plain.len();
@@ -1395,7 +1401,9 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
     if recipe.chunks.is_some() || threads < 2 || plain.len() < PARALLEL_DEFLATE {
         return ndelta_deflate::zlib::deflate_recipe(plain, recipe);
     }
-    let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
+    // Four pieces a thread: pieces deflate at different speeds, and the last to finish
+    // decided (a 1.7 GB tar: 10.6 -> 10.2 s with one a thread).
+    let piece = plain.len().div_ceil(threads * crate::tune::get("DEFLATE_PIECES", 4)).max(PARALLEL_DEFLATE / 2);
     ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
 }
 

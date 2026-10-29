@@ -8,14 +8,18 @@
 //! literal, the match found one position before). So each piece records that state at the
 //! positions after its start, and the parse coming from before runs on past the cut until
 //! it reaches a position where its state equals the piece's: from there both make the same
-//! tokens. The blocks depend on the tokens alone and are written afterwards, in one pass.
+//! tokens. The blocks depend on the tokens alone and are written afterwards: where each ends
+//! and whether it may be stored in one walk over the tokens, then their trees and bits in
+//! groups (on the threads too), then each group from its bit offset (the same threads).
 
 use alloc::vec;
 use alloc::vec::Vec;
 
+use core::ops::Range;
+
 use super::{Deflater, MIN_LOOKAHEAD, Settings, Strategy};
 use crate::inflate::Token;
-use crate::trees::Blocks;
+use crate::trees::{BitWriter, Blocks, Choice};
 
 /// Positions after a piece's start at which it records its state for the join.
 const RECORD: usize = 1 << 16;
@@ -56,11 +60,38 @@ impl Rec {
     }
 }
 
-/// A piece of [`deflate_parallel`]: its deflate, stopped at the next piece's start.
+/// A piece of [`deflate_parallel`]'s work: a piece's deflate, stopped at the next piece's
+/// start, or a group of its blocks' codings or bytes.
 #[allow(missing_debug_implementations)]
-pub struct Piece<'a> {
-    d: Deflater<'a>,
-    ended: bool,
+pub struct Piece<'a>(Work<'a>);
+
+enum Work<'a> {
+    Parse { d: alloc::boxed::Box<Deflater<'a>>, ended: bool },
+    Choices(Vec<Choice>),
+    Coded(Vec<u8>),
+}
+
+impl<'a> Piece<'a> {
+    fn parse(self) -> (Deflater<'a>, bool) {
+        match self.0 {
+            Work::Parse { d, ended } => (*d, ended),
+            _ => unreachable!("a parse"),
+        }
+    }
+
+    fn choices(self) -> Vec<Choice> {
+        match self.0 {
+            Work::Choices(c) => c,
+            _ => unreachable!("choices"),
+        }
+    }
+
+    fn coded(self) -> Vec<u8> {
+        match self.0 {
+            Work::Coded(c) => c,
+            _ => unreachable!("bytes"),
+        }
+    }
 }
 
 /// Whether `settings` deflate with lazy matching (what [`deflate_parallel`] splits).
@@ -81,7 +112,7 @@ pub(super) fn splits(settings: Settings, len: usize, piece: usize) -> bool {
 /// If the settings are out of range.
 pub fn deflate_parallel<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> Vec<u8>
 where
-    M: FnOnce(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     joined(plain, settings, piece, map).0
 }
@@ -89,7 +120,7 @@ where
 /// [`deflate_parallel`], and how many pieces the parse joined (the others it ran through).
 fn joined<'a, M>(plain: &'a [u8], settings: Settings, piece: usize, map: M) -> (Vec<u8>, usize)
 where
-    M: FnOnce(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     assert!(settings.valid(), "settings out of range");
     let w = 1usize << settings.window_bits;
@@ -108,18 +139,19 @@ where
         d.rec = Some(Rec::new(at, k > 0));
         d.stop = if k + 1 < n { at + piece } else { usize::MAX };
         let ended = d.slow_until();
-        Piece { d, ended }
+        Piece(Work::Parse { d: alloc::boxed::Box::new(d), ended })
     };
     let pieces = map(n, &start);
     assert_eq!(pieces.len(), n, "one piece for each start");
     let mut pieces = pieces.into_iter();
-    let Some(Piece { d: mut runner, mut ended }) = pieces.next() else {
+    let Some((mut runner, mut ended)) = pieces.next().map(Piece::parse) else {
         unreachable!("at least two pieces")
     };
     let mut tokens = take(&mut runner);
     let mut joins = 0;
     for next in pieces {
-        let start = next.d.rec.as_ref().map_or(0, |r| r.start);
+        let next = next.parse();
+        let start = next.0.rec.as_ref().map_or(0, |r| r.start);
         // The parse so far, one step at a time from the cut, until its state is the piece's.
         let mut joined = None;
         while !ended {
@@ -127,7 +159,7 @@ where
             if at >= start + RECORD.min(piece) {
                 break;
             }
-            if let Some(made) = next.d.rec.as_ref().and_then(|r| r.joins(at, runner.lazy_state())) {
+            if let Some(made) = next.0.rec.as_ref().and_then(|r| r.joins(at, runner.lazy_state())) {
                 joined = Some(made);
                 break;
             }
@@ -138,7 +170,7 @@ where
         match joined {
             Some(made) => {
                 joins += 1;
-                let Piece { mut d, ended: e } = next;
+                let (mut d, e) = next;
                 let theirs = take(&mut d);
                 tokens.extend_from_slice(&theirs[made..]);
                 (runner, ended) = (d, e);
@@ -146,7 +178,7 @@ where
             None => {
                 // No join within the records: the parse runs through the piece itself.
                 if !ended {
-                    runner.stop = next.d.stop;
+                    runner.stop = next.0.stop;
                     ended = runner.slow_until();
                     tokens.append(&mut take(&mut runner));
                 }
@@ -161,7 +193,7 @@ where
     if runner.match_available {
         tokens.push(Token::Literal(runner.window[runner.strstart - 1]));
     }
-    (write(plain, settings, &tokens), joins)
+    (write(plain, settings, &tokens, &map), joins)
 }
 
 /// The tokens a piece made so far, taken out of it.
@@ -169,16 +201,26 @@ fn take(d: &mut Deflater<'_>) -> Vec<Token> {
     d.rec.as_mut().map_or_else(Vec::new, |r| core::mem::take(&mut r.tokens))
 }
 
+/// Where a block's tokens and plain text end, and whether it may be stored (its start still
+/// in the window).
+#[derive(Clone, Copy)]
+struct Planned {
+    tokens: usize,
+    plain: usize,
+    stored: bool,
+}
+
 /// The blocks zlib writes for lazy matching's `tokens` of `plain`. A block ends where the
 /// symbol buffer fills; it may be stored only while its start is still in the window, which
 /// depends on when the window slid: at the first step whose lookahead is short once the
 /// position is `w + max_dist` into the window. Steps start at every position but inside
 /// matches, and each token is written by the step after its first position.
-fn write(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<u8> {
+fn plan(plain_len: usize, s: Settings, tokens: &[Token]) -> Vec<Planned> {
     let w = 1usize << s.window_bits;
     let max_dist = w - MIN_LOOKAHEAD;
-    let n = plain.len();
-    let mut blocks = Blocks::new(1usize << (s.mem_level + 6), false, s.strategy == Strategy::Fixed);
+    let n = plain_len;
+    let full = (1usize << (s.mem_level + 6)) - 1;
+    let mut out = Vec::with_capacity(tokens.len() / full + 1);
     // Slides so far, the end of the input read into the window, the block's start.
     let (mut slides, mut read, mut block_start) = (0usize, 0usize, 0usize);
     let step = |at: usize, slides: &mut usize, read: &mut usize| {
@@ -189,34 +231,114 @@ fn write(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<u8> {
             *read = n.min(*slides * w + 2 * w);
         }
     };
-    let flush = |blocks: &mut Blocks, end: usize, slides: usize, block_start: &mut usize, last: bool| {
-        let stored = (*block_start >= slides * w).then(|| &plain[*block_start..end]);
-        blocks.flush(stored, end - *block_start, last);
-        *block_start = end;
-    };
     let mut at = 0;
     let mut after_match = true;
-    for &t in tokens {
+    for (k, &t) in tokens.iter().enumerate() {
         if after_match {
             step(at, &mut slides, &mut read);
         }
         step(at + 1, &mut slides, &mut read);
-        let (full, len) = match t {
-            Token::Literal(b) => (blocks.literal(b), 1),
-            Token::Copy { len, dist } => (blocks.copy(usize::from(dist), usize::from(len)), usize::from(len)),
+        let len = match t {
+            Token::Literal(_) => 1,
+            Token::Copy { len, .. } => usize::from(len),
         };
         at += len;
         after_match = len > 1;
-        if full {
-            flush(&mut blocks, at, slides, &mut block_start, false);
+        if (k + 1) % full == 0 {
+            out.push(Planned { tokens: k + 1, plain: at, stored: block_start >= slides * w });
+            block_start = at;
         }
     }
     // The step at the end, which finds no input (after a literal it wrote that literal).
     if after_match {
         step(n, &mut slides, &mut read);
     }
-    flush(&mut blocks, n, slides, &mut block_start, true);
-    blocks.bits.out
+    out.push(Planned { tokens: tokens.len(), plain: n, stored: block_start >= slides * w });
+    out
+}
+
+/// Blocks per group of [`write`]'s work (groups are at most [`GROUPS`]).
+const GROUPS: usize = 64;
+
+/// The stream of `tokens` of `plain` in the blocks [`plan`] finds: their codings in groups by
+/// `map`, then each group's bits from its offset (a stored block's padding depends on it), the
+/// groups joined where they share a byte.
+fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], map: &M) -> Vec<u8>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    let blocks = plan(plain.len(), s, tokens);
+    let lit_bufsize = 1usize << (s.mem_level + 6);
+    let fixed = s.strategy == Strategy::Fixed;
+    let per = blocks.len().div_ceil(GROUPS).max(1);
+    let groups = blocks.len().div_ceil(per);
+    let range = |b: usize| {
+        let (t0, p0) = if b == 0 { (0, 0) } else { (blocks[b - 1].tokens, blocks[b - 1].plain) };
+        (t0..blocks[b].tokens, p0..blocks[b].plain)
+    };
+    let tally = |bl: &mut Blocks, t: Range<usize>| {
+        for &tok in &tokens[t] {
+            match tok {
+                Token::Literal(b) => bl.literal(b),
+                Token::Copy { len, dist } => bl.copy(usize::from(dist), usize::from(len)),
+            };
+        }
+    };
+    let choices: Vec<Choice> = map(groups, &|g| {
+        let mut bl = Blocks::new(lit_bufsize, false, fixed);
+        let mut out = Vec::with_capacity(per);
+        for (b, planned) in blocks.iter().enumerate().take((g + 1) * per).skip(g * per) {
+            let (t, p) = range(b);
+            tally(&mut bl, t);
+            out.push(bl.choose(planned.stored, p.len()));
+            bl.init_block();
+        }
+        Piece(Work::Choices(out))
+    })
+    .into_iter()
+    .flat_map(Piece::choices)
+    .collect();
+    // Each group's first bit.
+    let mut starts = Vec::with_capacity(groups);
+    let mut bit = 0u64;
+    for (b, &c) in choices.iter().enumerate() {
+        if b % per == 0 {
+            starts.push(bit);
+        }
+        bit += match c {
+            Choice::Fixed(n) | Choice::Dynamic(n, _) => n,
+            Choice::Stored => (bit + 3).next_multiple_of(8) - bit + 32 + 8 * range(b).1.len() as u64,
+        };
+    }
+    let coded = map(groups, &|g| {
+        let mut bl = Blocks::new(lit_bufsize, false, fixed);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            bl.bits = BitWriter::starting_at((starts[g] % 8) as u32);
+        }
+        let last = blocks.len() - 1;
+        for (b, planned) in blocks.iter().enumerate().take((g + 1) * per).skip(g * per) {
+            let (t, p) = range(b);
+            tally(&mut bl, t);
+            let choice = bl.choose(planned.stored, p.len());
+            debug_assert!(choice == choices[b], "the same choice twice");
+            bl.emit(choice, planned.stored.then(|| &plain[p]), b == last);
+        }
+        bl.bits.align();
+        Piece(Work::Coded(core::mem::take(&mut bl.bits.out)))
+    });
+    let mut out = Vec::with_capacity(usize::try_from(bit.div_ceil(8)).unwrap_or(0) + 8);
+    for (g, piece) in coded.into_iter().enumerate() {
+        let bytes = piece.coded();
+        match (starts[g] % 8 != 0, bytes.split_first(), out.last_mut()) {
+            (true, Some((&first, rest)), Some(shared)) => {
+                *shared |= first;
+                out.extend_from_slice(rest);
+            }
+            _ => out.extend_from_slice(&bytes),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
