@@ -84,7 +84,9 @@ mod sys {
 /// saved (documents 7-11% slower). Larger blocks are still mapped and given back when freed.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc {
-    use std::ffi::c_int;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const M_TOP_PAD: c_int = -2;
     const M_MMAP_THRESHOLD: c_int = -3;
@@ -94,6 +96,77 @@ mod malloc {
     #[allow(unsafe_code)]
     unsafe extern "C" {
         fn mallopt(param: c_int, value: c_int) -> c_int;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+
+    /// Whether blocks are populated as they are allocated ([`Populating`]).
+    static POPULATE: AtomicBool = AtomicBool::new(false);
+    /// Blocks from this size are populated.
+    const POPULATE_MIN: usize = 64 << 10;
+    const MADV_POPULATE_WRITE: c_int = 23;
+
+    /// Decodes of inputs below `POPULATE_MAX` bytes in total have their large blocks (the
+    /// output above all) given all their pages at once, in one `madvise`, instead of one page
+    /// fault per page as they are written: level 2 decodes with a 64 KiB-1 MiB base 2.6-3.8%
+    /// faster (2026-10-29). Not for large decodes: there the threads fault their parts of the
+    /// output in parallel, and one thread populating it all was up to 7% slower (level 1, 15-41
+    /// MB). Kernels before 5.14 refuse the advice; the pages then fault in as before.
+    pub(crate) fn populate_small(total: u64) {
+        if total < POPULATE_MAX {
+            POPULATE.store(true, Ordering::Relaxed);
+        }
+    }
+    const POPULATE_MAX: u64 = 4 << 20;
+
+    /// The system allocator, populating new blocks of `POPULATE_MIN` bytes or more while
+    /// [`POPULATE`] is set.
+    pub(crate) struct Populating;
+
+    #[allow(unsafe_code)]
+    fn populate(block: *mut u8, len: usize) {
+        if len < POPULATE_MIN || block.is_null() || !POPULATE.load(Ordering::Relaxed) {
+            return;
+        }
+        let start = (block as usize).next_multiple_of(4096);
+        let end = (block as usize + len) & !4095;
+        if end > start {
+            // SAFETY: the advice covers whole pages inside a block just allocated; it only
+            // backs them with memory (zeroed or holding what was there), as writing would.
+            unsafe {
+                madvise(start as *mut c_void, end - start, MADV_POPULATE_WRITE);
+            }
+        }
+    }
+
+    // SAFETY: every call goes to the system allocator unchanged; `populate` only advises.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for Populating {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: as the caller's.
+            let block = unsafe { System.alloc(layout) };
+            populate(block, layout.size());
+            block
+        }
+
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            // SAFETY: as the caller's.
+            unsafe { System.dealloc(block, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: as the caller's (zeroed blocks may come fresh from the kernel: left as is).
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: as the caller's.
+            let moved = unsafe { System.realloc(block, layout, new_size) };
+            if !moved.is_null() && new_size > layout.size() {
+                // SAFETY: the grown part lies inside the new block.
+                populate(unsafe { moved.add(layout.size()) }, new_size - layout.size());
+            }
+            moved
+        }
     }
 
     /// For inputs of `total` bytes, before their bulk is allocated.
@@ -111,6 +184,10 @@ mod malloc {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[global_allocator]
+static ALLOCATOR: malloc::Populating = malloc::Populating;
 
 /// Inputs from which [`malloc::tune`] sets the allocator up for bulk.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -431,7 +508,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut base = input(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            malloc::tune(bytes(&mut base).len() as u64 + file.metadata().map_or(0, |m| m.len()));
+            {
+                let total = bytes(&mut base).len() as u64 + file.metadata().map_or(0, |m| m.len());
+                malloc::tune(total);
+                malloc::populate_small(total);
+            }
             ndelta::decode_stream_mut(bytes(&mut base), io::BufReader::new(file), output(out)?)
                 .map_err(|e| e.to_string())?;
             Ok(())

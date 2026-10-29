@@ -341,7 +341,7 @@ impl<'a> MatchFinder<'a> {
     /// The slot of the position `delta` back in the cyclic buffer.
     #[inline(always)]
     fn back_slot(&self, delta: u32) -> usize {
-        (self.cyclic_pos.wrapping_sub(delta) + if delta > self.cyclic_pos { self.cyclic_size } else { 0 }) as usize
+        self.cyclic_pos.wrapping_sub(delta).wrapping_add(if delta > self.cyclic_pos { self.cyclic_size } else { 0 }) as usize
     }
 
     fn hc_find(&mut self, len_limit: u32, pos: u32, mut cur_match: u32, matches: &mut Vec<Match>, mut len_best: u32) {
