@@ -259,9 +259,11 @@ enum Input {
 }
 
 /// Files below this size are read: mapping them cost more than copying (documents of 20–70
-/// KB decoded 3% slower).
+/// KB decoded 3% slower, 2026-10). Re-measured 2026-10-29 at level 2 (36 pairs, fonts, images,
+/// documents, source): from 64 KiB mapping pays (base 64–256 KiB decode 4% faster, 256 KiB–1
+/// MiB 14%: the copy's page faults; encode 0.4–1.5% faster), below it neither way.
 #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
-const MAP_MIN: u64 = 1 << 20;
+const MAP_MIN: u64 = 64 << 10;
 
 fn input(path: &str) -> Result<Input, String> {
     #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
