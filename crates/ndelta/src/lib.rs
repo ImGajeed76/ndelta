@@ -901,7 +901,7 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 #[cfg(feature = "zstd")]
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
     if !options.zstd
-        || new.len() < ZSTD_AFTER_MIN
+        || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
         || base.len() + new.len() > ZSTD_AFTER_MAX
         || delta.len() * ZSTD_AFTER_SHARE < new.len()
         || delta.len() >= new.len() - new.len() / ZSTD_AFTER_FRESH
@@ -917,6 +917,12 @@ fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option
         out.extend_from_slice(&frame);
         out
     })
+}
+
+/// Whether `d` starts as an OpenType font does (TrueType or CFF outlines, or a collection).
+#[cfg(feature = "zstd")]
+fn is_sfnt(d: &[u8]) -> bool {
+    matches!(d.get(..4), Some([0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf"))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -936,6 +942,12 @@ fn zstd_after(_: &[u8], _: &[u8], _: Options, _: &[u8]) -> Option<Vec<u8>> {
 /// 3.2-4.1 s each for a frame 6-7% larger) and won ~10% on six CJK and icon fonts in 2.5-5.8 s.
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_MIN: usize = 1 << 20;
+/// Fonts from 32 KiB (2026-10-29, LOG): at level 2 on the matrix fonts, 98 of 590 pairs took
+/// the frame (geo -3.3% per file, 43% of files >1% smaller, none larger) for 0.86x encode
+/// speed; the other kinds gained nearly nothing below 1 MiB (images -0.03%, executables -0.01%)
+/// for 0.89-0.96x encode speed.
+#[cfg(feature = "zstd")]
+const ZSTD_AFTER_MIN_FONT: usize = 32 << 10;
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_MAX: usize = 8 << 20;
 #[cfg(feature = "zstd")]
