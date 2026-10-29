@@ -21,10 +21,6 @@ pub(crate) fn reuses(_: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn rebuild(_: &[u8], _: &[u8]) -> Result<Vec<u8>, ()> {
-    Err(())
-}
-
 pub(crate) fn rebuild_reusing(_: &[u8], _: &[u8], _: Option<&Base<'_>>) -> Result<Vec<u8>, ()> {
     Err(())
 }

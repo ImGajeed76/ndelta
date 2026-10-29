@@ -1332,7 +1332,7 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     let deflate = if zlib {
         zlib_rebuild(plain, Recipe::from_bytes(data)?, crate::decode_cores())
     } else {
-        correct::rebuild_reusing(plain, data, base).ok()?
+        corrections_rebuild(plain, data, base)?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
@@ -1380,8 +1380,8 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
     match kind {
         Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
         Kind::Zlib => Some(zlib_rebuild(plain, Recipe::from_bytes(these)?, crate::decode_cores())),
-        Kind::Corrected => correct::rebuild(plain, these).ok(),
-        Kind::Followed => correct::rebuild_reusing(plain, these, follow.as_ref()).ok(),
+        Kind::Corrected => corrections_rebuild(plain, these, None),
+        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref()),
         _ => None,
     }
 }
@@ -1397,6 +1397,20 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
     }
     let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
     ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
+}
+
+/// A deflate stream rebuilt from its plain text and corrections (guessing from `base`); a
+/// large one with the guesses made ahead on all decode threads (the same bytes).
+fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+    #[cfg(feature = "corrections")]
+    {
+        let threads = crate::decode_cores();
+        if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
+            let piece = plain.len().div_ceil(threads);
+            return correct::rebuild_reusing_with(plain, corrections, base, piece, |n, f| crate::parallel(n, threads, f)).ok();
+        }
+    }
+    correct::rebuild_reusing(plain, corrections, base).ok()
 }
 
 /// Streams of at least this many plain bytes are deflated in pieces ([`zlib_rebuild`]).

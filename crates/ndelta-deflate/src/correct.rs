@@ -251,6 +251,53 @@ struct Predictor<'a> {
     /// Why the last guess is what it is (`WHY` contexts): no match, a match a filter
     /// dropped, a better one next (lazy), or a match of some length.
     why: usize,
+    /// Where a guess made ahead looked one position on (lazy matching), which put the string
+    /// there into the chains.
+    lazy_at: Option<usize>,
+}
+
+/// A guess of the predictor made ahead ([`rebuild_reusing_with`]): at `pos`, with the match
+/// `carry_in` carried there by lazy matching, the guess, its reason and the carry it leaves
+/// (`out_len`, 0 for none, and `out_match`). Matches packed by [`pack_match`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ahead {
+    pos: u32,
+    carry_in: u32,
+    guess: u32,
+    out_match: u32,
+    out_len: u16,
+    why: u8,
+}
+
+/// A match as length and distance in one word; 0 for none (lengths are at least 3).
+#[allow(clippy::cast_possible_truncation)]
+fn pack_match(m: Option<Match>) -> u32 {
+    m.map_or(0, |(len, dist)| (len as u32) << 16 | dist as u32)
+}
+
+fn unpack_match(v: u32) -> Option<Match> {
+    (v != 0).then_some(((v >> 16) as usize, (v & 0xffff) as usize))
+}
+
+/// The predictor's guesses along its own parse of `plain[range]` (each guess taken as right).
+#[allow(clippy::cast_possible_truncation)]
+fn guesses_ahead(plain: &[u8], p: Params, range: core::ops::Range<usize>) -> Vec<Ahead> {
+    let mut pr = Predictor::new(plain, p);
+    let mut out = Vec::new();
+    let mut pos = range.start;
+    while pos < range.end {
+        let carry_in = pack_match(pr.carried(pos));
+        let guess = pr.predict(pos);
+        let (out_len, out_match) = match pr.carry {
+            Some((_, len, m)) => (len as u16, pack_match(m)),
+            None => (0, 0),
+        };
+        out.push(Ahead { pos: pos as u32, carry_in, guess: pack_match(guess), out_match, out_len, why: pr.why as u8 });
+        let len = guess.map_or(1, |g| g.0);
+        pr.advance(pos, len);
+        pos += len;
+    }
+    out
 }
 
 /// Contexts of the right-guess flags (`Predictor::why`, and guesses from a base stream).
@@ -280,6 +327,7 @@ impl<'a> Predictor<'a> {
             carry: None,
             read_end: 0,
             why: 0,
+            lazy_at: None,
         }
     }
 
@@ -505,6 +553,31 @@ impl<'a> Predictor<'a> {
     }
 
     /// After the token at `pos` of `len` bytes.
+    /// The match a lazy step carried to `pos`, which [`Predictor::predict`] takes there.
+    fn carried(&self, pos: usize) -> Option<Match> {
+        match self.carry {
+            Some((at, _, Some(m))) if at == pos => Some(m),
+            _ => None,
+        }
+    }
+
+    /// [`Predictor::predict`], or the guess noted ahead for `pos` in this lazy state (the
+    /// guesses `ahead` in order of position, `next` the first not passed yet).
+    fn predict_or_take(&mut self, pos: usize, ahead: &[Ahead], next: &mut usize) -> Option<Match> {
+        while ahead.get(*next).is_some_and(|a| (a.pos as usize) < pos) {
+            *next += 1;
+        }
+        if let Some(a) = ahead.get(*next).filter(|a| a.pos as usize == pos && unpack_match(a.carry_in) == self.carried(pos)) {
+            self.why = usize::from(a.why);
+            self.carry = (a.out_len > 0).then(|| (pos + 1, usize::from(a.out_len), unpack_match(a.out_match)));
+            // The chains are filled when next needed (a wrong guess's candidates walk them,
+            // with the string at `pos` in them after a lazy step, as the guess leaves them).
+            self.lazy_at = self.carry.is_some().then_some(pos);
+            return unpack_match(a.guess);
+        }
+        self.predict(pos)
+    }
+
     fn advance(&mut self, pos: usize, len: usize) {
         self.read_ahead(pos);
         if !self.slow && len > self.lazy {
@@ -524,7 +597,10 @@ impl<'a> Predictor<'a> {
     /// The distances of the chain at `pos` (up to `HOPS` of them), then of the three-byte
     /// chain, whose match is at least `len` long, `skip` left out.
     fn candidates(&mut self, pos: usize, len: usize, skip: usize) -> Vec<usize> {
-        // (After a guess from a base stream, the chains are filled only now.)
+        // (After a guess from a base stream or made ahead, the chains are filled only now.)
+        if pos + self.min() <= self.plain.len() && self.lazy_at == Some(pos) {
+            self.insert_upto(pos + 1);
+        }
         self.insert_upto(pos);
         let mut out = Vec::new();
         let n = self.plain.len();
@@ -1872,6 +1948,22 @@ pub fn rebuild(plain: &[u8], corrections: &[u8]) -> Result<Vec<u8>, Error> {
 /// text and base.
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>) -> Result<Vec<u8>, Error> {
+    rebuild_reusing_with(plain, corrections, base, usize::MAX, |n, f| (0..n).map(f).collect())
+}
+
+/// [`rebuild_reusing`] with the predictor's guesses made ahead in pieces of `piece` plain bytes
+/// by `map(n, f)`, which must return `f(0)`, …, `f(n - 1)` in order (on any threads): each piece
+/// follows its own guesses and notes them; the rebuild takes a noted guess wherever it reaches
+/// the same position in the same lazy state (a guess depends on nothing else where every
+/// position is in the chains: lazy matching's levels), and makes it itself elsewhere.
+///
+/// # Errors
+/// As [`rebuild_reusing`].
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+pub fn rebuild_reusing_with<M>(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>, piece: usize, map: M) -> Result<Vec<u8>, Error>
+where
+    M: FnOnce(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
+{
     let version = corrections.first().copied();
     if version != Some(VERSION) && (version != Some(VERSION_BASE) || base.is_none()) {
         return Err(Error::Corrupt);
@@ -1885,6 +1977,14 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
     let mut prev_ok = 1usize;
     let mut m = Model::new();
     let mut follower = Follower::new(if version == Some(VERSION_BASE) { base } else { None }, way);
+    let ahead: Vec<Ahead> = if p.slow && !p.mfast && plain.len() / 2 >= piece.max(1 << 16) {
+        let n = plain.len().div_ceil(piece.max(1 << 16));
+        let size = plain.len().div_ceil(n);
+        map(n, &|k| guesses_ahead(plain, p, k * size..((k + 1) * size).min(plain.len()))).concat()
+    } else {
+        Vec::new()
+    };
+    let mut next_ahead = 0;
     let mut pr = Predictor::new(plain, p);
     let mut trees = Trees::new(p.miniz_trees);
     let mut w = BitWriter::default();
@@ -1935,7 +2035,7 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
                 let from_base = follower.guess(plain, pos, &pr);
                 let (guess, context) = match from_base {
                     Some(g) => (as_guess(g), FOLLOWED),
-                    None => (pr.predict(pos), pr.why),
+                    None => (pr.predict_or_take(pos, &ahead, &mut next_ahead), pr.why),
                 };
                 let ok = if flags {
                     let ok = d.bit(&mut m.right[context][prev_ok]);
@@ -2154,6 +2254,63 @@ mod tests {
             assert_eq!(rebuild(&text, &c), Ok(raw.clone()));
             assert!(c.len() < 64, "level {level}: {} bytes", c.len());
         }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn guesses_made_ahead_rebuild_the_same() {
+        // Pixels: rows of a few colours with noise, so chains are long and guesses go wrong.
+        let mut x = 99u32;
+        let text: Vec<u8> = (0..700_000u32)
+            .map(|i| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let colour = [0u8, 255, 128, 64][((i / 4096 + i / 37) % 4) as usize];
+                if x >> 29 == 0 { colour ^ (x >> 20) as u8 & 3 } else { colour.wrapping_add((i % 4) as u8) }
+            })
+            .collect();
+        let mut streams: Vec<(Vec<u8>, Vec<u8>)> = [6u8, 9, 10].iter().map(|&l| (text.clone(), miniz_oxide::deflate::compress_to_vec(&text, l))).collect();
+        streams.push((text.clone(), deflate(&text, Settings { level: 7, mem_level: 3, ..Settings::default() })));
+        // zlib's tokens with every fifth match moved to an older place holding the same bytes:
+        // wrong guesses whose distances lie deep in the candidates' chains.
+        // (Four letters at random: every chain is long, matches short enough for lazy steps.)
+        let text: Vec<u8> = (0..1_000_000u32)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                b"acgt"[(x >> 28) as usize & 3]
+            })
+            .collect();
+        let mut tokens = inflate_tokens(&deflate(&text, Settings { level: 9, ..Settings::default() }), 1 << 24).expect("inflates").tokens;
+        let (mut pos, mut moved) = (0usize, 0);
+        for (k, t) in tokens.iter_mut().enumerate() {
+            if let Token::Copy { len, dist } = *t {
+                let (l, d) = (usize::from(len), usize::from(dist));
+                if k % 2 == 0
+                    && let Some(far) = (d + 1..pos.min(WINDOW - 300)).rev().step_by(7).find(|&e| text[pos - e..pos - e + l] == text[pos..pos + l])
+                {
+                    *t = Token::Copy { len, dist: u16::try_from(far).expect("within the window") };
+                    moved += 1;
+                }
+                pos += l;
+            } else {
+                pos += 1;
+            }
+        }
+        assert!(moved > 500, "{moved} matches moved");
+        let mut w = BitWriter::default();
+        w.put(0b011, 3);
+        put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN).expect("codes for every token");
+        w.align();
+        streams.push((text, w.out));
+        let mut ahead_used = 0;
+        for (k, (text, raw)) in streams.iter().enumerate() {
+            let c = corrections(raw, 1 << 24).expect("corrections");
+            let one_by_one = |n: usize, f: &(dyn Fn(usize) -> Vec<Ahead> + Sync)| {
+                ahead_used += n;
+                (0..n).map(f).collect()
+            };
+            assert_eq!(rebuild_reusing_with(text, &c, None, 1 << 16, one_by_one).as_ref(), Ok(raw), "stream {k}");
+        }
+        assert!(ahead_used > 0, "no stream was rebuilt with guesses ahead");
     }
 
     #[test]
