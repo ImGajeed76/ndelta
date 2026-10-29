@@ -138,8 +138,9 @@ fn overlap(p: &Params) -> usize {
 /// One job of libzstd's multithreaded compression: `src[begin..end]` after the prefix
 /// `src[prefix..begin]`, in chunks of 512 KiB; its blocks (the last one marked if `last`)
 /// appended to `out`. The first job's savings count the frame header (`header`
-/// bytes); the others' a header of their own that is written over.
-fn compress_job(src: &[u8], (prefix, begin, end): (usize, usize, usize), last: bool, params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>) {
+/// bytes); the others' a header of their own that is written over. Chunks starting at or
+/// after `until` are left out (for [`stream_starts_as`]).
+fn compress_job(src: &[u8], (prefix, begin, end, last): (usize, usize, usize, bool), params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>, until: usize) {
     const CHUNK: usize = 4 << 17;
     let mut ms = MatchState::new(params);
     ms.v156 = version == Libzstd::V1_5_6;
@@ -164,7 +165,7 @@ fn compress_job(src: &[u8], (prefix, begin, end): (usize, usize, usize), last: b
     };
     let (mut consumed, mut produced) = (0i64, produced_header as i64);
     let mut at = begin;
-    while at < end {
+    while at < end.min(until) {
         let chunk_end = (at + CHUNK).min(end);
         // Each chunk starts from the bytes saved so far, frame header included.
         blocks.savings = consumed - produced;
@@ -253,7 +254,7 @@ pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> 
         out.extend_from_slice(&[1, 0, 0]);
         return Some(out);
     }
-    compress_job(&concat, (0, prefix.len(), total), true, params, Libzstd::V1_5_7, 0, &mut out);
+    compress_job(&concat, (0, prefix.len(), total, true), params, Libzstd::V1_5_7, 0, &mut out, usize::MAX);
     Some(out)
 }
 
@@ -285,9 +286,9 @@ fn stream_threads(src: &[u8], params: Params, version: Libzstd, threads: usize) 
     frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
     let header = out.len();
     let jobs = jobs(src, &params);
-    let parts = run_jobs(&jobs, threads, |&(prefix, start, end, last)| {
+    let parts = run_jobs(&jobs, threads, |&job| {
         let mut part = Vec::new();
-        compress_job(src, (prefix, start, end), last, params, version, header, &mut part);
+        compress_job(src, job, params, version, header, &mut part, usize::MAX);
         part
     });
     for part in parts {
@@ -299,6 +300,21 @@ fn stream_threads(src: &[u8], params: Params, version: Libzstd, threads: usize) 
     }
     out.extend_from_slice(&(crate::xxh64(src, 0) as u32).to_le_bytes());
     out
+}
+
+/// Whether [`compress_stream`] of `src` at `level` (libzstd `version`) starts with the bytes
+/// `frame` starts with, as far as its first 512 KiB of input go: a cheap test before making
+/// the whole frame (a level or release that does not write `frame` almost always shows in its
+/// first blocks). `None` for levels [`compress_stream`] does not make.
+#[must_use]
+pub fn stream_starts_as(src: &[u8], level: i32, version: Libzstd, frame: &[u8]) -> Option<bool> {
+    let params = stream_params(level)?;
+    let mut out = Vec::new();
+    frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
+    let header = out.len();
+    let &first = jobs(src, &params).first()?;
+    compress_job(src, first, params, version, header, &mut out, 1);
+    Some(frame.get(..out.len()) == Some(&out[..]))
 }
 
 /// `f` of each job, in order, on up to `threads` threads.

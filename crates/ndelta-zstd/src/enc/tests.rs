@@ -391,6 +391,26 @@ fn streams_match_the_zstd_tool() {
     }
 }
 
+#[test]
+fn the_first_chunk_tells_the_level() {
+    for kind in 0..4 {
+        let src = sample(kind, 1_300_000, 40 + u64::from(kind));
+        for level in [16, 17, 18, 19] {
+            let frame = reference_stream(&src, level);
+            for probe in [16, 17, 18, 19] {
+                let agrees = super::stream_starts_as(&src, probe, super::Libzstd::V1_5_7, &frame);
+                // Only the level that made the frame may agree (17-19 share a window, so the
+                // header alone does not tell them apart).
+                if probe == level {
+                    assert_eq!(agrees, Some(true), "kind {kind}, level {level}");
+                } else if probe != 16 && level != 16 {
+                    assert_eq!(agrees, Some(false), "kind {kind}, level {level} probed as {probe}");
+                }
+            }
+        }
+    }
+}
+
 /// libzstd's multithreaded streaming with explicit parameters (window, chain, hash, search,
 /// minimum match, target length, strategy).
 fn reference_stream_params(src: &[u8], p: [u32; 7], v156: bool) -> Vec<u8> {

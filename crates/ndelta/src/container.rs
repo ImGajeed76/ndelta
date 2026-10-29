@@ -626,6 +626,10 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option
     for &level in levels {
         for version in [0u8, 1] {
             let params = [level, version];
+            // The first 512 KiB first: a wrong level or release rarely gets past them.
+            if ndelta_zstd::stream_starts_as(plain, i32::from(level), ZSTD_VERSIONS[usize::from(version)], frame) == Some(false) {
+                continue;
+            }
             if zstd_deflate(plain, &params, threads).as_deref() == Some(frame) {
                 return Some(params);
             }
