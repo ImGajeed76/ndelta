@@ -3334,8 +3334,8 @@ impl<'a> Shared<'a> {
             && cfg.mixed_literals
             && (binary
                 || cfg.text_order2
-                || (new.len() >= MIXED_TEXT_MIN
-                    && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED));
+                || (new.len() >= crate::tune::get("MIXMIN", MIXED_TEXT_MIN)
+                    && self.unmatched_share(new) >= crate::tune::get("MIXHEAVY", HEAVY_CHANGE_UNMATCHED)));
         InlineModels {
             mixed,
             order2: mixed && textual,
