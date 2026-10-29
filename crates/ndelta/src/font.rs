@@ -220,13 +220,15 @@ struct Outline {
     dx: Vec<i32>,
     dy: Vec<i32>,
     overlap: bool,
+    /// Where the flags start and end in the glyph.
+    flags: (usize, usize),
     /// Where the glyph's data ends (before padding).
     end: usize,
 }
 
 impl Outline {
     fn new() -> Self {
-        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, end: 0 }
+        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0 }
     }
 
     /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
@@ -250,6 +252,7 @@ impl Outline {
         let il = u16_at(g, p)?;
         self.instructions = (p + 2, il);
         p += 2 + il;
+        let flags_at = p;
         flags.clear();
         while flags.len() < points {
             let f = *g.get(p)?;
@@ -264,6 +267,7 @@ impl Outline {
         if flags.len() != points {
             return None;
         }
+        self.flags = (flags_at, p);
         for (axis, short, same) in [(&mut self.dx, 2u8, 16u8), (&mut self.dy, 4, 32)] {
             axis.clear();
             for &f in flags.iter() {
@@ -286,6 +290,47 @@ impl Outline {
         self.overlap = flags.first().is_some_and(|f| f & 0x40 != 0);
         self.end = p;
         Some(())
+    }
+}
+
+impl Outline {
+    /// The flag of point `k` as [`encode_points`] writes it, without the repeat bit.
+    fn flag(&self, k: usize) -> u8 {
+        let axis = |v: i32, short: u8, same: u8| match v {
+            0 => same,
+            -255..=-1 => short,
+            1..=255 => short | same,
+            _ => 0,
+        };
+        u8::from(self.on[k]) | if k == 0 && self.overlap { 0x40 } else { 0 } | axis(self.dx[k], 2, 16) | axis(self.dy[k], 4, 32)
+    }
+
+    /// Whether [`encode_points`] gives the points of the glyph `g` this parsed back as they are
+    /// (it does exactly when the flags are its own: the coordinates follow from them), without
+    /// writing them.
+    fn canonical(&self, g: &[u8], min_run: usize) -> bool {
+        let n = self.on.len();
+        let (mut p, mut k) = (self.flags.0, 0);
+        while k < n {
+            let f = self.flag(k);
+            let mut run = 1;
+            while k + run < n && run < 256 && self.flag(k + run) == f {
+                run += 1;
+            }
+            let ok = if run >= min_run {
+                p += 2;
+                g.get(p - 2..p) == Some(&[f | 8, (run - 1) as u8][..])
+            } else {
+                run = 1;
+                p += 1;
+                g.get(p - 1) == Some(&f)
+            };
+            if !ok {
+                return false;
+            }
+            k += run;
+        }
+        p == self.flags.1
     }
 }
 
@@ -475,7 +520,7 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
     };
     let mut st = Streams::default();
     let mut lengths = Vec::with_capacity(range.len());
-    let (mut again, mut scratch, mut o) = (Vec::new(), Vec::new(), Outline::new());
+    let (mut scratch, mut o) = (Vec::new(), Outline::new());
     for k in range {
         let (a, b) = (offset(k)?, offset(k + 1)?);
         if b < a || b > s.glyf.1 {
@@ -491,11 +536,9 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
         let (kind, end) = if n > 0 {
             match o.parse(g, n as usize, &mut scratch) {
                 Some(()) => {
-                    again.clear();
-                    encode_points(&o, min_run, &mut again, &mut scratch);
                     let b = bounds(&o.dx, &o.dy);
                     let points_at = o.instructions.0 + o.instructions.1;
-                    if again[..] == g[points_at..o.end] && b.iter().all(|v| i16::try_from(*v).is_ok()) {
+                    if o.canonical(g, min_run) && b.iter().all(|v| i16::try_from(*v).is_ok()) {
                         st.contours.extend_from_slice(&g[..2]);
                         for &c in &o.contours {
                             put_u255(&mut st.points, c);
@@ -947,7 +990,7 @@ mod tests {
             sizes.push(1 + r.below(30) as usize);
         }
         let n: usize = sizes.iter().sum();
-        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, end: 0 };
+        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0 };
         for _ in 0..n {
             o.on.push(r.below(3) != 0);
             // Every size class: 0, short, medium, long.
@@ -1049,6 +1092,32 @@ mod tests {
     }
 
     #[test]
+    fn canonical_points_are_the_ones_encode_points_gives_back() {
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut o, mut scratch, mut seen) = (Outline::new(), Vec::new(), [0usize; 2]);
+        for k in 0..20_000 {
+            // Runs folded from 1 to 4 (2 and 3 are compilers'), some glyphs then damaged.
+            let mut g = simple_glyph(&mut r, 1 + k % 4, k % 7 == 0);
+            if k % 3 == 0 {
+                let at = 10 + r.below((g.len() - 10) as u64) as usize;
+                g[at] ^= 1 << r.below(8);
+            }
+            let n = i16::from_be_bytes([g[0], g[1]]);
+            if n <= 0 || o.parse(&g, n as usize, &mut scratch).is_none() {
+                continue;
+            }
+            for min_run in [2, 3] {
+                let mut again = Vec::new();
+                encode_points(&o, min_run, &mut again, &mut scratch);
+                let same = again[..] == g[o.flags.0..o.end];
+                assert_eq!(o.canonical(&g, min_run), same, "glyph {k}, runs from {min_run}");
+                seen[usize::from(same)] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+    }
+
+    #[test]
     fn fonts_come_back_byte_for_byte() {
         for (seed, long, min_run) in [(1, false, 3), (2, true, 3), (3, false, 2), (4, true, 2)] {
             let f = font(&glyphs(seed, 400, min_run), long);
@@ -1089,7 +1158,7 @@ mod tests {
     #[test]
     fn fonts_transforming_too_large_are_coded_as_they_are() {
         let glyph = |n: usize, il: usize| {
-            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, end: 0 };
+            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0 };
             let mut g = Vec::new();
             g.extend_from_slice(&1i16.to_be_bytes());
             g.extend_from_slice(&[0; 8]);
