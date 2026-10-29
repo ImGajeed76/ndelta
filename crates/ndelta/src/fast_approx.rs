@@ -198,7 +198,9 @@ impl Model {
             heads: [0; 2],
             filter: None,
             relative: vec![0; (base_len >> PAGE_BITS) + 1],
-            absolute: vec![(0, 0); 1 << ABS_BITS],
+            // Made when first written: most data has no pointers to learn, and zeroing the
+            // 32 KB took 8 of a small font decode's 105 page faults.
+            absolute: Vec::new(),
             arm: false,
             adrp: (usize::MAX, 0),
             changes: [0; REPEATS + 1],
@@ -392,8 +394,18 @@ impl Model {
             return None;
         }
         let page = (word_at(base, q) >> PAGE_BITS) + 1;
-        let (tag, diff) = self.absolute[Self::absolute_slot(page)];
+        // Pages count from 1: an empty slot (or table) matches none.
+        let (tag, diff) = self.absolute.get(Self::absolute_slot(page)).copied().unwrap_or((0, 0));
         (tag == page).then_some(diff)
+    }
+
+    /// Notes that pointers into `page` (counted from 1) changed by `d`.
+    #[inline(always)]
+    fn set_absolute(&mut self, page: u32, d: u32) {
+        if self.absolute.is_empty() {
+            self.absolute = vec![(0, 0); 1 << ABS_BITS];
+        }
+        self.absolute[Self::absolute_slot(page)] = (page, d);
     }
 
     /// Learns from the word at base position `q` that changed by `d` on a copy with `shift`.
@@ -415,8 +427,7 @@ impl Model {
             {
                 self.adrp = learned;
             }
-            let page = (v >> PAGE_BITS) + 1;
-            self.absolute[Self::absolute_slot(page)] = (page, d);
+            self.set_absolute((v >> PAGE_BITS) + 1, d);
             return;
         }
         let base_len = base.len();
@@ -426,8 +437,7 @@ impl Model {
         {
             self.relative[target >> PAGE_BITS] = u64::from(d.wrapping_add(shift)) + 1;
         }
-        let page = (v >> PAGE_BITS) + 1;
-        self.absolute[Self::absolute_slot(page)] = (page, d);
+        self.set_absolute((v >> PAGE_BITS) + 1, d);
     }
 
     /// Makes `value` the most recent entry of list `list` (a ring: the oldest drops out).
