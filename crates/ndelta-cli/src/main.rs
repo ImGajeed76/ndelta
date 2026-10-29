@@ -74,6 +74,47 @@ mod sys {
     }
 }
 
+/// glibc's allocator for inputs of `MALLOC_TUNE_MIN` bytes or more: blocks of up to
+/// `MMAP_THRESHOLD` bytes from the heap rather than each from a mapping of its own, with the
+/// heap grown `TOP_PAD` at a time (in steps the kernel backs with huge pages). A freed buffer
+/// is then reused rather than its pages unmapped and faulted in again by the next one: a 1.5
+/// MB PNG decode took 961 page faults and 3.8 ms, then 374 and 2.8 ms (each fault costs a few
+/// microseconds on a VM). Below, the first huge page costs more than it saves (documents
+/// decoded 7-11% slower). Larger blocks are still mapped and given back when freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod malloc {
+    use std::ffi::c_int;
+
+    const M_TOP_PAD: c_int = -2;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    const MMAP_THRESHOLD: c_int = 32 << 20;
+    const TOP_PAD: c_int = 4 << 20;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    /// For inputs of `total` bytes, before their bulk is allocated.
+    pub(crate) fn tune(total: u64) {
+        if total < super::MALLOC_TUNE_MIN {
+            return;
+        }
+        for (param, value) in [(M_MMAP_THRESHOLD, MMAP_THRESHOLD), (M_TOP_PAD, TOP_PAD)] {
+            // SAFETY: mallopt only sets the allocator's parameters (before anything is
+            // allocated in bulk); a refused value leaves the default.
+            #[allow(unsafe_code)]
+            unsafe {
+                mallopt(param, value);
+            }
+        }
+    }
+}
+
+/// Inputs from which [`malloc::tune`] sets the allocator up for bulk.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_TUNE_MIN: u64 = 1 << 20;
+
 /// Windows' file mapping calls (kernel32), for [`Mapped`].
 #[cfg(windows)]
 mod win {
@@ -340,6 +381,8 @@ fn run(args: &[String]) -> Result<(), String> {
             let base = bytes(&mut base_file);
             let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
             let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            malloc::tune(base.len() as u64 + new_len);
             let options = ndelta::Options::level(level.unwrap_or(3))
                 .threads(threads)
                 .containers(containers)
@@ -384,6 +427,8 @@ fn run(args: &[String]) -> Result<(), String> {
             ndelta::set_decode_threads(threads);
             let mut base = input(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            malloc::tune(bytes(&mut base).len() as u64 + file.metadata().map_or(0, |m| m.len()));
             ndelta::decode_stream_mut(bytes(&mut base), io::BufReader::new(file), output(out)?)
                 .map_err(|e| e.to_string())?;
             Ok(())
