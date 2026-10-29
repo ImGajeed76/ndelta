@@ -77,7 +77,8 @@ fn normalize(counts: &[u32; 256], total: usize) -> [u32; 256] {
     freqs
 }
 
-fn encode_block(data: &[u8], out: &mut Vec<u8>) {
+/// One block: rANS coded, or stored unless that saves more than `keep` bytes.
+fn encode_block(data: &[u8], out: &mut Vec<u8>, keep: usize) {
     let start = out.len();
     let mut counts = [0u32; 256];
     for &b in data {
@@ -115,7 +116,7 @@ fn encode_block(data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(&x.to_le_bytes());
     }
     out.extend(emitted.iter().rev());
-    if out.len() - start > data.len() {
+    if out.len() - start + keep > data.len() {
         out.truncate(start);
         out.push(MODE_STORED);
         out.extend_from_slice(data);
@@ -251,9 +252,22 @@ fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> R
 /// Codes `data` as a sequence of independent blocks.
 pub(crate) fn encode(data: &[u8], out: &mut Vec<u8>) {
     for block in data.chunks(BLOCK) {
-        encode_block(block, out);
+        encode_block(block, out, 0);
     }
 }
+
+/// [`encode`] for layouts decoded for speed: a block is stored unless rANS saves at least
+/// `1 / FAST_SAVING` of it. rANS decodes at about 1 ns a byte; at 100 Mbit/s a byte takes 80
+/// ns to send, so under 1.25% it costs more than it saves there (compressed data such as PNG
+/// pixels or packages saves 0.1-0.3%).
+pub(crate) fn encode_fast(data: &[u8], out: &mut Vec<u8>) {
+    for block in data.chunks(BLOCK) {
+        encode_block(block, out, block.len() / FAST_SAVING);
+    }
+}
+
+/// See [`encode_fast`].
+const FAST_SAVING: usize = 80;
 
 /// Decodes `len` bytes written by [`encode`], advancing `pos`.
 pub(crate) fn decode(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>, Error> {

@@ -827,7 +827,7 @@ fn encode_approx_in(
     }
     let front = code_decisions(&decisions, model.decisions(), &mut header);
     let tables = field_tables(&w.items, &mut header, gaps);
-    // The literals, order-0 rANS coded, after the decisions.
+    // The literals, order-0 rANS coded (or stored) after the decisions.
     let mut literals = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {
@@ -840,7 +840,7 @@ fn encode_approx_in(
     put_number(&mut header, literals.len() as u64);
     let mut front = front;
     let decisions_len = front.len();
-    crate::rans::encode(&literals, &mut front);
+    crate::rans::encode_fast(&literals, &mut front);
     put_number(&mut header, (front.len() - decisions_len) as u64);
     let mut out = Vec::with_capacity(16 + front.len() + w.items.len());
     finish_with(
