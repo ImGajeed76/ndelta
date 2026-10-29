@@ -300,6 +300,73 @@ fn guesses_ahead(plain: &[u8], p: Params, range: core::ops::Range<usize>) -> Vec
     out
 }
 
+/// Where each token of `stream` starts in its plain text.
+fn token_starts(stream: &Stream) -> Vec<usize> {
+    let mut out = Vec::with_capacity(stream.tokens.len());
+    let mut pos = 0;
+    for b in &stream.blocks {
+        if let Coding::Stored { len, .. } = b.coding {
+            pos += usize::from(len);
+            continue;
+        }
+        for &t in &stream.tokens[b.tokens.clone()] {
+            out.push(pos);
+            pos += token_len(t);
+        }
+    }
+    out
+}
+
+/// The wrong guesses of [`guesses_in`] within the stretches `ranges` only (tokens starting
+/// in one; `starts` from [`token_starts`]), as many as `cap` and one more at most. Before a
+/// stretch, lazy matching starts afresh and the chains are filled from the window before it
+/// (tokens ending farther back are left out of them).
+fn sampled_guesses(stream: &Stream, p: Params, cap: usize, ranges: &[(usize, usize)], starts: &[usize]) -> Vec<Wrong> {
+    let mut pr = Predictor::new(&stream.plain, p);
+    let mut out = Vec::new();
+    // The tokens to guess: those starting in some stretch, in runs.
+    let inside = |pos: usize| ranges.iter().any(|&(from, to)| pos >= from && pos < to);
+    let mut k = 0;
+    while k < starts.len() {
+        if !inside(starts[k]) {
+            // The next token in a stretch.
+            let next = ranges.iter().filter(|r| r.1 > starts[k]).map(|r| starts.partition_point(|&s| s < r.0.max(starts[k]))).min();
+            let Some(next) = next.filter(|&n| n < starts.len()) else { return out };
+            // A token left out ends where the chains start, unless a stretch starts within the
+            // window after it: grouped by the next stretch's start, the last such of each.
+            let mut lo = k;
+            while lo < next {
+                let from = ranges.iter().map(|r| r.0).filter(|&f| f > starts[lo]).min().unwrap_or(usize::MAX);
+                let hi = lo + starts[lo..next].partition_point(|&s| s < from);
+                let far = starts[lo..hi].partition_point(|&s| s.saturating_add(WINDOW) < from);
+                if far > 0 {
+                    let last = lo + far - 1;
+                    pr.inserted = pr.inserted.max(starts[last] + token_len(stream.tokens[last]));
+                }
+                lo = hi;
+            }
+            pr.carry = None;
+            k = next;
+            continue;
+        }
+        let (pos, t) = (starts[k], stream.tokens[k]);
+        let guess = pr.predict(pos);
+        let actual = match t {
+            Token::Literal(_) => None,
+            Token::Copy { len, dist } => Some((usize::from(len), usize::from(dist))),
+        };
+        if guess != actual {
+            out.push(Wrong { index: k, guess, actual, try_guess: false, hop: 0, candidates: 0 });
+            if out.len() > cap {
+                return out;
+            }
+        }
+        pr.advance(pos, token_len(t));
+        k += 1;
+    }
+    out
+}
+
 /// Contexts of the right-guess flags (`Predictor::why`, and guesses from a base stream).
 const WHY: usize = 7;
 const FOLLOWED: usize = 6;
@@ -1017,15 +1084,8 @@ struct Wrong {
 /// The predictor's wrong guesses over `stream`'s tokens (only the first `cap + 1` of them:
 /// trials stop once they cannot rank), over the plain ranges `sample` only (if given), and
 /// each token's guess context (`why`).
-fn guesses_in(
-    stream: &Stream,
-    p: Params,
-    cap: usize,
-    sample: Option<&[(usize, usize)]>,
-    base: Option<(&Base<'_>, u8)>,
-    st: &mut Stats,
-    mut why: Option<&mut Vec<u8>>,
-) -> Vec<Wrong> {
+fn guesses_in(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats, why: Option<&mut Vec<u8>>) -> Vec<Wrong> {
+    let mut why_out = why;
     let mut pr = Predictor::new(&stream.plain, p);
     let mut follower = Follower::new(base.map(|b| b.0), base.map_or(LOOSE, |b| b.1));
     let mut out = Vec::new();
@@ -1037,24 +1097,6 @@ fn guesses_in(
             continue;
         }
         for &t in &stream.tokens[b.tokens.clone()] {
-            if let Some(ranges) = sample {
-                // Only the sampled stretches are guessed; the chains of the window before
-                // each are filled.
-                let len = token_len(t);
-                let inside = ranges.iter().any(|&(from, to)| pos >= from && pos < to);
-                if !inside {
-                    if !ranges.iter().any(|&(from, _)| pos < from && pos + WINDOW >= from) {
-                        pr.inserted = pr.inserted.max(pos + len);
-                    }
-                    pr.carry = None;
-                    pos += len;
-                    index += 1;
-                    if ranges.iter().all(|&(_, to)| pos >= to) {
-                        return out;
-                    }
-                    continue;
-                }
-            }
             let from_base = follower.guess(&stream.plain, pos, &pr);
             let (guess, context) = match from_base {
                 Some(g) => (as_guess(g), FOLLOWED),
@@ -1065,7 +1107,7 @@ fn guesses_in(
                 st.followed += 1;
                 st.followed_wrong += usize::from(from_base != Some(t));
             }
-            if let Some(w) = why.as_mut() {
+            if let Some(w) = why_out.as_mut() {
                 #[allow(clippy::cast_possible_truncation)]
                 w.push(context as u8);
             }
@@ -1085,7 +1127,7 @@ fn guesses_in(
                     }
                     _ => {}
                 }
-                if let Some((len, dist)) = actual.filter(|_| sample.is_none()) {
+                if let Some((len, dist)) = actual {
                     let gdist = guess.map_or(0, |g| g.1);
                     w.try_guess = guess.is_some() && gdist <= pos && pr.length_at(pos, gdist) >= len;
                     if !w.try_guess || dist != gdist {
@@ -1135,7 +1177,7 @@ fn encode_inner(stream: &Stream, p: Params, st: &mut Stats) -> (bool, Vec<u8>) {
 /// guessing from `base` where it can.
 fn encode_capped(stream: &Stream, p: Params, cap: usize, base: Option<(&Base<'_>, u8)>, st: &mut Stats) -> Option<(usize, bool, Vec<u8>)> {
     let mut why = Vec::new();
-    let wrongs = guesses_in(stream, p, cap, None, base, st, Some(&mut why));
+    let wrongs = guesses_in(stream, p, cap, base, st, Some(&mut why));
     if wrongs.len() > cap {
         return None;
     }
@@ -1560,7 +1602,8 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             .collect()
     };
     let (short, long) = (stretches(TRIAL / 32, STRETCH_GROWTH), stretches(TRIAL / 4, 1));
-    let wrong = |p: Params, ranges: &[(usize, usize)], cap: usize| guesses_in(stream, p, cap, Some(ranges), None, &mut Stats::default(), None).len();
+    let starts = token_starts(stream);
+    let wrong = |p: Params, ranges: &[(usize, usize)], cap: usize| sampled_guesses(stream, p, cap, ranges, &starts).len();
     let far = stream.tokens.iter().map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 }).max().unwrap_or(0);
     let window_bits = (9..16u8).find(|&w| (1usize << w) - (MAX_MATCH + MIN_MATCH + 1) >= far).unwrap_or(16);
     let mut ranked: Vec<(usize, Params)> = Vec::new();
