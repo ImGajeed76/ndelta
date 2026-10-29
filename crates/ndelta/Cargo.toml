@@ -22,8 +22,7 @@ ndelta-zstd = { path = "../ndelta-zstd", version = "0.1.0", optional = true, def
 
 [features]
 default = ["std", "cm", "containers", "corrections", "xz", "zstd", "base64", "jvm", "fonts"]
-# Threads, streaming over `std::io`, research switches read from the environment, and
-# feature detection through the standard library. Without it the crate is `no_std` (it needs
+# Threads, streaming over `std::io`, and feature detection through the standard library. Without it the crate is `no_std` (it needs
 # `alloc`) and runs on one thread.
 std = ["ndelta-memmem/std", "ndelta-deflate?/std", "ndelta-xz?/std", "ndelta-zstd?/std"]
 # Level 6's context-mixing literal coder (without it level 6 codes literals as level 5).
@@ -45,7 +44,10 @@ jvm = []
 fonts = []
 # Long base64 runs (notebook images, e-mail attachments, data URIs) decoded before the delta.
 base64 = []
-research = ["std"]
+# Research switches read from `NDT_*` environment variables (off by default: a library that
+# reads the environment would surprise; the decoder budget, about 10 KB).
+knobs = ["std"]
+research = ["knobs"]
 
 [[example]]
 name = "stream"

@@ -183,32 +183,46 @@ pub(crate) fn threads_available() -> usize {
 pub(crate) fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     #[cfg(feature = "std")]
     if threads.min(count) > 1 {
-        let next = core::sync::atomic::AtomicUsize::new(0);
-        let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(count))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                            if i >= count {
-                                break done;
-                            }
-                            done.push((i, work(i)));
-                        }
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                .collect()
+        // Each result in its own slot: the threads' loop below is one function for every
+        // caller (it was generic, with a sort of the results, at each call site: code size).
+        let slots: Vec<std::sync::Mutex<Option<T>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+        run_indexed(count, threads, &|i| {
+            let result = work(i);
+            *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
         });
-        results.sort_unstable_by_key(|r| r.0);
-        return results.into_iter().map(|r| r.1).collect();
+        return slots
+            .into_iter()
+            .map(|slot| slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("every index ran"))
+            .collect();
     }
     let _ = threads;
     (0..count).map(work).collect()
+}
+
+/// Calls `job` for every index below `count` on up to `threads` threads, each taking the next
+/// index as it finishes one.
+#[cfg(feature = "std")]
+#[inline(never)]
+fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
+    let next = core::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(count))
+            .map(|_| {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        job(i);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    });
 }
 
 /// Runs every job, each on a thread of its own with `std` (the last on this one); returns

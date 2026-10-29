@@ -18,5 +18,9 @@ path = "src/main.rs"
 [dependencies]
 ndelta = { path = "../ndelta", version = "0.1.0" }
 
+[features]
+# The library's `NDT_*` research switches (experiment builds only).
+knobs = ["ndelta/knobs"]
+
 [lints]
 workspace = true

@@ -1,9 +1,9 @@
-//! Research knobs read from `NDT_<NAME>` environment variables (with `std`). Not part of the
-//! format.
+//! Research knobs read from `NDT_<NAME>` environment variables (with the `knobs` feature). Not
+//! part of the format.
 
-/// The knob `NDT_<name>`, or `default` if it is not set (always without `std`).
+/// The knob `NDT_<name>`, or `default` if it is not set (always without `knobs`).
 pub(crate) fn get(name: &str, default: usize) -> usize {
-    #[cfg(feature = "std")]
+    #[cfg(feature = "knobs")]
     {
         use crate::prelude::*;
         use alloc::collections::BTreeMap;
@@ -18,7 +18,7 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
         }
         values.get(name).copied().unwrap_or(default)
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(feature = "knobs"))]
     {
         let _ = name;
         default

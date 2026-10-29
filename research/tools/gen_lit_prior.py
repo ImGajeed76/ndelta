@@ -1,6 +1,7 @@
 """Builds ndelta's order-1 literal prior from operation dumps (see stats::dump_ops).
 
-Usage: python3 -I gen_lit_prior.py lit_prior.bin K DUMP...  (also writes lit_prior_common.bin)
+Usage: python3 -I gen_lit_prior.py lit_prior.bin K DUMP...  (also writes lit_prior_common.bin and
+lit_prior.pack, the form the library embeds; --pack lit_prior.bin writes only that)
 The table is cumulative counts out of 4096 per byte before, as little-endian u16, 257 each.
 Each previous byte's followers are smoothed towards its byte class (K pseudo-observations),
 the class towards the overall frequencies.
@@ -24,6 +25,23 @@ def lit_class(b):
     if b >= 128: return 13
     if b == 0: return 14
     return 15
+
+def pack(table, path):
+    """Each row's counts (differences of the cumulative ones, which start at 0): one byte below
+    255, else 255 and the count as a little-endian u16 (half the size of the table)."""
+    out = bytearray()
+    for p in range(256):
+        cum = [int.from_bytes(table[2 * (p * 257 + b):2 * (p * 257 + b) + 2], "little") for b in range(257)]
+        assert cum[0] == 0
+        for b in range(256):
+            c = cum[b + 1] - cum[b]
+            assert 0 <= c < 65536
+            out += bytes([c]) if c < 255 else bytes([255]) + c.to_bytes(2, "little")
+    open(path, "wb").write(out)
+
+if sys.argv[1] == "--pack":
+    pack(open(sys.argv[2], "rb").read(), sys.argv[2].replace(".bin", ".pack"))
+    sys.exit()
 
 K = float(sys.argv[2])
 o1 = [collections.Counter() for _ in range(256)]
@@ -54,6 +72,7 @@ for p in range(256):
         cum += int(round((o1[p][b] + K * pc) / (n + K) * SCALE))
         table += cum.to_bytes(2, "little")
 open(sys.argv[1], "wb").write(table)
+pack(table, sys.argv[1].replace(".bin", ".pack"))
 
 # Byte pairs (before, byte) the prior gives at least COMMON/4096: one bit each, for telling
 # bases like the training data from others (`lit_prior::common`).

@@ -1361,7 +1361,9 @@ impl Trees {
 fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
     #[allow(clippy::cast_possible_truncation)]
     let mut syms: Vec<(u16, usize)> = freq.iter().enumerate().map(|(i, &f)| (f as u16, i)).filter(|s| s.0 != 0).collect();
-    syms.sort_by_key(|s| s.0);
+    // Stable by frequency: the indices are distinct and ascending, so the whole pair orders as
+    // a stable sort would (an unstable sort is less code).
+    syms.sort_unstable();
     let n = syms.len();
     let mut out = vec![0u8; freq.len()];
     if n == 0 {
@@ -2005,8 +2007,24 @@ pub fn rebuild_reusing(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 pub fn rebuild_reusing_with<M>(plain: &[u8], corrections: &[u8], base: Option<&Base<'_>>, piece: usize, map: M) -> Result<Vec<u8>, Error>
 where
-    M: FnOnce(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
+    M: FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
 {
+    let mut map = map;
+    rebuild_inner(plain, corrections, base, piece, &mut map)
+}
+
+/// How [`rebuild_reusing_with`] runs the pieces' guesses.
+type MapAhead<'m> = dyn FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>> + 'm;
+
+/// [`rebuild_reusing_with`], one copy for every `map` (code size).
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn rebuild_inner(
+    plain: &[u8],
+    corrections: &[u8],
+    base: Option<&Base<'_>>,
+    piece: usize,
+    map: &mut MapAhead<'_>,
+) -> Result<Vec<u8>, Error> {
     let version = corrections.first().copied();
     if version != Some(VERSION) && (version != Some(VERSION_BASE) || base.is_none()) {
         return Err(Error::Corrupt);
