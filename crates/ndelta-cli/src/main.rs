@@ -79,8 +79,9 @@ mod sys {
 /// heap grown `TOP_PAD` at a time (in steps the kernel backs with huge pages). A freed buffer
 /// is then reused rather than its pages unmapped and faulted in again by the next one: a 1.5
 /// MB PNG decode took 961 page faults and 3.8 ms, then 374 and 2.8 ms (each fault costs a few
-/// microseconds on a VM). Below, the first huge page costs more than it saves (documents
-/// decoded 7-11% slower). Larger blocks are still mapped and given back when freed.
+/// microseconds on a VM). From 256 KiB on it pays (0.5 MB packages decoded 11% faster than with
+/// a 1 MiB gate, documents the same); for tiny inputs the first huge page cost more than it
+/// saved (documents 7-11% slower). Larger blocks are still mapped and given back when freed.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc {
     use std::ffi::c_int;
@@ -113,7 +114,7 @@ mod malloc {
 
 /// Inputs from which [`malloc::tune`] sets the allocator up for bulk.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const MALLOC_TUNE_MIN: u64 = 1 << 20;
+const MALLOC_TUNE_MIN: u64 = 256 << 10;
 
 /// Windows' file mapping calls (kernel32), for [`Mapped`].
 #[cfg(windows)]
