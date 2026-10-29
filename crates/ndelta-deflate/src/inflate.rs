@@ -101,6 +101,9 @@ pub struct Stream {
     pub blocks: Vec<Block>,
     /// The tokens of its compressed blocks (empty unless recorded).
     pub tokens: Vec<Token>,
+    /// Whether a copy of 258 bytes was written with length code 284 and all its extra bits set
+    /// (inflaters take it; zlib, and the rebuilds here, write code 285). Recorded with tokens.
+    pub long_258: bool,
 }
 
 /// Inflates the raw deflate stream at the start of `data`, producing at most `limit` bytes.
@@ -392,6 +395,7 @@ struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
     blocks: Vec<Block>,
     tokens: Vec<Token>,
     packed: Vec<u32>,
+    long_258: bool,
 }
 
 impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
@@ -405,6 +409,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             blocks: Vec::new(),
             tokens: Vec::new(),
             packed: Vec::with_capacity(if PACKED { guess / 4 } else { 0 }),
+            long_258: false,
         }
     }
 
@@ -460,6 +465,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 tail_bits,
                 blocks: self.blocks,
                 tokens: self.tokens,
+                long_258: self.long_258,
             },
             self.packed,
         ))
@@ -596,6 +602,9 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             let k = sym - 257;
             let (&base, &extra) = LEN_BASE.get(k).zip(LEN_EXTRA.get(k)).ok_or(Error::Corrupt)?;
             let len = usize::from(base) + self.bits.bits(u32::from(extra));
+            if RECORD && len == 258 && k == 27 {
+                self.long_258 = true;
+            }
             let d = dist.decode(&mut self.bits)?;
             let (&base, &extra) = DIST_BASE.get(d).zip(DIST_EXTRA.get(d)).ok_or(Error::Corrupt)?;
             let d = usize::from(base) + self.bits.bits(u32::from(extra));

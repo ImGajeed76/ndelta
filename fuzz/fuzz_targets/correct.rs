@@ -21,7 +21,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let raw = &data[..s.consumed];
-    let c = corrections(raw, 1 << 20).expect("every stream has corrections");
+    // Every stream has corrections, but one with a length code the corrections cannot name.
+    let Some(c) = corrections(raw, 1 << 20) else {
+        assert!(inflate_tokens(raw, 1 << 20).expect("inflates again").long_258, "every stream has corrections");
+        return;
+    };
     assert_eq!(rebuild(&s.plain, &c).as_deref(), Ok(raw));
     let damage = |c: &[u8], base: Option<&Base<'_>>| {
         if !c.is_empty() {

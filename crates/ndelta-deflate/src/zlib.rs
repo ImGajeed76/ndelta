@@ -390,6 +390,7 @@ where
         tail_bits: 0,
         blocks: inflated.blocks[..=first_end].to_vec(),
         tokens: inflated.tokens[..inflated.blocks[first_end].tokens.end].to_vec(),
+        long_258: inflated.long_258,
     };
     let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
     for settings in candidates().filter(|s| s.level > 0) {

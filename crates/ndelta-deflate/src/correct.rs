@@ -1809,6 +1809,10 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
 /// (estimated early, before most of the work) would not pay.
 #[must_use]
 pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool) -> Option<Vec<u8>> {
+    // The corrections code a copy's length, not its code: such a stream cannot come back.
+    if stream.long_258 {
+        return None;
+    }
     let dbg = crate::research_switch("NDCHOOSE");
     let miniz_trees = miniz_trees(stream);
     let finalists: Vec<Params> = choose(stream, pays).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
