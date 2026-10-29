@@ -51,12 +51,14 @@ struct Stats {
     ml_base: u32,
     of_base: u32,
     price_type: PriceType,
-    /// Prices that only change with the statistics, refreshed with the base prices: one
-    /// literal by value, and the parts of a sequence's price by code.
-    lit_one: [u32; 256],
-    ll_code_price: [u32; 36],
-    of_code_price: [u32; 32],
-    ml_code_price: [u32; 53],
+    /// The weights of the frequencies above (at `level`), kept up to date as they change: a
+    /// price is its base less its weight, worked out when asked for (base prices change
+    /// with every sequence, so tables of prices would be rebuilt as often).
+    lit_w: [u32; 256],
+    ll_w: [u32; 36],
+    of_w: [u32; 32],
+    ml_w: [u32; 53],
+    level: u32,
 }
 
 fn bit_weight(stat: u32) -> u32 {
@@ -109,10 +111,11 @@ impl Stats {
             ml_base: 0,
             of_base: 0,
             price_type: PriceType::Dynamic,
-            lit_one: [0; 256],
-            ll_code_price: [0; 36],
-            of_code_price: [0; 32],
-            ml_code_price: [0; 53],
+            lit_w: [0; 256],
+            ll_w: [0; 36],
+            of_w: [0; 32],
+            ml_w: [0; 53],
+            level: 0,
         }
     }
 
@@ -121,27 +124,23 @@ impl Stats {
         self.ll_base = weight(self.ll_sum, level);
         self.ml_base = weight(self.ml_sum, level);
         self.of_base = weight(self.of_sum, level);
-        if self.price_type == PriceType::Predef {
-            self.lit_one = [6 * BITCOST_MULTIPLIER; 256];
-            return;
+    }
+
+    /// The base prices and every weight, after the frequencies changed wholesale.
+    fn set_prices(&mut self, level: u32) {
+        self.level = level;
+        self.set_base_prices(level);
+        for (w, &f) in self.lit_w.iter_mut().zip(&self.lit) {
+            *w = weight(f, level);
         }
-        let max = self.lit_base.wrapping_sub(BITCOST_MULTIPLIER);
-        for (p, &f) in self.lit_one.iter_mut().zip(&self.lit) {
-            *p = self.lit_base.wrapping_sub(weight(f, level).min(max));
+        for (w, &f) in self.ll_w.iter_mut().zip(&self.ll) {
+            *w = weight(f, level);
         }
-        for (code, p) in self.ll_code_price.iter_mut().enumerate() {
-            *p = (ll_bits(code as u32) * BITCOST_MULTIPLIER).wrapping_add(self.ll_base).wrapping_sub(weight(self.ll[code], level));
+        for (w, &f) in self.of_w.iter_mut().zip(&self.of) {
+            *w = weight(f, level);
         }
-        for (code, p) in self.of_code_price.iter_mut().enumerate() {
-            let code = code as u32;
-            let mut price = (code * BITCOST_MULTIPLIER).wrapping_add(self.of_base.wrapping_sub(weight(self.of[code as usize], level)));
-            if level < 2 && code >= 20 {
-                price = price.wrapping_add((code - 19) * 2 * BITCOST_MULTIPLIER);
-            }
-            *p = price;
-        }
-        for (code, p) in self.ml_code_price.iter_mut().enumerate() {
-            *p = (ml_bits(code as u32) * BITCOST_MULTIPLIER).wrapping_add(self.ml_base.wrapping_sub(weight(self.ml[code], level)));
+        for (w, &f) in self.ml_w.iter_mut().zip(&self.ml) {
+            *w = weight(f, level);
         }
     }
 
@@ -172,7 +171,7 @@ impl Stats {
             self.ml_sum = scale(&mut self.ml, 11);
             self.of_sum = scale(&mut self.of, 11);
         }
-        self.set_base_prices(level);
+        self.set_prices(level);
     }
 
     #[inline]
@@ -183,14 +182,18 @@ impl Stats {
         if ll == crate::BLOCK_MAX as u32 {
             return BITCOST_MULTIPLIER + self.lit_length_price(ll - 1, level);
         }
-        self.ll_code_price[ll_code(ll) as usize]
+        let code = ll_code(ll);
+        (ll_bits(code) * BITCOST_MULTIPLIER).wrapping_add(self.ll_base).wrapping_sub(self.ll_w[code as usize])
     }
 
     /// The price of the literal `b`: the base price less its weight (at most the base less one
     /// bit), or six bits with fixed prices.
     #[inline]
     fn literal_price(&self, b: u8) -> u32 {
-        self.lit_one[usize::from(b)]
+        if self.price_type == PriceType::Predef {
+            return 6 * BITCOST_MULTIPLIER;
+        }
+        self.lit_base.wrapping_sub(self.lit_w[usize::from(b)].min(self.lit_base.wrapping_sub(BITCOST_MULTIPLIER)))
     }
 
     #[inline]
@@ -200,21 +203,32 @@ impl Stats {
         if self.price_type == PriceType::Predef {
             return weight(ml_base, level) + (16 + off_code) * BITCOST_MULTIPLIER;
         }
-        self.of_code_price[off_code as usize]
-            .wrapping_add(self.ml_code_price[ml_code(ml_base) as usize])
-            .wrapping_add(BITCOST_MULTIPLIER / 5)
+        let mut of_price = (off_code * BITCOST_MULTIPLIER).wrapping_add(self.of_base.wrapping_sub(self.of_w[off_code as usize]));
+        if level < 2 && off_code >= 20 {
+            of_price = of_price.wrapping_add((off_code - 19) * 2 * BITCOST_MULTIPLIER);
+        }
+        let ml = ml_code(ml_base);
+        let ml_price = (ml_bits(ml) * BITCOST_MULTIPLIER).wrapping_add(self.ml_base.wrapping_sub(self.ml_w[ml as usize]));
+        of_price.wrapping_add(ml_price).wrapping_add(BITCOST_MULTIPLIER / 5)
     }
 
     fn update(&mut self, literals: &[u8], off_base: u32, len: u32) {
+        let level = self.level;
         for &b in literals {
-            self.lit[usize::from(b)] += LITFREQ_ADD;
+            let b = usize::from(b);
+            self.lit[b] += LITFREQ_ADD;
+            self.lit_w[b] = weight(self.lit[b], level);
         }
         self.lit_sum = self.lit_sum.wrapping_add(literals.len() as u32 * LITFREQ_ADD);
-        self.ll[ll_code(literals.len() as u32) as usize] += 1;
+        let (ll, of, ml) = (ll_code(literals.len() as u32) as usize, high_bit(off_base) as usize, ml_code(len - 3) as usize);
+        self.ll[ll] += 1;
+        self.ll_w[ll] = weight(self.ll[ll], level);
         self.ll_sum += 1;
-        self.of[high_bit(off_base) as usize] += 1;
+        self.of[of] += 1;
+        self.of_w[of] = weight(self.of[of], level);
         self.of_sum += 1;
-        self.ml[ml_code(len - 3) as usize] += 1;
+        self.ml[ml] += 1;
+        self.ml_w[ml] = weight(self.ml[ml], level);
         self.ml_sum += 1;
     }
 }
