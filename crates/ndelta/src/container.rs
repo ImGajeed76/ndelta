@@ -1219,9 +1219,9 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             Some((Kind::Xz, params))
         }
         Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads, slow)?.to_vec())),
-        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, pays),
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
-            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, pays)?;
+            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, threads, pays)?;
             if zlib {
                 return Some((Kind::Zlib, data));
             }
@@ -1251,15 +1251,16 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 /// What rebuilds the raw deflate stream `deflate` from `plain`: a zlib recipe (`true`) if
 /// zlib's deflate writes it, else corrections, which may guess from the base stream `source`
 /// (then its index).
-fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn Fn(usize) -> bool) -> Option<(bool, Vec<u8>, Option<usize>)> {
+fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(bool, Vec<u8>, Option<usize>)> {
     if plain.len() > MAX_STREAM_PLAIN {
-        return direct_recipe(deflate, plain).map(|recipe| (true, recipe.to_bytes(), None));
+        return direct_recipe(deflate, plain, threads).map(|recipe| (true, recipe.to_bytes(), None));
     }
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
     }
-    if let Some(recipe) = ndelta_deflate::zlib::find_recipe(&inflated, deflate) {
+    let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
+    if let Some(recipe) = ndelta_deflate::zlib::find_recipe_with(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
         return Some((true, recipe.to_bytes(), None));
     }
     let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
@@ -1275,7 +1276,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn 
 /// tried on a prefix first (all of its output but the last block agrees with the stream's start
 /// when the setting is right), then on all of it. None: the stream stays compressed (corrections
 /// of that size would need that memory again).
-fn direct_recipe(deflate: &[u8], plain: &[u8]) -> Option<Recipe> {
+fn direct_recipe(deflate: &[u8], plain: &[u8], threads: usize) -> Option<Recipe> {
     use ndelta_deflate::zlib::{Settings, deflate as zlib_deflate};
     for level in [6u8, 9, 1, 2, 3, 4, 5, 7, 8] {
         let settings = Settings { level, ..Settings::default() };
@@ -1284,7 +1285,7 @@ fn direct_recipe(deflate: &[u8], plain: &[u8]) -> Option<Recipe> {
         if agree == 0 || deflate.get(..agree) != probe.get(..agree) {
             continue;
         }
-        if zlib_deflate(plain, settings) == deflate {
+        if zlib_rebuild(plain, Recipe { settings, chunks: None }, threads) == deflate {
             return Some(Recipe { settings, chunks: None });
         }
     }
@@ -1299,7 +1300,7 @@ const RECIPE_PROBE_TAIL: usize = 1 << 16;
 /// What rebuilds the IDAT chunks `compressed` of a PNG from their zlib stream's plain text:
 /// the chunk sizes, the zlib header and a zlib recipe or corrections, if the chunks come out
 /// exactly as they are (their CRCs and the Adler-32 checksum right).
-fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
+fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
     let adler = adler32(plain);
@@ -1309,7 +1310,7 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, pays: &d
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source, pays)?;
+    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source, threads, pays)?;
     out.extend_from_slice(&data);
     if is_zlib {
         return Some((Kind::ZlibPng, out));
@@ -1325,7 +1326,7 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     let header = these.get(pos..pos + 2)?;
     let data = these.get(pos + 2..)?;
     let deflate = if zlib {
-        ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(data)?)
+        zlib_rebuild(plain, Recipe::from_bytes(data)?, crate::decode_cores())
     } else {
         correct::rebuild_reusing(plain, data, base).ok()?
     };
@@ -1374,12 +1375,28 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
     };
     match kind {
         Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
-        Kind::Zlib => Some(ndelta_deflate::zlib::deflate_recipe(plain, Recipe::from_bytes(these)?)),
+        Kind::Zlib => Some(zlib_rebuild(plain, Recipe::from_bytes(these)?, crate::decode_cores())),
         Kind::Corrected => correct::rebuild(plain, these).ok(),
         Kind::Followed => correct::rebuild_reusing(plain, these, follow.as_ref()).ok(),
         _ => None,
     }
 }
+
+/// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
+/// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]).
+fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
+    if recipe.chunks.is_some() && threads > 1 {
+        return ndelta_deflate::zlib::deflate_recipe_with(plain, recipe, |n, f| crate::parallel(n, threads, f));
+    }
+    if recipe.chunks.is_some() || threads < 2 || plain.len() < PARALLEL_DEFLATE {
+        return ndelta_deflate::zlib::deflate_recipe(plain, recipe);
+    }
+    let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
+    ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
+}
+
+/// Streams of at least this many plain bytes are deflated in pieces ([`zlib_rebuild`]).
+const PARALLEL_DEFLATE: usize = 1 << 20;
 
 /// `f` of each item, in order, on up to `threads` threads taking the next item as they finish
 /// one (the items' costs differ a lot).

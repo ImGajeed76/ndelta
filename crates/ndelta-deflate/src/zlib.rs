@@ -13,6 +13,10 @@ use alloc::vec::Vec;
 use crate::inflate::{Stream, Token};
 use crate::trees::Blocks;
 
+#[path = "zlib_par.rs"]
+mod par;
+pub use par::{Piece, deflate_parallel};
+
 /// zlib's strategies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Strategy {
@@ -145,6 +149,16 @@ pub fn find(plain: &[u8], stream: &[u8]) -> Option<Settings> {
 /// first token that differs.
 #[must_use]
 pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
+    find_inflated_with(inflated, stream, usize::MAX, |n, f| (0..n).map(f).collect())
+}
+
+/// [`find_inflated`] for large streams: settings with lazy matching that agree with the stream
+/// up to `piece` plain bytes are checked on the rest with [`deflate_parallel`] (pieces of
+/// `piece` made by `map`), not one after another.
+pub fn find_inflated_with<'a, M>(inflated: &'a Stream, stream: &[u8], piece: usize, map: M) -> Option<Settings>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
     let blocks = &inflated.blocks;
     let first = blocks.first()?;
     // Stored blocks only: level 0, or incompressible data at any level.
@@ -181,6 +195,19 @@ pub fn find_inflated(inflated: &Stream, stream: &[u8]) -> Option<Settings> {
         // Stored blocks have no tokens: then only the bytes are compared.
         if !any_stored {
             d.tokens = Some(&inflated.tokens);
+        }
+        if par::splits(s, inflated.plain.len(), piece) {
+            d.stop = piece;
+            d.slow_until();
+            budget = budget.saturating_sub(d.read.max(1 << 12));
+            if d.differs {
+                continue;
+            }
+            budget = budget.saturating_sub(inflated.plain.len());
+            if deflate_parallel(&inflated.plain, s, piece, &map) == stream {
+                return Some(s);
+            }
+            continue;
         }
         d.run();
         budget = budget.saturating_sub(d.read.max(1 << 12));
@@ -274,6 +301,28 @@ pub fn deflate_recipe(plain: &[u8], recipe: Recipe) -> Vec<u8> {
     out
 }
 
+/// [`deflate_recipe`] with the pieces of a stream deflated in pieces made by `map(n, f)`, which
+/// must return `f(0)`, …, `f(n - 1)` in order (on any threads); the same bytes.
+///
+/// # Panics
+/// If the settings are out of range.
+#[must_use]
+pub fn deflate_recipe_with<M>(plain: &[u8], recipe: Recipe, map: M) -> Vec<u8>
+where
+    M: FnOnce(usize, &(dyn Fn(usize) -> Vec<u8> + Sync)) -> Vec<Vec<u8>>,
+{
+    let Some(chunks) = recipe.chunks else {
+        return deflate(plain, recipe.settings);
+    };
+    assert!(recipe.settings.valid() && chunks.size > 0, "settings out of range");
+    let one = |k: usize| {
+        let mut d = piece(plain, k * chunks.size, chunks, recipe.settings, None);
+        d.run();
+        d.blocks.bits.out
+    };
+    map(plain.len().max(1).div_ceil(chunks.size), &one).concat()
+}
+
 /// The deflate of the piece of `plain` at `at`.
 fn piece<'a>(plain: &'a [u8], at: usize, chunks: Chunks, s: Settings, target: Option<&'a [u8]>) -> Deflater<'a> {
     let end = (at + chunks.size).min(plain.len());
@@ -311,7 +360,15 @@ pub fn reproduces_recipe(plain: &[u8], recipe: Recipe, stream: &[u8]) -> bool {
 /// size (with or without dictionaries).
 #[must_use]
 pub fn find_recipe(inflated: &Stream, stream: &[u8]) -> Option<Recipe> {
-    if let Some(settings) = find_inflated(inflated, stream) {
+    find_recipe_with(inflated, stream, usize::MAX, |n, f| (0..n).map(f).collect())
+}
+
+/// [`find_recipe`] with [`find_inflated_with`]'s pieces.
+pub fn find_recipe_with<'a, M>(inflated: &'a Stream, stream: &[u8], piece_size: usize, map: M) -> Option<Recipe>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    if let Some(settings) = find_inflated_with(inflated, stream, piece_size, map) {
         return Some(Recipe { settings, chunks: None });
     }
     let markers: Vec<usize> = inflated
@@ -436,6 +493,12 @@ struct Deflater<'a> {
     made: usize,
     checked: usize,
     differs: bool,
+    /// The input position of window position 0 (it grows by the window size at each slide).
+    origin: usize,
+    /// Where [`Deflater::slow_until`] stops (an input position), and the tokens of a piece
+    /// deflated on its own ([`par`]), which then go there rather than into blocks.
+    stop: usize,
+    rec: Option<par::Rec>,
 }
 
 impl<'a> Deflater<'a> {
@@ -477,6 +540,9 @@ impl<'a> Deflater<'a> {
             checked: 0,
             differs: false,
             sync: false,
+            origin: 0,
+            stop: usize::MAX,
+            rec: None,
         }
     }
 
@@ -518,6 +584,10 @@ impl<'a> Deflater<'a> {
     /// Tallies a literal, checked against the target's tokens; whether the block is full.
     #[inline(always)]
     fn literal(&mut self, byte: u8) -> bool {
+        if let Some(r) = &mut self.rec {
+            r.tokens.push(Token::Literal(byte));
+            return false;
+        }
         if let Some(t) = self.tokens {
             if t.get(self.made) != Some(&Token::Literal(byte)) {
                 self.differs = true;
@@ -530,6 +600,11 @@ impl<'a> Deflater<'a> {
     /// Tallies a copy, checked as [`Deflater::literal`].
     #[inline(always)]
     fn copy(&mut self, dist: usize, len: usize) -> bool {
+        if let Some(r) = &mut self.rec {
+            #[allow(clippy::cast_possible_truncation)]
+            r.tokens.push(Token::Copy { len: len as u16, dist: dist as u16 });
+            return false;
+        }
         if let Some(t) = self.tokens {
             #[allow(clippy::cast_possible_truncation)]
             if t.get(self.made) != Some(&Token::Copy { len: len as u16, dist: dist as u16 }) {
@@ -595,6 +670,7 @@ impl<'a> Deflater<'a> {
             let mut more = self.window.len() - self.lookahead - self.strstart;
             if self.strstart >= w + self.max_dist() {
                 self.window.copy_within(w..w + (w - more), 0);
+                self.origin += w;
                 self.match_start = self.match_start.wrapping_sub(w);
                 self.strstart -= w;
                 #[allow(clippy::cast_possible_wrap)]
@@ -776,9 +852,37 @@ impl<'a> Deflater<'a> {
 
     /// Levels 4–9: lazy matching.
     fn slow(&mut self) {
+        if self.slow_until() {
+            self.slow_end();
+        }
+    }
+
+    /// The state lazy matching carries from one step to the next (with the position and the
+    /// window, all it depends on): whether a literal waits, the match found at the position
+    /// before and how far back it is.
+    fn lazy_state(&self) -> u32 {
+        let back = if self.match_length >= MIN_MATCH { self.strstart - self.match_start } else { 0 };
+        #[allow(clippy::cast_possible_truncation)]
+        let state = u32::from(self.match_available) << 31 | (self.match_length as u32) << 16 | back as u32;
+        state
+    }
+
+    /// The steps of [`Deflater::slow`] up to the first at or after `stop`; whether the input
+    /// ended (and nothing differed).
+    fn slow_until(&mut self) -> bool {
         while !self.differs {
+            let at = self.origin + self.strstart;
+            if at >= self.stop {
+                return false;
+            }
+            if self.rec.is_some() {
+                let (state, made) = (self.lazy_state(), self.rec.as_ref().map_or(0, |r| r.tokens.len()));
+                if let Some(r) = &mut self.rec {
+                    r.note(at, state, made);
+                }
+            }
             if !self.ensure_lookahead(MIN_LOOKAHEAD) {
-                break;
+                return true;
             }
             let mut hash_head = 0;
             if self.lookahead >= MIN_MATCH {
@@ -826,9 +930,11 @@ impl<'a> Deflater<'a> {
                 self.lookahead -= 1;
             }
         }
-        if self.differs {
-            return;
-        }
+        false
+    }
+
+    /// The end of [`Deflater::slow`]: the waiting literal, then the last block.
+    fn slow_end(&mut self) {
         if self.match_available {
             self.literal(self.window[self.strstart - 1]);
             self.match_available = false;
