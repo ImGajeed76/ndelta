@@ -770,6 +770,10 @@ pub(crate) struct Config {
     /// windows parsed apart cannot copy from each other, which new text needs (a 6 MB CSV of
     /// recomputed numbers: 289,618 bytes in windows, 254,306 as one stream; brotli -D 261,424).
     text_one_stream: bool,
+    /// Binary data whose segments would decode on one thread anyway (at most
+    /// `SEGMENTS_PER_THREAD` of them) is also coded as one stream, kept where smaller (see
+    /// [`Shared::one_stream`]).
+    binary_one_stream: bool,
     /// Text literals of every segment are coded with the mixed model's seeded order-2
     /// contexts ([`crate::model::LitCoder::seed_order2`]), wherever smaller.
     text_order2: bool,
@@ -928,6 +932,13 @@ const JOINED_ENTRY: usize = 4;
 /// Binary segments that look random and where at least this percentage of samples is
 /// unmatched get the fastest level's scan: no tuning-set segment comes close.
 const UNMATCHED_GREEDY: usize = 99;
+
+/// [`Config::binary_one_stream`] from level 4 on (`NDT_BINJOIN=0` off, `=1` on at every
+/// level). Fonts and images of 2-32 MiB
+/// from the earlier sets (170 pairs): level 4 0.6% smaller, encode 8% longer, decode 5% faster;
+/// level 5 0.6%, encode 5%; level 3 3.4% smaller but encode 2.5x and decode 23% longer, level 2
+/// 1.9%, 2.6x, 27% (LOG 2026-10-30).
+const BINARY_ONE_STREAM: bool = true;
 
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
@@ -1170,6 +1181,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                binary_one_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
                 structured_nice: 0,
@@ -1194,6 +1206,7 @@ impl Config {
                 ..Self::level(3)
             },
             3 => Self {
+                binary_one_stream: false,
                 fast: true,
                 fast_slack: 3,
                 older_targets: false,
@@ -1248,6 +1261,7 @@ impl Config {
                 small_binary_segments: false,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
+                binary_one_stream: BINARY_ONE_STREAM,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
                 structured_nice: 0,
@@ -3432,12 +3446,23 @@ impl<'a> Shared<'a> {
     /// -D 5,335,708; PNG pixels and PDFs 35–93%, 2–35% smaller), except executables: they
     /// repeat themselves across windows at 10–17% (protoc for macOS 23–34%) and were 0.92–2.6x
     /// the size as one stream on 106 matrix and held-out pairs, 1.03x at the median, parsed on
-    /// one thread in 2.5x the encode time. Both are coded both ways (see
-    /// `Config::binary_stream_share`).
+    /// one thread in 2.5x the encode time. From level 4 on also binary data in at most
+    /// `SEGMENTS_PER_THREAD` segments, which decode on one thread anyway (see
+    /// `Config::binary_one_stream`: a 6 MB CFF font adding 10,000 glyphs, 1,926,684 bytes in
+    /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). Both are coded both
+    /// ways (see `Config::binary_stream_share`).
     pub(crate) fn one_stream(&self, new: &[u8], textual: bool, segment: usize) -> bool {
-        self.cfg.text_one_stream
-            && (textual
-                || new.len() <= ONE_STREAM_MAX
+        if textual {
+            return self.cfg.text_one_stream;
+        }
+        let joined = match crate::tune::get("BINJOIN", 2) {
+            0 => false,
+            1 => true,
+            _ => self.cfg.binary_one_stream,
+        };
+        new.len() <= ONE_STREAM_MAX
+            && (joined && new.len().div_ceil(segment) <= crate::SEGMENTS_PER_THREAD
+                || self.cfg.text_one_stream
                     && (self.unmatched_share(new) >= ONE_STREAM_UNMATCHED
                         || !crate::filter::executable(new)
                             && self_share(new, segment) >= ONE_STREAM_SELF))
