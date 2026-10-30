@@ -1338,17 +1338,24 @@ fn binary_segments(
     // where smaller. Fonts and images of 2-32 MiB from earlier sets at level 3 (170 pairs):
     // -1.4%, encode +21%; packages -0.8% (1.9x); executables -0.17% (+31%). A 6 MB CFF font
     // adding 10,000 glyphs: 2,051,823 -> 1,866,108 bytes (LOG 2026-10-30).
+    // Research (`NDT_BINWIN=2`): at any segment count, the sizes printed.
+    let every = tune::get("BINWIN", 1) == 2;
     if !one_stream
-        && count <= SEGMENTS_PER_THREAD
+        && (count <= SEGMENTS_PER_THREAD || every)
         && shared.text_window_prefix()
         && coded.len() * encode::PREFIX_NEW_SHARE >= new.len()
-        && tune::get("BINWIN", 1) == 1
+        && tune::get("BINWIN", 1) >= 1
     {
         let starts: Vec<usize> = (0..count).map(|k| k * segment).collect();
         if let Some((body, layout)) = shared.prefixed_windows(new, &starts, &cursors, threads) {
             let mut joined = Vec::with_capacity(16 + body.len());
             coded_header(&mut joined, base, new, layout_code(layout));
             joined.extend_from_slice(&body);
+            #[cfg(feature = "research")]
+            if every {
+                let (whole, _) = shared.encode_segment(new, 0, 0);
+                eprintln!("binwin: {count} segments {} prefixed windows joined {} one stream {}", coded.len(), joined.len(), whole.len());
+            }
             if joined.len() < coded.len() {
                 coded = joined;
             }
