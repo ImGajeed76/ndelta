@@ -73,6 +73,44 @@ mod sys {
     unsafe extern "C" {
         pub(crate) fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
         pub(crate) fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        fn _exit(status: c_int) -> !;
+    }
+
+    #[cfg(target_os = "linux")]
+    const SIGBUS: c_int = 7;
+    #[cfg(not(target_os = "linux"))]
+    const SIGBUS: c_int = 10;
+
+    /// A mapped input that shrinks while it is read (another program truncating or rewriting
+    /// it) raises SIGBUS on the first page past its new end: the process would die with no
+    /// message. This reports it and exits with status 1, as a failed read would. Only
+    /// async-signal-safe calls (`write`, `_exit`).
+    extern "C" fn on_sigbus(_: c_int) {
+        const MESSAGE: &[u8] = b"ndelta: an input file changed size while it was read\n";
+        // SAFETY: writes a static buffer to stderr (async-signal-safe).
+        #[allow(unsafe_code)]
+        unsafe {
+            write(2, MESSAGE.as_ptr().cast(), MESSAGE.len());
+        }
+        // SAFETY: ends the process at once (async-signal-safe).
+        #[allow(unsafe_code)]
+        unsafe {
+            _exit(1);
+        }
+    }
+
+    /// Installs the SIGBUS handler, once.
+    pub(crate) fn catch_sigbus() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `on_sigbus` has the signature a signal handler needs.
+            #[allow(unsafe_code)]
+            unsafe {
+                signal(SIGBUS, on_sigbus as extern "C" fn(c_int) as usize);
+            }
+        });
     }
 }
 
@@ -197,8 +235,9 @@ impl Mapped {
         if len == 0 {
             return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len });
         }
+        sys::catch_sigbus();
         // SAFETY: a private mapping of an open file; writes stay in this process. The file
-        // changing meanwhile is outside what the tool promises, as for any reader.
+        // shrinking meanwhile raises SIGBUS, which `catch_sigbus` turns into an error exit.
         let data = unsafe {
             sys::mmap(
                 std::ptr::null_mut(),
