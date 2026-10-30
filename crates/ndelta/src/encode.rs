@@ -774,7 +774,7 @@ pub(crate) struct Config {
     /// `SEGMENTS_PER_THREAD` of them) is also coded as one stream, kept where smaller (see
     /// [`Shared::one_stream`]).
     binary_one_stream: bool,
-    /// Binary data up to `SELF_STREAM_MAX` (at level 2 at most `SEGMENTS_PER_THREAD` segments,
+    /// Binary data up to `SELF_STREAM_MAX` (at levels 2-3 at most `SEGMENTS_PER_THREAD` segments,
     /// decoded on one thread anyway) that repeats itself across its segments is also coded as
     /// one stream, kept where smaller: the fast levels' share of [`Shared::one_stream`]'s rule
     /// (see `BINARY_SELF_STREAM`).
@@ -947,14 +947,16 @@ const UNMATCHED_GREEDY: usize = 99;
 /// 1.9%, 2.6x, 27% (LOG 2026-10-30).
 const BINARY_ONE_STREAM: bool = true;
 
-/// [`Config::binary_self_stream`] at levels 1-2 (`NDT_SELFSTREAM=0` off, `=1` on at every level).
+/// [`Config::binary_self_stream`] at levels 1-3 (`NDT_SELFSTREAM=0` off, `=1` on at every level).
 /// An animated PNG of eight fast-deflated frames (milestone 10, 3.87 MB new, 87 KB base): level
 /// 1 3,855,626 -> 2,655,558 bytes, level 2 3,849,892 -> 2,440,108 (hdiffz 2,433,692, zstd -19
 /// 2,433,517), in segments parsed apart. Earlier fonts and images of 2-8 MiB (108 pairs): level
 /// 1 -0.2%, level 2 -0.04% (two pairs larger by the decode-time margin), decode the same, level
 /// 2 encode +22%; packages and executables unchanged in size and time. Above 8 segments the rule
 /// saved 2.1-2.5% more but decoded CJK fonts on one thread (22 -> 64 ms), a loss from 1 Gbit/s on.
-/// Level 3 left off: there one stream replaces the prefixed windows (LOG 2026-10-30).
+/// Level 3: 3,542,186 -> 2,440,108 bytes on the PNG; fonts and images -0.03%, encode +9%,
+/// packages and executables unchanged (the whole rule there lost on packages: one stream
+/// replaced the prefixed windows; LOG 2026-10-30).
 const BINARY_SELF_STREAM: bool = true;
 /// [`Config::binary_self_stream`] applies up to this size of new data: eight of level 2's
 /// segments (level 1's are a quarter of that, decoded on up to four threads; one stream there
@@ -1225,12 +1227,11 @@ impl Config {
                 copy_price: COPY_PRICE,
                 rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
-                binary_self_stream: BINARY_SELF_STREAM,
                 ..Self::level(3)
             },
             3 => Self {
                 binary_one_stream: false,
-                binary_self_stream: false,
+                binary_self_stream: BINARY_SELF_STREAM,
                 fast: true,
                 fast_slack: 3,
                 older_targets: false,
@@ -3475,7 +3476,7 @@ impl<'a> Shared<'a> {
     /// one thread in 2.5x the encode time. From level 4 on also binary data in at most
     /// `SEGMENTS_PER_THREAD` segments, which decode on one thread anyway (see
     /// `Config::binary_one_stream`: a 6 MB CFF font adding 10,000 glyphs, 1,926,684 bytes in
-    /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). At levels 1-2 the
+    /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). At levels 1-3 the
     /// self-repeating part only, up to `SELF_STREAM_MAX` (see
     /// `Config::binary_self_stream`: an animated PNG, 3,849,892 -> 2,440,108 bytes). Both are
     /// coded both ways (see `Config::binary_stream_share`).
