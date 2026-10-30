@@ -63,6 +63,29 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 9: four fresh held-out sets** (2026-10-30, ndelta `f0838745`, every other tool on
+every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
+tool's for the whole update; pairs above 1 MiB timed once):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (326 files) | 1,303 | 0.94 / 0.88 (brotli -q11 -D) | 0.54–0.57 | 0.88–0.95 |
+| documents (35) | 140 | 1.00 / 0.92 (brotli -q11 -D) | 0.53–0.57 | 0.91–**1.002** |
+| data (43) | 172 | 0.89 / 0.85 (brotli -q11 -D) | 0.46–0.52 | 0.83–0.91 |
+| fonts (38) | 140 | 0.89 / 0.87 (brotli -q11 -D) | 0.46–0.63 | 0.82–**1.02** |
+| images (28) | 101 | 0.61 / 0.58 (brotli -q11 -D) | 0.34–0.65 | 0.58–0.99 |
+| Linux x64 executables (27 programs) | 81 | 0.85 / 0.84 (Zucchini + xz -9e) | 0.64–0.75 | 0.67–0.92 |
+| Windows x64 executables (27) | 81 | 0.93 / 0.92 (Zucchini + xz -9e) | 0.64–0.77 | 0.66–0.98 |
+| Arch packages (50) | 150 | 1.00 / 0.40 (brotli -q11 -D) | 0.42–0.88 | 0.40–0.998 |
+
+ndelta wins 93 of the 96 scenario cells. It loses three 1:many cells to brotli -D: documents
+at 1 Mbit/s (1.002: ndelta's deltas are 0.2% smaller, its decodes 22 ms slower over 140 pairs),
+fonts at 10 Mbit/s (1.007) and 100 Mbit/s (1.017). Both font cells come from one 6 MB CFF font
+(SF Pro Display Black), whose deltas brotli makes 4–20% smaller than ndelta (levels 5 to 2); without it both are won.
+Every decoded file matched. One source pair with an empty base is left out (bsdiff and Zucchini
+refuse it).
+
 **Milestone 8: four fresh held-out sets** (2026-10-29, ndelta `dc999c10`, every other tool on
 every pair, each set looked at once; c = ndelta's total size ÷ the smallest other tool's, the
 scenario columns = ndelta's time ÷ the fastest other tool's for the whole update; pairs above
