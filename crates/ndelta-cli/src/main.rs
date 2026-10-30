@@ -15,7 +15,7 @@ const USAGE: &str = "\
 usage:
   ndelta encode [-0|-1|-2|-3|-5|-6] [OPTIONS] BASE NEW [-o DELTA]
                                                write a delta that turns BASE into NEW
-  ndelta decode [--threads N] BASE DELTA [-o NEW]
+  ndelta decode [--threads N] [--max-output SIZE] BASE DELTA [-o NEW]
                                                rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
   ndelta --help | --version
@@ -41,7 +41,9 @@ Encoding options:
   -q                no summary line on stderr
 Decoding options:
   --threads N       use up to N threads (default: one per 8 segments of the delta, at most
-                    every core: less CPU time; every core decodes large deltas soonest)";
+                    every core: less CPU time; every core decodes large deltas soonest)
+  --max-output SIZE refuse deltas that rebuild more than SIZE bytes (suffix K, M or G for
+                    KiB, MiB, GiB), before decoding them: for deltas from untrusted sources";
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("{path}: {e}"))
@@ -336,6 +338,7 @@ struct Parsed<'a> {
     level: Option<u8>,
     stream: bool,
     threads: usize,
+    max_output: usize,
     containers: bool,
     xz: bool,
     zstd: bool,
@@ -348,6 +351,17 @@ struct Parsed<'a> {
     quiet: bool,
 }
 
+/// A byte count, with an optional K, M or G suffix (powers of 1024).
+fn size(s: &str) -> Option<usize> {
+    let (digits, shift) = match s.as_bytes().last()? {
+        b'K' | b'k' => (&s[..s.len() - 1], 10),
+        b'M' | b'm' => (&s[..s.len() - 1], 20),
+        b'G' | b'g' => (&s[..s.len() - 1], 30),
+        _ => (s, 0),
+    };
+    digits.parse::<usize>().ok()?.checked_mul(1 << shift)
+}
+
 /// Splits arguments into positional ones, an optional `-o` path and the options.
 fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut positional = Vec::new();
@@ -355,6 +369,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut level = None;
     let mut stream = false;
     let mut threads = 0;
+    let mut max_output = usize::MAX;
     let mut containers = true;
     let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64) = (true, true, true, true, true, true, true);
     let mut quiet = false;
@@ -363,6 +378,9 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     while let Some(arg) = it.next() {
         if arg == "--stream" {
             stream = true;
+        } else if arg == "--max-output" {
+            let n = it.next().ok_or("--max-output needs a size")?;
+            max_output = size(n).ok_or_else(|| format!("--max-output: not a size: {n}"))?;
         } else if arg == "--threads" {
             let n = it.next().ok_or("--threads needs a number")?;
             threads = n.parse().map_err(|_| format!("--threads: not a number: {n}"))?;
@@ -398,7 +416,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet })
+    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -414,7 +432,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet } = parse(rest)?;
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
@@ -473,7 +491,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 malloc::tune(total);
                 malloc::populate_small(total);
             }
-            ndelta::decode_stream_mut(bytes(&mut base), io::BufReader::new(file), output(out)?)
+            let sink = output(out)?;
+            ndelta::decode_stream_mut_with_limit(bytes(&mut base), io::BufReader::new(file), sink, max_output)
                 .map_err(|e| e.to_string())?;
             Ok(())
         }

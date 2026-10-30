@@ -737,24 +737,39 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 /// # Errors
 ///
 /// As [`decode_stream`].
-pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
+pub fn decode_stream_mut(base: &mut [u8], delta: impl Read, out: impl Write) -> io::Result<u64> {
+    decode_stream_mut_with_limit(base, delta, out, usize::MAX)
+}
+
+/// [`decode_stream_mut`] that refuses deltas rebuilding more than `limit` bytes, as
+/// [`crate::decode_with_limit`] does.
+///
+/// # Errors
+///
+/// As [`decode_stream_with_limit`].
+pub fn decode_stream_mut_with_limit(
+    base: &mut [u8],
+    mut delta: impl Read,
+    mut out: impl Write,
+    limit: usize,
+) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
     if version[0] != crate::filter::FILTER_BYTE {
-        return decode_stream(base, io::Cursor::new(version).chain(delta), out);
+        return decode_stream_with_limit(base, io::Cursor::new(version).chain(delta), out, limit);
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
     let (choice, inner) = crate::filter::split(&whole[1..]).map_err(invalid)?;
     let data = if crate::filter::in_place(choice) && inner.first() == Some(&crate::VERSION_BYTE) {
         crate::filter::apply(choice, base, true);
-        let decoded = crate::decode(base, inner);
+        let decoded = crate::decode_with_limit(base, inner, limit);
         crate::filter::apply(choice, base, false);
         let mut data = decoded.map_err(invalid)?;
         crate::filter::apply(choice, &mut data, false);
         data
     } else {
-        crate::decode(base, &whole).map_err(invalid)?
+        crate::decode_with_limit(base, &whole, limit).map_err(invalid)?
     };
     out.write_all(&data)?;
     Ok(data.len() as u64)
@@ -767,7 +782,22 @@ pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Wr
 ///
 /// Returns reading or writing errors, and `InvalidData` if the delta is malformed or does
 /// not belong to `base`.
-pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> io::Result<u64> {
+pub fn decode_stream(base: &[u8], delta: impl Read, out: impl Write) -> io::Result<u64> {
+    decode_stream_with_limit(base, delta, out, usize::MAX)
+}
+
+/// [`decode_stream`] that refuses deltas rebuilding more than `limit` bytes before decoding
+/// them, as [`crate::decode_with_limit`] does: a few bytes of delta can describe gigabytes.
+///
+/// # Errors
+///
+/// As [`decode_stream`], with `InvalidData` carrying [`Error::TooLarge`] for such deltas.
+pub fn decode_stream_with_limit(
+    base: &[u8],
+    mut delta: impl Read,
+    mut out: impl Write,
+    limit: usize,
+) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
     if version[0] == crate::raw::RAW_BYTE {
@@ -776,7 +806,7 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         // zeroing that memory was most of the time).
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
-        if let Some(pieces) = crate::raw::pieces(base, &whole, usize::MAX).map_err(invalid)? {
+        if let Some(pieces) = crate::raw::pieces(base, &whole, limit).map_err(invalid)? {
             let mut written = 0;
             for piece in pieces {
                 out.write_all(piece)?;
@@ -784,7 +814,7 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
             }
             return Ok(written);
         }
-        let data = crate::decode(base, &whole).map_err(invalid)?;
+        let data = crate::decode_with_limit(base, &whole, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
@@ -792,7 +822,7 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
         // The container and filter layers are decoded whole.
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
-        let data = crate::decode(base, &whole).map_err(invalid)?;
+        let data = crate::decode_with_limit(base, &whole, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
@@ -800,11 +830,14 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write) -> 
     let mut head_bytes = vec![crate::VERSION_BYTE];
     write_varint(&mut head_bytes, head);
     let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
+    if new_len > limit {
+        return Err(invalid(Error::TooLarge));
+    }
     let segmented = head & 1 == 0 && (head >> 1) & 3 == crate::LAYOUT_SEGMENTED;
     if !segmented {
         let mut rest = head_bytes;
         delta.read_to_end(&mut rest)?;
-        let data = crate::decode(base, &rest).map_err(invalid)?;
+        let data = crate::decode_with_limit(base, &rest, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }

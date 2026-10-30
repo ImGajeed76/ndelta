@@ -63,7 +63,10 @@ pub use approx::stats as approx_stats;
 #[doc(hidden)]
 pub use encode::stats;
 #[cfg(feature = "std")]
-pub use stream::{decode_stream, decode_stream_mut, encode_stream};
+pub use stream::{
+    decode_stream, decode_stream_mut, decode_stream_mut_with_limit, decode_stream_with_limit,
+    encode_stream,
+};
 mod lit_prior;
 mod model;
 mod raw;
@@ -1700,6 +1703,32 @@ mod tests {
             start = end;
         }
         out
+    }
+
+    /// The stream decoders refuse a delta rebuilding more than their limit, in each layout
+    /// (raw, inline, segmented), and decode it at exactly its size.
+    #[cfg(feature = "std")]
+    #[test]
+    fn stream_decode_limit() {
+        let base: Vec<u8> = (0..300_000u32)
+            .map(|i| i.wrapping_mul(2_654_435_761).to_be_bytes()[1])
+            .collect();
+        let mut new = base.clone();
+        for i in (0..new.len()).step_by(997) {
+            new[i] ^= 0x5a;
+        }
+        let segmented = grouped(&base, &new, 16, 1);
+        for delta in [encode_with(&base, &new, Options::level(0)), encode(&base, &new), segmented] {
+            let mut out = Vec::new();
+            let err = decode_stream_with_limit(&base, &delta[..], &mut out, new.len() - 1).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(out.len(), 0);
+            decode_stream_with_limit(&base, &delta[..], &mut out, new.len()).unwrap();
+            assert_eq!(out, new);
+            let mut copy = base.clone();
+            let mut out = Vec::new();
+            assert!(decode_stream_mut_with_limit(&mut copy, &delta[..], &mut out, new.len() - 1).is_err());
+        }
     }
 
     #[test]

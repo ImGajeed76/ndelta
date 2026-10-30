@@ -26,8 +26,13 @@ ndelta encode old.txt new.txt -o patch     # -0 fastest decode, -1, -2, -3 defau
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ndelta encode --threads 4 --no-containers -q old.bin new.bin -o patch
+ndelta decode --max-output 2G old.bin patch -o new.bin   # refuse deltas that rebuild more
 ndelta --help
 ```
+
+A few bytes of delta can describe gigabytes of output, as with any compressed format: for
+deltas from untrusted sources use `decode_with_limit` / `decode_stream_with_limit` in the
+library and `--max-output` on the command line, which refuse such deltas before decoding.
 
 For a binary to distribute (no symbols, static; starts about 0.3 ms sooner, which matters on
 small files):
