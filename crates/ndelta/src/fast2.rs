@@ -291,6 +291,15 @@ fn fit(items: &[Item], header: &mut Vec<Item>) -> Tables {
             counts[usize::from(group)][usize::from(ctx)][usize::from(symbol)] += 1;
         }
     }
+    #[cfg(feature = "research")]
+    if crate::tune::get("FITDUMP", 0) == 1 {
+        eprintln!("fit");
+        for (g, rows) in counts.iter().enumerate() {
+            for (c, row) in rows.iter().enumerate().filter(|(_, r)| r.iter().any(|&x| x > 0)) {
+                eprintln!("{g} {c} {row:?}");
+            }
+        }
+    }
     let mut tables = Vec::with_capacity(GROUPS);
     for rows in &counts {
         let merged = |own: &[bool]| {
