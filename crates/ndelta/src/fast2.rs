@@ -232,6 +232,10 @@ fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usiz
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let (code, value, extra) = source_code(&st, src);
+        #[cfg(feature = "research")]
+        if crate::tune::get("SRCDUMP", 0) == 1 {
+            eprintln!("src {ctx} {code} {value} {extra}");
+        }
         symbol(&mut items, SOURCES, ctx, code);
         bits(&mut items, value, extra);
         length(&mut items, LENGTHS, length_context(&st, src), len as u64 - 1);
