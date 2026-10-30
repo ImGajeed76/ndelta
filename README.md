@@ -68,6 +68,30 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 10: four fresh held-out sets** (2026-10-30, ndelta `3418e16c`, every other tool on
+every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
+tool's for the whole update; pairs above 1 MiB timed once):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (324 files) | 1,296 | 0.96 / 0.91 (brotli -q11 -D) | 0.55–0.57 | 0.91–0.97 |
+| documents (35) | 140 | 0.98 / 0.90 (brotli -q11 -D) | 0.46–0.53 | 0.90–**1.018** |
+| data (40) | 160 | 0.91 / 0.88 (brotli -q11 -D) | 0.48–0.59 | 0.85–0.96 |
+| fonts (37) | 148 | 0.82 / 0.80 (Zucchini + xz -9e) | 0.41–0.58 | 0.80–0.99 |
+| images (29) | 116 | 0.66 / 0.64 (brotli -q11 -D) | 0.41–0.79 | 0.64–**1.065** |
+| Linux x64 executables (22 programs) | 66 | 0.88 / 0.86 (Zucchini + xz -9e) | 0.57–0.66 | 0.71–0.92 |
+| Windows x64 executables (22) | 66 | 0.93 / 0.92 (Zucchini + xz -9e) | 0.61–0.70 | 0.69–0.94 |
+| Arch packages (53) | 159 | 1.00 / 0.41 (brotli -q11 -D) | 0.37–0.83 | 0.41–0.998 |
+
+ndelta wins 93 of the 96 scenario cells. It loses documents 1:many at 10 Mbit/s to brotli -D
+(1.018: level 5's deltas are a little smaller, its decodes slower; at milestone 9 the 1 Mbit/s
+cell lost for the same reason) and two image cells, 1:1 at 10 Mbit/s (1.028) and 1:many at
+100 Mbit/s (1.065). Both image cells come from one animated PNG (3.9 MB, eight frames of fast
+deflate) whose repeats levels 0–2 do not find: every other tool makes it 2.43 MB, ndelta's
+fast levels 3.85 MB (level 4 2.44 MB); without its two pairs both are won. Every decoded file
+matched.
+
 **Milestone 9: four fresh held-out sets** (2026-10-30, ndelta `f0838745`, every other tool on
 every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
