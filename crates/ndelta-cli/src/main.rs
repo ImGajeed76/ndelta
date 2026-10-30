@@ -209,6 +209,125 @@ mod win {
         pub(crate) fn MapViewOfFile(mapping: Handle, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
         pub(crate) fn UnmapViewOfFile(base: *const c_void) -> i32;
         pub(crate) fn CloseHandle(handle: Handle) -> i32;
+        fn AddVectoredExceptionHandler(first: u32, handler: extern "system" fn(*const Pointers) -> i32) -> *mut c_void;
+        fn GetStdHandle(which: u32) -> Handle;
+        fn WriteFile(file: Handle, buffer: *const c_void, bytes: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> Handle;
+        fn TerminateProcess(process: Handle, code: u32) -> i32;
+    }
+
+    /// `EXCEPTION_RECORD`.
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *const Record,
+        address: *const c_void,
+        parameters: u32,
+        /// For access violations and in-page errors: read or write, then the data address.
+        information: [usize; 15],
+    }
+
+    /// `EXCEPTION_POINTERS`.
+    #[repr(C)]
+    pub(crate) struct Pointers {
+        record: *const Record,
+        context: *const c_void,
+    }
+
+    /// `EXCEPTION_IN_PAGE_ERROR`: a mapped page could not be read.
+    const IN_PAGE_ERROR: u32 = 0xC000_0006;
+    /// `EXCEPTION_ACCESS_VIOLATION` (Wine raises it for a mapping its host file shrank under).
+    const ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+    /// The views of input files now mapped, as start and length (0: free), for the handler to
+    /// tell a failed input page from any other fault; the tool maps at most a few at once.
+    static VIEWS: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 4] =
+        [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 4];
+
+    /// Records a mapped view (unrecorded if every slot is taken: its faults then go unreported).
+    pub(crate) fn add_view(start: usize, len: usize) {
+        use std::sync::atomic::Ordering;
+        for (s, l) in &VIEWS {
+            if s.compare_exchange(0, start, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                l.store(len, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    /// Forgets a view recorded by [`add_view`].
+    pub(crate) fn remove_view(start: usize) {
+        use std::sync::atomic::Ordering;
+        for (s, l) in &VIEWS {
+            if s.load(Ordering::Acquire) == start {
+                l.store(0, Ordering::Release);
+                s.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    fn in_view(address: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        VIEWS.iter().any(|(s, l)| {
+            let start = s.load(Ordering::Acquire);
+            start != 0 && address.wrapping_sub(start) < l.load(Ordering::Acquire)
+        })
+    }
+    /// `STD_ERROR_HANDLE` (-12).
+    const STD_ERROR: u32 = (-12i32).cast_unsigned();
+
+    /// Windows refuses to shorten a file while a view of it is mapped (`SetEndOfFile` fails),
+    /// so a mapped input cannot shrink as on Unix; reading one of its pages can still fail
+    /// (a network share gone, a removed drive), which raises `EXCEPTION_IN_PAGE_ERROR`: the
+    /// process would end with no message. Where the faulting address is in a mapped input,
+    /// this reports it and exits with status 1, as a failed read would; other exceptions go on
+    /// to the usual handling.
+    extern "system" fn on_in_page_error(pointers: *const Pointers) -> i32 {
+        const MESSAGE: &[u8] = b"ndelta: an input file could not be read (it changed, or its device or share failed)\n";
+        // SAFETY: Windows passes valid exception pointers to a vectored handler.
+        #[allow(unsafe_code)]
+        let record = unsafe { (*pointers).record };
+        // SAFETY: as above, the record they point to, valid during the call.
+        #[allow(unsafe_code)]
+        let record = unsafe { &*record };
+        let (code, parameters, address) = (record.code, record.parameters, record.information[1]);
+        if !matches!(code, IN_PAGE_ERROR | ACCESS_VIOLATION) || parameters < 2 || !in_view(address) {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+        let mut written = 0u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let length = MESSAGE.len() as u32;
+        // SAFETY: the standard error handle (or an invalid one, which `WriteFile` refuses).
+        #[allow(unsafe_code)]
+        let stderr = unsafe { GetStdHandle(STD_ERROR) };
+        // SAFETY: writes a static buffer to that handle.
+        #[allow(unsafe_code)]
+        unsafe {
+            WriteFile(stderr, MESSAGE.as_ptr().cast(), length, &raw mut written, std::ptr::null_mut());
+        }
+        // SAFETY: the pseudo handle of this process.
+        #[allow(unsafe_code)]
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: ends the process at once (no unwinding or DLL notifications from inside the
+        // exception).
+        #[allow(unsafe_code)]
+        unsafe {
+            TerminateProcess(process, 1);
+        }
+        0
+    }
+
+    /// Installs the in-page error handler, once.
+    pub(crate) fn catch_in_page_errors() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `on_in_page_error` has the signature a vectored handler needs.
+            #[allow(unsafe_code)]
+            unsafe {
+                AddVectoredExceptionHandler(1, on_in_page_error);
+            }
+        });
     }
 }
 
@@ -277,8 +396,10 @@ impl Mapped {
         if len == 0 {
             return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len, mapping: std::ptr::null_mut() });
         }
+        win::catch_in_page_errors();
         // SAFETY: a copy-on-write view of an open file (the mapping keeps it open); writes stay
-        // in this process. The file changing meanwhile is outside what the tool promises.
+        // in this process. Pages that cannot be read raise an exception `catch_in_page_errors`
+        // turns into an error exit.
         let mapping = unsafe {
             win::CreateFileMappingW(file.as_raw_handle().cast(), std::ptr::null_mut(), win::PAGE_WRITECOPY, 0, 0, std::ptr::null())
         };
@@ -295,6 +416,7 @@ impl Mapped {
             }
             return Err(format!("{path}: {error}"));
         }
+        win::add_view(data as usize, len);
         Ok(Self { data: data.cast(), len, mapping })
     }
 }
@@ -304,6 +426,7 @@ impl Mapped {
 impl Drop for Mapped {
     fn drop(&mut self) {
         if self.len > 0 {
+            win::remove_view(self.data as usize);
             // SAFETY: unmaps the view made in `open`.
             unsafe {
                 win::UnmapViewOfFile(self.data.cast());
