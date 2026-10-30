@@ -788,7 +788,9 @@ pub(crate) struct Config {
     structured_nice: usize,
     /// Text windows (parsed on all threads) see the new data before them: copies from it, and
     /// only the joined stream is coded (a 6 MB CSV of recomputed numbers at level 3: 392,433
-    /// bytes in windows parsed apart, 284,243 as one stream).
+    /// bytes in windows parsed apart, 284,243 as one stream). Also binary data in at most
+    /// `SEGMENTS_PER_THREAD` segments, heavily changed, where smaller than its segments (see
+    /// `binary_segments` in lib.rs).
     text_window_prefix: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
@@ -1415,7 +1417,7 @@ const PREFIX_GAIN: usize = 85;
 
 /// Text windows are parsed again copying from the ones before only where the delta is at
 /// least `1 / PREFIX_NEW_SHARE` of the new data (heavily changed or new text).
-const PREFIX_NEW_SHARE: usize = 50;
+pub(crate) const PREFIX_NEW_SHARE: usize = 50;
 const APPROXIMATE_RUN_SHARE: usize = 80;
 const APPROXIMATE_RUN_EXACT: usize = 32;
 
@@ -3421,7 +3423,7 @@ impl<'a> Shared<'a> {
         missed * 100 / tried
     }
 
-    /// Whether text windows see the data before them (see `Config::text_window_prefix`).
+    /// Whether windows see the data before them (see `Config::text_window_prefix`).
     pub(crate) const fn text_window_prefix(&self) -> bool {
         self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
     }
@@ -3791,42 +3793,54 @@ impl<'a> Shared<'a> {
         {
             return separate;
         }
-        {
-            let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
-            let parsed = crate::parallel(starts.len(), threads, |k| {
-                self.parse_after(&new[..end(k)], starts[k], cursors[k])
-            });
-            if self.abandoned() {
-                return Windows {
-                    joined: (Vec::new(), Layout::Fast),
-                    segments: Vec::new(),
-                };
-            }
-            let absolute: Ops = parsed
-                .iter()
-                .zip(cursors)
-                .flat_map(|((ops, _), &cursor)| absolute_ops(ops, cursor))
-                .collect();
-            let mut cfg = self.config_for(new);
-            cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
-            cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
-            let ops = canonical_ops(&absolute, 0);
-            let joined = self.code_ops(new, &ops, 0, cfg, None, false);
-            #[cfg(feature = "research")]
-            if crate::sync::env("NDPREFIX") {
-                eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
-            }
-            // It decodes on one thread: kept only where much smaller, unless the windows
-            // apart would decode on one thread too.
-            let gain = if starts.len() <= crate::SEGMENTS_PER_THREAD { 100 } else { PREFIX_GAIN };
-            if joined.0.len() * 100 <= apart * gain {
-                return Windows {
-                    joined,
-                    segments: Vec::new(),
-                };
-            }
+        let Some(joined) = self.prefixed_windows(new, starts, cursors, threads) else {
+            return Windows {
+                joined: (Vec::new(), Layout::Fast),
+                segments: Vec::new(),
+            };
+        };
+        #[cfg(feature = "research")]
+        if crate::sync::env("NDPREFIX") {
+            eprintln!("prefix: apart {apart} with prefix {}", joined.0.len());
+        }
+        // It decodes on one thread: kept only where much smaller, unless the windows
+        // apart would decode on one thread too.
+        let gain = if starts.len() <= crate::SEGMENTS_PER_THREAD { 100 } else { PREFIX_GAIN };
+        if joined.0.len() * 100 <= apart * gain {
+            return Windows {
+                joined,
+                segments: Vec::new(),
+            };
         }
         separate
+    }
+
+    /// The windows of `new` starting at `starts`, parsed in parallel, each also copying from
+    /// the new data before it, coded as one stream (None if the encode was abandoned).
+    pub(crate) fn prefixed_windows(
+        &self,
+        new: &[u8],
+        starts: &[usize],
+        cursors: &[usize],
+        threads: usize,
+    ) -> Option<(Vec<u8>, Layout)> {
+        let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
+        let parsed = crate::parallel(starts.len(), threads, |k| {
+            self.parse_after(&new[..end(k)], starts[k], cursors[k])
+        });
+        if self.abandoned() {
+            return None;
+        }
+        let absolute: Ops = parsed
+            .iter()
+            .zip(cursors)
+            .flat_map(|((ops, _), &cursor)| absolute_ops(ops, cursor))
+            .collect();
+        let mut cfg = self.config_for(new);
+        cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
+        cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
+        let ops = canonical_ops(&absolute, 0);
+        Some(self.code_ops(new, &ops, 0, cfg, None, false))
     }
 
     /// [`Shared::encode_windows`] with each window parsed on its own.
