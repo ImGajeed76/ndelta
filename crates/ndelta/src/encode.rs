@@ -820,12 +820,6 @@ pub(crate) struct Config {
     /// with the one of them that reaches furthest for its source (0: never; see
     /// `GOOD_MAX_LEN`).
     good: usize,
-    /// Text windows coded as one stream give up decoding on `p` threads: the stream is kept
-    /// only where it is smaller than the segments by `(p - 1) / p` of its own size over
-    /// `join_share` (0: by `1/JOIN_MARGIN`). Level 2 at 1 prices the decode time: a delta
-    /// byte of the adaptive layouts decodes in 50–130 ns, about its transfer at 100 Mbit/s
-    /// (a 25 MB SVG font joined: 11% smaller, decoded in 0.18 s against 0.03).
-    join_share: usize,
     /// Price added to every copy the optimal parse offers, in `1 / 2^PRICE_FRAC` bits.
     /// Level 2 at 2 bits for text: the second form's fitted tables made copies dearer than
     /// the parse priced them (fair3 tuning at level 2: documents -0.31%, data -0.18%, source
@@ -892,9 +886,6 @@ const TARGET_SPAN_SMALL: usize = 1 << 16;
 /// From this many changed bytes on, the optimal parser prices and codes adaptively even at
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
-
-/// [`Config::join_share`] at level 2.
-const JOIN_SHARE: usize = 1;
 
 /// Positions [`Shared::unmatched_share`] samples, and the bytes it looks up at each.
 const UNMATCHED_SAMPLES: usize = 1024;
@@ -1190,13 +1181,11 @@ impl Config {
                 approx_copies: false,
                 text_touch: false,
                 good: 0,
-                join_share: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
-                join_share: crate::tune::get("JOINSHARE", JOIN_SHARE),
                 copy_price: COPY_PRICE,
                 rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
@@ -1272,7 +1261,6 @@ impl Config {
                 approx_copies: false,
                 text_touch: false,
                 good: 0,
-                join_share: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
             },
@@ -3421,11 +3409,6 @@ impl<'a> Shared<'a> {
         self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
     }
 
-    /// See `Config::join_share`.
-    pub(crate) const fn join_share(&self) -> usize {
-        self.cfg.join_share
-    }
-
     /// Whether `new` is parsed as one stream: text where the level says so, and at that level
     /// also binary data up to `ONE_STREAM_MAX` whose windows of `segment` bytes, parsed apart,
     /// could not copy from each other: data the base finds little of (at least
@@ -3441,8 +3424,7 @@ impl<'a> Shared<'a> {
     /// `Config::binary_one_stream`: a 6 MB CFF font adding 10,000 glyphs, 1,926,684 bytes in
     /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). At level 3 the
     /// self-repeating part only, up to `SELF_STREAM_MAX` (see `Config::binary_self_stream`:
-    /// PNG screenshots' repeating rows). Both are
-    /// coded both ways.
+    /// PNG screenshots' repeating rows). Both are coded both ways.
     pub(crate) fn one_stream(&self, new: &[u8], textual: bool, segment: usize) -> bool {
         if textual {
             return self.cfg.text_one_stream;
