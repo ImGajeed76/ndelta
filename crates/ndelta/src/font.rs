@@ -23,7 +23,9 @@ use crate::prelude::*;
 use crate::{Error, read_varint, write_varint};
 
 /// First byte of a delta whose new data (and base, if it is a TrueType font too) went through
-/// this transform; then a flags varint (bit 0: the base did) and the inner delta.
+/// this transform; then the new data's length, a varint for the base (0: not transformed; 2 or
+/// 3: transformed with that repeat threshold; 1: transformed, its threshold found by probing,
+/// as earlier encoders wrote) and the inner delta.
 pub(crate) const FONT_BYTE: u8 = 0x39;
 
 /// Glyphs tried with each repeat threshold before the font's is chosen.
@@ -604,13 +606,20 @@ pub(crate) fn may_be_font(d: &[u8]) -> bool {
 }
 
 pub(crate) fn transform(d: &[u8]) -> Option<Vec<u8>> {
-    let out = transform_unchecked(d)?;
+    let out = transform_with(d, None)?;
     (untransform(&out, d.len()).ok()? == d).then_some(out)
 }
 
 /// [`transform`] without the check that it gives the font back (the decoder's, for a base the
 /// encoder checked: the same bytes either way).
+#[cfg(test)]
 fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
+    transform_with(d, None)
+}
+
+/// [`transform`] without the check, with the repeat threshold `min_run` if known (else found
+/// by probing the first glyphs).
+fn transform_with(d: &[u8], min_run: Option<usize>) -> Option<Vec<u8>> {
     if d.len() < MIN_FONT {
         return None;
     }
@@ -618,11 +627,14 @@ fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
     // The repeat threshold the font's compiler used: the one with fewer raw glyphs among the
     // first ones (fonts keep to one).
     let probe = s.glyphs.min(PROBE_GLYPHS);
-    let min_run = [3usize, 2]
-        .into_iter()
-        .filter_map(|m| streams(d, &s, m, probe).map(|(st, _)| (st.raw.len(), m)))
-        .min()?
-        .1;
+    let min_run = match min_run {
+        Some(m) => m,
+        None => [3usize, 2]
+            .into_iter()
+            .filter_map(|m| streams(d, &s, m, probe).map(|(st, _)| (st.raw.len(), m)))
+            .min()?
+            .1,
+    };
     let (mut st, lengths) = streams(d, &s, min_run, s.glyphs)?;
     // `loca` from the lengths, where that gives it back.
     let mut loca = Vec::with_capacity(s.loca.1);
@@ -920,20 +932,31 @@ pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<V
     let t_base = transform(base);
     let mut out = vec![FONT_BYTE];
     write_varint(&mut out, new.len() as u64);
-    write_varint(&mut out, u64::from(t_base.is_some()));
+    // The base's repeat threshold, so that the decoder need not probe for it.
+    write_varint(&mut out, t_base.as_deref().map_or(Some(0), min_run_of)? as u64);
     out.extend_from_slice(&crate::encode_with(t_base.as_deref().unwrap_or(base), &t_new, inner));
     Some(out)
 }
 
-/// Splits a font delta: the new data's length, whether the base is transformed, the inner delta.
-fn header(delta: &[u8]) -> Result<(usize, bool, &[u8]), Error> {
+/// The repeat threshold a transformed form `t` was written with.
+fn min_run_of(t: &[u8]) -> Option<usize> {
+    let mut r = Reader::new(t);
+    for _ in 0..6 {
+        r.varint().ok()?;
+    }
+    Some(r.varint().ok()? >> 2)
+}
+
+/// Splits a font delta: the new data's length, the base's varint (whether it is transformed,
+/// and with which repeat threshold), the inner delta.
+fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
     let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
     let len = r.varint()?;
-    let flags = r.varint()?;
-    if flags > 1 {
+    let base = r.varint()?;
+    if base > 3 {
         return Err(Error::Corrupt);
     }
-    Ok((len, flags == 1, &r.data[r.at..]))
+    Ok((len, base, &r.data[r.at..]))
 }
 
 /// The length of the data a font delta rebuilds.
@@ -943,16 +966,16 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.
 pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let (len, transformed, inner) = header(delta)?;
+    let (len, base_run, inner) = header(delta)?;
     if len > limit {
         return Err(Error::TooLarge);
     }
     let t_base;
-    let base = if transformed {
-        t_base = transform_unchecked(base).ok_or(Error::Corrupt)?;
-        &t_base[..]
-    } else {
+    let base = if base_run == 0 {
         base
+    } else {
+        t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
+        &t_base[..]
     };
     let t = crate::decode_with_limit(base, inner, transformed_limit(len))?;
     untransform(&t, len)

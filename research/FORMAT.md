@@ -974,11 +974,12 @@ without the `zstd` feature refuse `0x3a`.
 
 ## Font layer (`0x39`)
 
-`0x39`, a varint of the new data's length, a varint of flags (bit 0: the base is transformed
-too; other bits invalid), then a delta (version byte first) of the transformed new data
-against the transformed base (or the base as it is). The decoder transforms the base as below
-(it must be a font the transform takes), decodes the inner delta to the transformed new data
-and turns that back into the font.
+`0x39`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
+transformed too, with that repeat threshold; 1: transformed too, its threshold chosen as the
+encoder chooses it, below; other values invalid), then a delta (version byte first) of the
+transformed new data against the transformed base (or the base as it is). The decoder
+transforms the base as below (it must be a font the transform takes), decodes the inner delta
+to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3.
 
 **Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
 `glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping;
