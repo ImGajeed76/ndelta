@@ -1270,7 +1270,7 @@ fn code(
 }
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
-/// one stream (`one_stream`), also so, kept where smaller (see `Config::binary_stream_share`).
+/// one stream (`one_stream`), also so, kept where smaller by `1/JOIN_MARGIN`.
 fn binary_segments(
     base: &[u8],
     new: &[u8],
@@ -1338,15 +1338,10 @@ fn binary_segments(
     }
     if one_stream {
         // Binary data the level would code as one stream: coded so too, and kept where smaller
-        // by the decode time it gives up (see `Config::binary_stream_share`).
+        // by `1/JOIN_MARGIN` when it gives up decoding on several threads.
         let (body, layout) = shared.encode_segment(new, 0, 0);
         let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
-        let given_up = parallel - 1;
-        let worth = match shared.binary_stream_share() {
-            0 => 0,
-            share => body.len().saturating_sub(JOIN_FREE) * given_up / (share * parallel),
-        };
-        let margin = if given_up == 0 { 0 } else { (body.len() / JOIN_MARGIN).max(worth) };
+        let margin = if parallel == 1 { 0 } else { body.len() / JOIN_MARGIN };
         if body.len() + margin < coded.len() {
             coded.clear();
             coded_header(&mut coded, base, new, layout_code(layout));
