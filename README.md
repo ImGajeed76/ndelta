@@ -68,6 +68,33 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 12: four fresh held-out sets** (2026-10-31, ndelta `be45a1f5`, every other tool on
+every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
+tool's for the whole update; pairs above 1 MiB timed once):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (202 files) | 808 | 0.96 / 0.90 (brotli -q11 -D) | 0.51–0.54 | 0.89–0.96 |
+| documents (81) | 324 | 0.98 / 0.92 (brotli -q11 -D) | 0.51–0.56 | 0.90–0.983 |
+| data (80) | 320 | 0.90 / 0.87 (brotli -q11 -D) | 0.46–0.55 | 0.80–0.93 |
+| fonts (42) | 168 | 0.83 / 0.82 (brotli -q11 -D) | 0.40–0.55 | 0.82–0.95 |
+| images (73) | 292 | 0.50 / 0.48 (zstd -19 --patch-from) | 0.37–0.49 | 0.48–0.965 |
+| Linux x64 executables (27 programs) | 81 | 0.77 / 0.76 (Zucchini + xz -9e) | 0.57–0.68 | 0.67–0.89 |
+| Windows x64 executables (27) | 81 | 0.90 / – (Zucchini + xz -9e) | 0.56–0.68 | 0.67–0.93 |
+| Arch packages (57) | 171 | 1.00 / 0.41 (brotli -q11 -D) | 0.49–0.92 | 0.41–0.999 |
+
+ndelta wins all 96 scenario cells, but the cells are a check, not the goal, and several are
+ties: packages 1:many at 10 and 100 Mbit/s (0.999, 0.998) and 1:1 at 1 Mbit/s (0.999), where
+levels 0–5 code about as small as brotli -D (median 1.00 per package; only level 6, which
+rebuilds the zstd frames, is clearly smaller). Per file at the best level, documents are at
+parity with brotli -D (median 0.99), source and data 0.94, fonts 0.83, images 0.76, Linux
+executables 0.75 and Windows executables 0.90 of the smallest other tool. Levels 0–2 are larger
+than the smallest tool on most text and Windows executables (level 2 median 1.03–1.13). Some
+changes behind this result were made to win single cells; they are being re-judged on their
+general merits (research/TASKS.md, overfit audit). Level 6 was skipped on executables over 30
+MiB. Every decoded file matched.
+
 **Milestone 11: four fresh held-out sets** (2026-10-31, ndelta `2c712518`, every other tool on
 every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
