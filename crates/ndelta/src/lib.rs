@@ -978,8 +978,9 @@ const ZSTD_AFTER_PERCENT: usize = 97;
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_LEVEL: i32 = 18;
 
-/// Level 2's choice for small edits of large data: the level 0 delta where it is barely larger
-/// and decodes as pieces of the base and delta written straight out. Decoding then builds no
+/// Level 2's choice for small edits of large data: the level 0 delta where it is larger by at
+/// most `1/JOIN_MARGIN` (a near-tie, as for every coding that decodes faster) and decodes as
+/// pieces of the base and delta written straight out. Decoding then builds no
 /// copy of the new data in memory, whose page faults decided such decodes (a 1 MB translation
 /// catalog: 45 bytes in 2.90 ms against level 0's 65 in 2.42).
 fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> Vec<u8> {
@@ -987,7 +988,7 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
         return delta;
     }
     let raw = encode_raw(base, new, options);
-    if raw.len() <= delta.len() + new.len().checked_div(tune::get("RAWSLACK", RAW_SLACK)).unwrap_or(0)
+    if raw.len() <= delta.len() + delta.len().checked_div(tune::get("RAWTIE", JOIN_MARGIN)).unwrap_or(0)
         && matches!(raw::pieces(base, &raw, usize::MAX), Ok(Some(_)))
     {
         raw
@@ -997,11 +998,9 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
 }
 
 /// [`raw_if_faster`] applies from this size of new data, to deltas at most `1 / RAW_SHARE` of
-/// it, and allows the level 0 delta `1 / RAW_SLACK` of the new data more (512 bytes per MB:
-/// about the transfer time of the page faults saved at 10 Mbit/s).
+/// it.
 const RAW_PIECES_MIN: usize = 256 << 10;
 const RAW_SHARE: usize = 64;
-const RAW_SLACK: usize = 2048;
 
 /// DEX deltas smaller than this are also coded without the maps, to keep the smaller.
 const DEX_PLAIN_BELOW: usize = 4096;

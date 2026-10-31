@@ -777,32 +777,31 @@ pub(crate) fn encode_approx(
     weigh: bool,
 ) -> Vec<u8> {
     match crate::tune::get("GAPS", 2) {
-        0 => return encode_approx_in(base, new, ops, cursor, false).0,
-        1 => return encode_approx_in(base, new, ops, cursor, true).0,
-        _ if !weigh => return encode_approx_in(base, new, ops, cursor, true).0,
+        0 => return encode_approx_in(base, new, ops, cursor, false),
+        1 => return encode_approx_in(base, new, ops, cursor, true),
+        _ if !weigh => return encode_approx_in(base, new, ops, cursor, true),
         _ => {}
     }
-    let (gaps, _) = encode_approx_in(base, new, ops, cursor, true);
-    let (candidates, decisions) = encode_approx_in(base, new, ops, cursor, false);
-    // Each candidate decision costs decoding time: about 12 ns, the transfer of 0.15 bytes at
-    // 100 Mbit/s.
-    let weight = crate::tune::get("GAPW", 150);
-    if gaps.len() * 1000 <= candidates.len() * 1000 + decisions * weight {
+    let gaps = encode_approx_in(base, new, ops, cursor, true);
+    let candidates = encode_approx_in(base, new, ops, cursor, false);
+    // Each candidate decision costs decoding time (about 12 ns), so candidates are kept only
+    // where smaller by `1/JOIN_MARGIN`, the near-tie every coding that decodes more slowly must
+    // beat.
+    if gaps.len() <= candidates.len() + candidates.len().checked_div(crate::tune::get("GAPTIE", crate::JOIN_MARGIN)).unwrap_or(0) {
         gaps
     } else {
         candidates
     }
 }
 
-/// [`encode_approx`] with fields placed by gaps or by candidates; also the number of
-/// decisions coded.
+/// [`encode_approx`] with fields placed by gaps or by candidates.
 fn encode_approx_in(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     gaps: bool,
-) -> (Vec<u8>, usize) {
+) -> Vec<u8> {
     let (hot, repeats) = if gaps && crate::approx::is_arm64(base) {
         ([false; 256], crate::fast_approx::REPEATS)
     } else {
@@ -853,7 +852,7 @@ fn encode_approx_in(
             front,
         }),
     );
-    (out, decisions.len())
+    out
 }
 
 /// The range-coded stream of `decisions` with fixed probabilities fitted to them, which go
@@ -2073,7 +2072,7 @@ mod tests {
             for (gaps, name) in [(false, "approx"), (true, "gaps")] {
                 let mut delta = vec![crate::VERSION_BYTE];
                 crate::write_varint(&mut delta, 3 << 1);
-                delta.extend(encode_approx_in(&base, &new, &ops, 0, gaps).0);
+                delta.extend(encode_approx_in(&base, &new, &ops, 0, gaps));
                 assert_eq!(crate::decode(&base, &delta).ok(), Some(new.clone()));
                 std::fs::write(format!("{dir}/seed-{name}-{k}"), &delta).unwrap_or_default();
             }
@@ -2089,7 +2088,7 @@ mod tests {
             (Some(Src::Rep(0)), base.len() - 30_000),
         ];
         for gaps in [false, true] {
-            let delta = encode_approx_in(&base, &new, &ops, 0, gaps).0;
+            let delta = encode_approx_in(&base, &new, &ops, 0, gaps);
             assert!(delta.len() < 4000, "{gaps} {}", delta.len());
             let got = decode(&base, &delta, new.len(), 0);
             assert!(got.as_ref().is_ok_and(|g| *g == new), "{gaps} {:?}", got.err());
@@ -2111,7 +2110,7 @@ mod tests {
             (None, 4000),
             (Some(Src::Rep(0)), base.len() - 30_000),
         ];
-        let delta = encode_approx_in(&base, &new, &ops, 0, false).0;
+        let delta = encode_approx_in(&base, &new, &ops, 0, false);
         assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new));
     }
 

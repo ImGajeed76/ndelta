@@ -257,17 +257,13 @@ pub(crate) fn encode(data: &[u8], out: &mut Vec<u8>) {
 }
 
 /// [`encode`] for layouts decoded for speed: a block is stored unless rANS saves at least
-/// `1 / FAST_SAVING` of it. rANS decodes at about 1 ns a byte; at 100 Mbit/s a byte takes 80
-/// ns to send, so under 1.25% it costs more than it saves there (compressed data such as PNG
-/// pixels or packages saves 0.1-0.3%).
+/// `1 / JOIN_MARGIN` of it, the near-tie every coding that decodes more slowly must beat
+/// (compressed data such as PNG pixels saves 0.1-0.3%: stored, those decode as copies).
 pub(crate) fn encode_fast(data: &[u8], out: &mut Vec<u8>) {
     for block in data.chunks(BLOCK) {
-        encode_block(block, out, block.len().checked_div(crate::tune::get("FASTSAVE", FAST_SAVING)).unwrap_or(0));
+        encode_block(block, out, block.len().checked_div(crate::tune::get("FASTSAVE", crate::JOIN_MARGIN)).unwrap_or(0));
     }
 }
-
-/// See [`encode_fast`].
-const FAST_SAVING: usize = 80;
 
 /// Decodes `len` bytes written by [`encode`], advancing `pos`.
 pub(crate) fn decode(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>, Error> {
