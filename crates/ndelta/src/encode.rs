@@ -897,9 +897,6 @@ const UNMATCHED_LEN: usize = 8;
 /// chain into approximate ones).
 const HEAVY_CHANGE_UNMATCHED: usize = 40;
 
-/// Text segments from this size on may mix literals ([`Shared::inline_models`]).
-const MIXED_TEXT_MIN: usize = 1 << 20;
-
 /// Segments of binary data coded in fewer than this many bytes on average are joined into
 /// groups coded in about `JOIN_SEGMENTS_TARGET` bytes each: each segment pays for its own
 /// models and tables. Sparse changes (one byte in every 4 KB of 50 MB at level 3, 8 threads):
@@ -3320,19 +3317,14 @@ impl<'a> Shared<'a> {
     /// The models inline codings of the segment `new` use: in heavily changed binary data,
     /// copy flags in contexts of binary bytes (not at the fastest level, whose coding is
     /// apart), and where the level allows, mixed literals, in text with order-2 contexts
-    /// (level 5, text sample of 36 pairs −0.4%, new text −1.7%, decode 19% slower).
+    /// (level 5, text sample of 36 pairs −0.4%, new text −1.7%, decode 19% slower). Level 5
+    /// mixes wherever that is smaller; level 4, the same parse without them, is the one that
+    /// decodes faster (tuning text: 1,608 pairs, 877 smaller mixed, -0.8..-0.9% in total,
+    /// decoded in ~1.6x the time).
     fn inline_models(&self, cfg: Config, new: &[u8]) -> InlineModels {
         let textual = self.looks_textual(new);
         let binary = !cfg.greedy && !textual;
-        // Text gains from them only in large segments much of which is new; elsewhere they
-        // cost decoding (held-out documents and data: 1:many at 10 Mbit/s lost, 1.04 and 1.03;
-        // a 49 KB document 1.4 → 2.4 ms for 14 bytes, its order-2 tables allocated).
-        let mixed = !cfg.greedy
-            && cfg.mixed_literals
-            && (binary
-                || cfg.text_order2
-                || (new.len() >= crate::tune::get("MIXMIN", MIXED_TEXT_MIN)
-                    && self.unmatched_share(new) >= crate::tune::get("MIXHEAVY", HEAVY_CHANGE_UNMATCHED)));
+        let mixed = !cfg.greedy && cfg.mixed_literals;
         InlineModels {
             mixed,
             order2: mixed && textual,
@@ -4009,8 +4001,7 @@ impl<'a> Shared<'a> {
         };
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
-        let gain = if textual && !cfg.text_order2 { crate::tune::get("MIXGAIN", MIX_TEXT_GAIN) } else { 0 };
-        if plain.0.len() * (100 - gain) <= first.0.len() * 100 {
+        if plain.0.len() <= first.0.len() {
             plain
         } else {
             first
@@ -5073,10 +5064,6 @@ fn inline_or_separated(
 
 /// Bytes by which the fast layout may be larger, on top of the level's percentage.
 const FAST_SLACK_BYTES: usize = 2;
-/// Percent by which mixed literals must make text smaller to be kept: they decode more slowly
-/// (a 5.9 MB CSV at level 5: 230,805 bytes in 40 ms mixed, 237,852 in 25 without; at 10 Mbit/s
-/// the smaller one arrives later).
-const MIX_TEXT_GAIN: usize = 4;
 /// [`Config::fast_slack`] of level 2: text always in the fast layout, which decodes about
 /// three times as fast as the adaptive one (records of a 6 MB CSV: 411 KB in 12 ms against
 /// 259 KB in 28 ms).
