@@ -747,10 +747,6 @@ pub(crate) struct Config {
     /// Whether approximate copies of machine code are tried in every variant, rather than
     /// the two that estimates pick.
     approx_search: bool,
-    /// Approximate copies outside machine code must also save `1/approx_decode_share` of
-    /// the window's bytes (0: no such rule): their flags decode bytewise, one window on one
-    /// thread.
-    approx_decode_share: usize,
     /// Whether the shared base index is sparse (`far_stride`) everywhere and each parser
     /// indexes the base densely only around where its parse leaves a diagonal.
     touch: bool,
@@ -951,16 +947,13 @@ const UNMATCHED_GREEDY: usize = 99;
 /// 1.9%, 2.6x, 27% (LOG 2026-10-30).
 const BINARY_ONE_STREAM: bool = true;
 
-/// [`Config::binary_self_stream`] at levels 1-3 (`NDT_SELFSTREAM=0` off, `=1` on at every level).
-/// An animated PNG of eight fast-deflated frames (milestone 10, 3.87 MB new, 87 KB base): level
-/// 1 3,855,626 -> 2,655,558 bytes, level 2 3,849,892 -> 2,440,108 (hdiffz 2,433,692, zstd -19
-/// 2,433,517), in segments parsed apart. Earlier fonts and images of 2-8 MiB (108 pairs): level
-/// 1 -0.2%, level 2 -0.04% (two pairs larger by the decode-time margin), decode the same, level
-/// 2 encode +22%; packages and executables unchanged in size and time. Above 8 segments the rule
-/// saved 2.1-2.5% more but decoded CJK fonts on one thread (22 -> 64 ms), a loss from 1 Gbit/s on.
-/// Level 3: 3,542,186 -> 2,440,108 bytes on the PNG; fonts and images -0.03%, encode +9%,
-/// packages and executables unchanged (the whole rule there lost on packages: one stream
-/// replaced the prefixed windows; LOG 2026-10-30).
+/// [`Config::binary_self_stream`] at level 3 (`NDT_SELFSTREAM=0` off, `=1` on at every level).
+/// Overfit audit (2026-10-31, tuning sets of every category): at level 3 it codes
+/// PNG screenshots' repeating pixel rows as one stream: 93 of 380 image pairs (29 files)
+/// smaller, median -2.4% of those, images -0.42% in total without the animated PNG it was
+/// made for, decode 0.94x, encode +12% on images (+1.3% at the median); text, packages and
+/// executables unchanged. At levels 1 and 2 it changed only that animated PNG (and three fonts
+/// at level 1) for 3-6% more encode time on all fonts and packages at level 1: off there.
 const BINARY_SELF_STREAM: bool = true;
 /// [`Config::binary_self_stream`] applies up to this size of new data: eight of level 2's
 /// segments (level 1's are a quarter of that, decoded on up to four threads; one stream there
@@ -1113,11 +1106,11 @@ impl Config {
         }
     }
 
-    /// Level 4's settings from level 5's: literals in the model that decodes faster, and
-    /// approximate copies only where they save enough for their decoding
-    /// ([`Config::approx_decode_share`]).
-    pub(crate) fn decoding_faster(self) -> Self {
-        Self { mixed_literals: false, approx_decode_share: crate::tune::get("APXDEC", APPROX_DECODE_SHARE), ..self }
+    /// The settings with text literals coded in seeded order-2 contexts wherever smaller
+    /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
+    /// tuning L4 parse of a few new sentences was smaller than L5's).
+    pub(crate) const fn without_mixed_literals(self) -> Self {
+        Self { mixed_literals: false, ..self }
     }
 
     /// The same without context mixing.
@@ -1125,9 +1118,6 @@ impl Config {
         Self { cm: false, ..self }
     }
 
-    /// The settings with text literals coded in seeded order-2 contexts wherever smaller
-    /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
-    /// tuning L4 parse of a few new sentences was smaller than L5's).
     pub(crate) const fn with_text_order2(self) -> Self {
         Self {
             mixed_literals: true,
@@ -1203,7 +1193,6 @@ impl Config {
                 index_shrink: 0,
                 scan: true,
                 approx_search: false,
-                approx_decode_share: 0,
                 touch: true,
                 mixed_literals: false,
                 predicted_flags: false,
@@ -1213,7 +1202,7 @@ impl Config {
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
                 binary_one_stream: false,
-                binary_self_stream: BINARY_SELF_STREAM,
+                binary_self_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
                 structured_nice: 0,
@@ -1235,6 +1224,7 @@ impl Config {
                 copy_price: COPY_PRICE,
                 rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
+                binary_self_stream: false,
                 ..Self::level(3)
             },
             3 => Self {
@@ -1286,7 +1276,6 @@ impl Config {
                 index_shrink: 1,
                 scan: false,
                 approx_search: true,
-                approx_decode_share: crate::tune::get("APXDEC", APPROX_DECODE_SHARE),
                 touch: false,
                 mixed_literals: false,
                 predicted_flags: false,
@@ -1323,7 +1312,6 @@ impl Config {
                 index_shrink: 0,
                 mixed_literals: true,
                 predicted_flags: true,
-                approx_decode_share: 0,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
                 text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
                 binary_stream_share: crate::tune::get("BSTREAMSHARE", BINARY_STREAM_SHARE),
@@ -3486,9 +3474,9 @@ impl<'a> Shared<'a> {
     /// one thread in 2.5x the encode time. From level 4 on also binary data in at most
     /// `SEGMENTS_PER_THREAD` segments, which decode on one thread anyway (see
     /// `Config::binary_one_stream`: a 6 MB CFF font adding 10,000 glyphs, 1,926,684 bytes in
-    /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). At levels 1-3 the
-    /// self-repeating part only, up to `SELF_STREAM_MAX` (see
-    /// `Config::binary_self_stream`: an animated PNG, 3,849,892 -> 2,440,108 bytes). Both are
+    /// segments at level 5, 1,728,184 as one stream, brotli -D 1,811,426). At level 3 the
+    /// self-repeating part only, up to `SELF_STREAM_MAX` (see `Config::binary_self_stream`:
+    /// PNG screenshots' repeating rows). Both are
     /// coded both ways (see `Config::binary_stream_share`).
     pub(crate) fn one_stream(&self, new: &[u8], textual: bool, segment: usize) -> bool {
         if textual {
@@ -4105,13 +4093,6 @@ impl<'a> Shared<'a> {
                     best,
                     (quick, cfg.approx_search, self.known_textual(new)),
                     models,
-                    // Machine code keeps its approximate copies: they are most of its gain,
-                    // and its segments decode in parallel.
-                    match cfg.approx_decode_share {
-                        0 => 0,
-                        _ if !self.x86.is_empty() => 0,
-                        share => new.len() / share,
-                    },
                 )
             } else {
                 best
@@ -4647,9 +4628,7 @@ const TEXT_SHARE: usize = 70;
 const PURE_TEXT_SHARE: usize = 90;
 
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
-/// `textual` is [`looks_textual`] for `new` if known; `decode_charge` is added to the price of
-/// approximate copies outside clusters ([`Config::approx_decode_share`]).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// `textual` is [`looks_textual`] for `new` if known.
 fn approximate(
     base: &[u8],
     new: &[u8],
@@ -4658,7 +4637,6 @@ fn approximate(
     best: (Vec<u8>, Layout),
     (quick, search, textual): (bool, bool, Option<bool>),
     models: InlineModels,
-    decode_charge: usize,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
     if quick && ops.len() < QUICK_MIN_OPS {
@@ -4716,7 +4694,6 @@ fn approximate(
             best,
             machine_copies(base, new, &chained, cursor, close, models),
             margin,
-            decode_charge,
         );
     }
     // On machine code the inline coding usually wins: heavily changed code has many literals.
@@ -4726,8 +4703,6 @@ fn approximate(
         LiteralMode::InlineApproximateAhead
     };
     let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, models);
-    // Clusters decode unchanged stretches without a flag per byte: no decode charge.
-    let mut clustered = first_mode == LiteralMode::ApproximateClusters;
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     if records_family
         && printable_share(new) < PURE_TEXT_SHARE
@@ -4747,7 +4722,6 @@ fn approximate(
             encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models)
         {
             smallest = Some(candidate);
-            clustered = false;
         }
     }
     let Some(mut smallest) = smallest else {
@@ -4774,22 +4748,20 @@ fn approximate(
             encode_approximate(base, new, variant, cursor, *mode, smallest.len(), models)
         {
             smallest = candidate;
-            clustered = *mode == LiteralMode::ApproximateClusters;
         }
     }
-    clearly_smaller(best, Some(smallest), margin, if clustered { 0 } else { decode_charge })
+    clearly_smaller(best, Some(smallest), margin)
 }
 
-/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it and by
-/// `charge` bytes, else `best`.
+/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it, else
+/// `best`.
 fn clearly_smaller(
     best: (Vec<u8>, Layout),
     candidate: Option<Vec<u8>>,
     margin: usize,
-    charge: usize,
 ) -> (Vec<u8>, Layout) {
     match candidate {
-        Some(candidate) if candidate.len() + best.0.len() / margin + charge < best.0.len() => {
+        Some(candidate) if candidate.len() + best.0.len() / margin < best.0.len() => {
             (candidate, Layout::Separated)
         }
         _ => best,
@@ -5112,13 +5084,6 @@ const QUICK_AHEAD_MAX: usize = 1 << 20;
 /// `1/QUICK_APPROXIMATE_MARGIN` at the fastest level.
 const APPROXIMATE_MARGIN: usize = 32;
 const QUICK_APPROXIMATE_MARGIN: usize = 16;
-
-/// [`Config::approx_decode_share`] at levels 2 to 4: a 1.9 MB variable font's 816-byte delta
-/// with approximate copies decoded in 11 ms, without them 1,781 bytes in 3.5 ms. Earlier fonts
-/// and images (546 pairs): +0.08% at level 3, +0.11% at level 4, the pairs that changed decoded
-/// 12% and 17% faster (1:many at 10 Mbit/s 99 and 234 ms faster in all, at 1 Mbit/s 458 and
-/// 498 ms slower); executables, text and level 2 unchanged. Levels 5 and 6 keep the copies.
-const APPROX_DECODE_SHARE: usize = 200;
 
 /// Order-0 entropy of `data` in bits.
 #[allow(clippy::cast_precision_loss)]

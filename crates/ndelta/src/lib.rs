@@ -518,7 +518,7 @@ impl Options {
 
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level);
-        let cfg = if self.single { cfg.decoding_faster() } else { cfg };
+        let cfg = if self.single { cfg.without_mixed_literals() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         if self.order2 { cfg.with_text_order2() } else { cfg }
     }
