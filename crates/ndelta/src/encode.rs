@@ -1231,7 +1231,7 @@ impl Config {
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
-                join_share: JOIN_SHARE,
+                join_share: crate::tune::get("JOINSHARE", JOIN_SHARE),
                 copy_price: COPY_PRICE,
                 rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
@@ -1326,7 +1326,7 @@ impl Config {
                 approx_decode_share: 0,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
                 text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
-                binary_stream_share: BINARY_STREAM_SHARE,
+                binary_stream_share: crate::tune::get("BSTREAMSHARE", BINARY_STREAM_SHARE),
                 structured_nice: STRUCTURED_NICE,
                 ..Self::level(4)
             },

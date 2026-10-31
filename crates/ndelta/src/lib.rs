@@ -923,6 +923,7 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 #[cfg(feature = "zstd")]
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
     if !options.zstd
+        || tune::get("ZSTDAFTER", 1) == 0
         || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
         || base.len() + new.len() > ZSTD_AFTER_MAX
         || delta.len() * ZSTD_AFTER_SHARE < new.len()
@@ -1132,6 +1133,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     // precision): base copies of a dozen bytes displaced longer copies within the new text
     // (a 14.6 MB GeoJSON from its 24 MB predecessor: 3.15 MB, without the base index 2.90).
     let unindexed = (options.tuned().level == 2
+        && tune::get("UNINDEXED", 1) == 1
         && !base.is_empty()
         && new.len() >= UNINDEXED_MIN
         && shared.looks_textual(new)
