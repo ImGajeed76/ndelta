@@ -68,6 +68,29 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 11: four fresh held-out sets** (2026-10-31, ndelta `2c712518`, every other tool on
+every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
+tool's for the whole update; pairs above 1 MiB timed once):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (284 files) | 1,136 | 0.95 / 0.90 (brotli -q11 -D) | 0.53–0.56 | 0.90–0.96 |
+| documents (74) | 296 | 0.99 / 0.93 (brotli -q11 -D) | 0.51–0.56 | 0.90–**1.007** |
+| data (45) | 180 | 0.95 / 0.94 (brotli -q11 -D) | 0.54–0.58 | 0.87–0.96 |
+| fonts (46) | 184 | 0.88 / 0.86 (brotli -q11 -D) | 0.39–0.56 | 0.86–**1.024** |
+| images (64) | 256 | 0.46 / 0.44 (zstd -19 --patch-from) | 0.37–0.65 | 0.44–0.9995 |
+| Linux x64 executables (24 programs) | 72 | 0.80 / – (Zucchini + xz -9e) | 0.54–0.63 | 0.70–0.90 |
+| Windows x64 executables (24) | 72 | 0.90 / – (Zucchini + xz -9e) | 0.55–0.69 | 0.69–0.93 |
+| Arch packages (69) | 207 | 1.00 / 0.37 (brotli -q11 -D) | 0.38–0.84 | 0.37–0.999 |
+
+ndelta wins 94 of the 96 scenario cells. It loses documents 1:many at 10 Mbit/s to brotli -D
+again (1.007, the fast layout's coding) and fonts 1:many at 10 Mbit/s (1.024): level 4's font
+deltas are 9% smaller than brotli's, but the font layer's fixed decode cost makes them decode
+in about twice brotli's time. Both image cells milestone 10 lost are won on new images. Level 6
+was skipped on executables over 30 MiB, so their cells compare levels 0–5. Every decoded file
+matched.
+
 **Milestone 10: four fresh held-out sets** (2026-10-30, ndelta `3418e16c`, every other tool on
 every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
