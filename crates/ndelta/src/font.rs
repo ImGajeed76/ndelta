@@ -296,7 +296,7 @@ impl Outline {
 }
 
 impl Outline {
-    /// The flag of point `k` as [`encode_points`] writes it, without the repeat bit.
+    /// The flag of point `k` as compilers write it ([`glyphs_back`]), without the repeat bit.
     fn flag(&self, k: usize) -> u8 {
         let axis = |v: i32, short: u8, same: u8| match v {
             0 => same,
@@ -307,7 +307,7 @@ impl Outline {
         u8::from(self.on[k]) | if k == 0 && self.overlap { 0x40 } else { 0 } | axis(self.dx[k], 2, 16) | axis(self.dy[k], 4, 32)
     }
 
-    /// Whether [`encode_points`] gives the points of the glyph `g` this parsed back as they are
+    /// Whether [`glyphs_back`] gives the points of the glyph `g` this parsed back as they are
     /// (it does exactly when the flags are its own: the coordinates follow from them), without
     /// writing them.
     fn canonical(&self, g: &[u8], min_run: usize) -> bool {
@@ -338,6 +338,7 @@ impl Outline {
 
 /// The flags and coordinates of `o` as a compiler writes them, runs of equal flags from
 /// `min_run` on folded with the repeat bit.
+#[cfg(test)]
 fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>, flags: &mut Vec<u8>) {
     let n = o.on.len();
     flags.clear();
@@ -423,28 +424,28 @@ fn triplet(dx: i32, dy: i32, out: &mut Vec<u8>) -> u8 {
     }
 }
 
-/// The point delta of flag `flag` (without the on-curve bit), reading its data from `r`.
-fn untriplet(flag: u8, r: &mut Reader<'_>) -> Result<(i32, i32), Error> {
+/// The point delta of flag `flag` (without the on-curve bit) from its data `d`
+/// ([`TRIPLET_BYTES`] of them).
+fn untriplet(flag: u8, d: &[u8]) -> (i32, i32) {
     let sign = |bit: u8, v: u32| if bit & 1 != 0 { v as i32 } else { -(v as i32) };
-    Ok(if flag < 10 {
-        (0, sign(flag, ((u32::from(flag) & 0x0E) << 7) + u32::from(r.byte()?)))
+    let byte = |k: usize| u32::from(d[k]);
+    if flag < 10 {
+        (0, sign(flag, ((u32::from(flag) & 0x0E) << 7) + byte(0)))
     } else if flag < 20 {
-        (sign(flag, (((u32::from(flag) - 10) & 0x0E) << 7) + u32::from(r.byte()?)), 0)
+        (sign(flag, (((u32::from(flag) - 10) & 0x0E) << 7) + byte(0)), 0)
     } else if flag < 84 {
         let b0 = u32::from(flag - 20);
-        let b1 = u32::from(r.byte()?);
+        let b1 = byte(0);
         (sign(flag, 1 + (b0 & 0x30) + (b1 >> 4)), sign(flag >> 1, 1 + ((b0 & 0x0C) << 2) + (b1 & 0x0F)))
     } else if flag < 120 {
         let b0 = u32::from(flag - 84);
-        let (x, y) = (u32::from(r.byte()?), u32::from(r.byte()?));
-        (sign(flag, 1 + ((b0 / 12) << 8) + x), sign(flag >> 1, 1 + (((b0 % 12) >> 2) << 8) + y))
+        (sign(flag, 1 + ((b0 / 12) << 8) + byte(0)), sign(flag >> 1, 1 + (((b0 % 12) >> 2) << 8) + byte(1)))
     } else if flag < 124 {
-        let (a, b, c) = (u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?));
+        let (a, b, c) = (byte(0), byte(1), byte(2));
         (sign(flag, (a << 4) + (b >> 4)), sign(flag >> 1, ((b & 0x0F) << 8) + c))
     } else {
-        let (a, b, c, e) = (u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?), u32::from(r.byte()?));
-        (sign(flag, (a << 8) + b), sign(flag >> 1, (c << 8) + e))
-    })
+        (sign(flag, (byte(0) << 8) + byte(1)), sign(flag >> 1, (byte(2) << 8) + byte(3)))
+    }
 }
 
 /// The bounding box of points given as deltas from 0.
@@ -686,7 +687,9 @@ fn transform_with(d: &[u8], min_run: Option<usize>) -> Option<Vec<u8>> {
 /// bytes), each one's start in `offsets`.
 fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mut Vec<u8>, offsets: &mut Vec<usize>, glyf_len: usize) -> Result<(), Error> {
     let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = r;
-    let (mut o, mut scratch) = (Outline::new(), Vec::new());
+    // A glyph's end points, flags and coordinates, written as `encode_points` (the tests'
+    // reference) writes them.
+    let (mut ends, mut flags, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for _ in 0..count {
         offsets.push(glyf.len());
         let kind = kinds.byte()?;
@@ -695,41 +698,66 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
             1 | 2 => {
                 let n_bytes = contours.bytes(2)?;
                 let n = usize::try_from(i16::from_be_bytes([n_bytes[0], n_bytes[1]])).map_err(|_| Error::Corrupt)?;
-                let mut ends = Vec::with_capacity(n);
+                ends.clear();
                 let mut total = 0usize;
                 for _ in 0..n {
                     total = total.checked_add(points.u255()?).ok_or(Error::Corrupt)?;
                     ends.push(total.checked_sub(1).ok_or(Error::Corrupt)?);
                 }
-                o.on.clear();
-                o.dx.clear();
-                o.dy.clear();
-                o.overlap = kind == 2;
-                for _ in 0..total {
-                    let f = point_flags.byte()?;
-                    let (x, y) = untriplet(f & 0x7F, triplets)?;
-                    o.on.push(f & 0x80 == 0);
-                    o.dx.push(x);
-                    o.dy.push(y);
+                let point_classes = point_flags.bytes(total)?;
+                let data_len = point_classes.iter().map(|&f| usize::from(TRIPLET_BYTES[usize::from(f & 0x7F)])).sum();
+                let mut data = triplets.bytes(data_len)?;
+                // One pass: each point's flag and coordinate bytes, and the box of the points.
+                flags.clear();
+                xs.clear();
+                ys.clear();
+                let (mut x, mut y, mut wide) = (0i32, 0i32, false);
+                let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+                for (k, &f) in point_classes.iter().enumerate() {
+                    let class = f & 0x7F;
+                    let used = usize::from(TRIPLET_BYTES[usize::from(class)]);
+                    let (dx, dy) = untriplet(class, &data[..used]);
+                    data = &data[used..];
+                    wide |= i16::try_from(dx).is_err() || i16::try_from(dy).is_err();
+                    let mut flag = u8::from(f & 0x80 == 0) | if k == 0 && kind == 2 { 0x40 } else { 0 };
+                    for (v, out, short, same) in [(dx, &mut xs, 2u8, 16u8), (dy, &mut ys, 4, 32)] {
+                        match v {
+                            0 => flag |= same,
+                            -255..=-1 => {
+                                flag |= short;
+                                out.push(v.unsigned_abs() as u8);
+                            }
+                            1..=255 => {
+                                flag |= short | same;
+                                out.push(v as u8);
+                            }
+                            _ => out.extend_from_slice(&(v as i16).to_be_bytes()),
+                        }
+                    }
+                    flags.push(flag);
+                    (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
+                    b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                 }
-                if total > 0xFFFF || o.dx.iter().chain(&o.dy).any(|v| i16::try_from(*v).is_err()) {
+                if total > 0xFFFF || wide {
                     return Err(Error::Corrupt);
                 }
                 glyf.extend_from_slice(n_bytes);
                 if box_bits.byte()? != 0 {
                     glyf.extend_from_slice(boxes.bytes(8)?);
                 } else {
-                    for v in bounds(&o.dx, &o.dy) {
+                    for v in b {
                         glyf.extend_from_slice(&(v as i16).to_be_bytes());
                     }
                 }
-                for e in ends {
+                for &e in &ends {
                     glyf.extend_from_slice(&u16::try_from(e).map_err(|_| Error::Corrupt)?.to_be_bytes());
                 }
                 let il = ins_len.u255()?;
                 glyf.extend_from_slice(&(il as u16).to_be_bytes());
                 glyf.extend_from_slice(ins.bytes(il)?);
-                encode_points(&o, min_run, glyf, &mut scratch);
+                write_flags(&flags, min_run, glyf);
+                glyf.extend_from_slice(&xs);
+                glyf.extend_from_slice(&ys);
             }
             3 => {
                 glyf.extend_from_slice(contours.bytes(2)?);
@@ -751,6 +779,25 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
         }
     }
     Ok(())
+}
+
+/// A simple glyph's point `flags`, runs of equal ones from `min_run` on folded with the repeat
+/// bit.
+fn write_flags(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
+    let mut k = 0;
+    while k < flags.len() {
+        let mut run = 1;
+        while k + run < flags.len() && flags[k + run] == flags[k] && run < 256 {
+            run += 1;
+        }
+        if run >= min_run {
+            out.extend_from_slice(&[flags[k] | 8, (run - 1) as u8]);
+            k += run;
+        } else {
+            out.push(flags[k]);
+            k += 1;
+        }
+    }
 }
 
 /// Moves the streams `r` past one glyph, as [`glyphs_back`] reads it.
