@@ -489,12 +489,13 @@ fn components_len(c: &[u8]) -> Option<usize> {
 /// in pieces of `STREAM_PIECE` glyphs on all threads, joined stream by stream (each glyph's
 /// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding).
 fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams, Vec<usize>)> {
-    let pieces = glyphs.div_ceil(STREAM_PIECE);
+    let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
+    let pieces = glyphs.div_ceil(piece);
     if pieces < 2 {
         return streams_of(d, s, min_run, 0..glyphs);
     }
     let parts = crate::parallel(pieces, crate::decode_cores(), |k| {
-        streams_of(d, s, min_run, k * STREAM_PIECE..((k + 1) * STREAM_PIECE).min(glyphs))
+        streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs))
     });
     let mut parts = parts.into_iter();
     let (mut st, mut lengths) = parts.next()??;
@@ -508,8 +509,10 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams
     Some((st, lengths))
 }
 
-/// Glyphs per piece of [`streams`].
-const STREAM_PIECE: usize = 2048;
+/// Glyphs per piece of [`streams`] and [`glyphs_back_parallel`]: a 1 MB CJK font's 3 KB delta
+/// at level 4 decoded in 6.7 ms with pieces of 128, 16.7 ms with 2048 (ultlf, 540 KB: 4.5 and
+/// 6.3 ms; a 26 MB CJK font 99 and 103 ms; 64 no faster).
+const STREAM_PIECE: usize = 128;
 
 /// [`streams`] of the glyphs `range`.
 fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>) -> Option<(Streams, Vec<usize>)> {
@@ -799,7 +802,8 @@ const TRIPLET_BYTES: [u8; 128] = {
 /// piece's place in the streams found by a first pass that only skips (rebuilding the glyphs
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread).
 fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize) -> Result<(Vec<u8>, Vec<usize>), Error> {
-    let pieces = glyphs.div_ceil(GLYPH_PIECE);
+    let piece = crate::tune::get("GLYPHPIECE", GLYPH_PIECE);
+    let pieces = glyphs.div_ceil(piece);
     let threads = crate::decode_cores();
     let mut glyf = Vec::with_capacity(glyf_len);
     let mut offsets = Vec::with_capacity(glyphs + 1);
@@ -811,14 +815,14 @@ fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize,
     let mut at = *r;
     for k in 0..pieces {
         starts.push(at);
-        for _ in k * GLYPH_PIECE..((k + 1) * GLYPH_PIECE).min(glyphs) {
+        for _ in k * piece..((k + 1) * piece).min(glyphs) {
             skip_glyph(&mut at)?;
         }
     }
     starts.push(at);
     let parts = crate::parallel(pieces, threads, |k| {
         let mut here = starts[k];
-        let count = ((k + 1) * GLYPH_PIECE).min(glyphs) - k * GLYPH_PIECE;
+        let count = ((k + 1) * piece).min(glyphs) - k * piece;
         let (mut g, mut o) = (Vec::new(), Vec::with_capacity(count));
         glyphs_back(&mut here, count, min_run, &mut g, &mut o, glyf_len)?;
         // Each piece must end where the next one starts.
@@ -840,8 +844,8 @@ fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize,
     Ok((glyf, offsets))
 }
 
-/// Glyphs per piece of [`glyphs_back_parallel`].
-const GLYPH_PIECE: usize = 2048;
+/// Glyphs per piece of [`glyphs_back_parallel`] (as [`STREAM_PIECE`]).
+const GLYPH_PIECE: usize = STREAM_PIECE;
 
 /// The font a transformed form `t` gives back, at most `limit` bytes.
 #[allow(clippy::too_many_lines)]

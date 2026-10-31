@@ -747,6 +747,10 @@ pub(crate) struct Config {
     /// Whether approximate copies of machine code are tried in every variant, rather than
     /// the two that estimates pick.
     approx_search: bool,
+    /// Approximate copies outside machine code must also save `1/approx_decode_share` of
+    /// the window's bytes (0: no such rule): their flags decode bytewise, one window on one
+    /// thread.
+    approx_decode_share: usize,
     /// Whether the shared base index is sparse (`far_stride`) everywhere and each parser
     /// indexes the base densely only around where its parse leaves a diagonal.
     touch: bool,
@@ -1109,11 +1113,11 @@ impl Config {
         }
     }
 
-    /// The settings with text literals coded in seeded order-2 contexts wherever smaller
-    /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
-    /// tuning L4 parse of a few new sentences was smaller than L5's).
-    pub(crate) const fn without_mixed_literals(self) -> Self {
-        Self { mixed_literals: false, ..self }
+    /// Level 4's settings from level 5's: literals in the model that decodes faster, and
+    /// approximate copies only where they save enough for their decoding
+    /// ([`Config::approx_decode_share`]).
+    pub(crate) fn decoding_faster(self) -> Self {
+        Self { mixed_literals: false, approx_decode_share: crate::tune::get("APXDEC", APPROX_DECODE_SHARE), ..self }
     }
 
     /// The same without context mixing.
@@ -1121,6 +1125,9 @@ impl Config {
         Self { cm: false, ..self }
     }
 
+    /// The settings with text literals coded in seeded order-2 contexts wherever smaller
+    /// (level 6, on its own parse and on those of the levels below that it tries: the fair3
+    /// tuning L4 parse of a few new sentences was smaller than L5's).
     pub(crate) const fn with_text_order2(self) -> Self {
         Self {
             mixed_literals: true,
@@ -1196,6 +1203,7 @@ impl Config {
                 index_shrink: 0,
                 scan: true,
                 approx_search: false,
+                approx_decode_share: 0,
                 touch: true,
                 mixed_literals: false,
                 predicted_flags: false,
@@ -1278,6 +1286,7 @@ impl Config {
                 index_shrink: 1,
                 scan: false,
                 approx_search: true,
+                approx_decode_share: crate::tune::get("APXDEC", APPROX_DECODE_SHARE),
                 touch: false,
                 mixed_literals: false,
                 predicted_flags: false,
@@ -1314,6 +1323,7 @@ impl Config {
                 index_shrink: 0,
                 mixed_literals: true,
                 predicted_flags: true,
+                approx_decode_share: 0,
                 text_segment_log: TEXT_SEGMENT_LOG + 1,
                 text_one_stream: crate::tune::get("ONESTREAM", 1) == 1,
                 binary_stream_share: BINARY_STREAM_SHARE,
@@ -4095,6 +4105,13 @@ impl<'a> Shared<'a> {
                     best,
                     (quick, cfg.approx_search, self.known_textual(new)),
                     models,
+                    // Machine code keeps its approximate copies: they are most of its gain,
+                    // and its segments decode in parallel.
+                    match cfg.approx_decode_share {
+                        0 => 0,
+                        _ if !self.x86.is_empty() => 0,
+                        share => new.len() / share,
+                    },
                 )
             } else {
                 best
@@ -4628,7 +4645,9 @@ const TEXT_SHARE: usize = 70;
 const PURE_TEXT_SHARE: usize = 90;
 
 /// `best`, or a smaller separated layout with difference literals or approximate copies.
-/// `textual` is [`looks_textual`] for `new` if known.
+/// `textual` is [`looks_textual`] for `new` if known; `decode_charge` is added to the price of
+/// approximate copies outside clusters ([`Config::approx_decode_share`]).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn approximate(
     base: &[u8],
     new: &[u8],
@@ -4637,6 +4656,7 @@ fn approximate(
     best: (Vec<u8>, Layout),
     (quick, search, textual): (bool, bool, Option<bool>),
     models: InlineModels,
+    decode_charge: usize,
 ) -> (Vec<u8>, Layout) {
     let mut best = best;
     if quick && ops.len() < QUICK_MIN_OPS {
@@ -4694,6 +4714,7 @@ fn approximate(
             best,
             machine_copies(base, new, &chained, cursor, close, models),
             margin,
+            decode_charge,
         );
     }
     // On machine code the inline coding usually wins: heavily changed code has many literals.
@@ -4703,6 +4724,8 @@ fn approximate(
         LiteralMode::InlineApproximateAhead
     };
     let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, models);
+    // Clusters decode unchanged stretches without a flag per byte: no decode charge.
+    let mut clustered = first_mode == LiteralMode::ApproximateClusters;
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     if records_family
         && printable_share(new) < PURE_TEXT_SHARE
@@ -4722,6 +4745,7 @@ fn approximate(
             encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models)
         {
             smallest = Some(candidate);
+            clustered = false;
         }
     }
     let Some(mut smallest) = smallest else {
@@ -4748,20 +4772,22 @@ fn approximate(
             encode_approximate(base, new, variant, cursor, *mode, smallest.len(), models)
         {
             smallest = candidate;
+            clustered = *mode == LiteralMode::ApproximateClusters;
         }
     }
-    clearly_smaller(best, Some(smallest), margin)
+    clearly_smaller(best, Some(smallest), margin, if clustered { 0 } else { decode_charge })
 }
 
-/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it, else
-/// `best`.
+/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it and by
+/// `charge` bytes, else `best`.
 fn clearly_smaller(
     best: (Vec<u8>, Layout),
     candidate: Option<Vec<u8>>,
     margin: usize,
+    charge: usize,
 ) -> (Vec<u8>, Layout) {
     match candidate {
-        Some(candidate) if candidate.len() + best.0.len() / margin < best.0.len() => {
+        Some(candidate) if candidate.len() + best.0.len() / margin + charge < best.0.len() => {
             (candidate, Layout::Separated)
         }
         _ => best,
@@ -5084,6 +5110,13 @@ const QUICK_AHEAD_MAX: usize = 1 << 20;
 /// `1/QUICK_APPROXIMATE_MARGIN` at the fastest level.
 const APPROXIMATE_MARGIN: usize = 32;
 const QUICK_APPROXIMATE_MARGIN: usize = 16;
+
+/// [`Config::approx_decode_share`] at levels 2 to 4: a 1.9 MB variable font's 816-byte delta
+/// with approximate copies decoded in 11 ms, without them 1,781 bytes in 3.5 ms. Earlier fonts
+/// and images (546 pairs): +0.08% at level 3, +0.11% at level 4, the pairs that changed decoded
+/// 12% and 17% faster (1:many at 10 Mbit/s 99 and 234 ms faster in all, at 1 Mbit/s 458 and
+/// 498 ms slower); executables, text and level 2 unchanged. Levels 5 and 6 keep the copies.
+const APPROX_DECODE_SHARE: usize = 200;
 
 /// Order-0 entropy of `data` in bits.
 #[allow(clippy::cast_precision_loss)]
