@@ -731,8 +731,6 @@ pub(crate) struct Config {
     separate_slack: usize,
     /// Whether the base away from the edits is indexed too.
     far: bool,
-    /// Whether the base is indexed at all (see [`Config::without_base_index`]).
-    base_index: bool,
     /// Whether long strings of the base are indexed too.
     long: bool,
     /// Whether long strings of the new data are indexed too, for target copies.
@@ -1141,16 +1139,6 @@ impl Config {
         }
     }
 
-    /// The same settings with no base index: the parse finds base copies only through the
-    /// suffix array and its repeated distances (see `lib.rs`, where a base of other text
-    /// misleads it).
-    pub(crate) const fn without_base_index(self) -> Self {
-        Self {
-            base_index: false,
-            ..self
-        }
-    }
-
     /// The same settings with only the base around the edits indexed.
     pub(crate) const fn near_only(self) -> Self {
         Self {
@@ -1186,7 +1174,6 @@ impl Config {
                 lazy: true,
                 separate_slack: 3,
                 far: true,
-                base_index: true,
                 long: false,
                 long_target: false,
                 older_targets: false,
@@ -1269,7 +1256,6 @@ impl Config {
                 lazy: false,
                 separate_slack: 0,
                 far: true,
-                base_index: true,
                 long: true,
                 long_target: true,
                 older_targets: true,
@@ -3196,8 +3182,7 @@ impl<'a> Shared<'a> {
         // than the new data (a slice of a large file), the scan's parsers would index most
         // of it anyway, and looking into two indexes made them slower (hb +11% time). Only
         // large bases gain, from building the dense parts on all threads.
-        let touch = cfg.base_index
-            && cfg.touch
+        let touch = cfg.touch
             && cfg.far
             && base.len() >= TOUCH_MIN
             && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
@@ -3223,7 +3208,7 @@ impl<'a> Shared<'a> {
             ((hi - lo) / dense, lo, hi.saturating_sub(BASE_HASH_LEN))
         };
         let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways, base.len());
-        let runs = if cfg.base_index && base.len() >= BASE_HASH_LEN {
+        let runs = if base.len() >= BASE_HASH_LEN {
             stepped_runs(first, last, (lo, hi), dense, far)
         } else {
             Vec::new()
@@ -3231,7 +3216,6 @@ impl<'a> Shared<'a> {
         base_index.fill(base, &runs, threads);
         // Small edits rarely need it; large changed regions do.
         let long_index = (cfg.long
-            && cfg.base_index
             && base.len() >= LONG_HASH_LEN
             && (edges.is_none() || region >= LONG_MIN_REGION))
             .then(|| {

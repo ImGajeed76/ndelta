@@ -1129,39 +1129,12 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         simple.as_deref(),
         (prefix, suffix),
     );
-    // Level 2's parse of text against a base of other text (the same data at another
-    // precision): base copies of a dozen bytes displaced longer copies within the new text
-    // (a 14.6 MB GeoJSON from its 24 MB predecessor: 3.15 MB, without the base index 2.90).
-    let unindexed = (options.tuned().level == 2
-        && tune::get("UNINDEXED", 1) == 1
-        && !base.is_empty()
-        && new.len() >= UNINDEXED_MIN
-        && shared.looks_textual(new)
-        && coded.len() * UNINDEXED_SHARE >= new.len())
-    .then(|| {
-        let plain = encode::Shared::build(
-            base,
-            Some(new),
-            Some((prefix, suffix)),
-            new.len(),
-            cfg.without_base_index(),
-            threads,
-        );
-        code(base, new, &plain, threads, simple.as_deref(), (prefix, suffix))
-    });
     // Distant candidates can also mislead the parse: keep whichever came out smaller.
-    [near, unindexed]
-        .into_iter()
-        .flatten()
-        .fold(coded, |best, other| if other.len() < best.len() { other } else { best })
+    match near {
+        Some(near) if near.len() < coded.len() => near,
+        _ => coded,
+    }
 }
-
-/// Level 2 also parses text without the base index where the delta is at least
-/// `1 / UNINDEXED_SHARE` of the new data (mostly new text) and the new data at least
-/// `UNINDEXED_MIN` bytes: in smaller files the second parse cost 10-20% of level 2's encode
-/// time and found nothing (fair7).
-const UNINDEXED_SHARE: usize = 8;
-const UNINDEXED_MIN: usize = 1 << 20;
 
 /// Level 0: the fastest level's parse, written raw ([`raw`]); large inputs are parsed in
 /// windows on all threads, as level 1 parses them.
