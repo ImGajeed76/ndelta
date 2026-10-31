@@ -36,7 +36,7 @@ pub(crate) struct TableSet {
 pub(crate) const SET_BITS: u32 = SETS.len().next_power_of_two().trailing_zeros();
 
 pub(crate) const SCALE_BITS: u32 = crate::fse::LOG;
-const SCALE: u32 = 1 << SCALE_BITS;
+pub(crate) const SCALE: u32 = 1 << SCALE_BITS;
 const ESC_FREQ: u16 = 1;
 
 /// Each power of two above 16 is split into `1 << SUB_BITS` codes.
@@ -740,18 +740,19 @@ const FIT_MIN_GROUP: u64 = 256;
 const SECOND_FORM_MIN_OPS: usize = 2048;
 
 /// Codes recorded operations (literal runs as `None`) in whichever form of the fast layout
-/// is smaller.
+/// is smaller (the second with its literal contexts clustered if `cluster`: slower to encode).
 pub(crate) fn encode_smaller(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
+    cluster: bool,
 ) -> Vec<u8> {
     let first = encode(new, ops, cursor);
     if ops.len() < SECOND_FORM_MIN_OPS {
         return first;
     }
-    let second = crate::fast2::encode(base, new, ops, cursor);
+    let second = crate::fast2::encode(base, new, ops, cursor, cluster);
     if second.len() < first.len() { second } else { first }
 }
 
@@ -1754,7 +1755,7 @@ pub(crate) fn decode_into(
 
 /// Writes `value` (at least 1) as an Elias gamma code: as many zero bits as it has bits
 /// after its leading one, then all of its bits.
-fn put_gamma(items: &mut Vec<Item>, value: u64) {
+pub(crate) fn put_gamma(items: &mut Vec<Item>, value: u64) {
     let n = value.ilog2();
     if n > 0 {
         items.push(Item::Bits(0, n));
@@ -1763,7 +1764,7 @@ fn put_gamma(items: &mut Vec<Item>, value: u64) {
 }
 
 /// A value written by [`put_gamma`] (below `2^32`).
-fn read_gamma(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
+pub(crate) fn read_gamma(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
     // Codes of up to 31 bits at once: the zeros counted in the next 32 bits (a table
     // description is thousands of them, and a loop per bit mispredicts at its end).
     if let Some(next) = r.peek(32).filter(|&v| v != 0) {
@@ -1807,6 +1808,12 @@ pub(crate) fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
     let entries = read_gamma(r)?;
+    read_compact_entries(r, alphabet, entries)
+}
+
+/// [`read_compact_table`] after its entry count `entries`.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn read_compact_entries(r: &mut crate::fse::Reader<'_>, alphabet: usize, entries: usize) -> Result<Table, Error> {
     if entries > alphabet {
         return Err(Error::Corrupt);
     }

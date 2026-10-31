@@ -75,6 +75,9 @@ const STREAMS_MIN_ITEMS: usize = 1 << 16;
 /// Contexts with fewer symbols share their group's table.
 const OWN_MIN: u32 = 24;
 
+/// Clusters [`fit_clustered`] merges at once before merging the survivors.
+const CLUSTER_BATCH: usize = 32;
+
 fn class(b: u8) -> usize {
     usize::from(CLASS[usize::from(b)])
 }
@@ -281,13 +284,49 @@ fn encoding(freq: &[u16]) -> Table {
     }
 }
 
-/// Per group, the shared table (for contexts without their own) and each context's own.
-type Tables = Vec<(Option<Table>, Vec<Option<Table>>)>;
+/// A group's tables, and per context the one it codes with (none where it has no symbols).
+struct Group {
+    tables: Vec<Table>,
+    of: Vec<Option<u16>>,
+}
+
+impl Group {
+    fn table(&self, ctx: usize) -> Option<&Table> {
+        self.of[ctx].map(|t| &self.tables[usize::from(t)])
+    }
+}
+
+type Tables = Vec<Group>;
+
+/// A group's fit: its header items, its tables' frequencies and each context's table.
+struct Fit {
+    header: Vec<Item>,
+    freqs: Vec<Vec<u16>>,
+    of: Vec<Option<u16>>,
+}
+
+impl Fit {
+    /// Header and coded bits (in 1/65536 bits).
+    fn bits(&self, rows: &[Vec<u32>]) -> u64 {
+        let head: u64 = self.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+        let coded: u64 = rows
+            .iter()
+            .zip(&self.of)
+            .filter_map(|(row, t)| Some(coded_bits(row, &self.freqs[usize::from((*t)?)])))
+            .sum();
+        (head << 16) + coded
+    }
+
+    fn group(self) -> Group {
+        Group { tables: self.freqs.iter().map(|f| encoding(f)).collect(), of: self.of }
+    }
+}
 
 /// Fits the tables of `items`, describing them in `header`: per group whether it has a shared
 /// table and that table, then per context whether it has its own and that table. A context
-/// gets its own where that is smaller than coding its symbols with the shared one.
-fn fit(items: &[Item], header: &mut Vec<Item>) -> Tables {
+/// gets its own where that is smaller than coding its symbols with the shared one. The literal
+/// group may instead have its contexts clustered ([`fit_clustered`]), where that is smaller.
+fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool) -> Tables {
     let mut counts: Vec<Vec<Vec<u32>>> =
         (0..GROUPS).map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]]).collect();
     for item in items {
@@ -305,55 +344,260 @@ fn fit(items: &[Item], header: &mut Vec<Item>) -> Tables {
         }
     }
     let mut tables = Vec::with_capacity(GROUPS);
-    for rows in &counts {
-        let merged = |own: &[bool]| {
-            let mut sum = vec![0u32; rows[0].len()];
-            for (row, _) in rows.iter().zip(own).filter(|(_, o)| !**o) {
-                for (s, &c) in sum.iter_mut().zip(row) {
-                    *s += c;
-                }
+    for (g, rows) in counts.iter().enumerate() {
+        let mut best = fit_plain(rows);
+        if g == LITERALS && cluster && crate::tune::get("CLUSTER", 1) == 1
+            && let Some(clustered) = fit_clustered(rows, ALPHABETS[g])
+        {
+            #[cfg(feature = "research")]
+            if crate::tune::get("CLUSTERSTATS", 0) == 1 {
+                let head = |f: &Fit| f.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum::<u64>();
+                eprintln!(
+                    "literals: plain tables {} header {:.0} B coded {:.0} B; clustered tables {} header {:.0} B coded {:.0} B",
+                    best.freqs.len(), head(&best) as f64 / 8.0, ((best.bits(rows) >> 16) - head(&best)) as f64 / 8.0,
+                    clustered.freqs.len(), head(&clustered) as f64 / 8.0, ((clustered.bits(rows) >> 16) - head(&clustered)) as f64 / 8.0,
+                );
             }
-            sum
-        };
-        let all = merged(&vec![false; rows.len()]);
-        let shared_all = all.iter().any(|&c| c > 0).then(|| crate::fast::normalize(&all));
-        let own: Vec<bool> = rows
-            .iter()
-            .map(|row| {
-                if row.iter().sum::<u32>() < OWN_MIN {
-                    return false;
-                }
-                let freq = crate::fast::normalize(row);
-                let alone = coded_bits(row, &freq) + description_bits(&freq) + (1 << 16);
-                shared_all.as_ref().is_none_or(|shared| alone < coded_bits(row, shared))
-            })
-            .collect();
-        let rest = merged(&own);
-        let shared = rest.iter().any(|&c| c > 0).then(|| crate::fast::normalize(&rest));
-        header.push(Item::Bits(u64::from(shared.is_some()), 1));
-        if let Some(freq) = &shared {
-            crate::fast::describe_compact(freq, header);
+            if clustered.bits(rows) < best.bits(rows) {
+                best = clustered;
+            }
         }
-        let own_tables = rows
-            .iter()
-            .zip(&own)
-            .map(|(row, &o)| {
-                header.push(Item::Bits(u64::from(o), 1));
-                o.then(|| {
-                    let freq = crate::fast::normalize(row);
-                    crate::fast::describe_compact(&freq, header);
-                    encoding(&freq)
-                })
-            })
-            .collect();
-        tables.push((shared.map(|f| encoding(&f)), own_tables));
+        header.extend_from_slice(&best.header);
+        tables.push(best.group());
     }
     tables
 }
 
-/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout.
-pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
-    encode_in(base, new, ops, cursor, None)
+/// The shared table and the contexts' own ones, as [`fit`] describes.
+#[allow(clippy::cast_possible_truncation)]
+fn fit_plain(rows: &[Vec<u32>]) -> Fit {
+    let merged = |own: &[bool]| {
+        let mut sum = vec![0u32; rows[0].len()];
+        for (row, _) in rows.iter().zip(own).filter(|(_, o)| !**o) {
+            for (s, &c) in sum.iter_mut().zip(row) {
+                *s += c;
+            }
+        }
+        sum
+    };
+    let all = merged(&vec![false; rows.len()]);
+    let shared_all = all.iter().any(|&c| c > 0).then(|| crate::fast::normalize(&all));
+    let own: Vec<bool> = rows
+        .iter()
+        .map(|row| {
+            if row.iter().sum::<u32>() < OWN_MIN {
+                return false;
+            }
+            let freq = crate::fast::normalize(row);
+            let alone = coded_bits(row, &freq) + description_bits(&freq) + (1 << 16);
+            shared_all.as_ref().is_none_or(|shared| alone < coded_bits(row, shared))
+        })
+        .collect();
+    let rest = merged(&own);
+    let shared = rest.iter().any(|&c| c > 0).then(|| crate::fast::normalize(&rest));
+    let mut fit = Fit { header: Vec::new(), freqs: Vec::new(), of: Vec::with_capacity(rows.len()) };
+    fit.header.push(Item::Bits(u64::from(shared.is_some()), 1));
+    if let Some(freq) = shared {
+        crate::fast::describe_compact(&freq, &mut fit.header);
+        fit.freqs.push(freq);
+    }
+    for (row, &o) in rows.iter().zip(&own) {
+        fit.header.push(Item::Bits(u64::from(o), 1));
+        if o {
+            let freq = crate::fast::normalize(row);
+            crate::fast::describe_compact(&freq, &mut fit.header);
+            fit.of.push(Some(fit.freqs.len() as u16));
+            fit.freqs.push(freq);
+        } else {
+            // The shared table, if the context has symbols (then there is one).
+            fit.of.push(row.iter().any(|&c| c > 0).then_some(0));
+        }
+    }
+    fit
+}
+
+/// The contexts of `rows` clustered, brotli-style: contexts with at least `OWN_MIN` symbols
+/// start as clusters of their own, the others as one; the pair whose merge saves most (coded
+/// bits by entropy, description by its gamma codes) is merged until none saves. Described as
+/// a shared table whose entry count is the escape `alphabet + 1`, then the cluster count, the
+/// clusters' tables and per context its table (0: none, else 1 + index) moved to front and
+/// gamma coded.
+#[allow(clippy::cast_possible_truncation)]
+fn fit_clustered(rows: &[Vec<u32>], alphabet: usize) -> Option<Fit> {
+    let used: Vec<usize> = (0..rows.len()).filter(|&c| rows[c].iter().any(|&x| x > 0)).collect();
+    if used.len() < 3 {
+        return None;
+    }
+    // Clusters: counts and member contexts.
+    let mut clusters: Vec<Cluster> = Vec::new();
+    let mut small = (vec![0u32; alphabet], Vec::new());
+    for &c in &used {
+        if rows[c].iter().sum::<u32>() >= OWN_MIN {
+            clusters.push((rows[c].clone(), vec![c]));
+        } else {
+            for (s, &x) in small.0.iter_mut().zip(&rows[c]) {
+                *s += x;
+            }
+            small.1.push(c);
+        }
+    }
+    if !small.1.is_empty() {
+        clusters.push(small);
+    }
+    // In batches first, then the survivors together (brotli's way): the pairs' savings cost
+    // the square of the clusters merged at once.
+    let batch = crate::tune::get("CLUSTERBATCH", CLUSTER_BATCH).max(2);
+    let mut survivors = Vec::new();
+    while !clusters.is_empty() {
+        let rest = clusters.split_off(clusters.len().saturating_sub(batch));
+        survivors.extend(merge(rest, alphabet));
+    }
+    let clusters = merge(survivors, alphabet);
+    let mut members: Vec<Vec<usize>> = clusters.into_iter().map(|c| c.1).collect();
+    // Each context then moves to the table that codes it in the fewest bits, and the tables
+    // are fitted again to their new members (brotli's remapping).
+    for _ in 0..crate::tune::get("REMAP", 1) {
+        let freqs: Vec<Vec<u16>> = members.iter().map(|m| crate::fast::normalize(&summed(rows, m, alphabet))).collect();
+        let mut moved: Vec<Vec<usize>> = vec![Vec::new(); members.len()];
+        for &c in &used {
+            let best = (0..freqs.len()).min_by_key(|&k| coded_bits_strict(&rows[c], &freqs[k])).expect("a cluster");
+            moved[best].push(c);
+        }
+        moved.retain(|m| !m.is_empty());
+        members = moved;
+    }
+    let mut fit = Fit { header: Vec::new(), freqs: Vec::new(), of: vec![None; rows.len()] };
+    fit.header.push(Item::Bits(1, 1));
+    crate::fast::put_gamma(&mut fit.header, alphabet as u64 + 1);
+    crate::fast::put_gamma(&mut fit.header, members.len() as u64);
+    for m in &members {
+        let freq = crate::fast::normalize(&summed(rows, m, alphabet));
+        crate::fast::describe_compact(&freq, &mut fit.header);
+        for &c in m {
+            fit.of[c] = Some(fit.freqs.len() as u16);
+        }
+        fit.freqs.push(freq);
+    }
+    let mut order: Vec<u16> = (0..=members.len() as u16).collect();
+    for t in &fit.of {
+        let v = t.map_or(0, |t| t + 1);
+        let rank = order.iter().position(|&o| o == v).expect("in the list");
+        order.remove(rank);
+        order.insert(0, v);
+        crate::fast::put_gamma(&mut fit.header, rank as u64 + 1);
+    }
+    Some(fit)
+}
+
+/// A cluster's counts and member contexts.
+type Cluster = (Vec<u32>, Vec<usize>);
+
+/// `clusters` merged greedily: the pair whose merge saves most ([`estimate`]) until none saves.
+fn merge(mut clusters: Vec<Cluster>, alphabet: usize) -> Vec<Cluster> {
+    let n = clusters.len();
+    let mut cost: Vec<f64> = clusters.iter().map(|(c, _)| estimate(c)).collect();
+    // Savings of merging each pair (i < j), kept up to date as clusters merge.
+    let mut save = vec![f64::NEG_INFINITY; n * n];
+    let mut sum = vec![0u32; alphabet];
+    for i in 0..n {
+        for j in i + 1..n {
+            for ((s, &a), &b) in sum.iter_mut().zip(&clusters[i].0).zip(&clusters[j].0) {
+                *s = a + b;
+            }
+            save[i * n + j] = cost[i] + cost[j] - estimate(&sum);
+        }
+    }
+    let mut alive = vec![true; n];
+    // Per cluster its best partner after it: (saving, partner).
+    let row_best = |save: &[f64], alive: &[bool], i: usize| {
+        (i + 1..n).filter(|&j| alive[j]).map(|j| (save[i * n + j], j)).fold((f64::NEG_INFINITY, usize::MAX), |a, b| if b.0 > a.0 { b } else { a })
+    };
+    let mut best: Vec<(f64, usize)> = (0..n).map(|i| row_best(&save, &alive, i)).collect();
+    while let Some(i) = (0..n).filter(|&i| alive[i]).max_by(|&a, &b| best[a].0.total_cmp(&best[b].0)) {
+        let (gain, j) = best[i];
+        if gain <= 0.0 {
+            break;
+        }
+        let (counts, members) = core::mem::take(&mut clusters[j]);
+        for (s, &x) in clusters[i].0.iter_mut().zip(&counts) {
+            *s += x;
+        }
+        clusters[i].1.extend(members);
+        alive[j] = false;
+        cost[i] = estimate(&clusters[i].0);
+        for k in (0..n).filter(|&k| alive[k] && k != i) {
+            for ((s, &a), &b) in sum.iter_mut().zip(&clusters[i].0).zip(&clusters[k].0) {
+                *s = a + b;
+            }
+            let (lo, hi) = (i.min(k), i.max(k));
+            save[lo * n + hi] = cost[i] + cost[k] - estimate(&sum);
+        }
+        for r in (0..n).filter(|&r| alive[r]) {
+            if r == i || best[r].1 == i || best[r].1 == j {
+                best[r] = row_best(&save, &alive, r);
+            } else if r < i && save[r * n + i] > best[r].0 {
+                best[r] = (save[r * n + i], i);
+            }
+        }
+    }
+    clusters.into_iter().zip(alive).filter_map(|(c, a)| a.then_some(c)).collect()
+}
+
+/// The counts of the contexts `members` of `rows`, summed.
+fn summed(rows: &[Vec<u32>], members: &[usize], alphabet: usize) -> Vec<u32> {
+    let mut sum = vec![0u32; alphabet];
+    for &c in members {
+        for (s, &x) in sum.iter_mut().zip(&rows[c]) {
+            *s += x;
+        }
+    }
+    sum
+}
+
+/// [`coded_bits`], with symbols the table lacks priced out of reach.
+fn coded_bits_strict(counts: &[u32], freq: &[u16]) -> u64 {
+    if counts.iter().zip(freq).any(|(&c, &f)| c > 0 && f == 0) {
+        return u64::MAX;
+    }
+    coded_bits(counts, freq)
+}
+
+/// Bits to code `counts` with their own table: entropy plus the description's gamma codes
+/// (the gaps between present symbols and their frequencies).
+#[allow(clippy::cast_possible_truncation)]
+fn estimate(counts: &[u32]) -> f64 {
+    let total: u32 = counts.iter().sum();
+    if total == 0 {
+        return 0.0;
+    }
+    // A frequency's gamma code by the bit lengths of the count and the total.
+    let (mut coded, mut described, mut next, mut present) = (xlog2(total), 0u32, 0usize, 0u32);
+    for (symbol, &c) in counts.iter().enumerate().filter(|(_, c)| **c > 0) {
+        coded -= xlog2(c);
+        let freq_bits = (c.ilog2() + crate::fast::SCALE_BITS).saturating_sub(total.ilog2());
+        described += 2 * ((symbol - next + 1) as u32).ilog2() + 2 * freq_bits + 2;
+        next = symbol + 1;
+        present += 1;
+    }
+    coded + f64::from(described) + f64::from(2 * present.ilog2() + 1)
+}
+
+/// `c * log2(c)`, from a table below `XLOG2_TABLE`.
+fn xlog2(c: u32) -> f64 {
+    static TABLE: crate::sync::Once<Vec<f64>> = crate::sync::Once::new();
+    let table = TABLE.get_or_init(|| (0..XLOG2_TABLE).map(|c| f64::from(c) * crate::math::log2(f64::from(c).max(1.0))).collect());
+    match table.get(c as usize) {
+        Some(&v) => v,
+        None => f64::from(c) * crate::math::log2(f64::from(c)),
+    }
+}
+
+const XLOG2_TABLE: u32 = 1 << 12;
+
+/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
+/// with the literal contexts clustered where that is smaller if `cluster`.
+pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, cluster: bool) -> Vec<u8> {
+    encode_in(base, new, ops, cursor, None, cluster)
 }
 
 /// [`encode`], with the symbol groups in streams of their own or not (`None`: by size).
@@ -363,13 +607,14 @@ fn encode_in(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     streams: Option<bool>,
+    cluster: bool,
 ) -> Vec<u8> {
     let items = write_ops(base, new, ops, cursor);
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
-    let tables = fit(&items, &mut header);
+    let tables = fit(&items, &mut header, cluster);
     #[cfg(feature = "research")]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         stats(&items, &tables, &header);
@@ -420,10 +665,8 @@ fn code_items<'i>(
         match *item {
             Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
-                let (shared, own) = &tables[usize::from(group)];
-                let table = own[usize::from(ctx)]
-                    .as_ref()
-                    .or(shared.as_ref())
+                let table = tables[usize::from(group)]
+                    .table(usize::from(ctx))
                     .expect("every context in use has a table");
                 enc.symbol(&table.fse, symbol);
             }
@@ -440,8 +683,7 @@ fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
         match *item {
             Item::Bits(_, c) => raw += f64::from(c),
             Item::Symbol { group, ctx, symbol } => {
-                let (shared, own) = &tables[usize::from(group)];
-                let t = own[usize::from(ctx)].as_ref().or(shared.as_ref()).expect("table");
+                let t = tables[usize::from(group)].table(usize::from(ctx)).expect("table");
                 let f = t.fse.freq(usize::from(symbol)).max(1);
                 bits[usize::from(group)] += f64::from(crate::fast::SCALE_BITS) - log2[usize::from(f)];
                 n[usize::from(group)] += 1;
@@ -459,37 +701,65 @@ fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
 type States<'t> = Vec<Vec<crate::fast::Slot<'t>>>;
 
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Tables, Error> {
-    let mut tables = Vec::with_capacity(GROUPS);
+    let mut groups = Vec::with_capacity(GROUPS);
     for g in 0..GROUPS {
-        let shared = if r.bits(1) == 1 {
-            Some(crate::fast::read_compact_table(r, ALPHABETS[g])?)
-        } else {
-            None
-        };
-        let mut own = Vec::with_capacity(CONTEXTS[g]);
+        let mut group = Group { tables: Vec::new(), of: Vec::with_capacity(CONTEXTS[g]) };
+        let mut shared = None;
+        if r.bits(1) == 1 {
+            let entries = crate::fast::read_gamma(r)?;
+            if entries == ALPHABETS[g] + 1 {
+                read_clusters(r, g, &mut group)?;
+                groups.push(group);
+                continue;
+            }
+            shared = Some(0);
+            group.tables.push(crate::fast::read_compact_entries(r, ALPHABETS[g], entries)?);
+        }
         for _ in 0..CONTEXTS[g] {
-            own.push(if r.bits(1) == 1 {
-                Some(crate::fast::read_compact_table(r, ALPHABETS[g])?)
+            group.of.push(if r.bits(1) == 1 {
+                group.tables.push(crate::fast::read_compact_table(r, ALPHABETS[g])?);
+                Some(u16::try_from(group.tables.len() - 1).map_err(|_| Error::Corrupt)?)
             } else {
-                None
+                shared
             });
         }
-        tables.push((shared, own));
+        groups.push(group);
     }
-    Ok(tables)
+    Ok(groups)
+}
+
+/// A clustered group's tables and context map ([`fit_clustered`]).
+fn read_clusters(r: &mut crate::fse::Reader<'_>, g: usize, group: &mut Group) -> Result<(), Error> {
+    let count = crate::fast::read_gamma(r)?;
+    if count > CONTEXTS[g] {
+        return Err(Error::Corrupt);
+    }
+    for _ in 0..count {
+        group.tables.push(crate::fast::read_compact_table(r, ALPHABETS[g])?);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let mut order: Vec<u16> = (0..=count as u16).collect();
+    for _ in 0..CONTEXTS[g] {
+        let rank = crate::fast::read_gamma(r)? - 1;
+        if rank > count {
+            return Err(Error::Corrupt);
+        }
+        let v = order.remove(rank);
+        order.insert(0, v);
+        group.of.push(v.checked_sub(1));
+    }
+    Ok(())
 }
 
 fn states(tables: &Tables, left: u32) -> States<'_> {
     tables
         .iter()
-        .map(|(shared, own)| {
-            own.iter()
-                .map(|t| {
-                    t.as_ref()
-                        .or(shared.as_ref())
-                        .map_or_else(crate::fast::Slot::none, |t| {
-                            crate::fast::Slot::fitted(&t.fse, left)
-                        })
+        .map(|group| {
+            (0..group.of.len())
+                .map(|ctx| {
+                    group.table(ctx).map_or_else(crate::fast::Slot::none, |t| {
+                        crate::fast::Slot::fitted(&t.fse, left)
+                    })
                 })
                 .collect()
         })
@@ -719,7 +989,7 @@ mod tests {
             }
         }
         for streams in [false, true] {
-            let delta = encode_in(&base, &new, &ops, 0, Some(streams));
+            let delta = encode_in(&base, &new, &ops, 0, Some(streams), true);
             assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
             for cut in [1, delta.len() / 2] {
                 assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
@@ -733,5 +1003,49 @@ mod tests {
                 let _ = crate::fast::decode(&base, &bad, new.len(), 0);
             }
         }
+    }
+
+    /// Literal contexts in four families of distributions are clustered, and the header gives
+    /// every context its table back.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn clustered_tables_come_back() {
+        let mut items = Vec::new();
+        for ctx in 0..160usize {
+            let family = ctx % 4;
+            for symbol in 0..256usize {
+                let weight = (symbol * (family + 3)) % 17 + usize::from(symbol % (family + 2) == 0) * 20;
+                for _ in 0..weight * (1 + ctx % 3) {
+                    items.push(Item::Symbol { group: LITERALS as u8, ctx: ctx as u16, symbol: symbol as u16 });
+                }
+            }
+        }
+        let rows: Vec<Vec<u32>> = (0..CONTEXTS[LITERALS])
+            .map(|ctx| {
+                let mut row = vec![0u32; 256];
+                for item in &items {
+                    if let Item::Symbol { ctx: c, symbol, .. } = *item
+                        && usize::from(c) == ctx
+                    {
+                        row[usize::from(symbol)] += 1;
+                    }
+                }
+                row
+            })
+            .collect();
+        let clustered = fit_clustered(&rows, 256).expect("clusters");
+        assert!(clustered.bits(&rows) < fit_plain(&rows).bits(&rows));
+        assert!(clustered.freqs.len() <= 8, "{} tables", clustered.freqs.len());
+        let mut header = Vec::new();
+        let tables = fit(&items, &mut header, true);
+        let mut out = Vec::new();
+        code_items(header.iter(), &tables, &mut out);
+        let mut r = crate::fse::Reader::new(&out).expect("a stream");
+        let back = read_tables(&mut r).expect("tables");
+        for (a, b) in tables.iter().zip(&back) {
+            assert_eq!(a.of, b.of);
+            assert_eq!(a.tables.len(), b.tables.len());
+        }
+        assert!(tables[LITERALS].tables.len() <= 8);
     }
 }

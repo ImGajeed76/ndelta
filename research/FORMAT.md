@@ -357,6 +357,16 @@ replaces the shared one there). Tables are described as in the approximate varia
 tables (gamma codes: entry count, then per symbol its gap plus one and, but for the last,
 its frequency; the last takes what the others leave). There are no escapes.
 
+A group's contexts may instead be *clustered*: its flag is set and the shared table's entry
+count is the group's alphabet size plus one (more entries than a table can have). Then
+follow a gamma code of the table count `k`, the `k` tables, and per context in order its
+table: a value 0 (none: the context has no symbols) or `1 + i` for table `i`, kept in a
+move-to-front list of the values `0..=k` (initially in order) and written as a gamma code of
+its rank plus one. Encoders cluster only the literal group, from level 2 (brotli's way: the
+contexts with at least 24 symbols start alone, the rest together, the pair whose merge saves
+most is merged until none saves, in batches of 32 and then all survivors; each context then
+moves to the table that codes it in fewest bits), and only where the delta comes out smaller.
+
 After the tables a bit says whether the groups have *streams* of their own. If 0, all
 symbols and raw bits follow in this stream. If 1, three 8-bit varint groups give the byte
 sizes of the sources', lengths' and literals' streams, which lie in front of this stream, in
