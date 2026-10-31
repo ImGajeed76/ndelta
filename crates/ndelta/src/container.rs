@@ -1026,7 +1026,7 @@ pub(crate) fn encode(
         })
         .collect();
     let threads = options.thread_count();
-    let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, options, threads));
+    let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
     let mut manifest = Vec::new();
@@ -1103,7 +1103,7 @@ pub(crate) fn encode(
     let inner = crate::encode_with(&base_plain, &body, options.containers(false));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
-        eprintln!("rebuild: new {rebuilt} base {} delta {}", base_plain.len(), inner.len());
+        eprintln!("rebuild: new {rebuilt} base {} delta {} work {work}", base_plain.len(), inner.len());
     }
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
@@ -1119,22 +1119,24 @@ fn beyond_budget((base, new): (&[u8], &[u8]), work: usize, budget: usize, new_le
     if options.tuned().level != 2 || budget == usize::MAX {
         return false;
     }
-    let charge = work / crate::tune::get("REBUILD", crate::REBUILD_PER_BYTE);
     let quick = crate::encode_with(base, new, Options { level: 1, ..options.containers(false) });
-    let floor = charge + quick.len() * INNER_FLOOR_PERCENT / 100;
+    let least = quick.len() * INNER_FLOOR_PERCENT / 100;
+    let floor = least + crate::rebuild_charge(least, work, new_len);
     floor >= budget && floor.saturating_mul(crate::CONTAINER_SURE) > new_len
 }
 
 /// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth
 /// expanding: large corrections can cost more than they save, and then the stream stays
 /// compressed (looked at early, from an estimate, and again).
-fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], options: Options, threads: usize) -> Option<(Kind, Vec<u8>)> {
+fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, usize), threads: usize) -> Option<(Kind, Vec<u8>)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
-    // Level 2 charges the decoder's rebuild against the bytes saved (`REBUILD_PER_BYTE`): a
-    // stream charged its compressed size or more cannot pay, and is not looked at (a 382 KB
-    // PNG of 5.6 MB pixels took the corrections predictor 8.4 s, and then lost).
+    // Level 2 charges the decoder's rebuild (`crate::rebuild_charge`) on a delta about the
+    // plain one's size (`budget`): a stream charged its compressed size or more cannot pay
+    // even if its delta came to nothing, and is not looked at (a 382 KB PNG of 5.6 MB pixels
+    // took the corrections predictor 8.4 s, and then lost).
     if options.tuned().level == 2
-        && rebuild_work(s.plain.len(), s.kind.png()) / crate::tune::get("REBUILD", crate::REBUILD_PER_BYTE) >= raw.len()
+        && budget != usize::MAX
+        && crate::rebuild_charge(budget, rebuild_work(s.plain.len(), s.kind.png()), new.len()) >= raw.len()
     {
         return None;
     }

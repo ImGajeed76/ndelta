@@ -703,9 +703,9 @@ pub(crate) struct Config {
     /// `suffix_array`: the hashed index missed most long repeats of large, heavily changed
     /// text (godot ru.po 0→4 at level 2: 1,548,472 → 1,411,338 bytes; fair3 tuning documents
     /// at level 2 3.15 → 2.90 MB, about brotli -D's size), for about twice the encode time
-    /// of such text. Level 2 only: at level 3 (1,504,340 → 1,345,395) the encode time cost
-    /// more than the size saved where it counts (1:1 documents at 1 Mbit/s 0.994 → 1.013 of
-    /// hdiffz).
+    /// of such text. Levels 2 and 3 (level 3 on fair12+13 tuning text: 212 of 1,608 pairs
+    /// smaller, one larger, -2.0..-2.6% in total; encode +14..+25% in total, +1..+3% the median
+    /// file).
     text_suffix_array: bool,
     sa_side: usize,
     sa_steps: usize,
@@ -1202,7 +1202,7 @@ impl Config {
                 text_window_prefix: crate::tune::get("WINPREFIX", 1) == 1,
                 text_touch: true,
                 good: GOOD,
-                text_suffix_array: crate::tune::get("TEXTSA3", 0) == 1,
+                text_suffix_array: crate::tune::get("TEXTSA3", 1) == 1,
                 // Searched only where the suffix array is built (text; see `Shared::new`).
                 sa_side: 1,
                 sa_steps: 8,

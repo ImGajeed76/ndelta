@@ -531,9 +531,27 @@ pub(crate) const DEFAULT_LEVEL: u8 = 3;
 /// computing the plain delta.
 pub(crate) const CONTAINER_SURE: usize = 16;
 
-/// Bytes of streams a container decoder inflates or deflates per byte of delta they are worth
-/// at 100 Mbit/s: 2.4–4.4 ns per stream byte (docx, ods, PDF pairs), 80 ns per delta byte.
-pub(crate) const REBUILD_PER_BYTE: usize = 24;
+/// Level 2's model of decode time, in bytes of plain decoding (about 1.15 ns each): a fixed
+/// `DECODE_FIXED` (0.92 ms: starting up, reading and mapping the inputs), one per byte of new
+/// data, and `REBUILD_COST` per byte of streams rebuilt ([`container::encode`]'s work, on
+/// several threads). Fitted to end-to-end decodes of 481 container pairs at level 2 (office
+/// documents, PDFs, PNG images of the tuning sets): a property of the decoder, not of any link.
+const DECODE_FIXED: u128 = 800 << 10;
+/// See [`DECODE_FIXED`]: 0.75 ns per byte of work, two thirds of a plain byte.
+const REBUILD_COST: (u128, u128) = (2, 3);
+
+/// Level 2's charge on a container delta of `len` bytes whose decoder rebuilds `work` bytes of
+/// streams on the way to `new_len`: the delta is kept where its size times its modelled decode
+/// time beats the plain delta's (`len * t_container < plain * t_plain`), so the charge is the
+/// size its extra decode time is worth as a share of the plain decode (no exchange rate
+/// between bytes and seconds).
+pub(crate) fn rebuild_charge(len: usize, work: usize, new_len: usize) -> usize {
+    if tune::get("REBUILD", 1) == 0 {
+        return 0;
+    }
+    let plain_time = (new_len as u128 + DECODE_FIXED) * REBUILD_COST.1;
+    usize::try_from(len as u128 * work as u128 * REBUILD_COST.0 / plain_time).unwrap_or(usize::MAX)
+}
 
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
 ///
@@ -850,12 +868,13 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         let expanded = if expand { container::encode(base, new, options, true, budget) } else { Err(false) };
         #[cfg(not(feature = "containers"))]
         let expanded: Option<(Vec<u8>, usize, bool)> = None;
-        // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds
-        // against the bytes saved, as at 100 Mbit/s (an arXiv paper's PDF: 1,177,246 bytes
-        // decoded in 420 ms, through 204 MB of streams; plain, 1,591,311 in 13 ms). Where
-        // bandwidth is scarcer, levels 3 and up keep the containers.
+        // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds:
+        // a container delta is kept where its size times its decode time is the smaller
+        // (`rebuild_charge`; an arXiv paper's PDF: 1,177,246 bytes decoded in 420 ms, through
+        // 204 MB of streams, against 1,591,311 in 13 ms plain). Levels 3 and up keep the
+        // containers wherever smaller.
         let weigh = |(delta, work, _): (Vec<u8>, usize, bool)| {
-            let weight = if level2 { work / tune::get("REBUILD", REBUILD_PER_BYTE) } else { 0 };
+            let weight = if level2 { rebuild_charge(delta.len(), work, new.len()) } else { 0 };
             (delta, weight)
         };
         // There, PNG images may cost more to rebuild than they save, and the documents
