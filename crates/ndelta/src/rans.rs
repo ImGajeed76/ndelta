@@ -262,7 +262,7 @@ pub(crate) fn encode(data: &[u8], out: &mut Vec<u8>) {
 /// pixels or packages saves 0.1-0.3%).
 pub(crate) fn encode_fast(data: &[u8], out: &mut Vec<u8>) {
     for block in data.chunks(BLOCK) {
-        encode_block(block, out, block.len() / FAST_SAVING);
+        encode_block(block, out, block.len().checked_div(crate::tune::get("FASTSAVE", FAST_SAVING)).unwrap_or(0));
     }
 }
 

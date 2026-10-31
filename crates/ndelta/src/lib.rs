@@ -667,7 +667,11 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // per font byte (median of 390 pairs at level 3), 1/`FONT_MARGIN` byte of delta per byte.
     // Near-ties are left plain (2 bytes saved for 2.8 ms more): 45 of 390 pairs, font deltas
     // +0.02% in all, decoding of those that use the layer 5.7% faster.
-    let margin = if options.tuned().level < 6 { new.len() / FONT_MARGIN } else { 0 };
+    let margin = if options.tuned().level < 6 {
+        new.len().checked_div(tune::get("FONTMARGIN", FONT_MARGIN)).unwrap_or(0)
+    } else {
+        0
+    };
     Some(if layered.len() + margin < plain.len() { layered } else { plain })
 }
 
@@ -988,7 +992,7 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
         return delta;
     }
     let raw = encode_raw(base, new, options);
-    if raw.len() <= delta.len() + new.len() / RAW_SLACK
+    if raw.len() <= delta.len() + new.len().checked_div(tune::get("RAWSLACK", RAW_SLACK)).unwrap_or(0)
         && matches!(raw::pieces(base, &raw, usize::MAX), Ok(Some(_)))
     {
         raw

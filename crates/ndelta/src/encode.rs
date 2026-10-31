@@ -4009,7 +4009,7 @@ impl<'a> Shared<'a> {
         };
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
-        let gain = if textual && !cfg.text_order2 { MIX_TEXT_GAIN } else { 0 };
+        let gain = if textual && !cfg.text_order2 { crate::tune::get("MIXGAIN", MIX_TEXT_GAIN) } else { 0 };
         if plain.0.len() * (100 - gain) <= first.0.len() * 100 {
             plain
         } else {
