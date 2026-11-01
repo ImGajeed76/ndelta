@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::doc_markdown, missing_docs)]
 
 use ndelta_deflate::inflate::{inflate, inflate_tokens};
-use ndelta_deflate::zlib::{Settings, Strategy, deflate, find, reproduces};
+use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate, deflate_parallel, find, reproduces};
 
 fn xorshift(seed: u64) -> impl FnMut() -> u64 {
     let mut x = seed;
@@ -74,7 +74,7 @@ fn same_bytes_as_zlib() {
             continue;
         }
         let n = |i: usize| f[i].parse::<u8>().unwrap();
-        let s = Settings { level: n(0), mem_level: n(1), window_bits: n(2), strategy: Strategy::ALL[usize::from(n(3))] };
+        let s = Settings { level: n(0), mem_level: n(1), window_bits: n(2), strategy: Strategy::ALL[usize::from(n(3))], tool: Tool::Zlib };
         let out = deflate(&input, s);
         assert_eq!((out.len().to_string(), format!("{:016x}", fnv(&out))), (f[4].to_owned(), f[5].to_owned()), "{s:?}");
         assert!(reproduces(&input, s, &out));
@@ -86,10 +86,38 @@ fn same_bytes_as_zlib() {
     assert_eq!(checked, 900);
 }
 
+/// GNU gzip 1.13 (`gzip -1` … `-9 -n`, also `--rsyncable`, the raw deflate inside):
+/// `gzip-1.13.txt`, as `zlib-1.3.1.txt` (level, whether `--rsyncable`, length, hash); the
+/// binary input makes gzip end blocks early at levels 3–9.
+#[test]
+fn same_bytes_as_gnu_gzip() {
+    let mut input = Vec::new();
+    let mut checked = 0;
+    for line in include_str!("gzip-1.13.txt").lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f[0] == "input" {
+            input = generated(f[1].parse().unwrap(), f[2].parse().unwrap());
+            assert_eq!(format!("{:016x}", fnv(&input)), f[3], "generator");
+            continue;
+        }
+        let tool = if f[1] == "1" { Tool::GzipRsyncable } else { Tool::Gzip };
+        let s = Settings { level: f[0].parse().unwrap(), mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool };
+        let out = deflate(&input, s);
+        assert_eq!((out.len().to_string(), format!("{:016x}", fnv(&out))), (f[2].to_owned(), f[3].to_owned()), "{s:?}");
+        // Another level may give the same bytes; it must, exactly.
+        assert_eq!(deflate(&input, find(&input, &out).unwrap()), out);
+        // In pieces, as large streams are rebuilt.
+        let pieces = deflate_parallel(&input, s, 1 << 16, |n, f| (0..n).map(f).collect());
+        assert!(pieces == out, "{s:?} in pieces");
+        checked += 1;
+    }
+    assert_eq!(checked, 54);
+}
+
 #[test]
 fn finds_the_settings() {
     let input = generated(0, 20000);
-    let s = Settings { level: 4, mem_level: 3, window_bits: 11, strategy: Strategy::Filtered };
+    let s = Settings { level: 4, mem_level: 3, window_bits: 11, strategy: Strategy::Filtered, tool: Tool::Zlib };
     let out = deflate(&input, s);
     let found = find(&input, &out).unwrap();
     // Another setting may give the same bytes; it must, exactly.
@@ -108,7 +136,7 @@ fn incompressible_in_stored_blocks() {
     #[allow(clippy::cast_possible_truncation)]
     let input: Vec<u8> = (0..1000).map(|_| r() as u8).collect();
     for strategy in [Strategy::HuffmanOnly, Strategy::Default] {
-        let s = Settings { level: 9, mem_level: 1, window_bits: 11, strategy };
+        let s = Settings { level: 9, mem_level: 1, window_bits: 11, strategy, tool: Tool::Zlib };
         let out = deflate(&input, s);
         assert_eq!(deflate(&input, find(&input, &out).unwrap()), out);
     }

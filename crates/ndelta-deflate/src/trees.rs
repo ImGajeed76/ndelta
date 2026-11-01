@@ -196,6 +196,11 @@ impl BitWriter {
         Self { out: Vec::new(), buf: 0, n: bit }
     }
 
+    /// Whether the bits written so far end at a byte boundary.
+    pub(crate) fn aligned(&self) -> bool {
+        self.n.is_multiple_of(8)
+    }
+
     /// Pads with zero bits to a byte boundary.
     pub(crate) fn align(&mut self) {
         while self.n > 0 {
@@ -250,6 +255,21 @@ pub(crate) enum Choice {
     Fixed(u64),
     /// And the last code length code sent (`max_blindex`).
     Dynamic(u64, usize),
+}
+
+/// GNU gzip's early end of a block (its `ct_tally`): after every 4096 symbols, when fewer than
+/// half of them are copies and a bound of the block's coded size (8 bits a symbol, 5 plus the
+/// extra bits a distance) is below half of the `in_length` plain bytes it covers.
+pub(crate) fn gzip_stop(symbols: usize, dist_freq: &[u32], in_length: usize) -> bool {
+    if !symbols.is_multiple_of(4096) {
+        return false;
+    }
+    let (mut bits, mut copies) = (symbols as u64 * 8, 0u64);
+    for (&f, &extra) in dist_freq.iter().zip(&EXTRA_DBITS) {
+        bits += u64::from(f) * (5 + u64::from(extra));
+        copies += u64::from(f);
+    }
+    copies < symbols as u64 / 2 && bits >> 3 < in_length as u64 / 2
 }
 
 /// The block being collected and the stream written so far.
@@ -326,6 +346,19 @@ impl Blocks {
         self.lit.freq[usize::from(LENGTH_CODE[len - 3]) + END_BLOCK + 1] += 1;
         self.dist.freq[dist_code(dist - 1)] += 1;
         self.syms.len() == self.sym_end
+    }
+
+    /// Whether GNU gzip ends the block here, `in_length` plain bytes after its start.
+    pub(crate) fn gzip_stop(&self, in_length: usize) -> bool {
+        gzip_stop(self.syms.len(), &self.dist.freq[..D_CODES], in_length)
+    }
+
+    /// GNU gzip's padding after a block at a sync point: an empty stored block unless the
+    /// stream is at a byte boundary.
+    pub(crate) fn gzip_pad(&mut self) {
+        if !self.bits.aligned() {
+            self.stored_block(&[], false);
+        }
     }
 
     /// Whether the block holds any symbols.

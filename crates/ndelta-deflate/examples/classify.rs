@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use ndelta_deflate::inflate::{Coding, inflate_tokens};
-use ndelta_deflate::zlib::{Settings, Strategy, deflate, find_inflated};
+use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate, find_inflated};
 
 #[path = "shared/streams.rs"]
 mod streams;
@@ -47,7 +47,7 @@ fn main() {
                         if strategy == Strategy::Filtered && level < 4 {
                             continue;
                         }
-                        let set = Settings { level, mem_level, window_bits: 15, strategy };
+                        let set = Settings { level, mem_level, window_bits: 15, strategy, tool: Tool::Zlib };
                         let ours = inflate_tokens(&deflate(&t.plain, set), streams::LIMIT).unwrap();
                         let same = ours.tokens.iter().zip(&t.tokens).take_while(|(x, y)| x == y).count();
                         if same > best.0 {

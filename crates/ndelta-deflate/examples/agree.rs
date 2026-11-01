@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::many_single_char_names, missing_docs, clippy::print_stdout, clippy::cast_precision_loss)]
 
 use ndelta_deflate::inflate::inflate_tokens;
-use ndelta_deflate::zlib::{Settings, Strategy, deflate};
+use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate};
 
 #[path = "shared/streams.rs"]
 mod streams;
@@ -21,7 +21,7 @@ fn main() {
     for strategy in [Strategy::Default, Strategy::Filtered] {
         for mem_level in [8u8, 9] {
             for level in 1..=9u8 {
-                let ours = inflate_tokens(&deflate(plain, Settings { level, mem_level, window_bits: 15, strategy }), streams::LIMIT).unwrap();
+                let ours = inflate_tokens(&deflate(plain, Settings { level, mem_level, window_bits: 15, strategy, tool: Tool::Zlib }), streams::LIMIT).unwrap();
                 let first = ours.tokens.iter().zip(&t.tokens).take_while(|(x, y)| x == y).count();
                 // Tokens equal at the same plain offset, after any divergence.
                 let pos = |v: &[ndelta_deflate::inflate::Token]| { let mut p = 0usize; v.iter().map(|tok| { let at = p; p += match *tok { ndelta_deflate::inflate::Token::Literal(_) => 1, ndelta_deflate::inflate::Token::Copy { len, .. } => usize::from(len) }; (at, *tok) }).collect::<std::collections::HashMap<_, _>>() };

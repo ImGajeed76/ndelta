@@ -17,9 +17,9 @@ use alloc::vec::Vec;
 
 use core::ops::Range;
 
-use super::{Deflater, MIN_LOOKAHEAD, Settings, Strategy};
+use super::{Deflater, MIN_LOOKAHEAD, Rsync, Settings, Strategy, Tool};
 use crate::inflate::Token;
-use crate::trees::{BitWriter, Blocks, Choice};
+use crate::trees::{BitWriter, Blocks, Choice, dist_code, gzip_stop};
 
 /// Positions after a piece's start at which it records its state for the join.
 const RECORD: usize = 1 << 16;
@@ -137,6 +137,8 @@ where
             d.origin = at - w;
         }
         d.rec = Some(Rec::new(at, k > 0));
+        // Pieces only make tokens; `plan` finds the blocks.
+        d.rsync = None;
         d.stop = if k + 1 < n { at + piece } else { usize::MAX };
         let ended = d.slow_until();
         Piece(Work::Parse { d: alloc::boxed::Box::new(d), ended })
@@ -208,14 +210,20 @@ struct Planned {
     tokens: usize,
     plain: usize,
     stored: bool,
+    /// Padded after it as GNU gzip does at a `--rsyncable` sync point.
+    pad: bool,
 }
 
 /// The blocks zlib writes for lazy matching's `tokens` of `plain`. A block ends where the
 /// symbol buffer fills; it may be stored only while its start is still in the window, which
 /// depends on when the window slid: at the first step whose lookahead is short once the
 /// position is `w + max_dist` into the window. Steps start at every position but inside
-/// matches, and each token is written by the step after its first position.
-fn plan(plain_len: usize, s: Settings, tokens: &[Token]) -> Vec<Planned> {
+/// matches, and each token is written by the step after its first position, but a literal at
+/// the last position, which the end writes (whether the block is full is not asked then). GNU
+/// gzip's blocks also end where `gzip_stop` says, counting the plain bytes up to one past the
+/// symbol, and with `--rsyncable` after the symbol that holds a sync point.
+fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
+    let plain_len = plain.len();
     let w = 1usize << s.window_bits;
     let max_dist = w - MIN_LOOKAHEAD;
     let n = plain_len;
@@ -231,6 +239,9 @@ fn plan(plain_len: usize, s: Settings, tokens: &[Token]) -> Vec<Planned> {
             *read = n.min(*slides * w + 2 * w);
         }
     };
+    let gzip_ends = s.tool != Tool::Zlib && s.level > 2;
+    let mut rsync = (s.tool == Tool::GzipRsyncable).then(Rsync::default);
+    let (mut symbols, mut dist_freq) = (0, [0u32; 30]);
     let mut at = 0;
     let mut after_match = true;
     for (k, &t) in tokens.iter().enumerate() {
@@ -240,20 +251,36 @@ fn plan(plain_len: usize, s: Settings, tokens: &[Token]) -> Vec<Planned> {
         step(at + 1, &mut slides, &mut read);
         let len = match t {
             Token::Literal(_) => 1,
-            Token::Copy { len, .. } => usize::from(len),
+            Token::Copy { len, dist } => {
+                if gzip_ends {
+                    dist_freq[dist_code(usize::from(dist) - 1)] += 1;
+                }
+                usize::from(len)
+            }
         };
+        symbols += 1;
+        let gzip_end = gzip_ends && gzip_stop(symbols, &dist_freq, at + 1 - block_start);
+        if let Some(r) = &mut rsync {
+            r.roll(plain, at, at + len);
+        }
         at += len;
         after_match = len > 1;
-        if (k + 1) % full == 0 {
-            out.push(Planned { tokens: k + 1, plain: at, stored: block_start >= slides * w });
+        if at == n && len == 1 {
+            break;
+        }
+        let synced = rsync.as_mut().is_some_and(Rsync::take);
+        if symbols == full || gzip_end || synced {
+            out.push(Planned { tokens: k + 1, plain: at, stored: block_start >= slides * w, pad: synced });
             block_start = at;
+            symbols = 0;
+            dist_freq = [0; 30];
         }
     }
     // The step at the end, which finds no input (after a literal it wrote that literal).
     if after_match {
         step(n, &mut slides, &mut read);
     }
-    out.push(Planned { tokens: tokens.len(), plain: n, stored: block_start >= slides * w });
+    out.push(Planned { tokens: tokens.len(), plain: n, stored: block_start >= slides * w, pad: false });
     out
 }
 
@@ -267,7 +294,7 @@ fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    let blocks = plan(plain.len(), s, tokens);
+    let blocks = plan(plain, s, tokens);
     let lit_bufsize = 1usize << (s.mem_level + 6);
     let fixed = s.strategy == Strategy::Fixed;
     let per = blocks.len().div_ceil(GROUPS).max(1);
@@ -309,6 +336,9 @@ where
             Choice::Fixed(n) | Choice::Dynamic(n, _) => n,
             Choice::Stored => (bit + 3).next_multiple_of(8) - bit + 32 + 8 * range(b).1.len() as u64,
         };
+        if blocks[b].pad && !bit.is_multiple_of(8) {
+            bit = (bit + 3).next_multiple_of(8) + 32;
+        }
     }
     let coded = map(groups, &|g| {
         let mut bl = Blocks::new(lit_bufsize, false, fixed);
@@ -323,6 +353,9 @@ where
             let choice = bl.choose(planned.stored, p.len());
             debug_assert!(choice == choices[b], "the same choice twice");
             bl.emit(choice, planned.stored.then(|| &plain[p]), b == last);
+            if planned.pad {
+                bl.gzip_pad();
+            }
         }
         bl.bits.align();
         Piece(Work::Coded(core::mem::take(&mut bl.bits.out)))
@@ -390,7 +423,7 @@ mod tests {
             let plain = sample(seed, len);
             for level in [4u8, 6, 9] {
                 for (mem_level, window_bits, strategy) in [(8, 15, Strategy::Default), (9, 15, Strategy::Filtered), (1, 9, Strategy::Default), (5, 12, Strategy::Fixed)] {
-                    let s = Settings { level, mem_level, window_bits, strategy };
+                    let s = Settings { level, mem_level, window_bits, strategy, tool: Tool::Zlib };
                     let want = deflate(&plain, s);
                     for piece in [1 << 12, 20_000, 1 << 16] {
                         let (got, joins) = joined(&plain, s, piece, sequential);

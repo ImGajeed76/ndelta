@@ -817,7 +817,9 @@ preflate corrections. A recipe is 2 bytes of settings, optionally followed by pi
 byte (0 or 1: dictionary) and a varint piece size (at least 65,536), all bytes of `extra`
 used. Byte 0: `level | strategy << 4` (level 0–9; strategy 0
 default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) | (windowBits −
-9) << 4` (memLevel 1–9, windowBits 9–15); other values are invalid. The decoder deflates the
+9) << 4` (memLevel 1–9, windowBits 9–15), or with low nibble 9 GNU gzip's deflate and 10 GNU
+gzip's with `--rsyncable` (below; level 1–9, strategy 0, windowBits 15 only); other values are
+invalid. The decoder deflates the
 plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
 strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
 data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
@@ -827,7 +829,18 @@ a fresh `deflateInit2` with these settings, after `deflateSetDictionary` with th
 bytes before it (fewer at the start) if the dictionary flag is set and it is not the first, and
 `deflate(Z_SYNC_FLUSH)` (a block with what is left, if anything, then an empty stored block),
 the last piece `deflate(Z_FINISH)`; the pieces' bytes are concatenated (as `LibreOffice`'s
-threaded deflater writes zip entries of more than 128 KiB, with dictionaries). Encoders write
+threaded deflater writes zip entries of more than 128 KiB, with dictionaries). GNU gzip's deflate
+(gzip 1.13 `-1` … `-9`, which zlib's came from) is zlib's at memLevel 9 except that the hash has
+15 bits (zlib's at memLevel 8) and, at levels 3–9, a block also ends after a symbol whose count
+in the block is a multiple of 4,096 when fewer than half of the block's symbols are copies and
+`(8·symbols + Σ copies·(5 + extra distance bits)) / 8` (integer division) is less than half
+of the plain bytes from the block's start to one past the symbol's first byte (at level 3,
+which matches without laziness, to it), integer halves (gzip's `ct_tally`). With `--rsyncable`
+a sync point is a position p ≥ 4,096 where the sum of the 4,096 plain bytes p − 4,095 … p is a
+multiple of 4,096, counted only from the first byte after the symbol that ended the last
+synced block: the block ends after the symbol that holds the first such p (with lazy matching,
+not after a literal at the last position, which only the end writes), followed by an empty
+stored block unless the stream is then at a byte boundary. Encoders write
 kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 elsewhere.
 
 **Corrections (bit 4).** Kind 5 is a deflate stream (as kind 0) whose `extra` are corrections

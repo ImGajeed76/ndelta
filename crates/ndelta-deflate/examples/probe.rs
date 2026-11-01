@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout, clippy::many_single_char_names, clippy::cast_precision_loss)]
 
 use ndelta_deflate::inflate::inflate_tokens;
-use ndelta_deflate::zlib::{Settings, Strategy, deflate};
+use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate};
 
 #[path = "shared/streams.rs"]
 mod streams;
@@ -17,7 +17,7 @@ fn main() {
     println!("{} tokens, {} blocks, first ends {:?}", t.tokens.len(), ends.len(), &ends[..ends.len().min(6)]);
     if let Some(spec) = a.get(1) {
         let v: Vec<u8> = spec.split(',').map(|x| x.parse().unwrap()).collect();
-        let set = Settings { level: v[0], mem_level: v[1], window_bits: v[2], strategy: Strategy::ALL[usize::from(v[3])] };
+        let set = Settings { level: v[0], mem_level: v[1], window_bits: v[2], strategy: Strategy::ALL[usize::from(v[3])], tool: Tool::Zlib };
         let ours = inflate_tokens(&deflate(&t.plain, set), streams::LIMIT).unwrap();
         let show = |x: &ndelta_deflate::inflate::Stream| {
             x.blocks.iter().rev().take(3).map(|b| format!("[{:?} last={} tokens {:?} plain {:?}]", match &b.coding { ndelta_deflate::inflate::Coding::Dynamic(_) => "dyn".to_string(), c => format!("{c:?}") }, b.last, b.tokens, b.plain)).collect::<Vec<_>>().join(" ")
@@ -32,7 +32,7 @@ fn main() {
         }
         for strategy in [Strategy::Default, Strategy::Filtered] {
             for level in 1..=9u8 {
-                let set = Settings { level, mem_level, window_bits: 15, strategy };
+                let set = Settings { level, mem_level, window_bits: 15, strategy, tool: Tool::Zlib };
                 let ours = inflate_tokens(&deflate(&t.plain, set), streams::LIMIT).unwrap();
                 let same = ours.tokens.iter().zip(&t.tokens).take_while(|(x, y)| x == y).count();
                 let our_ends: Vec<usize> = ours.blocks.iter().map(|b| b.tokens.end).collect();

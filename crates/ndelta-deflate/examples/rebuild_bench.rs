@@ -2,14 +2,14 @@
 //! settings (this crate), then times rebuilding the stream from its plain text with this
 //! crate and with preflate-rs (whose corrections it computes first), best of three.
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout, clippy::cast_precision_loss, clippy::many_single_char_names)]
-use ndelta_deflate::zlib::{Settings, Strategy, deflate};
+use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate};
 use std::time::Instant;
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let plain = std::fs::read(&a[0]).unwrap();
     let n = |i: usize| a[i].parse::<u8>().unwrap();
-    let s = Settings { level: n(1), mem_level: n(2), window_bits: n(3), strategy: Strategy::ALL[usize::from(n(4))] };
+    let s = Settings { level: n(1), mem_level: n(2), window_bits: n(3), strategy: Strategy::ALL[usize::from(n(4))], tool: Tool::Zlib };
     let stream = deflate(&plain, s);
     let config = preflate_rs::PreflateConfig::default();
     let t0 = Instant::now();

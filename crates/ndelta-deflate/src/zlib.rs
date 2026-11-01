@@ -38,6 +38,20 @@ impl Strategy {
     pub const ALL: [Self; 5] = [Self::Default, Self::Filtered, Self::HuffmanOnly, Self::Rle, Self::Fixed];
 }
 
+/// Whose deflate a stream is: zlib's, or that of GNU gzip (the `gzip` tool, levels 1–9),
+/// which zlib's came from: a 15-bit hash with memory level 9's blocks of up to 32,767 symbols,
+/// which also end early where gzip guesses that pays (every 4096 symbols, `trees::gzip_stop`),
+/// and with `--rsyncable` also after the symbol that holds a sync point ([`Rsync`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tool {
+    /// zlib 1.3.1.
+    Zlib,
+    /// GNU gzip 1.13.
+    Gzip,
+    /// GNU gzip 1.13 `--rsyncable`.
+    GzipRsyncable,
+}
+
 /// The settings of `deflateInit2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
@@ -49,38 +63,57 @@ pub struct Settings {
     pub window_bits: u8,
     /// The strategy.
     pub strategy: Strategy,
+    /// Whose deflate; GNU gzip's only with memory level 9, 15 window bits and the default
+    /// strategy.
+    pub tool: Tool,
 }
 
 impl Default for Settings {
     /// zlib's defaults: level 6, memory level 8, a 32 KB window.
     fn default() -> Self {
-        Self { level: 6, mem_level: 8, window_bits: 15, strategy: Strategy::Default }
+        Self { level: 6, mem_level: 8, window_bits: 15, strategy: Strategy::Default, tool: Tool::Zlib }
     }
 }
 
 impl Settings {
-    /// The settings packed in two bytes (level and strategy, memory level and window bits).
+    /// The settings packed in two bytes (level and strategy, memory level and window bits;
+    /// GNU gzip's as memory level 10, with `--rsyncable` 11).
     #[must_use]
     pub fn to_bytes(self) -> [u8; 2] {
         let strategy = Strategy::ALL.iter().position(|&s| s == self.strategy).unwrap_or(0);
+        let mem = match self.tool {
+            Tool::Zlib => self.mem_level - 1,
+            Tool::Gzip => 9,
+            Tool::GzipRsyncable => 10,
+        };
         #[allow(clippy::cast_possible_truncation)]
-        [self.level | (strategy as u8) << 4, (self.mem_level - 1) | (self.window_bits - 9) << 4]
+        [self.level | (strategy as u8) << 4, mem | (self.window_bits - 9) << 4]
     }
 
     /// The settings of [`Settings::to_bytes`], if valid.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 2]) -> Option<Self> {
+        let (tool, mem_level) = match bytes[1] & 15 {
+            9 => (Tool::Gzip, 9),
+            10 => (Tool::GzipRsyncable, 9),
+            m => (Tool::Zlib, m + 1),
+        };
         let s = Self {
             level: bytes[0] & 15,
             strategy: *Strategy::ALL.get(usize::from(bytes[0] >> 4))?,
-            mem_level: (bytes[1] & 15) + 1,
+            mem_level,
             window_bits: (bytes[1] >> 4) + 9,
+            tool,
         };
         s.valid().then_some(s)
     }
 
     fn valid(self) -> bool {
-        self.level <= 9 && (1..=9).contains(&self.mem_level) && (9..=15).contains(&self.window_bits)
+        self.level <= 9
+            && (1..=9).contains(&self.mem_level)
+            && (9..=15).contains(&self.window_bits)
+            && (self.tool == Tool::Zlib
+                || (self.level > 0 && self.mem_level == 9 && self.window_bits == 15 && self.strategy == Strategy::Default))
     }
 }
 
@@ -168,13 +201,22 @@ where
     {
         return Some(stored);
     }
-    // zlib ends a block when it holds `lit_bufsize - 1` symbols (or at the end).
+    // zlib ends a block when it holds `lit_bufsize - 1` symbols (or at the end); GNU gzip
+    // also at multiples of 4096.
     let symbols = first.tokens.len();
     let any_stored = blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }));
     let stored_first = matches!(first.coding, crate::inflate::Coding::Stored { .. });
-    let mem_fits = |m: u8| {
-        let full = (1usize << (m + 6)) - 1;
-        if first.last || stored_first { symbols <= full } else { symbols == full }
+    // GNU gzip also ends blocks early, and with `--rsyncable` anywhere, then mostly padded
+    // with an empty stored block (without one it writes what gzip does).
+    let synced = blocks.iter().any(|b| !b.last && matches!(b.coding, crate::inflate::Coding::Stored { len: 0, .. }));
+    let fits = |s: &Settings| {
+        let full = (1usize << (s.mem_level + 6)) - 1;
+        let early = match s.tool {
+            Tool::Zlib => false,
+            Tool::Gzip => s.level > 2 && symbols.is_multiple_of(4096),
+            Tool::GzipRsyncable => synced,
+        };
+        if first.last || stored_first { symbols <= full } else { symbols == full || early }
     };
     let far = inflated
         .tokens
@@ -186,7 +228,7 @@ where
     // them keeps the search linear in the stream's size.
     let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
     for s in candidates()
-        .filter(|s| s.level > 0 && mem_fits(s.mem_level) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)
+        .filter(|s| s.level > 0 && fits(s) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)
     {
         if budget == 0 {
             return None;
@@ -418,11 +460,24 @@ where
     None
 }
 
-/// Every setting, the common ones first.
+/// The levels in the order tried.
+const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
+
+/// Every setting, the common ones first: zlib's at its default memory level, GNU gzip's (also
+/// `--rsyncable`), then zlib's at the other memory levels.
 pub fn candidates() -> impl Iterator<Item = Settings> {
-    const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
-    let mems = [8u8, 9, 7, 6, 5, 4, 3, 2, 1];
-    mems.into_iter().flat_map(|mem_level| {
+    let gzip = [Tool::Gzip, Tool::GzipRsyncable].into_iter().flat_map(|tool| {
+        LEVELS
+            .into_iter()
+            .filter(|&level| level > 0)
+            .map(move |level| Settings { level, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool })
+    });
+    zlib_candidates(&[8]).chain(gzip).chain(zlib_candidates(&[9, 7, 6, 5, 4, 3, 2, 1]))
+}
+
+/// zlib's settings at the memory levels `mems`.
+fn zlib_candidates(mems: &'static [u8]) -> impl Iterator<Item = Settings> {
+    mems.iter().copied().flat_map(|mem_level| {
         (9..=15u8).rev().flat_map(move |window_bits| {
             Strategy::ALL.into_iter().flat_map(move |strategy| {
                 LEVELS
@@ -435,7 +490,7 @@ pub fn candidates() -> impl Iterator<Item = Settings> {
                         _ => true,
                     })
                     .filter(move |&level| level > 0 || strategy == Strategy::Default)
-                    .map(move |level| Settings { level, mem_level, window_bits, strategy })
+                    .map(move |level| Settings { level, mem_level, window_bits, strategy, tool: Tool::Zlib })
             })
         })
     })
@@ -456,7 +511,40 @@ pub(crate) fn common(left: &[u8], right: &[u8]) -> usize {
     n + left[n..].iter().zip(&right[n..]).take_while(|(x, y)| x == y).count()
 }
 
+/// GNU gzip's `--rsyncable` sync points: a position whose 4096 bytes up to and including it sum
+/// to a multiple of 4096 (from position 4096 on, the first one after the last sync). The
+/// block ends after the symbol that holds it, padded to a byte boundary with an empty stored
+/// block. Bytes are summed in order, those of each symbol after the end of the one before.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Rsync {
+    sum: u64,
+    pending: bool,
+}
+
+/// Bytes [`Rsync`] sums.
+const RSYNC_WIN: usize = 4096;
+
+impl Rsync {
+    /// Sums `bytes[from..to]` (positions in the input, or in gzip's window: they agree up to
+    /// the first slide, after which the window holds the 4096 bytes before).
+    pub(crate) fn roll(&mut self, bytes: &[u8], from: usize, to: usize) {
+        for p in from..to {
+            self.sum += u64::from(bytes[p]);
+            if p >= RSYNC_WIN {
+                self.sum -= u64::from(bytes[p - RSYNC_WIN]);
+                self.pending |= self.sum.is_multiple_of(RSYNC_WIN as u64);
+            }
+        }
+    }
+
+    /// Whether a sync point waits (then no longer).
+    pub(crate) fn take(&mut self) -> bool {
+        core::mem::take(&mut self.pending)
+    }
+}
+
 /// zlib's `deflate_state`, for one call with all input.
+#[allow(clippy::struct_excessive_bools)]
 struct Deflater<'a> {
     /// Whether the input ends with a sync flush rather than the last block.
     sync: bool,
@@ -500,12 +588,16 @@ struct Deflater<'a> {
     /// deflated on its own ([`par`]), which then go there rather than into blocks.
     stop: usize,
     rec: Option<par::Rec>,
+    /// Whether blocks also end where GNU gzip ends them early (levels 3–9).
+    gzip_ends: bool,
+    /// The sync points of `--rsyncable`.
+    rsync: Option<Rsync>,
 }
 
 impl<'a> Deflater<'a> {
     fn new(input: &'a [u8], s: Settings, target: Option<&'a [u8]>) -> Self {
         let w_size = 1usize << s.window_bits;
-        let hash_bits = u32::from(s.mem_level) + 7;
+        let hash_bits = if s.tool == Tool::Zlib { u32::from(s.mem_level) + 7 } else { 15 };
         let (good, lazy, nice, chain) = CONFIG[usize::from(s.level)];
         let lit_bufsize = 1usize << (s.mem_level + 6);
         Self {
@@ -544,6 +636,8 @@ impl<'a> Deflater<'a> {
             origin: 0,
             stop: usize::MAX,
             rec: None,
+            gzip_ends: s.tool != Tool::Zlib && s.level > 2,
+            rsync: (s.tool == Tool::GzipRsyncable).then(Rsync::default),
         }
     }
 
@@ -595,7 +689,7 @@ impl<'a> Deflater<'a> {
             }
             self.made += 1;
         }
-        self.blocks.literal(byte)
+        self.blocks.literal(byte) || self.gzip_end()
     }
 
     /// Tallies a copy, checked as [`Deflater::literal`].
@@ -613,7 +707,38 @@ impl<'a> Deflater<'a> {
             }
             self.made += 1;
         }
-        self.blocks.copy(dist, len)
+        self.blocks.copy(dist, len) || self.gzip_end()
+    }
+
+    /// Sums `n` bytes from `at` for `--rsyncable`.
+    #[inline(always)]
+    fn roll(&mut self, at: usize, n: usize) {
+        if let Some(r) = &mut self.rsync {
+            r.roll(&self.window, at, at + n);
+        }
+    }
+
+    /// Whether a `--rsyncable` sync point ends the block here.
+    #[inline(always)]
+    fn synced(&mut self) -> bool {
+        self.rsync.as_mut().is_some_and(Rsync::take)
+    }
+
+    /// Ends the block, padded to a byte boundary with an empty stored block if `pad` and not
+    /// already there (GNU gzip at a sync point).
+    fn end_block(&mut self, pad: bool) {
+        self.flush_block(false);
+        if pad {
+            self.blocks.gzip_pad();
+            self.check();
+        }
+    }
+
+    /// Whether GNU gzip ends the block after the symbol just tallied (its `strstart` then is
+    /// one past the symbol's position with lazy matching, at it without).
+    #[inline(always)]
+    fn gzip_end(&self) -> bool {
+        self.gzip_ends && self.blocks.gzip_stop((self.strstart.cast_signed() - self.block_start).unsigned_abs())
     }
 
     fn run(&mut self) {
@@ -823,6 +948,7 @@ impl<'a> Deflater<'a> {
             if self.match_length >= MIN_MATCH {
                 full = self.copy(self.strstart - self.match_start, self.match_length);
                 self.lookahead -= self.match_length;
+                self.roll(self.strstart, self.match_length);
                 if self.match_length <= self.max_lazy && self.lookahead >= MIN_MATCH {
                     self.match_length -= 1;
                     while self.match_length > 0 {
@@ -839,11 +965,13 @@ impl<'a> Deflater<'a> {
                 }
             } else {
                 full = self.literal(self.window[self.strstart]);
+                self.roll(self.strstart, 1);
                 self.lookahead -= 1;
                 self.strstart += 1;
             }
-            if full {
-                self.flush_block(false);
+            let synced = self.synced();
+            if full || synced {
+                self.end_block(synced);
             }
         }
         if !self.differs {
@@ -906,6 +1034,7 @@ impl<'a> Deflater<'a> {
                 let full = self.copy(self.strstart - 1 - self.prev_match, self.prev_length);
                 self.lookahead -= self.prev_length - 1;
                 self.prev_length -= 2;
+                self.roll(self.strstart, self.prev_length + 1);
                 while self.prev_length > 0 {
                     self.strstart += 1;
                     if self.strstart <= max_insert {
@@ -916,17 +1045,25 @@ impl<'a> Deflater<'a> {
                 self.match_available = false;
                 self.match_length = MIN_MATCH - 1;
                 self.strstart += 1;
-                if full {
-                    self.flush_block(false);
+                let synced = self.synced();
+                if full || synced {
+                    self.end_block(synced);
                 }
             } else if self.match_available {
-                if self.literal(self.window[self.strstart - 1]) {
-                    self.flush_block(false);
+                let full = self.literal(self.window[self.strstart - 1]);
+                let synced = self.synced();
+                if full || synced {
+                    self.end_block(synced);
                 }
+                self.roll(self.strstart, 1);
                 self.strstart += 1;
                 self.lookahead -= 1;
             } else {
+                if self.synced() {
+                    self.end_block(true);
+                }
                 self.match_available = true;
+                self.roll(self.strstart, 1);
                 self.strstart += 1;
                 self.lookahead -= 1;
             }

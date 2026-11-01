@@ -508,9 +508,9 @@ archives.
 **Compressed archives.** A small change inside a `.tar.gz`, `.jar`, `.apk` or `.docx` changes
 the compressed bytes from that point on. Both sides inflate the gzip members and zip entries of
 the base; changed entries of the new file are delta-coded as plain text, plus what it takes to
-compress them again to exactly the original bytes: two bytes naming the zlib setting for the
-streams zlib writes (most of them), corrections to a zlib-like prediction of their tokens for
-the others (after [preflate](https://github.com/microsoft/preflate-rs)), both from ndelta's own
+compress them again to exactly the original bytes: two bytes naming the setting for the
+streams zlib or the `gzip` tool (also `--rsyncable`) writes (most of them; 107 of 122 release
+tarballs), corrections to a zlib-like prediction of their tokens for the others (after [preflate](https://github.com/microsoft/preflate-rs)), both from ndelta's own
 `ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Levels 2 to 6 do this. Level 2 keeps an expanded stream only
 where the delta's size times its decode time is smaller than without it, by a model of the
 decoder's time fitted on measured decodes (a fixed 0.9 ms, plus time per output byte and per
