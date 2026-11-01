@@ -857,6 +857,9 @@ const TRIPLET_BYTES: [u8; 128] = {
     t
 };
 
+/// The most of a declared `glyf` length reserved before the glyphs are rebuilt.
+const GLYF_RESERVE: usize = 64 << 20;
+
 /// [`glyphs_back`] for all `glyphs`: in pieces of `GLYPH_PIECE` glyphs on all threads, each
 /// piece's place in the streams found by a first pass that only skips (rebuilding the glyphs
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread).
@@ -864,7 +867,9 @@ fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize,
     let piece = crate::tune::get("GLYPHPIECE", GLYPH_PIECE);
     let pieces = glyphs.div_ceil(piece);
     let threads = crate::decode_cores();
-    let mut glyf = Vec::with_capacity(glyf_len);
+    // Reserved up to `GLYF_RESERVE`: a corrupt transform may declare any length when no limit
+    // is set, and the glyphs check theirs as they grow.
+    let mut glyf = Vec::with_capacity(glyf_len.min(GLYF_RESERVE));
     let mut offsets = Vec::with_capacity(glyphs + 1);
     if pieces < 2 || threads < 2 {
         glyphs_back(r, glyphs, min_run, &mut glyf, &mut offsets, glyf_len)?;
@@ -918,6 +923,10 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let flags = h.varint()?;
     let (long_loca, rebuilt, min_run) = (flags & 1 != 0, flags & 2 != 0, flags >> 2);
     if !(2..=3).contains(&min_run) || flags >> 4 != 0 {
+        return Err(Error::Corrupt);
+    }
+    // A font has at most 65,535 glyphs and a `loca` of 2 or 4 bytes for each and one more.
+    if glyphs > usize::from(u16::MAX) || loca_len > 4 * (glyphs + 1) {
         return Err(Error::Corrupt);
     }
     let rest_len = len.checked_sub(glyf_len).and_then(|l| l.checked_sub(loca_len)).ok_or(Error::Corrupt)?;
@@ -1039,6 +1048,21 @@ fn transformed_limit(len: usize) -> usize {
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+
+    /// Declared lengths a font cannot have are refused before anything is reserved (with no
+    /// output limit, a corrupt transform could ask for any size).
+    #[test]
+    fn impossible_tables_are_refused() {
+        for (glyf_len, loca_len, glyphs) in [(1u64 << 50, 8u64, 1u64), (100, 8, 70_000), (100, 1 << 40, 10)] {
+            let mut t = Vec::new();
+            for v in [glyf_len + loca_len, 0, glyf_len, 0, loca_len, glyphs, 2 << 2] {
+                write_varint(&mut t, v);
+            }
+            // The thirteen streams' sizes, all empty: the glyphs are rebuilt, and fail.
+            t.extend_from_slice(&[0; 13]);
+            assert!(untransform(&t, usize::MAX).is_err());
+        }
+    }
 
     /// A deterministic generator.
     struct Rng(u64);

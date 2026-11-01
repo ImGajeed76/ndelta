@@ -1619,18 +1619,20 @@ pub(crate) fn decode(
         }
         rebuild_stream(kind, plain, these, new_len, (base, &base_places))
     });
+    // The parts must add up to the declared length before that is reserved (a corrupt delta
+    // may declare any length when no limit is set).
+    let total = pieces.iter().zip(&streams).try_fold(text.len() - at, |sum, ((raw, _, _, _), stream)| {
+        sum.checked_add(raw.len())?.checked_add(stream.as_ref()?.len())
+    });
+    if total != Some(new_len) {
+        return Err(Error::Corrupt);
+    }
     let mut out = Vec::with_capacity(new_len);
     for ((raw, _, _, _), stream) in pieces.iter().zip(streams) {
         out.extend_from_slice(raw);
         out.extend_from_slice(&stream.ok_or(Error::Corrupt)?);
-        if out.len() > new_len {
-            return Err(Error::Corrupt);
-        }
     }
     out.extend_from_slice(&text[at..]);
-    if out.len() != new_len {
-        return Err(Error::Corrupt);
-    }
     Ok(out)
 }
 
