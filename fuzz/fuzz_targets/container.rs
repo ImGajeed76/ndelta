@@ -23,16 +23,24 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// Raw deflate data of `plain`: levels 0-9 by miniz_oxide, from 10 on by zlib's settings
-/// (`ndelta_deflate::zlib`, level and memory level from the value).
+/// (`ndelta_deflate::zlib`, level and memory level from the value), from 64 on by GNU gzip's
+/// (also `--rsyncable`, both kinds).
 fn deflate(plain: &[u8], level: u8) -> Vec<u8> {
+    use ndelta_deflate::zlib::{Settings, Strategy, Tool};
     if level < 10 {
         return miniz_oxide::deflate::compress_to_vec(plain, level);
     }
-    let settings = ndelta_deflate::zlib::Settings {
-        level: 1 + level % 9,
-        mem_level: 1 + (level / 9) % 9,
-        window_bits: 9 + level % 7,
-        strategy: ndelta_deflate::zlib::Strategy::ALL[usize::from(level) % 5],
+    let tool = [Tool::Zlib, Tool::Gzip, Tool::GzipRsyncable, Tool::GzipRsyncable8K][usize::from(level / 64)];
+    let settings = if tool == Tool::Zlib {
+        Settings {
+            level: 1 + level % 9,
+            mem_level: 1 + (level / 9) % 9,
+            window_bits: 9 + level % 7,
+            strategy: Strategy::ALL[usize::from(level) % 5],
+            tool,
+        }
+    } else {
+        Settings { level: 1 + level % 9, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool }
     };
     ndelta_deflate::zlib::deflate(plain, settings)
 }

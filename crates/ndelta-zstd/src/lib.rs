@@ -155,6 +155,12 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
         if start.checked_add(size).is_none_or(|end| end > limit) {
             return Err(Error::TooLarge);
         }
+        // Every block takes at least its 3-byte header and gives at most `BLOCK_MAX` bytes: a
+        // larger declared size is corrupt (and must not be reserved: a hostile frame's header
+        // could ask for any size).
+        if size > (data.len() / 3 + 1).saturating_mul(BLOCK_MAX) {
+            return Err(Error::Corrupt);
+        }
         // With slack for the block decoder's sixteen-byte copies, so that the last block
         // does not move the whole output.
         out.reserve(size + 64);

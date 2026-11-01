@@ -52,3 +52,14 @@ fn damaged_frames_fail_cleanly() {
     }
     assert_eq!(ndelta_zstd::decode(&frame, data.len() - 1), Err(ndelta_zstd::Error::TooLarge));
 }
+
+/// A frame whose header declares more content than its blocks could hold is refused before
+/// anything is reserved, also without an output limit (fuzzing: a 2^55-byte reservation).
+#[test]
+fn impossible_content_size_is_refused() {
+    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+    frame.extend_from_slice(&(1u64 << 50).to_le_bytes());
+    // One last raw block of one byte.
+    frame.extend_from_slice(&[0x09, 0x00, 0x00, b'x']);
+    assert!(ndelta_zstd::decode_after(&[], &frame, usize::MAX).is_err());
+}
