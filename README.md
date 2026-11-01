@@ -68,6 +68,35 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 13: five fresh held-out sets** (2026-11-01, ndelta `f4668636`, every other tool on
+every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
+tool's for the whole update; pairs above 1 MiB timed once; a new group of release tarballs):
+
+| set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
+|---|---|---|---|---|
+| source files (267 files) | 1,068 | 0.95 / 0.90 (brotli -q11 -D) | 0.50–0.54 | 0.89–0.96 |
+| documents (80) | 320 | 0.97 / 0.91 (brotli -q11 -D) | 0.51–0.55 | 0.91–0.991 |
+| data (92) | 368 | 0.84 / – (zstd -19 --patch-from) | 0.45–0.51 | 0.84–0.88 |
+| fonts (37) | 148 | 0.77 / 0.75 (Zucchini + xz -9e) | 0.45–0.56 | 0.75–0.95 |
+| images (91) | 364 | 0.48 / 0.46 (brotli -q11 -D) | 0.34–0.50 | 0.46–0.982 |
+| Linux x64 executables (22 programs) | 66 | 0.80 / – (Zucchini + xz -9e) | 0.45–0.52 | 0.70–0.87 |
+| Windows x64 executables (21) | 63 | 0.92 / – (Zucchini + xz -9e) | 0.44–0.52 | 0.67–0.92 |
+| Arch packages (48) | 144 | 1.00 / – (Zucchini + xz -9e) | 0.55–0.96 | 0.78–0.999 |
+| release tarballs, `.tar.gz` (57) | 57 | 0.19 / – (brotli -q11 -D) | 0.57–0.95 | 0.19–0.997 |
+
+ndelta wins all 108 scenario cells; the cells are a check, not the goal, and some are ties:
+packages (1:1 at 1 Mbit/s 0.9997, storage 0.999, 1:many at 1–100 Mbit/s 0.996–0.999), where
+levels 0–5 code about as small as the best other tools (median 1.00 per package), tarballs
+1:many at 100 Mbit/s (0.997) and documents 1:many at 10 Mbit/s (0.991). This run follows the
+overfit audit (research/TASKS.md), which removed or re-judged changes made for single cells.
+Per file at level 5 against the smallest other tool (median): source 0.93, documents 0.97, data
+0.89, fonts 0.80, images 0.85, Linux executables 0.78, Windows 0.92, packages 1.00, tarballs
+0.06 (the gzip streams are expanded and rebuilt exactly; 56 of 57 smaller). Level 2 is at or
+above the smallest tool per file on text, fonts, images and Windows executables (median
+1.00–1.09). Level 6 and brotli -D left out where they did not finish every pair (files over
+30 MiB). Every decoded file matched.
+
 **Milestone 12: four fresh held-out sets** (2026-10-31, ndelta `be45a1f5`, every other tool on
 every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
