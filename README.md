@@ -463,8 +463,8 @@ have continued with steers the first bits (LZMA's matched literal). Literal-heav
 instead put their literals in a separate block stream coded with interleaved rANS, which
 decodes much faster.
 
-**Optimal parsing.** The encoder finds matches with hash buckets and, at level 5, a suffix
-array over base and new. It chooses operations by dynamic programming over the live model
+**Optimal parsing.** The encoder finds matches with hash buckets and, at levels 4 and 5 (for
+text also at levels 2 and 3), a suffix array over base and new. It chooses operations by dynamic programming over the live model
 prices. Unchanged stretches are taken as one long copy, so the expensive search only
 happens around edits. Level 1 uses a greedy parser instead, and for binaries a leaner scan
 that codes one approximate-copy variant chosen by estimate rather than trying several.
@@ -511,8 +511,11 @@ the base; changed entries of the new file are delta-coded as plain text, plus wh
 compress them again to exactly the original bytes: two bytes naming the zlib setting for the
 streams zlib writes (most of them), corrections to a zlib-like prediction of their tokens for
 the others (after [preflate](https://github.com/microsoft/preflate-rs)), both from ndelta's own
-`ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Levels 3 and 5 do this; level 1 leaves archives compressed, since
-recompressing costs more time than it saves on fast networks. At level 5, `.xz` streams are expanded too: the encoder finds the
+`ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Levels 2 to 6 do this. Level 2 keeps an expanded stream only
+where the delta's size times its decode time is smaller than without it, by a model of the
+decoder's time fitted on measured decodes (a fixed 0.9 ms, plus time per output byte and per
+byte compressed again), and leaves the streams inside executables compressed. Level 1 leaves
+archives compressed, since recompressing costs more time than it saves on fast networks. At level 5, `.xz` streams are expanded too: the encoder finds the
 xz preset, check and block size that rebuild a stream exactly (Linux kernel tarballs are
 `xz -6e`) and the decoder compresses the changed streams again. That makes a kernel `.tar.xz`
 update 1,200× smaller, but decoding it takes about as long as running `xz -6e` (about a minute

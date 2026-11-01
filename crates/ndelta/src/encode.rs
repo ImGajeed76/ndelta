@@ -3206,7 +3206,7 @@ impl<'a> Shared<'a> {
                 index.fill(base, &[(lo, stride, count)], threads);
                 index
             });
-        // Level 2 searches text with the suffix array too (`Config::text_suffix_array`).
+        // Levels 2 and 3 search text with the suffix array too (`Config::text_suffix_array`).
         let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
             .filter(|_| cfg.suffix_array)
