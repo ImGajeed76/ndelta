@@ -50,6 +50,8 @@ pub enum Tool {
     Gzip,
     /// GNU gzip 1.13 `--rsyncable`.
     GzipRsyncable,
+    /// The `--rsyncable` of earlier gzip builds: sync points over 8192 bytes.
+    GzipRsyncable8K,
 }
 
 /// The settings of `deflateInit2`.
@@ -77,7 +79,7 @@ impl Default for Settings {
 
 impl Settings {
     /// The settings packed in two bytes (level and strategy, memory level and window bits;
-    /// GNU gzip's as memory level 10, with `--rsyncable` 11).
+    /// GNU gzip's as memory level 10, with `--rsyncable` 11, the earlier `--rsyncable` 12).
     #[must_use]
     pub fn to_bytes(self) -> [u8; 2] {
         let strategy = Strategy::ALL.iter().position(|&s| s == self.strategy).unwrap_or(0);
@@ -85,6 +87,7 @@ impl Settings {
             Tool::Zlib => self.mem_level - 1,
             Tool::Gzip => 9,
             Tool::GzipRsyncable => 10,
+            Tool::GzipRsyncable8K => 11,
         };
         #[allow(clippy::cast_possible_truncation)]
         [self.level | (strategy as u8) << 4, mem | (self.window_bits - 9) << 4]
@@ -96,6 +99,7 @@ impl Settings {
         let (tool, mem_level) = match bytes[1] & 15 {
             9 => (Tool::Gzip, 9),
             10 => (Tool::GzipRsyncable, 9),
+            11 => (Tool::GzipRsyncable8K, 9),
             m => (Tool::Zlib, m + 1),
         };
         let s = Self {
@@ -214,7 +218,7 @@ where
         let early = match s.tool {
             Tool::Zlib => false,
             Tool::Gzip => s.level > 2 && symbols.is_multiple_of(4096),
-            Tool::GzipRsyncable => synced,
+            Tool::GzipRsyncable | Tool::GzipRsyncable8K => synced,
         };
         if first.last || stored_first { symbols <= full } else { symbols == full || early }
     };
@@ -466,7 +470,7 @@ const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
 /// Every setting, the common ones first: zlib's at its default memory level, GNU gzip's (also
 /// `--rsyncable`), then zlib's at the other memory levels.
 pub fn candidates() -> impl Iterator<Item = Settings> {
-    let gzip = [Tool::Gzip, Tool::GzipRsyncable].into_iter().flat_map(|tool| {
+    let gzip = [Tool::Gzip, Tool::GzipRsyncable, Tool::GzipRsyncable8K].into_iter().flat_map(|tool| {
         LEVELS
             .into_iter()
             .filter(|&level| level > 0)
@@ -511,28 +515,37 @@ pub(crate) fn common(left: &[u8], right: &[u8]) -> usize {
     n + left[n..].iter().zip(&right[n..]).take_while(|(x, y)| x == y).count()
 }
 
-/// GNU gzip's `--rsyncable` sync points: a position whose 4096 bytes up to and including it sum
-/// to a multiple of 4096 (from position 4096 on, the first one after the last sync). The
-/// block ends after the symbol that holds it, padded to a byte boundary with an empty stored
-/// block. Bytes are summed in order, those of each symbol after the end of the one before.
-#[derive(Clone, Copy, Debug, Default)]
+/// GNU gzip's `--rsyncable` sync points: a position whose `win` bytes (4096; 8192 in earlier
+/// builds) up to and including it sum to a multiple of `win` (from position `win` on, the
+/// first one after the last sync). The block ends after the symbol that holds it, padded to a
+/// byte boundary with an empty stored block. Bytes are summed in order, those of each symbol
+/// after the end of the one before.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Rsync {
     sum: u64,
     pending: bool,
+    win: usize,
 }
 
-/// Bytes [`Rsync`] sums.
-const RSYNC_WIN: usize = 4096;
-
 impl Rsync {
+    /// The sync points of `tool`, if it has any.
+    pub(crate) fn of(tool: Tool) -> Option<Self> {
+        let win = match tool {
+            Tool::Zlib | Tool::Gzip => return None,
+            Tool::GzipRsyncable => 4096,
+            Tool::GzipRsyncable8K => 8192,
+        };
+        Some(Self { sum: 0, pending: false, win })
+    }
+
     /// Sums `bytes[from..to]` (positions in the input, or in gzip's window: they agree up to
-    /// the first slide, after which the window holds the 4096 bytes before).
+    /// the first slide, after which the window holds the `win` bytes before).
     pub(crate) fn roll(&mut self, bytes: &[u8], from: usize, to: usize) {
         for p in from..to {
             self.sum += u64::from(bytes[p]);
-            if p >= RSYNC_WIN {
-                self.sum -= u64::from(bytes[p - RSYNC_WIN]);
-                self.pending |= self.sum.is_multiple_of(RSYNC_WIN as u64);
+            if p >= self.win {
+                self.sum -= u64::from(bytes[p - self.win]);
+                self.pending |= self.sum.is_multiple_of(self.win as u64);
             }
         }
     }
@@ -637,7 +650,7 @@ impl<'a> Deflater<'a> {
             stop: usize::MAX,
             rec: None,
             gzip_ends: s.tool != Tool::Zlib && s.level > 2,
-            rsync: (s.tool == Tool::GzipRsyncable).then(Rsync::default),
+            rsync: Rsync::of(s.tool),
         }
     }
 

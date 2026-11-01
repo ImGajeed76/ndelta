@@ -114,6 +114,25 @@ fn same_bytes_as_gnu_gzip() {
     assert_eq!(checked, 54);
 }
 
+/// The `--rsyncable` of earlier gzip builds (sync points over 8192 bytes; no such gzip here to
+/// write vectors): in pieces as in one go, found again, and with sync points of its own.
+#[test]
+fn earlier_rsyncable_alike_in_pieces() {
+    for kind in 0..3 {
+        let input = generated(kind, 200_000);
+        for level in [1, 3, 6, 9] {
+            let s = Settings { level, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool: Tool::GzipRsyncable8K };
+            let out = deflate(&input, s);
+            let pieces = deflate_parallel(&input, s, 1 << 16, |n, f| (0..n).map(f).collect());
+            assert!(pieces == out, "{s:?} in pieces");
+            assert_eq!(deflate(&input, find(&input, &out).unwrap()), out);
+            assert_eq!(inflate(&out, 1 << 20).unwrap().plain, input);
+            let newer = deflate(&input, Settings { tool: Tool::GzipRsyncable, ..s });
+            assert!(kind == 2 || newer != out, "{s:?} differs from 1.13's --rsyncable");
+        }
+    }
+}
+
 #[test]
 fn finds_the_settings() {
     let input = generated(0, 20000);

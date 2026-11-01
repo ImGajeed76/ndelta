@@ -240,7 +240,7 @@ fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
         }
     };
     let gzip_ends = s.tool != Tool::Zlib && s.level > 2;
-    let mut rsync = (s.tool == Tool::GzipRsyncable).then(Rsync::default);
+    let mut rsync = Rsync::of(s.tool);
     let (mut symbols, mut dist_freq) = (0, [0u32; 30]);
     let mut at = 0;
     let mut after_match = true;
