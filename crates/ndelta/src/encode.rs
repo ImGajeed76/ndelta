@@ -1832,9 +1832,9 @@ impl Parser<'_> {
                 Self::push_cand(cands, Src::Base(p - back), len + back, back);
             }
         };
-        if let Some(p) = (i + self.offset + self.base.len()).checked_sub(self.full_len) {
-            base_cand(p, cands);
-        }
+        // Not the diagonal that aligns the two ends: on tuning text, fonts, images and
+        // executables it made no difference in total, but the delta of a large file swung by
+        // up to 4% with a byte appended (a container body's tail), since it moves that diagonal.
         if let Some(p) = st.repeat_delta() {
             base_cand(p, cands);
         }
@@ -2608,9 +2608,6 @@ impl Parser<'_> {
         let dist = st.target_dist();
         if dist != 0 && dist <= i {
             pick.target_at(dist, st.min_len(Src::Target(dist)));
-        }
-        if let Some(p) = (i + self.offset + base.len()).checked_sub(self.full_len) {
-            pick.base_at(p);
         }
         if let Some(p) = st.repeat_delta() {
             pick.base_at(p);
