@@ -1198,7 +1198,10 @@ impl Config {
                 binary_one_stream: false,
                 binary_self_stream: BINARY_SELF_STREAM,
                 fast: true,
-                fast_slack: 3,
+                // The adaptive layout, decoding more slowly, where 1/JOIN_MARGIN smaller (was 3%;
+                // tuning sets 2026-11-02: text -0.02..-0.07% in total, 102 of 3,208 pairs 2-3%
+                // smaller and decoded 1.4-1.8x slower; fonts, images, office unchanged).
+                fast_slack: 100 / crate::JOIN_MARGIN,
                 older_targets: false,
                 approx_search: false,
                 small_binary_segments: true,
