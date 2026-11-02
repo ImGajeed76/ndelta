@@ -791,10 +791,13 @@ pub(crate) struct Config {
     structured_nice: usize,
     /// Text windows (parsed on all threads) see the new data before them: copies from it, and
     /// only the joined stream is coded (a 6 MB CSV of recomputed numbers at level 3: 392,433
-    /// bytes in windows parsed apart, 284,243 as one stream). Also binary data in at most
-    /// `SEGMENTS_PER_THREAD` segments, heavily changed, where smaller than its segments (see
-    /// `binary_segments` in lib.rs).
+    /// bytes in windows parsed apart, 284,243 as one stream).
     text_window_prefix: bool,
+    /// Also binary data in at most `SEGMENTS_PER_THREAD` segments, heavily changed, where
+    /// smaller than its segments (see `binary_segments` in lib.rs). Level 3 only: it parses
+    /// such data twice, and at level 2 that cost 14-37% more encode time on large binaries
+    /// for at most 0.2% (tuning sets, 2026-11-02 LOG).
+    binary_window_prefix: bool,
     /// [`Parser::scan`] extends a base copy along its diagonal as an approximate copy while
     /// at least this many bytes of each `FOLLOW_BLOCK` match there (0: never).
     follow: usize,
@@ -1172,6 +1175,7 @@ impl Config {
                 cm: cfg!(feature = "cm"),
                 structured_nice: 0,
                 text_window_prefix: false,
+                binary_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -1187,6 +1191,7 @@ impl Config {
                 rep_enough: 2 * REP_ENOUGH,
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
                 binary_self_stream: false,
+                binary_window_prefix: false,
                 ..Self::level(3)
             },
             3 => Self {
@@ -1200,6 +1205,7 @@ impl Config {
                 approximate_runs: APPROXIMATE_RUN,
                 field_runs: FIELD_RUN,
                 text_window_prefix: crate::tune::get("WINPREFIX", 1) == 1,
+                binary_window_prefix: true,
                 text_touch: true,
                 good: GOOD,
                 text_suffix_array: crate::tune::get("TEXTSA3", 1) == 1,
@@ -1252,6 +1258,7 @@ impl Config {
                 cm: cfg!(feature = "cm"),
                 structured_nice: 0,
                 text_window_prefix: false,
+                binary_window_prefix: false,
                 approximate_runs: 0,
                 field_runs: 0,
                 approx_parse: false,
@@ -3396,6 +3403,11 @@ impl<'a> Shared<'a> {
     /// Whether windows see the data before them (see `Config::text_window_prefix`).
     pub(crate) const fn text_window_prefix(&self) -> bool {
         self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
+    }
+
+    /// Whether binary windows see the data before them (`Config::binary_window_prefix`).
+    pub(crate) const fn binary_window_prefix(&self) -> bool {
+        self.cfg.binary_window_prefix && self.text_window_prefix()
     }
 
     /// Whether `new` is parsed as one stream: text where the level says so, and at that level

@@ -1319,12 +1319,13 @@ fn binary_segments(
     // parallel, each copying also from the new data before it, coded as one stream, kept
     // where smaller. Fonts and images of 2-32 MiB from earlier sets at level 3 (170 pairs):
     // -1.4%, encode +21%; packages -0.8% (1.9x); executables -0.17% (+31%). A 6 MB CFF font
-    // adding 10,000 glyphs: 2,051,823 -> 1,866,108 bytes (LOG 2026-10-30).
+    // adding 10,000 glyphs: 2,051,823 -> 1,866,108 bytes (LOG 2026-10-30). Level 3 only
+    // (`binary_window_prefix`; tuning sets 2026-11-02: packages -0.4% and decoded 9x faster).
     // Research (`NDT_BINWIN=2`): at any segment count, the sizes printed.
     let every = tune::get("BINWIN", 1) == 2;
     if !one_stream
         && (count <= SEGMENTS_PER_THREAD || every)
-        && shared.text_window_prefix()
+        && shared.binary_window_prefix()
         && coded.len() * encode::PREFIX_NEW_SHARE >= new.len()
         && tune::get("BINWIN", 1) >= 1
     {
