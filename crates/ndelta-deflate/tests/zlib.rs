@@ -225,3 +225,44 @@ fn pieces_with_dictionaries() {
         assert_eq!(Recipe::from_bytes(&recipe.to_bytes()), Some(recipe));
     }
 }
+
+/// A stream deflated following a base stream of the same settings (`zlib::follow_tokens`):
+/// the encoder's exceptions, then the decoder's tokens and bytes as one deflate's, for edits
+/// that keep the length and that do not, in each tool.
+#[test]
+fn following_a_base_gives_deflates_bytes() {
+    use ndelta_deflate::inflate::inflate_packed;
+    use ndelta_deflate::zlib::{Following, deflate_following, follow_tokens};
+    let mut checked = 0;
+    // The second text is cut into pieces (of 1 MiB).
+    for (kind, len) in [(0, 400_000), (1, 2_600_000)] {
+        let base = generated(kind, len);
+        let mut new = base.clone();
+        // Replace, insert and delete here and there.
+        let mut r = xorshift(7 + kind);
+        for k in 0..12 + len / 100_000 {
+            let at = usize::try_from(r() % (new.len() as u64 - 100)).unwrap();
+            match k % 3 {
+                0 => new[at] ^= 0x20,
+                1 => drop(new.splice(at..at, *b"inserted text ")),
+                _ => drop(new.drain(at..at + 37)),
+            }
+        }
+        for tool in [Tool::Zlib, Tool::Gzip, Tool::GzipRsyncable, Tool::Chromium, Tool::ChromiumCrc] {
+            for level in [4u8, 6, 9] {
+                let mem_level = if matches!(tool, Tool::Gzip | Tool::GzipRsyncable) { 9 } else { 8 };
+                let s = Settings { level, mem_level, window_bits: 15, strategy: Strategy::Default, tool };
+                let base_stream = deflate(&base, s);
+                let want = deflate(&new, s);
+                let inflated = inflate_tokens(&want, 1 << 23).unwrap();
+                let following = Following::new(&base, inflate_packed(&base_stream, 1 << 23).unwrap()).unwrap();
+                let enc = follow_tokens(&new, s, &following, Some(&inflated), &[], |n, f| (0..n).map(f).collect()).unwrap_or_else(|| panic!("{s:?}: own parse"));
+                assert!(enc.deflated < new.len() * 3 / 4, "{s:?}: deflated {} of {}", enc.deflated, new.len());
+                let got = deflate_following(&new, s, &following, &enc.exceptions, |n, f| (0..n).map(f).collect()).unwrap();
+                assert!(got == want, "{s:?}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 30);
+}

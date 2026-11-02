@@ -13,8 +13,11 @@ use alloc::vec::Vec;
 use crate::inflate::{Stream, Token};
 use crate::trees::Blocks;
 
+#[path = "zlib_follow.rs"]
+mod follow;
 #[path = "zlib_par.rs"]
 mod par;
+pub use follow::{Followed, Following, deflate_following, follow_tokens};
 pub use par::{Piece, deflate_parallel};
 
 /// zlib's strategies.
@@ -214,7 +217,6 @@ where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     let blocks = &inflated.blocks;
-    let first = blocks.first()?;
     // Stored blocks only: level 0, or incompressible data at any level.
     let stored = Settings { level: 0, ..Settings::default() };
     if blocks.iter().all(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }))
@@ -222,35 +224,11 @@ where
     {
         return Some(stored);
     }
-    // zlib ends a block when it holds `lit_bufsize - 1` symbols (or at the end); GNU gzip
-    // also at multiples of 4096.
-    let symbols = first.tokens.len();
-    let any_stored = blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }));
-    let stored_first = matches!(first.coding, crate::inflate::Coding::Stored { .. });
-    // GNU gzip also ends blocks early, and with `--rsyncable` anywhere, then mostly padded
-    // with an empty stored block (without one it writes what gzip does).
-    let synced = blocks.iter().any(|b| !b.last && matches!(b.coding, crate::inflate::Coding::Stored { len: 0, .. }));
-    let fits = |s: &Settings| {
-        let full = (1usize << (s.mem_level + 6)) - 1;
-        let early = match s.tool {
-            Tool::Zlib | Tool::Chromium | Tool::ChromiumCrc => false,
-            Tool::Gzip => s.level > 2 && symbols.is_multiple_of(4096),
-            Tool::GzipRsyncable | Tool::GzipRsyncable8K => synced,
-        };
-        if first.last || stored_first { symbols <= full } else { symbols == full || early }
-    };
-    let far = inflated
-        .tokens
-        .iter()
-        .map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 })
-        .max()
-        .unwrap_or(0);
+    let (any_stored, plausible) = plausible(inflated)?;
     // Tries that agree for long cost a deflate each: a bound on the bytes read over all of
     // them keeps the search linear in the stream's size.
     let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
-    for s in candidates()
-        .filter(|s| s.level > 0 && fits(s) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)
-    {
+    for s in plausible {
         if budget == 0 {
             return None;
         }
@@ -276,6 +254,89 @@ where
         budget = budget.saturating_sub(d.read.max(1 << 12));
         if !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len() {
             return Some(s);
+        }
+    }
+    None
+}
+
+/// Whether `inflated` has stored blocks (whose tokens are not known), and the settings, in
+/// the order of [`candidates`], that may have written it: zlib ends a block when it holds
+/// `lit_bufsize - 1` symbols (or at the end), GNU gzip also at multiples of 4096 and at its
+/// sync points, and the window must reach the farthest copy.
+fn plausible(inflated: &Stream) -> Option<(bool, impl Iterator<Item = Settings> + '_)> {
+    let blocks = &inflated.blocks;
+    let first = blocks.first()?;
+    let symbols = first.tokens.len();
+    let any_stored = blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }));
+    let stored_first = matches!(first.coding, crate::inflate::Coding::Stored { .. });
+    // GNU gzip also ends blocks early, and with `--rsyncable` anywhere, then mostly padded
+    // with an empty stored block (without one it writes what gzip does).
+    let synced = blocks.iter().any(|b| !b.last && matches!(b.coding, crate::inflate::Coding::Stored { len: 0, .. }));
+    let fits = move |s: &Settings| {
+        let full = (1usize << (s.mem_level + 6)) - 1;
+        let early = match s.tool {
+            Tool::Zlib | Tool::Chromium | Tool::ChromiumCrc => false,
+            Tool::Gzip => s.level > 2 && symbols.is_multiple_of(4096),
+            Tool::GzipRsyncable | Tool::GzipRsyncable8K => synced,
+        };
+        if first.last || stored_first { symbols <= full } else { symbols == full || early }
+    };
+    let far = inflated
+        .tokens
+        .iter()
+        .map(|t| if let Token::Copy { dist, .. } = *t { usize::from(dist) } else { 0 })
+        .max()
+        .unwrap_or(0);
+    Some((any_stored, candidates().filter(move |s| s.level > 0 && fits(s) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)))
+}
+
+/// Plain bytes on which [`find_following`] checks the settings, of the stream and of the base.
+const FOLLOW_PROBE: usize = 1 << 16;
+
+/// [`find_inflated_with`] for a stream much like a base stream deflated with the same
+/// settings, checked by following `base` ([`follow_tokens`]) rather than by deflating it all:
+/// settings with lazy matching that agree with the stream up to `piece` plain bytes, and the
+/// exceptions with which [`deflate_following`] gives the stream (with how much it deflated).
+pub fn find_following<'a, M>(inflated: &'a Stream, stream: &[u8], base: &Following<'_>, piece: usize, map: M) -> Option<(Settings, Followed)>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    let (any_stored, plausible) = plausible(inflated)?;
+    let mut budget = inflated.plain.len().saturating_mul(SEARCH_WORK).max(SEARCH_MIN);
+    // The base's first tokens, to check that the settings wrote it too: a base stream other
+    // settings wrote leaves next to nothing to follow (npm: d3, ts-node, 98-100% deflated).
+    let base_first = base.first_tokens(2 * FOLLOW_PROBE);
+    for s in plausible.filter(|&s| par::lazy(s)) {
+        if budget == 0 {
+            return None;
+        }
+        // Settings are checked on the stream's start only: following checks the rest, token
+        // by token, and the stream it writes is compared at the end (a check of a whole first
+        // piece deflated all of a stream under 1 MiB before following it).
+        let mut d = Deflater::new(&inflated.plain, s, Some(stream));
+        if !any_stored {
+            d.tokens = Some(&inflated.tokens);
+        }
+        d.stop = piece.min(FOLLOW_PROBE);
+        d.slow_until();
+        budget = budget.saturating_sub(d.read.max(1 << 12));
+        if d.differs {
+            continue;
+        }
+        if let Some(first) = &base_first {
+            let mut b = Deflater::new(base.plain(), s, None);
+            b.tokens = Some(first);
+            b.stop = FOLLOW_PROBE.min(base.plain().len());
+            b.slow_until();
+            budget = budget.saturating_sub(b.read.max(1 << 12));
+            if b.differs {
+                continue;
+            }
+        }
+        let Some(followed) = follow_tokens(&inflated.plain, s, base, Some(inflated), &[], &map) else { continue };
+        budget = budget.saturating_sub(followed.deflated);
+        if par::write(&inflated.plain, s, &followed.tokens, &map) == stream {
+            return Some((s, followed));
         }
     }
     None
@@ -1106,6 +1167,22 @@ impl<'a> Deflater<'a> {
         #[allow(clippy::cast_possible_truncation)]
         let state = u32::from(self.match_available) << 31 | (self.match_length as u32) << 16 | back as u32;
         state
+    }
+
+    /// Lazy matching's parse moved on to input position `to` (from a step after a copy, to
+    /// one) as a match over the text there moves it: every string inserted, the window filled
+    /// as needed (it slides earlier or later than one deflate's would, which changes no token).
+    fn skip_to(&mut self, to: usize) {
+        while self.origin + self.strstart < to && self.ensure_lookahead(MIN_LOOKAHEAD) {
+            if self.lookahead >= MIN_MATCH {
+                self.insert_string(self.strstart);
+            }
+            self.strstart += 1;
+            self.lookahead -= 1;
+        }
+        self.match_length = MIN_MATCH - 1;
+        self.prev_length = MIN_MATCH - 1;
+        self.match_available = false;
     }
 
     /// The steps of [`Deflater::slow`] up to the first at or after `stop`; whether the input

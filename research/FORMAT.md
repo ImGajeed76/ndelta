@@ -780,7 +780,7 @@ images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while the
 whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
-Bit 3 (8) allows manifest kinds 3 and 4, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
+Bit 3 (8) allows manifest kinds 3, 4 and 10, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
 (below); they do not change the scan. Bit 6 (64) adds zstd frames to the scan and allows
 manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain text over
 all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
@@ -854,6 +854,47 @@ of v, of its low three bytes from level 6 on, to 15 bits; a slide moves the whol
 the window (zlib: only the bytes read), and pending positions after a dictionary are never
 inserted. Encoders write
 kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 elsewhere.
+
+**zlib's settings following a base stream (bit 3).** Kind 10 is a deflate stream (as kind 0)
+whose `extra` is a varint, the index of a deflate stream among the base's (as the scan finds
+them, from 0; not a PNG's), the 2 bytes of zlib settings (as kind 3's, lazy matching only:
+level 4–9, strategy default, filtered or fixed), a varint count of exceptions and that many
+varints, each the gap from the exception before (the first from 0): plain positions in
+increasing order, all bytes used. The decoder inflates the base stream again with its tokens
+(a stored block counts as a token none follows) and rebuilds the stream from its tokens and
+the stream's plain text P: the tokens zlib's deflate makes with these settings, found as
+`ndelta_deflate::zlib::deflate_following` finds them, then blocks as for kind 3 from the
+tokens alone (where each ends, and whether stored, as one deflate decides them). Finding the
+tokens: P is cut into pieces of `max(2^18, ⌈|P| / 64⌉)` bytes (one if shorter), each parsed on
+its own from a fresh start at its first byte k (zlib's lazy matching with the 32,768 bytes
+before as its window and every position of them in the hash chains, as one deflate of all of
+P holds them there; its own end is the first step at or after the next piece's start). A
+parse, at a step that starts right after a copy (or at its start), having made at least 128
+tokens since it started (or last found a base token), looks up the base token whose start q is keyed (as
+kind 7's table, with `b = clamp(log2 of the next power of two of ⌊base tokens / 2⌋, 10, 24)`,
+entering in order the tokens that start right after a copy, at index 128 or more, a later
+one replacing an earlier) by the 8 plain bytes before and the 8 from its position p; it
+joins if the 16 bytes around q are those around p, none of the 128 base tokens before is a
+stored block, and they equal its last 128 tokens. Joined, it takes base tokens from q's on
+while: the token is not a stored block and starts before the piece's end; P from p on is the
+base's text from q on as far as the token's last byte plus 262; a copy's source starts at or
+after a = p − (the number of bytes before p equal to those before q, up to 32,768), or else
+is the same bytes as the base's source at the same distance; and the token's position is not
+the next exception of this piece. It then keeps those up to the last copy taken (dropping the
+literals after it), goes on from there (deflating, with the window of P there; strings of the
+skipped text all in the hash chains), and tries no join before: one past the exception, if
+one stopped it; else the first byte that differs, if the text did; else where it stopped.
+Pieces are joined in order: the parse coming from the one before runs on step by step from
+its end (deflating) until a step that starts right after a copy, within 65,536 bytes of the
+next piece's start, is at a position where that piece's tokens end with a copy (or at its
+start): the piece's tokens from there on are taken, and its parse goes on; with no such step,
+the parse from before runs through the piece to its end. At the end of P a literal waiting is
+written. A piece's exceptions are those within its bytes; every exception must be met, or the
+delta is corrupt. Encoders find the exceptions from the stream's own tokens (a base token not
+the stream's at that position stops there), where the stream's settings are the base's, and
+write kind 10 where it gives the stream back at levels 2–4, at levels 5 and 6 only where it
+needs no exceptions; level 2 then charges the decoder's work as the plain bytes deflated plus
+an eighth of the stream's.
 
 **Corrections (bit 4).** Kind 5 is a deflate stream (as kind 0) whose `extra` are corrections
 of `ndelta_deflate::correct`, kind 6 a PNG stream (as kind 2) whose header bytes are followed

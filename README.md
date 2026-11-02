@@ -546,7 +546,11 @@ the base; changed entries of the new file are delta-coded as plain text, plus wh
 compress them again to exactly the original bytes: two bytes naming the setting for the
 streams zlib, the `gzip` tool (also `--rsyncable`) or Chromium's zlib (Node.js, so npm)
 writes (most of them; 111 of 122 release tarballs, 492 of 500 npm packages), corrections to a zlib-like prediction of their tokens for the others (after [preflate](https://github.com/microsoft/preflate-rs)), both from ndelta's own
-`ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Levels 2 to 6 do this. Level 2 keeps an expanded stream only
+`ndelta-deflate` crate. Entries the base holds verbatim stay as they are. Where the new
+stream and its counterpart in the base were written with the same settings, the decoder does
+not deflate all of it again: it takes the base stream's tokens wherever the text is the same,
+deflating only around the changes (on all threads, in pieces), with a few bytes from the
+encoder naming where the base's tokens would be wrong. Levels 2 to 6 do this. Level 2 keeps an expanded stream only
 where the delta's size times its decode time is smaller than without it, by a model of the
 decoder's time fitted on measured decodes (a fixed 0.9 ms, plus time per output byte and per
 byte compressed again), and leaves the streams inside executables compressed. Level 1 leaves

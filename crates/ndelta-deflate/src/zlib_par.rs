@@ -36,7 +36,7 @@ pub(super) struct Rec {
 }
 
 impl Rec {
-    fn new(start: usize, record: bool) -> Self {
+    pub(super) fn new(start: usize, record: bool) -> Self {
         let n = if record { RECORD } else { 0 };
         Self { tokens: Vec::new(), start, states: vec![NONE; n], made: vec![0; n] }
     }
@@ -61,12 +61,15 @@ impl Rec {
 }
 
 /// A piece of [`deflate_parallel`]'s work: a piece's deflate, stopped at the next piece's
-/// start, or a group of its blocks' codings or bytes.
+/// start, or a group of its blocks' codings or bytes; or a piece of [`follow_tokens`]'.
+///
+/// [`follow_tokens`]: super::follow_tokens
 #[allow(missing_debug_implementations)]
 pub struct Piece<'a>(Work<'a>);
 
 enum Work<'a> {
     Parse { d: alloc::boxed::Box<Deflater<'a>>, ended: bool },
+    Follow(alloc::boxed::Box<super::follow::Part<'a>>),
     Choices(Vec<Choice>),
     Coded(Vec<u8>),
 }
@@ -76,6 +79,17 @@ impl<'a> Piece<'a> {
         match self.0 {
             Work::Parse { d, ended } => (*d, ended),
             _ => unreachable!("a parse"),
+        }
+    }
+
+    pub(super) const fn follow(part: alloc::boxed::Box<super::follow::Part<'a>>) -> Self {
+        Self(Work::Follow(part))
+    }
+
+    pub(super) fn part(self) -> alloc::boxed::Box<super::follow::Part<'a>> {
+        match self.0 {
+            Work::Follow(p) => p,
+            _ => unreachable!("a followed piece"),
         }
     }
 
@@ -95,7 +109,7 @@ impl<'a> Piece<'a> {
 }
 
 /// Whether `settings` deflate with lazy matching (what [`deflate_parallel`] splits).
-fn lazy(settings: Settings) -> bool {
+pub(super) fn lazy(settings: Settings) -> bool {
     settings.level >= 4 && !matches!(settings.strategy, Strategy::HuffmanOnly | Strategy::Rle)
 }
 
@@ -199,7 +213,7 @@ where
 }
 
 /// The tokens a piece made so far, taken out of it.
-fn take(d: &mut Deflater<'_>) -> Vec<Token> {
+pub(super) fn take(d: &mut Deflater<'_>) -> Vec<Token> {
     d.rec.as_mut().map_or_else(Vec::new, |r| core::mem::take(&mut r.tokens))
 }
 
@@ -290,7 +304,7 @@ const GROUPS: usize = 64;
 /// The stream of `tokens` of `plain` in the blocks [`plan`] finds: their codings in groups by
 /// `map`, then each group's bits from its offset (a stored block's padding depends on it), the
 /// groups joined where they share a byte.
-fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], map: &M) -> Vec<u8>
+pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {

@@ -305,6 +305,11 @@ enum Kind {
     /// A zstd frame, rebuilt as the zstd tool writes it at the level and libzstd release its
     /// two bytes name ([`Scan::ZSTD`]).
     Zstd = 9,
+    /// A deflate stream zlib's deflate writes with the settings its two bytes name, rebuilt
+    /// following the tokens of a stream of the base (`ndelta_deflate::zlib::deflate_following`,
+    /// [`Scan::ZLIB`]): the index of that stream among the base's, the settings and the
+    /// exceptions (where the base's tokens are not taken).
+    ZlibFollowed = 10,
 }
 
 impl Kind {
@@ -1033,9 +1038,11 @@ pub(crate) fn encode(
     let mut raw_from = 0;
     let mut plain_ranges = Vec::new();
     let mut new_names = Vec::new();
+    let mut works = Vec::new();
     for (&k, these) in changed.iter().zip(analysed) {
-        let Some((kind, these)) = these else { continue };
-        scan.zlib |= matches!(kind, Kind::Zlib | Kind::ZlibPng);
+        let Some((kind, these, work)) = these else { continue };
+        works.push(work);
+        scan.zlib |= matches!(kind, Kind::Zlib | Kind::ZlibPng | Kind::ZlibFollowed);
         scan.correct |= kind.corrected();
         scan.follow |= matches!(kind, Kind::Followed | Kind::FollowedPng);
         let s = &mut found[k];
@@ -1091,11 +1098,7 @@ pub(crate) fn encode(
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
-    let rebuilt: usize = plain_ranges
-        .iter()
-        .zip(&manifest)
-        .map(|(r, m)| rebuild_work(r.len(), m.1.png()))
-        .sum();
+    let rebuilt: usize = works.iter().sum();
     let work = rebuilt + base_plain.len();
     if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
         return Err(scan.png);
@@ -1128,16 +1131,17 @@ fn beyond_budget((base, new): (&[u8], &[u8]), work: usize, budget: usize, new_le
 /// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth
 /// expanding: large corrections can cost more than they save, and then the stream stays
 /// compressed (looked at early, from an estimate, and again).
-fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, usize), threads: usize) -> Option<(Kind, Vec<u8>)> {
+fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, usize), threads: usize) -> Option<(Kind, Vec<u8>, usize)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
     // Level 2 charges the decoder's rebuild (`crate::rebuild_charge`) on a delta about the
     // plain one's size (`budget`): a stream charged its compressed size or more cannot pay
     // even if its delta came to nothing, and is not looked at (a 382 KB PNG of 5.6 MB pixels
-    // took the corrections predictor 8.4 s, and then lost).
-    if options.tuned().level == 2
-        && budget != usize::MAX
-        && crate::rebuild_charge(budget, rebuild_work(s.plain.len(), s.kind.png()), new.len()) >= raw.len()
-    {
+    // took the corrections predictor 8.4 s, and then lost). A deflate stream with a base
+    // stream to follow may cost as little as following it all ([`following_work`]).
+    let charged = |work: usize| options.tuned().level == 2 && budget != usize::MAX && crate::rebuild_charge(budget, work, new.len()) >= raw.len();
+    let followable = other.is_some_and(|k| !s.kind.png() && !s.kind.other_method() && !base_streams[k].kind.png() && !base_streams[k].kind.other_method());
+    let in_full = charged(rebuild_work(s.plain.len(), s.kind.png()));
+    if in_full && (!followable || charged(following_work(0, s.plain.len()))) {
         return None;
     }
     let sizes = core::cell::OnceCell::new();
@@ -1150,8 +1154,25 @@ fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (op
             })
     };
     let slow = options.zstd_high;
-    let (kind, data) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow), &pays)?;
-    (!kind.corrected() || pays(data.len())).then_some((kind, data))
+    let follow = match options.tuned().level {
+        // Where a full rebuild cannot pay, only following is tried.
+        _ if in_full => Follow::Only,
+        2..=4 => Follow::Any,
+        _ => Follow::Exact,
+    };
+    let (kind, data, work) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged), &pays)?;
+    (!charged(work) && (!kind.corrected() || pays(data.len()))).then_some((kind, data, work))
+}
+
+/// Where a stream zlib wrote is rebuilt following its base stream's tokens: levels 2 to 4,
+/// whose decoding comes first, take it whatever the exceptions cost; levels 5 and 6, whose
+/// size does, where it needs none; and a stream whose full rebuild level 2 would not pay for
+/// is expanded only so.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    Any,
+    Exact,
+    Only,
 }
 
 /// Streams whose corrections are at least `1 / DOUBTFUL_SHARE` of their compressed bytes are
@@ -1220,26 +1241,58 @@ fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &St
 /// stream `other`: its index, the base and the stream) and its data.
 /// `pays` says whether corrections of a size would pay (asked early, from an estimate); `slow`
 /// whether rebuilds as slow as the zstd tool's high levels are allowed.
-fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, (threads, slow): (usize, bool), pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>)> {
+fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, (threads, slow, follow, charged): (usize, bool, Follow, &dyn Fn(usize) -> bool), pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>, usize)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
     let other = other.filter(|o| !o.2.kind.other_method() && o.2.kind.png() == s.kind.png());
     let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
+    let work = rebuild_work(s.plain.len(), s.kind.png());
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
-            Some((Kind::Xz, params))
+            Some((Kind::Xz, params, work))
         }
-        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads, slow)?.to_vec())),
-        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays),
-        Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed => {
-            let (zlib, data, followed) = deflate_rebuild(compressed, &s.plain, source, threads, pays)?;
-            if zlib {
-                return Some((Kind::Zlib, data));
+        Kind::Zstd => Some((Kind::Zstd, zstd_params(compressed, &s.plain, threads, slow)?.to_vec(), work)),
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays).map(|(k, d)| (k, d, work)),
+        Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed | Kind::ZlibFollowed => {
+            match deflate_rebuild(compressed, &s.plain, source, threads, pays, Some((follow, charged)))? {
+                Rebuilt::Zlib(data) => Some((Kind::Zlib, data, work)),
+                Rebuilt::Following { base, data, deflated } => {
+                    let mut out = Vec::with_capacity(data.len() + 4);
+                    write_varint(&mut out, base as u64);
+                    out.extend_from_slice(&data);
+                    Some((Kind::ZlibFollowed, out, following_work(deflated, s.plain.len())))
+                }
+                Rebuilt::Corrected(data, followed) => {
+                    let (kind, data) = with_base(Kind::Corrected, Kind::Followed, followed, data);
+                    Some((kind, data, work))
+                }
             }
-            Some(with_base(Kind::Corrected, Kind::Followed, followed, data))
         }
     }
+}
+
+/// The decoder's work rebuilding a stream of `plain` bytes following its base stream, of which
+/// it deflates `deflated` bytes, in document bytes ([`rebuild_work`]): taking the base's tokens
+/// and writing the blocks cost about an eighth of deflating (typescript 5.4.2 -> 5.4.3, 32 MB:
+/// 0.12 s in all with 2.7% deflated, 0.95 s deflating all, one thread each).
+const fn following_work(deflated: usize, plain: usize) -> usize {
+    deflated + plain / 8
+}
+
+/// The least plain bytes per thread of `Following::followable`.
+const FOLLOWABLE_PART: usize = 4 << 20;
+
+/// Plain bytes not deflated that pay for a byte of exceptions ([`deflate_rebuild`]).
+const FOLLOW_SAVE: usize = 4096;
+
+/// How a deflate stream is rebuilt ([`deflate_rebuild`]): by zlib's settings (two bytes), by
+/// them following base stream `base` (the settings and exceptions; `deflated` plain bytes
+/// deflated), or by corrections (guessing from a base stream).
+enum Rebuilt {
+    Zlib(Vec<u8>),
+    Following { base: usize, data: Vec<u8>, deflated: usize },
+    Corrected(Vec<u8>, Option<usize>),
 }
 
 /// A base stream to guess from: its index among the base's streams, the base, where the
@@ -1260,26 +1313,67 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
     }
 }
 
-/// What rebuilds the raw deflate stream `deflate` from `plain`: a zlib recipe (`true`) if
-/// zlib's deflate writes it, else corrections, which may guess from the base stream `source`
-/// (then its index).
-fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool) -> Option<(bool, Vec<u8>, Option<usize>)> {
+/// What rebuilds the raw deflate stream `deflate` from `plain`: zlib's settings following the
+/// base stream `source` where `follow` allows that, else zlib's settings alone, else
+/// corrections, which may guess from that base stream (then its index).
+fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, follow: Option<(Follow, &dyn Fn(usize) -> bool)>) -> Option<Rebuilt> {
     if plain.len() > MAX_STREAM_PLAIN {
-        return direct_recipe(deflate, plain, threads).map(|recipe| (true, recipe.to_bytes(), None));
+        return direct_recipe(deflate, plain, threads).map(|recipe| Rebuilt::Zlib(recipe.to_bytes()));
+    }
+    let only = follow.is_some_and(|(f, _)| f == Follow::Only);
+    let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
+    // Following is tried only where the text the base's tokens could cover pays for it (by
+    // `Following::followable`, from the plain texts: where only following can pay, most
+    // streams stop before their tokens are inflated; `charged`: level 2's charge on the
+    // decoder's work).
+    let following = match (follow, tokens.as_ref()) {
+        (Some((_, charged)), Some((base_plain, base_tokens))) => ndelta_deflate::zlib::Following::new(base_plain, base_tokens.clone()).filter(|f| {
+            let part = plain.len().div_ceil(threads).max(FOLLOWABLE_PART);
+            let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
+            let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
+            least < plain.len() && !charged(least)
+        }),
+        _ => None,
+    };
+    if only && following.is_none() {
+        return None;
     }
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
     }
     let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
-    if let Some(recipe) = ndelta_deflate::zlib::find_recipe_with(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
-        return Some((true, recipe.to_bytes(), None));
+    if let (Some((follow, _)), Some((k, ..)), Some(following)) = (follow, source, following.as_ref())
+        && let Some((settings, followed)) = ndelta_deflate::zlib::find_following(&inflated, deflate, following, piece, |n, f| crate::parallel(n, threads, f))
+    {
+        let mut data = settings.to_bytes().to_vec();
+        write_varint(&mut data, followed.exceptions.len() as u64);
+        let mut last = 0u32;
+        for &e in &followed.exceptions {
+            write_varint(&mut data, u64::from(e - last));
+            last = e;
+        }
+        // Following must save deflating, and its exceptions be worth what they save: a byte
+        // of them for each `FOLLOW_SAVE` bytes not deflated (at level 9 about 120 us, more than
+        // a byte takes to send but on the slowest links). Streams the base's settings did not
+        // write follow little and need many (npm: d3, chart.js 98% deflated).
+        let saved = plain.len().saturating_sub(following_work(followed.deflated, plain.len()));
+        let extra = data.len() - 3;
+        let pays = saved > 0 && extra.saturating_mul(FOLLOW_SAVE) <= saved;
+        if pays && (follow != Follow::Exact || followed.exceptions.is_empty()) {
+            return Some(Rebuilt::Following { base: k, data, deflated: followed.deflated });
+        }
     }
-    let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
+    if only {
+        return None;
+    }
+    if let Some(recipe) = ndelta_deflate::zlib::find_recipe_with(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
+        return Some(Rebuilt::Zlib(recipe.to_bytes()));
+    }
     let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
     let data = correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
     let followed = source.filter(|_| correct::reuses(&data)).map(|s| s.0);
-    Some((false, data, followed))
+    Some(Rebuilt::Corrected(data, followed))
 }
 
 /// The zlib settings that write `deflate` from `plain`, tried directly: for streams larger than
@@ -1322,11 +1416,15 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, threads:
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
-    let (is_zlib, data, followed) = deflate_rebuild(deflate, plain, source, threads, pays)?;
+    let (data, followed) = match deflate_rebuild(deflate, plain, source, threads, pays, None)? {
+        Rebuilt::Zlib(data) => {
+            out.extend_from_slice(&data);
+            return Some((Kind::ZlibPng, out));
+        }
+        Rebuilt::Corrected(data, followed) => (data, followed),
+        Rebuilt::Following { .. } => return None,
+    };
     out.extend_from_slice(&data);
-    if is_zlib {
-        return Some((Kind::ZlibPng, out));
-    }
     Some(with_base(Kind::CorrectedPng, Kind::FollowedPng, followed, out))
 }
 
@@ -1369,8 +1467,9 @@ fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<us
 /// `new_len` bytes), with the base and where its streams are for those that guess from one
 /// (`places` has a [`Place`] for each).
 fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
-    // The base's stream the corrections guess from: its packed tokens inflated again.
-    let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng) {
+    // The base's stream the corrections guess from, or zlib's deflate follows: its packed
+    // tokens inflated again.
+    let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) {
         let mut pos = 0;
         let k = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
         let &(place, own) = places.get(k)?;
@@ -1381,6 +1480,9 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
     } else {
         (None, these)
     };
+    if kind == Kind::ZlibFollowed {
+        return zlib_following(plain, these, source?);
+    }
     let follow = match source {
         Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens)?),
         None => None,
@@ -1392,6 +1494,31 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
         Kind::Followed => corrections_rebuild(plain, these, follow.as_ref()),
         _ => None,
     }
+}
+
+/// The stream zlib's deflate writes for `plain` with the settings in `these`, following the
+/// base stream `source` (its plain text and packed tokens) but at the exceptions in `these`.
+fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>)) -> Option<Vec<u8>> {
+    let settings = ndelta_deflate::zlib::Settings::from_bytes(*these.first_chunk::<2>()?)?;
+    let mut pos = 2;
+    let count = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
+    // Each exception takes a byte at least.
+    if count > these.len() {
+        return None;
+    }
+    let mut exceptions = Vec::with_capacity(count);
+    let mut at = 0u32;
+    for _ in 0..count {
+        let gap = u32::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
+        at = at.checked_add(gap)?;
+        exceptions.push(at);
+    }
+    if pos != these.len() {
+        return None;
+    }
+    let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
+    let threads = crate::decode_cores();
+    ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, |n, f| crate::parallel(n, threads, f))
 }
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
@@ -1553,6 +1680,7 @@ pub(crate) fn decode(
                 7 if scan.follow => Kind::Followed,
                 8 if scan.follow => Kind::FollowedPng,
                 9 if scan.zstd => Kind::Zstd,
+                10 if scan.zlib => Kind::ZlibFollowed,
                 _ => return Err(Error::Corrupt),
             }
         } else {
@@ -1674,6 +1802,48 @@ mod tests {
         out.extend_from_slice(name);
         out.extend_from_slice(&data);
         out
+    }
+
+    /// A gzip member of `plain` deflated as zlib does with `settings`.
+    fn gzip_with(plain: &[u8], settings: ndelta_deflate::zlib::Settings) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        out.extend_from_slice(&ndelta_deflate::zlib::deflate(plain, settings));
+        out.extend_from_slice(&[0; 8]);
+        out
+    }
+
+    /// The kind of the first stream in a container delta's manifest.
+    fn first_kind(delta: &[u8]) -> u8 {
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        let mut pos = 1;
+        for _ in 0..4 {
+            super::read_varint_at(delta, &mut pos).unwrap();
+        }
+        delta[pos]
+    }
+
+    // A stream zlib wrote, much like the base's: rebuilt following the base stream's tokens at
+    // levels 2 to 4 (kind 10), by its settings alone at level 5 unless it needs no exceptions.
+    #[test]
+    fn zlib_streams_follow_the_base() {
+        use ndelta_deflate::zlib::{Settings, Tool};
+        let old = text(3, 3_000_000);
+        let mut new = old.clone();
+        for k in 0..40 {
+            let at = 1000 + k * 70_000;
+            new.splice(at..at, b"inserted words here".iter().copied());
+            new[at + 30_000] = b'#';
+        }
+        for tool in [Tool::Zlib, Tool::Chromium] {
+            let settings = Settings { level: 9, tool, ..Settings::default() };
+            let (base, target) = (gzip_with(&old, settings), gzip_with(&new, settings));
+            for level in [2u8, 3, 5] {
+                let delta = crate::encode_with(&base, &target, crate::Options::level(level));
+                let kind = first_kind(&delta);
+                assert!(if level < 5 { kind == 10 } else { matches!(kind, 3 | 10) }, "{tool:?} level {level}: kind {kind}");
+                assert_eq!(crate::decode(&base, &delta).unwrap(), target, "{tool:?} level {level}");
+            }
+        }
     }
 
     // Streams made by miniz_oxide: rebuilt from corrections.
