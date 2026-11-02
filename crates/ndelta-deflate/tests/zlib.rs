@@ -114,6 +114,36 @@ fn same_bytes_as_gnu_gzip() {
     assert_eq!(checked, 54);
 }
 
+/// Chromium's zlib as Node.js bundles it (`deps/zlib` of v20.12.0 and v16.20.2, built with
+/// SSE 4.2; raw deflate at memory level 8): `chromium-node20.txt` and `chromium-node16.txt`, as
+/// `zlib-1.3.1.txt`; also in pieces of two sizes, as large streams are rebuilt.
+#[test]
+fn same_bytes_as_chromium_zlib() {
+    let mut checked = 0;
+    for (tool, vectors) in [(Tool::Chromium, include_str!("chromium-node20.txt")), (Tool::ChromiumCrc, include_str!("chromium-node16.txt"))] {
+        let mut input = Vec::new();
+        for line in vectors.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f[0] == "input" {
+                input = generated(f[1].parse().unwrap(), f[2].parse().unwrap());
+                assert_eq!(format!("{:016x}", fnv(&input)), f[3], "generator");
+                continue;
+            }
+            let n = |i: usize| f[i].parse::<u8>().unwrap();
+            let s = Settings { level: n(0), mem_level: n(1), window_bits: n(2), strategy: Strategy::ALL[usize::from(n(3))], tool };
+            let out = deflate(&input, s);
+            assert_eq!((out.len().to_string(), format!("{:016x}", fnv(&out))), (f[4].to_owned(), f[5].to_owned()), "{s:?}");
+            assert_eq!(deflate(&input, find(&input, &out).unwrap()), out);
+            for piece in [1 << 16, 20_000] {
+                let pieces = deflate_parallel(&input, s, piece, |n, f| (0..n).map(f).collect());
+                assert!(pieces == out, "{s:?} in pieces of {piece}");
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 520);
+}
+
 /// The `--rsyncable` of earlier gzip builds (sync points over 8192 bytes; no such gzip here to
 /// write vectors): in pieces as in one go, found again, and with sync points of its own.
 #[test]

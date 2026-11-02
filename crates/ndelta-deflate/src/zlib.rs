@@ -52,6 +52,15 @@ pub enum Tool {
     GzipRsyncable,
     /// The `--rsyncable` of earlier gzip builds: sync points over 8192 bytes.
     GzipRsyncable8K,
+    /// Chromium's zlib (also Node.js's, which writes npm's packages; 18.20 and 20-24 checked):
+    /// zlib with a hash of four bytes, `(bytes * 66521 + 66521) >> 16` (little-endian), of at
+    /// least 15 bits; at memory level 8.
+    Chromium,
+    /// Chromium's zlib before 2022 (Node.js 14.21, 16.20 and 18.12 checked) on CPUs with CRC
+    /// instructions (SSE 4.2, ARMv8): a 15-bit hash, the CRC-32C of four bytes (three from
+    /// level 6 on), and the whole upper half of the window moved down at a slide; at memory
+    /// level 8.
+    ChromiumCrc,
 }
 
 /// The settings of `deflateInit2`.
@@ -79,7 +88,8 @@ impl Default for Settings {
 
 impl Settings {
     /// The settings packed in two bytes (level and strategy, memory level and window bits;
-    /// GNU gzip's as memory level 10, with `--rsyncable` 11, the earlier `--rsyncable` 12).
+    /// GNU gzip's as memory level 10, with `--rsyncable` 11, the earlier `--rsyncable` 12,
+    /// Chromium's 13, its earlier one 14).
     #[must_use]
     pub fn to_bytes(self) -> [u8; 2] {
         let strategy = Strategy::ALL.iter().position(|&s| s == self.strategy).unwrap_or(0);
@@ -88,6 +98,8 @@ impl Settings {
             Tool::Gzip => 9,
             Tool::GzipRsyncable => 10,
             Tool::GzipRsyncable8K => 11,
+            Tool::Chromium => 12,
+            Tool::ChromiumCrc => 13,
         };
         #[allow(clippy::cast_possible_truncation)]
         [self.level | (strategy as u8) << 4, mem | (self.window_bits - 9) << 4]
@@ -100,6 +112,8 @@ impl Settings {
             9 => (Tool::Gzip, 9),
             10 => (Tool::GzipRsyncable, 9),
             11 => (Tool::GzipRsyncable8K, 9),
+            12 => (Tool::Chromium, 8),
+            13 => (Tool::ChromiumCrc, 8),
             m => (Tool::Zlib, m + 1),
         };
         let s = Self {
@@ -116,8 +130,11 @@ impl Settings {
         self.level <= 9
             && (1..=9).contains(&self.mem_level)
             && (9..=15).contains(&self.window_bits)
-            && (self.tool == Tool::Zlib
-                || (self.level > 0 && self.mem_level == 9 && self.window_bits == 15 && self.strategy == Strategy::Default))
+            && match self.tool {
+                Tool::Zlib => true,
+                Tool::Chromium | Tool::ChromiumCrc => self.mem_level == 8,
+                _ => self.level > 0 && self.mem_level == 9 && self.window_bits == 15 && self.strategy == Strategy::Default,
+            }
     }
 }
 
@@ -216,7 +233,7 @@ where
     let fits = |s: &Settings| {
         let full = (1usize << (s.mem_level + 6)) - 1;
         let early = match s.tool {
-            Tool::Zlib => false,
+            Tool::Zlib | Tool::Chromium | Tool::ChromiumCrc => false,
             Tool::Gzip => s.level > 2 && symbols.is_multiple_of(4096),
             Tool::GzipRsyncable | Tool::GzipRsyncable8K => synced,
         };
@@ -375,7 +392,7 @@ fn piece<'a>(plain: &'a [u8], at: usize, chunks: Chunks, s: Settings, target: Op
     let mut d = Deflater::new(&plain[at..end], s, target);
     d.sync = end < plain.len();
     if chunks.dictionary && at > 0 {
-        d.set_dictionary(&plain[at.saturating_sub(32 << 10)..at]);
+        d.set_dictionary(&plain[at.saturating_sub(32 << 10)..at], false);
     }
     d
 }
@@ -468,7 +485,7 @@ where
 const LEVELS: [u8; 10] = [6, 9, 1, 5, 4, 3, 2, 7, 8, 0];
 
 /// Every setting, the common ones first: zlib's at its default memory level, GNU gzip's (also
-/// `--rsyncable`), then zlib's at the other memory levels.
+/// `--rsyncable`), Chromium's, then zlib's at the other memory levels.
 pub fn candidates() -> impl Iterator<Item = Settings> {
     let gzip = [Tool::Gzip, Tool::GzipRsyncable, Tool::GzipRsyncable8K].into_iter().flat_map(|tool| {
         LEVELS
@@ -476,12 +493,16 @@ pub fn candidates() -> impl Iterator<Item = Settings> {
             .filter(|&level| level > 0)
             .map(move |level| Settings { level, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool })
     });
-    zlib_candidates(&[8]).chain(gzip).chain(zlib_candidates(&[9, 7, 6, 5, 4, 3, 2, 1]))
+    zlib_candidates(&[8], Tool::Zlib)
+        .chain(gzip)
+        .chain(zlib_candidates(&[8], Tool::Chromium))
+        .chain(zlib_candidates(&[8], Tool::ChromiumCrc))
+        .chain(zlib_candidates(&[9, 7, 6, 5, 4, 3, 2, 1], Tool::Zlib))
 }
 
-/// zlib's settings at the memory levels `mems`.
-fn zlib_candidates(mems: &'static [u8]) -> impl Iterator<Item = Settings> {
-    mems.iter().copied().flat_map(|mem_level| {
+/// The settings of `tool` (zlib's or Chromium's) at the memory levels `mems`.
+fn zlib_candidates(mems: &'static [u8], tool: Tool) -> impl Iterator<Item = Settings> {
+    mems.iter().copied().flat_map(move |mem_level| {
         (9..=15u8).rev().flat_map(move |window_bits| {
             Strategy::ALL.into_iter().flat_map(move |strategy| {
                 LEVELS
@@ -494,7 +515,7 @@ fn zlib_candidates(mems: &'static [u8]) -> impl Iterator<Item = Settings> {
                         _ => true,
                     })
                     .filter(move |&level| level > 0 || strategy == Strategy::Default)
-                    .map(move |level| Settings { level, mem_level, window_bits, strategy, tool: Tool::Zlib })
+                    .map(move |level| Settings { level, mem_level, window_bits, strategy, tool })
             })
         })
     })
@@ -515,6 +536,34 @@ pub(crate) fn common(left: &[u8], right: &[u8]) -> usize {
     n + left[n..].iter().zip(&right[n..]).take_while(|(x, y)| x == y).count()
 }
 
+/// The CRC-32C of a 32-bit word (little-endian), from 0 and not inverted: `_mm_crc32_u32(0, v)`.
+#[inline(always)]
+fn crc32c(v: u32) -> u32 {
+    let mut c = v;
+    for _ in 0..4 {
+        c = CRC32C[(c & 0xff) as usize] ^ (c >> 8);
+    }
+    c
+}
+
+/// The byte table of the CRC-32C (Castagnoli, reflected 0x82F63B78).
+const CRC32C: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 1 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
 /// GNU gzip's `--rsyncable` sync points: a position whose `win` bytes (4096; 8192 in earlier
 /// builds) up to and including it sum to a multiple of `win` (from position `win` on, the
 /// first one after the last sync). The block ends after the symbol that holds it, padded to a
@@ -531,7 +580,7 @@ impl Rsync {
     /// The sync points of `tool`, if it has any.
     pub(crate) fn of(tool: Tool) -> Option<Self> {
         let win = match tool {
-            Tool::Zlib | Tool::Gzip => return None,
+            Tool::Zlib | Tool::Gzip | Tool::Chromium | Tool::ChromiumCrc => return None,
             Tool::GzipRsyncable => 4096,
             Tool::GzipRsyncable8K => 8192,
         };
@@ -605,12 +654,20 @@ struct Deflater<'a> {
     gzip_ends: bool,
     /// The sync points of `--rsyncable`.
     rsync: Option<Rsync>,
+    /// Chromium's hash of four bytes ([`Tool::Chromium`]) rather than zlib's rolling one.
+    chromium: bool,
+    /// Its earlier CRC-32C hash ([`Tool::ChromiumCrc`]), with the mask of the bytes hashed.
+    crc: Option<u32>,
 }
 
 impl<'a> Deflater<'a> {
     fn new(input: &'a [u8], s: Settings, target: Option<&'a [u8]>) -> Self {
         let w_size = 1usize << s.window_bits;
-        let hash_bits = if s.tool == Tool::Zlib { u32::from(s.mem_level) + 7 } else { 15 };
+        let hash_bits = match s.tool {
+            Tool::Zlib => u32::from(s.mem_level) + 7,
+            Tool::Chromium => (u32::from(s.mem_level) + 7).max(15),
+            _ => 15,
+        };
         let (good, lazy, nice, chain) = CONFIG[usize::from(s.level)];
         let lit_bufsize = 1usize << (s.mem_level + 6);
         Self {
@@ -618,7 +675,9 @@ impl<'a> Deflater<'a> {
             read: 0,
             w_size,
             w_mask: w_size - 1,
-            window: vec![0; 2 * w_size],
+            // Chromium's hash reads a byte past the last position inserted, zero there (zlib's
+            // window has padding).
+            window: vec![0; 2 * w_size + 1],
             prev: vec![0; w_size],
             head: vec![0; 1 << hash_bits],
             ins_h: 0,
@@ -649,26 +708,40 @@ impl<'a> Deflater<'a> {
             origin: 0,
             stop: usize::MAX,
             rec: None,
-            gzip_ends: s.tool != Tool::Zlib && s.level > 2,
+            gzip_ends: matches!(s.tool, Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K) && s.level > 2,
             rsync: Rsync::of(s.tool),
+            chromium: matches!(s.tool, Tool::Chromium | Tool::ChromiumCrc),
+            crc: (s.tool == Tool::ChromiumCrc).then_some(if s.level >= 6 { 0xff_ffff } else { u32::MAX }),
         }
     }
 
     /// zlib's `deflateSetDictionary` (raw deflate) before any input: the window and the hash
-    /// chains hold `dict` (its last window's worth).
-    fn set_dictionary(&mut self, dict: &'a [u8]) {
+    /// chains hold `dict` (its last window's worth). With `ahead`, as a piece of one deflate
+    /// of the dictionary and the input together ([`par`]), whose window holds past the bytes
+    /// read what it held a window earlier (read at the end of the input), and whose four-byte
+    /// hashes (Chromium's) of the dictionary's last positions read the input's first bytes.
+    fn set_dictionary(&mut self, dict: &'a [u8], ahead: bool) {
         let input = core::mem::replace(&mut self.input, &dict[dict.len().saturating_sub(self.w_size)..]);
         self.read = 0;
         self.fill_window();
+        let n = self.lookahead;
+        if ahead && n == self.w_size {
+            self.window.copy_within(0..n, n);
+        }
+        if ahead && self.chromium {
+            let next = &input[..input.len().min(MIN_MATCH)];
+            self.window[n..n + next.len()].copy_from_slice(next);
+            // One deflate inserts the positions with at least three bytes left.
+            for at in 0..(n + input.len()).saturating_sub(MIN_MATCH - 1).min(n) {
+                self.insert_string(at);
+            }
+            self.strstart = n;
+            self.lookahead = 0;
+        }
         while self.lookahead >= MIN_MATCH {
             let mut at = self.strstart;
             for _ in 0..self.lookahead - (MIN_MATCH - 1) {
-                self.update_hash(self.window[at + MIN_MATCH - 1]);
-                self.prev[at & self.w_mask] = self.head[self.ins_h];
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    self.head[self.ins_h] = at as u16;
-                }
+                self.insert_string(at);
                 at += 1;
             }
             self.strstart = at;
@@ -779,7 +852,16 @@ impl<'a> Deflater<'a> {
     /// Inserts the string at `at` into its hash chain; the chain's previous head.
     #[inline(always)]
     fn insert_string(&mut self, at: usize) -> usize {
-        self.update_hash(self.window[at + MIN_MATCH - 1]);
+        if self.chromium {
+            let four = u32::from_le_bytes([self.window[at], self.window[at + 1], self.window[at + 2], self.window[at + 3]]);
+            let h = match self.crc {
+                Some(mask) => crc32c(four & mask),
+                None => four.wrapping_mul(66521).wrapping_add(66521) >> 16,
+            };
+            self.ins_h = h as usize & self.hash_mask;
+        } else {
+            self.update_hash(self.window[at + MIN_MATCH - 1]);
+        }
         let head = self.head[self.ins_h];
         self.prev[at & self.w_mask] = head;
         #[allow(clippy::cast_possible_truncation)]
@@ -806,9 +888,11 @@ impl<'a> Deflater<'a> {
     fn fill_window(&mut self) {
         let w = self.w_size;
         loop {
-            let mut more = self.window.len() - self.lookahead - self.strstart;
+            let mut more = 2 * w - self.lookahead - self.strstart;
             if self.strstart >= w + self.max_dist() {
-                self.window.copy_within(w..w + (w - more), 0);
+                // zlib moves the bytes read; Chromium's earlier fill moved the whole half.
+                let moved = if self.crc.is_some() { w } else { w - more };
+                self.window.copy_within(w..w + moved, 0);
                 self.origin += w;
                 self.match_start = self.match_start.wrapping_sub(w);
                 self.strstart -= w;
@@ -828,7 +912,22 @@ impl<'a> Deflater<'a> {
             self.window[at..at + n].copy_from_slice(&self.input[self.read..self.read + n]);
             self.read += n;
             self.lookahead += n;
-            if self.lookahead + self.insert >= MIN_MATCH {
+            if self.crc.is_some() {
+                // Its earlier fill inserted none of the strings left from a dictionary.
+            } else if self.chromium {
+                // Chromium's hash reads four bytes.
+                if self.lookahead + self.insert > MIN_MATCH {
+                    let mut s = self.strstart - self.insert;
+                    while self.insert > 0 {
+                        self.insert_string(s);
+                        s += 1;
+                        self.insert -= 1;
+                        if self.lookahead + self.insert <= MIN_MATCH {
+                            break;
+                        }
+                    }
+                }
+            } else if self.lookahead + self.insert >= MIN_MATCH {
                 let mut s = self.strstart - self.insert;
                 self.ins_h = usize::from(self.window[s]);
                 self.update_hash(self.window[s + 1]);

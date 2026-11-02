@@ -23,8 +23,8 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// Raw deflate data of `plain`: levels 0-9 by miniz_oxide, from 10 on by zlib's settings
-/// (`ndelta_deflate::zlib`, level and memory level from the value), from 64 on by GNU gzip's
-/// (also `--rsyncable`, both kinds).
+/// (`ndelta_deflate::zlib`, level and memory level from the value; Chromium's, both hashes,
+/// in place of memory level 8), from 64 on by GNU gzip's (also `--rsyncable`, both kinds).
 fn deflate(plain: &[u8], level: u8) -> Vec<u8> {
     use ndelta_deflate::zlib::{Settings, Strategy, Tool};
     if level < 10 {
@@ -32,12 +32,17 @@ fn deflate(plain: &[u8], level: u8) -> Vec<u8> {
     }
     let tool = [Tool::Zlib, Tool::Gzip, Tool::GzipRsyncable, Tool::GzipRsyncable8K][usize::from(level / 64)];
     let settings = if tool == Tool::Zlib {
+        let mem_level = 1 + (level / 9) % 9;
         Settings {
             level: 1 + level % 9,
-            mem_level: 1 + (level / 9) % 9,
+            mem_level,
             window_bits: 9 + level % 7,
             strategy: Strategy::ALL[usize::from(level) % 5],
-            tool,
+            tool: match (mem_level, level % 3) {
+                (8, 1) => Tool::Chromium,
+                (8, 2) => Tool::ChromiumCrc,
+                _ => tool,
+            },
         }
     } else {
         Settings { level: 1 + level % 9, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool }

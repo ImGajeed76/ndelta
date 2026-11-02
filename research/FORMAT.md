@@ -819,7 +819,8 @@ used. Byte 0: `level | strategy << 4` (level 0–9; strategy 0
 default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) | (windowBits −
 9) << 4` (memLevel 1–9, windowBits 9–15), or with low nibble 9 GNU gzip's deflate, 10 GNU
 gzip's with `--rsyncable` and 11 that of earlier gzip builds (below; level 1–9, strategy 0,
-windowBits 15 only); other values are invalid. The decoder deflates the
+windowBits 15 only), 12 Chromium's zlib and 13 its earlier variant (below; memLevel 8, any
+level, strategy and windowBits); other values are invalid. The decoder deflates the
 plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
 strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
 data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
@@ -840,7 +841,18 @@ a sync point is a position p ≥ 4,096 where the sum of the 4,096 plain bytes p 
 multiple of 4,096 (with 8,192 for each 4,096 in the earlier builds' variant), counted only from the first byte after the symbol that ended the last
 synced block: the block ends after the symbol that holds the first such p (with lazy matching,
 not after a literal at the last position, which only the end writes), followed by an empty
-stored block unless the stream is then at a byte boundary. Encoders write
+stored block unless the stream is then at a byte boundary. Chromium's zlib (as Node.js
+bundles it, which writes npm's packages: 18.20 and 20 to 24 checked) is zlib's at memLevel 8 except for
+the hash chains: a position's hash is `((v · 66521 + 66521) mod 2³²) >> 16` of the
+little-endian 32-bit value v of its four bytes, masked to 15 bits; the last position inserted
+(three bytes before the end) reads one byte past the input, the window's byte there (0 until
+the window first slides, then the plain byte one window size before it); and pending positions
+after a dictionary are inserted only while more than three bytes are at hand (zlib: three).
+The earlier variant (Chromium's zlib before 2022: Node.js 14.21, 16.20 and 18.12 checked, on CPUs with CRC
+instructions) hashes with the CRC-32C (Castagnoli, from 0, not inverted: SSE 4.2's `crc32`)
+of v, of its low three bytes from level 6 on, to 15 bits; a slide moves the whole upper half of
+the window (zlib: only the bytes read), and pending positions after a dictionary are never
+inserted. Encoders write
 kinds 3 and 4 wherever some recipe rebuilds the stream exactly, kinds 5 and 6 elsewhere.
 
 **Corrections (bit 4).** Kind 5 is a deflate stream (as kind 0) whose `extra` are corrections

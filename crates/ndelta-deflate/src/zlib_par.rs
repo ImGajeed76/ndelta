@@ -133,7 +133,7 @@ where
         let at = k * piece;
         let mut d = Deflater::new(&plain[at..], settings, None);
         if k > 0 {
-            d.set_dictionary(&plain[at - w..at]);
+            d.set_dictionary(&plain[at - w..at], true);
             d.origin = at - w;
         }
         d.rec = Some(Rec::new(at, k > 0));
@@ -239,7 +239,7 @@ fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
             *read = n.min(*slides * w + 2 * w);
         }
     };
-    let gzip_ends = s.tool != Tool::Zlib && s.level > 2;
+    let gzip_ends = matches!(s.tool, Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K) && s.level > 2;
     let mut rsync = Rsync::of(s.tool);
     let (mut symbols, mut dist_freq) = (0, [0u32; 30]);
     let mut at = 0;
