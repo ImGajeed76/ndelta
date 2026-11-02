@@ -68,16 +68,20 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
-**Milestone 13: five fresh held-out sets** (2026-11-01, ndelta `f4668636`, every other tool on
-every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
+**Milestone 13: four fresh held-out sets and the release tarballs** (2026-11-01, ndelta `f4668636`,
+every other tool on every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
-tool's for the whole update; pairs above 1 MiB timed once; a new group of release tarballs):
+tool's for the whole update; pairs above 1 MiB timed once). The tarball group is not held out:
+the GNU gzip recipes were measured on these same 57 pairs. ndelta ran on the machine's 8 cores,
+the other tools with their default settings, mostly one thread; fast settings of zstd and brotli
+were not in the run. Each cell takes ndelta's best level, so the cells together are not one
+level's result:
 
 | set | pairs | c at -5 / -6 (smallest other) | 1:1 update, 100 Mbit/s – 10 Gbit/s | 1:many, storage and chain |
 |---|---|---|---|---|
 | source files (267 files) | 1,068 | 0.95 / 0.90 (brotli -q11 -D) | 0.50–0.54 | 0.89–0.96 |
 | documents (80) | 320 | 0.97 / 0.91 (brotli -q11 -D) | 0.51–0.55 | 0.91–0.991 |
-| data (92) | 368 | 0.84 / – (zstd -19 --patch-from) | 0.45–0.51 | 0.84–0.88 |
+| data (92) | 368 | 0.84 / – (zstd -19 --patch-from; brotli -q11 -D missed 4 pairs over its size limit and is left out: against it on the other 364, 0.88 in total, 0.95 per file) | 0.45–0.51 | 0.84–0.88 |
 | fonts (37) | 148 | 0.77 / 0.75 (Zucchini + xz -9e) | 0.45–0.56 | 0.75–0.95 |
 | images (91) | 364 | 0.48 / 0.46 (brotli -q11 -D) | 0.34–0.50 | 0.46–0.982 |
 | Linux x64 executables (22 programs) | 66 | 0.80 / – (Zucchini + xz -9e) | 0.45–0.52 | 0.70–0.87 |
@@ -85,7 +89,9 @@ tool's for the whole update; pairs above 1 MiB timed once; a new group of releas
 | Arch packages (48) | 144 | 1.00 / – (Zucchini + xz -9e) | 0.55–0.96 | 0.78–0.999 |
 | release tarballs, `.tar.gz` (57) | 57 | 0.19 / – (brotli -q11 -D) | 0.57–0.95 | 0.19–0.997 |
 
-ndelta wins all 108 scenario cells; the cells are a check, not the goal, and some are ties:
+ndelta wins all 108 scenario cells with its best level in each; one level for every cell wins
+fewer (level 0: 59, level 1: 73, level 3: 34, level 5: 30). The cells are a check, not the goal,
+and some are ties:
 packages (1:1 at 1 Mbit/s 0.9997, storage 0.999, 1:many at 1–100 Mbit/s 0.996–0.999), where
 levels 0–5 code about as small as the best other tools (median 1.00 per package), tarballs
 1:many at 100 Mbit/s (0.997) and documents 1:many at 10 Mbit/s (0.991). This run follows the
