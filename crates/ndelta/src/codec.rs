@@ -31,6 +31,11 @@ pub(crate) const NEAR_MIN_DIST: usize = 1024;
 const NEAR_PRIOR: u16 = 3900;
 /// Probability (of 4096) that a base copy's length is not the predicted one, to start with.
 const PREDICT_PRIOR: u16 = 3800;
+/// Prior (of a zero) of the flag that a base-sourced copy runs to the end of the stream.
+const REST_PRIOR: u16 = 4064;
+/// That flag is coded where at least this much of the stream is left (shorter copies to the
+/// end cost little as lengths).
+const REST_MIN: usize = 16;
 /// Probability (of 4096) that a target copy does not start where the last one did, to start
 /// with.
 const AGAIN_PRIOR: u16 = 3950;
@@ -476,6 +481,9 @@ struct OpProbs {
     /// Whether a base copy's length is the predicted one ([`Model::predicted_len`]): per
     /// prediction (without and with context), for repeat 0, other repeats, other base copies.
     len_predicted: [[Prob; 3]; 2],
+    /// Whether a base-sourced copy runs to the end of the stream (its length implied): for
+    /// repeat 0, other repeats, other base copies. 299 of 300 real small deltas end so.
+    len_rest: [Prob; 3],
 }
 
 impl OpProbs {
@@ -507,6 +515,7 @@ impl OpProbs {
             len: core::array::from_fn(|_| NumCoder::new()),
             lit_run: core::array::from_fn(|_| NumCoder::new()),
             len_predicted: [[0; 3]; 2],
+            len_rest: [0; 3],
         }
     }
 
@@ -597,6 +606,7 @@ impl OpProbs {
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
             probs.len_predicted = [[crate::rc::make_prob(PREDICT_PRIOR, PRIOR_COUNT); 3]; 2];
+            probs.len_rest = [crate::rc::make_prob(REST_PRIOR, PRIOR_COUNT); 3];
             probs.is_target_again = [crate::rc::make_prob(AGAIN_PRIOR, PRIOR_COUNT); STATES];
             probs
         })
@@ -666,6 +676,8 @@ pub(crate) struct Model {
     /// Whether base copies have predicted lengths: not where they are approximate (machine
     /// code, whose many copies repeat few edits).
     predicting: bool,
+    /// Length of the stream coded, where copies to its end say so ([`REST_MIN`]); 0: they do not.
+    rest_len: usize,
 }
 
 impl Model {
@@ -685,12 +697,14 @@ impl Model {
             searched: 0,
             searches: [None; 2],
             predicting: true,
+            rest_len: 0,
         }
     }
 
     /// Uses the models `models` names.
     /// Sets the models up for `len` bytes of new data after `base`.
     pub(crate) fn set_up(&mut self, models: InlineModels, base: &[u8], len: usize) {
+        self.rest_len = len;
         self.p.binary = models.binary;
         self.p.arm64 = models.binary && crate::approx::is_arm64(base);
         self.p.near = !models.exact_targets;
@@ -886,6 +900,13 @@ impl Model {
         (offset, len): (usize, usize),
         (class, min): (usize, usize),
     ) -> bool {
+        let rest = self.rest_len.saturating_sub(st.pos);
+        if rest >= REST_MIN {
+            enc.bit(&mut self.p.len_rest[class], len == rest);
+            if len == rest {
+                return true;
+            }
+        }
         let [first, second] = self.predictions(base, st, offset, min);
         if let Some(p) = first {
             enc.bit(&mut self.p.len_predicted[0][class], p == len);
@@ -908,6 +929,10 @@ impl Model {
         offset: usize,
         (class, min): (usize, usize),
     ) -> Option<usize> {
+        let rest = self.rest_len.saturating_sub(st.pos);
+        if rest >= REST_MIN && dec.bit(&mut self.p.len_rest[class]) {
+            return Some(rest);
+        }
         let [first, second] = self.predictions(base, st, offset, min);
         if let Some(p) = first
             && dec.bit(&mut self.p.len_predicted[0][class])

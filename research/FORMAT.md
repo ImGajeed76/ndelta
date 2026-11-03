@@ -160,7 +160,11 @@ prediction for context `c` searches the base from `f = o + max(m − c, 0)` for 
 the prediction is `f + j + c − o`: the copy ends where the removed text (with `c` bytes
 before it) occurs next. The first prediction (`c = 0`) exists only if `r` is at least 2
 bytes long, the second (`c = 4`, only if `r.start ≥ 4`) only where it differs from the first.
-Each existing prediction in turn codes a flag (per prediction and copy class: cursor, other
+First, where the stream still has at least 16 bytes to come (`rest`, the stream's length less
+the output so far; inline layout only, not the separated layout's ops stream), a flag says
+whether the copy runs to the end (its length is `rest`; per copy class, starting at probability
+4064/4096 of not, update count 2); if set, nothing more is coded for the length. Then each
+existing prediction in turn codes a flag (per prediction and copy class: cursor, other
 repeat, other base copy; starting at probability 3800/4096 of not the predicted length,
 update count 2); a set flag gives the length, and nothing more is coded for it. A stream's
 searches stop for good once they have covered 16 MiB of base bytes (counting each search as
