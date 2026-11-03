@@ -70,7 +70,7 @@ pub use stream::{
 mod lit_prior;
 mod model;
 mod history;
-pub use history::Version;
+pub use history::{Chain, Version};
 mod raw;
 mod priors;
 mod rans;

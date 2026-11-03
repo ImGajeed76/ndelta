@@ -49,6 +49,17 @@ ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4    # earlier versions: files, or 
 ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt
 ```
 
+A store that adds versions one at a time can keep a `Chain`, which remembers the versions the
+encoder looks back at instead of rebuilding them from the history on every call (same deltas;
+100 versions of 1 MB: 1.2 s instead of 4.3 s, and decoding them all in order 22 ms):
+
+```rust
+let mut writer = ndelta::Chain::new(ndelta::Options::default());
+let deltas: Vec<Vec<u8>> = versions.iter().map(|v| writer.push(v)).collect();
+let mut reader = ndelta::Chain::new(ndelta::Options::default());
+for d in &deltas { let version = reader.read(d)?; }
+```
+
 Per-file git histories (every commit touching the file, oldest first, level 3): 0.86x the bytes
 of deltas against the version before (lix), 0.92x (rust-analyzer), 0.98x (rails), 0.99x (tokio),
 never larger; merge commits against both parents 0.21x (median per file 0.38x) of a delta against
