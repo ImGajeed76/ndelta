@@ -383,6 +383,31 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+/// Whether `data` holds a control byte that text does not (other than tab, line ends, form feed
+/// and escape). Every stream the scan expands has some: the gzip, zip, xz and PNG signatures,
+/// and the compressed data of deflate, xz and zstd streams. Data without them is not scanned
+/// (six substring searches, 5% of encoding a text pair), as no real stream is there.
+pub(crate) fn has_control_bytes(data: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONES * 0x80;
+    // Per byte, the high bit: set for bytes below 0x20 other than 0x09-0x0d and 0x1b (with `y`
+    // the byte without its high bit, `y + c` has it set where `y >= 0x80 - c`; no carry
+    // crosses bytes).
+    let control = |x: u64| {
+        let y = x & !HIGH;
+        let within = |lo: u64, hi: u64| (y + ONES * (0x80 - lo)) & !(y + ONES * (0x7f - hi));
+        !(y + ONES * 0x60) & !x & HIGH & !(within(0x09, 0x0d) | within(0x1b, 0x1b))
+    };
+    let (chunks, rest) = data.as_chunks::<64>();
+    for chunk in chunks {
+        let found = chunk.as_chunks::<8>().0.iter().fold(0, |found, &word| found | control(u64::from_le_bytes(word)));
+        if found != 0 {
+            return true;
+        }
+    }
+    rest.iter().any(|&b| b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b))
+}
+
 /// Finds the gzip (`1f 8b 08`) and zip local header (`PK 03 04`) signatures in order, each
 /// with a vectorized substring search that runs at most once over every byte.
 struct Signatures<'a> {
@@ -1857,6 +1882,21 @@ mod tests {
 
     // A stream zlib wrote, much like the base's: rebuilt following the base stream's tokens at
     // levels 2 to 4 (kind 10), by its settings alone at level 5 unless it needs no exceptions.
+    #[test]
+    fn control_bytes_found_anywhere() {
+        assert!(!super::has_control_bytes(b""));
+        let text: Vec<u8> = (0..200u8).map(|k| b"text\t\r\n\x0c\x1b\xc3\xa9"[usize::from(k) % 11]).collect();
+        assert!(!super::has_control_bytes(&text));
+        for b in 0..=255u8 {
+            for at in [0, 7, 63, 64, 130, 199] {
+                let mut data = text.clone();
+                data[at] = b;
+                let control = b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b);
+                assert_eq!(super::has_control_bytes(&data), control, "{b} at {at}");
+            }
+        }
+    }
+
     #[test]
     fn zlib_streams_follow_the_base() {
         use ndelta_deflate::zlib::{Settings, Tool};

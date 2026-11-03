@@ -1075,7 +1075,8 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         let expand = options.containers
             && options.tuned().level > 1
             && !(options.tuned().level == 2 && filter::executable(new))
-            && tune::get("CONTAINERS", 1) == 1;
+            && tune::get("CONTAINERS", 1) == 1
+            && (container::has_control_bytes(new) || container::has_control_bytes(base));
         #[cfg(not(feature = "containers"))]
         let expand = false;
         // Level 2 codes the plain delta first, the budget a container must beat with its
