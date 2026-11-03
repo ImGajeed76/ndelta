@@ -119,10 +119,6 @@ const PREDICT_CONTEXT: usize = 4;
 /// Each length prediction searches at most this far into the base (the copies between the
 /// places of an edit in text are shorter).
 const PREDICT_WINDOW: usize = 64 << 10;
-/// The encoder searches at most this many base bytes for a stream's predictions, and codes
-/// the flags of the rest as misses (the decoder searches only for hits, so a hostile delta
-/// makes it search at most the bytes it writes and one window).
-const PREDICT_BUDGET: usize = 16 << 20;
 
 /// A length prediction ([`Model::predictions`]): the copy runs from `offset` to where the
 /// key `base[key_at.0..key_at.1]` next occurs in `base[from..to]`, plus the `context` bytes
@@ -682,8 +678,6 @@ pub(crate) struct Model {
     target_dist_prices: NumPrices,
     epoch: u32,
     copies: u32,
-    /// Base bytes the encoder searched for predicted lengths so far (at most `PREDICT_BUDGET`).
-    searched: usize,
     /// The last search for each kind of prediction ([`Model::predicted_len`]).
     searches: [Option<Search>; 2],
     /// Whether base copies have predicted lengths: not where they are approximate (machine
@@ -707,7 +701,6 @@ impl Model {
             target_dist_prices: NumPrices::new(),
             epoch: 0,
             copies: 0,
-            searched: 0,
             searches: [None; 2],
             predicting: true,
             rest_len: 0,
@@ -883,15 +876,17 @@ impl Model {
         Search::find(&mut self.searches[slot], base, key_at, from, to).map(|p| p + context - offset)
     }
 
-    /// [`Model::predicted_len`] for the encoder, within `PREDICT_BUDGET`.
-    fn predicted_len_budgeted(&mut self, base: &[u8], prediction: Prediction) -> Option<usize> {
-        if self.searched >= PREDICT_BUDGET {
-            return None;
-        }
-        let len = self.predicted_len(base, prediction);
-        let key = prediction.key_at.1 - prediction.key_at.0;
-        self.searched += len.map_or(prediction.to - prediction.from, |l| l + prediction.offset - prediction.context - prediction.from + key);
-        len
+    /// Whether `len` is the length `prediction` gives, for the encoder: only if the key ends the
+    /// copy is the window searched, and only up to there (each search covers at most the bytes
+    /// the copy holds).
+    fn is_predicted(base: &[u8], prediction: Prediction, len: usize) -> bool {
+        let Prediction { key_at, from, to, offset, context } = prediction;
+        let key = &base[key_at.0..key_at.1];
+        let Some(at) = (offset + len).checked_sub(context).filter(|&at| at >= from) else {
+            return false;
+        };
+        let end = at + key.len();
+        end <= to && base.get(at..end) == Some(key) && ndelta_memmem::find(&base[from..end], key) == Some(at - from)
     }
 
     /// Codes whether `len` is one of the predicted lengths of a copy from `offset` (class
@@ -915,7 +910,7 @@ impl Model {
         }
         for (i, prediction) in self.predictions(base, st, offset, min).into_iter().enumerate() {
             if let Some(prediction) = prediction {
-                let hit = self.predicted_len_budgeted(base, prediction) == Some(len);
+                let hit = Self::is_predicted(base, prediction, len);
                 enc.bit(&mut self.p.len_predicted[i][class], hit);
                 if hit {
                     return true;
