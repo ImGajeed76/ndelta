@@ -16,7 +16,20 @@ use crate::{encode_one, parallel, read_varint, write_varint, Error, Options};
 use alloc::borrow::Cow;
 
 /// First byte of a delta against several earlier versions (or one other than the last).
-pub(crate) const HISTORY_BYTE: u8 = 0x3b;
+pub(crate) const HISTORY_BYTE: u8 = 0x08;
+
+/// First bytes with the low bits `100`: a delta against the one version `2 + (byte >> 3)` back
+/// (2-33), followed by the inner delta (any delta). The byte alone: the new data is that version
+/// (a revert in one byte).
+const fn is_ref(first: u8) -> bool {
+    first & 7 == 0b100
+}
+
+/// The reference byte for the version `back` back (2-33).
+#[allow(clippy::cast_possible_truncation)]
+const fn ref_byte(back: usize) -> u8 {
+    ((back - 2) as u8) << 3 | 0b100
+}
 
 /// Keeps [`crate::Base`] to the types implemented here.
 pub trait Sealed {}
@@ -48,7 +61,7 @@ const MIN_GAIN: usize = 2;
 
 /// Whether `delta` names its versions (rather than being against the one before).
 pub(crate) fn is_layer(delta: &[u8]) -> bool {
-    delta.first() == Some(&HISTORY_BYTE)
+    delta.first().is_some_and(|&b| b == HISTORY_BYTE || is_ref(b))
 }
 
 /// How far back the versions a delta was made against are (increasing, from 1), and the inner
@@ -57,6 +70,9 @@ pub(crate) fn is_layer(delta: &[u8]) -> bool {
 pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
     if !is_layer(delta) {
         return Ok((vec![1], delta));
+    }
+    if delta[0] != HISTORY_BYTE {
+        return Ok((vec![usize::from(delta[0] >> 3) + 2], &delta[1..]));
     }
     let mut at = 1;
     let mut next = || -> Result<usize, Error> {
@@ -130,6 +146,15 @@ fn rebuild<'a>(history: &[Version<'a>], wanted: &[usize], limit: usize) -> Resul
 /// The delta decoded against `parts` (its versions, nearest first).
 fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let (_, inner) = refs(delta)?;
+    if let ([one], [first]) = (parts, delta)
+        && is_ref(*first)
+    {
+        if one.len() > limit {
+            return Err(Error::TooLarge);
+        }
+        return Ok(one.to_vec());
+    }
+
     if let [one] = parts {
         return crate::decode_one(one, inner, limit);
     }
@@ -210,6 +235,12 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     let wanted: Vec<usize> = (n.saturating_sub(LOOK_BACK + 1)..n).rev().collect();
     let versions = rebuild(history, &wanted, usize::MAX)?;
     let before = versions[n - 1].as_deref().expect("rebuilt");
+    // The new data is an earlier version again (a revert): one byte names it.
+    if before != new
+        && let Some(&k) = wanted[1..].iter().find(|&&k| n - k <= 33 && versions[k].as_deref() == Some(new))
+    {
+        return Ok(vec![ref_byte(n - k)]);
+    }
     let mut missing = minus(&fingerprints(new), &fingerprints(before));
     let mut others: Vec<usize> = Vec::new();
     if missing.len() >= MIN_GAIN && n > 1 {
@@ -311,8 +342,12 @@ fn join(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], n: usize) -> Vec<u8
     parts.concat()
 }
 
-/// The layer's header naming the versions `backs` back (increasing), then `inner`.
+/// The layer's header naming the versions `backs` back (increasing), then `inner`: one byte for
+/// a single version 2-33 back, else the general header.
 fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
+    if let [back @ 2..=33] = *backs {
+        return [&[ref_byte(back)][..], inner].concat();
+    }
     let mut out = Vec::with_capacity(inner.len() + 2 + 2 * backs.len());
     out.push(HISTORY_BYTE);
     write_varint(&mut out, backs.len() as u64);
@@ -406,6 +441,9 @@ mod tests {
             assert!(delta.len() <= crate::encode(v[k - 1], v[k]).len());
             total += delta.len();
         }
+        // The last "Hello" is the first again: one byte.
+        let history: Vec<Version> = v[..6].iter().map(|d| Version::Data(d)).collect();
+        assert_eq!(encode(&history, v[6], Options::default()).unwrap(), [ref_byte(6)]);
         // "Hello World2" after "He" copies from "Hello World", the last "Hello" from an earlier one.
         let plain: usize = (1..v.len()).map(|k| crate::encode(v[k - 1], v[k]).len()).sum();
         assert!(total < plain, "{total} vs {plain}");
@@ -418,7 +456,7 @@ mod tests {
             assert!(decode(&[Version::Data(&v)], &delta, usize::MAX).is_err());
         }
         // A delta in the history whose own versions reach before its start.
-        let far = [HISTORY_BYTE, 1, 4, crate::VERSION_BYTE];
+        let far = [HISTORY_BYTE, 1, 4, 0b10];
         assert_eq!(
             decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), usize::MAX),
             Err(Error::NeedsEarlier(6))

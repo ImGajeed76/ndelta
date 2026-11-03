@@ -28,7 +28,7 @@ mod base64;
 mod font;
 #[cfg(not(feature = "fonts"))]
 mod font {
-    pub(crate) const FONT_BYTE: u8 = 0x39;
+    pub(crate) const FONT_BYTE: u8 = 0x80;
 }
 #[cfg(feature = "cm")]
 mod cm;
@@ -143,17 +143,20 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// First byte of every delta: the format version. Each version gets its own byte, never
-/// reused.
-pub(crate) const VERSION_BYTE: u8 = 0x31;
+/// Whether a delta is a core one (no layer): its first byte starts the header, a splice's
+/// (lowest bit set) or a coded delta's (lowest bits `10`). Layers and the history have first
+/// bytes with the lowest two bits clear.
+pub(crate) const fn is_core(first: u8) -> bool {
+    first & 1 == 1 || first & 3 == 2
+}
 
-/// The delta after its version byte.
+/// The delta, if it is a core one.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
-    let (&first, rest) = delta.split_first().ok_or(Error::Truncated)?;
-    if first != VERSION_BYTE {
+    let &first = delta.first().ok_or(Error::Truncated)?;
+    if !is_core(first) {
         return Err(Error::UnsupportedVersion);
     }
-    Ok(rest)
+    Ok(delta)
 }
 
 pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -177,9 +180,119 @@ pub(crate) fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
     Err(Error::Truncated)
 }
 
-const MODE_CODED: u64 = 0b0;
-const MODE_SPLICE: u64 = 0b01;
-const MODE_INSERT_OR_REMOVE: u64 = 0b11;
+/// Low bits of a coded delta's header.
+const CODED: u64 = 0b10;
+
+/// Splice kinds, the two bits after a splice's first (set) bit: a region replaced at a prefix;
+/// an insertion or removal at a prefix; at the end; at the start.
+const SPLICE_REPLACE: u64 = 0;
+const SPLICE_AT: u64 = 1;
+const SPLICE_AT_END: u64 = 2;
+const SPLICE_AT_START: u64 = 3;
+/// Exp-Golomb parameter of a splice's removed count (less one): on 1,582 single-region edits of
+/// git histories (rails, rust-analyzer, tokio) headers took 4.29 / 4.25 / 4.20 bytes with 0 / 1 / 2.
+const SPLICE_REMOVED_K: u32 = 2;
+
+/// Bits written least significant first.
+struct Bits {
+    out: Vec<u8>,
+    used: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u64, count: u32) {
+        for k in 0..count {
+            if self.used.is_multiple_of(8) {
+                self.out.push(0);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let bit = ((value >> k) & 1) as u8;
+            *self.out.last_mut().expect("pushed") |= bit << (self.used % 8);
+            self.used += 1;
+        }
+    }
+
+    /// Exp-Golomb code of `value` with parameter `k`.
+    fn exp_golomb(&mut self, value: u64, k: u32) {
+        let q = (value >> k) + 1;
+        let n = q.ilog2();
+        self.put(0, n);
+        self.put(1, 1);
+        self.put(q, n);
+        self.put(value, k);
+    }
+}
+
+/// Reads bits least significant first.
+struct BitReader<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl BitReader<'_> {
+    fn get(&mut self, count: u32) -> Result<u64, Error> {
+        let mut value = 0;
+        for k in 0..count {
+            let byte = self.data.get(self.at / 8).ok_or(Error::Truncated)?;
+            value |= u64::from(byte >> (self.at % 8) & 1) << k;
+            self.at += 1;
+        }
+        Ok(value)
+    }
+
+    fn exp_golomb(&mut self, k: u32) -> Result<u64, Error> {
+        let mut n = 0;
+        while self.get(1)? == 0 {
+            n += 1;
+            if n > 62 {
+                return Err(Error::Corrupt);
+            }
+        }
+        let q = (1u64 << n) | self.get(n)?;
+        Ok(((q - 1) << k) | self.get(k)?)
+    }
+
+    /// Bytes read, the last one partly.
+    fn bytes(&self) -> usize {
+        self.at.div_ceil(8)
+    }
+}
+
+/// Bits that hold any position in data of `len` bytes (0 to `len`).
+fn position_bits(len: usize) -> u32 {
+    usize::BITS - len.leading_zeros()
+}
+
+/// A splice's prefix, removed count and header length (after the version byte), from its header
+/// bits: the first bit set, the kind, for kinds but a replacement whether it removes (else it
+/// inserts), the prefix in `position_bits(base_len)` bits where the kind has one, the removed
+/// count less one (Exp-Golomb) where something is removed; then padding to the byte. The
+/// inserted bytes are the rest, so the sizes need no field.
+fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, bool), Error> {
+    let mut bits = BitReader { data: delta, at: 1 };
+    let kind = bits.get(2)?;
+    let cuts = kind == SPLICE_REPLACE || bits.get(1)? == 1;
+    let prefix = if matches!(kind, SPLICE_REPLACE | SPLICE_AT) {
+        usize::try_from(bits.get(position_bits(base_len))?).map_err(|_| Error::Corrupt)?
+    } else {
+        0
+    };
+    let removed = if cuts {
+        usize::try_from(bits.exp_golomb(SPLICE_REMOVED_K)?)
+            .ok()
+            .and_then(|r| r.checked_add(1))
+            .ok_or(Error::Corrupt)?
+    } else {
+        0
+    };
+    let prefix = match kind {
+        SPLICE_AT_END => base_len.checked_sub(removed).ok_or(Error::Corrupt)?,
+        _ => prefix,
+    };
+    prefix.checked_add(removed).filter(|&end| end <= base_len).ok_or(Error::Corrupt)?;
+    let inserts = kind == SPLICE_REPLACE || !cuts;
+    Ok((prefix, removed, bits.bytes(), inserts))
+}
 
 /// Inserted bytes up to this length are always sent as a splice without trying the coder: on
 /// the text sample and deltabench text pairs the coder never beat the splice there.
@@ -230,17 +343,9 @@ fn size_diff_of(base_len: u64, new_len: u64) -> u64 {
     zigzag
 }
 
-/// Header of a splice: size difference and a two-bit mode with the low bit set.
-fn header(out: &mut Vec<u8>, base: &[u8], new: &[u8], mode: u64) {
-    write_varint(out, (size_diff(base, new) << 2) | mode);
-}
-
-/// Header of a coded delta: size difference, a two-bit layout and a clear low bit.
+/// Header of a coded delta: size difference, a two-bit layout and the low bits `10`.
 fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
-    write_varint(
-        out,
-        (size_diff(base, new) << 3) | (layout << 1) | MODE_CODED,
-    );
+    write_varint(out, (size_diff(base, new) << 4) | (layout << 2) | CODED);
 }
 
 /// Header of a segmented delta of `new_len` bytes against a base of `base_len`.
@@ -248,17 +353,13 @@ fn coded_header(out: &mut Vec<u8>, base: &[u8], new: &[u8], layout: u64) {
 fn segmented_header(out: &mut Vec<u8>, base_len: u64, new_len: u64) {
     write_varint(
         out,
-        (size_diff_of(base_len, new_len) << 3) | (LAYOUT_SEGMENTED << 1) | MODE_CODED,
+        (size_diff_of(base_len, new_len) << 4) | (LAYOUT_SEGMENTED << 2) | CODED,
     );
 }
 
-/// Mode, layout and size difference from a header value.
-fn parse_header(head: u64) -> (u64, u64, u64) {
-    if head & 1 == MODE_CODED {
-        (MODE_CODED, (head >> 1) & 3, head >> 3)
-    } else {
-        (head & 3, 0, head >> 2)
-    }
+/// Layout and size difference from a coded delta's header value.
+const fn parse_header(head: u64) -> (u64, u64) {
+    ((head >> 2) & 3, head >> 4)
 }
 
 /// Threads decoding `segments` segments: as many as [`set_decode_threads`] asked for, else one
@@ -317,19 +418,35 @@ pub(crate) fn prepare_output(room: &mut [core::mem::MaybeUninit<u8>]) {
 /// See [`decode_threads`].
 pub(crate) const SEGMENTS_PER_THREAD: usize = 8;
 
-/// Encodes a single replaced region: everything outside it is unchanged.
+/// Encodes a single replaced region: everything outside it is unchanged. Bit-packed header
+/// ([`splice_header`]); 1,582 single-region edits of git histories: 4.20 header bytes each, 5.15
+/// with varint fields.
 fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
     let removed = base.len() - prefix - suffix;
     let inserted = &new[prefix..new.len() - suffix];
-    let mut out = Vec::with_capacity(inserted.len() + 16);
-    if removed == 0 || inserted.is_empty() {
-        header(&mut out, base, new, MODE_INSERT_OR_REMOVE);
-        write_varint(&mut out, prefix as u64);
+    let mut bits = Bits { out: Vec::with_capacity(inserted.len() + 16), used: 0 };
+    bits.put(1, 1);
+    if removed > 0 && !inserted.is_empty() {
+        bits.put(SPLICE_REPLACE, 2);
+        bits.put(prefix as u64, position_bits(base.len()));
     } else {
-        header(&mut out, base, new, MODE_SPLICE);
-        write_varint(&mut out, prefix as u64);
-        write_varint(&mut out, removed as u64);
+        let kind = if suffix == 0 {
+            SPLICE_AT_END
+        } else if prefix == 0 {
+            SPLICE_AT_START
+        } else {
+            SPLICE_AT
+        };
+        bits.put(kind, 2);
+        bits.put(u64::from(removed > 0), 1);
+        if kind == SPLICE_AT {
+            bits.put(prefix as u64, position_bits(base.len()));
+        }
     }
+    if removed > 0 {
+        bits.exp_golomb(removed as u64 - 1, SPLICE_REMOVED_K);
+    }
+    let mut out = bits.out;
     out.extend_from_slice(inserted);
     out
 }
@@ -626,8 +743,17 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if container_layer(delta) {
         return Err(Error::MissingFeature("containers"));
     }
-    let (head, _) = read_varint(versioned(delta)?)?;
-    let (_, _, zigzag) = parse_header(head);
+    let delta = versioned(delta)?;
+    if delta.first().is_some_and(|&b| b & 1 == 1) {
+        let (_, removed, header, inserts) = splice_header(base_len, delta)?;
+        let inserted = delta.len() - header.min(delta.len());
+        if !inserts && inserted > 0 {
+            return Err(Error::Corrupt);
+        }
+        return (base_len - removed).checked_add(inserted).ok_or(Error::Corrupt);
+    }
+    let (head, _) = read_varint(delta)?;
+    let (_, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
     usize::try_from(len).map_err(|_| Error::Corrupt)
@@ -722,17 +848,17 @@ pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> 
 
 
 /// First byte of a delta of the base64 layer (decoders without the `base64` feature refuse it).
-const BASE64_BYTE: u8 = 0x38;
+const BASE64_BYTE: u8 = 0x70;
 
 /// First byte of a delta that is one zstd frame of the new data compressed after the base
 /// (its matches reach into the base, as `zstd --patch-from` writes; see [`zstd_after`]).
-const ZSTD_AFTER_BYTE: u8 = 0x3a;
+const ZSTD_AFTER_BYTE: u8 = 0x90;
 
 /// Whether `delta` starts with a container layer (versions 1–3), for decoders built without
 /// the `containers` feature.
 #[cfg(not(feature = "containers"))]
 fn container_layer(delta: &[u8]) -> bool {
-    matches!(delta.first(), Some(&(0x32 | 0x34 | 0x35)))
+    matches!(delta.first(), Some(&(0x10 | 0x30 | 0x40)))
 }
 
 /// The data of a delta of a layer that transforms its inputs (fonts, base64), if it is one.
@@ -899,7 +1025,6 @@ fn with_filtered(delta: Vec<u8>, choice: u64, inner: &[u8]) -> Vec<u8> {
     if delta.is_empty() || inner.len() + 3 < delta.len() {
         let mut filtered = vec![filter::FILTER_BYTE];
         write_varint(&mut filtered, choice);
-        filtered.push(VERSION_BYTE);
         filtered.extend_from_slice(inner);
         filtered
     } else {
@@ -924,15 +1049,12 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         write_varint(&mut delta, filter::DEX);
         write_varint(&mut delta, table.len() as u64);
         delta.extend_from_slice(&table);
-        delta.push(VERSION_BYTE);
         delta.extend_from_slice(&inner);
         // Where little changed, the maps may cost more than they save.
         if delta.len() < DEX_PLAIN_BELOW {
             let body = encode_at_least_as_small(base, new, options.tuned());
             if body.len() < delta.len() {
-                let mut plain = vec![VERSION_BYTE];
-                plain.extend_from_slice(&body);
-                return Unfiltered::Done(plain);
+                return Unfiltered::Done(body);
             }
         }
         return Unfiltered::Done(delta);
@@ -1016,11 +1138,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
 
 /// The delta without the container layer.
 fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    let body = encode_at_least_as_small(base, new, options.tuned());
-    let mut delta = Vec::with_capacity(1 + body.len());
-    delta.push(VERSION_BYTE);
-    delta.extend_from_slice(&body);
-    delta
+    encode_at_least_as_small(base, new, options.tuned())
 }
 
 /// Level 2's choice for mostly new binary data (fonts with new outlines, variable fonts): one
@@ -1667,12 +1785,12 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
                 .ok_or(Error::Corrupt)?;
             let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
             let inner = &inner[end..];
-            if inner.first() != Some(&VERSION_BYTE) {
+            if !inner.first().is_some_and(|&b| is_core(b)) {
                 return Err(Error::Corrupt);
             }
             return decode_one(&dex::remap(base, &maps), inner, limit);
         }
-        if inner.first() != Some(&VERSION_BYTE) {
+        if !inner.first().is_some_and(|&b| is_core(b)) {
             return Err(Error::Corrupt);
         }
         let mut out = decode_one(&filter::filtered(choice, base), inner, limit)?;
@@ -1694,50 +1812,42 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         return Err(Error::MissingFeature("containers"));
     }
     let delta = versioned(delta)?;
-    let (head, mut used) = read_varint(delta)?;
-    let (mode, layout, zigzag) = parse_header(head);
+    if delta.first().is_some_and(|&b| b & 1 == 1) {
+        return decode_splice(base, delta, limit);
+    }
+    let (head, used) = read_varint(delta)?;
+    let (layout, zigzag) = parse_header(head);
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
     let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
     if new_len > limit {
         return Err(Error::TooLarge);
     }
-    match mode {
-        MODE_CODED => match layout {
-            LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0),
-            LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0),
-            LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
-            LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
-            _ => Err(Error::Corrupt),
-        },
-        MODE_SPLICE | MODE_INSERT_OR_REMOVE => {
-            let (prefix, n) = read_varint(&delta[used..])?;
-            used += n;
-            let removed = if mode == MODE_SPLICE {
-                let (removed, n) = read_varint(&delta[used..])?;
-                used += n;
-                removed
-            } else {
-                u64::try_from(-diff.min(0)).map_err(|_| Error::Corrupt)?
-            };
-            let prefix = usize::try_from(prefix).map_err(|_| Error::Corrupt)?;
-            let removed = usize::try_from(removed).map_err(|_| Error::Corrupt)?;
-            let inserted = &delta[used..];
-            let tail = prefix
-                .checked_add(removed)
-                .filter(|&end| end <= base.len())
-                .ok_or(Error::Corrupt)?;
-            if prefix + inserted.len() + (base.len() - tail) != new_len {
-                return Err(Error::Corrupt);
-            }
-            let mut out = Vec::with_capacity(new_len);
-            out.extend_from_slice(&base[..prefix]);
-            out.extend_from_slice(inserted);
-            out.extend_from_slice(&base[tail..]);
-            Ok(out)
-        }
-        _ => unreachable!("every two-bit mode with the low bit set is handled"),
+    match layout {
+        LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0),
+        LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0),
+        LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
+        LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
+        _ => Err(Error::Corrupt),
     }
+}
+
+/// The data a splice delta (after its version byte) rebuilds.
+fn decode_splice(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let (prefix, removed, header, inserts) = splice_header(base.len(), delta)?;
+    let inserted = delta.get(header..).ok_or(Error::Truncated)?;
+    if !inserts && !inserted.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    let new_len = (base.len() - removed).checked_add(inserted.len()).ok_or(Error::Corrupt)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
+    let mut out = Vec::with_capacity(new_len);
+    out.extend_from_slice(&base[..prefix]);
+    out.extend_from_slice(inserted);
+    out.extend_from_slice(&base[prefix + removed..]);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1772,7 +1882,7 @@ mod tests {
         let cfg = Options::level(3).config();
         let shared = encode::Shared::build(base, Some(new), None, new.len(), cfg, 1);
         let segment = 1 << log;
-        let mut out = vec![VERSION_BYTE];
+        let mut out = Vec::new();
         coded_header(&mut out, base, new, LAYOUT_SEGMENTED);
         write_varint(&mut out, u64::from(log));
         let entry = |out: &mut Vec<u8>, start: usize, end: usize| {

@@ -1,4 +1,4 @@
-//! TrueType outlines in a delta-friendly form (layer `0x39`, the `fonts` feature).
+//! TrueType outlines in a delta-friendly form (layer `0x80`, the `fonts` feature).
 //!
 //! A TrueType font keeps its glyphs in the `glyf` table, each one's coordinates as deltas in
 //! one or two bytes whose meaning its flags give, and their offsets in `loca`: a glyph that
@@ -26,7 +26,7 @@ use crate::{Error, read_varint, write_varint};
 /// this transform; then the new data's length, a varint for the base (0: not transformed; 2 or
 /// 3: transformed with that repeat threshold; 1: transformed, its threshold found by probing,
 /// as earlier encoders wrote) and the inner delta.
-pub(crate) const FONT_BYTE: u8 = 0x39;
+pub(crate) const FONT_BYTE: u8 = 0x80;
 
 /// Glyphs tried with each repeat threshold before the font's is chosen.
 const PROBE_GLYPHS: usize = 256;

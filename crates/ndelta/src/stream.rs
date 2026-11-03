@@ -634,7 +634,7 @@ pub fn encode_stream(
     let cfg = options.tuned().config();
     let span = BASE_WINDOW.max(ROUNDS_PER_WINDOW * threads.max(1) * segment);
     let mut placer = Placer::new(base, span, total, cfg, threads);
-    let mut head = vec![crate::VERSION_BYTE];
+    let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);
     write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
     out.write_all(&head)?;
@@ -761,7 +761,7 @@ pub fn decode_stream_mut_with_limit(
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
     let (choice, inner) = crate::filter::split(&whole[1..]).map_err(invalid)?;
-    let data = if crate::filter::in_place(choice) && inner.first() == Some(&crate::VERSION_BYTE) {
+    let data = if crate::filter::in_place(choice) && inner.first().is_some_and(|&b| crate::is_core(b)) {
         crate::filter::apply(choice, base, true);
         let decoded = crate::decode_one(base, inner, limit);
         crate::filter::apply(choice, base, false);
@@ -818,22 +818,22 @@ pub fn decode_stream_with_limit(
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
-    if version[0] != crate::VERSION_BYTE {
-        // The container and filter layers are decoded whole.
+    if version[0] & 3 != 0b10 {
+        // Layers, the history and splices (bit-packed headers) are decoded whole.
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
         let data = crate::decode_one(base, &whole, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
-    let head = read_varint_io(&mut delta)?;
-    let mut head_bytes = vec![crate::VERSION_BYTE];
+    let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut delta))?;
+    let mut head_bytes = Vec::new();
     write_varint(&mut head_bytes, head);
     let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
     if new_len > limit {
         return Err(invalid(Error::TooLarge));
     }
-    let segmented = head & 1 == 0 && (head >> 1) & 3 == crate::LAYOUT_SEGMENTED;
+    let segmented = (head >> 2) & 3 == crate::LAYOUT_SEGMENTED;
     if !segmented {
         let mut rest = head_bytes;
         delta.read_to_end(&mut rest)?;

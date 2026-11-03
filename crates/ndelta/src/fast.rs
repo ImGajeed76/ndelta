@@ -2070,8 +2070,8 @@ mod tests {
                 (Some(Src::Rep(DIAGONAL)), 2089),
             ];
             for (gaps, name) in [(false, "approx"), (true, "gaps")] {
-                let mut delta = vec![crate::VERSION_BYTE];
-                crate::write_varint(&mut delta, 3 << 1);
+                let mut delta = Vec::new();
+                crate::write_varint(&mut delta, 3 << 2 | 0b10);
                 delta.extend(encode_approx_in(&base, &new, &ops, 0, gaps));
                 assert_eq!(crate::decode(&base, &delta).ok(), Some(new.clone()));
                 std::fs::write(format!("{dir}/seed-{name}-{k}"), &delta).unwrap_or_default();

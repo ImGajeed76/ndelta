@@ -599,7 +599,7 @@ fn dex_indices_shift_after_insertions() {
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
     }
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x33, "the filter layer");
+    assert_eq!(delta[0], 0x20, "the filter layer");
     let mut rng = Rng(5);
     for _ in 0..1000 {
         let mut bad = delta.clone();
@@ -652,11 +652,11 @@ fn dex_files_in_zip_archives_are_remapped() {
     .concat();
     // The fastest level leaves archives compressed.
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
-    assert_eq!(quick[0], 0x31);
+    assert!(quick[0] & 3 != 0, "a core delta");
     assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
     for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(&delta[..2], &[0x33, 5], "level {level}: DEX maps in a container");
+        assert_eq!(&delta[..2], &[0x20, 5], "level {level}: DEX maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         let unmapped = ndelta::encode_with(
@@ -775,9 +775,9 @@ fn deltas_carry_a_format_version() {
     new[700..705].copy_from_slice(b"QUICK");
     for level in 1..=ndelta::Options::MAX_LEVEL {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(delta[0], 0x31, "level {level}");
+        assert!(delta[0] & 3 != 0, "level {level}: a core delta");
         let mut future = delta.clone();
-        future[0] = 0x69;
+        future[0] = 0xb0; // a layer tag no version has yet
         assert_eq!(
             ndelta::decode(&base, &future),
             Err(ndelta::Error::UnsupportedVersion)
@@ -797,7 +797,7 @@ fn deltas_carry_a_format_version() {
         ndelta::Options::default(),
     )
     .unwrap();
-    assert_eq!(streamed[0], 0x31);
+    assert!(streamed[0] & 3 != 0, "a core delta");
 }
 
 #[test]
@@ -869,11 +869,11 @@ fn java_classes_in_jars_are_remapped() {
     let new = [zip_entry(name, new_class), b"tail".to_vec()].concat();
     // The fastest level leaves archives compressed.
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
-    assert_eq!(quick[0], 0x31);
+    assert!(quick[0] & 3 != 0, "a core delta");
     assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
     for level in [3, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
-        assert_eq!(&delta[..2], &[0x33, 5], "level {level}: class maps in a container");
+        assert_eq!(&delta[..2], &[0x20, 5], "level {level}: class maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
         let unmapped = ndelta::encode_with(
             &base,
@@ -901,7 +901,7 @@ fn stream_decoder_takes_container_deltas() {
     let base = zip_entry("data.bin", &old);
     let new = zip_entry("data.bin", &changed);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x35);
+    assert_eq!(delta[0], 0x40);
     let mut out = Vec::new();
     ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
     assert_eq!(out, new);
@@ -923,7 +923,7 @@ fn level_zero_round_trips() {
     }
     for (base, new) in [(&text, &edited), (&bin_base, &bin_new), (&text, &bin_new)] {
         let delta = ndelta::encode_with(base, new, ndelta::Options::level(0));
-        assert_eq!(delta[0], 0x36);
+        assert_eq!(delta[0], 0x50);
         assert_eq!(ndelta::decode(base, &delta).unwrap(), *new);
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         for _ in 0..300 {
@@ -962,7 +962,7 @@ fn large_raw_deltas_decode_in_parallel() {
     for threads in [4, 1] {
         let options = ndelta::Options::level(0).threads(threads);
         let delta = ndelta::encode_with(&base, &new, options);
-        assert_eq!(delta[0], if threads > 1 { 0x37 } else { 0x36 });
+        assert_eq!(delta[0], if threads > 1 { 0x60 } else { 0x50 });
         let back = ndelta::decode(&base, &delta).unwrap();
         assert!(back == new, "parallel decode differs");
         for cut in [1, delta.len() / 3, delta.len() - 1] {
@@ -1044,7 +1044,7 @@ fn elf_relocation_tables_are_filtered() {
     let base = elf_with_relocations(&base_entries, &filler);
     let new = elf_with_relocations(&new_entries, &filler);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(delta[0], 0x33);
+    assert_eq!(delta[0], 0x20);
     assert!(delta.len() < 2000, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
     #[cfg(feature = "std")]
@@ -1109,7 +1109,7 @@ fn pe_relocations_are_filtered() {
     let moved: Vec<u16> = offsets.iter().map(|o| o + 0x10).collect();
     let new = pe_with_relocations(&moved_pages, &moved);
     let delta = ndelta::encode(&base, &new);
-    assert_eq!(&delta[..2], &[0x33, 7]);
+    assert_eq!(&delta[..2], &[0x20, 7]);
     assert!(delta.len() < 600, "{}", delta.len());
     assert_eq!(ndelta::decode(&base, &delta).unwrap(), new);
     #[cfg(feature = "std")]
@@ -1162,7 +1162,7 @@ fn table_rows_a_day_apart_roundtrip() {
 fn segment_cursor_past_the_base_is_corrupt() {
     let base: Vec<u8> = b"fn main() { let x = 1; }\n".iter().copied().cycle().take(4096).collect();
     let delta = [
-        0x31, 0xfc, 0xed, 0x00, 0x21, 0x80, 0x5d, 0x11, 0xde, 0x01, 0, 0, 0, 0, 0, 0, 0x33, 0x02,
+        0xfa, 0xdb, 0x01, 0x21, 0x80, 0x5d, 0x11, 0xde, 0x01, 0, 0, 0, 0, 0, 0, 0x33, 0x02,
         0x31, 0xc6, 0xf8, 0x3d, 0x98, 0x9f, 0x13, 0x00, 0xd0, 0x20, 0xf8, 0x0f, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0x43, 0x4f, 0x52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf3, 0x24, 0xbb, 0x09,
         0xe7, 0x24,
@@ -1268,27 +1268,27 @@ fn missing_features_are_named() {
     let base = b"some base text";
     #[cfg(not(feature = "containers"))]
     {
-        assert_eq!(ndelta::decode(base, &[0x32, 4, 0]), Err(ndelta::Error::MissingFeature("containers")));
-        assert_eq!(ndelta::decoded_len(base.len(), &[0x35, 0]), Err(ndelta::Error::MissingFeature("containers")));
+        assert_eq!(ndelta::decode(base, &[0x10, 4, 0]), Err(ndelta::Error::MissingFeature("containers")));
+        assert_eq!(ndelta::decoded_len(base.len(), &[0x40, 0]), Err(ndelta::Error::MissingFeature("containers")));
     }
     #[cfg(not(feature = "base64"))]
-    assert_eq!(ndelta::decode(base, &[0x38, 4, 0]), Err(ndelta::Error::MissingFeature("base64")));
+    assert_eq!(ndelta::decode(base, &[0x70, 4, 0]), Err(ndelta::Error::MissingFeature("base64")));
     #[cfg(all(feature = "containers", not(feature = "xz")))]
-    assert_eq!(ndelta::decode(base, &[0x34, 4, 0]), Err(ndelta::Error::MissingFeature("xz")));
+    assert_eq!(ndelta::decode(base, &[0x30, 4, 0]), Err(ndelta::Error::MissingFeature("xz")));
     #[cfg(all(feature = "containers", not(feature = "zstd")))]
-    assert_eq!(ndelta::decode(base, &[0x35, 64, 4, 0]), Err(ndelta::Error::MissingFeature("zstd")));
+    assert_eq!(ndelta::decode(base, &[0x40, 64, 4, 0]), Err(ndelta::Error::MissingFeature("zstd")));
     // A container scan allowing corrected streams (flag 16).
     #[cfg(all(feature = "containers", not(feature = "corrections")))]
-    assert_eq!(ndelta::decode(base, &[0x35, 16, 4, 0]), Err(ndelta::Error::MissingFeature("corrections")));
+    assert_eq!(ndelta::decode(base, &[0x40, 16, 4, 0]), Err(ndelta::Error::MissingFeature("corrections")));
         #[cfg(not(feature = "fonts"))]
     {
-        assert_eq!(ndelta::decode(base, &[0x39, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
-        assert_eq!(ndelta::decoded_len(base.len(), &[0x39, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
+        assert_eq!(ndelta::decode(base, &[0x80, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
+        assert_eq!(ndelta::decoded_len(base.len(), &[0x80, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
     }
         // A DEX filter (3) with a map table of one byte.
     #[cfg(not(feature = "jvm"))]
-    assert_eq!(ndelta::decode(base, &[0x33, 3, 1, 0, 0x31]), Err(ndelta::Error::MissingFeature("jvm")));
-    assert_eq!(ndelta::decode(base, &[0x7f]), Err(ndelta::Error::UnsupportedVersion));
+    assert_eq!(ndelta::decode(base, &[0x20, 3, 1, 0, 0x02]), Err(ndelta::Error::MissingFeature("jvm")));
+    assert_eq!(ndelta::decode(base, &[0xa0]), Err(ndelta::Error::UnsupportedVersion));
 }
 
 /// A level-6 delta coding literals by context mixing (written by a build with `cm`) decodes

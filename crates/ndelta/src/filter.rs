@@ -16,7 +16,7 @@ use crate::prelude::*;
 use crate::Error;
 
 /// First byte of a filtered delta; the filter, then an ordinary delta follow.
-pub(crate) const FILTER_BYTE: u8 = 0x33;
+pub(crate) const FILTER_BYTE: u8 = 0x20;
 /// The ARM64 filter.
 pub(crate) const ARM64: u64 = 1;
 /// The filter of the exception table of x86-64 Windows images.

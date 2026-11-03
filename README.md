@@ -595,18 +595,22 @@ region, so a delta never grows past the input by more than a few bytes.
 
 ## Format
 
-Every delta starts with a version byte, so a decoder can refuse versions it does not know.
-Each version gets its own byte, never reused; version 1 is `0x31`. Then a varint header
-holds the size difference and the mode:
+A delta's first byte names what it is and also starts its header, so a small delta pays no
+separate version byte (format version 2; `research/FORMAT.md`). Decoders refuse first bytes they
+do not know. A core delta is either
 
-- **coded**, with literals either inline or as a separate rANS block stream;
-- **splice**, which is prefix length, removed length and inserted bytes;
-- **insert-or-remove**.
+- **coded**: a varint header with the size difference and layout, then literals inline or as a
+  separate rANS block stream;
+- **a splice**: one changed region, its header bit-packed (where: at a position, the end or
+  the start; insert or remove; the position in as many bits as the base's length needs; the
+  removed count in an Exp-Golomb code), then the inserted bytes. A one-character change in a
+  text file takes about 4 bytes, a truncation 2.
 
-Optional layers wrap an ordinary delta: `0x32`, `0x34` and `0x35` for compressed archives (which
-streams of the new file were expanded, and how to rebuild them; `0x34` adds xz, `0x35` names
-its scan by flags: PDF and PNG streams, zstd frames) and `0x33` for filters
-(ARM64 branches, PE exception tables, DEX and Java class renumbering).
+History deltas name the earlier versions they use: one byte for a single version up to 33 back
+(that byte alone: the new data is that version), else a short list. Optional layers wrap an
+ordinary delta: containers for compressed archives (which streams of the new file were expanded
+and how to rebuild them: zip, gzip, PNG, PDF, xz, zstd) and filters (ARM64 branches, PE exception
+tables, DEX and Java class renumbering).
 
 The range-coded body has no further framing and is trimmed to the bytes it needs. The format
 is not yet frozen.

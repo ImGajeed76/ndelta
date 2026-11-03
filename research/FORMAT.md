@@ -1,44 +1,63 @@
-# ndelta delta format, version 1 (draft, not frozen)
+# ndelta delta format, version 2 (draft, not frozen)
 
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
 high bit = more follows).
 
-## Version byte
+## First byte
 
-Every delta starts with one byte that names the format version. Each version gets its own
-byte, chosen when the version is made and never reused; decoders refuse bytes they do not
-know (a newer version, or not an ndelta delta). Streams carry the same byte first.
+A delta's first byte says what it is, by its lowest set bit, and shares the byte with what
+follows (a small delta pays no separate version byte). Values not listed are refused (a newer
+version, or not an ndelta delta); `0x00` is kept for a longer tag in later versions.
 
-| version | byte |
+| first byte | what |
 |---|---|
-| 1 (this document) | `0x31` |
-| container layer, version 1 (below) | `0x32` |
-| container layer, version 2: with xz streams (below) | `0x34` |
-| container layer, version 3: scan named by flags (below) | `0x35` |
-| level 0, raw operations (below) | `0x36` |
-| level 0, raw operations in segments (below) | `0x37` |
-| filter layer, version 1 (below) | `0x33` |
-| base64 layer, version 1 (below) | `0x38` |
-| font layer, version 1: TrueType outlines (below) | `0x39` |
-| zstd frame after the base (below) | `0x3a` |
-| history layer, version 1: several earlier versions (below) | `0x3b` |
+| `xxxxxxx1` | core delta, a splice: the byte starts its bit-packed header (below) |
+| `xxxxxx10` | core delta, coded: the byte starts its varint header (below) |
+| `xxxxx100` | history reference: one version `2 + (byte >> 3)` back (2-33), then any delta, or nothing (below) |
+| `0x08` | history layer: several earlier versions (below) |
+| `0x10` | container layer, version 1 (below) |
+| `0x20` | filter layer, version 1 (below) |
+| `0x30` | container layer, version 2: with xz streams (below) |
+| `0x40` | container layer, version 3: scan named by flags (below) |
+| `0x50` | level 0, raw operations (below) |
+| `0x60` | level 0, raw operations in segments (below) |
+| `0x70` | base64 layer, version 1 (below) |
+| `0x80` | font layer, version 1: TrueType outlines (below) |
+| `0x90` | zstd frame after the base (below) |
+
+Format version 1 started every delta with a separate version byte; version 2 packs the tag
+into the header (single edits of 119 text files: 4.03 instead of 6.37 bytes for a one-character
+replacement, 2.00 instead of 4.69 for a truncation). Where this document says a layer's inner
+delta "starts with the version byte", read: is a core delta.
 
 ## Header
 
-After the version byte comes one varint `h`.
+A core delta's first byte tells the two kinds apart.
 
-- `h & 1 == 1`: a **splice**. `h & 3` is the mode, `h >> 2` the size difference.
-  - `0b01` splice: varint `prefix`, varint `removed`, then the inserted bytes to the end.
-    The new data is `base[..prefix] + inserted + base[prefix + removed..]`.
-  - `0b11` insert-or-remove: varint `prefix`, then the inserted bytes. `removed` is implied:
-    the negated size difference if the new data is shorter, else 0.
-- `h & 1 == 0`: a **coded** delta. `(h >> 1) & 3` is the layout, `h >> 3` the size
-  difference:
+- Lowest bit set: a **splice**, one region changed, with a bit-packed header. Bits are read
+  least significant first, starting at that set bit; after the header comes padding to the byte, then
+  the inserted bytes, to the end of the delta (so no size field is needed):
+  - 2 bits, the kind: `0` replacement at a prefix, `1` insertion or removal at a prefix, `2` at
+    the end, `3` at the start;
+  - for kinds 1-3, 1 bit: set if the region is removed (nothing inserted), clear if inserted
+    (nothing removed);
+  - for kinds 0 and 1, the prefix in `w` bits, `w` the bit length of the base's length (0 for an
+    empty base);
+  - where something is removed, the removed count less one in Exp-Golomb with `k = 2`: `n` zero
+    bits, a one, `n` bits (`q` without its top bit, least significant first), `k` bits; the value
+    is `((q - 1) << k) | low`, `q = 2^n | those n bits`.
+
+  At the end, the prefix is `base_len - removed`; at the start, 0. The new data is
+  `base[..prefix] + inserted + base[prefix + removed..]`, and a removal must have nothing after
+  its header. (1,582 single-region edits of git histories: 4.20 header bytes each; varint fields
+  took 5.15.)
+- Lowest bits `10`: a **coded** delta: the bytes are a varint `h`. `(h >> 2) & 3` is the layout,
+  `h >> 4` the size difference:
   - `0` inline, `1` separated, `2` segmented, `3` fast.
 
-The size difference is zigzag-coded `new_len - base_len` (`(d << 1) ^ (d >> 63)`), so the
-decoder knows the output length before reading anything else.
+  The size difference is zigzag-coded `new_len - base_len` (`(d << 1) ^ (d >> 63)`), so the
+  decoder knows the output length before reading anything else.
 
 ## Shared operation model
 
@@ -555,10 +574,10 @@ then a complete delta (from its version byte on) of the group's bytes against th
 decoded as a delta of its own against `base[cursor..cursor + length]`; encoders use it for a
 deflated zip entry whose counterpart lies in that slice, with a container-layer delta inside.
 
-## Container layer (`0x32`)
+## Container layer (`0x10`)
 
 Deltas of the contents of compressed containers: gzip members and zip entries (as in `.tar.gz`,
-`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x32`.
+`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x10`.
 
 **Deflate streams of a byte string.** Scanning from position 0, at each position `i` holding
 `1f 8b 08` with flag bits 5–7 clear (gzip), or `PK 03 04` with compression method 8 (zip local
@@ -576,7 +595,7 @@ GiB of plain text has been found.
 
 **Expanded base:** the base followed by the plain texts of its streams, in order.
 
-**Delta:** `0x32`, varint `new_len`, varint `count`, then `count` triples of varints
+**Delta:** `0x10`, varint `new_len`, varint `count`, then `count` triples of varints
 `(gap, plain, corrections)`, then an ordinary delta (from its version byte on) whose output is
 the *expanded new data* when applied to the expanded base. The expanded new data is: for each
 triple in order, `gap` bytes copied as they are, then `plain` bytes of plain text; then the
@@ -592,7 +611,7 @@ The encoder expands only the streams of the new data whose compressed bytes the 
 hold as one of its own streams, and only those it can rebuild exactly; it keeps the plain
 delta if that is smaller.
 
-## Filter layer (`0x33`)
+## Filter layer (`0x20`)
 
 Base and new rewritten by a reversible filter that makes them diff better. Filter 1:
 ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
@@ -608,8 +627,8 @@ at least 64 entries in them. Filter 7: filter 2 and then the base relocations of
 images (below), at every level when both base and new have an exception table or a base
 relocation directory; encoders no longer write filter 2.
 
-**Delta:** `0x33`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
-ordinary delta (starting with `0x31`)
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
+ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
 delta gives. Both filters leave the headers they read unchanged, so the result locates the
@@ -673,11 +692,11 @@ file.
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
 
-**Filter 4 (DEX in containers)**: `0x33`, varint 4, varint `count`, then per remapped base
+**Filter 4 (DEX in containers)**: `0x20`, varint 4, varint `count`, then per remapped base
 stream a varint gap (its index among the base's deflate streams, as the container layer
 finds them, minus the previous one's index plus one; the first's is its index), a varint
 length and that many bytes of maps (as for filter 3, read against that stream's plain
-text, which must be a DEX file); then a container delta (from its `0x32` byte on). Decoding:
+text, which must be a DEX file); then a container delta (from its `0x10` byte on). Decoding:
 build the expanded base, rewrite each listed stream's plain text in place as filter 3
 rewrites a base (its length stays), and decode the container delta against that expanded
 base. The encoder pairs each expanded new stream that is a DEX file with a base DEX stream,
@@ -686,7 +705,7 @@ the pairs whose maps are not all identity.
 
 **Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
 naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class. The
-container delta may start with `0x32` or `0x34`. Encoders write filter 5; filter 4 still
+container delta may start with `0x10` or `0x30`. Encoders write filter 5; filter 4 still
 decodes.
 
 *Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
@@ -745,7 +764,7 @@ ADRP (`v & 0x9f000000 = 0x90000000`) gets its 21-bit page field (low 2 bits at 2
 high 19 at 5..24) plus or minus `pc >> 12`, modulo `2^21`. Other bits are kept, so the
 headers and the code ranges read the same before and after.
 
-### Version 2: xz streams (`0x34`)
+### Version 2: xz streams (`0x30`)
 
 As version 1, with these differences:
 
@@ -768,9 +787,9 @@ Encoders write version 2 only when some stream of either side is an xz stream, a
 level 5 (levels 4 and up before the levels were reduced to 1, 3 and 5). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
 size comes from the stream's index), then verifies a full rebuild.
 
-### Version 3: a scan named by flags (`0x35`)
+### Version 3: a scan named by flags (`0x40`)
 
-`0x35`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
+`0x40`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
 entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
@@ -981,12 +1000,12 @@ to 8 MiB) loose following; the base stream is the zip entry of the same name, el
 stream of the same kind (PNG or not, not xz) closest in plain length. Decoders skip the
 predictor's search for the taken guesses.
 
-## Base64 layer (`0x38`)
+## Base64 layer (`0x70`)
 
 Long runs of base64 text (images in Jupyter notebooks and HTML, e-mail attachments, embedded
 files) are decoded in place, in base and new data, and the delta is taken of the decoded
 data; the decoder writes each run of the new data again, byte for byte. Optional: decoders
-built without the `base64` feature refuse `0x38`.
+built without the `base64` feature refuse `0x70`.
 
 **Runs** (found in the base by the decoder exactly as by the encoder; this is part of the
 format). Characters are `A–Z a–z 0–9 + /`. A run starts at a character that does not follow a
@@ -1006,7 +1025,7 @@ character otherwise.
 last group of one byte as two, of two as three), `=` to a multiple of four if padded, cut
 into lines of the line length joined by the separator (one line if the length is 0).
 
-**Delta:** `0x38`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
+**Delta:** `0x70`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
 of the new data before the run since the previous run's end, decoded length, line length (0:
 one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`; 0 exactly
 when the line length is 0). Then an ordinary delta (any version byte above) of the decoded new
@@ -1015,9 +1034,9 @@ between runs and write each run's decoded bytes in its layout; the result must b
 bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
 the new data, and only if it gives the smaller delta.
 
-## Level 0: raw operations (`0x36`)
+## Level 0: raw operations (`0x50`)
 
-`0x36`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
+`0x50`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
 a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 - 0: `len` literal bytes follow;
 - 1: copy `len` bytes from the base at the cursor;
@@ -1028,9 +1047,9 @@ a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 The cursor starts at 0 and moves to the end of every base copy. An operation may not write
 past `new_len`.
 
-### In segments (`0x37`)
+### In segments (`0x60`)
 
-`0x37`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
+`0x60`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
 it rebuilds) and a varint `size` (the bytes of its operations), then the segments' operations
 one after another. The `len`s add up to `new_len` and the `size`s to the rest of the delta.
 Each segment's operations are as above for its own `len` bytes, with its own cursor starting at
@@ -1039,17 +1058,17 @@ Each segment's operations are as above for its own `len` bytes, with its own cur
 windows on several threads.
 
 
-## zstd frame after the base (`0x3a`)
+## zstd frame after the base (`0x90`)
 
-**Delta:** `0x3a`, then one zstd frame (RFC 8878) of the new data, with its content size
+**Delta:** `0x90`, then one zstd frame (RFC 8878) of the new data, with its content size
 declared and no dictionary ID, whose matches may reach back past the frame's start into the
 base: the frame is decoded as if the base were output already, and the new data is what it
 appends (as `zstd --patch-from` writes; libzstd decodes it with the base as reference prefix).
 The window must cover the base and the new data. Level 2 writes it for mostly new binary data
 of 1 to 32 MiB where it is clearly smaller than the coded delta. Optional: decoders built
-without the `zstd` feature refuse `0x3a`.
+without the `zstd` feature refuse `0x90`.
 
-## History layer (`0x3b`)
+## History layer (`0x08`)
 
 A delta can be decoded *after a history*: the earlier versions of the data, oldest first,
 each given whole or as a delta that rebuilds it after the versions before it. Versions are
@@ -1057,10 +1076,12 @@ named by how far back they are from the delta: 1 is the version just before it. 
 without this layer is a delta against version 1 back (its base), so a chain of ordinary deltas
 is a history as it stands.
 
-**Delta:** `0x3b`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made
+**Delta:** `0x08`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made
 against are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner
 delta: any delta but this layer, against those versions joined end to end in that order
-(nearest first). A decoder given fewer than `b_c` versions before the delta refuses it and
+(nearest first). A delta starting with a reference byte (`j << 3 | 0b100`, `j` 0-31) is one against the single
+version `j + 2` back, and its inner delta (any delta) follows. The byte alone (nothing after
+it): the new data is that version itself. A decoder given fewer than `b_c` versions before the delta refuses it and
 reports `b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
 
 The encoder names version 1 back and the earlier versions (of the last 16) that hold
@@ -1069,9 +1090,9 @@ each adds, at most 7 (fingerprint: a hash of the 16 bytes before each position w
 hash has its top 4 bits zero). It keeps the smaller of this and the ordinary delta against
 version 1 back. The fingerprints are the encoder's choice, not part of the format.
 
-## Font layer (`0x39`)
+## Font layer (`0x80`)
 
-`0x39`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
+`0x80`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
 transformed too, with that repeat threshold; 1: transformed too, its threshold chosen as the
 encoder chooses it, below; other values invalid), then a delta (version byte first) of the
 transformed new data against the transformed base (or the base as it is). The decoder

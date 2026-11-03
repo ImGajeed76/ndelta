@@ -280,7 +280,7 @@ fuzz_target!(|data: &[u8]| {
         Err(ndelta::Error::TooLarge) => {}
         Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink()).is_err()),
     }
-    let _ = ndelta::decode_with_limit(&[], data, 1 << 24);
+    let _ = ndelta::decode_with_limit(b"", data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(png_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
