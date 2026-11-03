@@ -240,15 +240,15 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
             others.push(k);
         }
     }
+    if new.len() <= SMALL_TRY && n > 1 {
+        return Ok(small(&versions, &wanted, &others, new, options));
+    }
     if others.is_empty() {
         return Ok(encode_one(before, new, options));
     }
     others.sort_unstable_by(|a, b| b.cmp(a));
-    let mut joined = Vec::with_capacity(before.len() + others.iter().map(|&k| versions[k].as_ref().map_or(0, |v| v.len())).sum::<usize>());
-    joined.extend_from_slice(before);
-    for &k in &others {
-        joined.extend_from_slice(versions[k].as_deref().expect("rebuilt"));
-    }
+    let backs: Vec<usize> = core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect();
+    let joined = join(&versions, &backs, n);
     // Both at once, as the font and base64 layers do: each alone leaves threads idle on small
     // inputs.
     let mut both = parallel(2, options.thread_count().min(2), |k| match k {
@@ -257,16 +257,72 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     });
     let inner = both.pop().expect("two deltas");
     let alone = both.pop().expect("two deltas");
-    let mut out = Vec::with_capacity(inner.len() + 2 + 3 * others.len());
+    let out = layered(&backs, &inner);
+    Ok(if out.len() < alone.len() { out } else { alone })
+}
+
+/// New data up to this size is encoded against each earlier version of the look-back alone and
+/// against all of them joined, and the smallest delta kept: fingerprints of 16 bytes miss the
+/// versions such small data shares (a 12-byte version that is an earlier one again), and each
+/// encode takes microseconds.
+const SMALL_TRY: usize = 4096;
+
+/// The smallest delta of small `new` against the version before, each other distinct version of
+/// `wanted` alone, the version before with those the fingerprints picked (`others`), or all of
+/// them joined.
+fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize], new: &[u8], options: Options) -> Vec<u8> {
+    let n = versions.len();
+    let data = |k: usize| versions[k].as_deref().expect("rebuilt");
+    let mut distinct: Vec<usize> = Vec::new();
+    for &k in wanted {
+        if !distinct.iter().any(|&j| data(j) == data(k)) {
+            distinct.push(k);
+        }
+    }
+    let mut best = encode_one(data(n - 1), new, options);
+    for &k in &distinct[1..] {
+        let delta = layered(&[n - k], &encode_one(data(k), new, options));
+        if delta.len() < best.len() {
+            best = delta;
+        }
+    }
+    if !others.is_empty() {
+        let mut picked = others.to_vec();
+        picked.sort_unstable_by(|a, b| b.cmp(a));
+        let backs: Vec<usize> = core::iter::once(1).chain(picked.iter().map(|&k| n - k)).collect();
+        let delta = layered(&backs, &encode_one(&join(versions, &backs, n), new, options));
+        if delta.len() < best.len() {
+            best = delta;
+        }
+    }
+    if distinct.len() > 2 {
+        let backs: Vec<usize> = distinct.iter().map(|&k| n - k).collect();
+        let delta = layered(&backs, &encode_one(&join(versions, &backs, n), new, options));
+        if delta.len() < best.len() {
+            best = delta;
+        }
+    }
+    best
+}
+
+/// The versions `backs` back (increasing) joined, nearest first.
+fn join(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], n: usize) -> Vec<u8> {
+    let parts: Vec<&[u8]> = backs.iter().map(|&b| versions[n - b].as_deref().expect("rebuilt")).collect();
+    parts.concat()
+}
+
+/// The layer's header naming the versions `backs` back (increasing), then `inner`.
+fn layered(backs: &[usize], inner: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(inner.len() + 2 + 2 * backs.len());
     out.push(HISTORY_BYTE);
-    write_varint(&mut out, 1 + others.len() as u64);
+    write_varint(&mut out, backs.len() as u64);
     let mut last = 0;
-    for back in core::iter::once(1).chain(others.iter().map(|&k| n - k)) {
+    for &back in backs {
         write_varint(&mut out, (back - last - 1) as u64);
         last = back;
     }
-    out.extend_from_slice(&inner);
-    Ok(if out.len() < alone.len() { out } else { alone })
+    out.extend_from_slice(inner);
+    out
 }
 
 #[cfg(test)]
@@ -337,6 +393,22 @@ mod tests {
         let plain = crate::encode(&v[6], &v[7]);
         let history = [Version::Data(&v[0]), Version::Delta(&deltas[1]), Version::Data(&v[6])];
         assert_eq!(decode(&history, &plain, usize::MAX).unwrap(), v[7]);
+    }
+
+    #[test]
+    fn small_versions_find_earlier_ones() {
+        let v: [&[u8]; 7] = [b"Hello", b"Hello World", b"Hello Wo", b"He", b"Hello World2", b"dlroW olleH", b"Hello"];
+        let mut total = 0;
+        for k in 1..v.len() {
+            let history: Vec<Version> = v[..k].iter().map(|d| Version::Data(d)).collect();
+            let delta = encode(&history, v[k], Options::default()).unwrap();
+            assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), v[k]);
+            assert!(delta.len() <= crate::encode(v[k - 1], v[k]).len());
+            total += delta.len();
+        }
+        // "Hello World2" after "He" copies from "Hello World", the last "Hello" from an earlier one.
+        let plain: usize = (1..v.len()).map(|k| crate::encode(v[k - 1], v[k]).len()).sum();
+        assert!(total < plain, "{total} vs {plain}");
     }
 
     #[test]
