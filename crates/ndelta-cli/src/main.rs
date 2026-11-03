@@ -709,6 +709,11 @@ fn after_history(
         return Err(USAGE.to_owned());
     }
     let mut files = earlier.iter().map(|path| input(path)).collect::<Result<Vec<_>, _>>()?;
+    // Rebuilt versions are allocated and freed one after another: the tuned allocator reuses
+    // their memory instead of mapping and zeroing fresh pages for each (200 versions of 1 MB:
+    // most of the time was page faults).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    malloc::tune(files.iter_mut().map(|file| bytes(file).len() as u64).sum::<u64>() + fs::metadata(last).map_or(0, |m| m.len()));
     let history: Vec<ndelta::Version> = files
         .iter_mut()
         .enumerate()
