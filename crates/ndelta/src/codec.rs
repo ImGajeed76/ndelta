@@ -117,11 +117,24 @@ const REMOVED_MAX: usize = 64;
 /// Bytes before the removed text that the second length prediction looks for too.
 const PREDICT_CONTEXT: usize = 4;
 /// Each length prediction searches at most this far into the base (the copies between the
-/// places of an edit in text are shorter),
+/// places of an edit in text are shorter).
 const PREDICT_WINDOW: usize = 64 << 10;
-/// and a stream's predictions at most this many base bytes in all, so that a hostile delta
-/// cannot make the decoder search without end.
+/// The encoder searches at most this many base bytes for a stream's predictions, and codes
+/// the flags of the rest as misses (the decoder searches only for hits, so a hostile delta
+/// makes it search at most the bytes it writes and one window).
 const PREDICT_BUDGET: usize = 16 << 20;
+
+/// A length prediction ([`Model::predictions`]): the copy runs from `offset` to where the
+/// key `base[key_at.0..key_at.1]` next occurs in `base[from..to]`, plus the `context` bytes
+/// before the removed text it holds.
+#[derive(Clone, Copy, Debug)]
+struct Prediction {
+    key_at: (usize, usize),
+    from: usize,
+    to: usize,
+    offset: usize,
+    context: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct State {
@@ -669,7 +682,7 @@ pub(crate) struct Model {
     target_dist_prices: NumPrices,
     epoch: u32,
     copies: u32,
-    /// Base bytes searched for predicted lengths so far (at most `PREDICT_BUDGET`).
+    /// Base bytes the encoder searched for predicted lengths so far (at most `PREDICT_BUDGET`).
     searched: usize,
     /// The last search for each kind of prediction ([`Model::predicted_len`]).
     searches: [Option<Search>; 2],
@@ -837,62 +850,55 @@ impl Model {
         self.encode_copy_body(enc, st, (copy, len), base);
     }
 
-    /// The length a base copy from `offset` would have if it ended where the text `st`
-    /// remembers as removed (with `context` bytes before it) occurs next in the base, if at
-    /// least `min`: an edit made again further on, as a rename or a replacement all over a
-    /// file is. Both sides search alike, within `PREDICT_WINDOW` and `PREDICT_BUDGET`.
-    fn predicted_len(
-        &mut self,
-        base: &[u8],
-        (start, len): (usize, usize),
-        offset: usize,
-        context: usize,
-        min: usize,
-    ) -> Option<usize> {
-        let key_at = (start.checked_sub(context)?, start + len);
-        let key = base.get(key_at.0..key_at.1)?;
-        let from = offset.checked_add(min.saturating_sub(context))?;
-        let to = base.len().min(from.saturating_add(PREDICT_WINDOW));
-        if from >= to || self.searched >= PREDICT_BUDGET {
-            return None;
-        }
-        let slot = usize::from(context > 0);
-        let found = Search::find(&mut self.searches[slot], base, key_at, from, to);
-        self.searched += found.map_or(to - from, |p| p - from + key.len());
-        found.map(|p| p - offset + context)
-    }
-
-    /// The length predictions for a copy from `offset` with at least `min` bytes: without and
-    /// with context, the second only where it differs.
-    fn predictions(
-        &mut self,
-        base: &[u8],
-        st: &State,
-        offset: usize,
-        min: usize,
-    ) -> [Option<usize>; 2] {
+    /// The searches that predict the length of a base copy from `offset` with at least `min`
+    /// bytes: for the text `st` remembers as removed, without and with `PREDICT_CONTEXT` bytes
+    /// before it (an edit made again further on, as a rename or a replacement all over a file
+    /// is). A predicted length runs to the key's next occurrence in its window.
+    fn predictions(&self, base: &[u8], st: &State, offset: usize, min: usize) -> [Option<Prediction>; 2] {
         // Binary data repeats few edits: its copies' flags cost more than they saved (an
         // executable's delta 473 bytes larger, decoded 6% slower), and the searches took a fifth
         // of a font's decode. Text is what has near target distances (`InlineModels::
         // exact_targets` off); binary contexts alone missed binaries that changed little.
-        let Some(removed) = st
+        let Some((start, len)) = st
             .removed_for(offset)
             .filter(|_| self.predicting && !self.p.binary && self.p.near)
         else {
             return [None; 2];
         };
+        let key = |context: usize| {
+            let key_at = (start.checked_sub(context)?, start + len);
+            base.get(key_at.0..key_at.1)?;
+            let from = offset.checked_add(min.saturating_sub(context))?;
+            let to = base.len().min(from.saturating_add(PREDICT_WINDOW));
+            (from < to).then_some(Prediction { key_at, from, to, offset, context })
+        };
         // A single removed byte occurs again anywhere; with the bytes before it, it is an edit.
-        let first = (removed.1 > 1)
-            .then(|| self.predicted_len(base, removed, offset, 0, min))
-            .flatten();
-        let second = self
-            .predicted_len(base, removed, offset, PREDICT_CONTEXT, min)
-            .filter(|&p| Some(p) != first);
-        [first, second]
+        [key(0).filter(|_| len > 1), key(PREDICT_CONTEXT)]
+    }
+
+    /// The length `prediction` gives, if its key occurs in its window.
+    fn predicted_len(&mut self, base: &[u8], prediction: Prediction) -> Option<usize> {
+        let Prediction { key_at, from, to, offset, context } = prediction;
+        let slot = usize::from(context > 0);
+        Search::find(&mut self.searches[slot], base, key_at, from, to).map(|p| p + context - offset)
+    }
+
+    /// [`Model::predicted_len`] for the encoder, within `PREDICT_BUDGET`.
+    fn predicted_len_budgeted(&mut self, base: &[u8], prediction: Prediction) -> Option<usize> {
+        if self.searched >= PREDICT_BUDGET {
+            return None;
+        }
+        let len = self.predicted_len(base, prediction);
+        let key = prediction.key_at.1 - prediction.key_at.0;
+        self.searched += len.map_or(prediction.to - prediction.from, |l| l + prediction.offset - prediction.context - prediction.from + key);
+        len
     }
 
     /// Codes whether `len` is one of the predicted lengths of a copy from `offset` (class
     /// `class` of `OpProbs::len_predicted`); true if it is, and nothing else is to be coded.
+    /// Each prediction's flag is coded whether or not its key occurs: the decoder searches only
+    /// for a length the flag says is the prediction, so its searches cover at most the bytes
+    /// it copies.
     fn encode_predicted(
         &mut self,
         enc: &mut Encoder,
@@ -907,16 +913,14 @@ impl Model {
                 return true;
             }
         }
-        let [first, second] = self.predictions(base, st, offset, min);
-        if let Some(p) = first {
-            enc.bit(&mut self.p.len_predicted[0][class], p == len);
-            if p == len {
-                return true;
+        for (i, prediction) in self.predictions(base, st, offset, min).into_iter().enumerate() {
+            if let Some(prediction) = prediction {
+                let hit = self.predicted_len_budgeted(base, prediction) == Some(len);
+                enc.bit(&mut self.p.len_predicted[i][class], hit);
+                if hit {
+                    return true;
+                }
             }
-        }
-        if let Some(p) = second {
-            enc.bit(&mut self.p.len_predicted[1][class], p == len);
-            return p == len;
         }
         false
     }
@@ -928,18 +932,19 @@ impl Model {
         (st, base): (&State, &[u8]),
         offset: usize,
         (class, min): (usize, usize),
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, Error> {
         let rest = self.rest_len.saturating_sub(st.pos);
         if rest >= REST_MIN && dec.bit(&mut self.p.len_rest[class]) {
-            return Some(rest);
+            return Ok(Some(rest));
         }
-        let [first, second] = self.predictions(base, st, offset, min);
-        if let Some(p) = first
-            && dec.bit(&mut self.p.len_predicted[0][class])
-        {
-            return Some(p);
+        for (i, prediction) in self.predictions(base, st, offset, min).into_iter().enumerate() {
+            if let Some(prediction) = prediction
+                && dec.bit(&mut self.p.len_predicted[i][class])
+            {
+                return self.predicted_len(base, prediction).map(Some).ok_or(Error::Corrupt);
+            }
         }
-        second.filter(|_| dec.bit(&mut self.p.len_predicted[1][class]))
+        Ok(None)
     }
 
     /// Codes the number of literals before the next copy, in the separated-literal layout.
@@ -1683,7 +1688,7 @@ fn decode_copy(
     let remaining = (new_len - out.len()) as u64;
     let p = &mut model.p;
     let (copy, len) = if dec.bit(&mut p.is_rep0[s]) {
-        let len = match model.decode_predicted(dec, (st, base), st.reps[0], (0, 1)) {
+        let len = match model.decode_predicted(dec, (st, base), st.reps[0], (0, 1))? {
             Some(len) => len as u64,
             None => model.p.len[0].decode(dec) + 1,
         };
@@ -1694,7 +1699,7 @@ fn decode_copy(
             return Err(Error::Corrupt);
         }
         let offset = st.base_offset(Src::Rep(i)).unwrap_or(0);
-        let len = match model.decode_predicted(dec, (st, base), offset, (1, 1)) {
+        let len = match model.decode_predicted(dec, (st, base), offset, (1, 1))? {
             Some(len) => len as u64,
             None => model.p.len[1].decode(dec) + 1,
         };
@@ -1719,7 +1724,7 @@ fn decode_copy(
     } else if let Some(repeat) = st.repeat_delta()
         && dec.bit(&mut p.is_delta_rep[s])
     {
-        let len = match model.decode_predicted(dec, (st, base), repeat, (2, MIN_BASE_COPY)) {
+        let len = match model.decode_predicted(dec, (st, base), repeat, (2, MIN_BASE_COPY))? {
             Some(len) => len as u64,
             None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),
         };
@@ -1735,7 +1740,7 @@ fn decode_copy(
         };
         #[allow(clippy::cast_possible_truncation)]
         let offset = offset.min(u64::MAX >> 1) as usize;
-        let len = match model.decode_predicted(dec, (st, base), offset, (2, MIN_BASE_COPY)) {
+        let len = match model.decode_predicted(dec, (st, base), offset, (2, MIN_BASE_COPY))? {
             Some(len) => len as u64,
             None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),
         };

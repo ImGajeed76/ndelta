@@ -155,20 +155,21 @@ copy from `o` codes, after its source and before its length, whether its length 
 predicted one. The removed text `r` is what `removed` would become for this copy (`(last_end,
 o − last_end)` if `last_end < o ≤ last_end + 64`, else `removed` as it is; none if its length
 is 0). With `m` the copy's least length (1 for repeats, 4 for other base copies), the
-prediction for context `c` searches the base from `f = o + max(m − c, 0)` for the bytes
-`base[r.start − c .. r.end]` within `f .. min(f + 65536, base length)`; found at `f + j`,
-the prediction is `f + j + c − o`: the copy ends where the removed text (with `c` bytes
-before it) occurs next. The first prediction (`c = 0`) exists only if `r` is at least 2
-bytes long, the second (`c = 4`, only if `r.start ≥ 4`) only where it differs from the first.
+prediction for context `c` exists if `r.start ≥ c` and `f = o + max(m − c, 0)` is below the
+base length; it searches the base for the bytes `base[r.start − c .. r.end]` within
+`f .. min(f + 65536, base length)`; found at `f + j`, the predicted length is `f + j + c − o`:
+the copy ends where the removed text (with `c` bytes before it) occurs next. The first
+prediction (`c = 0`) exists only if `r` is at least 2 bytes long, the second (`c = 4`) as
+said. Whether a prediction exists does not depend on the search: a decoder searches only for
+a prediction whose flag is set, and a set flag whose bytes do not occur in the window is
+corrupt.
 First, where the stream still has at least 16 bytes to come (`rest`, the stream's length less
 the output so far; inline layout only, not the separated layout's ops stream), a flag says
 whether the copy runs to the end (its length is `rest`; per copy class, starting at probability
 4064/4096 of not, update count 2); if set, nothing more is coded for the length. Then each
 existing prediction in turn codes a flag (per prediction and copy class: cursor, other
 repeat, other base copy; starting at probability 3800/4096 of not the predicted length,
-update count 2); a set flag gives the length, and nothing more is coded for it. A stream's
-searches stop for good once they have covered 16 MiB of base bytes (counting each search as
-far as the end of the match, or its whole window if none).
+update count 2); a set flag gives the length, and nothing more is coded for it.
 
 ## Separated layout
 
