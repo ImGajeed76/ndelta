@@ -98,6 +98,60 @@ fn elf(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
     data
 }
 
+/// A PE32+ image with one base-relocation table: `pages` blocks of `offsets` (DIR64 entries).
+fn pe(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
+    let raw = 0x400;
+    let mut table = Vec::new();
+    for &page in pages {
+        table.extend_from_slice(&page.to_le_bytes());
+        table.extend_from_slice(&(8 + 2 * offsets.len() as u32).to_le_bytes());
+        for &o in offsets {
+            table.extend_from_slice(&(0xa000 | o).to_le_bytes());
+        }
+    }
+    let mut data = vec![0u8; raw];
+    data[..2].copy_from_slice(b"MZ");
+    data[0x3c] = 0x40;
+    data[0x40..0x44].copy_from_slice(b"PE\0\0");
+    data[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    data[0x46] = 1;
+    data[0x54] = 0xf0;
+    let header = 0x58;
+    data[header..header + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+    data[header + 108] = 16;
+    let size = table.len() as u32;
+    data[header + 152..header + 156].copy_from_slice(&0x1000u32.to_le_bytes());
+    data[header + 156..header + 160].copy_from_slice(&size.to_le_bytes());
+    let section = header + 0xf0;
+    for (k, v) in [size, 0x1000, size, raw as u32].iter().enumerate() {
+        data[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&table);
+    data
+}
+
+/// A PNG chunk: length, type, data, CRC.
+fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let mut typed = kind.to_vec();
+    typed.extend_from_slice(data);
+    out.extend_from_slice(&typed);
+    out.extend_from_slice(&crc32(&typed).to_be_bytes());
+}
+
+/// An 8-bit grey PNG of `rows` (filter byte 0 each), its zlib stream at level 6.
+fn png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&(rows.len() as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    chunk(&mut out, *b"IHDR", &ihdr);
+    let raw: Vec<u8> = rows.iter().flat_map(|r| core::iter::once(0).chain(r.iter().copied())).collect();
+    chunk(&mut out, *b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
 /// Base64 lines of `bytes` (76 characters a line), between text.
 fn base64_doc(bytes: &[u8], seed: u64) -> Vec<u8> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -143,6 +197,21 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     ];
     #[cfg(feature = "xz")]
     cases.push(("xz", xz(&a), xz(&a2)));
+    #[cfg(feature = "zstd")]
+    {
+        let zstd = |plain: &[u8]| ndelta_zstd::compress_stream(plain, 3, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+        cases.push(("zstd", zstd(&a), zstd(&a2)));
+    }
+    let pages: Vec<u32> = (0..40).map(|k| 0x1000 * (k + 1)).collect();
+    let moved: Vec<u32> = pages.iter().map(|p| p + 0x1000).collect();
+    let offsets: Vec<u16> = (0..60).map(|k| 8 * k).collect();
+    cases.push(("pe-relocations", pe(&pages, &offsets), pe(&moved, &offsets)));
+    let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
+    let mut rows2 = rows.clone();
+    for r in &mut rows2[20..28] {
+        r[10..30].fill(255);
+    }
+    cases.push(("png", png(64, &rows), png(64, &rows2)));
     cases
 }
 
@@ -220,6 +289,24 @@ fn stored_layer_deltas_decode_and_are_written_again() {
             assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "{name} level {level}");
         }
     }
+}
+
+/// Large binary data in segments (four threads) and through the stream encoder.
+#[test]
+fn stored_large_deltas_decode_and_are_written_again() {
+    let base = binary(51, 3 << 20);
+    let mut new = base.clone();
+    for at in (10_000..base.len() - 100).step_by(70_000) {
+        new.splice(at..at + 10, b"a changed run of bytes".iter().copied());
+    }
+    let options = ndelta::Options::level(3).threads(4);
+    let delta = ndelta::encode_with(&base, &new, options);
+    let stored = check("large-segmented-3.delta", &delta);
+    assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+    let mut streamed = Vec::new();
+    ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut streamed, options).unwrap();
+    let stored = check("large-stream-3.delta", &streamed);
+    assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
 }
 
 #[test]
