@@ -169,10 +169,18 @@ def smooth(groups):
         out[ctx] = collections.Counter(mixed)
     return out
 
-def emit_tables(groups, count):
+# The copy-length code "to the end of the output" (fast.rs LEN_REST): frequency REST_FREQ in
+# every non-empty length table, taken from its most frequent code.
+LEN_REST, REST_FREQ = LEN_CODES, 8
+
+def emit_tables(groups, count, rest=False):
     out = ["&["]
     for ctx in range(count):
         freqs = normalize(groups.get(ctx, collections.Counter()))
+        if rest and freqs:
+            top = max(range(len(freqs)), key=lambda k: freqs[k][1])
+            freqs[top] = (freqs[top][0], freqs[top][1] - REST_FREQ)
+            freqs.append((LEN_REST, REST_FREQ))
         body = ", ".join(f"({s}, {f})" for s, f in freqs)
         out.append(f"        &[{body}],")
     out.append("    ]")
@@ -216,7 +224,7 @@ with open(sys.argv[1], "w") as fh:
         fh.write("        ],\n")
         fh.write("        runs: " + emit_tables(runs, 6) + ",\n")
         fh.write("        sources: " + emit_tables(srcs, 7) + ",\n")
-        fh.write("        lengths: " + emit_tables(lens, 6) + ",\n")
+        fh.write("        lengths: " + emit_tables(lens, 6, rest=True) + ",\n")
         fh.write("        literals: " + emit_tables(smooth(lits), LITERAL_CONTEXTS) + ",\n")
         fh.write("    },\n")
     fh.write("];\n")

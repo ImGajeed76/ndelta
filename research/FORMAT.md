@@ -368,7 +368,11 @@ Then per sequence:
 
 Run, length and distance values use zstd-style codes: exact below 16, then two codes per
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape
-followed by its raw value.
+followed by its raw value. Copy lengths (length minus one) have one more code after those,
+136: the copy runs to the end of the output (its length is implied; every trained length table
+gives it frequency 8, taken from its most frequent code; the escape is 137). Encoders use it
+for a copy to the end whose length code has at least 3 raw bits (1,039 real small deltas:
+-3.2%; text360 at levels 1 and 3 and exec40 unchanged within 0.02%).
 
 ### Second form (table set 3, twice)
 

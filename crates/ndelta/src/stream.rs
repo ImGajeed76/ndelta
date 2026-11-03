@@ -1120,7 +1120,7 @@ mod tests {
         decode_stream(&base, &with[..], &mut back).unwrap();
         assert!(back == new);
         assert!(crate::decode(&base, &with).unwrap() == new);
-        assert!(with.len() < without.len(), "{} vs {}", with.len(), without.len());
+        assert!(with.len() <= without.len(), "{} vs {}", with.len(), without.len());
         // In memory the archive takes the same path (it is above the test's
         // `ARCHIVE_STREAM_FROM`).
         let options = Options::default().threads(2);

@@ -42,6 +42,12 @@ const ESC_FREQ: u16 = 1;
 /// Each power of two above 16 is split into `1 << SUB_BITS` codes.
 const SUB_BITS: u32 = 1;
 pub(crate) const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
+/// The copy-length code after the others: the copy runs to the end of the output (its length is
+/// implied). 299 of 300 real small deltas end with such a copy, whose length took a code and
+/// ~13 raw bits; this code costs ~7 (frequency 8 of 1024 in every trained length table).
+const LEN_REST: usize = LEN_CODES;
+/// Copy lengths' alphabet: the length codes and [`LEN_REST`].
+const COPY_LEN_CODES: usize = LEN_CODES + 1;
 /// Source codes: the four repeats, the diagonal, the last base copy's distance from the
 /// cursor again, the last target distance again, then distance codes.
 const SRC_REPEAT_DELTA: usize = 5;
@@ -51,6 +57,10 @@ const SRC_CODES: usize = SRC_DISTANCES + 3 * LEN_CODES;
 const LEN_ESC_BITS: u32 = 8;
 const SRC_ESC_BITS: u32 = 9;
 const LIT_ESC_BITS: u32 = 8;
+
+/// A copy to the end takes [`LEN_REST`] where its length code has at least this many raw bits
+/// (shorter ones cost about as much coded).
+const REST_FROM_BITS: u32 = 3;
 
 /// Code of a length-like value and how many raw bits follow it: exact below 16, then the
 /// power of two and the next `SUB_BITS` bits.
@@ -201,7 +211,7 @@ static INDEXES: [[crate::fse::Index; SET_TABLES]; SETS.len()] = {
         let groups: [(Trained, usize); GROUPS] = [
             (SETS[s].runs, LEN_CODES),
             (SETS[s].sources, SRC_CODES),
-            (SETS[s].lengths, LEN_CODES),
+            (SETS[s].lengths, COPY_LEN_CODES),
             (SETS[s].literals, 256),
         ];
         let mut k = 0;
@@ -261,7 +271,7 @@ fn set_tables(set: usize) -> &'static Tables {
         literal_context: &trained.literal_context,
         runs: group(trained.runs, runs, LEN_CODES),
         sources: group(trained.sources, sources, SRC_CODES),
-        lengths: group(trained.lengths, lengths, LEN_CODES),
+        lengths: group(trained.lengths, lengths, COPY_LEN_CODES),
         literals: group(trained.literals, literals, 256),
     })
 }
@@ -272,7 +282,7 @@ const RUNS_GROUP: usize = 0;
 const SOURCES_GROUP: usize = 1;
 const LENGTHS_GROUP: usize = 2;
 const LITERALS_GROUP: usize = 3;
-const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256];
+const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, COPY_LEN_CODES, 256];
 const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
 
 /// A symbol or raw bits, before tables are chosen.
@@ -1012,7 +1022,11 @@ fn write_ops(
         if code >= SRC_DISTANCES {
             w.put_bits(value, len_code(value).1);
         }
-        w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
+        if i + len == new.len() && len_code(len as u64 - 1).1 >= REST_FROM_BITS {
+            w.symbol(LENGTHS_GROUP, kind_of(src), LEN_REST);
+        } else {
+            w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
+        }
         if let Some((base, model, decisions)) = approx.as_mut()
             && let Some(offset) = st.base_offset(src)
         {
@@ -1089,7 +1103,7 @@ fn all_prices() -> &'static [Prices] {
                 literal_context: &t.literal_context,
                 runs: group(t.runs, LEN_CODES, LEN_ESC_BITS),
                 sources: group(t.sources, SRC_CODES, SRC_ESC_BITS),
-                lengths: group(t.lengths, LEN_CODES, LEN_ESC_BITS),
+                lengths: group(t.lengths, COPY_LEN_CODES, LEN_ESC_BITS),
                 literals: group(t.literals, 256, LIT_ESC_BITS),
             })
             .collect()
@@ -1719,8 +1733,14 @@ pub(crate) fn decode_into(
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(&mut r, &mut sources[ctx], &st)?;
-        let len = read_length(&mut r, &mut lengths[kind_of(src)])?.saturating_add(1);
-        let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+        let len = match escaped(&mut r, &mut lengths[kind_of(src)], COPY_LEN_CODES, LEN_ESC_BITS) {
+            LEN_REST => new_len - out.len(),
+            code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .ok_or(Error::Corrupt)?,
+            _ => return Err(Error::Corrupt),
+        };
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }
