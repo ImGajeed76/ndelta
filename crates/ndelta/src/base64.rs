@@ -200,6 +200,19 @@ fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out:
     }
 }
 
+/// Whether all 8 bytes of `block` are base64 characters, without a branch per byte: per
+/// byte, the high bit of `y + (0x80 - lo)` says `y >= lo` and that of `y + (0x7f - hi)` says
+/// `y > hi`, for `y` the byte without its high bit (no carry crosses bytes).
+fn all_chars(block: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = ONES * 0x80;
+    let x = u64::from_le_bytes(block.try_into().expect("8 bytes"));
+    let y = x & !HIGH;
+    let within = |lo: u8, hi: u8| (y + ONES * u64::from(0x80 - lo)) & !(y + ONES * u64::from(0x7f - hi));
+    let chars = within(b'A', b'Z') | within(b'a', b'z') | within(b'0', b'9') | within(b'+', b'+') | within(b'/', b'/');
+    chars & !x & HIGH == HIGH
+}
+
 /// Where the next stretch of at least `MIN_LINE` characters starts from `from` on (one that
 /// started before `from` does not count): where a run can start, as a shorter first line and
 /// its padding are under `MIN_RUN`. Such a stretch holds an aligned block of 8 characters, so
@@ -209,7 +222,7 @@ fn next_line(data: &[u8], from: usize) -> Option<usize> {
     let mut block = from / 8;
     while (block + 1) * 8 <= data.len() {
         let at = block * 8;
-        if !data[at..at + 8].iter().all(|&b| is_char(b)) {
+        if !all_chars(&data[at..at + 8]) {
             block += 1;
             continue;
         }
@@ -508,6 +521,17 @@ mod tests {
                 (x >> 16) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn blocks_of_characters() {
+        for b in 0..=255u8 {
+            for at in 0..8 {
+                let mut block = *b"QUJDRA+/";
+                block[at] = b;
+                assert_eq!(all_chars(&block), is_char(b), "{b} at {at}");
+            }
+        }
     }
 
     #[test]
