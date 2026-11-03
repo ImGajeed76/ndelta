@@ -181,6 +181,118 @@ fn base64_doc(bytes: &[u8], seed: u64) -> Vec<u8> {
     out
 }
 
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// A small DEX file: `strings` sorted names, a type per name, one proto, a field and a
+/// method per type, one class whose methods run code referencing them all.
+fn dex(strings: &[String], seed: u64) -> Vec<u8> {
+    let n = strings.len();
+    let mut rng = Rng(seed);
+    let (str_off, type_off) = (0x70, 0x70 + 4 * n);
+    let proto_off = type_off + 4 * n;
+    let field_off = proto_off + 12;
+    let method_off = field_off + 8 * n;
+    let class_off = method_off + 8 * n;
+    let data_off = class_off + 32;
+    let mut d = vec![0u8; data_off];
+    d[..8].copy_from_slice(b"dex\n035\0");
+    #[allow(clippy::cast_possible_truncation)]
+    let put = |d: &mut Vec<u8>, at: usize, v: usize| {
+        d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    };
+    let tables = [
+        (n, str_off),
+        (n, type_off),
+        (1, proto_off),
+        (n, field_off),
+        (n, method_off),
+        (1, class_off),
+    ];
+    for (k, (count, off)) in tables.into_iter().enumerate() {
+        put(&mut d, 0x38 + 8 * k, count);
+        put(&mut d, 0x3c + 8 * k, off);
+    }
+    for (i, name) in strings.iter().enumerate() {
+        let at = d.len();
+        put(&mut d, str_off + 4 * i, at);
+        #[allow(clippy::cast_possible_truncation)]
+        d.push(name.len() as u8);
+        d.extend_from_slice(name.as_bytes());
+        d.push(0);
+        put(&mut d, type_off + 4 * i, i);
+        #[allow(clippy::cast_possible_truncation)]
+        let i16 = (i as u16).to_le_bytes();
+        d[field_off + 8 * i..field_off + 8 * i + 2].copy_from_slice(&i16);
+        d[field_off + 8 * i + 2..field_off + 8 * i + 4].copy_from_slice(&i16);
+        put(&mut d, field_off + 8 * i + 4, i);
+        d[method_off + 8 * i..method_off + 8 * i + 2].copy_from_slice(&i16);
+        put(&mut d, method_off + 8 * i + 4, i);
+    }
+    while !d.len().is_multiple_of(4) {
+        d.push(0);
+    }
+    // Code: per method, a few instructions referencing strings, types, fields and methods.
+    let mut codes = Vec::new();
+    for _ in 0..n {
+        let at = d.len();
+        let mut insns: Vec<u16> = Vec::new();
+        for _ in 0..12 {
+            #[allow(clippy::cast_possible_truncation)]
+            let target = rng.below(n) as u16;
+            match rng.below(4) {
+                0 => insns.extend([0x001a, target]),
+                1 => insns.extend([0x0022, target]),
+                2 => insns.extend([0x0152, target]),
+                _ => insns.extend([0x106e, target, 0]),
+            }
+        }
+        insns.push(0x000e);
+        d.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        #[allow(clippy::cast_possible_truncation)]
+        d.extend_from_slice(&(insns.len() as u32).to_le_bytes());
+        d.extend(insns.iter().flat_map(|u| u.to_le_bytes()));
+        while !d.len().is_multiple_of(4) {
+            d.push(0);
+        }
+        codes.push(at);
+    }
+    let class_data = d.len();
+    put(&mut d, class_off + 24, class_data);
+    let uleb = |d: &mut Vec<u8>, mut v: usize| loop {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            d.push(b);
+            break;
+        }
+        d.push(b | 0x80);
+    };
+    for v in [0, 0, n, 0] {
+        uleb(&mut d, v);
+    }
+    for (i, &code) in codes.iter().enumerate() {
+        uleb(&mut d, usize::from(i > 0));
+        uleb(&mut d, 1);
+        uleb(&mut d, code);
+    }
+    d
+}
+
 /// The cases with layers: name, base, new.
 fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let (a, b) = (text(11, 300), text(12, 300));
@@ -228,6 +340,13 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     cases.push(("class", class12.clone(), class13.clone()));
     let jar = |class: &[u8]| zip(&[("org/slf4j/spi/DefaultLoggingEventBuilder.class", class), ("a.txt", &b)]);
     cases.push(("jar", jar(&class12), jar(&class13)));
+    let names: Vec<String> = (0..600).map(|i| format!("name{i:05}")).collect();
+    let mut more = names.clone();
+    for k in [3, 150, 151, 420] {
+        more.push(format!("name{k:05}x"));
+    }
+    more.sort();
+    cases.push(("dex", dex(&names, 7), dex(&more, 7)));
     cases
 }
 
