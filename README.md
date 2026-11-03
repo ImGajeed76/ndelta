@@ -641,8 +641,12 @@ The code is lint-clean under `clippy::pedantic`. Decoding validates every operat
 the base and the output size. Randomized roundtrip tests, corruption tests (bit flips,
 truncation, random garbage) and a synthetic recompiled-binary stress test run with `cargo test`
 and the examples, and `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes, roundtrips
-at every level, containers, inflate, deflate and corrections; the decoder returns an error
-rather than panicking.
+at every level, histories, containers, inflate, deflate and corrections; the decoder returns an
+error rather than panicking, and a delta cut short is refused rather than decoded short.
+`tests/golden.rs` keeps 94 stored deltas (every kind of delta and every layer: edits, coded
+levels 0-6, histories, zip, gzip, xz, zstd, PNG, PDF, ELF and PE relocations, Java classes, DEX,
+base64, fonts, segmented and streamed deltas) that every build must decode and write again byte
+for byte, so a change to the format cannot slip in unnoticed.
 
 ## License
 
