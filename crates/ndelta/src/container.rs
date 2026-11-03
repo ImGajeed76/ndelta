@@ -1128,7 +1128,7 @@ pub(crate) fn encode(
     if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
         return Err(scan.png);
     }
-    let inner = crate::encode_one(&base_plain, &body, options.containers(false));
+    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: new {rebuilt} base {} delta {} work {work}", base_plain.len(), inner.len());
