@@ -30,6 +30,30 @@ ndelta decode --max-output 2G old.bin patch -o new.bin   # refuse deltas that re
 ndelta --help
 ```
 
+**Histories.** A delta can also be made *after a history*: the earlier versions, oldest
+first, each given whole or as the delta that rebuilds it. The encoder looks at the last 16 and
+copies from any that hold parts of the new version the one before lacks (the other parent of a
+merge, text that came back); each delta records how far back it reaches, and decoding rebuilds
+only the versions it needs. An ordinary delta is one after the version before it, so a chain of
+deltas is already a history.
+
+```rust
+use ndelta::Version;
+let history = [Version::Data(&v1), Version::Delta(&d2), Version::Data(&v3)];
+let d4 = ndelta::encode(&history, &v4)?;      // one version or a history: same functions
+assert_eq!(ndelta::decode(&history, &d4)?, v4);
+```
+
+```
+ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4    # earlier versions: files, or -d DELTA
+ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt
+```
+
+Per-file git histories (every commit touching the file, oldest first, level 3): 0.86x the bytes
+of deltas against the version before (lix), 0.92x (rust-analyzer), 0.98x (rails), 0.99x (tokio),
+never larger; merge commits against both parents 0.21x (median per file 0.38x) of a delta against
+the first parent (2026-11-03).
+
 A few bytes of delta can describe gigabytes of output, as with any compressed format: for
 deltas from untrusted sources use `decode_with_limit` / `decode_stream_with_limit` in the
 library and `--max-output` on the command line, which refuse such deltas before decoding.

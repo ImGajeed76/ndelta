@@ -1103,7 +1103,7 @@ pub(crate) fn encode(
     if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
         return Err(scan.png);
     }
-    let inner = crate::encode_with(&base_plain, &body, options.containers(false));
+    let inner = crate::encode_one(&base_plain, &body, options.containers(false));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: new {rebuilt} base {} delta {} work {work}", base_plain.len(), inner.len());
@@ -1122,7 +1122,7 @@ fn beyond_budget((base, new): (&[u8], &[u8]), work: usize, budget: usize, new_le
     if options.tuned().level != 2 || budget == usize::MAX {
         return false;
     }
-    let quick = crate::encode_with(base, new, Options { level: 1, ..options.containers(false) });
+    let quick = crate::encode_one(base, new, Options { level: 1, ..options.containers(false) });
     let least = quick.len() * INNER_FLOOR_PERCENT / 100;
     let floor = least + crate::rebuild_charge(least, work, new_len);
     floor >= budget && floor.saturating_mul(crate::CONTAINER_SURE) > new_len
@@ -1232,7 +1232,7 @@ fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &St
         Some(b) => (&b.plain, &base[b.start..b.start + b.len]),
         None => (&[], &[]),
     };
-    (crate::encode_with(base_plain, &s.plain, quick).len(), crate::encode_with(base_raw, raw, quick).len())
+    (crate::encode_one(base_plain, &s.plain, quick).len(), crate::encode_one(base_raw, raw, quick).len())
 }
 
 /// What rebuilds the `compressed` bytes of stream `s` from its plain text, if they can be
@@ -1708,7 +1708,7 @@ pub(crate) fn decode(
     let base_places = own_places(&places, &ranges, &base_plain, remaps);
     // The same bound as the scan's (`Scan::big` raises it).
     let (_, max_plain) = limits(scan);
-    let body = crate::decode_with_limit(
+    let body = crate::decode_one(
         &base_plain,
         delta.get(pos..).ok_or(Error::Truncated)?,
         max_plain.saturating_add(new_len),
@@ -1838,7 +1838,7 @@ mod tests {
             let settings = Settings { level: 9, tool, ..Settings::default() };
             let (base, target) = (gzip_with(&old, settings), gzip_with(&new, settings));
             for level in [2u8, 3, 5] {
-                let delta = crate::encode_with(&base, &target, crate::Options::level(level));
+                let delta = crate::encode_one(&base, &target, crate::Options::level(level));
                 let kind = first_kind(&delta);
                 assert!(if level < 5 { kind == 10 } else { matches!(kind, 3 | 10) }, "{tool:?} level {level}: kind {kind}");
                 assert_eq!(crate::decode(&base, &delta).unwrap(), target, "{tool:?} level {level}");
@@ -1856,7 +1856,7 @@ mod tests {
         new[150_000] = b'#';
         let (base, target) = (gzip(&old, 6), gzip(&new, 6));
         let delta = crate::encode(&base, &target);
-        let plain = crate::encode_with(&base, &target, crate::Options::default().containers(false));
+        let plain = crate::encode_one(&base, &target, crate::Options::default().containers(false));
         assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
         assert!(matches!(delta[1], 16 | 48), "{}", delta[1]);
         assert!(
@@ -1924,13 +1924,13 @@ mod tests {
         for (level, version) in [(20, ndelta_zstd::Libzstd::V1_5_7), (19, ndelta_zstd::Libzstd::V1_5_6), (16, ndelta_zstd::Libzstd::V1_5_7)] {
             let base = ndelta_zstd::compress_stream(&old, level, version).unwrap();
             let target = ndelta_zstd::compress_stream(&new, level, version).unwrap();
-            let delta = crate::encode_with(&base, &target, crate::Options::level(6));
+            let delta = crate::encode_one(&base, &target, crate::Options::level(6));
             assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE, "level {level}");
-            let asked = crate::encode_with(&base, &target, crate::Options::level(4).zstd_high(true));
+            let asked = crate::encode_one(&base, &target, crate::Options::level(4).zstd_high(true));
             assert_eq!(asked[0], super::CONTAINER_SCAN_BYTE, "level {level}");
             assert_eq!(crate::decode(&base, &asked).unwrap(), target);
             // Level 5 leaves them alone unless asked.
-            let five = crate::encode_with(&base, &target, crate::Options::level(5));
+            let five = crate::encode_one(&base, &target, crate::Options::level(5));
             assert!(five.len() > 10 * delta.len(), "level {level}: {}", five.len());
             assert_eq!(crate::decode(&base, &five).unwrap(), target);
             assert!(delta.len() < 1_000, "level {level}: {}", delta.len());
@@ -1940,7 +1940,7 @@ mod tests {
             let quick = crate::encode(&base, &target);
             assert_eq!(crate::decode(&base, &quick).unwrap(), target);
             assert!(quick.len() > 10 * delta.len());
-            let without = crate::encode_with(&base, &target, crate::Options::level(5).zstd(false));
+            let without = crate::encode_one(&base, &target, crate::Options::level(5).zstd(false));
             assert!(!matches!(without[0], super::CONTAINER_SCAN_BYTE));
             assert_eq!(crate::decode(&base, &without).unwrap(), target);
             for i in (1..delta.len()).step_by(11) {
@@ -1955,7 +1955,7 @@ mod tests {
             let base = ndelta_zstd::compress_stream(&old, 3, version).unwrap();
             let target = ndelta_zstd::compress_stream(&new, 3, version).unwrap();
             for level in [2, 3] {
-                let delta = crate::encode_with(&base, &target, crate::Options::level(level));
+                let delta = crate::encode_one(&base, &target, crate::Options::level(level));
                 assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE, "level {level} {version:?}");
                 assert!(delta.len() < 1_000, "level {level}: {}", delta.len());
                 assert_eq!(crate::decode(&base, &delta).unwrap(), target);
@@ -1965,7 +1965,7 @@ mod tests {
         let other = ndelta_zstd::compress_stream(&old, 18, ndelta_zstd::Libzstd::V1_5_7).unwrap();
         let mut odd = other.clone();
         odd[4] = 0x00;
-        let delta = crate::encode_with(&other, &odd, crate::Options::level(5));
+        let delta = crate::encode_one(&other, &odd, crate::Options::level(5));
         assert_eq!(crate::decode(&other, &delta).unwrap(), odd);
     }
 
@@ -1991,7 +1991,7 @@ mod tests {
         ] {
             let base = xz_deflate(&old, params, 2).unwrap();
             let target = xz_deflate(&new, params, 2).unwrap();
-            let delta = crate::encode_with(&base, &target, crate::Options::level(4));
+            let delta = crate::encode_one(&base, &target, crate::Options::level(4));
             assert_eq!(delta[0], super::CONTAINER_XZ_BYTE, "{params:?}");
             assert!(delta.len() < 2_000, "{params:?}: {}", delta.len());
             assert_eq!(crate::decode(&base, &delta).unwrap(), target);
@@ -2004,7 +2004,7 @@ mod tests {
             assert_ne!(quick[0], super::CONTAINER_XZ_BYTE);
             assert_eq!(crate::decode(&base, &quick).unwrap(), target);
             // So does `Options::xz(false)`, for receivers without the `xz` feature.
-            let without = crate::encode_with(&base, &target, crate::Options::level(5).xz(false));
+            let without = crate::encode_one(&base, &target, crate::Options::level(5).xz(false));
             assert!(!matches!(without[0], super::CONTAINER_XZ_BYTE | super::CONTAINER_SCAN_BYTE));
             assert_eq!(crate::decode(&base, &without).unwrap(), target);
             for i in (1..delta.len()).step_by(7) {
@@ -2044,7 +2044,7 @@ mod tests {
         assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 2 | 16]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
-        let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
+        let plain = crate::encode_one(&base, &new, crate::Options::default().containers(false));
         assert!(
             delta.len() * 5 < plain.len(),
             "{} vs {}",
@@ -2086,7 +2086,7 @@ mod tests {
         let delta = crate::encode(&base, &new);
         assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 4 | 16 | 32]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
-        let plain = crate::encode_with(&base, &new, crate::Options::default().containers(false));
+        let plain = crate::encode_one(&base, &new, crate::Options::default().containers(false));
         assert!(delta.len() * 5 < plain.len(), "{} vs {}", delta.len(), plain.len());
         for i in (1..delta.len()).step_by(3) {
             let mut bad = delta.clone();

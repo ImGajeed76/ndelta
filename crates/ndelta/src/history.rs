@@ -1,0 +1,355 @@
+//! Deltas after a history: the earlier versions of the data in order, each given whole or as
+//! a delta after those before it. A delta names the versions it was made against by how far
+//! back they are (1 = the version just before it); an ordinary delta is against the version
+//! just before it, so a chain of ordinary deltas is a history as it is. Decoding rebuilds only
+//! the versions the delta needs, and theirs in turn.
+//!
+//! The encoder picks the versions: the one just before, and those earlier ones that hold
+//! parts of the new data it lacks (the other parent of a merge, text that came back), found
+//! by sampling content-defined fingerprints. The delta is against them joined, nearest first,
+//! or against the version before alone where that is smaller. Merge commits of rails and
+//! rust-analyzer (240 changed files, level 3, both parents joined against parent 1 alone):
+//! median per file 0.38x, total 0.21x; 5-version text histories: total 0.98x, median 1.00x.
+
+use crate::prelude::*;
+use crate::{encode_one, parallel, read_varint, write_varint, Error, Options};
+use alloc::borrow::Cow;
+
+/// First byte of a delta against several earlier versions (or one other than the last).
+pub(crate) const HISTORY_BYTE: u8 = 0x3b;
+
+/// Keeps [`crate::Base`] to the types implemented here.
+pub trait Sealed {}
+impl Sealed for [u8] {}
+impl Sealed for [Version<'_>] {}
+
+/// An earlier version of the data, as the caller has it.
+#[derive(Clone, Copy, Debug)]
+pub enum Version<'a> {
+    /// The version itself.
+    Data(&'a [u8]),
+    /// A delta that rebuilds it from the versions before it.
+    Delta(&'a [u8]),
+}
+
+/// Versions the encoder looks back at for parts the version before lacks: each is rebuilt and
+/// fingerprinted.
+const LOOK_BACK: usize = 16;
+
+/// Bytes of earlier versions (beyond the one before) the encoder rebuilds at most to look at.
+const LOOK_BYTES: usize = 1 << 30;
+
+/// Versions a delta names at most beyond the one before: each costs a little in every copy's
+/// distance from the others.
+const MAX_OTHERS: usize = 7;
+
+/// Fingerprints an earlier version must supply (missing from the version before) to be named.
+const MIN_GAIN: usize = 2;
+
+/// Whether `delta` names its versions (rather than being against the one before).
+pub(crate) fn is_layer(delta: &[u8]) -> bool {
+    delta.first() == Some(&HISTORY_BYTE)
+}
+
+/// How far back the versions a delta was made against are (increasing, from 1), and the inner
+/// delta: after the layer byte, a varint count and per version a varint gap (the first: how
+/// far back less one; then the distance from the previous less one).
+pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
+    if !is_layer(delta) {
+        return Ok((vec![1], delta));
+    }
+    let mut at = 1;
+    let mut next = || -> Result<usize, Error> {
+        let (value, used) = read_varint(&delta[at..])?;
+        at += used;
+        usize::try_from(value).map_err(|_| Error::Corrupt)
+    };
+    let count = next()?;
+    // Each version takes a byte at least.
+    if count == 0 || count > delta.len() {
+        return Err(Error::Corrupt);
+    }
+    let mut back = Vec::with_capacity(count);
+    let mut last = 0usize;
+    for _ in 0..count {
+        last = last.checked_add(next()?).and_then(|v| v.checked_add(1)).ok_or(Error::Corrupt)?;
+        back.push(last);
+    }
+    let rest = &delta[at..];
+    if is_layer(rest) {
+        return Err(Error::Corrupt);
+    }
+    Ok((back, rest))
+}
+
+/// The versions at `wanted` (indices into `history`), rebuilt where given as deltas; those
+/// not wanted are `None`. Only the deltas the wanted ones need are decoded, each once, and
+/// rebuilt versions are dropped once nothing later needs them.
+fn rebuild<'a>(history: &[Version<'a>], wanted: &[usize], limit: usize) -> Result<Vec<Option<Cow<'a, [u8]>>>, Error> {
+    let n = history.len();
+    // Which versions are needed (the wanted ones, and the bases of needed deltas), and the
+    // last version that needs each.
+    let mut needed = vec![false; n];
+    let mut last_use = vec![0usize; n];
+    for &k in wanted {
+        needed[k] = true;
+        last_use[k] = n;
+    }
+    let mut bases: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for k in (0..n).rev() {
+        if let (true, Version::Delta(delta)) = (needed[k], history[k]) {
+            for back in refs(delta)?.0 {
+                let j = k.checked_sub(back).ok_or(Error::NeedsEarlier(n - k + back))?;
+                needed[j] = true;
+                last_use[j] = last_use[j].max(k);
+                bases[k].push(j);
+            }
+        }
+    }
+    let mut out: Vec<Option<Cow<'a, [u8]>>> = (0..n).map(|_| None).collect();
+    for k in 0..n {
+        if !needed[k] {
+            continue;
+        }
+        out[k] = Some(match history[k] {
+            Version::Data(data) => Cow::Borrowed(data),
+            Version::Delta(delta) => {
+                let parts: Vec<&[u8]> = bases[k].iter().map(|&j| out[j].as_deref().expect("rebuilt before")).collect();
+                Cow::Owned(decode_against(&parts, delta, limit)?)
+            }
+        });
+        for &j in &bases[k] {
+            if last_use[j] == k {
+                out[j] = None;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The delta decoded against `parts` (its versions, nearest first).
+fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let (_, inner) = refs(delta)?;
+    if let [one] = parts {
+        return crate::decode_one(one, inner, limit);
+    }
+    crate::decode_one(&parts.concat(), inner, limit)
+}
+
+/// The data `delta` rebuilds after `history`.
+pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let n = history.len();
+    let (back, _) = refs(delta)?;
+    let wanted = back
+        .iter()
+        .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(b)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let versions = rebuild(history, &wanted, limit)?;
+    let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
+    decode_against(&parts, delta, limit)
+}
+
+/// Content-defined fingerprints of `data`, sorted and unique: a hash of the 16 bytes before
+/// each position where a gear hash of the bytes before it has its top 4 bits zero (one in 16
+/// positions on average, the same in every version holding the same text).
+fn fingerprints(data: &[u8]) -> Vec<u64> {
+    const fn gear() -> [u64; 256] {
+        let mut table = [0u64; 256];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut k = 0;
+        while k < 256 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            table[k] = state;
+            k += 1;
+        }
+        table
+    }
+    static GEAR: [u64; 256] = gear();
+    let mut out = Vec::with_capacity(data.len() / 16 + 1);
+    let mut h = 0u64;
+    for (k, &b) in data.iter().enumerate() {
+        h = (h << 1).wrapping_add(GEAR[usize::from(b)]);
+        if k >= 16 && h >> 60 == 0 {
+            let window = &data[k - 16..k];
+            let mut f = 0xcbf2_9ce4_8422_2325u64;
+            for &c in window {
+                f = (f ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            out.push(f);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Elements of sorted `a` not in sorted `b`.
+fn minus(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for &x in a {
+        while j < b.len() && b[j] < x {
+            j += 1;
+        }
+        if j == b.len() || b[j] != x {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// A delta of `new` after `history`.
+pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+    let n = history.len();
+    if n == 0 {
+        return Ok(encode_one(&[], new, options));
+    }
+    // The version before, and earlier ones nearest first within the look-back.
+    let wanted: Vec<usize> = (n.saturating_sub(LOOK_BACK + 1)..n).rev().collect();
+    let versions = rebuild(history, &wanted, usize::MAX)?;
+    let before = versions[n - 1].as_deref().expect("rebuilt");
+    let mut missing = minus(&fingerprints(new), &fingerprints(before));
+    let mut others: Vec<usize> = Vec::new();
+    if missing.len() >= MIN_GAIN && n > 1 {
+        let mut looked = 0usize;
+        let mut prints: Vec<(usize, Vec<u64>)> = Vec::new();
+        for &k in &wanted[1..] {
+            let data = versions[k].as_deref().expect("rebuilt");
+            looked = looked.saturating_add(data.len());
+            if looked > LOOK_BYTES {
+                break;
+            }
+            if data != before {
+                prints.push((k, fingerprints(data)));
+            }
+        }
+        // Greedily, the version that supplies most of what is still missing.
+        while others.len() < MAX_OTHERS {
+            let best = prints
+                .iter()
+                .enumerate()
+                .map(|(i, (_, p))| (missing.len() - minus(&missing, p).len(), i))
+                .max_by_key(|&(gain, i)| (gain, core::cmp::Reverse(i)));
+            let Some((_, i)) = best.filter(|&(gain, _)| gain >= MIN_GAIN) else {
+                break;
+            };
+            let (k, p) = prints.swap_remove(i);
+            missing = minus(&missing, &p);
+            others.push(k);
+        }
+    }
+    if others.is_empty() {
+        return Ok(encode_one(before, new, options));
+    }
+    others.sort_unstable_by(|a, b| b.cmp(a));
+    let mut joined = Vec::with_capacity(before.len() + others.iter().map(|&k| versions[k].as_ref().map_or(0, |v| v.len())).sum::<usize>());
+    joined.extend_from_slice(before);
+    for &k in &others {
+        joined.extend_from_slice(versions[k].as_deref().expect("rebuilt"));
+    }
+    // Both at once, as the font and base64 layers do: each alone leaves threads idle on small
+    // inputs.
+    let mut both = parallel(2, options.thread_count().min(2), |k| match k {
+        0 => encode_one(before, new, options),
+        _ => encode_one(&joined, new, options),
+    });
+    let inner = both.pop().expect("two deltas");
+    let alone = both.pop().expect("two deltas");
+    let mut out = Vec::with_capacity(inner.len() + 2 + 3 * others.len());
+    out.push(HISTORY_BYTE);
+    write_varint(&mut out, 1 + others.len() as u64);
+    let mut last = 0;
+    for back in core::iter::once(1).chain(others.iter().map(|&k| n - k)) {
+        write_varint(&mut out, (back - last - 1) as u64);
+        last = back;
+    }
+    out.extend_from_slice(&inner);
+    Ok(if out.len() < alone.len() { out } else { alone })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+
+    fn text(seed: u64, lines: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::new();
+        for _ in 0..lines {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            out.extend_from_slice(format!("let value_{} = compute({}, {});\n", state >> 40, state >> 50, state % 977).as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn merge_names_both_parents() {
+        let base = text(1, 400);
+        let (head, tail) = base.split_at(base.len() / 2);
+        let mut ours = head.to_vec();
+        ours.extend_from_slice(&text(2, 30));
+        ours.extend_from_slice(tail);
+        let mut theirs = head.to_vec();
+        theirs.extend_from_slice(tail);
+        theirs.extend_from_slice(&text(3, 30));
+        let mut merged = ours.clone();
+        merged.extend_from_slice(&text(3, 30));
+        let history = [Version::Data(&base), Version::Data(&theirs), Version::Data(&ours)];
+        let delta = encode(&history, &merged, Options::default()).unwrap();
+        assert!(is_layer(&delta), "the other parent is named");
+        assert_eq!(refs(&delta).unwrap().0, [1, 2]);
+        assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), merged);
+        let alone = crate::encode(&ours, &merged);
+        assert!(delta.len() * 2 < alone.len(), "{} vs {}", delta.len(), alone.len());
+        // Too short a history says how long it must be.
+        assert_eq!(decode(&history[2..], &delta, usize::MAX), Err(Error::NeedsEarlier(2)));
+        assert_eq!(crate::decode(&ours, &delta), Err(Error::NeedsEarlier(2)));
+    }
+
+    #[test]
+    fn any_mix_of_versions_and_deltas() {
+        let v: Vec<Vec<u8>> = (0..8u64)
+            .map(|k: u64| {
+                let mut t = text(10, 300);
+                // Each version changes a different part; version 6 brings back version 2's.
+                let at = (if k == 6 { 2 } else { k as usize }) * 1000;
+                t.splice(at..at + 200, text(20 + if k == 6 { 2 } else { k }, 5));
+                t
+            })
+            .collect();
+        let mut deltas = vec![Vec::new()];
+        for k in 1..v.len() {
+            let history: Vec<Version> = v[..k].iter().map(|d| Version::Data(d)).collect();
+            deltas.push(encode(&history, &v[k], Options::default()).unwrap());
+        }
+        assert!(is_layer(&deltas[6]), "version 6 names version 2");
+        // Every split into versions given whole and as deltas decodes every later version.
+        for mask in 0u32..1 << 7 {
+            let history: Vec<Version> = (0..7)
+                .map(|k| if k > 0 && mask >> k & 1 == 1 { Version::Delta(&deltas[k]) } else { Version::Data(&v[k]) })
+                .collect();
+            assert_eq!(decode(&history, &deltas[7], usize::MAX).unwrap(), v[7], "mask {mask:b}");
+            assert_eq!(decode(&history[..6], &deltas[6], usize::MAX).unwrap(), v[6], "mask {mask:b}");
+        }
+        // A plain delta is one after the version before.
+        let plain = crate::encode(&v[6], &v[7]);
+        let history = [Version::Data(&v[0]), Version::Delta(&deltas[1]), Version::Data(&v[6])];
+        assert_eq!(decode(&history, &plain, usize::MAX).unwrap(), v[7]);
+    }
+
+    #[test]
+    fn corrupt_headers_are_refused() {
+        let v = text(5, 50);
+        for delta in [vec![HISTORY_BYTE], vec![HISTORY_BYTE, 0], vec![HISTORY_BYTE, 5, 0], vec![HISTORY_BYTE, 1, 0, HISTORY_BYTE]] {
+            assert!(decode(&[Version::Data(&v)], &delta, usize::MAX).is_err());
+        }
+        // A delta in the history whose own versions reach before its start.
+        let far = [HISTORY_BYTE, 1, 4, crate::VERSION_BYTE];
+        assert_eq!(
+            decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), usize::MAX),
+            Err(Error::NeedsEarlier(6))
+        );
+    }
+}

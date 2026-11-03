@@ -22,6 +22,7 @@ know (a newer version, or not an ndelta delta). Streams carry the same byte firs
 | base64 layer, version 1 (below) | `0x38` |
 | font layer, version 1: TrueType outlines (below) | `0x39` |
 | zstd frame after the base (below) | `0x3a` |
+| history layer, version 1: several earlier versions (below) | `0x3b` |
 
 ## Header
 
@@ -1047,6 +1048,26 @@ appends (as `zstd --patch-from` writes; libzstd decodes it with the base as refe
 The window must cover the base and the new data. Level 2 writes it for mostly new binary data
 of 1 to 32 MiB where it is clearly smaller than the coded delta. Optional: decoders built
 without the `zstd` feature refuse `0x3a`.
+
+## History layer (`0x3b`)
+
+A delta can be decoded *after a history*: the earlier versions of the data, oldest first,
+each given whole or as a delta that rebuilds it after the versions before it. Versions are
+named by how far back they are from the delta: 1 is the version just before it. Every delta
+without this layer is a delta against version 1 back (its base), so a chain of ordinary deltas
+is a history as it stands.
+
+**Delta:** `0x3b`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made
+against are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner
+delta: any delta but this layer, against those versions joined end to end in that order
+(nearest first). A decoder given fewer than `b_c` versions before the delta refuses it and
+reports `b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
+
+The encoder names version 1 back and the earlier versions (of the last 16) that hold
+content-defined fingerprints of the new data that version 1 back lacks, greedily by how many
+each adds, at most 7 (fingerprint: a hash of the 16 bytes before each position where a gear
+hash has its top 4 bits zero). It keeps the smaller of this and the ordinary delta against
+version 1 back. The fingerprints are the encoder's choice, not part of the format.
 
 ## Font layer (`0x39`)
 

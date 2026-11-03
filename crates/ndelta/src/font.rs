@@ -990,7 +990,7 @@ pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<V
     write_varint(&mut out, new.len() as u64);
     // The base's repeat threshold, so that the decoder need not probe for it.
     write_varint(&mut out, t_base.as_deref().map_or(Some(0), min_run_of)? as u64);
-    out.extend_from_slice(&crate::encode_with(t_base.as_deref().unwrap_or(base), &t_new, inner));
+    out.extend_from_slice(&crate::encode_one(t_base.as_deref().unwrap_or(base), &t_new, inner));
     Some(out)
 }
 
@@ -1033,7 +1033,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
         &t_base[..]
     };
-    let t = crate::decode_with_limit(base, inner, transformed_limit(len))?;
+    let t = crate::decode_one(base, inner, transformed_limit(len))?;
     untransform(&t, len)
 }
 
@@ -1234,14 +1234,14 @@ mod tests {
         g.splice(300..300, more.drain(..));
         g[100] = glyphs(9, 2, 3).pop().unwrap();
         let new = font(&g, false);
-        let delta = crate::encode_with(&base, &new, crate::Options::level(3));
+        let delta = crate::encode_one(&base, &new, crate::Options::level(3));
         assert_eq!(delta[0], FONT_BYTE);
-        let plain = crate::encode_with(&base, &new, crate::Options::level(3).fonts(false));
+        let plain = crate::encode_one(&base, &new, crate::Options::level(3).fonts(false));
         assert!(delta.len() < plain.len(), "{} vs {}", delta.len(), plain.len());
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
         // A base that is not a font.
-        let other = crate::encode_with(b"not a font at all", &new, crate::Options::level(3));
+        let other = crate::encode_one(b"not a font at all", &new, crate::Options::level(3));
         assert_eq!(crate::decode(b"not a font at all", &other).unwrap(), new);
         for i in (1..delta.len()).step_by(13) {
             let mut bad = delta.clone();
@@ -1270,7 +1270,7 @@ mod tests {
         let new = font(&(0..60).map(|k| glyph(20_000 + k, k % 3)).collect::<Vec<_>>(), true);
         let t = transform(&new).expect("a transformable font");
         assert!(t.len() > transformed_limit(new.len()), "{} of {}", t.len(), new.len());
-        let delta = crate::encode_with(&base, &new, crate::Options::level(3));
+        let delta = crate::encode_one(&base, &new, crate::Options::level(3));
         assert_eq!(crate::decode(&base, &delta).ok(), Some(new));
     }
 

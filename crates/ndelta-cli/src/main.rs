@@ -18,6 +18,13 @@ usage:
   ndelta decode [--threads N] [--max-output SIZE] BASE DELTA [-o NEW]
                                                rebuild NEW from BASE and DELTA
   ndelta info BASE DELTA                       show the size DELTA rebuilds
+  ndelta encode [OPTIONS] EARLIER... NEW, ndelta decode [OPTIONS] EARLIER... DELTA
+                                               the same after a history: EARLIER are the
+                    versions before, oldest first, each a file or -d DELTA (the delta that
+                    rebuilds it from those before). The delta may copy from any of the last
+                    16 (the other parent of a merge: list it before the parent merged into);
+                    decoding needs the history to end with the same versions, rebuilds only
+                    those it needs and says how many it needs if some are missing
   ndelta --help | --version
 Without -o, output goes to stdout. Levels: -0 fastest decoding (raw), -1 fastest compressed,
 -2 as -3 with text coded for fast decoding, -3 default, -4 between -3 and -5 (faster to encode than
@@ -511,6 +518,8 @@ struct Parsed<'a> {
     fonts: bool,
     base64: bool,
     quiet: bool,
+    /// Which positionals are deltas (`-d`): versions of a history given as deltas.
+    deltas: Vec<usize>,
 }
 
 /// A byte count, with an optional K, M or G suffix (powers of 1024).
@@ -536,6 +545,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64) = (true, true, true, true, true, true, true);
     let mut quiet = false;
     let mut zstd_high = false;
+    let mut deltas = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--stream" {
@@ -564,6 +574,9 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             fonts = false;
         } else if arg == "--no-base64" {
             base64 = false;
+        } else if arg == "-d" {
+            deltas.push(positional.len());
+            positional.push(it.next().ok_or("-d needs a delta's path")?.as_str());
         } else if arg == "-q" {
             quiet = true;
         } else if arg == "-o" {
@@ -578,7 +591,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet })
+    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -594,7 +607,13 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas } = parse(rest)?;
+    if positional.len() > 2 || !deltas.is_empty() {
+        if stream {
+            return Err("--stream takes one base, not a history".to_owned());
+        }
+        return after_history(command, &positional, &deltas, out, level, threads, max_output, quiet);
+    }
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
@@ -667,6 +686,66 @@ fn run(args: &[String]) -> Result<(), String> {
             let len = ndelta::decoded_len(base_len, &delta).map_err(|e| e.to_string())?;
             println!("delta {} bytes, rebuilds {len} bytes", delta.len());
             Ok(())
+        }
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+/// `encode`, `decode` or `info` after a history: every positional but the last is an earlier
+/// version (a delta where `deltas` names it), oldest first.
+#[allow(clippy::too_many_arguments)]
+fn after_history(
+    command: &str,
+    positional: &[&str],
+    deltas: &[usize],
+    out: Option<&str>,
+    level: Option<u8>,
+    threads: usize,
+    max_output: usize,
+    quiet: bool,
+) -> Result<(), String> {
+    let (last, earlier) = positional.split_last().ok_or(USAGE)?;
+    if earlier.is_empty() || deltas.contains(&earlier.len()) {
+        return Err(USAGE.to_owned());
+    }
+    let mut files = earlier.iter().map(|path| input(path)).collect::<Result<Vec<_>, _>>()?;
+    let history: Vec<ndelta::Version> = files
+        .iter_mut()
+        .enumerate()
+        .map(|(k, file)| {
+            let data = &*bytes(file);
+            if deltas.contains(&k) { ndelta::Version::Delta(data) } else { ndelta::Version::Data(data) }
+        })
+        .collect();
+    match command {
+        "encode" => {
+            let new = read(last)?;
+            let options = ndelta::Options::level(level.unwrap_or(3)).threads(threads);
+            let start = Instant::now();
+            let delta = ndelta::encode_with(&history[..], &new, options).map_err(|e| e.to_string())?;
+            let mut sink = output(out)?;
+            sink.write_all(&delta).and_then(|()| sink.flush()).map_err(|e| e.to_string())?;
+            if !quiet {
+                eprintln!(
+                    "{} -> {} bytes ({:.3}% of new) in {:.2?}",
+                    new.len(),
+                    delta.len(),
+                    100.0 * delta.len() as f64 / new.len().max(1) as f64,
+                    start.elapsed()
+                );
+            }
+            Ok(())
+        }
+        "decode" | "info" => {
+            ndelta::set_decode_threads(threads);
+            let delta = read(last)?;
+            let data = ndelta::decode_with_limit(&history[..], &delta, max_output).map_err(|e| e.to_string())?;
+            if command == "info" {
+                println!("delta {} bytes, rebuilds {} bytes", delta.len(), data.len());
+                return Ok(());
+            }
+            let mut sink = output(out)?;
+            sink.write_all(&data).and_then(|()| sink.flush()).map_err(|e| e.to_string())
         }
         _ => Err(USAGE.to_owned()),
     }

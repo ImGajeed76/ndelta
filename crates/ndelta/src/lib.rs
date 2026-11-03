@@ -69,6 +69,8 @@ pub use stream::{
 };
 mod lit_prior;
 mod model;
+mod history;
+pub use history::Version;
 mod raw;
 mod priors;
 mod rans;
@@ -115,6 +117,9 @@ pub enum Error {
     /// (`containers`, `xz` or `base64`). Encoders for such decoders switch the layer off
     /// ([`Options::containers`], [`Options::base64`]).
     MissingFeature(&'static str),
+    /// The delta was made after more earlier versions than were given (the count it needs):
+    /// [`decode`].
+    NeedsEarlier(usize),
 }
 
 impl fmt::Display for Error {
@@ -126,6 +131,9 @@ impl fmt::Display for Error {
             Self::UnsupportedVersion => {
                 "delta has an unknown format version (or is not an ndelta delta)"
             }
+            Self::NeedsEarlier(count) => {
+                return write!(f, "delta needs the {count} versions before it (as data or deltas)");
+            }
             Self::MissingFeature(feature) => {
                 return write!(f, "delta needs the `{feature}` feature, which this build leaves out");
             }
@@ -136,7 +144,7 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// First byte of every delta: the format version. Each version gets its own byte, never
-/// reused; version 1 is 42.
+/// reused.
 pub(crate) const VERSION_BYTE: u8 = 0x31;
 
 /// The delta after its version byte.
@@ -600,6 +608,13 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         };
         return decoded_len(base_len, inner);
     }
+    if history::is_layer(delta) {
+        let (back, inner) = history::refs(delta)?;
+        return match back[..] {
+            [1] => decoded_len(base_len, inner),
+            _ => Err(Error::NeedsEarlier(*back.last().unwrap_or(&1))),
+        };
+    }
     if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
         return raw::decoded_len(delta);
     }
@@ -618,10 +633,91 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     usize::try_from(len).map_err(|_| Error::Corrupt)
 }
 
-/// Encodes `new` as a delta against `base` at the default level.
-#[must_use]
-pub fn encode(base: &[u8], new: &[u8]) -> Vec<u8> {
-    encode_with(base, new, Options::default())
+/// What a delta is made against: one earlier version (`&[u8]`, `Vec<u8>`, a byte string), or
+/// a history of them (`&[Version]`: oldest first, each given whole or as the delta that rebuilds
+/// it after those before it). Implemented for those types only.
+pub trait Base: history::Sealed {
+    /// What [`encode`] returns: the delta for one version; for a history a `Result`, as a delta
+    /// in it may not decode.
+    type Encoded;
+    #[doc(hidden)]
+    fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded;
+    #[doc(hidden)]
+    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error>;
+}
+
+impl Base for [u8] {
+    type Encoded = Vec<u8>;
+    fn encode_after(&self, new: &[u8], options: Options) -> Vec<u8> {
+        encode_one(self, new, options)
+    }
+    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        decode_one(self, delta, limit)
+    }
+}
+
+impl Base for [Version<'_>] {
+    type Encoded = Result<Vec<u8>, Error>;
+    fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded {
+        history::encode(self, new, options)
+    }
+    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        history::decode(self, delta, limit)
+    }
+}
+
+/// `Vec`s and arrays of bytes or versions, as their slices.
+macro_rules! base_as_slice {
+    ($([$($generics:tt)*] $owner:ty => $slice:ty),*) => {$(
+        impl<$($generics)*> Base for $owner {
+            type Encoded = <$slice as Base>::Encoded;
+            fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded {
+                self[..].encode_after(new, options)
+            }
+            fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+                self[..].decode_after(delta, limit)
+            }
+        }
+        impl<$($generics)*> history::Sealed for $owner {}
+    )*};
+}
+
+base_as_slice! {
+    [] Vec<u8> => [u8],
+    [const N: usize] [u8; N] => [u8],
+    ['a] Vec<Version<'a>> => [Version<'a>],
+    ['a, const N: usize] [Version<'a>; N] => [Version<'a>]
+}
+
+/// Encodes `new` as a delta against `base` at the default level: one earlier version, or a
+/// history of them (see [`Base`] and [`encode_with`]).
+///
+/// ```
+/// let delta = ndelta::encode(b"hello", b"hello, world");
+/// assert_eq!(ndelta::decode(b"hello", &delta).unwrap(), b"hello, world");
+/// ```
+pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
+    base.encode_after(new, Options::default())
+}
+
+/// Encodes `new` as a delta against `base` with the given options.
+///
+/// `base` is one earlier version, or a history: the earlier versions, oldest first, each
+/// given whole ([`Version::Data`]) or as the delta that rebuilds it after those before it
+/// ([`Version::Delta`]). After a history the delta may copy from any of the last versions, not
+/// only the one before: the other parent of a merge (list it before the parent the merge was
+/// made on), or text an earlier version had that came back. The encoder rebuilds the last 16 (up
+/// to 1 GiB) where given as deltas, and where earlier ones hold parts of `new` that the version
+/// before lacks, encodes `new` twice (against the version before, and against it with them) and
+/// keeps the smaller delta; without such parts the delta is the one against the version before.
+/// The delta records how far back it reaches; decode it after a history ending with the same
+/// versions.
+///
+/// # Errors
+///
+/// For a history, as [`decode`] for the deltas in it.
+pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> B::Encoded {
+    base.encode_after(new, options)
 }
 
 
@@ -675,7 +771,7 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // Where the font does not transform, the plain delta is the one the caller would code.
     let mut both = parallel(2, options.thread_count().min(2), |k| match k {
         0 => font::encode(base, new, inner),
-        _ => Some(encode_with(base, new, inner)),
+        _ => Some(encode_one(base, new, inner)),
     });
     let plain = both.pop().flatten()?;
     let Some(layered) = both.pop().flatten() else {
@@ -704,7 +800,7 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // Both deltas at once, as for fonts (notebooks took 3.25x the time with the layer).
     let mut both = parallel(2, options.thread_count().min(2), |k| match k {
         0 => base64::encode_planned(base, new, &runs, inner),
-        _ => encode_with(base, new, inner),
+        _ => encode_one(base, new, inner),
     });
     let plain = both.pop()?;
     let layered = both.pop()?;
@@ -733,9 +829,8 @@ fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Encodes `new` as a delta against `base` with the given options.
-#[must_use]
-pub fn encode_with(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+/// The delta of `new` against one earlier version.
+pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
@@ -1416,7 +1511,7 @@ fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<
         .and_then(|s| cursor.checked_add(s))
         .filter(|&e| e <= base.len())
         .ok_or(Error::Corrupt)?;
-    decode_with_limit(&base[cursor..end], &body[used..], len)
+    decode_one(&base[cursor..end], &body[used..], len)
 }
 
 /// Whether a group of `units` segments with inner layout `layout` is valid: a group of one of
@@ -1517,26 +1612,38 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Rebuilds the data a delta was made from, given the same `base`.
+/// Rebuilds the data a delta was made from, given the same `base`: the earlier version, or a
+/// history ending with the versions the delta was made after (any of them given whole or as
+/// deltas; versions before those it needs may be left out). Only the deltas needed are decoded.
+/// Every delta made against one version also decodes after a history ending with it.
 ///
 /// A few bytes of delta can describe gigabytes of output, as any compressed format can. For
 /// deltas from untrusted sources use [`decode_with_limit`].
 ///
 /// # Errors
 ///
-/// Returns an error if the delta is malformed or does not belong to `base`.
-pub fn decode(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, Error> {
-    decode_with_limit(base, delta, usize::MAX)
+/// Returns [`Error::NeedsEarlier`] if the delta, or a delta it needs, reaches back further
+/// than `base` does, or another error if the delta is malformed or does not belong to `base`.
+pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error> {
+    base.decode_after(delta, usize::MAX)
 }
 
-/// Like [`decode`], but refuses deltas that would produce more than `limit` bytes before
-/// doing any work.
+/// Like [`decode`], but refuses deltas that would produce more than `limit` bytes (this one,
+/// or one of a history it needs) before doing their work.
 ///
 /// # Errors
 ///
-/// Returns [`Error::TooLarge`] if the output would exceed `limit`, or another error if the
-/// delta is malformed or does not belong to `base`.
-pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+/// Returns [`Error::TooLarge`] if an output would exceed `limit`, or another error as
+/// [`decode`] does.
+pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    base.decode_after(delta, limit)
+}
+
+/// The data a delta rebuilds from one earlier version.
+pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if history::is_layer(delta) {
+        return history::decode(&[Version::Data(base)], delta, limit);
+    }
     if let Some(out) = decode_transform_layer(base, delta, limit) {
         return out;
     }
@@ -1563,12 +1670,12 @@ pub fn decode_with_limit(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             if inner.first() != Some(&VERSION_BYTE) {
                 return Err(Error::Corrupt);
             }
-            return decode_with_limit(&dex::remap(base, &maps), inner, limit);
+            return decode_one(&dex::remap(base, &maps), inner, limit);
         }
         if inner.first() != Some(&VERSION_BYTE) {
             return Err(Error::Corrupt);
         }
-        let mut out = decode_with_limit(&filter::filtered(choice, base), inner, limit)?;
+        let mut out = decode_one(&filter::filtered(choice, base), inner, limit)?;
         filter::apply(choice, &mut out, false);
         return Ok(out);
     }
@@ -1656,7 +1763,7 @@ mod tests {
             assert!(decode(&base, &delta[..cut]).is_err());
         }
         let _ = decode(&base[..10], &delta);
-        assert!(decode_with_limit(&base, &delta, new.len() - 1).is_err());
+        assert!(decode_one(&base, &delta, new.len() - 1).is_err());
     }
 
     /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first
@@ -1703,7 +1810,7 @@ mod tests {
             new[i] ^= 0x5a;
         }
         let segmented = grouped(&base, &new, 16, 1);
-        for delta in [encode_with(&base, &new, Options::level(0)), encode(&base, &new), segmented] {
+        for delta in [encode_one(&base, &new, Options::level(0)), encode(&base, &new), segmented] {
             let mut out = Vec::new();
             let err = decode_stream_with_limit(&base, &delta[..], &mut out, new.len() - 1).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);

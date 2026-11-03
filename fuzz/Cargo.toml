@@ -72,3 +72,10 @@ path = "fuzz_targets/zstd.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "history"
+path = "fuzz_targets/history.rs"
+test = false
+doc = false
+bench = false

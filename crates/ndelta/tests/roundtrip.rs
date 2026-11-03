@@ -1208,8 +1208,8 @@ fn tiny_binary_new_data_roundtrips() {
     // Model flags in the inline modes' literal count may exceed the new data's length.
     let new = [0u8, 0, 0, 0, 0, 3, 0, 3, 42];
     for level in 0..=ndelta::Options::MAX_LEVEL {
-        let delta = ndelta::encode_with(&[], &new, ndelta::Options::level(level));
-        assert_eq!(ndelta::decode(&[], &delta).unwrap(), new, "level {level}");
+        let delta = ndelta::encode_with(b"", &new, ndelta::Options::level(level));
+        assert_eq!(ndelta::decode(b"", &delta).unwrap(), new, "level {level}");
     }
 }
 

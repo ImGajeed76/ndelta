@@ -417,7 +417,7 @@ fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment
     let after = (first + range.len()).saturating_sub(group.end);
     let lo = group.base_header.saturating_sub(before + ARCHIVE_SLACK);
     let hi = (group.base_header + group.base_len + after + ARCHIVE_SLACK).min(base.len());
-    let delta = crate::encode_with(&base[lo..hi], range, Options { big_streams: true, ..options });
+    let delta = crate::encode_one(&base[lo..hi], range, Options { big_streams: true, ..options });
     let mut body = Vec::with_capacity(delta.len() + 10);
     write_varint(&mut body, (hi - lo) as u64);
     body.extend_from_slice(&delta);
@@ -626,7 +626,7 @@ pub fn encode_stream(
         if data.len() != total {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let delta = crate::encode_with(base, &data, options);
+        let delta = crate::encode_one(base, &data, options);
         out.write_all(&delta)?;
         return Ok(delta.len() as u64);
     }
@@ -763,13 +763,13 @@ pub fn decode_stream_mut_with_limit(
     let (choice, inner) = crate::filter::split(&whole[1..]).map_err(invalid)?;
     let data = if crate::filter::in_place(choice) && inner.first() == Some(&crate::VERSION_BYTE) {
         crate::filter::apply(choice, base, true);
-        let decoded = crate::decode_with_limit(base, inner, limit);
+        let decoded = crate::decode_one(base, inner, limit);
         crate::filter::apply(choice, base, false);
         let mut data = decoded.map_err(invalid)?;
         crate::filter::apply(choice, &mut data, false);
         data
     } else {
-        crate::decode_with_limit(base, &whole, limit).map_err(invalid)?
+        crate::decode_one(base, &whole, limit).map_err(invalid)?
     };
     out.write_all(&data)?;
     Ok(data.len() as u64)
@@ -814,7 +814,7 @@ pub fn decode_stream_with_limit(
             }
             return Ok(written);
         }
-        let data = crate::decode_with_limit(base, &whole, limit).map_err(invalid)?;
+        let data = crate::decode_one(base, &whole, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
@@ -822,7 +822,7 @@ pub fn decode_stream_with_limit(
         // The container and filter layers are decoded whole.
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
-        let data = crate::decode_with_limit(base, &whole, limit).map_err(invalid)?;
+        let data = crate::decode_one(base, &whole, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
@@ -837,7 +837,7 @@ pub fn decode_stream_with_limit(
     if !segmented {
         let mut rest = head_bytes;
         delta.read_to_end(&mut rest)?;
-        let data = crate::decode_with_limit(base, &rest, limit).map_err(invalid)?;
+        let data = crate::decode_one(base, &rest, limit).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
@@ -1124,7 +1124,7 @@ mod tests {
         // In memory the archive takes the same path (it is above the test's
         // `ARCHIVE_STREAM_FROM`).
         let options = Options::default().threads(2);
-        assert!(crate::encode_with(&base, &new, options) == with);
+        assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
     }
 }
