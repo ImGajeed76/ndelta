@@ -26,9 +26,9 @@ fn main() {
     let options = ndelta::Options::default();
     let t = Instant::now();
     let mut deltas: Vec<Vec<u8>> = Vec::new();
-    for k in 0..n {
+    for version in &versions {
         let history: Vec<ndelta::Version> = deltas.iter().map(|d| ndelta::Version::Delta(d)).collect();
-        deltas.push(ndelta::encode(&history, &versions[k]).unwrap());
+        deltas.push(ndelta::encode(&history, version).unwrap());
     }
     let whole = t.elapsed();
     let t = Instant::now();
@@ -39,7 +39,7 @@ fn main() {
     let t = Instant::now();
     let mut reader = ndelta::Chain::new(options);
     for (d, v) in pushed.iter().zip(&versions) {
-        assert!(reader.read(d).unwrap() == *v);
+        assert_eq!(reader.read(d).unwrap(), *v);
     }
     println!(
         "{n} versions of {kib} KiB: encode after the history as deltas {:.2?}, Chain::push {:.2?}; Chain::read all {:.2?}; deltas {} B",
