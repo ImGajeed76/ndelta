@@ -4064,6 +4064,16 @@ impl<'a> Shared<'a> {
         if cfg.fast_slack == FAST_ALWAYS && (!self.looks_textual(new) || cfg.approx_parse) {
             return scan_coding(base, new, ops, cursor, false, true);
         }
+        if cfg.approx_parse && literals * 2 >= new.len() {
+            // Mostly literals (compressed data): approximate copies can only save on the copied
+            // bytes, and the approximate coding codes literals and copy flags at a higher cost.
+            // The runs become exact copies and literals, coded as exact parses are (zstd
+            // packages at level 3: 152 of 152 segments 2.3-2.9% smaller so; 30 pairs -0.85%,
+            // decoded 5x faster). Executables' segments are 0.1-23% literals.
+            let exact = canonical_ops(&exact_runs(base, new, &absolute_ops(ops, cursor)), cursor);
+            let exact_cfg = Config { approx_parse: false, ..cfg };
+            return self.code_ops_with(new, &exact, cursor, exact_cfg, None, try_approximate, models);
+        }
         if cfg.approx_parse {
             // Approximate copies are all it can be coded as: as parsed, and chained along
             // their diagonals.
@@ -4210,6 +4220,38 @@ fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
             }
         })
         .collect()
+}
+
+/// Absolute operations with every base copy that differs from the base split into its
+/// matching stretches of at least `MIN_BASE_COPY` bytes and literals between them.
+fn exact_runs(base: &[u8], new: &[u8], absolute: &[(Option<Src>, usize)]) -> Ops {
+    let mut out: Ops = Vec::with_capacity(absolute.len());
+    let mut o = 0;
+    for &(src, len) in absolute {
+        let Some(Src::Base(q)) = src else {
+            out.push((src, len));
+            o += len;
+            continue;
+        };
+        let (from, to) = (&base[q..q + len], &new[o..o + len]);
+        let mut k = 0;
+        while k < len {
+            let run = match_len(&from[k..], &to[k..]);
+            if run >= MIN_BASE_COPY {
+                out.push((Some(Src::Base(q + k)), run));
+                k += run;
+            } else {
+                let start = k;
+                k += run.max(1);
+                while k < len && match_len(&from[k..], &to[k..]) < MIN_BASE_COPY {
+                    k += 1;
+                }
+                out.push((None, k - start));
+            }
+        }
+        o += len;
+    }
+    out
 }
 
 /// Absolute operations back in their cheapest form, with adjacent literal runs joined.
