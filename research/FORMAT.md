@@ -36,8 +36,8 @@ delta "starts with the version byte", read: is a core delta.
 A core delta's first byte tells the two kinds apart.
 
 - Lowest bit set: a **splice**, one region changed, with a bit-packed header. Bits are read
-  least significant first, starting at that set bit; after the header comes padding to the byte, then
-  the inserted bytes, to the end of the delta (so no size field is needed):
+  least significant first, starting at that set bit; after the header comes padding to the byte,
+  then the inserted bytes. The header:
   - 2 bits, the kind: `0` replacement at a prefix, `1` insertion or removal at a prefix, `2` at
     the end, `3` at the start;
   - for kinds 1-3, 1 bit: set if the region is removed (nothing inserted), clear if inserted
@@ -46,11 +46,14 @@ A core delta's first byte tells the two kinds apart.
     empty base);
   - where something is removed, the removed count less one in Exp-Golomb with `k = 2`: `n` zero
     bits, a one, `n` bits (`q` without its top bit, least significant first), `k` bits; the value
-    is `((q - 1) << k) | low`, `q = 2^n | those n bits`.
+    is `((q - 1) << k) | low`, `q = 2^n | those n bits`;
+  - where something is inserted (kind 0, or the remove bit clear), the inserted count in the same
+    code (not less one: an empty insertion at the end is the unchanged data).
 
   At the end, the prefix is `base_len - removed`; at the start, 0. The new data is
-  `base[..prefix] + inserted + base[prefix + removed..]`, and a removal must have nothing after
-  its header. (1,582 single-region edits of git histories: 4.20 header bytes each; varint fields
+  `base[..prefix] + inserted + base[prefix + removed..]`. The inserted bytes must end the delta
+  exactly: a cut delta is refused rather than decoded short (the count costs 0.4-1.0 bytes on
+  the single insertions of 119 text files, nothing on removals). (1,582 single-region edits of git histories: 4.20 header bytes each; varint fields
   took 5.15.)
 - Lowest bits `10`: a **coded** delta: the bytes are a varint `h`. `(h >> 2) & 3` is the layout,
   `h >> 4` the size difference:

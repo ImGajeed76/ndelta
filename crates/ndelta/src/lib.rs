@@ -266,9 +266,10 @@ fn position_bits(len: usize) -> u32 {
 /// A splice's prefix, removed count and header length (after the version byte), from its header
 /// bits: the first bit set, the kind, for kinds but a replacement whether it removes (else it
 /// inserts), the prefix in `position_bits(base_len)` bits where the kind has one, the removed
-/// count less one (Exp-Golomb) where something is removed; then padding to the byte. The
-/// inserted bytes are the rest, so the sizes need no field.
-fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, bool), Error> {
+/// count less one (Exp-Golomb) where something is removed, the inserted count (Exp-Golomb)
+/// where something may be inserted; then padding to the byte and the inserted bytes, which
+/// must end the delta (so a cut delta is refused, not decoded short).
+fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, usize), Error> {
     let mut bits = BitReader { data: delta, at: 1 };
     let kind = bits.get(2)?;
     let cuts = kind == SPLICE_REPLACE || bits.get(1)? == 1;
@@ -290,8 +291,12 @@ fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, 
         _ => prefix,
     };
     prefix.checked_add(removed).filter(|&end| end <= base_len).ok_or(Error::Corrupt)?;
-    let inserts = kind == SPLICE_REPLACE || !cuts;
-    Ok((prefix, removed, bits.bytes(), inserts))
+    let inserted = if kind == SPLICE_REPLACE || !cuts {
+        usize::try_from(bits.exp_golomb(SPLICE_REMOVED_K)?).map_err(|_| Error::Corrupt)?
+    } else {
+        0
+    };
+    Ok((prefix, removed, bits.bytes(), inserted))
 }
 
 /// Inserted bytes up to this length are always sent as a splice without trying the coder: on
@@ -445,6 +450,9 @@ fn splice(base: &[u8], new: &[u8], prefix: usize, suffix: usize) -> Vec<u8> {
     }
     if removed > 0 {
         bits.exp_golomb(removed as u64 - 1, SPLICE_REMOVED_K);
+    }
+    if removed == 0 || !inserted.is_empty() {
+        bits.exp_golomb(inserted.len() as u64, SPLICE_REMOVED_K);
     }
     let mut out = bits.out;
     out.extend_from_slice(inserted);
@@ -745,11 +753,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     }
     let delta = versioned(delta)?;
     if delta.first().is_some_and(|&b| b & 1 == 1) {
-        let (_, removed, header, inserts) = splice_header(base_len, delta)?;
-        let inserted = delta.len() - header.min(delta.len());
-        if !inserts && inserted > 0 {
-            return Err(Error::Corrupt);
-        }
+        let (_, removed, _, inserted) = splice_header(base_len, delta)?;
         return (base_len - removed).checked_add(inserted).ok_or(Error::Corrupt);
     }
     let (head, _) = read_varint(delta)?;
@@ -1847,9 +1851,10 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
 
 /// The data a splice delta (after its version byte) rebuilds.
 fn decode_splice(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let (prefix, removed, header, inserts) = splice_header(base.len(), delta)?;
-    let inserted = delta.get(header..).ok_or(Error::Truncated)?;
-    if !inserts && !inserted.is_empty() {
+    let (prefix, removed, header, count) = splice_header(base.len(), delta)?;
+    let rest = delta.get(header..).ok_or(Error::Truncated)?;
+    let inserted = rest.get(..count).ok_or(Error::Truncated)?;
+    if rest.len() > count {
         return Err(Error::Corrupt);
     }
     let new_len = (base.len() - removed).checked_add(inserted.len()).ok_or(Error::Corrupt)?;
