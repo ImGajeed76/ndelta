@@ -1361,6 +1361,19 @@ fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>) -> Result<u6
     Ok(len_value(code, r.bits_long(extra_bits(code))))
 }
 
+/// A copy's length: its code and raw bits, or [`LEN_REST`]: `rest`, the output still to come.
+#[inline(always)]
+fn read_copy_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>, rest: usize) -> Result<usize, Error> {
+    match escaped(r, slot, COPY_LEN_CODES, LEN_ESC_BITS) {
+        LEN_REST => Ok(rest),
+        code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or(Error::Corrupt),
+        _ => Err(Error::Corrupt),
+    }
+}
+
 /// A copy's source, from its code and raw bits.
 #[inline(always)]
 fn read_source(
@@ -1733,14 +1746,7 @@ pub(crate) fn decode_into(
         }
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(&mut r, &mut sources[ctx], &st)?;
-        let len = match escaped(&mut r, &mut lengths[kind_of(src)], COPY_LEN_CODES, LEN_ESC_BITS) {
-            LEN_REST => new_len - out.len(),
-            code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
-                .ok()
-                .and_then(|v| v.checked_add(1))
-                .ok_or(Error::Corrupt)?,
-            _ => return Err(Error::Corrupt),
-        };
+        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len())?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }
