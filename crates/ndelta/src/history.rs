@@ -200,17 +200,25 @@ fn fingerprints(data: &[u8]) -> Vec<u64> {
         table
     }
     static GEAR: [u64; 256] = gear();
+    // The cut points of each stretch are gathered without a branch per byte (one in 16 is
+    // taken, at random: a branch on it was mispredicted often), then hashed.
+    const STRETCH: usize = 1024;
     let mut out = Vec::with_capacity(data.len() / 16 + 1);
-    let mut h = 0u64;
-    for (k, &b) in data.iter().enumerate() {
-        h = (h << 1).wrapping_add(GEAR[usize::from(b)]);
-        if k >= 16 && h >> 60 == 0 {
-            let window = &data[k - 16..k];
-            let mut f = 0xcbf2_9ce4_8422_2325u64;
-            for &c in window {
-                f = (f ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            out.push(f);
+    let mut gear_hash = 0u64;
+    let mut cuts = [0usize; STRETCH];
+    for (s, stretch) in data.chunks(STRETCH).enumerate() {
+        let mut taken = 0;
+        for (i, &byte) in stretch.iter().enumerate() {
+            gear_hash = (gear_hash << 1).wrapping_add(GEAR[usize::from(byte)]);
+            cuts[taken] = s * STRETCH + i;
+            taken += usize::from(gear_hash >> 60 == 0);
+        }
+        for &cut in cuts[..taken].iter().filter(|&&cut| cut >= 16) {
+            let (low, high) = data[cut - 16..cut].split_at(8);
+            let low = u64::from_le_bytes(low.try_into().expect("8 bytes"));
+            let high = u64::from_le_bytes(high.try_into().expect("8 bytes"));
+            let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
+            out.push(f ^ (f >> 32));
         }
     }
     out.sort_unstable();
