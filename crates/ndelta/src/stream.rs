@@ -760,17 +760,7 @@ pub fn decode_stream_mut_with_limit(
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
-    let (choice, inner) = crate::filter::split(&whole[1..]).map_err(invalid)?;
-    let data = if crate::filter::in_place(choice) && inner.first().is_some_and(|&b| crate::is_core(b)) {
-        crate::filter::apply(choice, base, true);
-        let decoded = crate::decode_one(base, inner, limit);
-        crate::filter::apply(choice, base, false);
-        let mut data = decoded.map_err(invalid)?;
-        crate::filter::apply(choice, &mut data, false);
-        data
-    } else {
-        crate::decode_one(base, &whole, limit).map_err(invalid)?
-    };
+    let data = crate::decode_one_mut(base, &whole, limit).map_err(invalid)?;
     out.write_all(&data)?;
     Ok(data.len() as u64)
 }

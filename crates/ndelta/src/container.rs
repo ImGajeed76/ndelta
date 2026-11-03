@@ -1705,11 +1705,10 @@ pub(crate) fn decode(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    let base_places = own_places(&places, &ranges, &base_plain, remaps);
     // The same bound as the scan's (`Scan::big` raises it).
     let (_, max_plain) = limits(scan);
-    let body = crate::decode_one(
-        &base_plain,
+    let body = crate::decode_one_mut(
+        &mut base_plain,
         delta.get(pos..).ok_or(Error::Truncated)?,
         max_plain.saturating_add(new_len),
     )?;
@@ -1721,47 +1720,81 @@ pub(crate) fn decode(
         .len()
         .checked_sub(corrections_len)
         .ok_or(Error::Corrupt)?;
-    let (text, mut corrections) = body.split_at(split);
-    let mut pieces = Vec::with_capacity(manifest.len());
-    let mut at = 0usize;
+    let mut pieces: Vec<Piece> = Vec::with_capacity(manifest.len());
+    let (mut at, mut corrections_at) = (0usize, split);
     for (gap, kind, plain, correction) in manifest {
-        let raw = text
-            .get(at..at.checked_add(gap).ok_or(Error::Corrupt)?)
-            .ok_or(Error::Corrupt)?;
-        at += gap;
-        let plain = text
-            .get(at..at.checked_add(plain).ok_or(Error::Corrupt)?)
-            .ok_or(Error::Corrupt)?;
-        at += plain.len();
-        let (these, rest) = corrections.split_at(correction);
-        corrections = rest;
+        let raw = at..at.checked_add(gap).ok_or(Error::Corrupt)?;
+        let plain = raw.end..raw.end.checked_add(plain).ok_or(Error::Corrupt)?;
+        if plain.end > split {
+            return Err(Error::Corrupt);
+        }
+        at = plain.end;
+        let these = corrections_at..corrections_at + correction;
+        corrections_at = these.end;
         pieces.push((raw, kind, plain, these));
     }
+    // Only streams that follow a base stream's tokens need the expanded base again.
+    let follows = pieces
+        .iter()
+        .any(|p| matches!(p.1, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed));
+    let base_places = if follows { own_places(&places, &ranges, &base_plain, remaps) } else { Vec::new() };
     let threads = crate::decode_cores();
-    let streams = parallel_map(&pieces, threads, |&(_, kind, plain, these)| {
-        if kind == Kind::Xz {
+    let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
+        let (plain, these) = (&body[plain.clone()], &body[these.clone()]);
+        if *kind == Kind::Xz {
             return xz_deflate(plain, XzParams::read(these).ok()?, threads);
         }
-        if kind == Kind::Zstd {
+        if *kind == Kind::Zstd {
             return zstd_deflate(plain, these, threads);
         }
-        rebuild_stream(kind, plain, these, new_len, (base, &base_places))
+        rebuild_stream(*kind, plain, these, new_len, (base, &base_places))
     });
+    drop(base_places);
+    drop(base_plain);
+    let streams = streams.into_iter().collect::<Option<Vec<_>>>().ok_or(Error::Corrupt)?;
     // The parts must add up to the declared length before that is reserved (a corrupt delta
     // may declare any length when no limit is set).
-    let total = pieces.iter().zip(&streams).try_fold(text.len() - at, |sum, ((raw, _, _, _), stream)| {
-        sum.checked_add(raw.len())?.checked_add(stream.as_ref()?.len())
+    let total = pieces.iter().zip(&streams).try_fold(split - at, |sum, ((raw, ..), stream)| {
+        sum.checked_add(raw.len())?.checked_add(stream.len())
     });
     if total != Some(new_len) {
         return Err(Error::Corrupt);
     }
-    let mut out = Vec::with_capacity(new_len);
-    for ((raw, _, _, _), stream) in pieces.iter().zip(streams) {
-        out.extend_from_slice(raw);
-        out.extend_from_slice(&stream.ok_or(Error::Corrupt)?);
+    Ok(assemble(body, &pieces, &streams, at..split, new_len))
+}
+
+/// Where a stream's raw bytes before it, plain text and rebuilding bytes are in a container
+/// delta's decoded body.
+type Piece = (core::ops::Range<usize>, Kind, core::ops::Range<usize>, core::ops::Range<usize>);
+
+/// The new data: each piece's raw bytes and rebuilt stream in turn, then the body's `tail`. It
+/// is written over `body` where every stream so far is no longer than its plain text (as nearly
+/// always: one copy of the new data less at the peak), else to new memory.
+fn assemble(mut body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>], tail: core::ops::Range<usize>, new_len: usize) -> Vec<u8> {
+    // `slack`: how far the output written is behind where `body` is read.
+    let mut slack = 0usize;
+    let in_place = pieces.iter().zip(streams).all(|((_, _, plain, _), stream)| {
+        (slack + plain.len()).checked_sub(stream.len()).map(|s| slack = s).is_some()
+    });
+    if in_place {
+        let mut write = 0;
+        for ((raw, ..), stream) in pieces.iter().zip(streams) {
+            body.copy_within(raw.clone(), write);
+            write += raw.len();
+            body[write..write + stream.len()].copy_from_slice(stream);
+            write += stream.len();
+        }
+        body.copy_within(tail, write);
+        body.truncate(new_len);
+        return body;
     }
-    out.extend_from_slice(&text[at..]);
-    Ok(out)
+    let mut out = Vec::with_capacity(new_len);
+    for ((raw, ..), stream) in pieces.iter().zip(streams) {
+        out.extend_from_slice(&body[raw.clone()]);
+        out.extend_from_slice(stream);
+    }
+    out.extend_from_slice(&body[tail]);
+    out
 }
 
 #[cfg(test)]

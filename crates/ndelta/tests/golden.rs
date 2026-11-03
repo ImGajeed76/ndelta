@@ -410,6 +410,12 @@ fn stored_deltas_decode_and_are_written_again() {
             let delta = ndelta::encode_with(&base, &new, options);
             let stored = check(&format!("{name}-{level}.delta"), &delta);
             assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "{name} level {level}");
+            // Decoding with a base it may change (filters in place) leaves the base as it was.
+            let mut changeable = base.clone();
+            let mut decoded = Vec::new();
+            ndelta::decode_stream_mut(&mut changeable, &stored[..], &mut decoded).unwrap();
+            assert_eq!(decoded, new, "{name} level {level}");
+            assert!(changeable == base, "{name} level {level}: base changed");
         }
     }
 }

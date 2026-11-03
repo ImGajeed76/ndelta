@@ -1774,6 +1774,22 @@ pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize)
     base.decode_after(delta, limit)
 }
 
+/// [`decode_one`] changing `base` in place for a filter that can restore it (and restoring it).
+pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
+        let (choice, inner) = filter::split(rest)?;
+        if filter::in_place(choice) && inner.first().is_some_and(|&b| is_core(b)) {
+            filter::apply(choice, base, true);
+            let out = decode_one(base, inner, limit);
+            filter::apply(choice, base, false);
+            let mut out = out?;
+            filter::apply(choice, &mut out, false);
+            return Ok(out);
+        }
+    }
+    decode_one(base, delta, limit)
+}
+
 /// The data a delta rebuilds from one earlier version.
 pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if history::is_layer(delta) {
