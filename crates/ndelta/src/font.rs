@@ -1251,6 +1251,27 @@ mod tests {
         }
     }
 
+    /// Golden deltas of the font layer (see tests/golden.rs): stored, decoded, written again.
+    #[test]
+    fn stored_font_deltas_decode_and_are_written_again() {
+        let mut g = glyphs(17, 300, 3);
+        let base = font(&g, false);
+        let mut more = glyphs(18, 20, 3);
+        g.splice(150..150, more.drain(..));
+        let new = font(&g, false);
+        for level in [3, 5] {
+            let delta = crate::encode_one(&base, &new, crate::Options::level(level).threads(1));
+            assert_eq!(delta[0], FONT_BYTE);
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/golden/font-{level}.delta"));
+            if std::env::var_os("NDELTA_BLESS").is_some() {
+                std::fs::write(&path, &delta).unwrap();
+            }
+            let stored = std::fs::read(&path).unwrap();
+            assert!(stored == delta, "font level {level}: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
+            assert_eq!(crate::decode(&base, &stored).unwrap(), new);
+        }
+    }
+
     /// A degenerate font (thousands of points that do not move, a byte of flags per 128) that
     /// transforms to more than its decoder accepts is coded as it is, and decodes.
     #[test]
