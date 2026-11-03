@@ -34,6 +34,118 @@ fn binary(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// A zip archive of stored-name, deflated entries (local headers only, as the tests' others).
+fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, plain) in entries {
+        let data = miniz_oxide::deflate::compress_to_vec(plain, 6);
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+/// A gzip member of `plain` (deflate level 9, no name, no checksum check needed by the layer).
+fn gzip(plain: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+    out.extend(miniz_oxide::deflate::compress_to_vec(plain, 9));
+    let crc = crc32(plain);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// An ELF64 file whose one RELA table holds `(offset, addend)` entries, then `filler`.
+fn elf(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
+    let table = 0x100;
+    let mut data = vec![0u8; table];
+    data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    for &(offset, addend) in entries {
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(&8u64.to_le_bytes());
+        data.extend_from_slice(&addend.to_le_bytes());
+    }
+    let size = data.len() - table;
+    data.extend_from_slice(filler);
+    let shoff = data.len();
+    data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    data[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+    let mut header = [0u8; 0x40];
+    data.extend_from_slice(&header);
+    header[4..8].copy_from_slice(&4u32.to_le_bytes());
+    header[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+    header[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+    header[0x38..0x40].copy_from_slice(&24u64.to_le_bytes());
+    data.extend_from_slice(&header);
+    data
+}
+
+/// Base64 lines of `bytes` (76 characters a line), between text.
+fn base64_doc(bytes: &[u8], seed: u64) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = Vec::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (k, &b)| n | u32::from(b) << (16 - 8 * k));
+        for k in 0..4 {
+            encoded.push(if k <= chunk.len() { ALPHABET[(n >> (18 - 6 * k)) as usize & 63] } else { b'=' });
+        }
+    }
+    let mut out = text(seed, 20);
+    for line in encoded.chunks(76) {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out.extend_from_slice(&text(seed + 1, 20));
+    out
+}
+
+/// The cases with layers: name, base, new.
+fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let (a, b) = (text(11, 300), text(12, 300));
+    let mut a2 = a.clone();
+    a2.splice(3000..3000, b"a sentence added to the first entry\n".iter().copied());
+    let zip_base = zip(&[("a.txt", &a), ("b.txt", &b)]);
+    let zip_new = zip(&[("a.txt", &a2), ("b.txt", &b)]);
+    let entries: Vec<(u64, u64)> = (0..300).map(|k| (0x1000 + 8 * k, 0x40_0000 + 16 * k)).collect();
+    let shifted: Vec<(u64, u64)> = entries.iter().map(|&(o, a)| (o + 0x40, a + 0x40)).collect();
+    let filler = binary(21, 8000);
+    #[cfg(feature = "xz")]
+    let xz = |plain: &[u8]| {
+        let params = ndelta_xz::Params { level: 6, extreme: false, check: ndelta_xz::checks::CRC64, block_size: 0 };
+        ndelta_xz::encode(plain, params).unwrap()
+    };
+    let blob = binary(31, 6000);
+    let mut blob2 = blob.clone();
+    blob2[3000..3100].copy_from_slice(&binary(32, 100));
+    let mut cases = vec![
+        ("zip", zip_base, zip_new),
+        ("gzip", gzip(&a), gzip(&a2)),
+        ("elf-relocations", elf(&entries, &filler), elf(&shifted, &filler)),
+        ("base64", base64_doc(&blob, 41), base64_doc(&blob2, 41)),
+    ];
+    #[cfg(feature = "xz")]
+    cases.push(("xz", xz(&a), xz(&a2)));
+    cases
+}
+
 /// The cases: name, base, new.
 fn cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let base = text(1, 700);
@@ -90,6 +202,18 @@ fn check(name: &str, delta: &[u8]) -> Vec<u8> {
 fn stored_deltas_decode_and_are_written_again() {
     for (name, base, new) in cases() {
         for level in 0..=ndelta::Options::MAX_LEVEL {
+            let options = ndelta::Options::level(level).threads(1);
+            let delta = ndelta::encode_with(&base, &new, options);
+            let stored = check(&format!("{name}-{level}.delta"), &delta);
+            assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "{name} level {level}");
+        }
+    }
+}
+
+#[test]
+fn stored_layer_deltas_decode_and_are_written_again() {
+    for (name, base, new) in layer_cases() {
+        for level in [1, 3, 5] {
             let options = ndelta::Options::level(level).threads(1);
             let delta = ndelta::encode_with(&base, &new, options);
             let stored = check(&format!("{name}-{level}.delta"), &delta);
