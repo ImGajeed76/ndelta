@@ -200,25 +200,45 @@ fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out:
     }
 }
 
+/// Where the next stretch of at least `MIN_LINE` characters starts from `from` on (one that
+/// started before `from` does not count): where a run can start, as a shorter first line and
+/// its padding are under `MIN_RUN`. Such a stretch holds an aligned block of 8 characters, so
+/// blocks are tested first (most text has no character block of 8 for many bytes).
+fn next_line(data: &[u8], from: usize) -> Option<usize> {
+    const _: () = assert!(MIN_LINE >= 16 && MIN_LINE + 2 < MIN_RUN);
+    let mut block = from / 8;
+    while (block + 1) * 8 <= data.len() {
+        let at = block * 8;
+        if !data[at..at + 8].iter().all(|&b| is_char(b)) {
+            block += 1;
+            continue;
+        }
+        let mut start = at;
+        while start > 0 && is_char(data[start - 1]) {
+            start -= 1;
+        }
+        let mut end = at + 8;
+        while end < data.len() && is_char(data[end]) {
+            end += 1;
+        }
+        if start >= from && end - start >= MIN_LINE {
+            return Some(start);
+        }
+        // `data[end]` is no character: the next stretch starts in a later block.
+        block = end / 8 + 1;
+    }
+    None
+}
+
 /// The base64 runs of `data`: maximal, at least `MIN_RUN` characters, lines of equal length
 /// (a shorter last one) joined by one kind of separator, canonical, and written again exactly
 /// as found. The decoder finds the base's runs with this too: it is part of the format.
 fn runs(data: &[u8]) -> Vec<Run> {
     let mut found = Vec::new();
     let mut i = 0;
-    while i < data.len() {
-        if !is_char(data[i]) || (i > 0 && is_char(data[i - 1])) {
-            i += 1;
-            continue;
-        }
-        let start = i;
+    while let Some(start) = next_line(data, i) {
         let (chars, pad) = line_at(data, start);
         let mut end = start + chars + pad;
-        // Ordinary words end here, without allocating.
-        if chars < MIN_LINE && chars + pad < MIN_RUN {
-            i = end.max(start + 1);
-            continue;
-        }
         let mut lines = vec![(start, chars)];
         let mut padded = pad > 0;
         let (mut line, mut separator) = (0, Separator::None);
@@ -350,7 +370,8 @@ pub(crate) struct Plan {
 
 /// The runs of `base` and `new` if `new` has enough encoded runs the base does not hold.
 pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
-    if !may_have_enough(new) {
+    // The runs are part of `new`.
+    if new.len() < MIN_TOTAL || !may_have_enough(new) {
         return None;
     }
     let enough = |chars: usize| chars >= MIN_TOTAL && chars >= new.len() / MIN_SHARE;
@@ -487,6 +508,32 @@ mod tests {
                 (x >> 16) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn line_starts_are_every_long_stretch() {
+        // Text with stretches of characters of every length around `MIN_LINE`.
+        let mut x = 5u32;
+        let mut data = Vec::new();
+        for _ in 0..4000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let len = (x >> 16) as usize % 40;
+            data.extend((0..len).map(|k| ALPHABET[(k * 7 + len) % 64]));
+            data.push(b" \n=-"[(x >> 8) as usize % 4]);
+        }
+        for from in [0, 1, 7, 8, 9, 100, 1001] {
+            let naive: Vec<usize> = (from..data.len())
+                .filter(|&i| is_char(data[i]) && (i == 0 || !is_char(data[i - 1])))
+                .filter(|&i| data[i..].iter().take_while(|&&b| is_char(b)).count() >= MIN_LINE)
+                .collect();
+            let mut fast = Vec::new();
+            let mut at = from;
+            while let Some(start) = next_line(&data, at) {
+                fast.push(start);
+                at = start + 1;
+            }
+            assert_eq!(fast, naive, "{from}");
+        }
     }
 
     #[test]
