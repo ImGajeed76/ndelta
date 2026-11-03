@@ -152,6 +152,16 @@ fn png(width: u32, rows: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// A minimal PDF whose one content stream is `plain`, deflated (zlib, level 6).
+fn pdf(plain: &[u8]) -> Vec<u8> {
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(plain, 6);
+    let mut out = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
+    out.extend_from_slice(format!("3 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n", data.len()).as_bytes());
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    out
+}
+
 /// Base64 lines of `bytes` (76 characters a line), between text.
 fn base64_doc(bytes: &[u8], seed: u64) -> Vec<u8> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -212,6 +222,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         r[10..30].fill(255);
     }
     cases.push(("png", png(64, &rows), png(64, &rows2)));
+    cases.push(("pdf", pdf(&a), pdf(&a2)));
     cases
 }
 
