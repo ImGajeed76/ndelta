@@ -223,6 +223,11 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     }
     cases.push(("png", png(64, &rows), png(64, &rows2)));
     cases.push(("pdf", pdf(&a), pdf(&a2)));
+    let class12 = include_bytes!("data/DefaultLoggingEventBuilder-2.0.12.class").to_vec();
+    let class13 = include_bytes!("data/DefaultLoggingEventBuilder-2.0.13.class").to_vec();
+    cases.push(("class", class12.clone(), class13.clone()));
+    let jar = |class: &[u8]| zip(&[("org/slf4j/spi/DefaultLoggingEventBuilder.class", class), ("a.txt", &b)]);
+    cases.push(("jar", jar(&class12), jar(&class13)));
     cases
 }
 
