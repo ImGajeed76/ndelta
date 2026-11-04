@@ -3812,7 +3812,7 @@ impl<'a> Shared<'a> {
         let models = self.parse_models(cfg, new);
         let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
         model.set_up(models, base, new.len());
-        if !cfg.greedy && !cfg.fast {
+        if !cfg.greedy && !cfg.fast_prices() {
             model.seed_literals(base);
         }
         Parser {
@@ -3871,7 +3871,7 @@ impl<'a> Shared<'a> {
                 0
             },
             begin: 0,
-            codes: !cfg.fast,
+            codes: !cfg.fast_prices(),
         }
     }
 
