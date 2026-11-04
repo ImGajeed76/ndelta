@@ -186,6 +186,30 @@ pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<
 /// each position where a gear hash of the bytes before it has its top 4 bits zero (one in 16
 /// positions on average, the same in every version holding the same text).
 fn fingerprints(data: &[u8]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(data.len() / 16 + 1);
+    for_each_print(data, |f| out.push(f));
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The elements of sorted `wanted` among the fingerprints of `data` (sorted): without
+/// collecting and sorting all of them, for versions looked at once.
+fn found_in(data: &[u8], wanted: &[u64]) -> Vec<u64> {
+    let mut hit = vec![false; wanted.len()];
+    if !wanted.is_empty() {
+        for_each_print(data, |f| {
+            if let Ok(i) = wanted.binary_search(&f) {
+                hit[i] = true;
+            }
+        });
+    }
+    wanted.iter().zip(hit).filter_map(|(&f, hit)| hit.then_some(f)).collect()
+}
+
+/// Calls `found` with the fingerprint at each cut of `data` (see [`fingerprints`]), in no
+/// particular order and with repeats.
+fn for_each_print(data: &[u8], mut found: impl FnMut(u64)) {
     const fn gear() -> [u64; 256] {
         let mut table = [0u64; 256];
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -200,30 +224,65 @@ fn fingerprints(data: &[u8]) -> Vec<u64> {
         table
     }
     static GEAR: [u64; 256] = gear();
-    // The cut points of each stretch are gathered without a branch per byte (one in 16 is
-    // taken, at random: a branch on it was mispredicted often), then hashed.
-    const STRETCH: usize = 1024;
-    let mut out = Vec::with_capacity(data.len() / 16 + 1);
-    let mut gear_hash = 0u64;
-    let mut cuts = [0usize; STRETCH];
-    for (s, stretch) in data.chunks(STRETCH).enumerate() {
-        let mut taken = 0;
-        for (i, &byte) in stretch.iter().enumerate() {
-            gear_hash = (gear_hash << 1).wrapping_add(GEAR[usize::from(byte)]);
-            cuts[taken] = s * STRETCH + i;
-            taken += usize::from(gear_hash >> 60 == 0);
+    // A byte's gear hash depends on the 64 bytes up to it only (older ones are shifted out), so
+    // four quarters of the data are hashed side by side, each from 64 bytes before its start:
+    // four independent chains instead of one (the shift and add of each byte wait on the last).
+    // The cuts of each stretch of 64 bytes are gathered as bits without a branch per byte (one
+    // in 16 is taken, at random: a branch on it was mispredicted often), then hashed.
+    const LANES: usize = 4;
+    const STRETCH: usize = 64;
+    let print = |cut: usize| {
+        let (low, high) = data[cut - 16..cut].split_at(8);
+        let low = u64::from_le_bytes(low.try_into().expect("8 bytes"));
+        let high = u64::from_le_bytes(high.try_into().expect("8 bytes"));
+        let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        f ^ (f >> 32)
+    };
+    let step = |hash: u64, byte: u8| (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
+    let quarter = data.len() / LANES;
+    let lanes = if quarter >= 4 * 64 { LANES } else { 1 };
+    let len = if lanes == 1 { data.len() } else { quarter };
+    let mut hash = [0u64; LANES];
+    for (lane, hash) in hash.iter_mut().enumerate().take(lanes).skip(1) {
+        *hash = data[lane * len - 64..lane * len].iter().fold(0, |h, &b| step(h, b));
+    }
+    for start in (0..len).step_by(STRETCH) {
+        let end = (start + STRETCH).min(len);
+        let mut cuts = [0u64; LANES];
+        if lanes == LANES {
+            let part = |lane: usize| &data[lane * len + start..lane * len + end];
+            for (i, (((&a, &b), &c), &d)) in part(0).iter().zip(part(1)).zip(part(2)).zip(part(3)).enumerate() {
+                for (lane, byte) in [a, b, c, d].into_iter().enumerate() {
+                    hash[lane] = step(hash[lane], byte);
+                    cuts[lane] |= u64::from(hash[lane] >> 60 == 0) << i;
+                }
+            }
+        } else {
+            for (i, &byte) in data[start..end].iter().enumerate() {
+                hash[0] = step(hash[0], byte);
+                cuts[0] |= u64::from(hash[0] >> 60 == 0) << i;
+            }
         }
-        for &cut in cuts[..taken].iter().filter(|&&cut| cut >= 16) {
-            let (low, high) = data[cut - 16..cut].split_at(8);
-            let low = u64::from_le_bytes(low.try_into().expect("8 bytes"));
-            let high = u64::from_le_bytes(high.try_into().expect("8 bytes"));
-            let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
-            out.push(f ^ (f >> 32));
+        for (lane, mut cuts) in cuts.into_iter().enumerate() {
+            while cuts != 0 {
+                let cut = lane * len + start + cuts.trailing_zeros() as usize;
+                if cut >= 16 {
+                    found(print(cut));
+                }
+                cuts &= cuts - 1;
+            }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    // The bytes after the last quarter's even share, continuing its chain.
+    if lanes == LANES {
+        let mut last = hash[LANES - 1];
+        for (at, &byte) in data.iter().enumerate().skip(LANES * len) {
+            last = step(last, byte);
+            if last >> 60 == 0 {
+                found(print(at));
+            }
+        }
+    }
 }
 
 /// Elements of sorted `a` not in sorted `b`.
@@ -251,16 +310,17 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     let wanted: Vec<usize> = (n.saturating_sub(LOOK_BACK + 1)..n).rev().collect();
     let versions = rebuild(history, &wanted, usize::MAX)?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
-    let mut prints = vec![None; window.len()];
-    Ok(encode_window(&window, &mut prints, new, options))
+    Ok(encode_window(&window, None, new, options).0)
 }
 
 /// A delta of `new` after the versions `window` (oldest first, at most the look-back and the
-/// version before; names reach back from its end), with their fingerprints cached in `prints`.
-fn encode_window(window: &[&[u8]], prints: &mut [Option<Vec<u64>>], new: &[u8], options: Options) -> Vec<u8> {
+/// version before; names reach back from its end); and the fingerprints of `new`. A caller that
+/// keeps the versions' fingerprints passes them in `prints` (those not known yet are added).
+fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, new: &[u8], options: Options) -> (Vec<u8>, Vec<u64>) {
     let n = window.len();
+    let new_prints = fingerprints(new);
     let Some(&before) = window.last() else {
-        return encode_one(&[], new, options);
+        return (encode_one(&[], new, options), new_prints);
     };
     let versions: Vec<Option<Cow<'_, [u8]>>> = window.iter().map(|&v| Some(Cow::Borrowed(v))).collect();
     let wanted: Vec<usize> = (0..n).rev().collect();
@@ -268,10 +328,20 @@ fn encode_window(window: &[&[u8]], prints: &mut [Option<Vec<u64>>], new: &[u8], 
     if before != new
         && let Some(&k) = wanted[1..].iter().find(|&&k| n - k <= 33 && window[k] == new)
     {
-        return vec![ref_byte(n - k)];
+        return (vec![ref_byte(n - k)], new_prints);
     }
-    let mut print = |k: usize| -> Vec<u64> { prints[k].get_or_insert_with(|| fingerprints(window[k])).clone() };
-    let mut missing = minus(&fingerprints(new), &print(n - 1));
+    // Of `wanted` fingerprints, those version k holds: from all of its fingerprints if they are
+    // kept (a Chain looks at each version up to 16 times), else from one pass over it.
+    let mut found = |k: usize, wanted: &[u64]| -> Vec<u64> {
+        match prints.as_deref_mut() {
+            Some(prints) => {
+                let p = prints[k].get_or_insert_with(|| fingerprints(window[k]));
+                wanted.iter().copied().filter(|f| p.binary_search(f).is_ok()).collect()
+            }
+            None => found_in(window[k], wanted),
+        }
+    };
+    let mut missing = minus(&new_prints, &found(n - 1, &new_prints));
     let mut others: Vec<usize> = Vec::new();
     if missing.len() >= MIN_GAIN && n > 1 {
         let mut looked = 0usize;
@@ -282,7 +352,7 @@ fn encode_window(window: &[&[u8]], prints: &mut [Option<Vec<u64>>], new: &[u8], 
                 break;
             }
             if window[k] != before {
-                candidates.push((k, print(k)));
+                candidates.push((k, found(k, &missing)));
             }
         }
         // Greedily, the version that supplies most of what is still missing.
@@ -301,10 +371,10 @@ fn encode_window(window: &[&[u8]], prints: &mut [Option<Vec<u64>>], new: &[u8], 
         }
     }
     if new.len() <= SMALL_TRY && n > 1 {
-        return small(&versions, &wanted, &others, new, options);
+        return (small(&versions, &wanted, &others, new, options), new_prints);
     }
     if others.is_empty() {
-        return encode_one(before, new, options);
+        return (encode_one(before, new, options), new_prints);
     }
     others.sort_unstable_by(|a, b| b.cmp(a));
     let backs: Vec<usize> = core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect();
@@ -318,7 +388,7 @@ fn encode_window(window: &[&[u8]], prints: &mut [Option<Vec<u64>>], new: &[u8], 
     let inner = both.pop().expect("two deltas");
     let alone = both.pop().expect("two deltas");
     let out = layered(&backs, &inner);
-    if out.len() < alone.len() { out } else { alone }
+    (if out.len() < alone.len() { out } else { alone }, new_prints)
 }
 
 /// A version history encoded or decoded one version at a time: keeps the versions the encoder
@@ -361,20 +431,20 @@ impl Chain {
         let versions = rebuild(history, &wanted, usize::MAX)?;
         let mut chain = Self::new(options);
         for k in wanted {
-            chain.remember(versions[k].as_deref().expect("rebuilt").to_vec());
+            chain.remember(versions[k].as_deref().expect("rebuilt").to_vec(), None);
         }
         Ok(chain)
     }
 
     /// The delta of `new` after the versions so far; `new` becomes the latest.
     pub fn push(&mut self, new: &[u8]) -> Vec<u8> {
-        let (window, mut prints): (Vec<&[u8]>, Vec<Option<Vec<u64>>>) =
-            self.window.iter().map(|(v, p)| (&v[..], p.clone())).unzip();
-        let delta = encode_window(&window, &mut prints, new, self.options);
-        for ((_, cached), print) in self.window.iter_mut().zip(prints) {
-            *cached = print;
+        let mut prints: Vec<Option<Vec<u64>>> = self.window.iter_mut().map(|(_, p)| p.take()).collect();
+        let window: Vec<&[u8]> = self.window.iter().map(|(v, _)| &v[..]).collect();
+        let (delta, new_prints) = encode_window(&window, Some(&mut prints), new, self.options);
+        for ((_, kept), p) in self.window.iter_mut().zip(prints) {
+            *kept = p;
         }
-        self.remember(new.to_vec());
+        self.remember(new.to_vec(), Some(new_prints));
         delta
     }
 
@@ -396,15 +466,16 @@ impl Chain {
     pub fn read_with_limit(&mut self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
         let history: Vec<Version> = self.window.iter().map(|(v, _)| Version::Data(v)).collect();
         let data = decode(&history, delta, limit)?;
-        self.remember(data.clone());
+        self.remember(data.clone(), None);
         Ok(data)
     }
 
-    fn remember(&mut self, version: Vec<u8>) {
+    /// Keeps `version` as the latest, with its fingerprints if known.
+    fn remember(&mut self, version: Vec<u8>, prints: Option<Vec<u64>>) {
         if self.window.len() > LOOK_BACK {
             self.window.pop_front();
         }
-        self.window.push_back((version, None));
+        self.window.push_back((version, prints));
     }
 }
 
@@ -563,6 +634,43 @@ mod tests {
         // "Hello World2" after "He" copies from "Hello World", the last "Hello" from an earlier one.
         let plain: usize = (1..v.len()).map(|k| crate::encode(v[k - 1], v[k]).len()).sum();
         assert!(total < plain, "{total} vs {plain}");
+    }
+
+    #[test]
+    fn fingerprints_match_one_chain_of_hashes() {
+        // The four-lane gear hash finds the cuts one chain over the whole data finds.
+        fn reference(data: &[u8]) -> Vec<u64> {
+            let mut gear = [0u64; 256];
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            for g in &mut gear {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *g = state;
+            }
+            let mut hash = 0u64;
+            let mut out = Vec::new();
+            for (at, &byte) in data.iter().enumerate() {
+                hash = (hash << 1).wrapping_add(gear[usize::from(byte)]);
+                if hash >> 60 == 0 && at >= 16 {
+                    let low = u64::from_le_bytes(data[at - 16..at - 8].try_into().unwrap());
+                    let high = u64::from_le_bytes(data[at - 8..at].try_into().unwrap());
+                    let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
+                    out.push(f ^ (f >> 32));
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+        let data = text(9, 3000);
+        for len in [0, 15, 16, 17, 100, 1023, 1024, 1025, 4 * 256 - 1, 4 * 256, 4 * 256 + 3, 5000, 70_001, data.len()] {
+            let part = &data[..len];
+            assert_eq!(fingerprints(part), reference(part), "length {len}");
+            let some: Vec<u64> = reference(&data).into_iter().step_by(3).collect();
+            let held: Vec<u64> = some.iter().copied().filter(|f| reference(part).binary_search(f).is_ok()).collect();
+            assert_eq!(found_in(part, &some), held, "length {len}");
+        }
     }
 
     #[test]
