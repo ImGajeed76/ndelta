@@ -65,19 +65,19 @@ fn sais<T: Symbol>(s: &[T], k: usize, sa: &mut [u32]) {
         }
         _ => {}
     }
-    let types = Types::new(s);
+    let lms_at = Lms::new(s);
     let counts = counts(s, k);
+    let far = n >= PREFETCH_FROM;
+    let induce = if far { induce::<T, true> } else { induce::<T, false> };
 
     // Sort the LMS substrings: their suffixes at the ends of their buckets in text order,
     // then induce.
     sa.fill(EMPTY);
     let mut ends = tails(&counts);
-    for i in (1..n).rev() {
-        if types.is_lms(i) {
-            let b = &mut ends[s[i].index()];
-            *b -= 1;
-            sa[*b as usize] = to_u32(i);
-        }
+    for i in lms_at.rev() {
+        let b = &mut ends[s[i].index()];
+        *b -= 1;
+        sa[*b as usize] = to_u32(i);
     }
     induce(s, &counts, sa);
 
@@ -97,18 +97,16 @@ fn sais<T: Symbol>(s: &[T], k: usize, sa: &mut [u32]) {
     // which reaches the end of the text and equals no other) at `p / 2`: positions of LMS
     // suffixes are at least 2 apart, so these slots do not collide.
     let mut next = n;
-    for i in (1..n).rev() {
-        if types.is_lms(i) {
-            rest[i / 2] = if next == n { 0 } else { to_u32(next - i + 1) };
-            next = i;
-        }
+    for i in lms_at.rev() {
+        rest[i / 2] = if next == n { 0 } else { to_u32(next - i + 1) };
+        next = i;
     }
     // Name the substrings: equal substrings get equal names, in sorted order. Equal symbols
     // over equal lengths mean equal types too.
     let mut names = 0u32;
     let mut previous = (0, 0);
     for k in 0..sorted.len() {
-        if let Some(&ahead) = sorted.get(k + AHEAD) {
+        if let Some(&ahead) = sorted.get(k + AHEAD).filter(|_| far) {
             prefetch(rest, ahead as usize / 2);
             prefetch(s, ahead as usize);
         }
@@ -134,15 +132,11 @@ fn sais<T: Symbol>(s: &[T], k: usize, sa: &mut [u32]) {
     }
 
     // The LMS positions in text order (reusing `reduced`), then in sorted order.
-    let mut j = 0;
-    for i in 1..n {
-        if types.is_lms(i) {
-            reduced[j] = to_u32(i);
-            j += 1;
-        }
+    for (j, i) in lms_at.iter().enumerate() {
+        reduced[j] = to_u32(i);
     }
     for k in 0..reduced_sa.len() {
-        if let Some(&ahead) = reduced_sa.get(k + AHEAD) {
+        if let Some(&ahead) = reduced_sa.get(k + AHEAD).filter(|_| far) {
             prefetch(&reduced, ahead as usize);
         }
         reduced_sa[k] = reduced[reduced_sa[k] as usize];
@@ -173,8 +167,9 @@ const POSITION: u32 = INDUCED_S - 1;
 
 /// Induces L suffixes from the LMS suffixes in `sa` (left to right), then S suffixes from the
 /// L suffixes (right to left). The entries keep their marks (`PRECEDED_BY_S`, `INDUCED_S`).
+/// With `FAR`, symbols are fetched into the cache ahead.
 #[allow(clippy::many_single_char_names)]
-fn induce<T: Symbol>(s: &[T], counts: &[u32], sa: &mut [u32]) {
+fn induce<T: Symbol, const FAR: bool>(s: &[T], counts: &[u32], sa: &mut [u32]) {
     let n = s.len();
     // An L suffix `j` is preceded by an S suffix exactly where `s[j - 1] < s[j]`; an S
     // suffix where `s[j - 1] <= s[j]`.
@@ -191,7 +186,7 @@ fn induce<T: Symbol>(s: &[T], counts: &[u32], sa: &mut [u32]) {
     // The symbols `AHEAD` entries on are fetched into the cache early (the entry may still
     // change: only a hint).
     let touch = |sa: &[u32], i: usize| {
-        if let Some(&q) = sa.get(i) {
+        if let Some(&q) = sa.get(i).filter(|_| FAR) {
             prefetch(s, ((q & POSITION) as usize).wrapping_sub(1));
         }
     };
@@ -221,6 +216,9 @@ fn induce<T: Symbol>(s: &[T], counts: &[u32], sa: &mut [u32]) {
 
 /// How far ahead the induce scans fetch symbols.
 const AHEAD: usize = 32;
+/// Strings shorter than this are not fetched ahead: with their suffix array (under 640 KB) they
+/// stay in a core's second-level cache, and the fetches were a sixth of the instructions.
+const PREFETCH_FROM: usize = 1 << 17;
 
 /// Asks the processor to fetch `s[i]` into the cache (nothing if `i` is out of bounds).
 #[inline(always)]
@@ -239,13 +237,11 @@ fn prefetch<T>(s: &[T], i: usize) {
     let _ = (s, i);
 }
 
-/// S/L types of the suffixes of a string, one bit each.
-struct Types {
-    s: Vec<u64>,
-    len: usize,
-}
+/// The LMS positions of a string (S suffixes after an L suffix), one bit each: scans visit
+/// only them, a word of bits at a time.
+struct Lms(Vec<u64>);
 
-impl Types {
+impl Lms {
     fn new<T: Symbol>(s: &[T]) -> Self {
         let n = s.len();
         let mut bits = vec![0u64; n.div_ceil(64)];
@@ -259,18 +255,42 @@ impl Types {
             }
             next_s = is_s;
         }
-        Self { s: bits, len: n }
+        // S with an L before it; position 0 has none before it.
+        let mut before = 1;
+        for w in &mut bits {
+            let s_bits = *w;
+            *w &= !(s_bits << 1 | before);
+            before = s_bits >> 63;
+        }
+        Self(bits)
     }
 
-    #[inline(always)]
-    fn is_s(&self, i: usize) -> bool {
-        self.s[i / 64] >> (i % 64) & 1 == 1
+    /// The LMS positions in increasing order.
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(w, &bits)| {
+            let mut bits = bits;
+            core::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let i = w * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    i
+                })
+            })
+        })
     }
 
-    /// Whether suffix `i` is S and the one before it L.
-    #[inline(always)]
-    fn is_lms(&self, i: usize) -> bool {
-        i > 0 && i < self.len && self.is_s(i) && !self.is_s(i - 1)
+    /// The LMS positions in decreasing order.
+    fn rev(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().rev().flat_map(|(w, &bits)| {
+            let mut bits = bits;
+            core::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let top = 63 - bits.leading_zeros() as usize;
+                    bits ^= 1 << top;
+                    w * 64 + top
+                })
+            })
+        })
     }
 }
 
