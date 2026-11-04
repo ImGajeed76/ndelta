@@ -187,102 +187,356 @@ pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<
 /// positions on average, the same in every version holding the same text).
 fn fingerprints(data: &[u8]) -> Vec<u64> {
     let mut out = Vec::with_capacity(data.len() / 16 + 1);
-    for_each_print(data, |f| out.push(f));
+    for_each_print(data, |_, f| out.push(f));
     out.sort_unstable();
     out.dedup();
     out
 }
 
-/// The elements of sorted `wanted` among the fingerprints of `data` (sorted): without
-/// collecting and sorting all of them, for versions looked at once.
-fn found_in(data: &[u8], wanted: &[u64]) -> Vec<u64> {
-    let mut hit = vec![false; wanted.len()];
-    if !wanted.is_empty() {
-        for_each_print(data, |f| {
-            if let Ok(i) = wanted.binary_search(&f) {
-                hit[i] = true;
-            }
-        });
-    }
-    wanted.iter().zip(hit).filter_map(|(&f, hit)| hit.then_some(f)).collect()
+/// Positions of fingerprints in a list by their top bits (open addressing, at most half
+/// full): fingerprints are hashes, so their top bits spread them evenly, and a lookup takes a
+/// probe or two (a binary search's branches are mispredicted).
+struct Table {
+    /// Positions in the list plus one; 0 is a free slot.
+    slots: Vec<u32>,
+    shift: u32,
 }
 
-/// Calls `found` with the fingerprint at each cut of `data` (see [`fingerprints`]), in no
-/// particular order and with repeats.
-fn for_each_print(data: &[u8], mut found: impl FnMut(u64)) {
-    const fn gear() -> [u64; 256] {
-        let mut table = [0u64; 256];
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut k = 0;
-        while k < 256 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            table[k] = state;
-            k += 1;
+impl Table {
+    /// The table of `prints`; of equal ones the first.
+    fn new(prints: &[u64]) -> Self {
+        let size = (prints.len() * 2).next_power_of_two().max(64);
+        let mut table = Self { slots: vec![0; size], shift: 64 - size.trailing_zeros() };
+        for (i, &f) in prints.iter().enumerate() {
+            let mut at = table.home(f);
+            loop {
+                match table.slots[at] {
+                    0 => {
+                        table.slots[at] = u32::try_from(i + 1).expect("fingerprints of at most 64 GiB");
+                        break;
+                    }
+                    s if prints[s as usize - 1] == f => break,
+                    _ => at = (at + 1) & (size - 1),
+                }
+            }
         }
         table
     }
-    static GEAR: [u64; 256] = gear();
+
+    /// The first slot `f` may be in: its top bits.
+    #[allow(clippy::cast_possible_truncation)]
+    const fn home(&self, f: u64) -> usize {
+        (f >> self.shift) as usize
+    }
+
+    /// Where `f` is in `prints` (the list the table was made of).
+    fn find(&self, prints: &[u64], f: u64) -> Option<usize> {
+        let mut at = self.home(f);
+        loop {
+            match self.slots[at] {
+                0 => return None,
+                s if prints[s as usize - 1] == f => return Some(s as usize - 1),
+                _ => at = (at + 1) & (self.slots.len() - 1),
+            }
+        }
+    }
+}
+
+/// The length of the common start of `a` and `b`.
+fn common(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut at = 0;
+    while at + 1024 <= n && a[at..at + 1024] == b[at..at + 1024] {
+        at += 1024;
+    }
+    while at + 8 <= n {
+        let word = |s: &[u8]| u64::from_le_bytes(s[at..at + 8].try_into().expect("8 bytes"));
+        let differ = word(a) ^ word(b);
+        if differ != 0 {
+            return at + differ.trailing_zeros() as usize / 8;
+        }
+        at += 8;
+    }
+    at + a[at..n].iter().zip(&b[at..n]).take_while(|(x, y)| x == y).count()
+}
+
+/// Bytes an earlier version must match the new one for at least after an anchor to skip
+/// ahead there.
+const MIN_RUN: usize = 128;
+
+/// Bytes hashed at first after a difference; doubled while no cut realigns.
+const FIRST_PIECE: usize = 64;
+
+/// Whether a fingerprint is an anchor: one in four, by value, so the same in every version.
+const fn is_anchor(f: u64) -> bool {
+    f.trailing_zeros() >= 2
+}
+
+/// The new version's cuts, for finding which of its fingerprints earlier versions hold: an
+/// earlier version is compared with it, and where they match its cuts are the new version's
+/// (a cut depends on the 64 bytes up to it); only where they differ is it hashed.
+struct Beside<'a> {
+    new: &'a [u8],
+    /// The cuts, increasing, each with the place of its fingerprint in the sorted ones.
+    cuts: Vec<(usize, u32)>,
+    table: Table,
+    /// The anchors and their first cuts: where an earlier version is realigned after a
+    /// difference.
+    anchors: Vec<u64>,
+    anchor_cuts: Vec<usize>,
+    anchor_table: Table,
+}
+
+impl<'a> Beside<'a> {
+    /// The fingerprints of `new` (sorted and unique, as [`fingerprints`]) and its cuts.
+    fn new(new: &'a [u8]) -> (Vec<u64>, Self) {
+        let (lanes, len) = lanes(new.len());
+        let mut lists: [Vec<(usize, u64)>; LANES] = Default::default();
+        for_each_print(new, |cut, f| lists[(cut / len).min(lanes - 1)].push((cut, f)));
+        let list = lists.concat();
+        let mut prints: Vec<u64> = list.iter().map(|&(_, f)| f).collect();
+        prints.sort_unstable();
+        prints.dedup();
+        let table = Table::new(&prints);
+        let place = |f| u32::try_from(table.find(&prints, f).expect("a print")).expect("fewer");
+        let cuts = list.iter().map(|&(cut, f)| (cut, place(f))).collect();
+        let (anchor_cuts, anchors): (Vec<usize>, Vec<u64>) = list.iter().filter(|&&(_, f)| is_anchor(f)).copied().unzip();
+        let anchor_table = Table::new(&anchors);
+        (prints, Self { new, cuts, table, anchors, anchor_cuts, anchor_table })
+    }
+
+    /// The cut of the anchor `f`, if it is one.
+    fn anchor(&self, f: u64) -> Option<usize> {
+        if !is_anchor(f) {
+            return None;
+        }
+        self.anchor_table.find(&self.anchors, f).map(|i| self.anchor_cuts[i])
+    }
+
+    /// For finding which of `wanted` (sorted, of `prints`, the new version's fingerprints)
+    /// earlier versions hold.
+    fn wanting<'b>(&'b self, prints: &[u64], wanted: &'b [u64]) -> Want<'b> {
+        if wanted.len() == prints.len() {
+            return Want { beside: self, wanted, table: None, cuts: Cow::Borrowed(&self.cuts) };
+        }
+        let mut place = vec![u32::MAX; prints.len()];
+        let mut j = 0;
+        for (i, &f) in prints.iter().enumerate() {
+            if wanted.get(j) == Some(&f) {
+                place[i] = u32::try_from(j).expect("fewer");
+                j += 1;
+            }
+        }
+        let cuts = self.cuts.iter().map(|&(cut, i)| (cut, place[i as usize])).filter(|&(_, j)| j != u32::MAX).collect();
+        Want { beside: self, wanted, table: Some(Table::new(wanted)), cuts: Cow::Owned(cuts) }
+    }
+}
+
+/// Fingerprints of the new version wanted from earlier ones: a table of them (unless all are
+/// wanted), and where each occurs in the new version (cut, place in `wanted`), increasing.
+struct Want<'b> {
+    beside: &'b Beside<'b>,
+    wanted: &'b [u64],
+    table: Option<Table>,
+    cuts: Cow<'b, [(usize, u32)]>,
+}
+
+impl Want<'_> {
+    /// The wanted fingerprints `data` holds (sorted).
+    fn found(&self, data: &[u8]) -> Vec<u64> {
+        let new = self.beside.new;
+        let table = self.table.as_ref().unwrap_or(&self.beside.table);
+        let mut hit = vec![false; self.wanted.len()];
+        if self.wanted.is_empty() {
+            return Vec::new();
+        }
+        // The new version's cuts in `from..to` are `data`'s too.
+        let mut held = |from: usize, to: usize| {
+            let start = self.cuts.partition_point(|&(cut, _)| cut < from);
+            for &(_, j) in self.cuts[start..].iter().take_while(|&&(cut, _)| cut < to) {
+                hit[j as usize] = true;
+            }
+        };
+        // Cuts before `at` are the new version's (their hash windows from the start included).
+        // Where they differ, cuts are hashed in pieces that double while no anchor realigns
+        // (wholly different versions are hashed four lanes at a time), and of the anchors in a
+        // piece the first that matches the new version long enough is taken.
+        let mut at = common(data, new);
+        held(0, at);
+        let mut piece = FIRST_PIECE;
+        // After a realigning cut: where the bytes whose cuts are the new version's start and
+        // end, and where they start in the new version.
+        let mut skip: Option<(usize, usize, usize)> = None;
+        // How far the new version's bytes are ahead of `data`'s where they last matched: after
+        // a change that keeps the length, they match again at the same distance.
+        let mut ahead = 0isize;
+        let mut aligned = Vec::new();
+        let mut seen = Vec::new();
+        while at < data.len() {
+            let end = (at + piece).min(skip.map_or(data.len(), |(from, _, _)| from));
+            aligned.clear();
+            prints_in(data, at, end, |q, f| {
+                if let Some(i) = table.find(self.wanted, f) {
+                    seen.push(i);
+                }
+                let x = q.wrapping_add_signed(ahead);
+                if (16..=new.len()).contains(&x) && data[q - 16..q] == new[x - 16..x] {
+                    aligned.push((q, x));
+                } else if let Some(x) = self.beside.anchor(f) {
+                    aligned.push((q, x));
+                }
+            });
+            if skip.is_none() {
+                aligned.sort_unstable();
+                skip = aligned.iter().find_map(|&(q, x)| {
+                    let run = if data[q - 16..q] == new[x - 16..x] { common(&data[q..], &new[x..]) } else { 0 };
+                    // From 16 before the cut on, `data` matches: cuts whose 64 bytes of hash
+                    // lie there are the new version's.
+                    (run >= MIN_RUN).then_some((q + 48, q + run, x + 48))
+                });
+            }
+            match skip {
+                Some((from, to, there)) if from <= end => {
+                    held(there, there + (to - from));
+                    ahead = there.wrapping_sub(from).cast_signed();
+                    at = to;
+                    skip = None;
+                    piece = FIRST_PIECE;
+                }
+                _ => {
+                    at = end;
+                    piece = (piece * 2).min(1 << 16);
+                }
+            }
+        }
+        for i in seen {
+            hit[i] = true;
+        }
+        self.wanted.iter().zip(hit).filter_map(|(&f, hit)| hit.then_some(f)).collect()
+    }
+}
+
+/// The gear hash's value per byte.
+static GEAR: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut k = 0;
+    while k < 256 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        table[k] = state;
+        k += 1;
+    }
+    table
+};
+
+/// The gear hash after `byte`: older bytes shift out, so it depends on the last 64 only.
+fn step(hash: u64, byte: u8) -> u64 {
+    (hash << 1).wrapping_add(GEAR[usize::from(byte)])
+}
+
+/// Whether a gear hash marks a cut (one in 16).
+const fn is_cut(hash: u64) -> bool {
+    hash < 1 << 60
+}
+
+/// The fingerprint of the cut at `cut` of `data`: a hash of the 16 bytes before it.
+fn print(data: &[u8], cut: usize) -> u64 {
+    let (low, high) = data[cut - 16..cut].split_at(8);
+    let low = u64::from_le_bytes(low.try_into().expect("8 bytes"));
+    let high = u64::from_le_bytes(high.try_into().expect("8 bytes"));
+    let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    f ^ (f >> 32)
+}
+
+/// Lanes hashed side by side.
+const LANES: usize = 4;
+
+/// How many lanes hash `len` bytes side by side, and the length of each (the last also takes
+/// the bytes left over).
+const fn lanes(len: usize) -> (usize, usize) {
+    if len / LANES >= 4 * 64 { (LANES, len / LANES) } else { (1, len) }
+}
+
+/// Calls `found` with each cut of `data` (see [`fingerprints`]) and its fingerprint: in
+/// increasing order within each of the quarters hashed side by side (see [`lanes`]).
+fn for_each_print(data: &[u8], found: impl FnMut(usize, u64)) {
+    prints_in(data, 0, data.len(), found);
+}
+
+/// [`for_each_print`] for the cuts of `data` at `from..to`.
+fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u64)) {
     // A byte's gear hash depends on the 64 bytes up to it only (older ones are shifted out), so
     // four quarters of the data are hashed side by side, each from 64 bytes before its start:
     // four independent chains instead of one (the shift and add of each byte wait on the last).
     // The cuts of each stretch of 64 bytes are gathered as bits without a branch per byte (one
     // in 16 is taken, at random: a branch on it was mispredicted often), then hashed.
-    const LANES: usize = 4;
     const STRETCH: usize = 64;
-    let print = |cut: usize| {
-        let (low, high) = data[cut - 16..cut].split_at(8);
-        let low = u64::from_le_bytes(low.try_into().expect("8 bytes"));
-        let high = u64::from_le_bytes(high.try_into().expect("8 bytes"));
-        let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
-        f ^ (f >> 32)
-    };
-    let step = |hash: u64, byte: u8| (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
-    let quarter = data.len() / LANES;
-    let lanes = if quarter >= 4 * 64 { LANES } else { 1 };
-    let len = if lanes == 1 { data.len() } else { quarter };
+    let (lanes, len) = lanes(to - from);
     let mut hash = [0u64; LANES];
-    for (lane, hash) in hash.iter_mut().enumerate().take(lanes).skip(1) {
-        *hash = data[lane * len - 64..lane * len].iter().fold(0, |h, &b| step(h, b));
+    for (lane, hash) in hash.iter_mut().enumerate().take(lanes) {
+        let start = from + lane * len;
+        *hash = data[start.saturating_sub(64)..start].iter().fold(0, |h, &b| step(h, b));
     }
+    // A cut shifts its bit in from the bottom, so the first byte of a stretch ends up highest.
+    let shift_in = |cuts: u64, hash: u64| cuts.wrapping_add(cuts).wrapping_add(u64::from(is_cut(hash)));
     for start in (0..len).step_by(STRETCH) {
         let end = (start + STRETCH).min(len);
         let mut cuts = [0u64; LANES];
         if lanes == LANES {
-            let part = |lane: usize| &data[lane * len + start..lane * len + end];
-            for (i, (((&a, &b), &c), &d)) in part(0).iter().zip(part(1)).zip(part(2)).zip(part(3)).enumerate() {
+            let part = |lane: usize| &data[from + lane * len + start..from + lane * len + end];
+            for (((&a, &b), &c), &d) in part(0).iter().zip(part(1)).zip(part(2)).zip(part(3)) {
                 for (lane, byte) in [a, b, c, d].into_iter().enumerate() {
                     hash[lane] = step(hash[lane], byte);
-                    cuts[lane] |= u64::from(hash[lane] >> 60 == 0) << i;
+                    cuts[lane] = shift_in(cuts[lane], hash[lane]);
                 }
             }
         } else {
-            for (i, &byte) in data[start..end].iter().enumerate() {
+            for &byte in &data[from + start..from + end] {
                 hash[0] = step(hash[0], byte);
-                cuts[0] |= u64::from(hash[0] >> 60 == 0) << i;
+                cuts[0] = shift_in(cuts[0], hash[0]);
             }
         }
         for (lane, mut cuts) in cuts.into_iter().enumerate() {
             while cuts != 0 {
-                let cut = lane * len + start + cuts.trailing_zeros() as usize;
+                let bit = cuts.ilog2();
+                let cut = from + lane * len + end - 1 - bit as usize;
                 if cut >= 16 {
-                    found(print(cut));
+                    found(cut, print(data, cut));
                 }
-                cuts &= cuts - 1;
+                cuts ^= 1 << bit;
             }
         }
     }
     // The bytes after the last quarter's even share, continuing its chain.
     if lanes == LANES {
         let mut last = hash[LANES - 1];
-        for (at, &byte) in data.iter().enumerate().skip(LANES * len) {
+        for (at, &byte) in data[..to].iter().enumerate().skip(from + LANES * len) {
             last = step(last, byte);
-            if last >> 60 == 0 {
-                found(print(at));
+            if is_cut(last) {
+                found(at, print(data, at));
             }
         }
     }
+}
+
+/// Elements of sorted `a` also in sorted `b`: by merging where `a` is not much shorter.
+fn both(a: &[u64], b: &[u64]) -> Vec<u64> {
+    if a.len() * 16 < b.len() {
+        return a.iter().copied().filter(|f| b.binary_search(f).is_ok()).collect();
+    }
+    let mut out = Vec::new();
+    let mut j = 0;
+    for &x in a {
+        while j < b.len() && b[j] < x {
+            j += 1;
+        }
+        if j < b.len() && b[j] == x {
+            out.push(x);
+        }
+    }
+    out
 }
 
 /// Elements of sorted `a` not in sorted `b`.
@@ -318,7 +572,14 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
 /// keeps the versions' fingerprints passes them in `prints` (those not known yet are added).
 fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, new: &[u8], options: Options) -> (Vec<u8>, Vec<u64>) {
     let n = window.len();
-    let new_prints = fingerprints(new);
+    // A Chain keeps every version's fingerprints (it looks at each up to 16 times); else
+    // earlier versions are looked at once, beside the new one.
+    let (new_prints, beside) = if prints.is_some() {
+        (fingerprints(new), None)
+    } else {
+        let (p, b) = Beside::new(new);
+        (p, Some(b))
+    };
     let Some(&before) = window.last() else {
         return (encode_one(&[], new, options), new_prints);
     };
@@ -330,31 +591,36 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
     {
         return (vec![ref_byte(n - k)], new_prints);
     }
-    // Of `wanted` fingerprints, those version k holds: from all of its fingerprints if they are
-    // kept (a Chain looks at each version up to 16 times), else from one pass over it.
-    let mut found = |k: usize, wanted: &[u64]| -> Vec<u64> {
-        match prints.as_deref_mut() {
-            Some(prints) => {
+    // Of `wanted` fingerprints, those version k holds: from its kept fingerprints, or from a
+    // pass beside the new version.
+    let mut found = |k: usize, wanted: &Option<Want<'_>>, prints_wanted: &[u64]| -> Vec<u64> {
+        match (prints.as_deref_mut(), wanted) {
+            (Some(prints), _) => {
                 let p = prints[k].get_or_insert_with(|| fingerprints(window[k]));
-                wanted.iter().copied().filter(|f| p.binary_search(f).is_ok()).collect()
+                both(prints_wanted, p)
             }
-            None => found_in(window[k], wanted),
+            (None, Some(want)) => want.found(window[k]),
+            (None, None) => unreachable!("a pass beside the new version without a Chain"),
         }
     };
-    let mut missing = minus(&new_prints, &found(n - 1, &new_prints));
+    let all = beside.as_ref().map(|b| b.wanting(&new_prints, &new_prints));
+    let mut missing = minus(&new_prints, &found(n - 1, &all, &new_prints));
+    drop(all);
     let mut others: Vec<usize> = Vec::new();
     if missing.len() >= MIN_GAIN && n > 1 {
         let mut looked = 0usize;
         let mut candidates: Vec<(usize, Vec<u64>)> = Vec::new();
+        let wanted_now = beside.as_ref().map(|b| b.wanting(&new_prints, &missing));
         for &k in &wanted[1..] {
             looked = looked.saturating_add(window[k].len());
             if looked > LOOK_BYTES {
                 break;
             }
             if window[k] != before {
-                candidates.push((k, found(k, &missing)));
+                candidates.push((k, found(k, &wanted_now, &missing)));
             }
         }
+        drop(wanted_now);
         // Greedily, the version that supplies most of what is still missing.
         while others.len() < MAX_OTHERS {
             let best = candidates
@@ -667,9 +933,40 @@ mod tests {
         for len in [0, 15, 16, 17, 100, 1023, 1024, 1025, 4 * 256 - 1, 4 * 256, 4 * 256 + 3, 5000, 70_001, data.len()] {
             let part = &data[..len];
             assert_eq!(fingerprints(part), reference(part), "length {len}");
-            let some: Vec<u64> = reference(&data).into_iter().step_by(3).collect();
-            let held: Vec<u64> = some.iter().copied().filter(|f| reference(part).binary_search(f).is_ok()).collect();
-            assert_eq!(found_in(part, &some), held, "length {len}");
+            assert_eq!(Beside::new(part).0, reference(part), "length {len}");
+        }
+        // Earlier versions beside a new one: edited in place, by insertions and deletions, cut,
+        // and unrelated; all its fingerprints wanted, or some.
+        let new = text(10, 2000);
+        let (prints, beside) = Beside::new(&new);
+        let some: Vec<u64> = prints.iter().copied().step_by(3).collect();
+        let mut state = 5u64;
+        let mut rand = move |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let mut earlier = vec![new.clone(), new[..1000].to_vec(), new[500..].to_vec(), text(11, 2000), Vec::new()];
+        for edits in [1, 3, 30, 300] {
+            for kind in 0..3 {
+                let mut v = new.clone();
+                for _ in 0..edits {
+                    let at = rand(v.len() - 100);
+                    let len = 1 + rand(80);
+                    match kind {
+                        0 => v[at..at + len].iter_mut().for_each(|b| *b = b'x'),
+                        1 => drop(v.splice(at..at, text(rand(1000) as u64, 1 + rand(3)))),
+                        _ => drop(v.drain(at..at + len)),
+                    }
+                }
+                earlier.push(v);
+            }
+        }
+        for wanted in [&prints, &some] {
+            let want = beside.wanting(&prints, wanted);
+            for (i, data) in earlier.iter().enumerate() {
+                let held: Vec<u64> = wanted.iter().copied().filter(|f| reference(data).binary_search(f).is_ok()).collect();
+                assert_eq!(want.found(data), held, "version {i}");
+            }
         }
     }
 
