@@ -247,6 +247,24 @@ pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
     inside
 }
 
+/// [`x86_field_at`] for `f` from the bytes `data[f - 3..f + 4]` (`window`), without branches:
+/// the decoders test every byte of code this way, and a branch on the lead byte is
+/// mispredicted at about one byte in five.
+#[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
+pub(crate) fn x86_field_in(window: &[u8; 7], f: usize, len: usize) -> bool {
+    let [o3, o2, o1, w0, w1, w2, w3] = *window;
+    let rip = RIP_TABLE[usize::from(o2)];
+    let starts = (o1 & 0xfe == 0xe8)
+        | ((o2 == 0x0f) & (o1 & 0xf0 == 0x80))
+        | ((o1 & 0xc7 == 5) & ((rip & 1 != 0) | ((o3 == 0x0f) & (rip & 2 != 0))));
+    #[allow(clippy::cast_possible_wrap)]
+    let target = (f + 4) as i64 + i64::from(i32::from_le_bytes([w0, w1, w2, w3]));
+    #[allow(clippy::cast_possible_wrap)]
+    let inside = (0..len as i64).contains(&target);
+    starts & inside
+}
+
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
 fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {

@@ -80,10 +80,26 @@ const FINE_RATES: [u32; FINE_LIMIT as usize + 1] = {
     rates
 };
 
+/// The settled probabilities of a zero bit, from `FINE_SETTLED` on: rated at the full count,
+/// so close to certain that a zero bit leaves them as they are, and coded as `0xffff`.
+const FINE_SETTLED: FineProb =
+    (FINE_LIMIT << FINE_BITS) | ((FINE_MASK + 1 - FINE_SETTLED_SPAN) ^ FINE_HALF);
+const FINE_SETTLED_SPAN: u32 = (1u32 << 16).div_ceil(FINE_RATES[FINE_LIMIT as usize]);
+
 /// The probability of a zero bit, in 16 bits, never 0 or 1.
 #[inline(always)]
 fn fine_get(prob: FineProb) -> u32 {
     (((prob & FINE_MASK) ^ FINE_HALF) >> (FINE_BITS - 16)).clamp(1, 0xffff)
+}
+
+/// [`fine_update`] for a zero bit, in unsigned arithmetic (the step is never negative).
+#[inline(always)]
+fn fine_update_zero(prob: &mut FineProb) {
+    let count = (*prob >> FINE_BITS).min(FINE_LIMIT);
+    let p = (*prob & FINE_MASK) ^ FINE_HALF;
+    #[allow(clippy::cast_possible_truncation)]
+    let step = ((u64::from(FINE_MASK - p) * u64::from(FINE_RATES[count as usize])) >> 16) as u32;
+    *prob = ((p + step) ^ FINE_HALF) | ((count + 1).min(FINE_LIMIT) << FINE_BITS);
 }
 
 #[inline(always)]
@@ -431,6 +447,48 @@ impl<'a> Decoder<'a> {
         bit
     }
 
+    /// [`Decoder::fine_bit_rare`] over positions `from..to`, with the probability of each in
+    /// `probs` at `context(position)`, while the bits are zero: the position of the first one
+    /// bit, if any. The coder's state stays in registers, and a probability that has settled
+    /// near certainty needs neither its precise value nor an update.
+    #[inline(always)]
+    pub(crate) fn fine_until_one(
+        &mut self,
+        probs: &mut [FineProb],
+        (from, to): (usize, usize),
+        mut context: impl FnMut(usize) -> usize,
+    ) -> Option<usize> {
+        let (data, mut pos, mut range, mut code) = (self.data, self.pos, self.range, self.code);
+        let mut one = None;
+        for k in from..to {
+            let prob = &mut probs[context(k)];
+            let p = *prob;
+            let settled = p.wrapping_sub(FINE_SETTLED) < FINE_SETTLED_SPAN;
+            let bound = (range >> 16) * if settled { 0xffff } else { fine_get(p) };
+            if code >= bound {
+                code -= bound;
+                range -= bound;
+                fine_update(prob, true);
+                one = Some(k);
+            } else {
+                range = bound;
+                if !settled {
+                    fine_update_zero(prob);
+                }
+            }
+            while range < TOP {
+                range <<= 8;
+                code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
+                pos += 1;
+            }
+            if one.is_some() {
+                break;
+            }
+        }
+        (self.pos, self.range, self.code) = (pos, range, code);
+        one
+    }
+
     /// [`Decoder::bit`] on a probability already loaded: the bit and the updated probability.
     #[inline(always)]
     pub(crate) fn bit_of(&mut self, prob: Prob) -> (bool, Prob) {
@@ -581,6 +639,23 @@ pub(crate) fn cost_cat(c: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_fine_probabilities_are_exactly_those_a_zero_leaves() {
+        for count in 0..=FINE_LIMIT {
+            for low in 0..=FINE_MASK {
+                let p = count << FINE_BITS | low;
+                let mut updated = p;
+                fine_update(&mut updated, false);
+                let settled = p.wrapping_sub(FINE_SETTLED) < FINE_SETTLED_SPAN;
+                assert_eq!(settled, updated == p, "{p:#x}");
+                let mut zero = p;
+                fine_update_zero(&mut zero);
+                assert_eq!(zero, updated);
+                assert!(!settled || fine_get(p) == 0xffff);
+            }
+        }
+    }
 
     #[test]
     fn static_bits_and_uniform_values_roundtrip() {

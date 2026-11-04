@@ -379,8 +379,15 @@ impl Approx {
         self.record(p, diff);
     }
 
-    #[inline]
+    #[inline(never)]
     fn context(&self, base: &[u8], q: usize, p: usize) -> usize {
+        let class = self.code.as_deref().map_or(0, |c| field_class(base, c, q));
+        self.context_in(base, q, p, class)
+    }
+
+    /// [`Approx::context`] for a byte of field class `class`.
+    #[inline(never)]
+    fn context_in(&self, base: &[u8], q: usize, p: usize, class: usize) -> usize {
         let before = if q > 0 { base[q - 1] } else { 0 };
         let around = if self.ahead {
             (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
@@ -397,7 +404,6 @@ impl Approx {
                 q,
                 diagonal_shift(q, p),
             );
-        let class = self.code.as_deref().map_or(0, |c| field_class(base, c, q));
         (usize::from(around) * 2 + usize::from(self.prev_changed)) * PERIODS
             + period
             + usize::from(predicted) * PLAIN_CONTEXTS
@@ -816,15 +822,32 @@ impl Approx {
         }
         self.pending = None;
         self.size_maps(base);
+        // The field classes of the copy's bytes, each base byte tested once.
+        let code = self.code.take();
+        let mut classes = Classes::new(code.as_deref());
+        let decoded = self.decode_inexact(dec, base, (src, at), out, &mut classes);
+        self.code = code;
+        decoded
+    }
+
+    /// [`Approx::decode`] of a copy that is not exact.
+    fn decode_inexact(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        (src, at): (usize, usize),
+        out: &mut [u8],
+        classes: &mut Classes<'_>,
+    ) -> Result<(), Error> {
         let len = out.len() - at;
         let mut k = 0;
         while k < len {
             self.learn_word(base, src, at, &out[at..], k);
             let changed = if self.prev_changed {
-                let c = self.context(base, src + k, at + k);
+                let c = self.context_in(base, src + k, at + k, classes.at(base, src + k));
                 dec.fine_bit(&mut self.changed[c])
             } else {
-                match self.unchanged_run(dec, base, (src, at), k, len) {
+                match self.unchanged_run(dec, base, (src, at), k, len, classes) {
                     Some(change) => {
                         k = change;
                         self.learn_word(base, src, at, &out[at..], k);
@@ -848,12 +871,13 @@ impl Approx {
                         let shift = diagonal_shift(src, at);
                         let d = self.decode_word(dec, base, src + start, shift);
                         self.learn_maps(base, src + start, d, shift);
-                        let word = read_word(base, src + start).wrapping_add(d).to_le_bytes();
+                        let word = read_word(base, src + start).wrapping_add(d);
                         let copy = &mut out[at + start..at + end];
-                        if copy[..align] != word[..align] || copy[align] == word[align] {
+                        // The word's first changed byte must be the one the flag said.
+                        if (read_word(copy, 0) ^ word).trailing_zeros() as usize / 8 != align {
                             return Err(Error::Corrupt);
                         }
-                        copy.copy_from_slice(&word);
+                        copy.copy_from_slice(&word.to_le_bytes());
                         for j in k..end {
                             self.record(at + j, out[at + j].wrapping_sub(base[src + j]));
                         }
@@ -1054,49 +1078,88 @@ impl Approx {
         (src, at): (usize, usize),
         k: usize,
         len: usize,
+        classes: &mut Classes<'_>,
     ) -> Option<usize> {
         if self.predicting {
-            self.run_until_change::<true>(dec, base, (src, at), k, len)
-        } else {
-            self.run_until_change::<false>(dec, base, (src, at), k, len)
+            return self.run_predicted(dec, base, (src, at), k, len, classes);
         }
+        let [c0, c1, c2] = self.changes;
+        // The base positions where the gap since the last change repeats one of the last two.
+        let [repeat1, repeat2] = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at).wrapping_add(src));
+        let (high, low) = if self.ahead { (0xf0, 0x0f) } else { (0xff, 0) };
+        let mut k = k;
+        while k < len {
+            let q = src + k;
+            let (zone, zone_end) = classes.zone(q);
+            // The period term, worked out only at the next position that can have one.
+            let after = |q: usize| [repeat1, repeat2].into_iter().filter(|&r| r > q).min();
+            let mut next = after(q.wrapping_sub(1)).unwrap_or(usize::MAX);
+            let mut period = |q: usize| {
+                if q != next {
+                    return 0;
+                }
+                next = after(q).unwrap_or(usize::MAX);
+                usize::from(q == repeat1) * 2 + usize::from(q == repeat2)
+            };
+            let one;
+            if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
+                let end = (zone_end.min(base.len() - 1) - src).min(len);
+                one = dec.fine_until_one(&mut self.changed, (k, end), |k| {
+                    let q = src + k;
+                    let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
+                    usize::from(around) * 2 * PERIODS + period(q)
+                });
+                k = end;
+            } else if let Some(contexts) = classes.block_contexts(base, q, zone_end, (high, low)) {
+                let end = (q / BLOCK * BLOCK + BLOCK - src).min(len);
+                one = dec.fine_until_one(&mut self.changed, (k, end), |k| {
+                    usize::from(contexts[(src + k) % BLOCK]) + period(src + k)
+                });
+                k = end;
+            } else {
+                // Near the base's ends and a code range's edges: byte by byte.
+                let c = self.context_in(base, q, at + k, classes.at(base, q));
+                one = dec.fine_bit_rare(&mut self.changed[c]).then_some(k);
+                k += 1;
+            }
+            if one.is_some() {
+                return one;
+            }
+        }
+        None
     }
 
-    /// [`Approx::unchanged_run`], compiled apart with and without predicted flags.
-    #[inline(always)]
-    fn run_until_change<const PREDICTING: bool>(
+    /// [`Approx::unchanged_run`] with predicted flags.
+    #[inline(never)]
+    fn run_predicted(
         &mut self,
         dec: &mut Decoder<'_>,
         base: &[u8],
         (src, at): (usize, usize),
         k: usize,
         len: usize,
+        classes: &mut Classes<'_>,
     ) -> Option<usize> {
         let [c0, c1, c2] = self.changes;
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
         let shift = diagonal_shift(src, at);
         let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
-        let mut classes = Classes::new(self.code.as_deref());
-        let changed = &mut self.changed;
-        for k in k..len {
+        let ahead = self.ahead;
+        dec.fine_until_one(&mut self.changed, (k, len), |k| {
             let (q, p) = (src + k, at + k);
             let before = if q > 0 { base[q - 1] } else { 0 };
-            let around = if self.ahead {
+            let around = if ahead {
                 (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
             } else {
                 before
             };
             let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
-            let predicted = PREDICTING && predicts(maps, base, q, shift);
-            let c = usize::from(around) * 2 * PERIODS
+            let predicted = predicts(maps, base, q, shift);
+            usize::from(around) * 2 * PERIODS
                 + period
                 + usize::from(predicted) * PLAIN_CONTEXTS
-                + classes.at(base, q) * FLAG_CONTEXTS;
-            if dec.fine_bit_rare(&mut changed[c]) {
-                return Some(k);
-            }
-        }
-        None
+                + classes.at(base, q) * FLAG_CONTEXTS
+        })
     }
 
     fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
@@ -1353,9 +1416,40 @@ const FIELD_LEAD: [bool; 256] = {
     lead
 };
 
+/// Field classes ([`Classes::at`]) over a stretch of base positions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// Outside every code range: class 0.
+    Plain,
+    /// In a code range.
+    Code,
+}
+
+/// [`Approx::context`]'s term for the field class, by whether fields start at the four
+/// positions up to a byte (bit 3: the byte itself).
+const WINDOW_CONTEXTS: [usize; 16] = {
+    let mut contexts = [0; 16];
+    let mut window = 1;
+    while window < 16 {
+        contexts[window] = (window.leading_zeros() - (usize::BITS - 4) + 1) as usize * FLAG_CONTEXTS;
+        window += 1;
+    }
+    contexts
+};
+
+/// Base positions whose flag contexts [`Classes::block_contexts`] works out at once.
+const BLOCK: usize = 64;
+
 /// [`field_class`] along increasing positions, remembering the code range the last one was in.
 struct Classes<'c> {
+    /// The base position of the block [`Classes::block_contexts`] worked out last, plus one
+    /// (0: none), and its contexts.
+    block: usize,
+    contexts: [u16; BLOCK],
     code: Option<&'c [(usize, usize)]>,
+    /// The last zone found: its kind, the code range it is in, and the positions it was
+    /// found for.
+    zone: (Zone, (usize, usize), (usize, usize)),
     range: (usize, usize),
     /// Bit k: a field starts k bytes before the last position asked for.
     starts: u8,
@@ -1366,10 +1460,85 @@ impl<'c> Classes<'c> {
     fn new(code: Option<&'c [(usize, usize)]>) -> Self {
         Self {
             code,
+            block: 0,
+            contexts: [0; BLOCK],
+            zone: (Zone::Plain, (0, 0), (0, 0)),
             range: (0, 0),
             starts: 0,
             last: usize::MAX,
         }
+    }
+
+    /// The zone at `q` and where it ends at the latest. As [`field_class`], a position is in
+    /// the first code range that holds it.
+    fn zone(&mut self, q: usize) -> (Zone, usize) {
+        let Some(code) = self.code else {
+            return (Zone::Plain, usize::MAX);
+        };
+        let (zone, _, (from, end)) = self.zone;
+        if (from..end).contains(&q) {
+            return (zone, end);
+        }
+        // Ranges that start after `q` end the zone; one that holds `q` holds the rest of it.
+        let next = code.iter().map(|r| r.0).filter(|&s| s > q).min().unwrap_or(usize::MAX);
+        self.zone = match code.iter().find(|r| (r.0..r.1).contains(&q)) {
+            None => (Zone::Plain, (0, 0), (q, next)),
+            Some(&r) => (Zone::Code, r, (q, r.1.min(next))),
+        };
+        (self.zone.0, self.zone.2.1)
+    }
+
+    /// [`Approx::context`] after an unchanged byte, less the period term, for the block of
+    /// base positions that holds `q`, the base byte(s) around as `high` and `low` select: if
+    /// the block lies in the [`Zone::Code`] at `q` (which ends at `end`) from its fifth byte
+    /// on, with six base bytes before it and three after. Fields are tested only after a byte
+    /// that can lead one.
+    #[allow(clippy::needless_bitwise_bool)]
+    fn block_contexts(&mut self, base: &[u8], q: usize, end: usize, (high, low): (u8, u8)) -> Option<&[u16; BLOCK]> {
+        let from = q / BLOCK * BLOCK;
+        if self.zone.0 != Zone::Code
+            || from < (self.zone.1.0 + 4).max(6)
+            || from + BLOCK > end
+            || from + BLOCK + 3 > base.len()
+        {
+            return None;
+        }
+        if self.block != from + 1 {
+            self.block = from + 1;
+            let len = base.len();
+            let field = |f: usize| {
+                let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
+                crate::filter::x86_field_in(&window, f, len)
+            };
+            // Bit j: whether a field can, then does, start at position from + j.
+            let mut fields = 0u64;
+            if let Some(leads) = base[from - 1..].first_chunk::<BLOCK>() {
+                for (j, &b) in leads.iter().enumerate() {
+                    let lead = (b & 0xfe == 0xe8) | (b & 0xf0 == 0x80) | (b & 0xc7 == 5);
+                    fields |= u64::from(lead) << j;
+                }
+            }
+            let mut leads = fields;
+            while leads != 0 {
+                let j = leads.trailing_zeros() as usize;
+                leads &= leads - 1;
+                fields &= !(u64::from(!field(from + j)) << j);
+            }
+            // Bit j: whether a field starts at position from - 3 + j.
+            let early = (0..3).fold(0, |bits, j| bits | u64::from(field(from - 3 + j)) << j);
+            let joined = fields << 3 | early;
+            let around = base[from - 1..=from + BLOCK].windows(3);
+            for (j, (c, b)) in self.contexts.iter_mut().zip(around).enumerate() {
+                let around = (b[0] & high) | ((b[2] >> 4) & low);
+                let window = if j + 3 < 64 { joined >> j } else { fields >> (j - 3) } & 0xf;
+                // At most 255 * 8 + 4 * 4096.
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *c = (usize::from(around) * 2 * PERIODS + WINDOW_CONTEXTS[window as usize]) as u16;
+                }
+            }
+        }
+        Some(&self.contexts)
     }
 
     /// Whether a field starts at `f`, inside the code range that starts at `start`.
@@ -1378,7 +1547,7 @@ impl<'c> Classes<'c> {
         f > start && FIELD_LEAD[usize::from(base[f - 1])] && crate::filter::x86_field_at(base, f)
     }
 
-    /// The field class of `q`: each position along a run is tested once as a field start.
+    /// The field class of `q`: along increasing positions each is tested once as a field start.
     #[inline(always)]
     fn at(&mut self, base: &[u8], q: usize) -> usize {
         let Some(code) = self.code else { return 0 };
@@ -1390,9 +1559,12 @@ impl<'c> Classes<'c> {
             self.last = usize::MAX;
         }
         let start = self.range.0;
-        if self.last.wrapping_add(1) == q {
-            self.starts = ((self.starts << 1) | u8::from(Self::starts_at(base, start, q))) & 0xf;
-        } else {
+        if q.wrapping_sub(self.last).wrapping_sub(1) < 4 {
+            // A few positions on: each one in between is tested once.
+            for f in self.last + 1..=q {
+                self.starts = ((self.starts << 1) | u8::from(Self::starts_at(base, start, f))) & 0xf;
+            }
+        } else if q != self.last {
             self.starts = 0;
             for k in (0..4).rev() {
                 let here = q >= k && Self::starts_at(base, start, q - k);
@@ -1760,8 +1932,61 @@ fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use crate::prelude::*;
-    use super::Approx;
+    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, PERIODS, field_class};
     use crate::rc::{Decoder, Encoder};
+
+    /// Bytes rich in x86-64 reference leads (E8, E9, 0F 8x, RIP-relative `ModRM` bytes after
+    /// their opcodes), with small displacements so that many targets lie inside.
+    fn code_like(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let picks = [0xe8, 0xe9, 0x0f, 0x85, 0x8b, 0x8d, 0x05, 0x0d, 0x15, 0x10, 0x28, 0xb6, 0x00, 0xff];
+        (0..len)
+            .map(|_| {
+                let r = next();
+                if r % 3 == 0 { picks[(r >> 8) as usize % picks.len()] } else { (r >> 16) as u8 % 8 }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn branch_free_field_test_matches() {
+        let base = code_like(1 << 16);
+        for f in 3..base.len() - 4 {
+            let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
+            assert_eq!(
+                crate::filter::x86_field_in(&window, f, base.len()),
+                crate::filter::x86_field_at(&base, f),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_contexts_match_field_classes() {
+        let base = code_like(1 << 14);
+        let code = [(1000, 9000), (8990, 12000), (12003, 16000)];
+        for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
+            let mut classes = Classes::new(Some(&code));
+            let mut checked = 0;
+            for q in 0..base.len() {
+                let (_, end) = classes.zone(q);
+                let Some(contexts) = classes.block_contexts(base.as_slice(), q, end, (high, low)) else {
+                    continue;
+                };
+                let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
+                let want = usize::from(around) * 2 * PERIODS + field_class(&base, &code, q) * FLAG_CONTEXTS;
+                assert_eq!(usize::from(contexts[q % BLOCK]), want, "{q}");
+                checked += 1;
+            }
+            assert!(checked > 12000, "{checked}");
+        }
+    }
 
     /// Copies of records whose changes repeat, starting right at the first output byte.
     #[test]
