@@ -128,7 +128,7 @@ impl Table {
     /// A table for coding only: decoding goes through [`Static::entry`] / [`Static::decoding`].
     fn for_encoding(trained: &[(u16, u16)], alphabet: usize) -> Self {
         Self {
-            fse: crate::fse::Table::for_encoding(&trained_freq(trained, alphabet)),
+            fse: crate::fse::Table::for_static_encoding(&trained_freq(trained, alphabet)),
             escape: alphabet,
         }
     }

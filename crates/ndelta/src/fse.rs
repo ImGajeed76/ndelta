@@ -9,6 +9,7 @@
 use crate::prelude::*;
 
 use crate::Error;
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 pub(crate) const LOG: u32 = 10;
 pub(crate) const SIZE: usize = 1 << LOG;
@@ -23,6 +24,10 @@ pub(crate) struct Table {
     freq: Vec<u16>,
     /// Encoder state transitions, indexed by `(state >> bits) + delta_state`.
     next: Vec<u16>,
+    /// The same, for tables made by [`Table::for_static_encoding`]: each symbol's own
+    /// transitions (`ready`) are filled when it is first coded.
+    lazy: Vec<AtomicU16>,
+    ready: Vec<AtomicBool>,
     /// A decoding table's frequencies `(symbol, frequency)`, the last apart (see [`index`]),
     /// and their [`Index`]: its states are built when first asked for, and until then single
     /// entries can be computed without them ([`Table::entry`]).
@@ -48,6 +53,74 @@ impl Table {
         Self::encoder(freq, &spread(freq)[..])
     }
 
+    /// [`Table::for_encoding`] for a table kept for the whole process, of which a delta codes
+    /// a few symbols: each symbol's transitions are made when it is first coded (light text
+    /// deltas used 19-55 static tables, and building them took a tenth of the encode).
+    pub(crate) fn for_static_encoding(freq: &[u16]) -> Self {
+        Self {
+            encode: encode_entries(freq),
+            freq: freq.to_vec(),
+            lazy: (0..SIZE).map(|_| AtomicU16::new(0)).collect(),
+            ready: freq.iter().map(|_| AtomicBool::new(false)).collect(),
+            ..Self::empty()
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            decode: Vec::new(),
+            encode: Vec::new(),
+            freq: Vec::new(),
+            next: Vec::new(),
+            lazy: Vec::new(),
+            ready: Vec::new(),
+            pairs: Vec::new(),
+            last: (0, 0),
+            index: [(0, 0); BUCKETS],
+            built: crate::sync::Once::new(),
+        }
+    }
+
+    /// The state after coding `symbol` from transition `index`.
+    #[inline]
+    fn next_state(&self, symbol: u16, index: usize) -> u32 {
+        if self.lazy.is_empty() {
+            return u32::from(self.next[index]);
+        }
+        let symbol = usize::from(symbol);
+        if !self.ready[symbol].load(Ordering::Acquire) {
+            self.make_transitions(symbol);
+        }
+        u32::from(self.lazy[index].load(Ordering::Relaxed))
+    }
+
+    /// Fills the transitions of `symbol` in a lazy table: its states in ascending order, as
+    /// [`Table::encoder`] finds them going through all of them. Threads that race here store
+    /// the same values.
+    #[cold]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn make_transitions(&self, symbol: usize) {
+        let f = usize::from(self.freq[symbol]);
+        let first = (self.encode[symbol].1 + i32::from(self.freq[symbol])) as usize;
+        // Its states as a set, read out in order.
+        let mut set = [0u64; SIZE / 64];
+        for c in first..first + f {
+            let u = (c * STEP) & (SIZE - 1);
+            set[u / 64] |= 1 << (u % 64);
+        }
+        let mut slots = self.lazy[first..first + f].iter();
+        for (k, &word) in set.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                if let Some(slot) = slots.next() {
+                    slot.store((SIZE + 64 * k + bits.trailing_zeros() as usize) as u16, Ordering::Relaxed);
+                }
+                bits &= bits - 1;
+            }
+        }
+        self.ready[symbol].store(true, Ordering::Release);
+    }
+
     /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
     /// ascending symbol order (none zero; they sum to `SIZE`). It knows no frequencies.
     pub(crate) fn for_decoding_pairs(pairs: &[(u16, u16)]) -> Self {
@@ -55,14 +128,10 @@ impl Table {
         crate::tune::work::add("tables", &[("fitted", 1)]);
         let (last, front) = pairs.split_last().map_or(((0, 0), &[][..]), |(l, f)| (*l, f));
         Self {
-            decode: Vec::new(),
-            encode: Vec::new(),
-            freq: Vec::new(),
-            next: Vec::new(),
             pairs: front.to_vec(),
             last,
             index: index(front, last),
-            built: crate::sync::Once::new(),
+            ..Self::empty()
         }
     }
 
@@ -77,44 +146,24 @@ impl Table {
         entry_without_table(&self.pairs, self.last, &self.index, state)
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    #[allow(clippy::cast_possible_truncation)]
     fn encoder(freq: &[u16], spread: &[u16]) -> Self {
-        let mut cumul = vec![0u32; freq.len() + 1];
+        // Where each symbol's transitions start, then the next one to fill.
+        let mut fill = vec![0u32; freq.len() + 1];
         for (s, &f) in freq.iter().enumerate() {
-            cumul[s + 1] = cumul[s] + u32::from(f);
+            fill[s + 1] = fill[s] + u32::from(f);
         }
-        let mut fill = cumul.clone();
         let mut next = vec![0u16; SIZE];
         for (u, &s) in spread.iter().enumerate() {
             let s = usize::from(s);
             next[fill[s] as usize] = (SIZE + u) as u16;
             fill[s] += 1;
         }
-        let encode = freq
-            .iter()
-            .enumerate()
-            .map(|(s, &f)| match f {
-                0 => (0, 0),
-                1 => ((LOG << 16) - SIZE as u32, cumul[s] as i32 - 1),
-                _ => {
-                    let max_bits = LOG - (u32::from(f) - 1).ilog2();
-                    let min_state_plus = u32::from(f) << max_bits;
-                    (
-                        (max_bits << 16).wrapping_sub(min_state_plus),
-                        cumul[s] as i32 - i32::from(f),
-                    )
-                }
-            })
-            .collect();
         Self {
-            decode: Vec::new(),
-            encode,
+            encode: encode_entries(freq),
             freq: freq.to_vec(),
             next,
-            pairs: Vec::new(),
-            last: (0, 0),
-            index: [(0, 0); BUCKETS],
-            built: crate::sync::Once::new(),
+            ..Self::empty()
         }
     }
 
@@ -137,16 +186,36 @@ impl Table {
     }
 }
 
+/// The coding entries `(delta_bits, delta_state)` of each symbol, as in FSE.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn encode_entries(freq: &[u16]) -> Vec<(u32, i32)> {
+    let mut cumul = 0i32;
+    freq.iter()
+        .map(|&f| {
+            let at = cumul;
+            cumul += i32::from(f);
+            match f {
+                0 => (0, 0),
+                1 => ((LOG << 16) - SIZE as u32, at - 1),
+                _ => {
+                    let max_bits = LOG - (u32::from(f) - 1).ilog2();
+                    let min_state_plus = u32::from(f) << max_bits;
+                    ((max_bits << 16).wrapping_sub(min_state_plus), at - i32::from(f))
+                }
+            }
+        })
+        .collect()
+}
+
 /// The symbol of each state: symbols in order, each spread over its share of the states.
 #[allow(clippy::cast_possible_truncation)]
 fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
     debug_assert_eq!(freq.iter().map(|&f| usize::from(f)).sum::<usize>(), SIZE);
     let mut spread = Box::new([0u16; SIZE]);
-    let step = (SIZE >> 1) + (SIZE >> 3) + 3;
     let mut k = 0;
     for (s, &f) in freq.iter().enumerate() {
         for c in k..k + usize::from(f) {
-            spread[(c * step) & (SIZE - 1)] = s as u16;
+            spread[(c * STEP) & (SIZE - 1)] = s as u16;
         }
         k += usize::from(f);
     }
@@ -156,9 +225,8 @@ fn spread(freq: &[u16]) -> Box<[u16; SIZE]> {
 /// The spreading step's inverse modulo `SIZE`: state `u` holds the symbol at place
 /// `u * STEP_INVERSE` of the symbols laid out in order.
 const STEP_INVERSE: usize = {
-    let step = (SIZE >> 1) + (SIZE >> 3) + 3;
     let mut inv = 1;
-    while (inv * step) % SIZE != 1 {
+    while (inv * STEP) % SIZE != 1 {
         inv += 2;
     }
     inv
@@ -307,7 +375,7 @@ pub(crate) fn entry_without_table(
     u: usize,
 ) -> u32 {
     #[cfg(feature = "knobs")]
-    crate::tune::work::SLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::tune::work::SLOW.fetch_add(1, Ordering::Relaxed);
     let u = u & (SIZE - 1);
     let place = (u * STEP_INVERSE) & (SIZE - 1);
     let (i, start) = index[place / BUCKET];
@@ -448,7 +516,7 @@ impl Encoder {
         let bits = self.state.wrapping_add(delta_bits) >> 16;
         self.w.put(u64::from(self.state), bits);
         let index = (i64::from(self.state >> bits) + i64::from(delta_state)) as usize;
-        self.state = u32::from(table.next[index]);
+        self.state = table.next_state(symbol, index);
     }
 
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
@@ -654,6 +722,34 @@ mod tests {
         let big = (0..freq.len()).max_by_key(|&i| freq[i]).unwrap_or(0);
         freq[big] = (i32::from(freq[big]) + SIZE as i32 - sum) as u16;
         freq
+    }
+
+    /// Tables whose transitions are made symbol by symbol code exactly as tables made whole.
+    #[test]
+    fn lazy_tables_code_as_whole_ones() {
+        let mut rng = 0x9e37_79b9_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for alphabet in [2, 7, 40, 257, 600] {
+            let counts: Vec<u32> = (0..alphabet).map(|_| if next() % 5 == 0 { 0 } else { (next() % 1000) as u32 + 1 }).collect();
+            let freq = normalized(&counts);
+            let (whole, lazy) = (Table::for_encoding(&freq), Table::for_static_encoding(&freq));
+            let used: Vec<u16> = (0..alphabet as u16).filter(|&s| freq[usize::from(s)] > 0).collect();
+            let (mut a, mut b) = (Encoder::new(), Encoder::new());
+            for _ in 0..5000 {
+                let s = used[(next() % used.len() as u64) as usize];
+                a.symbol(&whole, s);
+                b.symbol(&lazy, s);
+            }
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            a.finish(&mut x);
+            b.finish(&mut y);
+            assert_eq!(x, y, "{alphabet}");
+        }
     }
 
     #[test]
