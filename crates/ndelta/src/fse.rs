@@ -161,23 +161,39 @@ const STEP_INVERSE: usize = {
 };
 
 /// Bits to read (16..20) and next state base (20..32) of a decoding state whose symbol's
-/// counter is `x` (below `2 * SIZE`), as [`decode_states`] computes them.
+/// counter is `x` (below `2 * SIZE`; 0 for 0), as [`decode_states`] computes them.
 #[allow(clippy::cast_possible_truncation)]
-static AFTER: [u32; 2 * SIZE] = {
-    let mut t = [0u32; 2 * SIZE];
-    let mut x = 1;
-    while x < 2 * SIZE {
-        let bits = LOG - (x as u32).ilog2();
-        t[x] = (bits << 16) | (((x as u32) << bits).wrapping_sub(SIZE as u32) << 20);
-        x += 1;
+fn after(x: usize) -> u32 {
+    let x = (x & (2 * SIZE - 1)) as u32;
+    if x == 0 {
+        return 0;
     }
-    t
-};
+    let bits = LOG - x.ilog2();
+    (bits << 16) | ((x << bits).wrapping_sub(SIZE as u32) << 20)
+}
+
+/// [`after`] of every counter, built on first use (8 KB a decoder needs only once it builds
+/// a table).
+#[allow(clippy::cast_possible_truncation)]
+fn after_table() -> &'static [u32; 2 * SIZE] {
+    static TABLE: crate::sync::Once<Box<[u32; 2 * SIZE]>> = crate::sync::Once::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([0; 2 * SIZE]);
+        // Counters `2^m..2^(m+1)` read `LOG - m` bits.
+        for m in 0..=LOG {
+            let bits = LOG - m;
+            for x in 1u32 << m..2 << m {
+                t[x as usize] = (bits << 16) | ((x << bits).wrapping_sub(SIZE as u32) << 20);
+            }
+        }
+        t
+    })
+}
 
 /// [`decode_states`] without a spread table: the symbols are laid out in order (eight at a
 /// time, so that few loops end unpredictably), and state `u` takes the one at place
 /// `u * STEP_INVERSE`, which is where [`spread`] put it. Each symbol's counter carries the
-/// symbol in its high half, and the rest of the entry comes from [`AFTER`]. Same result in
+/// symbol in its high half, and the rest of the entry comes from [`after_table`]. Same result in
 /// about 60% of the time.
 #[allow(clippy::cast_possible_truncation)]
 fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
@@ -201,6 +217,7 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
         pos += f;
     }
     debug_assert_eq!(pos, SIZE);
+    let after = after_table();
     let mut out = vec![0u32; SIZE];
     let mut c = 0usize;
     for slot in &mut out {
@@ -208,7 +225,7 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
         c = (c + STEP_INVERSE) & (SIZE - 1);
         let v = next[k];
         next[k] = v + 1;
-        *slot = (v >> 16) | AFTER[(v as usize) & (2 * SIZE - 1)];
+        *slot = (v >> 16) | after[(v as usize) & (2 * SIZE - 1)];
     }
     out
 }
@@ -252,19 +269,23 @@ pub(crate) type Index = [(u16, u16); BUCKETS];
 /// The [`Index`] of a table's frequencies: `pairs` as for [`decoding_states`],
 /// then `last`.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) const fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
+pub(crate) fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
     let mut index = [(0u16, 0u16); BUCKETS];
-    let mut i = 0;
-    let mut start = 0usize;
-    while i <= pairs.len() {
-        let f = if i < pairs.len() { pairs[i].1 } else { last.1 } as usize;
-        let mut b = start.div_ceil(BUCKET);
-        while b < BUCKETS && b * BUCKET < start + f {
-            index[b] = (i as u16, start as u16);
-            b += 1;
+    let (mut i, mut start) = (0, 0usize);
+    for (b, slot) in index.iter_mut().enumerate() {
+        // The symbol whose places cover the bucket's first place.
+        while let Some(&(_, f)) = pairs.get(i) {
+            if start + usize::from(f) > b * BUCKET {
+                break;
+            }
+            start += usize::from(f);
+            i += 1;
         }
-        start += f;
-        i += 1;
+        if i == pairs.len() && start + usize::from(last.1) <= b * BUCKET {
+            // Frequencies that do not cover the place (never for valid tables).
+            break;
+        }
+        *slot = (i as u16, start as u16);
     }
     index
 }
@@ -291,7 +312,7 @@ pub(crate) fn entry_without_table(
             None if i == pairs.len() => last,
             // Frequencies that do not cover the place (never for valid tables): what a
             // built table holds there, symbol 0 with counter 0.
-            None => return AFTER[0],
+            None => return after(0),
         };
         let f = usize::from(f);
         if place < start + f {
@@ -300,7 +321,7 @@ pub(crate) fn entry_without_table(
             } else {
                 u - states_below(0, start, u) - states_below(start + f, SIZE, u)
             };
-            return u32::from(s) | AFTER[(f + below) & (2 * SIZE - 1)];
+            return u32::from(s) | after(f + below);
         }
         start += f;
         i += 1;

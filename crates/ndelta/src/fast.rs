@@ -144,7 +144,9 @@ impl Table {
 struct Static {
     trained: &'static [(u16, u16)],
     alphabet: usize,
-    index: &'static crate::fse::Index,
+    /// Computed on first use, as few tables decode without states (a decode of the set builds
+    /// all its `Static`s).
+    index: OnceLock<crate::fse::Index>,
     // Boxed: a decode builds the `Static`s of its set (67), and their size is memory new to
     // the process.
     full: OnceLock<Box<Table>>,
@@ -152,15 +154,11 @@ struct Static {
 }
 
 impl Static {
-    const fn new(
-        trained: &'static [(u16, u16)],
-        alphabet: usize,
-        index: &'static crate::fse::Index,
-    ) -> Self {
+    fn new(trained: &'static [(u16, u16)], alphabet: usize) -> Self {
         Self {
             trained,
             alphabet,
-            index,
+            index: OnceLock::new(),
             full: OnceLock::new(),
             decoding: OnceLock::new(),
         }
@@ -176,7 +174,9 @@ impl Static {
 
     /// The decoding entry of `state`, without building the table.
     fn entry(&self, state: usize) -> u32 {
-        crate::fse::entry_without_table(self.trained, self.escape(), self.index, state)
+        let escape = self.escape();
+        let index = self.index.get_or_init(|| crate::fse::index(self.trained, escape));
+        crate::fse::entry_without_table(self.trained, escape, index, state)
     }
 
     /// The decoding states, built when first asked for.
@@ -199,38 +199,6 @@ const fn escape_of(trained: &[(u16, u16)], alphabet: usize) -> (u16, u16) {
 
 /// A group's trained tables, one per context.
 type Trained = &'static [&'static [(u16, u16)]];
-
-/// Trained tables per set: runs, sources, lengths, literals.
-const SET_TABLES: usize = CONTEXTS[0] + CONTEXTS[1] + CONTEXTS[2] + CONTEXTS[3];
-
-/// The [`crate::fse::Index`] of every trained table, in [`SET_TABLES`] order: computed when
-/// compiling (26 KB), so that decoding a few symbols of a table costs no setup.
-static INDEXES: [[crate::fse::Index; SET_TABLES]; SETS.len()] = {
-    let mut out = [[[(0u16, 0u16); crate::fse::BUCKETS]; SET_TABLES]; SETS.len()];
-    let mut s = 0;
-    while s < SETS.len() {
-        let groups: [(Trained, usize); GROUPS] = [
-            (SETS[s].runs, LEN_CODES),
-            (SETS[s].sources, SRC_CODES),
-            (SETS[s].lengths, COPY_LEN_CODES),
-            (SETS[s].literals, 256),
-        ];
-        let mut k = 0;
-        let mut g = 0;
-        while g < GROUPS {
-            let mut c = 0;
-            while c < groups[g].0.len() {
-                let trained = groups[g].0[c];
-                out[s][k] = crate::fse::index(trained, escape_of(trained, groups[g].1));
-                k += 1;
-                c += 1;
-            }
-            g += 1;
-        }
-        s += 1;
-    }
-    out
-};
 
 struct Tables {
     literal_context: &'static [u8; LIT_CONTEXT_VALUES],
@@ -257,23 +225,13 @@ impl Tables {
 fn set_tables(set: usize) -> &'static Tables {
     static TABLES: [OnceLock<Tables>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
     let trained = &SETS[set];
-    let index = &INDEXES[set];
-    let (runs, rest) = index.split_at(CONTEXTS[RUNS_GROUP]);
-    let (sources, rest) = rest.split_at(CONTEXTS[SOURCES_GROUP]);
-    let (lengths, literals) = rest.split_at(CONTEXTS[LENGTHS_GROUP]);
-    let group = |trained: Trained, index: &'static [crate::fse::Index], alphabet| {
-        trained
-            .iter()
-            .zip(index)
-            .map(|(t, i)| Static::new(t, alphabet, i))
-            .collect()
-    };
+    let group = |trained: Trained, alphabet| trained.iter().map(|t| Static::new(t, alphabet)).collect();
     TABLES[set].get_or_init(|| Tables {
         literal_context: &trained.literal_context,
-        runs: group(trained.runs, runs, LEN_CODES),
-        sources: group(trained.sources, sources, SRC_CODES),
-        lengths: group(trained.lengths, lengths, COPY_LEN_CODES),
-        literals: group(trained.literals, literals, 256),
+        runs: group(trained.runs, LEN_CODES),
+        sources: group(trained.sources, SRC_CODES),
+        lengths: group(trained.lengths, COPY_LEN_CODES),
+        literals: group(trained.literals, 256),
     })
 }
 
@@ -1316,7 +1274,7 @@ impl<'t> Slot<'t> {
 
     /// A slot that decodes only symbols out of range.
     pub(crate) fn none() -> Self {
-        Self { states: Some(&NO_STATES), lazy: Lazy::None, left: 0 }
+        Self { states: None, lazy: Lazy::None, left: 0 }
     }
 
     /// The next symbol.
@@ -1336,13 +1294,16 @@ impl<'t> Slot<'t> {
             return match self.lazy {
                 Lazy::Static(table) => table.entry(state),
                 Lazy::Fitted(table) => table.entry(state),
-                Lazy::None => NO_STATES[0],
+                Lazy::None => NO_ENTRY,
             };
         }
         let states = match self.lazy {
             Lazy::Static(table) => table.decoding(),
-            Lazy::Fitted(table) => table.states().unwrap_or(&NO_STATES),
-            Lazy::None => &NO_STATES,
+            Lazy::Fitted(table) => match table.states() {
+                Some(states) => states,
+                None => return NO_ENTRY,
+            },
+            Lazy::None => return NO_ENTRY,
         };
         self.states = Some(states);
         states[state]
@@ -2006,8 +1967,8 @@ fn read_approx<'a>(
     })
 }
 
-/// Decoding states that yield only an out-of-range symbol, for contexts without a table.
-pub(crate) static NO_STATES: [u32; crate::fse::SIZE] = [0xffff; crate::fse::SIZE];
+/// The decoding entry of contexts without a table: an out-of-range symbol, no bits.
+const NO_ENTRY: u32 = 0xffff;
 
 /// Where each field group's contexts start among the flat decoding states.
 const FIELD_OFFSETS: [usize; FIELD_GROUPS] = [
