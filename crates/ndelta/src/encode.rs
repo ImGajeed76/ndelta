@@ -253,6 +253,26 @@ impl Pick<'_> {
         }
     }
 
+    /// As [`Pick::base_at`], without extending back or scoring a candidate that could not
+    /// beat the best so far even with every literal before it: the same pick, for the index
+    /// buckets, after which `longest` is not read.
+    #[inline(always)]
+    fn base_candidate(&mut self, p: usize) {
+        if p < self.base.len() {
+            let len = word_match(self.base, p, self.new, self.i, self.here, self.limit);
+            if len >= MIN_BASE_COPY && !self.st.reps.contains(&p) {
+                let k = p.min(self.room);
+                #[allow(clippy::cast_possible_wrap)]
+                let most = (len + k) as i64 * 8 - 2 * i64::from(usize::BITS - len.leading_zeros()) - 3;
+                if most < self.score {
+                    return;
+                }
+                let back = common_suffix(&self.base[p - k..p], &self.new[self.i - k..self.i]);
+                self.offer(Src::Base(p - back), len + back, back);
+            }
+        }
+    }
+
     /// Offers the output `dist` bytes back if it matches at least `min` bytes.
     #[inline(always)]
     fn target_at(&mut self, dist: usize, min: usize) {
@@ -2623,14 +2643,19 @@ impl Parser<'_> {
         if let Some(p) = st.repeat_delta() {
             pick.base_at(p);
         }
+        // The lazy search looks at the next position at once: its buckets start loading now.
+        if search && i + 9 <= new.len() {
+            self.base_index.prefetch(new, i + 1);
+            self.target_index.prefetch(new, i + 1);
+        }
         if search && pick.longest < REP_ENOUGH {
             if limit >= BASE_HASH_LEN {
                 for p in self.base_index.bucket_of(pick.here) {
-                    pick.base_at(p);
+                    pick.base_candidate(p);
                 }
                 if let Some(near) = &self.near {
                     for p in near.index.bucket_of(pick.here) {
-                        pick.base_at(p);
+                        pick.base_candidate(p);
                     }
                 }
             }
