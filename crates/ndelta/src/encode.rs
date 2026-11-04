@@ -1201,8 +1201,11 @@ const TEXT_SA_UNMATCHED: usize = 30;
 /// The shortest match the suffix array adds for text: shorter ones it finds far away cost
 /// more than they save (owid co2 csv 0->4 at level 2: 3,323,271 bytes without the suffix
 /// array, 3,403,418 with all its matches from 3 bytes, 3,328,409 from 12; ru.po 0->4
-/// 1,548,467, 1,415,721 and 1,411,338).
-const TEXT_SA_MIN: usize = 12;
+/// 1,548,467, 1,415,721 and 1,411,338). 12 until the structured-text rule below kept the array
+/// from such tables: from 6, fair12-14 tuning pairs (3->4, 0->4) at level 3 changed in 573 of
+/// 2,330, those median -0.73% (15 larger, at most +2.6%), encode +2.6%; all -0.72% in total
+/// (documents -1.2%), encode +2.0%; level 2 -0.49%, encode +1.7%.
+const TEXT_SA_MIN: usize = 6;
 /// Text with at least this share of digits and structure (`structured_share`) gets no
 /// suffix array: in CSV tables of numbers it cost encode time and size (owid co2 0->4 at
 /// level 2 +0.2% in 1.7x the time, the Pokemon encounters +0.7%), where JSON (jsdelivr
