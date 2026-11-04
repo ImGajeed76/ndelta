@@ -87,6 +87,16 @@ mod tune;
 // without the `containers` feature).
 #[cfg(any(feature = "containers", feature = "std"))]
 mod zip;
+#[cfg(feature = "words")]
+mod words;
+// The layer byte is known everywhere (to name the feature a decoder lacks).
+#[cfg(not(feature = "words"))]
+mod words {
+    pub(crate) const WORDS_BYTE: u8 = 0xA0;
+}
+#[cfg(all(feature = "research", feature = "words"))]
+#[doc(hidden)]
+pub use words::{research_dict as words_dict, research_encode as words_encode, research_features as words_features};
 
 /// What `std`'s prelude has and `core`'s lacks.
 #[allow(unused_imports)]
@@ -116,8 +126,8 @@ pub enum Error {
     /// version, or not an ndelta delta at all.
     UnsupportedVersion,
     /// The delta uses a layer this build of the library leaves out: the cargo feature named
-    /// (`containers`, `xz` or `base64`). Encoders for such decoders switch the layer off
-    /// ([`Options::containers`], [`Options::base64`]).
+    /// (`containers`, `xz`, `base64` or `words`). Encoders for such decoders switch the layer
+    /// off ([`Options::containers`], [`Options::base64`], [`Options::words`]).
     MissingFeature(&'static str),
     /// The delta was made after more earlier versions than were given (the count it needs):
     /// [`decode`].
@@ -493,6 +503,12 @@ pub struct Options {
     cm: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
+    /// Whether text may be rewritten with the base's vocabulary (the word layer, levels 5-6).
+    #[cfg_attr(not(feature = "words"), allow(dead_code))]
+    words: bool,
+    /// Whether the new data is text whatever its bytes look like (the word layer's inner
+    /// delta).
+    text: bool,
 }
 
 impl Options {
@@ -531,6 +547,8 @@ impl Options {
             fonts: true,
             corrections: true,
             cm: true,
+            words: level >= 5 && !single && cfg!(feature = "words"),
+            text: false,
         }
     }
 
@@ -585,6 +603,17 @@ impl Options {
     #[must_use]
     pub const fn corrections(self, corrections: bool) -> Self {
         Self { corrections, ..self }
+    }
+
+    /// Whether text is rewritten with the base's own vocabulary before the delta (on by
+    /// default at levels 5 and 6 with the `words` feature): words the base uses often become
+    /// one- or two-byte codes, so new text made of them is coded as short literals rather than
+    /// short copies. Text with much new writing: deltas 1–3% smaller (median per file), decoded
+    /// with about 15–45% more instructions; the encoder tries it only where enough new text is
+    /// made of the base's words. Off for receivers built without `words`.
+    #[must_use]
+    pub const fn words(self, words: bool) -> Self {
+        Self { words, ..self }
     }
 
     /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
@@ -650,6 +679,7 @@ impl Options {
         let cfg = encode::Config::level(self.level);
         let cfg = if self.single { cfg.without_mixed_literals() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
+        let cfg = if self.text { cfg.as_text() } else { cfg };
         if self.order2 { cfg.with_text_order2() } else { cfg }
     }
 }
@@ -699,6 +729,12 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         return font::decoded_len(delta);
         #[cfg(not(feature = "fonts"))]
         return Err(Error::MissingFeature("fonts"));
+    }
+    if delta.first() == Some(&words::WORDS_BYTE) {
+        #[cfg(feature = "words")]
+        return words::decoded_len(base_len, delta);
+        #[cfg(not(feature = "words"))]
+        return Err(Error::MissingFeature("words"));
     }
     if delta.first() == Some(&BASE64_BYTE) {
         #[cfg(feature = "base64")]
@@ -883,6 +919,10 @@ fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize) -> Option<Res
         ZSTD_AFTER_BYTE => Some(ndelta_zstd::decode_after(base, &delta[1..], limit).map_err(|_| Error::Corrupt)),
         #[cfg(not(feature = "zstd"))]
         ZSTD_AFTER_BYTE => Some(Err(Error::MissingFeature("zstd"))),
+        #[cfg(feature = "words")]
+        words::WORDS_BYTE => Some(words::decode(base, delta, limit)),
+        #[cfg(not(feature = "words"))]
+        words::WORDS_BYTE => Some(Err(Error::MissingFeature("words"))),
         _ => None,
     }
 }
@@ -975,6 +1015,10 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     if let Some(delta) = with_base64(base, new, options) {
         return delta;
     }
+    #[cfg(feature = "words")]
+    if let Some(delta) = words::with_words(base, new, options) {
+        return delta;
+    }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta) => {
@@ -999,6 +1043,10 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
     }
     #[cfg(feature = "base64")]
     if let Some(delta) = with_base64(base, new, options) {
+        return delta;
+    }
+    #[cfg(feature = "words")]
+    if let Some(delta) = words::with_words(base, new, options) {
         return delta;
     }
     match unfiltered(base, new, options) {

@@ -23,6 +23,38 @@ fn text(seed: u64, lines: usize) -> Vec<u8> {
     out
 }
 
+/// Deterministic prose: sentences of words made of syllables, frequent words more often (as
+/// in text), `sentences` of them from `seed`.
+fn prose(seed: u64, sentences: usize) -> Vec<u8> {
+    let syllables = ["ka", "lo", "mi", "ren", "dor", "sa", "vel", "tum", "ri", "on", "pa", "ste", "gu", "lin", "ar", "be"];
+    let words: Vec<String> = (0..400)
+        .map(|k| (0..2 + k % 2).map(|j| syllables[(k * 7 + j * 5 + k / 16) % syllables.len()]).collect())
+        .collect();
+    let mut state = seed;
+    let mut next = || {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut out = Vec::new();
+    for s in 0..sentences {
+        let count = 5 + next() as usize % 10;
+        for w in 0..count {
+            // A square of a uniform pick: low ranks (frequent words) more often.
+            let r = next() as usize % 400;
+            let word = &words[r * r / 400];
+            if w == 0 {
+                out.extend_from_slice(word[..1].to_uppercase().as_bytes());
+                out.extend_from_slice(&word.as_bytes()[1..]);
+            } else {
+                out.push(b' ');
+                out.extend_from_slice(word.as_bytes());
+            }
+        }
+        out.extend_from_slice(if s % 4 == 3 { b".\n" } else { b". " });
+    }
+    out
+}
+
 /// Deterministic bytes with structure (a little-endian counter table and noise).
 fn binary(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed;
@@ -448,6 +480,31 @@ fn stored_large_deltas_decode_and_are_written_again() {
     ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut streamed, options).unwrap();
     let stored = check("large-stream-3.delta", &streamed);
     assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+}
+
+/// The word layer (levels 5 and 6): new paragraphs of the base's words, alone (many) or tried
+/// against the plain delta (a few), and new text with bytes that are code bytes (escaped).
+#[test]
+fn stored_word_layer_deltas_decode_and_are_written_again() {
+    let base = prose(61, 400);
+    let mut many = base.clone();
+    many.splice(9000..9000, prose(62, 120));
+    let mut few = base.clone();
+    few.splice(12_000..12_000, prose(63, 30));
+    let mut escapes = few.clone();
+    escapes.splice(5000..5000, "Größe \u{1}\u{7f} naïve — “quoted” 日本. ".bytes());
+    for (name, new) in [("words-alone", many), ("words-tried", few), ("words-escapes", escapes)] {
+        for level in [5, 6] {
+            let options = ndelta::Options::level(level).threads(1);
+            let delta = ndelta::encode_with(&base, &new, options);
+            assert_eq!(delta[0], 0xa0, "{name} level {level}: the word layer");
+            let stored = check(&format!("{name}-{level}.delta"), &delta);
+            assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "{name} level {level}");
+            assert_eq!(ndelta::decoded_len(base.len(), &stored).unwrap(), new.len());
+            // Without the layer, the plain delta is larger.
+            assert!(ndelta::encode_with(&base, &new, options.words(false)).len() > delta.len());
+        }
+    }
 }
 
 #[test]

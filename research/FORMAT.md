@@ -25,6 +25,7 @@ version, or not an ndelta delta); `0x00` is kept for a longer tag in later versi
 | `0x70` | base64 layer, version 1 (below) |
 | `0x80` | font layer, version 1: TrueType outlines (below) |
 | `0x90` | zstd frame after the base (below) |
+| `0xA0` | word layer, version 1: text rewritten with the base's vocabulary (below) |
 
 Format version 1 started every delta with a separate version byte; version 2 packs the tag
 into the header (single edits of 119 text files: 4.03 instead of 6.37 bytes for a one-character
@@ -1045,6 +1046,38 @@ data against the decoded base. Decoding: rebuild the decoded new data, then copy
 between runs and write each run's decoded bytes in its layout; the result must be `new_len`
 bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
 the new data, and only if it gives the smaller delta.
+
+## Word layer (`0xA0`)
+
+Text is rewritten with the base's own vocabulary, and the delta is taken of the rewritten
+text: words the base uses often become one- or two-byte codes, so new text made of them codes
+as short literals rather than short copies. The dictionary is built from the base, by the
+decoder exactly as by the encoder (this is part of the format), and costs nothing to send.
+
+**Words:** maximal runs of `A–Z a–z 0–9 _` at least 3 bytes long without a digit (a run with
+a digit is no word, and none of its parts is).
+
+**Code bytes:** the byte values the base does not contain, taken in this order: `0xC0`, `0xC1`,
+`0xF5`–`0xFF`; `0x00`–`0x1F` but `0x09`, `0x0A`, `0x0D`, then `0x7F`; `0xF0`–`0xF4`;
+`0xE0`–`0xEF`; `0xC2`–`0xDF`; `0x80`–`0xBF` (each range ascending). Printable ASCII is never
+one. Fewer than 16: the layer is refused. The first is the *escape*, the next 8 are *prefixes*
+(prefix index 0-7 in this order), the others (`m` of them) are *one-byte codes*.
+
+**Dictionary:** the words occurring at least twice in the base, ranked by occurrences
+(most first), ties by first occurrence (earliest first). Rank `r < m` is coded as the `r`-th
+one-byte code; rank `r` from `m` to `m + 2047` as prefix `(r - m) >> 8` followed by the byte
+`(r - m) & 255`. Lower ranks have no code. No word occurring twice: the layer is refused.
+
+**Rewriting** a text (the base, and the new data on the encoder's side): each word with a
+code is replaced by it; other words stay as they are; every other byte that is a code byte is
+written after the escape.
+
+**Delta:** `0xA0`, the size difference `new_len - base_len` as a zigzag varint (as in a core
+header), then a core delta (any version byte above that names a core delta) of the rewritten
+new data against the rewritten base. The decoder rewrites the base, decodes the inner delta
+(at most `2 * new_len` bytes), and reads it back: a one-byte code is its word, a prefix and
+the next byte the word of that rank (a rank without a word is refused), the escape and the
+next byte that byte, any other byte itself. The result must be `new_len` bytes.
 
 ## Level 0: raw operations (`0x50`)
 

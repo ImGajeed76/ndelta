@@ -251,6 +251,26 @@ fn pe_reloc_base() -> &'static [u8] {
     })
 }
 
+/// Prose of a few hundred words, each used many times: a dictionary with one- and two-byte
+/// codes for the word layer (`0xA0` deltas).
+fn prose_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let syllables = ["ka", "lo", "mi", "ren", "dor", "sa", "vel", "tum", "ri", "on", "pa", "ste"];
+        let mut x = 7u32;
+        let mut out = Vec::new();
+        for k in 0..6000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let r = (x >> 16) as usize % 600;
+            for j in 0..2 + r % 2 {
+                out.extend_from_slice(syllables[(r * 7 + j * 5 + r / 12) % syllables.len()].as_bytes());
+            }
+            out.extend_from_slice(if k % 12 == 11 { b".\n" } else { b" " });
+        }
+        out
+    })
+}
+
 /// Decoding against a base the decoder may change must agree with decoding against a copy,
 /// and leave the base as it was.
 fn check_in_place(base: &[u8], data: &[u8]) {
@@ -291,4 +311,5 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(pe_reloc_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
+    let _ = ndelta::decode_with_limit(prose_base(), data, 1 << 24);
 });

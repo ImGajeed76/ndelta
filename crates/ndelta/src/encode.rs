@@ -896,6 +896,9 @@ pub(crate) struct Config {
     /// Whether level 6's literals may be coded by context mixing (the `cm` feature,
     /// `Options::cm`).
     cm: bool,
+    /// Whether the new data is text whatever its bytes look like: the word layer's rewritten
+    /// text, whose code bytes are not printable.
+    text: bool,
     /// The `nice` length for text that is mostly digits and structure (JSON, CSV, YAML; at
     /// least `STRUCTURED_SHARE`%), whose long repeats the optimal parse codes better than
     /// taking them whole (fair3 tuning data L5 at 512: −0.37% for 9% more instructions, 8 MB
@@ -1210,6 +1213,11 @@ impl Config {
         Self { cm: false, ..self }
     }
 
+    /// The same for new data that is text whatever its bytes look like.
+    pub(crate) const fn as_text(self) -> Self {
+        Self { text: true, ..self }
+    }
+
     pub(crate) const fn with_text_order2(self) -> Self {
         Self {
             mixed_literals: true,
@@ -1286,6 +1294,7 @@ impl Config {
                 binary_self_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
+                text: false,
                 structured_nice: 0,
                 text_window_prefix: false,
                 binary_window_prefix: false,
@@ -1373,6 +1382,7 @@ impl Config {
                 binary_self_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
+                text: false,
                 structured_nice: 0,
                 text_window_prefix: false,
                 binary_window_prefix: false,
@@ -1450,6 +1460,8 @@ impl Config {
         c.good = t("GOOD", c.good);
         c.copy_price = u32::try_from(t("OPCOST", c.copy_price as usize)).unwrap_or(0);
         c.rep_enough = t("REPENOUGH", c.rep_enough);
+        c.older_targets = t("OLDER", usize::from(c.older_targets)) == 1;
+        c.text_touch = t("TTOUCH", usize::from(c.text_touch)) == 1;
         c
     }
 
@@ -3325,7 +3337,7 @@ impl<'a> Shared<'a> {
                 (base.len() - suffix + cfg.margin).min(base.len()).max(lo),
             )
         }));
-        let textual = new.map(looks_textual);
+        let textual = new.map(|new| cfg.text || looks_textual(new));
         let cfg = if cfg.text_touch && textual == Some(true) {
             Config {
                 touch: true,
@@ -3792,6 +3804,9 @@ impl<'a> Shared<'a> {
 
     /// [`looks_textual`] for `new` if known already.
     fn known_textual(&self, new: &[u8]) -> Option<bool> {
+        if self.cfg.text {
+            return Some(true);
+        }
         self.textual.filter(|_| new.len() == self.new_len)
     }
 
@@ -3800,7 +3815,7 @@ impl<'a> Shared<'a> {
     pub(crate) fn looks_textual(&self, new: &[u8]) -> bool {
         match self.textual {
             Some(textual) if new.len() == self.new_len => textual,
-            _ => looks_textual(new),
+            _ => self.cfg.text || looks_textual(new),
         }
     }
 
@@ -4707,6 +4722,11 @@ fn inline_header(models: InlineModels, capacity: usize) -> Vec<u8> {
 /// padding): at least `TEXT_SHARE`% of the other bytes, sampled across the data, are
 /// printable ASCII or line breaks.
 pub(crate) fn looks_textual(data: &[u8]) -> bool {
+    // Research: `NDT_FORCETEXT=1` takes everything as text.
+    #[cfg(feature = "knobs")]
+    if crate::tune::get("FORCETEXT", 0) == 1 {
+        return true;
+    }
     printable_share(data) >= TEXT_SHARE
 }
 

@@ -1288,7 +1288,12 @@ fn missing_features_are_named() {
         // A DEX filter (3) with a map table of one byte.
     #[cfg(not(feature = "jvm"))]
     assert_eq!(ndelta::decode(base, &[0x20, 3, 1, 0, 0x02]), Err(ndelta::Error::MissingFeature("jvm")));
-    assert_eq!(ndelta::decode(base, &[0xa0]), Err(ndelta::Error::UnsupportedVersion));
+    #[cfg(not(feature = "words"))]
+    {
+        assert_eq!(ndelta::decode(base, &[0xa0, 4, 0]), Err(ndelta::Error::MissingFeature("words")));
+        assert_eq!(ndelta::decoded_len(base.len(), &[0xa0, 4]), Err(ndelta::Error::MissingFeature("words")));
+    }
+    assert_eq!(ndelta::decode(base, &[0xb0]), Err(ndelta::Error::UnsupportedVersion));
 }
 
 /// A level-6 delta coding literals by context mixing (written by a build with `cm`) decodes
