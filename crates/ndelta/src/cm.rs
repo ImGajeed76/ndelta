@@ -90,6 +90,8 @@ pub(crate) fn table_bits(len: usize) -> u32 {
 const TABLE_EXTRA_BITS: u32 = 5;
 /// Interpolation points of the APM per context.
 const APM_POINTS: usize = 33;
+/// The APM's cells of one byte before: one context per tree node.
+const APM_BLOCK: usize = 256 * APM_POINTS;
 /// The APM's starting values: the probabilities at its points (×16).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
 const APM_START: [u16; APM_POINTS] = {
@@ -117,13 +119,17 @@ pub(crate) struct Cm {
     words: Vec<Prob>,
     weights: Vec<i32>,
     /// The APM's cells as offsets from `APM_START` (wrapping): zeroed memory is the start.
+    /// One block of `APM_BLOCK` per byte before, zeroed when first used (all 256 zeroed up
+    /// front took 4.3 MB: on small inputs most of the model's set-up).
     apm: Vec<u16>,
-    /// Current byte: start of its order-3 cells, the byte before (APM context), and the
+    /// Per byte before, one plus the index of its block in `apm`; 0 while it has none.
+    apm_blocks: [u16; 256],
+    /// Current byte: start of its order-3 cells, of the APM block of the byte before, and the
     /// sample's followers of its three bytes once looked up (and their cumulative counts
     /// when there are many).
     o3_context: u32,
     word_context: u32,
-    before: usize,
+    apm_block: usize,
     followers: Vec<u8>,
     looked_up: bool,
     cumulative: Option<Box<[u16; 257]>>,
@@ -160,10 +166,11 @@ impl Cm {
             o3_bits: bits.min(O3_BITS),
             word_bits: bits.min(WORD_BITS),
             weights,
-            apm: vec![0; 256 * 256 * APM_POINTS],
+            apm: Vec::with_capacity(256 * APM_BLOCK),
+            apm_blocks: [0; 256],
             o3_context: 0,
             word_context: 0,
-            before: 0,
+            apm_block: 0,
             followers: Vec::new(),
             looked_up: false,
             cumulative: None,
@@ -182,7 +189,12 @@ impl Cm {
             .take_while(|b| b.is_ascii_alphanumeric() || *b >= 0x80)
             .fold(0u32, |h, b| (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193));
         self.word_context = word.wrapping_add(0x9e37_79b9).wrapping_mul(0x2545_f491);
-        self.before = usize::from(before);
+        let block = &mut self.apm_blocks[usize::from(before)];
+        if *block == 0 {
+            self.apm.resize(self.apm.len() + APM_BLOCK, 0);
+            *block = (self.apm.len() / APM_BLOCK) as u16;
+        }
+        self.apm_block = (usize::from(*block) - 1) * APM_BLOCK;
         self.looked_up = false;
         self.cumulative = None;
     }
@@ -248,7 +260,7 @@ impl Cm {
         // The map interpolates between the two points around the mixed probability.
         let s = (stretch(t, mixed as u32) + 2048) * 32;
         let (lo, wt) = ((s >> 12) as usize, s & 0xfff);
-        let row = ((self.before << 8) | node) * APM_POINTS + lo;
+        let row = self.apm_block + node * APM_POINTS + lo;
         let at = |j: usize| i32::from(self.apm[row + j].wrapping_add(APM_START[lo + j]));
         let mapped = (at(0) * (4096 - wt) + at(1) * wt) >> 16;
         let p = ((mixed * (4 - APM_SHARE) + mapped * APM_SHARE + 2) >> 2).clamp(1, (1 << PROB_BITS) - 1);
