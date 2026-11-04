@@ -33,7 +33,9 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// Builds a table from frequencies that sum to `1 << LOG`, for coding and decoding.
+    /// Builds a table from frequencies that sum to `1 << LOG`, for coding and decoding (tests:
+    /// the coders build one direction each).
+    #[cfg(test)]
     pub(crate) fn new(freq: &[u16]) -> Self {
         let spread = spread(freq);
         let mut table = Self::encoder(freq, &spread[..]);
@@ -313,6 +315,7 @@ pub(crate) fn decoding_states(pairs: impl Iterator<Item = (u16, u16)>) -> Box<[u
 }
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
+#[cfg(test)]
 #[allow(clippy::cast_possible_truncation)]
 fn decode_states(freq: &[u16], spread: &[u16; SIZE]) -> Vec<u32> {
     // One per symbol: alphabets go beyond 512 (the second form's 528 length codes).

@@ -125,9 +125,10 @@ fn trained_freq(trained: &[(u16, u16)], alphabet: usize) -> Vec<u16> {
 }
 
 impl Table {
-    fn new(trained: &[(u16, u16)], alphabet: usize) -> Self {
+    /// A table for coding only: decoding goes through [`Static::entry`] / [`Static::decoding`].
+    fn for_encoding(trained: &[(u16, u16)], alphabet: usize) -> Self {
         Self {
-            fse: crate::fse::Table::new(&trained_freq(trained, alphabet)),
+            fse: crate::fse::Table::for_encoding(&trained_freq(trained, alphabet)),
             escape: alphabet,
         }
     }
@@ -137,7 +138,7 @@ impl Table {
     }
 }
 
-/// A static table, built when first used: for coding (both ways), or for decoding only (a
+/// A static table, built when first used: for coding, or for decoding only (a
 /// small delta's decode built all of them both ways, half its time and most of its page
 /// faults).
 struct Static {
@@ -166,7 +167,7 @@ impl Static {
     }
 
     fn full(&self) -> &Table {
-        self.full.get_or_init(|| Box::new(Table::new(self.trained, self.alphabet)))
+        self.full.get_or_init(|| Box::new(Table::for_encoding(self.trained, self.alphabet)))
     }
 
     fn escape(&self) -> (u16, u16) {
@@ -668,14 +669,12 @@ fn write(
     field_tables: &[Vec<Option<Table>>],
     out: &mut Vec<u8>,
 ) {
-    let runs: [&Table; CONTEXTS[RUNS_GROUP]] =
-        core::array::from_fn(|ctx| fitted.table(t, RUNS_GROUP, ctx));
-    let sources: [&Table; CONTEXTS[SOURCES_GROUP]] =
-        core::array::from_fn(|ctx| fitted.table(t, SOURCES_GROUP, ctx));
-    let lengths: [&Table; CONTEXTS[LENGTHS_GROUP]] =
-        core::array::from_fn(|ctx| fitted.table(t, LENGTHS_GROUP, ctx));
-    let literals: [&Table; CONTEXTS[LITERALS_GROUP]] =
-        core::array::from_fn(|ctx| fitted.table(t, LITERALS_GROUP, ctx));
+    // Each context's table looked up when first used: a static table is built on its first
+    // use in the process, and a small delta uses a few of the 67.
+    let mut runs: [Option<&Table>; CONTEXTS[RUNS_GROUP]] = [None; CONTEXTS[RUNS_GROUP]];
+    let mut sources: [Option<&Table>; CONTEXTS[SOURCES_GROUP]] = [None; CONTEXTS[SOURCES_GROUP]];
+    let mut lengths: [Option<&Table>; CONTEXTS[LENGTHS_GROUP]] = [None; CONTEXTS[LENGTHS_GROUP]];
+    let mut literals: [Option<&Table>; CONTEXTS[LITERALS_GROUP]] = [None; CONTEXTS[LITERALS_GROUP]];
     #[cfg(feature = "research")]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         let mut bits = [0f64; 6];
@@ -691,12 +690,7 @@ fn write(
                     if g >= FIELD_GROUP {
                         continue;
                     }
-                    let table = match g {
-                        RUNS_GROUP => runs[usize::from(ctx)],
-                        SOURCES_GROUP => sources[usize::from(ctx)],
-                        LENGTHS_GROUP => lengths[usize::from(ctx)],
-                        _ => literals[usize::from(t.literal_context[usize::from(ctx)])],
-                    };
+                    let table = fitted.table(t, g, t.context(g, usize::from(ctx)));
                     let f = table.freq(usize::from(symbol)).max(1);
                     bits[g] += f64::from(SCALE_BITS) - crate::math::log2(f64::from(f));
                     n[g] += 1;
@@ -721,12 +715,14 @@ fn write(
                     enc.symbol(&table.fse, symbol);
                     continue;
                 }
-                let table = match g {
-                    RUNS_GROUP => runs[usize::from(ctx)],
-                    SOURCES_GROUP => sources[usize::from(ctx)],
-                    LENGTHS_GROUP => lengths[usize::from(ctx)],
-                    _ => literals[usize::from(t.literal_context[usize::from(ctx)])],
+                let c = t.context(g, usize::from(ctx));
+                let slot = match g {
+                    RUNS_GROUP => &mut runs[c],
+                    SOURCES_GROUP => &mut sources[c],
+                    LENGTHS_GROUP => &mut lengths[c],
+                    _ => &mut literals[c],
                 };
+                let table = *slot.get_or_insert_with(|| fitted.table(t, g, c));
                 if table.freq(usize::from(symbol)) == 0 {
                     enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -1074,19 +1070,30 @@ pub(crate) struct Prices {
 
 /// Price of each symbol of a trained table, escaped ones including their raw bits.
 fn symbol_prices(trained: &[(u16, u16)], alphabet: usize, escape_bits: u32) -> Vec<u32> {
-    let frac = crate::rc::PRICE_FRAC;
-    let cost = |f: u16| -> u32 {
-        let bits = f64::from(SCALE_BITS) - crate::math::log2(f64::from(f));
-        #[allow(clippy::cast_possible_truncation)]
-        let scaled = crate::math::round_u64(bits * f64::from(1u32 << frac)) as u32;
-        scaled
-    };
-    let freq = trained_freq(trained, alphabet);
-    let escape = cost(freq[alphabet]) + (escape_bits << frac);
-    freq[..alphabet]
-        .iter()
-        .map(|&f| if f == 0 { escape } else { cost(f) })
-        .collect()
+    let cost = price_of();
+    let (_, escape_freq) = escape_of(trained, alphabet);
+    let escape = cost[usize::from(escape_freq)] + (escape_bits << crate::rc::PRICE_FRAC);
+    let mut prices = vec![escape; alphabet];
+    for &(symbol, f) in trained.iter().filter(|&&(_, f)| f > 0) {
+        prices[usize::from(symbol)] = cost[usize::from(f)];
+    }
+    prices
+}
+
+/// The price of a symbol of each frequency up to the scale, in `1 / 2^PRICE_FRAC` bits.
+fn price_of() -> &'static [u32] {
+    static PRICE: OnceLock<Vec<u32>> = OnceLock::new();
+    PRICE.get_or_init(|| {
+        let scale = f64::from(1u32 << crate::rc::PRICE_FRAC);
+        log2_of()
+            .iter()
+            .map(|&l| {
+                #[allow(clippy::cast_possible_truncation)]
+                let scaled = crate::math::round_u64((f64::from(SCALE_BITS) - l) * scale) as u32;
+                scaled
+            })
+            .collect()
+    })
 }
 
 fn all_prices() -> &'static [Prices] {
