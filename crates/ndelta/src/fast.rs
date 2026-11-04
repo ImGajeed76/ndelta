@@ -1085,9 +1085,13 @@ fn price_of() -> &'static [u32] {
     static PRICE: OnceLock<Vec<u32>> = OnceLock::new();
     PRICE.get_or_init(|| {
         let scale = f64::from(1u32 << crate::rc::PRICE_FRAC);
+        // A zero frequency has no price (log2 of 0 is -inf); no symbol is priced with it.
         log2_of()
             .iter()
             .map(|&l| {
+                if l.is_infinite() {
+                    return u32::MAX;
+                }
                 #[allow(clippy::cast_possible_truncation)]
                 let scaled = crate::math::round_u64((f64::from(SCALE_BITS) - l) * scale) as u32;
                 scaled
