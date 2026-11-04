@@ -6,44 +6,60 @@ use crate::prelude::*;
 
 /// The table's counts (not cumulative) as `research/tools/gen_lit_prior.py` packs them: one
 /// byte below 255, else 255 and a little-endian `u16`. Half the table's 131,584 bytes in the
-/// decoder; expanded on first use (tens of microseconds).
+/// decoder; each row expanded when first used.
 static PACKED: &[u8] = include_bytes!("lit_prior.pack");
 
-/// The table: per byte, 257 cumulative counts as little-endian `u16`.
-fn table() -> &'static [u8] {
-    static TABLE: crate::sync::Once<Vec<u8>> = crate::sync::Once::new();
-    TABLE.get_or_init(|| {
-        let mut table = Vec::with_capacity(256 * 514);
-        let mut at = 0;
-        for _ in 0..256 {
-            let mut sum = 0u16;
-            table.extend_from_slice(&sum.to_le_bytes());
-            for _ in 0..256 {
-                let count = match PACKED.get(at) {
-                    Some(&255) => {
-                        at += 3;
-                        PACKED.get(at - 2..at).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]))
-                    }
-                    c => {
-                        at += 1;
-                        c.map_or(0, |&c| u16::from(c))
-                    }
-                };
-                sum = sum.wrapping_add(count);
-                table.extend_from_slice(&sum.to_le_bytes());
-            }
+/// Where each row starts in [`PACKED`], found at compile time (66 KB: the casts fit).
+#[allow(clippy::cast_possible_truncation)]
+const STARTS: [u32; 256] = {
+    const PACKED: &[u8] = include_bytes!("lit_prior.pack");
+    let mut starts = [0u32; 256];
+    let (mut at, mut value) = (0, 0);
+    while at < PACKED.len() && value < 256 * 256 {
+        if value % 256 == 0 {
+            starts[value / 256] = at as u32;
         }
-        table
-    })
-}
+        at += if PACKED[at] == 255 { 3 } else { 1 };
+        value += 1;
+    }
+    starts
+};
 
-/// Cumulative counts of what followed byte `ctx`, two bytes per value; see [`below`].
+/// Cumulative counts of what followed byte `ctx`, two bytes per value; see [`below`]. Each row
+/// is expanded on first use: a small delta's literals see a few contexts, and expanding all
+/// 256 took most of a small text encode's time in the model (7% of its CLI run).
 #[inline]
 pub(crate) fn row(ctx: usize) -> &'static [u8; 514] {
-    table()
-        .get(ctx * 514..)
-        .and_then(|r| r.first_chunk())
-        .unwrap_or(&[0; 514])
+    // On the heap: a `Once` static is not zero at start, so its value would be in the binary.
+    static ROWS: crate::sync::Once<Vec<crate::sync::Once<Box<[u8; 514]>>>> = crate::sync::Once::new();
+    let rows = ROWS.get_or_init(|| (0..256).map(|_| crate::sync::Once::new()).collect());
+    match rows.get(ctx) {
+        Some(row) => row.get_or_init(|| Box::new(expand(ctx))),
+        None => &[0; 514],
+    }
+}
+
+/// Row `ctx` of the table: 257 cumulative counts as little-endian `u16`.
+#[cold]
+fn expand(ctx: usize) -> [u8; 514] {
+    let mut row = [0u8; 514];
+    let mut at = STARTS[ctx] as usize;
+    let mut sum = 0u16;
+    for slot in row[2..].as_chunks_mut::<2>().0 {
+        let count = match PACKED.get(at) {
+            Some(&255) => {
+                at += 3;
+                PACKED.get(at - 2..at).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]))
+            }
+            c => {
+                at += 1;
+                c.map_or(0, |&c| u16::from(c))
+            }
+        };
+        sum = sum.wrapping_add(count);
+        *slot = sum.to_le_bytes();
+    }
+    row
 }
 
 /// How many of the 4096 observations in `row` were bytes below `x`.
@@ -63,10 +79,11 @@ pub(crate) fn common(before: u8, byte: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::prelude::*;
     /// The packed table expands to the table it was packed from (FNV-1a of `lit_prior.bin`).
     #[test]
     fn packed_table_expands_exactly() {
-        let t = super::table();
+        let t: Vec<u8> = (0..256).flat_map(|ctx| *super::row(ctx)).collect();
         assert_eq!(t.len(), 131_584);
         let hash = t.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
         assert_eq!(hash, 0x1cee_6509_8796_1bff);
