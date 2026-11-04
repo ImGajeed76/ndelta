@@ -622,33 +622,50 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
     // The earlier versions are looked at once: the version before beside the new one, the
     // others each beside the next newer one.
-    Ok(encode_window(&window, new, options, |before| {
-        let (prints, known) = known_new(new);
-        let (hit, mut last, _) = known.beside(before, &prints.distinct, &prints.table, Keep::Anchors);
-        let missing: Vec<u64> = prints.distinct.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
-        let table = Table::new(&missing);
-        let candidates = window[..window.len() - 1]
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|&(_, &v)| v != before)
-            .map(|(k, &v)| {
-                let (hit, next, _) = last.beside(v, &missing, &table, Keep::Wanted);
-                last = next;
-                (k, (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect())
-            });
-        pick(&missing, candidates)
-    }))
+    Ok(encode_window(&window, new, options, |before| picks(&window, before, new)))
+}
+
+/// The earlier versions of `window` (indices; the last is `before`) holding fingerprints of
+/// `new` that `before` lacks, as [`pick`] chooses them.
+fn picks(window: &[&[u8]], before: &[u8], new: &[u8]) -> Picks {
+    let (prints, known) = known_new(new);
+    let (hit, mut last, _) = known.beside(before, &prints.distinct, &prints.table, Keep::Anchors);
+    let missing: Vec<u64> = prints.distinct.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
+    let table = Table::new(&missing);
+    let candidates = window[..window.len() - 1]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &v)| v != before)
+        .map(|(k, &v)| {
+            let (hit, next, _) = last.beside(v, &missing, &table, Keep::Wanted);
+            last = next;
+            (k, (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect())
+        });
+    pick(&missing, candidates)
+}
+
+/// Research: how far back each version is that `encode` would join (1 first, then the picked
+/// earlier versions increasing), given the last versions whole (oldest first).
+#[cfg(feature = "research")]
+#[doc(hidden)]
+#[must_use]
+pub fn research_backs(window: &[&[u8]], new: &[u8]) -> (Vec<usize>, usize, usize) {
+    let n = window.len();
+    let Some(&before) = window.last() else { return (Vec::new(), 0, 0) };
+    let Picks { mut others, missing, supplied } = if n > 1 { picks(window, before, new) } else { Picks { others: Vec::new(), missing: 0, supplied: 0 } };
+    others.sort_unstable_by(|a, b| b.cmp(a));
+    (core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect(), missing, supplied)
 }
 
 /// Of the earlier versions (`candidates`, nearest first: index in the window and the places of
 /// the `missing` fingerprints each holds), greedily the one that supplies most of what is
 /// still missing, while one supplies at least [`MIN_GAIN`], at most [`MAX_OTHERS`]. Candidates
 /// are only looked at if that many are missing.
-fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>) -> Vec<usize> {
+fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>) -> Picks {
     let mut others = Vec::new();
     if missing.len() < MIN_GAIN {
-        return others;
+        return Picks { others, missing: missing.len(), supplied: 0 };
     }
     let mut candidates: Vec<(usize, Vec<u32>)> = candidates.collect();
     let mut still = vec![true; missing.len()];
@@ -667,14 +684,25 @@ fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>) ->
         }
         others.push(k);
     }
-    others
+    let supplied = still.iter().filter(|&&s| !s).count();
+    Picks { others, missing: missing.len(), supplied }
+}
+
+/// The earlier versions [`pick`] chose, with how many fingerprints of the new data the version
+/// before lacks and how many of them they hold.
+struct Picks {
+    others: Vec<usize>,
+    #[cfg_attr(not(feature = "research"), allow(dead_code))]
+    missing: usize,
+    #[cfg_attr(not(feature = "research"), allow(dead_code))]
+    supplied: usize,
 }
 
 /// A delta of `new` after the versions `window` (oldest first, the version before and the
 /// look-back as [`look_from`] bounds it; names reach back from its end), with the earlier
 /// versions (beyond the one before) `pick` names from their fingerprints, given the version
 /// before.
-fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOnce(&[u8]) -> Vec<usize>) -> Vec<u8> {
+fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOnce(&[u8]) -> Picks) -> Vec<u8> {
     let n = window.len();
     let Some(&before) = window.last() else {
         return encode_one(&[], new, options);
@@ -687,7 +715,7 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
     {
         return vec![ref_byte(n - k)];
     }
-    let mut others = if n > 1 { pick(before) } else { Vec::new() };
+    let mut others = if n > 1 { pick(before).others } else { Vec::new() };
     if new.len() <= SMALL_TRY && n > 1 {
         return small(&versions, &wanted, &others, new, options);
     }
@@ -962,6 +990,30 @@ mod tests {
         // Too short a history says how long it must be.
         assert_eq!(decode(&history[2..], &delta, usize::MAX), Err(Error::NeedsEarlier(2)));
         assert_eq!(crate::decode(&ours, &delta), Err(Error::NeedsEarlier(2)));
+    }
+
+    /// New data whose common prefix with the version before runs past it, or whose end is an
+    /// earlier version's, decodes at every level.
+    #[test]
+    fn joined_bases_round_trip() {
+        let old = text(4, 300);
+        let mut before = old[..old.len() / 2].to_vec();
+        before.extend_from_slice(&text(5, 40));
+        let cases = [
+            // Everything of the version before, then the earlier version's start.
+            [&before[..], &old[..2000]].concat(),
+            // The version before's start, an edit, then the earlier version's end.
+            [&before[..3000], &text(6, 20), &old[old.len() / 2..]].concat(),
+            // The earlier version with a few lines of the version before.
+            [&old[..5000], &before[old.len() / 2..old.len() / 2 + 900], &old[5000..]].concat(),
+        ];
+        for new in &cases {
+            let history = [Version::Data(&old), Version::Data(&before)];
+            for level in 0..=5 {
+                let delta = encode(&history, new, Options::level(level)).unwrap();
+                assert_eq!(&decode(&history, &delta, usize::MAX).unwrap(), new, "level {level}");
+            }
+        }
     }
 
     #[test]

@@ -71,6 +71,8 @@ mod lit_prior;
 mod model;
 mod history;
 pub use history::{Chain, Version};
+#[cfg(feature = "research")]
+pub use history::research_backs;
 mod raw;
 mod priors;
 mod rans;

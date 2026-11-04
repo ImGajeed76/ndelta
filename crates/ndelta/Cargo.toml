@@ -58,6 +58,10 @@ name = "stats"
 required-features = ["research"]
 
 [[example]]
+name = "histdiag"
+required-features = ["research"]
+
+[[example]]
 name = "train"
 required-features = ["research"]
 

@@ -1,7 +1,7 @@
 //! One file's version chain stored as deltas: each version after the one before ("after"),
 //! after the last 16 given whole to `encode` ("history"), or pushed into a `Chain` ("chain").
 //! Prints the deltas' bytes; run under `perf stat` for the encoder's cost.
-//! Usage: histcost <level> <after|history|chain> <threads> <dir with v0..vN> [verify]
+//! Usage: histcost <level> <after|history|chain|read> <threads> <dir with v0..vN> [verify]
 
 #![allow(clippy::print_stdout, clippy::unwrap_used)]
 
@@ -20,8 +20,9 @@ fn main() {
     let mut total = 0usize;
     let mut sum = 0u64;
     let mut chain = ndelta::Chain::new(options);
-    if mode == "chain" {
-        chain.push(&versions[0]);
+    let mut deltas = Vec::new();
+    if mode == "chain" || mode == "read" {
+        deltas.push(chain.push(&versions[0]));
     }
     for k in 1..versions.len() {
         let new = &versions[k];
@@ -38,7 +39,18 @@ fn main() {
             assert_eq!(&ndelta::decode(&history[..], &delta).unwrap(), new);
         }
         total += delta.len();
+        if mode == "read" {
+            deltas.push(delta.clone());
+        }
         sum = delta.iter().fold(sum, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    }
+    // "read": the chain's deltas read back by another `Chain`, each version checked (the
+    // decoder's cost is this mode's minus "chain"'s).
+    if mode == "read" {
+        let mut reader = ndelta::Chain::new(options);
+        for (k, delta) in deltas.iter().enumerate() {
+            assert_eq!(reader.read(delta).unwrap(), versions[k], "version {k}");
+        }
     }
     println!("{total} {sum:016x}");
 }
