@@ -49,7 +49,9 @@ pub enum Version<'a> {
 /// fingerprinted.
 const LOOK_BACK: usize = 16;
 
-/// Bytes of earlier versions (beyond the one before) the encoder rebuilds at most to look at.
+/// Bytes of earlier versions (beyond the one before) the encoder looks at at most: the
+/// look-back ends before the version that would pass them, so versions of huge files are
+/// rebuilt and kept only within it.
 const LOOK_BYTES: usize = 1 << 30;
 
 /// Versions a delta names at most beyond the one before: each costs a little in every copy's
@@ -578,6 +580,42 @@ fn kept<'p>(prints: Option<&'p mut [Option<Vec<u64>>]>, window: &[&[u8]], k: usi
     prints.expect("kept fingerprints")[k].get_or_insert_with(|| fingerprints(window[k]))
 }
 
+/// Where the versions the encoder looks at start among the last `n` (of lengths `len`): the
+/// version before, and earlier ones nearest first, at most [`LOOK_BACK`] of them and
+/// [`LOOK_BYTES`] in all.
+fn look_from(n: usize, len: impl Fn(usize) -> usize) -> usize {
+    let mut start = n.saturating_sub(1);
+    let mut looked = 0usize;
+    for k in (n.saturating_sub(LOOK_BACK + 1)..start).rev() {
+        looked = looked.saturating_add(len(k));
+        if looked > LOOK_BYTES {
+            break;
+        }
+        start = k;
+    }
+    start
+}
+
+/// The length of each version of `history`: from the deltas' headers where given as deltas
+/// (`None` where one does not tell).
+fn lengths(history: &[Version]) -> Option<Vec<usize>> {
+    let mut out: Vec<usize> = Vec::with_capacity(history.len());
+    for (k, version) in history.iter().enumerate() {
+        let len = match *version {
+            Version::Data(data) => data.len(),
+            // The first version's delta is against nothing (as `encode` writes it).
+            Version::Delta(delta) if k == 0 && !is_layer(delta) => crate::decoded_len(0, delta).ok()?,
+            Version::Delta(delta) => {
+                let (backs, inner) = refs(delta).ok()?;
+                let bases = backs.iter().map(|&b| Some(out[k.checked_sub(b)?])).sum::<Option<usize>>()?;
+                if inner.is_empty() { bases } else { crate::decoded_len(bases, inner).ok()? }
+            }
+        };
+        out.push(len);
+    }
+    Some(out)
+}
+
 /// A delta of `new` after `history`.
 pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
     let n = history.len();
@@ -585,14 +623,16 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
         return Ok(encode_one(&[], new, options));
     }
     // The version before, and earlier ones nearest first within the look-back.
-    let wanted: Vec<usize> = (n.saturating_sub(LOOK_BACK + 1)..n).rev().collect();
+    let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
+    let wanted: Vec<usize> = (start..n).rev().collect();
     let versions = rebuild(history, &wanted, usize::MAX)?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
     Ok(encode_window(&window, None, new, options).0)
 }
 
-/// A delta of `new` after the versions `window` (oldest first, at most the look-back and the
-/// version before; names reach back from its end); and the fingerprints of `new`. A caller that
+/// A delta of `new` after the versions `window` (oldest first, the version before and the
+/// look-back as [`look_from`] bounds it; names reach back from its end); and the fingerprints
+/// of `new`. A caller that
 /// keeps the versions' fingerprints passes them in `prints` (those not known yet are added).
 fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, new: &[u8], options: Options) -> (Vec<u8>, Vec<u64>) {
     let n = window.len();
@@ -631,14 +671,9 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
     };
     let mut others: Vec<usize> = Vec::new();
     if missing.len() >= MIN_GAIN && n > 1 {
-        let mut looked = 0usize;
         let mut candidates: Vec<(usize, Vec<u32>)> = Vec::new();
         let table = beside.is_some().then(|| Table::new(&missing));
         for &k in &wanted[1..] {
-            looked = looked.saturating_add(window[k].len());
-            if looked > LOOK_BYTES {
-                break;
-            }
             if window[k] != before {
                 let found = match last.take() {
                     Some(known) => {
@@ -691,8 +726,8 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
 }
 
 /// A version history encoded or decoded one version at a time: keeps the versions the encoder
-/// looks back at (the last 17) and their fingerprints, so each step costs one delta, not a
-/// rebuild of the history. Its deltas are those [`crate::encode`] makes after the same history.
+/// looks back at (the last 17, of at most 1 GiB beyond the latest) and their fingerprints, so
+/// each step costs one delta, not a rebuild of the history. Its deltas are those [`crate::encode`] makes after the same history.
 ///
 /// ```
 /// let mut writer = ndelta::Chain::new(ndelta::Options::default());
@@ -726,7 +761,8 @@ impl Chain {
     /// As [`crate::decode`], for the deltas in `history`.
     pub fn after(history: &[Version], options: Options) -> Result<Self, Error> {
         let n = history.len();
-        let wanted: Vec<usize> = (n.saturating_sub(LOOK_BACK + 1)..n).collect();
+        let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
+        let wanted: Vec<usize> = (start..n).collect();
         let versions = rebuild(history, &wanted, usize::MAX)?;
         let mut chain = Self::new(options);
         for k in wanted {
@@ -751,7 +787,7 @@ impl Chain {
     ///
     /// # Errors
     ///
-    /// As [`crate::decode`]; [`Error::NeedsEarlier`] for a delta reaching back past the 17
+    /// As [`crate::decode`]; [`Error::NeedsEarlier`] for a delta reaching back past the
     /// versions kept.
     pub fn read(&mut self, delta: &[u8]) -> Result<Vec<u8>, Error> {
         self.read_with_limit(delta, usize::MAX)
@@ -769,12 +805,12 @@ impl Chain {
         Ok(data)
     }
 
-    /// Keeps `version` as the latest, with its fingerprints if known.
+    /// Keeps `version` as the latest, with its fingerprints if known, and of the others those
+    /// the encoder looks at.
     fn remember(&mut self, version: Vec<u8>, prints: Option<Vec<u64>>) {
-        if self.window.len() > LOOK_BACK {
-            self.window.pop_front();
-        }
         self.window.push_back((version, prints));
+        let start = look_from(self.window.len(), |k| self.window[k].0.len());
+        self.window.drain(..start);
     }
 }
 
@@ -914,6 +950,21 @@ mod tests {
         let plain = crate::encode(&v[6], &v[7]);
         let history = [Version::Data(&v[0]), Version::Delta(&deltas[1]), Version::Data(&v[6])];
         assert_eq!(decode(&history, &plain, usize::MAX).unwrap(), v[7]);
+        // The versions' lengths from the deltas' headers.
+        let history: Vec<Version> = (0..8).map(|k| if k == 0 { Version::Data(&v[0]) } else { Version::Delta(&deltas[k]) }).collect();
+        assert_eq!(lengths(&history).unwrap(), v.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn look_back_is_bounded_by_bytes() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(look_from(0, |_| 0), 0);
+        assert_eq!(look_from(1, |_| MIB), 0);
+        assert_eq!(look_from(40, |_| MIB), 40 - 17);
+        // The version before is not counted; earlier ones while they total at most 1 GiB.
+        assert_eq!(look_from(40, |k| if k == 39 { 4096 * MIB } else { 300 * MIB }), 36);
+        assert_eq!(look_from(40, |k| [600 * MIB, 424 * MIB, 1][k % 3]), 37);
+        assert_eq!(look_from(40, |_| 2048 * MIB), 39);
     }
 
     #[test]
