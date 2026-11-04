@@ -5,13 +5,14 @@
 //! Usage: libbench [options] <source>...
 //! A source is `fair:<dir>` (`<dir>/corpus/<kind>/<case>/{0..4}`: pairs 3 -> 4 and 0 -> 4) or
 //! `chains:<dir>` (`<dir>/<kind>/<name>/v0..vN`: consecutive versions; a suffix `%n`
-//! keeps every n-th pair of each history).
+//! keeps every n-th pair of each history), or `list:<file>` (the pairs a `--list` wrote).
 //! Options: `--levels 0,1,3,5`; `--class <0-5>` only pairs of that size class; `--only <k>` only
 //! the k-th of those (from 0: one process per pair for `perf stat`); `--budget <us>`
 //! time per pair and step (default 2000; at least 3 calls, at most 1000); `--fixed <n>` exactly n
 //! calls each (for `perf stat`: instructions per call); `--steps enc|dec|both|none` (`none`
 //! only loads and checks, the baseline to subtract); `--list <file>` writes the pairs'
-//! paths (base, tab, new) for other tools' harnesses; `--csv <file>` one line per pair and level.
+//! paths (base, tab, new) for other tools' harnesses; `--csv <file>` one line per pair and level;
+//! `--threads <n>` encode and decode threads (default 1; 0 is the library's default, one per core).
 
 #![allow(
     clippy::print_stdout,
@@ -48,6 +49,7 @@ struct Run {
     budget: f64,
     fixed: Option<u32>,
     steps: Steps,
+    threads: usize,
 }
 
 /// One pair at one level: new size, delta size and hash, best encode and decode seconds.
@@ -90,7 +92,7 @@ fn time<T>(run: &Run, mut f: impl FnMut() -> T) -> (f64, T) {
 
 fn bench(run: &Run, base: &[u8], new: &[u8], rows: &mut Vec<Row>) {
     for &level in &run.levels {
-        let options = ndelta::Options::level(level).threads(1);
+        let options = ndelta::Options::level(level).threads(run.threads);
         let (enc, delta) = if matches!(run.steps, Steps::Encode | Steps::Both) {
             time(run, || ndelta::encode_with(base, new, options))
         } else {
@@ -144,8 +146,13 @@ fn pairs_of(source: &str) -> Vec<(PathBuf, PathBuf)> {
                 }
             }
         }
+    } else if let Some(file) = source.strip_prefix("list:") {
+        for line in std::fs::read_to_string(file).unwrap().lines() {
+            let (base, new) = line.split_once('\t').unwrap();
+            pairs.push((PathBuf::from(base), PathBuf::from(new)));
+        }
     } else {
-        panic!("source {source}: expected fair:<dir> or chains:<dir>");
+        panic!("source {source}: expected fair:<dir>, chains:<dir> or list:<file>");
     }
     pairs
 }
@@ -160,7 +167,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
-    let mut run = Run { levels: vec![0, 1, 3, 5], class: None, only: None, budget: 2e-3, fixed: None, steps: Steps::Both };
+    let mut run = Run { levels: vec![0, 1, 3, 5], class: None, only: None, budget: 2e-3, fixed: None, steps: Steps::Both, threads: 1 };
     let (mut list, mut csv, mut sources) = (None, None, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -182,11 +189,12 @@ fn main() {
             }
             "--list" => list = Some(value()),
             "--csv" => csv = Some(value()),
+            "--threads" => run.threads = value().parse().unwrap(),
             _ => sources.push(arg),
         }
     }
-    assert!(!sources.is_empty(), "usage: libbench [options] fair:<dir> | chains:<dir> ...");
-    ndelta::set_decode_threads(1);
+    assert!(!sources.is_empty(), "usage: libbench [options] fair:<dir> | chains:<dir> | list:<file> ...");
+    ndelta::set_decode_threads(run.threads);
     let pairs: Vec<(PathBuf, PathBuf)> = sources
         .iter()
         .flat_map(|s| pairs_of(s))
@@ -222,8 +230,9 @@ fn main() {
         std::fs::write(csv, out).unwrap();
     }
     println!(
-        "{} pairs; one thread; per pair: median of the best time over calls; MB/s = new bytes / that time (median over pairs)",
-        rows.len() / run.levels.len()
+        "{} pairs; threads {}; per pair: median of the best time over calls; MB/s = new bytes / that time (median over pairs)",
+        rows.len() / run.levels.len(),
+        run.threads
     );
     println!("level class     pairs  new(med)  ratio   enc us   enc MB/s   dec us   dec MB/s");
     for &level in &run.levels {
