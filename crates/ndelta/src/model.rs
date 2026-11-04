@@ -5,7 +5,7 @@ use crate::prelude::*;
 use crate::rc::{Decoder, Encoder, PRICE_FRAC, Prob, price};
 
 /// Binary tree over `BITS`-bit symbols.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct BitTree<const SIZE: usize> {
     probs: [Prob; SIZE],
 }
@@ -73,7 +73,7 @@ const MODELED_BITS: u32 = 4;
 
 /// Codes an unsigned integer as a modeled bit length followed by its mantissa,
 /// whose top `MODELED_BITS` bits are modeled per bit length and the rest sent raw.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct NumCoder {
     slot: BitTree<SLOTS>,
     mantissa: [BitTree<{ 1 << MODELED_BITS }>; SLOTS],
@@ -595,6 +595,24 @@ impl Weights<'_> {
     }
 }
 
+/// Counts `bytes`, which start at offset `at` of their chunk, by their place in four.
+fn count_lanes(counts: &mut [[u32; 256]; 4], bytes: &[u8], at: usize) {
+    let lead = ((4 - at % 4) % 4).min(bytes.len());
+    for (k, &b) in bytes[..lead].iter().enumerate() {
+        counts[(at + k) % 4][usize::from(b)] += 1;
+    }
+    let (quads, rest) = bytes[lead..].as_chunks::<4>();
+    for q in quads {
+        counts[0][usize::from(q[0])] += 1;
+        counts[1][usize::from(q[1])] += 1;
+        counts[2][usize::from(q[2])] += 1;
+        counts[3][usize::from(q[3])] += 1;
+    }
+    for (l, &b) in rest.iter().enumerate() {
+        counts[l][usize::from(b)] += 1;
+    }
+}
+
 impl LitCoder {
     pub(crate) fn new() -> Self {
         Self {
@@ -647,26 +665,10 @@ impl LitCoder {
     /// With `lanes` (chunks start at multiples of four), byte frequencies are also kept per
     /// place in four.
     pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
-        let mut lane_counts = [[0u32; 256]; 4];
-        for chunk in chunks.clone() {
-            let (quads, rest) = chunk.as_chunks::<4>();
-            for q in quads {
-                lane_counts[0][usize::from(q[0])] += 1;
-                lane_counts[1][usize::from(q[1])] += 1;
-                lane_counts[2][usize::from(q[2])] += 1;
-                lane_counts[3][usize::from(q[3])] += 1;
-            }
-            for (l, &b) in rest.iter().enumerate() {
-                lane_counts[if lanes { l } else { 0 }][usize::from(b)] += 1;
-            }
-        }
-        let o0: [u64; 256] = core::array::from_fn(|b| {
-            u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
-        });
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
         let mut budget = if wide { O1_WIDE_SAMPLE } else { O1_SAMPLE };
         self.own_shift = if wide { WIDE_OWN_SHIFT } else { 0 };
-        for c in chunks {
+        for c in chunks.clone() {
             if budget == 0 {
                 break;
             }
@@ -674,11 +676,32 @@ impl LitCoder {
             budget = budget.saturating_sub(take.saturating_sub(1));
             pair_chunks.push(&c[..take]);
         }
-        let mut start = [0u16; 257];
+        // Bytes are counted in one pass: those of the pairs first, whose counts less each
+        // piece's last byte are the pairs' first bytes, then the rest.
+        let mut lane_counts = [[0u32; 256]; 4];
         for chunk in &pair_chunks {
-            for &prev in &chunk[..chunk.len().saturating_sub(1)] {
-                start[usize::from(prev) + 1] += 1;
+            count_lanes(&mut lane_counts, chunk, 0);
+        }
+        let mut firsts: [u32; 256] = core::array::from_fn(|b| {
+            lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b]
+        });
+        for chunk in &pair_chunks {
+            if let Some(&last) = chunk.last() {
+                firsts[usize::from(last)] -= 1;
             }
+        }
+        for (k, chunk) in chunks.enumerate() {
+            let taken = pair_chunks.get(k).map_or(0, |c| c.len());
+            count_lanes(&mut lane_counts, &chunk[taken..], taken);
+        }
+        let o0: [u64; 256] = core::array::from_fn(|b| {
+            u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
+        });
+        let mut start = [0u16; 257];
+        #[allow(clippy::cast_possible_truncation)]
+        for (s, &n) in start[1..].iter_mut().zip(&firsts) {
+            // No more than `O1_WIDE_SAMPLE` pairs.
+            *s = n as u16;
         }
         for i in 1..257 {
             start[i] += start[i - 1];
@@ -686,9 +709,9 @@ impl LitCoder {
         let mut fill = start;
         let mut next = vec![0u8; usize::from(start[256])];
         for chunk in &pair_chunks {
-            for pair in chunk.windows(2) {
-                let slot = &mut fill[usize::from(pair[0])];
-                next[usize::from(*slot)] = pair[1];
+            for (&prev, &b) in chunk.iter().zip(chunk.get(1..).unwrap_or_default()) {
+                let slot = &mut fill[usize::from(prev)];
+                next[usize::from(*slot)] = b;
                 *slot += 1;
             }
         }

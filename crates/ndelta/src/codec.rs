@@ -451,8 +451,10 @@ impl State {
     }
 }
 
-/// Every adaptive probability outside the literal model.
-#[derive(Clone, Debug)]
+/// Every adaptive probability outside the literal model. `Copy`: each delta's model starts
+/// from a copy of the trained ones, one block copy (cloned field by field it took up to a fifth
+/// of decoding a small delta).
+#[derive(Clone, Copy, Debug)]
 struct OpProbs {
     /// The copy flag after a letter; `is_copy_by` after the other byte classes.
     is_copy: [Prob; STATES],
@@ -727,7 +729,7 @@ impl Model {
     /// separately, by [`Model::seed_literals`].
     pub(crate) fn new() -> Self {
         Self {
-            p: OpProbs::trained().clone(),
+            p: *OpProbs::trained(),
             lit: LitCoder::new(),
             len_cache: core::array::from_fn(|_| core::array::from_fn(|_| Cell::new((0, u32::MAX)))),
             len_rows: [[0; LEN_CACHE]; 5],
