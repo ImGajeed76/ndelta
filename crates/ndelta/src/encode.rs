@@ -886,6 +886,9 @@ pub(crate) struct Config {
     /// where `size (1 + (s - 1) / slowdown_price)` beats the faster one's size, `s` its modelled
     /// slowdown ([`Work::cost`]); 0: not weighed.
     slowdown_price: usize,
+    /// Whether the parse prices with the adaptive model although the fast layout is tried
+    /// (large changes, see [`Config::for_changed`]).
+    adaptive_prices: bool,
     /// Percent by which the fast layout may be larger than the adaptive one and still win;
     /// [`FAST_ALWAYS`]: kept without coding the adaptive one.
     fast_slack: usize,
@@ -1053,8 +1056,12 @@ const TARGET_SPAN_SLACK: usize = 1 << 18;
 const TARGET_SPAN_DIV: usize = 16;
 const TARGET_SPAN_SMALL: usize = 1 << 16;
 
-/// From this many changed bytes on, the optimal parser prices and codes adaptively even at
-/// the levels that use the static tables for small edits.
+/// From this many changed bytes on, the optimal parser prices adaptively even at the levels
+/// that use the static tables for small edits. Until 2026-11 such deltas were also only coded
+/// adaptively (the rule predates the fast layout's second form); level 3 now keeps the fast
+/// layout there too where its slack allows: fair12-14 tuning pairs (3->4, 0->4), 168 of 2,330
+/// changed, those +1.6% median (within the slack; 22 smaller), decoded in 0.21x the
+/// instructions (median); all pairs +0.51% in total, decode instructions -19%, encode +2.9%.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 
 /// Positions [`Shared::unmatched_reaches`] samples, and the bytes it looks up at each.
@@ -1266,19 +1273,20 @@ const LAZY_MARGIN: i64 = 12;
 
 impl Config {
     /// The settings for `changed` bytes of new data between the common prefix and suffix:
-    /// the static tables price small edits well and quickly, large ones badly.
+    /// the static tables price small edits well and quickly, large ones badly, so those are
+    /// priced with the adaptive model (the fast layout is still tried).
     pub(crate) fn for_changed(self, changed: usize) -> Self {
-        if self.fast
-            && !self.greedy
-            && changed >= crate::tune::get("ADAPTMIN", ADAPTIVE_MIN_CHANGED)
-        {
-            Self {
-                fast: false,
-                ..self
-            }
-        } else {
-            self
+        Self {
+            adaptive_prices: self.fast
+                && !self.greedy
+                && changed >= crate::tune::get("ADAPTMIN", ADAPTIVE_MIN_CHANGED),
+            ..self
         }
+    }
+
+    /// Whether the parse prices with the fast layout's static tables.
+    const fn fast_prices(self) -> bool {
+        self.fast && !self.adaptive_prices
     }
 
     /// The settings with text literals coded in seeded order-2 contexts wherever smaller
@@ -1353,6 +1361,7 @@ impl Config {
                 greedy: true,
                 fast: true,
                 slowdown_price: 0,
+                adaptive_prices: false,
                 fast_slack: 25,
                 lazy: true,
                 separate_slack: 3,
@@ -1441,6 +1450,7 @@ impl Config {
                 random_skip_max: SKIP_MAX,
                 greedy: false,
                 fast: false,
+                adaptive_prices: false,
                 fast_slack: 0,
                 slowdown_price: 0,
                 lazy: false,
@@ -1998,7 +2008,7 @@ impl Parser<'_> {
             }
         }
         // Only the adaptive layout names older target distances cheaply.
-        let older = if self.cfg.fast || !self.cfg.older_targets {
+        let older = if self.cfg.fast_prices() || !self.cfg.older_targets {
             0
         } else {
             OLDER_TARGETS
@@ -2543,7 +2553,7 @@ impl Parser<'_> {
         if self.costs[j] >= self.costs[j + 1] {
             return;
         }
-        let price = if self.cfg.fast {
+        let price = if self.cfg.fast_prices() {
             crate::fast::prices().literal(crate::codec::lit_context(self.new, i), self.new[i])
         } else {
             let st = &self.states[j];
@@ -2569,7 +2579,7 @@ impl Parser<'_> {
     #[allow(clippy::cast_possible_truncation)]
     fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
         let mut furthest = 0;
-        let fast = self.cfg.fast.then(crate::fast::prices);
+        let fast = self.cfg.fast_prices().then(crate::fast::prices);
         let all = self.cfg.all_lengths;
         for &c in cands {
             let from = j - c.back;
@@ -4394,14 +4404,10 @@ impl<'a> Shared<'a> {
             if cfg.greedy {
                 return approximate((fast, Layout::Fast), Some(fast_work), None, true);
             }
-            let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
-                (
-                    encode_separated(base, new, ops, literals, cursor),
-                    Layout::Separated,
-                )
-            } else {
-                inline_or_separated(base, new, ops, literals, cursor, (inline(), inline_layout))
-            };
+            // Against the adaptive codings the other levels compare: the parser's inline one is
+            // there already (a separated one alone came out 9% larger on a 3.5 MB script).
+            let adaptive =
+                inline_or_separated(base, new, ops, literals, cursor, (inline(), inline_layout));
             // Approximate copies must also pay for decoding more slowly than the fast layout.
             let faster = Some((fast.len(), fast_work.cost(fast.len())));
             let adaptive = approximate(adaptive, None, faster, cfg.greedy);
