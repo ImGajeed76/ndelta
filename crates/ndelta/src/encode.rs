@@ -4112,9 +4112,10 @@ impl<'a> Shared<'a> {
             // Clustered literal contexts from level 2: at level 1 their encoding time (+7%)
             // costs 1:1 updates more than their size (-0.9%) saves.
             let fast = crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy);
-            // The fastest level codes a stream joined from windows in the fast layout: the
-            // adaptive one was never the quarter smaller it would have to be.
-            if cfg.greedy && (literals < SEPARATE_ONLY_LITERALS || !try_approximate) {
+            // The fastest level codes text in the fast layout only: the adaptive one was never
+            // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
+            // container pairs: the same deltas without trying it, 3-6% less encode time).
+            if cfg.greedy {
                 return approximate((fast, Layout::Fast), true);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
