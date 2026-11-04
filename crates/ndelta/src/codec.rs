@@ -1292,7 +1292,8 @@ impl Model {
     }
 }
 
-const LEN_CACHE: usize = 64;
+/// Length values whose prices are cached (see `encode::LEN_ROW`).
+const LEN_CACHE: usize = 128;
 const EPOCH_COPIES: u32 = 1;
 
 const SAMPLE_CHUNK: usize = 1024;

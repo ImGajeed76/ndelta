@@ -1655,8 +1655,10 @@ const WINDOW: usize = 1 << 12;
 /// Literals [`Parser::diagonal_detour`] may spend to get back on the diagonal.
 const DETOUR_LITERALS: usize = 4;
 const INF: u32 = u32::MAX;
-/// Length values whose prices the parser keeps as rows.
-const LEN_ROW: usize = 64;
+/// Length values whose prices the parser keeps as rows: as many as the levels from 3 on
+/// offer at every length (`Config::all_lengths`; at 64 the longer ones, priced one at a time,
+/// took 7% of level 3's encode on text with much new in it).
+const LEN_ROW: usize = 128;
 /// Positions ahead of the optimal parser whose index buckets it prefetches.
 const PREFETCH_AHEAD: usize = 8;
 
