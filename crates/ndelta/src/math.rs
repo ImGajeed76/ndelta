@@ -2,7 +2,8 @@
 //! `log2` differs between C libraries in the last bits, and decisions compare these values).
 
 /// The base-2 logarithm of `x`: within a few units in the last place, exact for powers of two.
-pub(crate) fn log2(x: f64) -> f64 {
+/// A `const fn`, so that tables of it can be made at compile time, with the same roundings.
+pub(crate) const fn log2(x: f64) -> f64 {
     const SQRT_2: f64 = core::f64::consts::SQRT_2;
     // 1/(2k+1): ln(m) = 2 atanh(s) = 2 (s + s³/3 + s⁵/5 + …).
     const ODD: [f64; 12] = [
@@ -44,18 +45,20 @@ pub(crate) fn log2(x: f64) -> f64 {
     let s = (m - 1.0) / (m + 1.0);
     let s2 = s * s;
     let mut sum = ODD[11];
-    for &c in ODD[..11].iter().rev() {
+    let mut k = 11;
+    while k > 0 {
+        k -= 1;
         // Two roundings, no fused multiply-add: the same on every target.
-        sum = sum * s2 + c;
+        sum = sum * s2 + ODD[k];
     }
-    f64::from(exponent) + 2.0 * s * sum * core::f64::consts::LOG2_E
+    exponent as f64 + 2.0 * s * sum * core::f64::consts::LOG2_E
 }
 
 /// `x` rounded to the nearest integer, halves away from zero, for `0 <= x < 2^64`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-pub(crate) fn round_u64(x: f64) -> u64 {
+pub(crate) const fn round_u64(x: f64) -> u64 {
     let whole = x as u64;
-    whole + u64::from(x - whole as f64 >= 0.5)
+    whole + (x - whole as f64 >= 0.5) as u64
 }
 
 #[cfg(test)]
@@ -87,6 +90,22 @@ mod tests {
         assert_eq!(log2(0.0), f64::NEG_INFINITY);
         assert!(log2(-1.0).is_nan());
         assert!(log2(f64::NAN).is_nan());
+    }
+
+    /// The tables made at compile time hold what the same function gives at run time.
+    #[test]
+    fn tables_as_at_run_time() {
+        let log2 = crate::fast::log2_of();
+        for (f, &l) in log2.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let x = core::hint::black_box(f as f64);
+            assert_eq!(l.to_bits(), log2_at_run_time(x).to_bits(), "{f}");
+        }
+    }
+
+    #[inline(never)]
+    fn log2_at_run_time(x: f64) -> f64 {
+        log2(core::hint::black_box(x))
     }
 
     #[test]

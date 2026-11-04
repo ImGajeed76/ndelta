@@ -392,10 +392,20 @@ fn description_bits(freq: &[u16]) -> u64 {
     (items + groups(count)) * 8
 }
 
-/// `log2` of every frequency up to the scale.
+/// `log2` of every frequency up to the scale (made at compile time: at run time it took 2%
+/// of a small text encode, once per process).
 pub(crate) fn log2_of() -> &'static [f64] {
-    static LOG2: OnceLock<Vec<f64>> = OnceLock::new();
-    LOG2.get_or_init(|| (0..=SCALE).map(|f| crate::math::log2(f64::from(f))).collect())
+    #[allow(clippy::cast_precision_loss)]
+    static LOG2: [f64; SCALE as usize + 1] = {
+        let mut table = [0.0; SCALE as usize + 1];
+        let mut f = 0;
+        while f <= SCALE as usize {
+            table[f] = crate::math::log2(f as f64);
+            f += 1;
+        }
+        table
+    };
+    &LOG2
 }
 
 /// Contexts per group.
@@ -1109,24 +1119,22 @@ fn symbol_prices(trained: &[(u16, u16)], alphabet: usize, escape_bits: u32) -> V
     prices
 }
 
-/// The price of a symbol of each frequency up to the scale, in `1 / 2^PRICE_FRAC` bits.
+/// The price of a symbol of each frequency up to the scale, in `1 / 2^PRICE_FRAC` bits (made
+/// at compile time).
 fn price_of() -> &'static [u32] {
-    static PRICE: OnceLock<Vec<u32>> = OnceLock::new();
-    PRICE.get_or_init(|| {
-        let scale = f64::from(1u32 << crate::rc::PRICE_FRAC);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    static PRICE: [u32; SCALE as usize + 1] = {
+        let scale = (1u32 << crate::rc::PRICE_FRAC) as f64;
         // A zero frequency has no price (log2 of 0 is -inf); no symbol is priced with it.
-        log2_of()
-            .iter()
-            .map(|&l| {
-                if l.is_infinite() {
-                    return u32::MAX;
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let scaled = crate::math::round_u64((f64::from(SCALE_BITS) - l) * scale) as u32;
-                scaled
-            })
-            .collect()
-    })
+        let mut table = [u32::MAX; SCALE as usize + 1];
+        let mut f = 1;
+        while f <= SCALE as usize {
+            table[f] = crate::math::round_u64((SCALE_BITS as f64 - crate::math::log2(f as f64)) * scale) as u32;
+            f += 1;
+        }
+        table
+    };
+    &PRICE
 }
 
 fn all_prices() -> &'static [Prices] {
