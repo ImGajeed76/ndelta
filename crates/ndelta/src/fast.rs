@@ -151,6 +151,8 @@ struct Static {
     // the process.
     full: OnceLock<Box<Table>>,
     decoding: OnceLock<Box<[u32; crate::fse::SIZE]>>,
+    /// Symbols this process decoded without the decoding states.
+    lazily: core::sync::atomic::AtomicU32,
 }
 
 impl Static {
@@ -161,6 +163,7 @@ impl Static {
             index: OnceLock::new(),
             full: OnceLock::new(),
             decoding: OnceLock::new(),
+            lazily: core::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -170,6 +173,15 @@ impl Static {
 
     fn escape(&self) -> (u16, u16) {
         escape_of(self.trained, self.alphabet)
+    }
+
+    /// Whether the process has decoded [`BUILD_AFTER`] symbols without the decoding states,
+    /// counting this one: as many as one delta decodes before building them. A process that
+    /// decodes many small deltas (a version store reading history) builds the tables they use
+    /// once instead of paying for them symbol by symbol in every delta (level 3, deltas of
+    /// changed text under 4 KB: most of the decoding instructions).
+    fn decoded_enough(&self) -> bool {
+        self.lazily.fetch_add(1, core::sync::atomic::Ordering::Relaxed) >= BUILD_AFTER
     }
 
     /// The decoding entry of `state`, without building the table.
@@ -1207,7 +1219,7 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
 }
 
 /// Symbols a static context decodes from its trained frequencies before its table is built,
-/// at most. Building costs about 1 µs (as much as 25 symbols without it) and its 4 KB, new
+/// at most, in one delta and in all of a process's deltas together. Building costs about 1 µs (as much as 25 symbols without it) and its 4 KB, new
 /// to the process, a page fault (1–2 µs here); a small delta used 40–50 static tables, many
 /// for a few symbols. Source and document tuning pairs (fair3, 260): 64–256 alike, 32 and
 /// 512 slower.
@@ -1291,11 +1303,12 @@ impl<'t> Slot<'t> {
     fn entry(&mut self, state: usize) -> u32 {
         if self.left > 0 {
             self.left -= 1;
-            return match self.lazy {
-                Lazy::Static(table) => table.entry(state),
-                Lazy::Fitted(table) => table.entry(state),
-                Lazy::None => NO_ENTRY,
-            };
+            match self.lazy {
+                Lazy::Static(table) if !table.decoded_enough() => return table.entry(state),
+                Lazy::Static(_) => self.left = 0,
+                Lazy::Fitted(table) => return table.entry(state),
+                Lazy::None => return NO_ENTRY,
+            }
         }
         let states = match self.lazy {
             Lazy::Static(table) => table.decoding(),

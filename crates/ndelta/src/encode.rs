@@ -1006,7 +1006,7 @@ const TARGET_SPAN_SMALL: usize = 1 << 16;
 /// the levels that use the static tables for small edits.
 const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 
-/// Positions [`Shared::unmatched_share`] samples, and the bytes it looks up at each.
+/// Positions [`Shared::unmatched_reaches`] samples, and the bytes it looks up at each.
 const UNMATCHED_SAMPLES: usize = 1024;
 const UNMATCHED_LEN: usize = 8;
 
@@ -1058,6 +1058,32 @@ const SELF_STREAM_MAX: usize = 8 << 20;
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
 const ONE_STREAM_SELF: usize = 10;
+
+/// Whether `found` fails for at least `percent` percent of `UNMATCHED_SAMPLES` positions
+/// spread below `last` (none: only for 0), where it holds for those `kept` holds for without
+/// being asked. Decided as soon as the positions left cannot change the answer: where most are
+/// missed, after the first `percent` percent of them (a lookup that misses tries every way of
+/// every position it may be found from), and the kept ones count from the start.
+fn misses_reach(
+    last: usize,
+    percent: usize,
+    kept: impl Fn(usize) -> bool,
+    mut found: impl FnMut(usize) -> bool,
+) -> bool {
+    let samples = (0..last).step_by((last / UNMATCHED_SAMPLES).max(1));
+    // `missed * 100 / tried >= percent`, in whole numbers.
+    let need = percent * samples.len();
+    let asked = samples.filter(|&i| !kept(i));
+    let (mut left, mut missed) = (asked.clone().count(), 0);
+    for i in asked {
+        if missed * 100 >= need || (missed + left) * 100 < need {
+            break;
+        }
+        left -= 1;
+        missed += usize::from(!found(i));
+    }
+    missed * 100 >= need && (last > 0 || percent == 0)
+}
 
 /// Percentage of `UNMATCHED_SAMPLES` positions of `new` whose next 16 bytes occur earlier in
 /// `new`, before the window of `segment` bytes they are in: what windows parsed apart cannot
@@ -1117,7 +1143,7 @@ fn self_share(new: &[u8], segment: usize) -> usize {
 }
 
 /// Percentage of sampled places of new text that the base must miss for level 2 to
-/// build the suffix array (see `Config::text_suffix_array`, `Shared::missing_share`). Over
+/// build the suffix array (see `Config::text_suffix_array`, `Shared::missing_reaches`). Over
 /// 4,400 level-2 text pairs of the matrix, the array saved by missing share: 0–19% 0.05–0.15%,
 /// 20–29% 0.35%, 30–39% 1.2%, 40–49% 5.4% (godot uk.po 0→4, 49%: 1,627,204 → 1,474,366).
 const TEXT_SA_UNMATCHED: usize = 30;
@@ -3224,6 +3250,35 @@ pub(crate) enum Layout {
     Fast,
 }
 
+/// The suffix array of one base and new data, built by the first parse that asks for it and
+/// lent to the others: the levels above the default also code the levels below them, each
+/// with match structures of its own, and the array depends only on the data (level 5 on 2 KB
+/// of text built it twice, 53% of the encode).
+pub(crate) type SaCell = crate::sync::Once<Option<crate::sa::SaIndex>>;
+
+/// A parse's suffix array: its own, or one lent from a [`SaCell`].
+enum Sa<'a> {
+    Own(crate::sa::SaIndex),
+    Lent(&'a crate::sa::SaIndex),
+}
+
+impl Sa<'_> {
+    fn get(&self) -> &crate::sa::SaIndex {
+        match self {
+            Sa::Own(sa) => sa,
+            Sa::Lent(sa) => sa,
+        }
+    }
+}
+
+/// The suffix array of `base` and `new`, from `cell` if given.
+fn suffix_array<'a>(base: &[u8], new: &[u8], cell: Option<&'a SaCell>) -> Option<Sa<'a>> {
+    match cell {
+        Some(cell) => cell.get_or_init(|| crate::sa::SaIndex::build(base, new)).as_ref().map(Sa::Lent),
+        None => crate::sa::SaIndex::build(base, new).map(Sa::Own),
+    }
+}
+
 /// Match structures over the base (and new data) shared by every segment of one encode.
 pub(crate) struct Shared<'a> {
     base: &'a [u8],
@@ -3232,7 +3287,7 @@ pub(crate) struct Shared<'a> {
     changed: usize,
     base_index: BaseIndex,
     long_index: Option<LongIndex>,
-    sa: Option<crate::sa::SaIndex>,
+    sa: Option<Sa<'a>>,
     cfg: Config,
     /// Whether the new data as a whole looks binary, at a level that scans binary data.
     binary: bool,
@@ -3306,7 +3361,20 @@ impl<'a> Shared<'a> {
         cfg: Config,
         threads: usize,
     ) -> Self {
-        Self::build_in(base, new, edges, None, new_len, cfg, threads)
+        Self::build_in(base, new, edges, None, new_len, cfg, threads, None)
+    }
+
+    /// [`Shared::build`] with the suffix array, if one is needed, from `sa` (of `base` and
+    /// `new`).
+    pub(crate) fn build_sharing(
+        base: &'a [u8],
+        new: &[u8],
+        edges: (usize, usize),
+        cfg: Config,
+        threads: usize,
+        sa: &'a SaCell,
+    ) -> Self {
+        Self::build_in(base, Some(new), Some(edges), None, new.len(), cfg, threads, Some(sa))
     }
 
     /// A stream's index of only the base between `lo` and `hi` (indexed as densely as a base
@@ -3316,7 +3384,7 @@ impl<'a> Shared<'a> {
     #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn build_window(base: &'a [u8], (lo, hi): (usize, usize), new_len: usize, cfg: Config, threads: usize) -> Self {
         let cfg = Config { far: false, touch: false, text_touch: false, ..cfg };
-        Self::build_in(base, None, None, Some((lo, hi.min(base.len()).max(lo))), new_len, cfg, threads)
+        Self::build_in(base, None, None, Some((lo, hi.min(base.len()).max(lo))), new_len, cfg, threads, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3328,6 +3396,7 @@ impl<'a> Shared<'a> {
         new_len: usize,
         cfg: Config,
         threads: usize,
+        sa_cell: Option<&'a SaCell>,
     ) -> Self {
         // Without the edits' location (streaming), all of the base may have changed.
         let (lo, hi) = window.unwrap_or_else(|| edges.map_or((0, base.len()), |(prefix, suffix)| {
@@ -3413,7 +3482,7 @@ impl<'a> Shared<'a> {
         let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
             .filter(|_| cfg.suffix_array)
-            .and_then(|new| crate::sa::SaIndex::build(base, new));
+            .and_then(|new| suffix_array(base, new, sa_cell));
         let shared = Self {
             base,
             new_len,
@@ -3435,7 +3504,7 @@ impl<'a> Shared<'a> {
             slide: window.map(|window| Slide::new(window, dense)),
         };
         match new {
-            Some(new) if text_sa => shared.with_text_sa(new),
+            Some(new) if text_sa => shared.with_text_sa(new, sa_cell),
             _ => shared,
         }
     }
@@ -3482,12 +3551,12 @@ impl<'a> Shared<'a> {
     /// With level 2's suffix array of text, only where much of the new text is new (the base
     /// misses many of its places): building the array over a large base cost seconds for small
     /// edits. Not for tables of numbers (`TEXT_SA_STRUCTURED`).
-    fn with_text_sa(mut self, new: &[u8]) -> Self {
+    fn with_text_sa(mut self, new: &[u8], cell: Option<&'a SaCell>) -> Self {
         if self.sa.is_none()
-            && self.missing_share(new) >= TEXT_SA_UNMATCHED
+            && self.missing_reaches(new, TEXT_SA_UNMATCHED)
             && structured_share(new) < TEXT_SA_STRUCTURED
         {
-            self.sa = crate::sa::SaIndex::build(self.base, new);
+            self.sa = suffix_array(self.base, new, cell);
         }
         self
     }
@@ -3504,7 +3573,7 @@ impl<'a> Shared<'a> {
             && self.inline_models(cfg, new).mixed
             && ((cfg.text_order2 && textual)
                 || (!textual
-                    && self.unmatched_share(new) >= crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED)))
+                    && self.unmatched_reaches(new, crate::tune::get("MIXPARSE", HEAVY_CHANGE_UNMATCHED))))
     }
 
     /// The models the parse of `new` prices and codes with.
@@ -3532,7 +3601,7 @@ impl<'a> Shared<'a> {
             mixed,
             order2: mixed && textual,
             binary: binary
-                && self.unmatched_share(new) >= crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED),
+                && self.unmatched_reaches(new, crate::tune::get("BINCTX", HEAVY_CHANGE_UNMATCHED)),
             exact_targets: !textual,
             predicted: cfg.predicted_flags,
             cm: mixed
@@ -3545,58 +3614,41 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// Percentage of `UNMATCHED_SAMPLES` positions spread over `new` whose next
-    /// `UNMATCHED_LEN` bytes the base index finds nowhere in the base. Looked up at each
-    /// sample's own position only, so where the index holds every 2nd or 8th base position it
-    /// reads more than is really missing (see [`Self::missing_share`]), but it reads what the
+    /// Whether at least `percent` percent of `UNMATCHED_SAMPLES` positions spread over `new`
+    /// have next `UNMATCHED_LEN` bytes the base index finds nowhere in the base. Looked up at
+    /// each sample's own position only, so where the index holds every 2nd or 8th base position
+    /// it reads more than is really missing (see [`Self::missing_reaches`]), but it reads what the
     /// parse, searching the same index, will find: the binary gates do better on it (switched to
     /// a reading that looks around, 150 executable pairs at level 3: thresholds 40/30/20 +0.07/
     /// +0.13/+0.36% geo).
-    fn unmatched_share(&self, new: &[u8]) -> usize {
+    fn unmatched_reaches(&self, new: &[u8], percent: usize) -> bool {
         let last = new.len().saturating_sub(UNMATCHED_LEN);
-        if last == 0 {
-            return 0;
-        }
-        let step = (last / UNMATCHED_SAMPLES).max(1);
-        let (mut tried, mut missed) = (0, 0);
-        for i in (0..last).step_by(step) {
-            let found = self
-                .base_index
+        misses_reach(last, percent, |_| false, |i| {
+            self.base_index
                 .bucket(new, i)
-                .any(|p| match_len(&self.base[p..], &new[i..i + UNMATCHED_LEN]) == UNMATCHED_LEN);
-            tried += 1;
-            missed += usize::from(!found);
-        }
-        missed * 100 / tried
+                .any(|p| match_len(&self.base[p..], &new[i..i + UNMATCHED_LEN]) == UNMATCHED_LEN)
+        })
     }
 
-    /// Percentage of `UNMATCHED_SAMPLES` positions spread over `new` whose next
-    /// `UNMATCHED_LEN` bytes are nowhere in the base: as `unmatched_share`, but samples in the
-    /// common prefix and suffix count as found, and the others are also looked up from the
-    /// next `index_step - 1` positions, so that an index of every `index_step`th base position
-    /// finds them. (`unmatched_share` looks up each sample's own position in whatever the
-    /// index holds: text's index of every 8th position at levels 2 and 3, or one of only the
-    /// base around the edits, reported 11 MB of YAML with a 61-byte edit as 62–87% unmatched,
-    /// and level 2 built the suffix array over all of it: 17 ms became 0.68 s.)
-    fn missing_share(&self, new: &[u8]) -> usize {
+    /// Whether at least `percent` percent of `UNMATCHED_SAMPLES` positions spread over `new`
+    /// have next `UNMATCHED_LEN` bytes nowhere in the base: as `unmatched_reaches`, but
+    /// samples in the common prefix and suffix count as found, and the others are also looked
+    /// up from the next `index_step - 1` positions, so that an index of every `index_step`th
+    /// base position finds them. (`unmatched_reaches` looks up each sample's own position in
+    /// whatever the index holds: text's index of every 8th position at levels 2 and 3, or one
+    /// of only the base around the edits, reported 11 MB of YAML with a 61-byte edit as 62–87%
+    /// unmatched, and level 2 built the suffix array over all of it: 17 ms became 0.68 s.)
+    fn missing_reaches(&self, new: &[u8], percent: usize) -> bool {
         let last = new.len().saturating_sub(UNMATCHED_LEN + self.index_step);
-        if last == 0 {
-            return 0;
-        }
-        let step = (last / UNMATCHED_SAMPLES).max(1);
-        let (mut tried, mut missed) = (0, 0);
-        for i in (0..last).step_by(step) {
+        let kept = |i| i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
+        misses_reach(last, percent, kept, |i| {
             let want = &new[i..i + UNMATCHED_LEN];
-            let kept = i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
-            let found = kept || (0..self.index_step).any(|j| {
+            (0..self.index_step).any(|j| {
                 self.base_index.bucket(new, i + j).any(|p| {
                     p >= j && match_len(&self.base[p - j..], want) == UNMATCHED_LEN
                 })
-            });
-            tried += 1;
-            missed += usize::from(!found);
-        }
-        missed * 100 / tried
+            })
+        })
     }
 
     /// Whether windows see the data before them (see `Config::text_window_prefix`).
@@ -3646,7 +3698,7 @@ impl<'a> Shared<'a> {
                     && !crate::filter::executable(new)
                     && self_share(new, segment) >= ONE_STREAM_SELF
                 || self.cfg.text_one_stream
-                    && (self.unmatched_share(new) >= ONE_STREAM_UNMATCHED
+                    && (self.unmatched_reaches(new, ONE_STREAM_UNMATCHED)
                         || !crate::filter::executable(new)
                             && self_share(new, segment) >= ONE_STREAM_SELF))
     }
@@ -3736,7 +3788,7 @@ impl<'a> Shared<'a> {
             cands: Vec::new(),
             runs: Runs::default(),
             path: Vec::new(),
-            sa: self.sa.as_ref(),
+            sa: self.sa.as_ref().map(Sa::get),
             sa_buf: core::cell::RefCell::new(Vec::new()),
             cfg,
             misses: 0,
@@ -3845,7 +3897,7 @@ impl<'a> Shared<'a> {
             && !cfg.scan
             && (!cfg.mixes_literals() || new.len() > RANDOM_PARSED_MAX)
             && !self.looks_textual(new)
-            && self.unmatched_share(new) >= UNMATCHED_GREEDY
+            && self.unmatched_reaches(new, UNMATCHED_GREEDY)
             && looks_random(new)
         {
             cfg.scan = true;
@@ -3918,7 +3970,7 @@ impl<'a> Shared<'a> {
             && !cfg.scan
             && self.x86.is_empty()
             && !self.looks_textual(new)
-            && self.unmatched_share(new) >= HEAVY_CHANGE_UNMATCHED
+            && self.unmatched_reaches(new, HEAVY_CHANGE_UNMATCHED)
         {
             parser.approx_min = cfg.approximate_runs;
         }

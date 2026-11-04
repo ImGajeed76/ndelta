@@ -1336,7 +1336,8 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
     // coded at once (larger ones fill every thread on their own).
     let threads = if new.len() < PARALLEL_BODIES_BELOW { options.thread_count().min(chain.len()) } else { 1 };
-    let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k]));
+    let sa = encode::SaCell::new();
+    let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa));
     bodies
         .into_iter()
         .rev()
@@ -1347,8 +1348,8 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
 /// Inputs below this size code the bodies of [`encode_at_least_as_small`] in parallel.
 const PARALLEL_BODIES_BELOW: usize = 4 << 20;
 
-/// A delta without its version byte.
-fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+/// A delta without its version byte; a suffix array of `base` and `new` comes from `sa`.
+fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
@@ -1369,15 +1370,8 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         && changed * 8 <= base.len()
         && inserted <= LAZY_INDEX_MAX_INSERTED
     {
-        let index = encode::Shared::build(
-            base,
-            Some(new),
-            Some((prefix, suffix)),
-            new.len(),
-            cfg.near_only(),
-            threads,
-        )
-        .with_abandon();
+        let index =
+            encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon();
         let coded = code(
             base,
             new,
@@ -1393,14 +1387,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
             near = Some(coded);
         }
     }
-    let shared = encode::Shared::build(
-        base,
-        Some(new),
-        Some((prefix, suffix)),
-        new.len(),
-        cfg,
-        threads,
-    );
+    let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa);
     let coded = code(
         base,
         new,
