@@ -723,9 +723,10 @@ fn write(
                 }
             }
         }
+        let head: u32 = header.iter().map(|i| if let Item::Bits(_, c) = i { *c } else { 0 }).sum();
         eprintln!(
-            "fast: runs {:.0} KB/{} sources {:.0}/{} lengths {:.0}/{} literals {:.0}/{} raw {:.0}/{}",
-            bits[0] / 8e3, n[0], bits[1] / 8e3, n[1], bits[2] / 8e3, n[2], bits[3] / 8e3, n[3], bits[5] / 8e3, n[5]
+            "fast: runs {:.1} B/{} sources {:.1}/{} lengths {:.1}/{} literals {:.1}/{} raw {:.1}/{} tables {:.1}",
+            bits[0] / 8.0, n[0], bits[1] / 8.0, n[1], bits[2] / 8.0, n[2], bits[3] / 8.0, n[3], bits[5] / 8.0, n[5], f64::from(head) / 8.0
         );
     }
     let mut enc = crate::fse::Encoder::new();
