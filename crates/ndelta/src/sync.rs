@@ -200,25 +200,25 @@ pub(crate) fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usiz
 }
 
 /// Calls `job` for every index below `count` on up to `threads` threads, each taking the next
-/// index as it finishes one.
+/// index as it finishes one. This thread is one of them and takes index 0 first, with its warm
+/// caches and spare index tables.
 #[cfg(feature = "std")]
 #[inline(never)]
 fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
-    let next = core::sync::atomic::AtomicUsize::new(0);
+    let next = core::sync::atomic::AtomicUsize::new(1);
+    let work = || {
+        loop {
+            let i = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            job(i);
+        }
+    };
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(count))
-            .map(|_| {
-                scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        if i >= count {
-                            break;
-                        }
-                        job(i);
-                    }
-                })
-            })
-            .collect();
+        let workers: Vec<_> = (1..threads.min(count)).map(|_| scope.spawn(work)).collect();
+        job(0);
+        work();
         for w in workers {
             w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         }

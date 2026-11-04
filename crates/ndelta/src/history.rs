@@ -727,7 +727,8 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
     let joined = join(&versions, &backs, n);
     // Both at once, as the font and base64 layers do: each alone leaves threads idle on small
     // inputs.
-    let mut both = parallel(2, options.thread_count().min(2), |k| match k {
+    let level = options.tuned().level;
+    let mut both = parallel(2, options.job_threads(new.len(), &[level, level]), |k| match k {
         0 => encode_one(before, new, options),
         _ => encode_one(&joined, new, options),
     });

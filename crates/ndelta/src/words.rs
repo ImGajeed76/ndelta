@@ -682,7 +682,8 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Ve
         return layered();
     }
     let plain = Options { words: false, ..options };
-    let mut both = crate::parallel(2, options.thread_count().min(2), |k| match k {
+    let level = options.tuned().level;
+    let mut both = crate::parallel(2, options.job_threads(new.len(), &[level, level]), |k| match k {
         0 => layered(),
         _ => Some(crate::encode_one(base, new, plain)),
     });

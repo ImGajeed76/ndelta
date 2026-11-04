@@ -675,6 +675,22 @@ impl Options {
         }
     }
 
+    /// Threads to code deltas at `levels` (the largest job first) of `len` bytes of new data
+    /// at once: this one for the first, and one more for each other expected to take at least
+    /// `THREAD_WORTH` times as long as starting a thread; the others wait for a free one. Small
+    /// inputs code them one after another.
+    fn job_threads(self, len: usize, levels: &[u8]) -> usize {
+        let worth = levels
+            .iter()
+            .skip(1)
+            .filter(|&&level| {
+                let ns = BODY_NS_PER_KIB[usize::from(level.min(Self::MAX_LEVEL))].saturating_mul(len / 1024);
+                ns >= THREAD_WORTH * THREAD_START_NS
+            })
+            .count();
+        self.thread_count().min(1 + worth)
+    }
+
     /// The options with the research level override applied.
     fn tuned(self) -> Self {
         let level =
@@ -948,7 +964,8 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // Both deltas at once: a font is one or two segments, so either alone leaves most threads
     // idle (Cascadia Code VTT sources, 1.1-1.6 MB: level 3 took 0.15-0.66 s, hdiffz 0.04-0.16).
     // Where the font does not transform, the plain delta is the one the caller would code.
-    let mut both = parallel(2, options.thread_count().min(2), |k| match k {
+    let level = options.tuned().level;
+    let mut both = parallel(2, options.job_threads(new.len(), &[level, level]), |k| match k {
         0 => font::encode(base, new, inner),
         _ => Some(encode_one(base, new, inner)),
     });
@@ -977,7 +994,8 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let runs = base64::plan(base, new)?;
     let inner = options.base64(false);
     // Both deltas at once, as for fonts (notebooks took 3.25x the time with the layer).
-    let mut both = parallel(2, options.thread_count().min(2), |k| match k {
+    let level = options.tuned().level;
+    let mut both = parallel(2, options.job_threads(new.len(), &[level, level]), |k| match k {
         0 => base64::encode_planned(base, new, &runs, inner),
         _ => encode_one(base, new, inner),
     });
@@ -1342,7 +1360,12 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     }
     // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
     // coded at once (larger ones fill every thread on their own).
-    let threads = if new.len() < PARALLEL_BODIES_BELOW { options.thread_count().min(chain.len()) } else { 1 };
+    let threads = if new.len() < PARALLEL_BODIES_BELOW {
+        let levels: Vec<u8> = chain.iter().map(|o| o.level).collect();
+        options.job_threads(new.len(), &levels)
+    } else {
+        1
+    };
     let sa = encode::SaCell::new();
     let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa));
     bodies
@@ -1354,6 +1377,19 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
 
 /// Inputs below this size code the bodies of [`encode_at_least_as_small`] in parallel.
 const PARALLEL_BODIES_BELOW: usize = 4 << 20;
+
+/// Encoding time of each level's body in nanoseconds per KiB of new data: medians on one core
+/// over text pairs of 64 KiB to 1 MiB of the tuning histories (level 0 0.2-0.3 ns a byte, 1
+/// 0.3-0.5, 2 and 3 2.6, 4 8-10, 5 90-110, 6 140-160).
+const BODY_NS_PER_KIB: [usize; 7] = [250, 400, 2_600, 2_600, 9_000, 100_000, 150_000];
+/// Starting and joining a thread (scoped, on one core: 30 µs).
+const THREAD_START_NS: usize = 30_000;
+/// A job is given its own thread from this many times [`THREAD_START_NS`]: at most a tenth more
+/// processor time for nine tenths of the time it can save. Below that, threads cost more than
+/// they gave: level 5 on pairs under 4 KiB took 1.3 times the processor time with threads (and
+/// a fresh thread page-faults its tables anew, level 6 1.6 times); splices of a microsecond
+/// took 75 µs.
+const THREAD_WORTH: usize = 10;
 
 /// A delta without its version byte; a suffix array of `base` and `new` comes from `sa`.
 fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -> Vec<u8> {
