@@ -882,6 +882,10 @@ pub(crate) struct Config {
     greedy: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
+    /// How a slower-decoding coding pays where this level weighs decoding time: it is kept
+    /// where `size (1 + (s - 1) / slowdown_price)` beats the faster one's size, `s` its modelled
+    /// slowdown ([`Work::cost`]); 0: not weighed.
+    slowdown_price: usize,
     /// Percent by which the fast layout may be larger than the adaptive one and still win;
     /// [`FAST_ALWAYS`]: kept without coding the adaptive one.
     fast_slack: usize,
@@ -1345,6 +1349,7 @@ impl Config {
                 random_skip_max: RANDOM_SKIP_MAX,
                 greedy: true,
                 fast: true,
+                slowdown_price: 0,
                 fast_slack: 25,
                 lazy: true,
                 separate_slack: 3,
@@ -1398,6 +1403,7 @@ impl Config {
                 // decoded that much slower for -0.02..-0.07% in total; at the default level the
                 // decode time counts more (user, 2026-11-02).
                 fast_slack: 3,
+                slowdown_price: SLOWDOWN_PRICE,
                 older_targets: false,
                 approx_search: false,
                 small_binary_segments: true,
@@ -1433,6 +1439,7 @@ impl Config {
                 greedy: false,
                 fast: false,
                 fast_slack: 0,
+                slowdown_price: 0,
                 lazy: false,
                 separate_slack: 0,
                 far: true,
@@ -1515,6 +1522,7 @@ impl Config {
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
         c.fast = t("FAST", usize::from(c.fast)) == 1;
         c.fast_slack = t("FSLACK", c.fast_slack);
+        c.slowdown_price = t("SLOWPRICE", c.slowdown_price);
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
         c.index_shrink = u32::try_from(t("SHRINK", c.index_shrink as usize)).unwrap_or(0);
@@ -4292,20 +4300,24 @@ impl<'a> Shared<'a> {
         models: InlineModels,
     ) -> (Vec<u8>, Layout) {
         let base = self.base;
-        let approximate = |best: (Vec<u8>, Layout), quick: bool| {
-            if try_approximate {
-                approximate(
-                    base,
-                    new,
-                    ops,
-                    cursor,
-                    best,
-                    (quick, cfg.approx_search, self.known_textual(new)),
-                    models,
-                )
-            } else {
-                best
+        // `best`'s decoding work is that of `ops` in its layout unless given; decode time
+        // weighs only where this coding is the whole delta (a segment's own size and time are
+        // not the delta's).
+        let approximate = |best: (Vec<u8>, Layout), work: Option<Work>, faster, quick| {
+            if !try_approximate {
+                return best;
             }
+            let work = work.unwrap_or_else(|| Work::coded(ops, (base, new), &best, models));
+            let price = if new.len() == self.new_len { cfg.slowdown_price } else { 0 };
+            approximate(
+                base,
+                new,
+                ops,
+                cursor,
+                (best, work, Price { price, faster }),
+                (quick, cfg.approx_search, self.known_textual(new)),
+                models,
+            )
         };
         let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor, models));
         // An inline coding with other models is a separated layout of inline mode.
@@ -4339,12 +4351,14 @@ impl<'a> Shared<'a> {
             let mode = inline_flags(base, new, &absolute);
             // Without a size limit, never `None`.
             let plain = encode_approximate(base, new, ops, cursor, mode, usize::MAX, models)
+                .map(|a| a.coded)
                 .unwrap_or_default();
             let merged =
                 merge_diagonals(base, new, &absolute, true, 1, MERGE_RECENT, MERGE_SIMILAR)
                     .and_then(|chained| {
                         machine_copies(base, new, &chained, cursor, plain.len(), models)
-                    });
+                    })
+                    .map(|a| a.coded);
             return (merged.unwrap_or(plain), Layout::Separated);
         }
         if cfg.scan || cfg.approx_copies {
@@ -4362,19 +4376,20 @@ impl<'a> Shared<'a> {
             return scanned;
         }
         if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
-            return (crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy), Layout::Fast);
+            return (crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy).0, Layout::Fast);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
             // Clustered literal contexts from level 2: at level 1 their encoding time (+7%)
             // costs 1:1 updates more than their size (-0.9%) saves.
-            let fast = crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy);
+            let (fast, tables) = crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy);
+            let fast_work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
             // The fastest level codes text in the fast layout only: the adaptive one was never
             // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
             // container pairs: the same deltas without trying it, 3-6% less encode time).
             if cfg.greedy {
-                return approximate((fast, Layout::Fast), true);
+                return approximate((fast, Layout::Fast), Some(fast_work), None, true);
             }
             let adaptive = if literals >= SEPARATE_ONLY_LITERALS {
                 (
@@ -4384,7 +4399,9 @@ impl<'a> Shared<'a> {
             } else {
                 inline_or_separated(base, new, ops, literals, cursor, (inline(), inline_layout))
             };
-            let adaptive = approximate(adaptive, cfg.greedy);
+            // Approximate copies must also pay for decoding more slowly than the fast layout.
+            let faster = Some((fast.len(), fast_work.cost(fast.len())));
+            let adaptive = approximate(adaptive, None, faster, cfg.greedy);
             let tolerance = adaptive.0.len() / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
             return if fast.len() <= adaptive.0.len() + tolerance {
                 (fast, Layout::Fast)
@@ -4400,7 +4417,7 @@ impl<'a> Shared<'a> {
         }
         let inline = inline();
         if literals < SEPARATE_MIN_LITERALS {
-            return approximate((inline, inline_layout), false);
+            return approximate((inline, inline_layout), None, None, false);
         }
         let separated = encode_separated(base, new, ops, literals, cursor);
         let tolerance = inline.len() / 100 * cfg.separate_slack;
@@ -4409,7 +4426,7 @@ impl<'a> Shared<'a> {
         } else {
             (inline, inline_layout)
         };
-        approximate(best, false)
+        approximate(best, None, None, false)
     }
 }
 
@@ -4891,12 +4908,11 @@ fn approximate(
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    best: (Vec<u8>, Layout),
+    (mut best, mut best_work, price): ((Vec<u8>, Layout), Work, Price),
     (quick, search, textual): (bool, bool, Option<bool>),
     models: InlineModels,
 ) -> (Vec<u8>, Layout) {
-    let mut best = best;
-    if quick && ops.len() < QUICK_MIN_OPS {
+    if (quick && ops.len() < QUICK_MIN_OPS) || crate::tune::get("NOAPX", 0) == 1 {
         return best;
     }
     // Clusters pay off on archives of text, merged across their headers; the look-ahead and
@@ -4925,10 +4941,11 @@ fn approximate(
     if (absolute.len() - chained.len()) * needed < absolute.len() {
         return best;
     }
-    if let Some(separated) = difference_literals(base, new, &absolute, cursor, similar)
+    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar)
         && separated.len() < best.0.len()
     {
         best = (separated, Layout::Separated);
+        best_work = work;
     }
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
     // where decode speed matters most, twice as clearly.
@@ -4949,6 +4966,7 @@ fn approximate(
     if machine && !search {
         return clearly_smaller(
             best,
+            (best_work, price),
             machine_copies(base, new, &chained, cursor, close, models),
             margin,
         );
@@ -4974,7 +4992,7 @@ fn approximate(
         )
     {
         let machine = canonical_ops(&extend_forward(base, new, &machine), cursor);
-        let limit = smallest.as_ref().map_or(close, Vec::len);
+        let limit = smallest.as_ref().map_or(close, |a| a.coded.len());
         if let Some(candidate) =
             encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models)
         {
@@ -5002,26 +5020,204 @@ fn approximate(
             continue;
         }
         if let Some(candidate) =
-            encode_approximate(base, new, variant, cursor, *mode, smallest.len(), models)
+            encode_approximate(base, new, variant, cursor, *mode, smallest.coded.len(), models)
         {
             smallest = candidate;
         }
     }
-    clearly_smaller(best, Some(smallest), margin)
+    clearly_smaller(best, (best_work, price), Some(smallest), margin)
 }
 
-/// `candidate` as a separated layout if it is smaller than `best` by `1/margin` of it, else
-/// `best`.
+/// The decoder loop a coding runs through, for [`Work::cost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CostLayout {
+    /// Adaptive range coding, literals inline (plain models).
+    Inline,
+    /// Inline with the binary or mixed literal models.
+    InlineModels,
+    /// Operations range coded, literals in rANS blocks.
+    Separated,
+    /// Static or fitted tables.
+    Fast,
+    /// Approximate copies with inline literals, and with separated ones.
+    InlineApprox,
+    SeparatedApprox,
+}
+
+/// What a coding of operations costs to decode, as its encoder counts it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Work {
+    layout: CostLayout,
+    base: u64,
+    copies: u64,
+    literals: u64,
+    out: u64,
+    /// Approximate copies in the cluster variant.
+    clusters: bool,
+    approx: crate::approx::Work,
+    /// The fast layout's tables.
+    tables: crate::fast::TableWork,
+}
+
+impl Work {
+    /// The work of `ops` (for `new_len` bytes from a `base_len`-byte base) in the inline
+    /// layout without approximate copies.
+    fn of(ops: &[(Option<Src>, usize)], base_len: usize, new_len: usize) -> Self {
+        let (mut copies, mut literals) = (0u64, 0u64);
+        for &(src, len) in ops {
+            match src {
+                Some(_) => copies += 1,
+                None => literals += len as u64,
+            }
+        }
+        Self {
+            layout: CostLayout::Inline,
+            base: base_len as u64,
+            copies,
+            literals,
+            out: new_len as u64,
+            clusters: false,
+            approx: crate::approx::Work::default(),
+            tables: crate::fast::TableWork::default(),
+        }
+    }
+
+    fn with_layout(self, layout: CostLayout) -> Self {
+        Self { layout, ..self }
+    }
+
+    /// The work of `coded`, a coding of `ops` for `new` against `base` without approximate
+    /// copies.
+    fn coded(ops: &[(Option<Src>, usize)], (base, new): (&[u8], &[u8]), coded: &(Vec<u8>, Layout), models: InlineModels) -> Self {
+        Self::of(ops, base.len(), new.len()).with_layout(cost_layout(&coded.0, coded.1, models))
+    }
+
+    /// Modelled decoding cycles (user space, one thread) of a `bytes`-byte coding with
+    /// this work, the start of a decoding and its base included: unit costs fitted to measured
+    /// decodes of tuning pairs (levels 2 and 3, text and executables; LOG 2026-11-04
+    /// "decode-time model").
+    pub(crate) fn cost(&self, bytes: usize) -> u64 {
+        let [segment, copy, literal, out, byte, seeded] = UNIT_COSTS[self.layout as usize];
+        let a = self.approx;
+        let approx = if self.clusters { CLUSTER_COSTS } else { APPROX_COSTS };
+        let units = [a.inexact, a.inexact_bytes, a.changed, a.cluster_bytes, a.linked, a.searched];
+        let t = self.tables;
+        let tables = [t.indexed, t.built, t.fitted, t.fitted_built, t.slow];
+        let dot = |costs: &[u64], units: &[u64]| -> u64 { costs.iter().zip(units).map(|(&c, &n)| c * n).sum() };
+        (START_COST
+            + BASE_COST * self.base
+            + segment
+            + copy * self.copies
+            + literal * self.literals
+            + out * self.out
+            + byte * bytes as u64
+            + if self.literals > 0 { seeded } else { 0 }
+            + dot(&approx, &units)
+            + dot(&TABLE_COSTS, &tables))
+            / COST_SCALE
+    }
+}
+
+/// Decoding costs in `1/COST_SCALE` cycles: starting (beyond a segment's) and per base byte.
+const START_COST: u64 = 0;
+const BASE_COST: u64 = 4;
+/// Per layout ([`CostLayout`] order): a segment (with the start of a decoding), a copy, a
+/// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
+/// (inline layouts with literals). Approximate copies add theirs to their layout's.
+const UNIT_COSTS: [[u64; 6]; 6] = [
+    [11_166_589, 3_684, 2_082, 1, 2_451, 5_534_145],
+    [11_166_589, 3_684, 2_596, 1, 2_451, 5_534_145],
+    [11_867_493, 9_877, 0, 0, 173, 0],
+    [9_543_902, 1_586, 0, 2, 440, 0],
+    [11_166_589, 3_684, 2_082, 1, 2_451, 5_534_145],
+    [11_867_493, 9_877, 0, 0, 173, 0],
+];
+/// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
+/// byte in a cluster, record position indexed and base byte searched; plain and cluster
+/// variants.
+const APPROX_COSTS: [u64; 6] = [29_451, 139, 3_115, 0, 0, 0];
+const CLUSTER_COSTS: [u64; 6] = [640_401, 0, 4_122, 116, 339, 11];
+/// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
+/// static table built, fitted table read, fitted table built, and symbol decoded without its
+/// table.
+const TABLE_COSTS: [u64; 5] = [18_895, 227_705, 115_792, 139_789, 2_060];
+const COST_SCALE: u64 = 16;
+
+/// `candidate` as a separated layout if it is smaller than `best` (whose decoding does
+/// `best_work`) by `1/margin` of it and by enough to pay for decoding more slowly, else `best`.
 fn clearly_smaller(
     best: (Vec<u8>, Layout),
-    candidate: Option<Vec<u8>>,
+    (best_work, price): (Work, Price),
+    candidate: Option<Approximate>,
     margin: usize,
 ) -> (Vec<u8>, Layout) {
+    #[cfg(feature = "knobs")]
+    if crate::tune::get("ESTPRINT", 0) == 1 {
+        let c = candidate.as_ref().map(|c| (c.coded.len(), c.work.cost(c.coded.len()), c.work));
+        std::eprintln!(
+            "NDTEST best {} {} {:?} cand {:?}",
+            best.0.len(),
+            best_work.cost(best.0.len()),
+            best_work,
+            c
+        );
+    }
     match candidate {
-        Some(candidate) if candidate.len() + best.0.len() / margin < best.0.len() => {
-            (candidate, Layout::Separated)
+        Some(c)
+            if c.coded.len() + best.0.len() / margin < best.0.len()
+                && [Some((best.0.len(), best_work.cost(best.0.len()))), price.faster]
+                    .into_iter()
+                    .flatten()
+                    .all(|other| pays_for_time(price.price, (c.coded.len(), c.work.cost(c.coded.len())), other)) =>
+        {
+            (c.coded, Layout::Separated)
         }
         _ => best,
+    }
+}
+
+/// How decoding time weighs in [`clearly_smaller`]: the level's [`Config::slowdown_price`]
+/// (0: not at all), and the size and modelled decode time of a faster coding the candidate
+/// must also beat, if any.
+#[derive(Clone, Copy)]
+struct Price {
+    price: usize,
+    faster: Option<(usize, u64)>,
+}
+
+/// Whether a coding of `size` bytes that decodes in `time` beats one of `other` bytes in
+/// `other_time`: `size (1 + (s - 1) / SLOWDOWN_PRICE) < other` for its slowdown `s`.
+fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): (usize, u64)) -> bool {
+    if price == 0 {
+        return true;
+    }
+    let price = price as u64;
+    let other_time = other_time.max(1);
+    let slower = time.saturating_sub(other_time);
+    let size = size as u128 * u128::from(price * other_time + slower);
+    size < other as u128 * u128::from(price * other_time)
+}
+
+/// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
+/// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
+const SLOWDOWN_PRICE: usize = 20;
+
+/// The cost class of a coding in `layout`: a separated layout's header says whether its
+/// literals are inline (with other models) or apart.
+fn cost_layout(coded: &[u8], layout: Layout, models: InlineModels) -> CostLayout {
+    match layout {
+        Layout::Inline => CostLayout::Inline,
+        Layout::Fast => CostLayout::Fast,
+        Layout::Separated => {
+            let inline = crate::read_varint(coded).ok().and_then(|(h, _)| {
+                LiteralMode::from_bits(h & ((1 << crate::codec::MODE_BITS) - 1)).ok()
+            });
+            match inline {
+                Some(mode) if mode.inline() && models.plain() => CostLayout::Inline,
+                Some(mode) if mode.inline() => CostLayout::InlineModels,
+                _ => CostLayout::Separated,
+            }
+        }
     }
 }
 
@@ -5036,10 +5232,10 @@ fn machine_copies(
     cursor: usize,
     limit: usize,
     models: InlineModels,
-) -> Option<Vec<u8>> {
-    let mut smallest: Option<Vec<u8>> = None;
+) -> Option<Approximate> {
+    let mut smallest: Option<Approximate> = None;
     for ops in [chained.to_vec(), extend_forward(base, new, chained)] {
-        let limit = smallest.as_ref().map_or(limit, Vec::len);
+        let limit = smallest.as_ref().map_or(limit, |a| a.coded.len());
         let mode = inline_flags(base, new, &ops);
         if let Some(coded) = encode_approximate(
             base,
@@ -5049,7 +5245,7 @@ fn machine_copies(
             mode,
             limit,
             models,
-        ) && coded.len() < limit
+        ) && coded.coded.len() < limit
         {
             smallest = Some(coded);
         }
@@ -5075,7 +5271,7 @@ fn difference_literals(
     absolute: &[(Option<Src>, usize)],
     cursor: usize,
     similar: usize,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Work)> {
     let merged = merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?;
     let merged = canonical_ops(&merged, cursor);
     let literals = merged
@@ -5083,7 +5279,8 @@ fn difference_literals(
         .filter(|op| op.0.is_none())
         .map(|op| op.1)
         .sum();
-    Some(encode_separated(base, new, &merged, literals, cursor))
+    let work = Work::of(&merged, base.len(), new.len()).with_layout(CostLayout::Separated);
+    Some((encode_separated(base, new, &merged, literals, cursor), work))
 }
 
 /// The coding of the fastest level's binary parse: the fast layout with approximate copies,
@@ -5110,9 +5307,9 @@ fn scan_coding(
         let limit = coded.len() * 100 / (100 + RACE_MARGIN);
         if let Some(separated) =
             encode_approximate(base, new, ops, cursor, mode, limit, InlineModels::PLAIN)
-            && separated.len() < limit
+            && separated.coded.len() < limit
         {
-            return (separated, Layout::Separated);
+            return (separated.coded, Layout::Separated);
         }
     }
     (coded, Layout::Fast)
@@ -5403,7 +5600,7 @@ fn encode_inline(
     models: InlineModels,
 ) -> Vec<u8> {
     let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
-    write_inline(base, new, ops, cursor, enc, None, usize::MAX, models).unwrap_or_default()
+    write_inline(base, new, ops, cursor, enc, None, usize::MAX, models).unwrap_or_default().0
 }
 
 /// The inline coding of `ops` after what `enc` holds, with approximate base copies if
@@ -5418,7 +5615,7 @@ fn write_inline(
     mut approx: Option<crate::approx::Approx>,
     limit: usize,
     models: InlineModels,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, crate::approx::Work)> {
     let start = enc.len();
     let mut model = Model::new();
     model.set_up(models, base, new.len());
@@ -5458,7 +5655,7 @@ fn write_inline(
         }
         i += len;
     }
-    Some(enc.finish(start))
+    Some((enc.finish(start), approx.map(|a| a.work).unwrap_or_default()))
 }
 
 /// Sizes of `ops` coded as two streams: literal runs and copies, and the literals with the
@@ -5571,6 +5768,7 @@ fn encode_separated(
         )
     }
     .unwrap_or_default()
+    .0
 }
 
 /// Codes `ops` whose base copies may differ from the base, with approximate copies; `None`
@@ -5583,7 +5781,7 @@ fn encode_approximate(
     mode: LiteralMode,
     limit: usize,
     models: InlineModels,
-) -> Option<Vec<u8>> {
+) -> Option<Approximate> {
     let mut bytes = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {
@@ -5592,7 +5790,20 @@ fn encode_approximate(
         }
         i += len;
     }
-    write_separated(base, new, ops, &bytes, mode, cursor, limit, models)
+    let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limit, models)?;
+    let work = Work {
+        layout: if mode.inline() { CostLayout::InlineApprox } else { CostLayout::SeparatedApprox },
+        clusters: mode == LiteralMode::ApproximateClusters,
+        approx,
+        ..Work::of(ops, base.len(), new.len())
+    };
+    Some(Approximate { coded, work })
+}
+
+/// An approximate coding and what it costs to decode.
+struct Approximate {
+    coded: Vec<u8>,
+    work: Work,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5605,7 +5816,7 @@ fn write_separated(
     cursor: usize,
     limit: usize,
     models: InlineModels,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, crate::approx::Work)> {
     let mut out = Vec::with_capacity(16 + literals.len());
     crate::write_varint(
         &mut out,
@@ -5656,7 +5867,7 @@ fn write_separated(
     if run > 0 {
         model.encode_literal_run(&mut enc, &mut st, run);
     }
-    Some(enc.finish(start))
+    Some((enc.finish(start), approx.map(|a| a.work).unwrap_or_default()))
 }
 
 #[cfg(feature = "research")]

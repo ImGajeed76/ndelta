@@ -51,6 +51,8 @@ impl Table {
     /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
     /// ascending symbol order (none zero; they sum to `SIZE`). It knows no frequencies.
     pub(crate) fn for_decoding_pairs(pairs: &[(u16, u16)]) -> Self {
+        #[cfg(feature = "knobs")]
+        crate::tune::work::add("tables", &[("fitted", 1)]);
         let (last, front) = pairs.split_last().map_or(((0, 0), &[][..]), |(l, f)| (*l, f));
         Self {
             decode: Vec::new(),
@@ -127,6 +129,8 @@ impl Table {
         }
         (self.last.1 > 0).then(|| {
             &**self.built.get_or_init(|| {
+                #[cfg(feature = "knobs")]
+                crate::tune::work::add("tables", &[("fbuilt", 1)]);
                 decoding_states(self.pairs.iter().copied().chain(core::iter::once(self.last)))
             })
         })
@@ -302,6 +306,8 @@ pub(crate) fn entry_without_table(
     index: &Index,
     u: usize,
 ) -> u32 {
+    #[cfg(feature = "knobs")]
+    crate::tune::work::SLOW.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let u = u & (SIZE - 1);
     let place = (u * STEP_INVERSE) & (SIZE - 1);
     let (i, start) = index[place / BUCKET];

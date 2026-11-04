@@ -187,7 +187,11 @@ impl Static {
     /// The decoding entry of `state`, without building the table.
     fn entry(&self, state: usize) -> u32 {
         let escape = self.escape();
-        let index = self.index.get_or_init(|| crate::fse::index(self.trained, escape));
+        let index = self.index.get_or_init(|| {
+            #[cfg(feature = "knobs")]
+            crate::tune::work::add("tables", &[("indexed", 1)]);
+            crate::fse::index(self.trained, escape)
+        });
         crate::fse::entry_without_table(self.trained, escape, index, state)
     }
 
@@ -195,6 +199,8 @@ impl Static {
     fn decoding(&self) -> &[u32; crate::fse::SIZE] {
         let escape = self.escape();
         self.decoding.get_or_init(|| {
+            #[cfg(feature = "knobs")]
+            crate::tune::work::add("tables", &[("built", 1)]);
             crate::fse::decoding_states(self.trained.iter().copied().chain(core::iter::once(escape)))
         })
     }
@@ -403,6 +409,22 @@ struct Fitted {
 }
 
 impl Fitted {
+    /// The tables' decoding work of a coding of `len` bytes whose contexts decode `counts`
+    /// symbols each.
+    fn work(&self, counts: &[Vec<u64>; GROUPS], len: usize) -> TableWork {
+        let mut work = TableWork::default();
+        for (g, row) in counts.iter().enumerate() {
+            for (c, &n) in row.iter().enumerate() {
+                let own = self.single[g].is_some()
+                    || self.per_context[g].get(c).is_some_and(Option::is_some);
+                work.add(n, own, len);
+            }
+            work.fitted += u64::from(self.single[g].is_some())
+                + self.per_context[g].iter().filter(|t| t.is_some()).count() as u64;
+        }
+        work
+    }
+
     fn table<'t>(&'t self, t: &'t Tables, group: usize, ctx: usize) -> &'t Table {
         self.single[group]
             .as_ref()
@@ -491,13 +513,44 @@ fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
 }
 
 /// Codes the collected items, fitting tables to the delta where that is smaller.
-fn finish(items: &[Item], out: &mut Vec<u8>) {
-    finish_with(items, out, None);
+fn finish(items: &[Item], out: &mut Vec<u8>) -> TableWork {
+    finish_with(items, out, None)
+}
+
+/// What a fast-layout coding's tables cost to decode: contexts that decode with a static
+/// table and those tables built, fitted tables described and built, and symbols decoded
+/// before their context's table is built.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TableWork {
+    pub(crate) indexed: u64,
+    pub(crate) built: u64,
+    pub(crate) fitted: u64,
+    pub(crate) fitted_built: u64,
+    pub(crate) slow: u64,
+}
+
+impl TableWork {
+    /// Adds a context that decodes `n` symbols of a `len`-byte coding, from a fitted table
+    /// or a static one.
+    pub(crate) fn add(&mut self, n: u64, fitted: bool, len: usize) {
+        if n == 0 {
+            return;
+        }
+        let after = u64::from(build_after(len));
+        self.slow += n.min(after);
+        let built = u64::from(n > after);
+        if fitted {
+            self.fitted_built += built;
+        } else {
+            self.indexed += 1;
+            self.built += built;
+        }
+    }
 }
 
 /// [`finish`], for the approximate layout when `approx` is given: its header items (after
 /// the groups' tables), its field tables, and the range-coded stream that goes in front.
-fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) {
+fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -> TableWork {
     let (set, used) = choose_set(items);
     let static_tables = set_tables(set);
     let static_prices = &all_prices()[set];
@@ -591,7 +644,9 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) {
         field_tables = parts.tables;
         out.extend_from_slice(&parts.front);
     }
-    write(&header, items, static_tables, &fitted, &field_tables, out);
+    let start = out.len();
+    let counts = write(&header, items, static_tables, &fitted, &field_tables, out);
+    fitted.work(&counts, out.len() - start)
 }
 
 /// Whether field context `ctx` of field group `g` is in use (has a table description) where
@@ -638,7 +693,8 @@ fn write(
     fitted: &Fitted,
     field_tables: &[Vec<Option<Table>>],
     out: &mut Vec<u8>,
-) {
+) -> [Vec<u64>; GROUPS] {
+    let mut counts: [Vec<u64>; GROUPS] = core::array::from_fn(|g| vec![0; CONTEXTS[g]]);
     // Each context's table looked up when first used: a static table is built on its first
     // use in the process, and a small delta uses a few of the 67.
     let mut runs: [Option<&Table>; CONTEXTS[RUNS_GROUP]] = [None; CONTEXTS[RUNS_GROUP]];
@@ -686,6 +742,7 @@ fn write(
                     continue;
                 }
                 let c = t.context(g, usize::from(ctx));
+                counts[g][c] += 1;
                 let slot = match g {
                     RUNS_GROUP => &mut runs[c],
                     SOURCES_GROUP => &mut sources[c],
@@ -704,6 +761,7 @@ fn write(
         }
     }
     enc.finish(out);
+    counts
 }
 
 /// Groups with fewer symbols always use the static tables.
@@ -723,21 +781,21 @@ pub(crate) fn encode_smaller(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     cluster: bool,
-) -> Vec<u8> {
+) -> (Vec<u8>, TableWork) {
     let first = encode(new, ops, cursor);
     if ops.len() < SECOND_FORM_MIN_OPS {
         return first;
     }
     let second = crate::fast2::encode(base, new, ops, cursor, cluster);
-    if second.len() < first.len() { second } else { first }
+    if second.0.len() < first.0.len() { second } else { first }
 }
 
 /// Codes recorded operations (literal runs as `None`) in the fast layout.
-pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<u8> {
+pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<u8>, TableWork) {
     let w = write_ops(new, ops, cursor, None);
     let mut out = Vec::with_capacity(16 + w.items.len());
-    finish(&w.items, &mut out);
-    out
+    let work = finish(&w.items, &mut out);
+    (out, work)
 }
 
 /// Codes `ops` (literal runs as `None`) in the fast layout with approximate base copies: the
@@ -1678,6 +1736,7 @@ pub(crate) fn decode_into(
             return crate::fast2::decode(base, r, new_len, cursor, out);
         }
     }
+    let mut tally = crate::tune::Tally::default();
     let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout, new_len)?;
     let t = set_tables(set);
     let field_tables = approx
@@ -1725,10 +1784,12 @@ pub(crate) fn decode_into(
                 decode_literals(&mut r, &mut literals, &mut out[at..], before, earlier);
             }
             st.push_literals(run);
+            tally.literals(run);
         }
         if out.len() == new_len {
             break;
         }
+        tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(&mut r, &mut sources[ctx], &st)?;
         let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len())?;
@@ -1760,6 +1821,7 @@ pub(crate) fn decode_into(
     if r.overrun() {
         return Err(Error::Truncated);
     }
+    tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
     Ok(out)
 }
 

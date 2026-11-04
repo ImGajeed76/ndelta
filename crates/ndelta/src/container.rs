@@ -1492,6 +1492,18 @@ fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<us
 /// `new_len` bytes), with the base and where its streams are for those that guess from one
 /// (`places` has a [`Place`] for each).
 fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
+    #[cfg(feature = "knobs")]
+    crate::tune::work::add(
+        "cont",
+        &[
+            ("streams", 1),
+            (match kind {
+                Kind::Zlib | Kind::ZlibPng => "zlib",
+                Kind::ZlibFollowed => "zfollow",
+                _ => "corr",
+            }, plain.len() as u64),
+        ],
+    );
     // The base's stream the corrections guess from, or zlib's deflate follows: its packed
     // tokens inflated again.
     let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) {

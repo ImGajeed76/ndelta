@@ -106,6 +106,9 @@ pub(crate) const DIFF_CONTEXTS: usize = 7;
 
 /// What the scan and the reference maps know, the same for encoder and decoder.
 pub(crate) struct Model {
+    /// Decode work counted for [`crate::tune::work`]: inexact copies and their bytes.
+    #[cfg(feature = "knobs")]
+    work: core::cell::Cell<[u64; 2]>,
     hot: [bool; 256],
     /// Context index of each byte: its rank among the hot bytes, the number of hot bytes for
     /// the others.
@@ -173,6 +176,17 @@ fn next_context(prev: u8, before: u8) -> usize {
     1 + class * 2 + usize::from(carry)
 }
 
+/// Adds the counted decode work to [`crate::tune::work`].
+#[cfg(feature = "knobs")]
+impl Drop for Model {
+    fn drop(&mut self) {
+        let [n, bytes] = self.work.get();
+        if n > 0 {
+            crate::tune::work::add("fapx", &[("inexact", n), ("inexact_bytes", bytes)]);
+        }
+    }
+}
+
 impl Model {
     pub(crate) fn new(base_len: usize, hot: [bool; 256], repeats: usize) -> Self {
         let mut hot_index = [0u16; 256];
@@ -189,6 +203,8 @@ impl Model {
             }
         }
         Self {
+            #[cfg(feature = "knobs")]
+            work: core::cell::Cell::new([0; 2]),
             hot,
             hot_index,
             hot_count: usize::from(n),
@@ -895,6 +911,11 @@ impl Model {
             return Ok(());
         }
         let len = out.len();
+        #[cfg(feature = "knobs")]
+        {
+            let [n, bytes] = self.work.get();
+            self.work.set([n + 1, bytes + len as u64]);
+        }
         let shift = diagonal_shift(src, at);
         let mut pending: Option<usize> = None;
         let mut k = 0;

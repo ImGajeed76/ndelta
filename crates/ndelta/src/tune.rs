@@ -24,3 +24,82 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
         default
     }
 }
+
+/// A decoded segment's copies and literal bytes for [`work`] (nothing without `knobs`).
+#[derive(Default)]
+pub(crate) struct Tally {
+    #[cfg(feature = "knobs")]
+    counts: [u64; 2],
+}
+
+#[cfg_attr(not(feature = "knobs"), allow(clippy::unused_self))]
+impl Tally {
+    #[inline(always)]
+    pub(crate) fn copy(&mut self) {
+        #[cfg(feature = "knobs")]
+        {
+            self.counts[0] += 1;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn literals(&mut self, n: usize) {
+        #[cfg(feature = "knobs")]
+        {
+            self.counts[1] += n as u64;
+        }
+        let _ = n;
+    }
+
+    /// Reports a segment of `layout` that decoded `out` bytes from `bytes`.
+    pub(crate) fn report(&self, layout: &str, out: usize, bytes: usize) {
+        #[cfg(feature = "knobs")]
+        work::add(
+            layout,
+            &[
+                ("segs", 1),
+                ("ops", self.counts[0]),
+                ("lits", self.counts[1]),
+                ("out", out as u64),
+                ("bytes", bytes as u64),
+            ],
+        );
+        let _ = (layout, out, bytes);
+    }
+}
+
+/// Decode work counted by layout (with `knobs`, when `NDT_DSTAT` is set): what the encoder's
+/// decode-time estimate is fitted to. Not part of the format.
+#[cfg(feature = "knobs")]
+pub(crate) mod work {
+    use crate::prelude::*;
+    use alloc::collections::BTreeMap;
+    use alloc::format;
+
+    static COUNTS: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+
+    /// Adds `values` to the counters `<layout>.<name>`.
+    pub(crate) fn add(layout: &str, values: &[(&str, u64)]) {
+        if super::get("DSTAT", 0) == 0 {
+            return;
+        }
+        let mut counts = COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(name, v) in values {
+            *counts.entry(format!("{layout}.{name}")).or_default() += v;
+        }
+    }
+
+    /// Symbols decoded without their table (counted in the hot loop, so apart).
+    pub(crate) static SLOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    /// The counters so far as `name=value` pairs.
+    pub(crate) fn report() -> String {
+        let slow = SLOW.load(core::sync::atomic::Ordering::Relaxed);
+        if slow > 0 {
+            add("tables", &[("slow", slow)]);
+            SLOW.store(0, core::sync::atomic::Ordering::Relaxed);
+        }
+        let counts = COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+    }
+}

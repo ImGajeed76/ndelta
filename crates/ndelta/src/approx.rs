@@ -168,6 +168,26 @@ pub(crate) struct Approx {
     /// The file ranges of the base's x86-64 code, if any: there flags also know which byte
     /// of a 32-bit reference field ([`crate::filter::x86_field_at`]) they are on.
     code: Option<Vec<(usize, usize)>>,
+    /// The decoding work of the copies coded so far (the encoder's estimate of decoding time).
+    pub(crate) work: Work,
+}
+
+/// What approximate copies cost to decode, as counted by the encoder and the decoder alike.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Work {
+    /// Copies that are not exact, and their bytes (outside clusters each carries a flag).
+    pub(crate) inexact: u64,
+    pub(crate) inexact_bytes: u64,
+    /// Changed bytes (each codes its difference).
+    pub(crate) changed: u64,
+    /// Clusters opened, and their bytes (each with a flag, or in a run of unchanged ones).
+    pub(crate) clusters: u64,
+    pub(crate) cluster_bytes: u64,
+    /// Base positions linked in the record index.
+    pub(crate) linked: u64,
+    /// Searches for the next record (clusters), and the base bytes they look at.
+    pub(crate) searches: u64,
+    pub(crate) searched: u64,
 }
 
 impl Approx {
@@ -219,7 +239,27 @@ impl Approx {
             started: false,
             predicting_bit: 0,
             code: None,
+            work: Work::default(),
         }
+    }
+
+    /// Adds the counted decode work to [`crate::tune::work`].
+    #[cfg(feature = "knobs")]
+    pub(crate) fn report_work(&self) {
+        let w = self.work;
+        crate::tune::work::add(
+            if self.clusters { "apxc" } else { "apx" },
+            &[
+                ("inexact", w.inexact),
+                ("inexact_bytes", w.inexact_bytes),
+                ("changed", w.changed),
+                ("clusters", w.clusters),
+                ("cluster_bytes", w.cluster_bytes),
+                ("linked", w.linked),
+                ("searches", w.searches),
+                ("searched", w.searched),
+            ],
+        );
     }
 
     /// Lets flags know whether the maps predict a change (not with clusters).
@@ -363,10 +403,15 @@ impl Approx {
         let start = q.max(KEY_SIDE);
         let end = (q + limit.min(RECORD_SEARCH)).min(base.len().saturating_sub(KEY_SIDE));
         let near = end.min(start + RECORD_SCAN);
+        self.work.searches += 1;
         let stops = match find_key(base, key, pivot, start, near) {
-            Ok(m) => return Some(m - q),
+            Ok(m) => {
+                self.work.searched += (m - start) as u64;
+                return Some(m - q);
+            }
             Err(stops) => stops,
         };
+        self.work.searched += near.saturating_sub(start) as u64;
         if near >= end {
             return None;
         }
@@ -391,9 +436,14 @@ impl Approx {
             };
         let found = if use_index {
             let keys = self.keys.get_or_insert_with(|| Box::new(KeyIndex::new()));
-            keys.find(base, key, at, (near, end))
+            let (lo, hi) = (keys.lo, keys.hi);
+            let found = keys.find(base, key, at, (near, end));
+            self.work.linked += (keys.hi - if keys.lo == lo { hi } else { keys.lo }) as u64;
+            found
         } else {
-            find_key(base, key, pivot, near, end).ok()
+            let found = find_key(base, key, pivot, near, end).ok();
+            self.work.searched += (found.unwrap_or(end) - near) as u64;
+            found
         };
         if found.is_none() {
             self.missed = if dense && !use_index { self.missed.saturating_add(scan) } else { 0 };
@@ -424,6 +474,7 @@ impl Approx {
                 self.prev_cluster = self.cluster;
                 self.cluster = [0; CLUSTER_SPAN];
                 self.cluster_start = p;
+                self.work.clusters += 1;
                 0
             });
             self.cluster[offset] = diff;
@@ -479,6 +530,7 @@ impl Approx {
     #[inline]
     fn record(&mut self, p: usize, diff: u8) {
         if diff != 0 {
+            self.work.changed += 1;
             if self.changes[0] + 1 != p {
                 self.lead_diff = diff;
             }
@@ -508,6 +560,8 @@ impl Approx {
         if exact {
             return;
         }
+        self.work.inexact += 1;
+        self.work.inexact_bytes += new.len() as u64;
         if self.clusters {
             self.encode_clusters(enc, base, src, new, at);
             return;
@@ -778,6 +832,7 @@ impl Approx {
             self.prev_changed,
             self.prev_diff,
             self.lead_diff,
+            self.work,
         );
         for j in k..k - align + WORD {
             let diff = new[j].wrapping_sub(base[src + j]);
@@ -799,6 +854,7 @@ impl Approx {
             self.prev_changed,
             self.prev_diff,
             self.lead_diff,
+            self.work,
         ) = saved;
         hit < bytes
     }
@@ -869,6 +925,8 @@ impl Approx {
         if exact {
             return Ok(());
         }
+        self.work.inexact += 1;
+        self.work.inexact_bytes += (out.len() - at) as u64;
         if self.clusters {
             return self.decode_clusters(dec, base, src, out, at);
         }
@@ -1306,6 +1364,7 @@ impl Approx {
                 k += 1;
                 continue;
             };
+            self.work.cluster_bytes += 1;
             let diff = new[k].wrapping_sub(source[k]);
             let c = self.cluster_context(base, src + k, p, predicted);
             enc.fine_bit(&mut self.changed[c], diff != 0);
@@ -1355,14 +1414,17 @@ impl Approx {
                 continue;
             };
             let changed = if self.prev_changed {
+                self.work.cluster_bytes += 1;
                 let c = self.cluster_context(base, src + k, p, predicted);
                 dec.fine_bit(&mut self.changed[c])
             } else {
                 let end = (self.cluster_start + CLUSTER_SPAN - at).min(len);
                 let Some(one) = self.cluster_run(dec, base, (src, at), k, end) else {
+                    self.work.cluster_bytes += (end - k) as u64;
                     k = end;
                     continue;
                 };
+                self.work.cluster_bytes += (one - k + 1) as u64;
                 k = one;
                 true
             };

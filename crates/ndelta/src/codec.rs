@@ -1854,6 +1854,7 @@ fn decode_inline_with<const BINARY: bool>(
     let mut x86 = X86State::default();
     let mut x86_current = true;
     let mut earlier = 0u8;
+    let mut tally = crate::tune::Tally::default();
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
@@ -1867,6 +1868,7 @@ fn decode_inline_with<const BINARY: bool>(
         if dec.bit(model.p.copy_flag(&st, ctx)) {
             let at = out.len();
             let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+            tally.copy();
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                 approx.decode(&mut dec, base, offset, &mut out, at)?;
             }
@@ -1902,8 +1904,24 @@ fn decode_inline_with<const BINARY: bool>(
                 earlier = before;
             }
             st.push_literal();
+            tally.literals(1);
         }
     }
+    #[cfg(feature = "knobs")]
+    {
+        let layout = match (&approx, BINARY, model.lit.mixes()) {
+            (Some(_), ..) => "iapx",
+            (None, true, _) => "inlb",
+            (None, false, true) => "inlm",
+            (None, false, false) => "inl",
+        };
+        tally.report(layout, out.len(), stream.len());
+        crate::tune::work::add(layout, &[("seeded", u64::from(model.lit.is_seeded()))]);
+        if let Some(approx) = &approx {
+            approx.report_work();
+        }
+    }
+    let _ = tally;
     Ok(out)
 }
 
@@ -1996,7 +2014,7 @@ pub(crate) enum LiteralMode {
 pub(crate) const MODE_BITS: u32 = 3;
 
 impl LiteralMode {
-    fn from_bits(bits: u64) -> Result<Self, Error> {
+    pub(crate) fn from_bits(bits: u64) -> Result<Self, Error> {
         match bits {
             0 => Ok(Self::Raw),
             1 => Ok(Self::Diffs),
@@ -2070,6 +2088,7 @@ pub(crate) fn decode_separated(
     let mut approx = mode.approximate();
     model.predict_lengths(approx.is_none());
     let mut next = 0usize;
+    let mut tally = crate::tune::Tally::default();
     while out.len() < new_len {
         if dec.overrun() {
             return Err(Error::Truncated);
@@ -2098,6 +2117,7 @@ pub(crate) fn decode_separated(
         }
         let at = out.len();
         let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+        tally.copy();
         if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
             approx.decode(&mut dec, base, offset, &mut out, at)?;
         }
@@ -2105,5 +2125,19 @@ pub(crate) fn decode_separated(
     if next != literals.len() {
         return Err(Error::Corrupt);
     }
+    #[cfg(feature = "knobs")]
+    {
+        let layout = match (&approx, mode) {
+            (Some(_), _) => "sapx",
+            (None, LiteralMode::Diffs) => "sdif",
+            _ => "sep",
+        };
+        tally.literals(literals.len());
+        tally.report(layout, out.len(), data.len());
+        if let Some(approx) = &approx {
+            approx.report_work();
+        }
+    }
+    let _ = tally;
     Ok(out)
 }

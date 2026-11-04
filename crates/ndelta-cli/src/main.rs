@@ -675,6 +675,10 @@ fn run(args: &[String]) -> Result<(), String> {
             let sink = output(out)?;
             ndelta::decode_stream_mut_with_limit(bytes(&mut base), io::BufReader::new(file), sink, max_output)
                 .map_err(|e| e.to_string())?;
+            #[cfg(feature = "knobs")]
+            if std::env::var_os("NDT_DSTAT").is_some() {
+                eprintln!("NDTWORK {}", ndelta::research_decode_work());
+            }
             Ok(())
         }
         ("info", [base, delta]) => {

@@ -59,6 +59,13 @@ mod filter;
 mod fse;
 #[cfg(feature = "research")]
 pub use approx::stats as approx_stats;
+/// Decode work counted so far by layout (research builds, `NDT_DSTAT=1`).
+#[cfg(feature = "knobs")]
+#[doc(hidden)]
+#[must_use]
+pub fn research_decode_work() -> String {
+    tune::work::report()
+}
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use encode::stats;
@@ -1822,6 +1829,8 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
             filter::apply(choice, base, false);
             let mut out = out?;
             filter::apply(choice, &mut out, false);
+            #[cfg(feature = "knobs")]
+            tune::work::add("filter", &[("bytes", (2 * base.len() + out.len()) as u64)]);
             return Ok(out);
         }
     }
@@ -1866,6 +1875,8 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         }
         let mut out = decode_one(&filter::filtered(choice, base), inner, limit)?;
         filter::apply(choice, &mut out, false);
+        #[cfg(feature = "knobs")]
+        tune::work::add("filter", &[("bytes", (base.len() + out.len()) as u64)]);
         return Ok(out);
     }
     if delta.first() == Some(&raw::RAW_BYTE) {

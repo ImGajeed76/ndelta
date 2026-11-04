@@ -596,8 +596,16 @@ const XLOG2_TABLE: u32 = 1 << 12;
 
 /// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
 /// with the literal contexts clustered where that is smaller if `cluster`.
-pub(crate) fn encode(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, cluster: bool) -> Vec<u8> {
-    encode_in(base, new, ops, cursor, None, cluster)
+pub(crate) fn encode(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    cluster: bool,
+) -> (Vec<u8>, crate::fast::TableWork) {
+    let mut work = crate::fast::TableWork::default();
+    let coded = encode_in(base, new, ops, cursor, None, cluster, Some(&mut work));
+    (coded, work)
 }
 
 /// [`encode`], with the symbol groups in streams of their own or not (`None`: by size).
@@ -608,6 +616,7 @@ fn encode_in(
     cursor: usize,
     streams: Option<bool>,
     cluster: bool,
+    work: Option<&mut crate::fast::TableWork>,
 ) -> Vec<u8> {
     let items = write_ops(base, new, ops, cursor);
     let mut header = vec![
@@ -626,16 +635,46 @@ fn encode_in(
     );
     header.push(Item::Bits(u64::from(streams), 1));
     let mut out = Vec::with_capacity(16 + items.len());
-    if !streams {
+    if streams {
+        code_streams(&items, &tables, header, &mut out);
+    } else {
         code_items(header.iter().chain(&items), &tables, &mut out);
-        return out;
     }
+    if let Some(work) = work {
+        *work = table_work(&items, &tables, out.len());
+    }
+    out
+}
+
+/// The tables' decoding work of `items` coded in `len` bytes with `tables`.
+fn table_work(items: &[Item], tables: &Tables, len: usize) -> crate::fast::TableWork {
+    let mut counts: Vec<Vec<u64>> = tables.iter().map(|g| vec![0; g.of.len()]).collect();
+    for item in items {
+        if let Item::Symbol { group, ctx, .. } = *item
+            && let Some(n) = counts.get_mut(usize::from(group)).and_then(|row| row.get_mut(usize::from(ctx)))
+        {
+            *n += 1;
+        }
+    }
+    let mut work = crate::fast::TableWork::default();
+    for row in &counts {
+        for &n in row {
+            work.add(n, true, len);
+        }
+    }
+    work.fitted = tables.iter().map(|g| g.tables.len() as u64).sum();
+    work
+}
+
+/// Codes the header and `items` with the sources, lengths and literals in streams of their
+/// own.
+fn code_streams(items: &[Item], tables: &Tables, mut header: Vec<Item>, out: &mut Vec<u8>) {
     // Sources, lengths and literals in streams of their own (each symbol's raw bits with
     // it), in front of the main one (header, runs) that gives their sizes: the decoder's
     // symbol chains then overlap instead of waiting on one bit position.
     let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
     let mut last = RUNS;
-    for &item in &items {
+    for &item in items {
         if let Item::Symbol { group, .. } = item {
             last = usize::from(group);
         }
@@ -644,14 +683,13 @@ fn encode_in(
     let mut sizes = Vec::new();
     for part in &parts[SOURCES..] {
         let start = out.len();
-        code_items(part.iter(), &tables, &mut out);
+        code_items(part.iter(), tables, out);
         sizes.push(out.len() - start);
     }
     for size in sizes {
         crate::fast::put_number(&mut header, size as u64);
     }
-    code_items(header.iter().chain(&parts[RUNS]), &tables, &mut out);
-    out
+    code_items(header.iter().chain(&parts[RUNS]), tables, out);
 }
 
 /// Codes `items` (in decoding order) as one tANS stream appended to `out`.
@@ -832,6 +870,8 @@ pub(crate) fn decode(
     cursor: usize,
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    #[cfg(feature = "knobs")]
+    crate::tune::work::add("fast2", &[("bytes", r.remaining_bytes() as u64)]);
     let tables = read_tables(&mut r)?;
     let s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
     if r.bits(1) == 0 {
@@ -899,6 +939,7 @@ fn decode_ops<'a>(
     crate::codec::reserve_output(&mut out, new_len);
     let mut st = FastState::at(cursor);
     let mut after = None;
+    let mut tally = crate::tune::Tally::default();
     while out.len() < new_len {
         if r.overrun() {
             return Err(Error::Truncated);
@@ -920,10 +961,12 @@ fn decode_ops<'a>(
                 before = byte;
             }
             st.push_literals(run);
+            tally.literals(run);
         }
         if out.len() == new_len {
             break;
         }
+        tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(r.get(SOURCES), &mut s[SOURCES][ctx], &st)?;
         let len = read_length(r.get(LENGTHS), &mut s[LENGTHS][length_context(&st, src)])?
@@ -940,6 +983,7 @@ fn decode_ops<'a>(
     if r.overrun() {
         return Err(Error::Truncated);
     }
+    tally.report("fast2", out.len(), 0);
     Ok(out)
 }
 
@@ -989,7 +1033,7 @@ mod tests {
             }
         }
         for streams in [false, true] {
-            let delta = encode_in(&base, &new, &ops, 0, Some(streams), true);
+            let delta = encode_in(&base, &new, &ops, 0, Some(streams), true, None);
             assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
             for cut in [1, delta.len() / 2] {
                 assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
