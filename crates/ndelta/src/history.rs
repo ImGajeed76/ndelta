@@ -184,20 +184,33 @@ pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<
     decode_against(&parts, delta, limit)
 }
 
-/// Content-defined fingerprints of `data`, sorted and unique: a hash of the 16 bytes before
-/// each position where a gear hash of the bytes before it has its top 4 bits zero (one in 16
-/// positions on average, the same in every version holding the same text).
-fn fingerprints(data: &[u8]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(data.len() / 16 + 1);
-    for_each_print(data, |_, f| out.push(f));
-    out.sort_unstable();
-    out.dedup();
-    out
+/// Content-defined fingerprints of a version, distinct (in no particular order), and a table
+/// of them: a hash of the 16 bytes before each position where a gear hash of the bytes before
+/// it has its top 4 bits zero (one in 16 positions on average, the same in every version
+/// holding the same text).
+#[derive(Debug, Clone)]
+struct Prints {
+    distinct: Vec<u64>,
+    table: Table,
+}
+
+impl Prints {
+    fn of(data: &[u8]) -> Self {
+        let mut list = Vec::with_capacity(data.len() / 16 + 1);
+        for_each_print(data, |_, f| list.push(f));
+        let (distinct, table, _) = Table::distinct(&list);
+        Self { distinct, table }
+    }
+
+    fn holds(&self, f: u64) -> bool {
+        self.table.find(&self.distinct, f).is_some()
+    }
 }
 
 /// Positions of fingerprints in a list by their top bits (open addressing, at most half
 /// full): fingerprints are hashes, so their top bits spread them evenly, and a lookup takes a
 /// probe or two (a binary search's branches are mispredicted).
+#[derive(Debug, Clone)]
 struct Table {
     /// Positions in the list plus one; 0 is a free slot.
     slots: Vec<u32>,
@@ -301,33 +314,49 @@ const fn is_anchor(f: u64) -> bool {
     f.trailing_zeros() >= 2
 }
 
-/// A version known by where some of its cuts are: the cuts of wanted fingerprints and of
-/// anchors. An earlier version is compared with it, and where they match, the earlier one's
-/// cuts are its cuts (a cut depends on the 64 bytes up to it); only where they differ is the
-/// earlier one hashed, and it becomes known in turn. Each earlier version is compared with
-/// the next newer one (they differ least).
-struct Known<'a> {
-    data: &'a [u8],
+/// Where some of a version's cuts are: the cuts of wanted fingerprints and of anchors.
+#[derive(Debug, Clone)]
+struct Cuts {
     /// Cuts of wanted fingerprints, increasing, with their places in the wanted list.
     wanted: Vec<(usize, u32)>,
     /// Cuts of anchors, increasing, their fingerprints, and a table of those.
-    anchor_cuts: Vec<usize>,
+    anchored: Vec<usize>,
     anchors: Vec<u64>,
     table: Table,
 }
 
-/// The distinct fingerprints of `new` (in no particular order), a table of them, and `new`
-/// known with all of them wanted.
-fn known_new(new: &[u8]) -> (Vec<u64>, Table, Known<'_>) {
+/// A version known by some of its cuts. An earlier (or later) version is compared with it,
+/// and where they match, the other one's cuts are its cuts (a cut depends on the 64 bytes up
+/// to it); only where they differ is the other one hashed, and it becomes known in turn. Each
+/// earlier version is compared with the next newer one (they differ least).
+struct Known<'a> {
+    data: &'a [u8],
+    cuts: Cuts,
+}
+
+/// Which cuts [`Known::beside`] keeps of the version it looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// Its anchors only.
+    Anchors,
+    /// Its anchors and wanted cuts.
+    Wanted,
+    /// Its anchors, wanted cuts and the others (listed apart, with their fingerprints).
+    All,
+}
+
+/// The fingerprints of `new` and `new` known with all of them wanted (their places in the
+/// distinct ones).
+fn known_new(new: &[u8]) -> (Prints, Known<'_>) {
     let (lanes, len) = lanes(new.len());
     let mut lists: [Vec<(usize, u64)>; LANES] = Default::default();
     for_each_print(new, |cut, f| lists[(cut / len).min(lanes - 1)].push((cut, f)));
     let (cuts, list): (Vec<usize>, Vec<u64>) = lists.concat().into_iter().unzip();
-    let (prints, table, place) = Table::distinct(&list);
+    let (distinct, table, place) = Table::distinct(&list);
     let wanted = cuts.iter().copied().zip(place).collect();
-    let (anchor_cuts, anchors): (Vec<usize>, Vec<u64>) = cuts.into_iter().zip(list).filter(|&(_, f)| is_anchor(f)).unzip();
-    let known = Known { data: new, wanted, table: Table::new(&anchors), anchor_cuts, anchors };
-    (prints, table, known)
+    let (anchored, anchors): (Vec<usize>, Vec<u64>) = cuts.into_iter().zip(list).filter(|&(_, f)| is_anchor(f)).unzip();
+    let cuts = Cuts { wanted, table: Table::new(&anchors), anchored, anchors };
+    (Prints { distinct, table }, Known { data: new, cuts })
 }
 
 impl Known<'_> {
@@ -336,27 +365,28 @@ impl Known<'_> {
         if !is_anchor(f) {
             return None;
         }
-        self.table.find(&self.anchors, f).map(|i| self.anchor_cuts[i])
+        self.cuts.table.find(&self.cuts.anchors, f).map(|i| self.cuts.anchored[i])
     }
 
     /// Which of `wanted` (`table` of them, the places this version's wanted cuts name) `data`
-    /// holds, and `data` known (with where its wanted cuts are if `keep`).
-    fn beside<'d>(&self, data: &'d [u8], wanted: &[u64], table: &Table, keep: bool) -> (Vec<bool>, Known<'d>) {
+    /// holds, and `data` known as `keep` says; with [`Keep::All`] also its other cuts.
+    fn beside<'d>(&self, data: &'d [u8], wanted: &[u64], table: &Table, keep: Keep) -> (Vec<bool>, Known<'d>, Vec<(usize, u64)>) {
         let base = self.data;
         let mut hit = vec![false; wanted.len()];
         let mut known = (Vec::new(), Vec::new(), Vec::new());
+        let mut others = Vec::new();
         // The cuts of `data` at `from..to`: this version's from `there` on.
         let take = |from: usize, to: usize, there: usize, hit: &mut [bool], known: &mut (Vec<(usize, u32)>, Vec<usize>, Vec<u64>)| {
             let at = |cuts: &[usize]| cuts.partition_point(|&cut| cut < there);
-            let start = self.wanted.partition_point(|&(cut, _)| cut < there);
-            for &(cut, j) in self.wanted[start..].iter().take_while(|&&(cut, _)| cut < there + (to - from)) {
+            let start = self.cuts.wanted.partition_point(|&(cut, _)| cut < there);
+            for &(cut, j) in self.cuts.wanted[start..].iter().take_while(|&&(cut, _)| cut < there + (to - from)) {
                 hit[j as usize] = true;
-                if keep {
+                if keep != Keep::Anchors {
                     known.0.push((cut - there + from, j));
                 }
             }
-            let start = at(&self.anchor_cuts);
-            for (&cut, &f) in self.anchor_cuts[start..].iter().zip(&self.anchors[start..]).take_while(|&(&cut, _)| cut < there + (to - from)) {
+            let start = at(&self.cuts.anchored);
+            for (&cut, &f) in self.cuts.anchored[start..].iter().zip(&self.cuts.anchors[start..]).take_while(|&(&cut, _)| cut < there + (to - from)) {
                 known.1.push(cut - there + from);
                 known.2.push(f);
             }
@@ -407,9 +437,11 @@ impl Known<'_> {
             for &(q, f) in cuts.iter().take_while(|&&(q, _)| q < upto) {
                 if let Some(j) = table.find(wanted, f) {
                     hit[j] = true;
-                    if keep {
+                    if keep != Keep::Anchors {
                         known.0.push((q, u32::try_from(j).expect("fewer")));
                     }
+                } else if keep == Keep::All {
+                    others.push((q, f));
                 }
                 if is_anchor(f) {
                     known.1.push(q);
@@ -430,9 +462,9 @@ impl Known<'_> {
                 }
             }
         }
-        let (wanted, anchor_cuts, anchors) = known;
+        let (wanted, anchored, anchors) = known;
         let table = Table::new(&anchors);
-        (hit, Known { data, wanted, anchor_cuts, anchors, table })
+        (hit, Known { data, cuts: Cuts { wanted, anchored, anchors, table } }, others)
     }
 }
 
@@ -541,45 +573,6 @@ fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u
     }
 }
 
-/// The places in sorted `a` of its elements also in sorted `b`: by merging where `a` is not
-/// much shorter.
-fn places(a: &[u64], b: &[u64]) -> Vec<u32> {
-    if a.len() * 16 < b.len() {
-        return (0..).zip(a).filter_map(|(j, f)| b.binary_search(f).is_ok().then_some(j)).collect();
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    for (j, &x) in (0..).zip(a) {
-        while i < b.len() && b[i] < x {
-            i += 1;
-        }
-        if i < b.len() && b[i] == x {
-            out.push(j);
-        }
-    }
-    out
-}
-
-/// Elements of sorted `a` not in sorted `b`.
-fn minus(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = Vec::new();
-    let mut j = 0;
-    for &x in a {
-        while j < b.len() && b[j] < x {
-            j += 1;
-        }
-        if j == b.len() || b[j] != x {
-            out.push(x);
-        }
-    }
-    out
-}
-
-/// The fingerprints a Chain keeps of version `k` of `window`, made when first needed.
-fn kept<'p>(prints: Option<&'p mut [Option<Vec<u64>>]>, window: &[&[u8]], k: usize) -> &'p [u64] {
-    prints.expect("kept fingerprints")[k].get_or_insert_with(|| fingerprints(window[k]))
-}
-
 /// Where the versions the encoder looks at start among the last `n` (of lengths `len`): the
 /// version before, and earlier ones nearest first, at most [`LOOK_BACK`] of them and
 /// [`LOOK_BYTES`] in all.
@@ -627,25 +620,64 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     let wanted: Vec<usize> = (start..n).rev().collect();
     let versions = rebuild(history, &wanted, usize::MAX)?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
-    Ok(encode_window(&window, None, new, options).0)
+    // The earlier versions are looked at once: the version before beside the new one, the
+    // others each beside the next newer one.
+    Ok(encode_window(&window, new, options, |before| {
+        let (prints, known) = known_new(new);
+        let (hit, mut last, _) = known.beside(before, &prints.distinct, &prints.table, Keep::Anchors);
+        let missing: Vec<u64> = prints.distinct.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
+        let table = Table::new(&missing);
+        let candidates = window[..window.len() - 1]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(_, &v)| v != before)
+            .map(|(k, &v)| {
+                let (hit, next, _) = last.beside(v, &missing, &table, Keep::Wanted);
+                last = next;
+                (k, (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect())
+            });
+        pick(&missing, candidates)
+    }))
+}
+
+/// Of the earlier versions (`candidates`, nearest first: index in the window and the places of
+/// the `missing` fingerprints each holds), greedily the one that supplies most of what is
+/// still missing, while one supplies at least [`MIN_GAIN`], at most [`MAX_OTHERS`]. Candidates
+/// are only looked at if that many are missing.
+fn pick(missing: &[u64], candidates: impl Iterator<Item = (usize, Vec<u32>)>) -> Vec<usize> {
+    let mut others = Vec::new();
+    if missing.len() < MIN_GAIN {
+        return others;
+    }
+    let mut candidates: Vec<(usize, Vec<u32>)> = candidates.collect();
+    let mut still = vec![true; missing.len()];
+    while others.len() < MAX_OTHERS {
+        let best = candidates
+            .iter()
+            .enumerate()
+            .map(|(i, (_, p))| (p.iter().filter(|&&j| still[j as usize]).count(), i))
+            .max_by_key(|&(gain, i)| (gain, core::cmp::Reverse(i)));
+        let Some((_, i)) = best.filter(|&(gain, _)| gain >= MIN_GAIN) else {
+            break;
+        };
+        let (k, p) = candidates.swap_remove(i);
+        for j in p {
+            still[j as usize] = false;
+        }
+        others.push(k);
+    }
+    others
 }
 
 /// A delta of `new` after the versions `window` (oldest first, the version before and the
-/// look-back as [`look_from`] bounds it; names reach back from its end); and the fingerprints
-/// of `new`. A caller that
-/// keeps the versions' fingerprints passes them in `prints` (those not known yet are added).
-fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, new: &[u8], options: Options) -> (Vec<u8>, Vec<u64>) {
+/// look-back as [`look_from`] bounds it; names reach back from its end), with the earlier
+/// versions (beyond the one before) `pick` names from their fingerprints, given the version
+/// before.
+fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOnce(&[u8]) -> Vec<usize>) -> Vec<u8> {
     let n = window.len();
-    // A Chain keeps every version's fingerprints (it looks at each up to 16 times), sorted;
-    // else earlier versions are looked at once, each beside the next newer one.
-    let (new_prints, beside) = if prints.is_some() {
-        (fingerprints(new), None)
-    } else {
-        let (p, table, known) = known_new(new);
-        (p, Some((table, known)))
-    };
     let Some(&before) = window.last() else {
-        return (encode_one(&[], new, options), new_prints);
+        return encode_one(&[], new, options);
     };
     let versions: Vec<Option<Cow<'_, [u8]>>> = window.iter().map(|&v| Some(Cow::Borrowed(v))).collect();
     let wanted: Vec<usize> = (0..n).rev().collect();
@@ -653,62 +685,14 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
     if before != new
         && let Some(&k) = wanted[1..].iter().find(|&&k| n - k <= 33 && window[k] == new)
     {
-        return (vec![ref_byte(n - k)], new_prints);
+        return vec![ref_byte(n - k)];
     }
-    // Of the missing fingerprints, the places of those version k holds: from its kept
-    // fingerprints, or beside the version known last (the next newer one looked at).
-    let held = |hit: Vec<bool>| -> Vec<u32> { (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect() };
-    let mut last = None;
-    let missing: Vec<u64> = match &beside {
-        Some((table, known)) => {
-            // The version before holds none of the missing fingerprints: it starts the walk
-            // with no wanted cuts.
-            let (hit, before_known) = known.beside(before, &new_prints, table, false);
-            last = Some(before_known);
-            new_prints.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect()
-        }
-        None => minus(&new_prints, kept(prints.as_deref_mut(), window, n - 1)),
-    };
-    let mut others: Vec<usize> = Vec::new();
-    if missing.len() >= MIN_GAIN && n > 1 {
-        let mut candidates: Vec<(usize, Vec<u32>)> = Vec::new();
-        let table = beside.is_some().then(|| Table::new(&missing));
-        for &k in &wanted[1..] {
-            if window[k] != before {
-                let found = match last.take() {
-                    Some(known) => {
-                        let (hit, next) = known.beside(window[k], &missing, table.as_ref().expect("a table"), true);
-                        last = Some(next);
-                        held(hit)
-                    }
-                    None => places(&missing, kept(prints.as_deref_mut(), window, k)),
-                };
-                candidates.push((k, found));
-            }
-        }
-        // Greedily, the version that supplies most of what is still missing.
-        let mut still = vec![true; missing.len()];
-        while others.len() < MAX_OTHERS {
-            let best = candidates
-                .iter()
-                .enumerate()
-                .map(|(i, (_, p))| (p.iter().filter(|&&j| still[j as usize]).count(), i))
-                .max_by_key(|&(gain, i)| (gain, core::cmp::Reverse(i)));
-            let Some((_, i)) = best.filter(|&(gain, _)| gain >= MIN_GAIN) else {
-                break;
-            };
-            let (k, p) = candidates.swap_remove(i);
-            for j in p {
-                still[j as usize] = false;
-            }
-            others.push(k);
-        }
-    }
+    let mut others = if n > 1 { pick(before) } else { Vec::new() };
     if new.len() <= SMALL_TRY && n > 1 {
-        return (small(&versions, &wanted, &others, new, options), new_prints);
+        return small(&versions, &wanted, &others, new, options);
     }
     if others.is_empty() {
-        return (encode_one(before, new, options), new_prints);
+        return encode_one(before, new, options);
     }
     others.sort_unstable_by(|a, b| b.cmp(a));
     let backs: Vec<usize> = core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect();
@@ -722,12 +706,13 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
     let inner = both.pop().expect("two deltas");
     let alone = both.pop().expect("two deltas");
     let out = layered(&backs, &inner);
-    (if out.len() < alone.len() { out } else { alone }, new_prints)
+    if out.len() < alone.len() { out } else { alone }
 }
 
 /// A version history encoded or decoded one version at a time: keeps the versions the encoder
 /// looks back at (the last 17, of at most 1 GiB beyond the latest) and their fingerprints, so
-/// each step costs one delta, not a rebuild of the history. Its deltas are those [`crate::encode`] makes after the same history.
+/// each step costs one delta, not a rebuild of the history. Its deltas are those
+/// [`crate::encode`] makes after the same history.
 ///
 /// ```
 /// let mut writer = ndelta::Chain::new(ndelta::Options::default());
@@ -740,14 +725,19 @@ fn encode_window(window: &[&[u8]], mut prints: Option<&mut [Option<Vec<u64>>]>, 
 #[derive(Debug, Clone)]
 pub struct Chain {
     options: Options,
-    window: alloc::collections::VecDeque<(Vec<u8>, Option<Vec<u64>>)>,
+    versions: alloc::collections::VecDeque<Vec<u8>>,
+    /// Each version's fingerprints, made when first needed.
+    prints: alloc::collections::VecDeque<Option<Prints>>,
+    /// Where the latest version's cuts are (all, as places in its fingerprints), if known: the
+    /// next version is compared with it and hashed only where they differ.
+    latest: Option<Cuts>,
 }
 
 impl Chain {
     /// An empty history.
     #[must_use]
     pub fn new(options: Options) -> Self {
-        Self { options, window: alloc::collections::VecDeque::new() }
+        Self { options, versions: alloc::collections::VecDeque::new(), prints: alloc::collections::VecDeque::new(), latest: None }
     }
 
     /// The history `history` continued: its last versions are rebuilt once.
@@ -766,21 +756,71 @@ impl Chain {
         let versions = rebuild(history, &wanted, usize::MAX)?;
         let mut chain = Self::new(options);
         for k in wanted {
-            chain.remember(versions[k].as_deref().expect("rebuilt").to_vec(), None);
+            chain.remember(versions[k].as_deref().expect("rebuilt").to_vec(), None, None);
         }
         Ok(chain)
     }
 
     /// The delta of `new` after the versions so far; `new` becomes the latest.
     pub fn push(&mut self, new: &[u8]) -> Vec<u8> {
-        let mut prints: Vec<Option<Vec<u64>>> = self.window.iter_mut().map(|(_, p)| p.take()).collect();
-        let window: Vec<&[u8]> = self.window.iter().map(|(v, _)| &v[..]).collect();
-        let (delta, new_prints) = encode_window(&window, Some(&mut prints), new, self.options);
-        for ((_, kept), p) in self.window.iter_mut().zip(prints) {
-            *kept = p;
-        }
-        self.remember(new.to_vec(), Some(new_prints));
+        let window: Vec<&[u8]> = self.versions.iter().map(|v| &v[..]).collect();
+        let (prints, latest) = (&mut self.prints, &mut self.latest);
+        let mut made = None;
+        let delta = encode_window(&window, new, self.options, |before| {
+            // The new version beside the version before: its cuts where they match are the
+            // version before's, and the missing fingerprints are those of the cuts hashed where
+            // they differ that the version before lacks.
+            let n = window.len();
+            let (held, cuts) = if let (Some(p), Some(cuts)) = (prints[n - 1].take(), latest.take()) {
+                (p, cuts)
+            } else {
+                let (p, known) = known_new(before);
+                (p, known.cuts)
+            };
+            let (hit, known, others) = Known { data: before, cuts }.beside(new, &held.distinct, &held.table, Keep::All);
+            let fresh: Vec<u64> = others.iter().map(|&(_, f)| f).collect();
+            let (missing, _, fresh_place) = Table::distinct(&fresh);
+            made = Some(Self::made(&held, &hit, known.cuts, &others, &missing, &fresh_place));
+            prints[n - 1] = Some(held);
+            let candidates = (0..n - 1).rev().filter(|&k| window[k] != before).map(|k| {
+                let p = prints[k].get_or_insert_with(|| Prints::of(window[k]));
+                (k, (0..).zip(&missing).filter_map(|(j, &f)| p.holds(f).then_some(j)).collect())
+            });
+            pick(&missing, candidates)
+        });
+        let (p, cuts) = made.map_or((None, None), |(p, c)| (Some(p), Some(c)));
+        self.remember(new.to_vec(), p, cuts);
         delta
+    }
+
+    /// The new version's fingerprints and cuts from those beside the version before
+    /// (`held`): its fingerprints are those of the version before it holds (`hit`) and the
+    /// `missing` ones; `cuts` (places among the version before's) and `others` (places in
+    /// `fresh_place`) both name them.
+    fn made(held: &Prints, hit: &[bool], cuts: Cuts, others: &[(usize, u64)], missing: &[u64], fresh_place: &[u32]) -> (Prints, Cuts) {
+        let mut place = vec![u32::MAX; held.distinct.len()];
+        let mut distinct = Vec::with_capacity(missing.len() + hit.len());
+        for (j, &f) in held.distinct.iter().enumerate() {
+            if hit[j] {
+                place[j] = u32::try_from(distinct.len()).expect("fewer");
+                distinct.push(f);
+            }
+        }
+        let first = u32::try_from(distinct.len()).expect("fewer");
+        distinct.extend_from_slice(missing);
+        // Both lists of cuts are increasing: merged.
+        let mut wanted = Vec::with_capacity(cuts.wanted.len() + others.len());
+        let mut fresh = others.iter().zip(fresh_place).map(|(&(cut, _), &m)| (cut, first + m)).peekable();
+        for (cut, j) in cuts.wanted {
+            while let Some(&f) = fresh.peek().filter(|&&(c, _)| c < cut) {
+                wanted.push(f);
+                fresh.next();
+            }
+            wanted.push((cut, place[j as usize]));
+        }
+        wanted.extend(fresh);
+        let table = Table::new(&distinct);
+        (Prints { distinct, table }, Cuts { wanted, ..cuts })
     }
 
     /// The version `delta` (made after the versions so far) rebuilds; it becomes the latest.
@@ -799,18 +839,21 @@ impl Chain {
     ///
     /// As [`Chain::read`], and [`Error::TooLarge`].
     pub fn read_with_limit(&mut self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-        let history: Vec<Version> = self.window.iter().map(|(v, _)| Version::Data(v)).collect();
+        let history: Vec<Version> = self.versions.iter().map(|v| Version::Data(v)).collect();
         let data = decode(&history, delta, limit)?;
-        self.remember(data.clone(), None);
+        self.remember(data.clone(), None, None);
         Ok(data)
     }
 
-    /// Keeps `version` as the latest, with its fingerprints if known, and of the others those
-    /// the encoder looks at.
-    fn remember(&mut self, version: Vec<u8>, prints: Option<Vec<u64>>) {
-        self.window.push_back((version, prints));
-        let start = look_from(self.window.len(), |k| self.window[k].0.len());
-        self.window.drain(..start);
+    /// Keeps `version` as the latest, with its fingerprints and cuts if known, and of the
+    /// others those the encoder looks at.
+    fn remember(&mut self, version: Vec<u8>, prints: Option<Prints>, cuts: Option<Cuts>) {
+        self.versions.push_back(version);
+        self.prints.push_back(prints);
+        self.latest = cuts;
+        let start = look_from(self.versions.len(), |k| self.versions[k].len());
+        self.versions.drain(..start);
+        self.prints.drain(..start);
     }
 }
 
@@ -989,7 +1032,7 @@ mod tests {
     #[test]
     fn fingerprints_match_one_chain_of_hashes() {
         // The four-lane gear hash finds the cuts one chain over the whole data finds.
-        fn reference(data: &[u8]) -> Vec<u64> {
+        fn reference_cuts(data: &[u8]) -> Vec<(usize, u64)> {
             let mut gear = [0u64; 256];
             let mut state = 0x9e37_79b9_7f4a_7c15u64;
             for g in &mut gear {
@@ -1006,9 +1049,13 @@ mod tests {
                     let low = u64::from_le_bytes(data[at - 16..at - 8].try_into().unwrap());
                     let high = u64::from_le_bytes(data[at - 8..at].try_into().unwrap());
                     let f = (low.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ high).wrapping_mul(0xd6e8_feb8_6659_fd93);
-                    out.push(f ^ (f >> 32));
+                    out.push((at, f ^ (f >> 32)));
                 }
             }
+            out
+        }
+        fn reference(data: &[u8]) -> Vec<u64> {
+            let mut out: Vec<u64> = reference_cuts(data).into_iter().map(|(_, f)| f).collect();
             out.sort_unstable();
             out.dedup();
             out
@@ -1016,15 +1063,17 @@ mod tests {
         let data = text(9, 3000);
         for len in [0, 15, 16, 17, 100, 1023, 1024, 1025, 4 * 256 - 1, 4 * 256, 4 * 256 + 3, 5000, 70_001, data.len()] {
             let part = &data[..len];
-            assert_eq!(fingerprints(part), reference(part), "length {len}");
-            let mut distinct = known_new(part).0;
+            let mut distinct = Prints::of(part).distinct;
+            distinct.sort_unstable();
+            assert_eq!(distinct, reference(part), "length {len}");
+            let mut distinct = known_new(part).0.distinct;
             distinct.sort_unstable();
             assert_eq!(distinct, reference(part), "length {len}");
         }
         // Earlier versions beside a new one and each beside the next: edited in place, by
         // insertions and deletions, cut, and unrelated; all its fingerprints wanted, or some.
         let new = text(10, 2000);
-        let (prints, table, known) = known_new(&new);
+        let (Prints { distinct: prints, table }, known) = known_new(&new);
         let mut state = 5u64;
         let mut rand = move |n: usize| {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -1048,17 +1097,23 @@ mod tests {
         }
         let held = |wanted: &[u64], data: &[u8]| -> Vec<bool> { wanted.iter().map(|f| reference(data).binary_search(f).is_ok()).collect() };
         for (i, data) in earlier.iter().enumerate() {
-            assert_eq!(known.beside(data, &prints, &table, false).0, held(&prints, data), "version {i}");
+            assert_eq!(known.beside(data, &prints, &table, Keep::Anchors).0, held(&prints, data), "version {i}");
+            // All its cuts: those of the new version's fingerprints (as their places), and the
+            // others.
+            let (_, all, others) = known.beside(data, &prints, &table, Keep::All);
+            let mut cuts: Vec<(usize, u64)> = all.cuts.wanted.iter().map(|&(cut, j)| (cut, prints[j as usize])).chain(others).collect();
+            cuts.sort_unstable();
+            assert_eq!(cuts, reference_cuts(data), "version {i}");
         }
         // As the encoder looks: the fingerprints the version before lacks, wanted from the
         // others, each beside the one looked at before it.
         let before = &earlier[earlier.len() - 4];
-        let (hit, mut last) = known.beside(before, &prints, &table, false);
+        let (hit, mut last, _) = known.beside(before, &prints, &table, Keep::Anchors);
         let missing: Vec<u64> = prints.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
         assert!(missing.len() > 100);
         let missing_table = Table::new(&missing);
         for (i, data) in earlier.iter().enumerate() {
-            let (hit, next) = last.beside(data, &missing, &missing_table, true);
+            let (hit, next, _) = last.beside(data, &missing, &missing_table, Keep::Wanted);
             assert_eq!(hit, held(&missing, data), "version {i}");
             last = next;
         }
