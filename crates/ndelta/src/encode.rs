@@ -1851,6 +1851,11 @@ struct Parser<'a> {
     good: usize,
     /// Where the optimal parse starts in `new` (the data before it can be copied from).
     begin: usize,
+    /// Whether the parse codes its operations with the adaptive model as it goes: where its
+    /// prices come from that model. Parses priced with the static tables leave the coding to
+    /// whoever needs it (level 2 keeps text in the fast layout, level 3 codes both layouts
+    /// from the operations).
+    codes: bool,
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -2690,15 +2695,7 @@ impl Parser<'_> {
                     if crate::sync::env("NDTRACE") {
                         eprintln!("{i} lit {:?}", self.new[i] as char);
                     }
-                    let ctx = self.literal_context(i);
-                    let matched = self.st.match_byte(self.base, &self.new[..i]);
-                    self.model.encode_literal(
-                        &mut self.enc,
-                        &mut self.st,
-                        ctx,
-                        self.new[i],
-                        matched,
-                    );
+                    self.code_literal(i);
                     self.record_literal();
                 }
                 Some(src) => {
@@ -2750,13 +2747,35 @@ impl Parser<'_> {
                     if crate::sync::env("NDTRACE") {
                         eprintln!("{i} copy {src:?} len {len} reps {:?}", self.st.reps);
                     }
-                    let ctx = self.prev(i);
-                    self.model
-                        .encode_copy(&mut self.enc, &mut self.st, (src, len), ctx, self.base);
+                    self.code_copy(i, src, len);
                     self.ops.push((Some(src), len));
                 }
             }
             i += len;
+        }
+    }
+
+    /// Codes the literal at `i` if the parse codes as it goes, else only moves the state on.
+    fn code_literal(&mut self, i: usize) {
+        if self.codes {
+            let ctx = self.literal_context(i);
+            let matched = self.st.match_byte(self.base, &self.new[..i]);
+            self.model
+                .encode_literal(&mut self.enc, &mut self.st, ctx, self.new[i], matched);
+        } else {
+            self.st.push_literal();
+        }
+    }
+
+    /// Codes the copy of `len` bytes from `src` at `i` as [`Parser::code_literal`] does
+    /// literals.
+    fn code_copy(&mut self, i: usize, src: Src, len: usize) {
+        if self.codes {
+            let ctx = self.prev(i);
+            self.model
+                .encode_copy(&mut self.enc, &mut self.st, (src, len), ctx, self.base);
+        } else {
+            self.st.apply(src, len);
         }
     }
 
@@ -3793,7 +3812,7 @@ impl<'a> Shared<'a> {
         let models = self.parse_models(cfg, new);
         let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
         model.set_up(models, base, new.len());
-        if !cfg.greedy {
+        if !cfg.greedy && !cfg.fast {
             model.seed_literals(base);
         }
         Parser {
@@ -3852,6 +3871,7 @@ impl<'a> Shared<'a> {
                 0
             },
             begin: 0,
+            codes: !cfg.fast,
         }
     }
 
@@ -4029,9 +4049,9 @@ impl<'a> Shared<'a> {
         if crate::sync::env("NDOPS") {
             stats::dump_ops(new, &ops, cursor);
         }
-        // The greedy parser does not code as it goes.
+        // The greedy parser and those priced with the static tables do not code as they go.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
-        let inline = (!cfg.greedy && !cfg.approx_parse).then(|| parser.enc.finish(header));
+        let inline = (!cfg.greedy && !cfg.approx_parse && parser.codes).then(|| parser.enc.finish(header));
         #[cfg(feature = "research")]
         if crate::sync::env("NDSPLIT") && !cfg.approx_parse {
             let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
