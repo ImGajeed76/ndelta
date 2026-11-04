@@ -597,9 +597,10 @@ impl OpProbs {
         }
     }
 
-    /// The probabilities the trained priors start from.
+    /// The probabilities the trained priors start from (boxed: a `OnceLock` static is not
+    /// zero at start, so its value would take its 28 KB in the binary).
     fn trained() -> &'static Self {
-        static TRAINED: OnceLock<OpProbs> = OnceLock::new();
+        static TRAINED: OnceLock<Box<OpProbs>> = OnceLock::new();
         TRAINED.get_or_init(|| {
             let mut probs = Self::cold();
             let mut i = 0;
@@ -617,7 +618,7 @@ impl OpProbs {
             probs.len_predicted = [[crate::rc::make_prob(PREDICT_PRIOR, PRIOR_COUNT); 3]; 2];
             probs.len_rest = [crate::rc::make_prob(REST_PRIOR, PRIOR_COUNT); 3];
             probs.is_target_again = [crate::rc::make_prob(AGAIN_PRIOR, PRIOR_COUNT); STATES];
-            probs
+            Box::new(probs)
         })
     }
 }
