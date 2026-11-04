@@ -48,6 +48,18 @@ const CLUSTER_SPAN: usize = 256;
 const RECORD_SEARCH: usize = 64 << 10;
 /// Base bytes before and after a cluster's first change that identify its record.
 const KEY_SIDE: usize = 4;
+/// The search for the next record scans this far; past it, where searches keep missing
+/// (records that do not repeat their keys), it may use a [`KeyIndex`] of the window.
+const RECORD_SCAN: usize = 1 << 10;
+/// Instructions (in sixteenths) of a scanned byte, a stop at the searched byte and a position
+/// linked in the index, measured.
+const SCAN_BYTE: u64 = 7;
+const SCAN_STOP: u64 = 960;
+const LINK: u64 = 288;
+const KEY_BITS: u32 = 15;
+/// The index links this many positions at a time, so that a near match costs little.
+const LINK_STEP: usize = 1 << 10;
+const NONE: u32 = u32::MAX;
 /// Difference contexts: previous difference and carry inside a field, then the start of a
 /// field.
 const DIFF_CONTEXTS: usize = 512 + 256;
@@ -101,12 +113,18 @@ pub(crate) struct Approx {
     same: [FineProb; 2],
     /// Distances from the end of a cluster's span to the next change.
     gaps: NumCoder,
-    /// The base bytes around the last cluster's first change.
+    /// The base bytes around the last cluster's first change, and its base position.
     key: Option<[u8; 2 * KEY_SIDE]>,
+    key_at: usize,
     /// Whether the next change is where the base next has those bytes.
     as_predicted: FineProb,
     /// Byte frequencies in a sample of the base, to search for a record's rarest byte.
     byte_counts: Option<[u32; 256]>,
+    /// Where the last search past [`RECORD_SCAN`] that missed started, what scanning the run
+    /// of such misses close one after the other cost, and the index they use.
+    last_miss: usize,
+    missed: u64,
+    keys: Option<Box<KeyIndex>>,
     /// Recent differences, and recent target shifts of relative references.
     words: [[u32; WORDS]; 2],
     /// Whether a field's word difference is a recent one, after a field that was or not.
@@ -172,8 +190,12 @@ impl Approx {
             same: [0; 2],
             gaps: NumCoder::new(),
             key: None,
+            key_at: 0,
             as_predicted: 0,
             byte_counts: None,
+            last_miss: usize::MAX,
+            missed: 0,
+            keys: None,
             words: [[0; WORDS]; 2],
             word_hit: [0; 2],
             last_hit: false,
@@ -338,23 +360,53 @@ impl Approx {
         let pivot = (0..2 * KEY_SIDE)
             .min_by_key(|&j| counts[usize::from(key[j])])
             .unwrap_or(KEY_SIDE);
-        let mut m = q.max(KEY_SIDE);
+        let start = q.max(KEY_SIDE);
         let end = (q + limit.min(RECORD_SEARCH)).min(base.len().saturating_sub(KEY_SIDE));
-        while m < end {
-            let from = m - KEY_SIDE + pivot;
-            m += find_byte(&base[from..end - KEY_SIDE + pivot], key[pivot])?;
-            if base[m - KEY_SIDE..m + KEY_SIDE] == key {
-                return Some(m - q);
-            }
-            m += 1;
+        let near = end.min(start + RECORD_SCAN);
+        let stops = match find_key(base, key, pivot, start, near) {
+            Ok(m) => return Some(m - q),
+            Err(stops) => stops,
+        };
+        if near >= end {
+            return None;
         }
-        None
+        // Scanning the whole window per change made such data decode at 400+ instructions a
+        // byte. The index links each base position once: it pays where linking up to the
+        // window's end costs less than scanning it, as dear as its first part was. A new
+        // index, linked from where the key was taken, once a run of misses closer together
+        // than that has cost as much in scans: at most twice the cheaper of the two.
+        let wide = |n: usize| n as u64;
+        let scan = wide(end - near) * (SCAN_BYTE * wide(RECORD_SCAN) + SCAN_STOP * wide(stops));
+        let link = |positions: usize| wide(positions) * LINK * wide(RECORD_SCAN);
+        let dense = near
+            .checked_sub(self.last_miss)
+            .is_some_and(|d| d < RECORD_SEARCH && link(d) < scan);
+        let at = self.key_at;
+        // The index finds the key from where it was taken, within its ring.
+        let use_index = at < near
+            && end - at <= RING
+            && match self.keys.as_ref().filter(|keys| keys.covers(at)) {
+                Some(keys) => link(end.saturating_sub(keys.hi)) < scan,
+                None => dense && self.missed >= link(end - at),
+            };
+        let found = if use_index {
+            let keys = self.keys.get_or_insert_with(|| Box::new(KeyIndex::new()));
+            keys.find(base, key, at, (near, end))
+        } else {
+            find_key(base, key, pivot, near, end).ok()
+        };
+        if found.is_none() {
+            self.missed = if dense && !use_index { self.missed.saturating_add(scan) } else { 0 };
+            self.last_miss = near;
+        }
+        found.map(|m| m - q)
     }
 
     fn set_key(&mut self, base: &[u8], q: usize) {
         self.key = base
             .get(q.wrapping_sub(KEY_SIDE)..q + KEY_SIDE)
             .and_then(|bytes| bytes.try_into().ok());
+        self.key_at = q;
     }
 
     /// The first difference of the last cluster, to guess a new cluster's first one.
@@ -1302,9 +1354,22 @@ impl Approx {
                 k += 1;
                 continue;
             };
-            let c = self.cluster_context(base, src + k, p, predicted);
+            let changed = if self.prev_changed {
+                let c = self.cluster_context(base, src + k, p, predicted);
+                dec.fine_bit(&mut self.changed[c])
+            } else {
+                let end = (self.cluster_start + CLUSTER_SPAN - at).min(len);
+                let Some(one) = self.cluster_run(dec, base, (src, at), k, end) else {
+                    k = end;
+                    continue;
+                };
+                k = one;
+                true
+            };
+            let p = at + k;
             let mut diff = 0;
-            if dec.fine_bit(&mut self.changed[c]) {
+            if changed {
+                let predicted = self.prev_cluster[p - self.cluster_start];
                 diff = self.decode_change(dec, base, src + k, predicted)?;
                 out[p] = out[p].wrapping_add(diff);
             }
@@ -1312,6 +1377,37 @@ impl Approx {
             k += 1;
         }
         Ok(())
+    }
+
+    /// As [`Approx::unchanged_run`], inside the open cluster up to copy offset `end`.
+    #[inline(never)]
+    fn cluster_run(
+        &mut self,
+        dec: &mut Decoder<'_>,
+        base: &[u8],
+        (src, at): (usize, usize),
+        k: usize,
+        end: usize,
+    ) -> Option<usize> {
+        let [c0, c1, c2] = self.changes;
+        // Output positions where the gap since the last change repeats one of the last two.
+        let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
+        let (ahead, start) = (self.ahead, self.cluster_start);
+        let (prev, history) = (&self.prev_cluster, &self.history);
+        dec.fine_until_one(&mut self.changed, (k, end), |k| {
+            let (q, p) = (src + k, at + k);
+            let before = if q > 0 { base[q - 1] } else { 0 };
+            let around = if ahead {
+                (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
+            } else {
+                before
+            };
+            let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
+            let offset = (p - start) % CLUSTER_SPAN;
+            (usize::from(around) * 2 * PERIODS + period) * CLUSTER_STATES
+                + (usize::from(history[offset]) << 1)
+                + usize::from(prev[offset] != 0)
+        })
     }
 }
 
@@ -1849,6 +1945,108 @@ fn sample_byte_counts(data: &[u8]) -> [u32; 256] {
     counts
 }
 
+/// The first `m` in `from..end` where `base[m - KEY_SIDE..m + KEY_SIDE]` is `key`, searching
+/// for its byte `pivot` (the rarest stops least often; any finds the same match); else how
+/// often it stopped.
+fn find_key(base: &[u8], key: [u8; 2 * KEY_SIDE], pivot: usize, from: usize, end: usize) -> Result<usize, usize> {
+    let (mut m, mut stops) = (from, 0);
+    while m < end {
+        let at = m - KEY_SIDE + pivot;
+        let Some(skip) = find_byte(&base[at..end - KEY_SIDE + pivot], key[pivot]) else {
+            break;
+        };
+        m += skip;
+        if base[m - KEY_SIDE..m + KEY_SIDE] == key {
+            return Ok(m);
+        }
+        m += 1;
+        stops += 1;
+    }
+    Err(stops)
+}
+
+/// The base's keys ([`KEY_SIDE`] bytes either side of a position) from `lo` to `hi`: each
+/// position linked to the next with the same hash, through a ring of slots (position modulo
+/// the ring), so a key is found from where it was taken.
+#[derive(Debug)]
+struct KeyIndex {
+    lo: usize,
+    hi: usize,
+    /// Per hash, the last position with it, less `lo`.
+    last: Box<[u32; 1 << KEY_BITS]>,
+    next: Box<[u32; RING]>,
+}
+
+const RING: usize = 2 * RECORD_SEARCH;
+
+/// A boxed array of [`NONE`], built on the heap.
+fn unset<const N: usize>() -> Box<[u32; N]> {
+    vec![NONE; N].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
+}
+
+impl KeyIndex {
+    fn new() -> Self {
+        Self {
+            lo: usize::MAX,
+            hi: 0,
+            last: unset(),
+            next: unset(),
+        }
+    }
+
+    /// Whether position `at` is linked.
+    fn covers(&self, at: usize) -> bool {
+        (self.lo..self.hi).contains(&at) && self.hi - at <= RING
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn hash(key: [u8; 2 * KEY_SIDE]) -> usize {
+        (u64::from_le_bytes(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - KEY_BITS)) as usize
+    }
+
+    /// As [`find_key`] over `from..end`, following the links from `at` (before `from`, at
+    /// most [`RING`] before `end`), where the base holds `key`. Links only as far as needed.
+    fn find(&mut self, base: &[u8], key: [u8; 2 * KEY_SIDE], at: usize, (from, end): (usize, usize)) -> Option<usize> {
+        if !self.covers(at) || end - self.lo >= NONE as usize {
+            self.last.fill(NONE);
+            (self.lo, self.hi) = (at, at);
+        }
+        let mut m = at;
+        loop {
+            while m >= self.hi || self.next[m % RING] == NONE {
+                if self.hi >= end {
+                    return None;
+                }
+                self.link(base, end.min(self.hi + LINK_STEP));
+            }
+            m += (self.next[m % RING] as usize).wrapping_sub(m) % RING;
+            if m >= end {
+                return None;
+            }
+            if m >= from && base[m - KEY_SIDE..m + KEY_SIDE] == key {
+                return Some(m);
+            }
+        }
+    }
+
+    /// Links the positions from `hi` to `to`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn link(&mut self, base: &[u8], to: usize) {
+        let lo = self.lo;
+        for (m, key) in (self.hi..to).zip(base[self.hi - KEY_SIDE..to + KEY_SIDE].windows(2 * KEY_SIDE)) {
+            let h = Self::hash(key.try_into().unwrap_or_default());
+            self.next[m % RING] = NONE;
+            let last = self.last[h] as usize;
+            if last != NONE as usize && m - (lo + last) < RING {
+                self.next[(lo + last) % RING] = (m % RING) as u32;
+            }
+            self.last[h] = (m - lo) as u32;
+        }
+        self.hi = to;
+    }
+}
+
 /// The position of the first `byte` in `hay`, 32 bytes at a time.
 fn find_byte(hay: &[u8], byte: u8) -> Option<usize> {
     // Compares of fixed-size chunks folded into a mask become vector compares.
@@ -1932,7 +2130,7 @@ fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use crate::prelude::*;
-    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, PERIODS, field_class};
+    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, field_class};
     use crate::rc::{Decoder, Encoder};
 
     /// Bytes rich in x86-64 reference leads (E8, E9, 0F 8x, RIP-relative `ModRM` bytes after
@@ -2012,6 +2210,54 @@ mod tests {
             model.decode(&mut dec, &base, at, &mut out, at).unwrap();
         }
         assert_eq!(out, new);
+    }
+
+    /// The search for the next record finds what a scan of its whole window finds, also
+    /// where the index slides, starts over or is left for a scan: on digits whose keys
+    /// rarely repeat, short and long records of a fixed layout and zeros.
+    #[test]
+    fn record_search_matches_a_scan() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        let mut base: Vec<u8> = (0..400_000).map(|_| b'0' + next(10) as u8).collect();
+        for (i, b) in base[100_000..200_000].iter_mut().enumerate() {
+            if i % 37 != 5 {
+                *b = b"2020-01-03,00-04,3988681,0,0,0,0\n,,,,"[i % 37];
+            }
+        }
+        base[250_000..280_000].fill(0);
+        for i in 300_000..base.len() {
+            base[i] = base[i - 2900];
+        }
+        let mut model = Approx::new(false, true);
+        let (mut q, mut hits) = (0usize, 0);
+        for _ in 0..3000 {
+            q = match next(40) {
+                0 => q.saturating_sub(next(80_000)),
+                1 => next(base.len()),
+                _ => q + next(1500),
+            } % (base.len() - 16);
+            let at = match next(20) {
+                0 => q + next(100),
+                1 => q.saturating_sub(next(150_000)),
+                _ => q.saturating_sub(next(600)),
+            };
+            model.set_key(&base, at.clamp(KEY_SIDE, base.len() - KEY_SIDE));
+            let key = model.key.unwrap();
+            let limit = next(100_000);
+            let end = (q + limit.min(RECORD_SEARCH)).min(base.len() - KEY_SIDE);
+            let want = (q.max(KEY_SIDE)..end)
+                .find(|&m| base[m - KEY_SIDE..m + KEY_SIDE] == key)
+                .map(|m| m - q);
+            assert_eq!(model.predicted_gap(&base, q, limit), want, "{q} {at} {limit}");
+            hits += usize::from(want.is_some_and(|m| m > RECORD_SCAN));
+        }
+        assert!(hits > 100 && model.keys.is_some(), "{hits}");
     }
 
     /// Words moved by a few recurring amounts, at every alignment, up to the copy's end.
