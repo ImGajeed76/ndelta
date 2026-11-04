@@ -103,6 +103,49 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Fair re-run of milestone 13's sets with the fast settings of the other tools** (2026-11-04,
+ndelta `bc0f293c`; zstd `--patch-from` -3 and -9, brotli -D -q5 and -q9 and xdelta3 -1 added to
+the tools below, every ndelta level, and ndelta on one core next to all cores; the other tools'
+rows from milestone 13, same files and machine). c = ndelta's total size ÷ the smallest other
+tool's; s = the fastest other tool's encode or decode time ÷ ndelta's (above 1: ndelta faster);
+all cores:
+
+| group (pairs) | level 1: c / s encode / s decode | level 3 | level 5 |
+|---|---|---|---|
+| data (368) | 1.19 / 0.82 / 1.04 | 0.90 / 0.20 / 0.93 | 0.84 / 0.03 / 0.68 |
+| documents (320) | 1.21 / 0.71 / 1.02 | 1.01 / 0.23 / 0.87 | 0.97 / 0.11 / 0.63 |
+| source (1,068) | 1.22 / 0.86 / 1.07 | 0.99 / 0.29 / 0.95 | 0.95 / 0.11 / 0.74 |
+| fonts (148) | 1.33 / 1.00 / 1.07 | 0.82 / 0.12 / 0.37 | 0.77 / 0.02 / 0.32 |
+| images (364) | 1.05 / 0.76 / 1.03 | 0.52 / 0.03 / 0.21 | 0.48 / 0.01 / 0.20 |
+| Linux x64 executables (66) | 1.08 / 0.77 / 1.26 | 0.85 / 0.06 / 0.33 | 0.80 / 0.01 / 0.22 |
+| Windows x64 executables (63) | 1.23 / 0.69 / 0.87 | 0.96 / 0.06 / 0.28 | 0.92 / 0.01 / 0.21 |
+| Arch packages (144) | 1.00 / 0.86 / 1.21 | 1.00 / 0.04 / 1.00 | 1.00 / 0.01 / 1.06 |
+
+With the fast presets in the comparison, ndelta wins 90 of the 96 scenario cells (milestone 13's
+108 of 108 were against the slow presets only). The fast end is on par, not ahead: against
+`zstd -3 --patch-from` on source files, level 0 is 1.26x its size at 0.83x its encode time and
+level 1 0.90x at 1.16x (level 1 sits on about zstd -9's size/encode front); ndelta decodes
+faster. Arch packages: only level 6, which rebuilds the zstd -19/-20 frames, is clearly smaller
+(146.8 MB against 231.1 MB for decompress, zstd --patch-from, recompress; 4,513 s against 1,492 s
+to encode).
+
+**Histories: a version after several earlier ones** (2026-11-04). 120 files' own git histories
+(20-50 versions each, one file per repository, from the held-out text set's projects), stored as
+the first version plus one delta per version, every version checked. ndelta gets the last 16
+versions as a history; the other tools get them joined into one base (the best other tool in
+every kind is `brotli -q11 -D` that way). Storage ÷ the best other tool, total / median per file:
+
+| kind (chains, versions) | ndelta -5, history | ndelta -3, history | ndelta -3, previous version only | zstd -19, joined |
+|---|---|---|---|---|
+| data (39, 1,826) | 0.80 / 0.89 | 0.89 / 0.94 | 1.08 / 0.97 | 1.04 / 1.11 |
+| documents (40, 1,764) | 0.81 / 0.80 | 0.87 / 0.84 | 1.03 / 0.88 | 1.08 / 1.13 |
+| source (40, 1,894) | 0.66 / 0.75 | 0.74 / 0.79 | 0.84 / 0.84 | 1.13 / 1.11 |
+
+Level 3 encodes 3-5x faster than brotli -q11 here and reads the newest version from the first
+version and all deltas in one call. On the held-out text set's cases (last version after all
+earlier ones, every tool), level 3 is 0.83 / 0.89 / 0.86 of the best other tool on data /
+documents / source, against 0.90 / 1.01 / 0.99 with one base.
+
 **Milestone 13: four fresh held-out sets and the release tarballs** (2026-11-01, ndelta `f4668636`,
 every other tool on every pair, each set looked at once, same tools and command lines as below; c = ndelta's total
 size ÷ the smallest other tool's, the scenario columns = ndelta's time ÷ the fastest other
