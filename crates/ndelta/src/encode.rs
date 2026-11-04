@@ -130,19 +130,29 @@ fn product(word: u64, len: usize) -> u64 {
     (word << (64 - 8 * len as u32)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// [`slot_hash`] and the next 32 bits of the same product below it, whose top ones tag a
-/// slot ([`Index::tag_mask`]).
-#[inline]
+/// [`slot_hash`] and 32 more bits of the same product, whose top ones tag a slot
+/// ([`Index::tag_mask`]): the bits just below the bucket, but no higher than those that
+/// depend on the first `MIN` bytes alone. The key's bytes enter the product from bit
+/// `64 - 8 * LEN` up, and the bits of a product below some bit depend only on the factors'
+/// bits below it: keys that start with the same `MIN` bytes have the same tag, so a candidate
+/// with another tag matches fewer than `MIN` bytes.
+#[inline(always)]
 #[allow(clippy::cast_possible_truncation)]
-fn slot_hash_tag<const LEN: usize>(data: &[u8], pos: usize, bits: u32) -> (usize, u32) {
-    let product = if LEN <= 8 {
-        product(read_u64(data, pos), LEN)
-    } else {
-        let tail = read_u64(data, pos + LEN - 8).rotate_left(23);
-        product(read_u64(data, pos) ^ tail.wrapping_mul(0xFF51_AFD7_ED55_8CCD), 8)
-    };
-    ((product >> (64 - bits)) as usize, (product << bits >> 32) as u32)
+fn slot_hash_tag<const LEN: usize, const MIN: usize>(data: &[u8], pos: usize, bits: u32) -> (usize, u32) {
+    split_product::<LEN, MIN>(product(read_u64(data, pos), LEN), bits)
 }
+
+/// The bucket and the tag bits ([`slot_hash_tag`]) of a key's hash product (keys of up to
+/// eight bytes: [`Index::with_tags`] checks).
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+fn split_product<const LEN: usize, const MIN: usize>(product: u64, bits: u32) -> (usize, u32) {
+    let below = 64u32.saturating_sub(8 * LEN.saturating_sub(MIN) as u32).min(64 - bits);
+    ((product >> (64 - bits)) as usize, (product << (64 - below) >> 32) as u32)
+}
+
+/// Tags take at most this many of a slot's high bits.
+const TAG_BITS: u32 = 8;
 
 /// Index tables hold at most `1 << MAX_SLOTS_LOG2` positions (256 MiB at 4 bytes each); larger
 /// inputs overwrite older entries instead of growing memory further.
@@ -177,8 +187,9 @@ const fn index_shift(len: usize) -> u32 {
 }
 
 /// Dropped index tables, reused so that a new one is cleared in memory already mapped
-/// instead of faulting in fresh zeroed pages; each with a bound on the slot values it holds.
-type Spare = Vec<(Vec<u32>, u32)>;
+/// instead of faulting in fresh zeroed pages; each with a bound on the slot values it holds
+/// and its tags' mask.
+type Spare = Vec<(Vec<u32>, u32, u32)>;
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -328,7 +339,10 @@ fn word_match(src: &[u8], p: usize, new: &[u8], i: usize, here: u64, limit: usiz
 /// starts with its floor above every value it held, so it needs no clearing: for a small edit
 /// in a large file, clearing took longer than the rest of the encode. Data longer than
 /// `MAX_INDEXED` holds positions divided by `1 << shift`, inserted at multiples of it.
-struct Index<const LEN: usize, const TAGS: bool = false> {
+///
+/// With `TAG_MIN` above 0 the slots' free high bits hold tags ([`Index::tag_mask`]) that rule
+/// out candidates matching fewer than `TAG_MIN` bytes ([`slot_hash_tag`]).
+struct Index<const LEN: usize, const TAG_MIN: usize = 0> {
     slots: Vec<u32>,
     bits: u32,
     ways: usize,
@@ -339,19 +353,20 @@ struct Index<const LEN: usize, const TAGS: bool = false> {
     /// Bound on the values this table may hold: `floor` plus the data length plus one.
     top: u32,
     /// The high bits of each slot that hold a tag of its bytes' hash rather than the value
-    /// (0: none; at most 8, those that `top` leaves free): [`Index::bucket_tagged`] passes
-    /// over the candidates whose tag differs, which cannot match, without reading them (in a
-    /// large base each such read was a cache miss, and most searches of binary data match
-    /// none).
+    /// (0: none; at most `TAG_BITS`, as many as the data's length leaves free, so that the
+    /// same length always has the same tags; a reused table goes on above the values it held
+    /// while they fit below the tags, and is cleared otherwise): [`Index::bucket_tagged`]
+    /// passes over the candidates whose tag differs, which cannot match, without reading them
+    /// (in a large base each such read was a cache miss, and most searches of binary data match
+    /// none). Each bit counts: two bits fewer above 4 M positions made level 1 3.5% slower on
+    /// executables.
     tag_mask: u32,
 }
 
-impl<const LEN: usize, const TAGS: bool> Drop for Index<LEN, TAGS> {
+impl<const LEN: usize, const TAG_MIN: usize> Drop for Index<LEN, TAG_MIN> {
     fn drop(&mut self) {
         if self.slots.capacity() <= SPARE_MAX_SLOTS {
-            // Tagged slots exceed `top`: such a table is cleared before it is used again.
-            let bound = if self.tag_mask != 0 { u32::MAX } else { self.top };
-            let table = (core::mem::take(&mut self.slots), bound);
+            let table = (core::mem::take(&mut self.slots), self.top, self.tag_mask);
             with_spare(|spare| {
                 if spare.len() < SPARE_TABLES {
                     spare.push(table);
@@ -365,13 +380,21 @@ impl<const LEN: usize, const TAGS: bool> Drop for Index<LEN, TAGS> {
     }
 }
 
-impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
+impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
+    const TAGS: bool = TAG_MIN > 0;
+
     /// An empty index for `span` positions of data `len` bytes long.
     fn new(span: usize, ways: usize, len: usize) -> Self {
+        Self::with_tags(span, ways, len, false)
+    }
+
+    /// [`Index::new`], with tags if `tags` and the type keeps them.
+    fn with_tags(span: usize, ways: usize, len: usize, tags: bool) -> Self {
+        const { assert!(TAG_MIN <= LEN && (TAG_MIN == 0 || LEN <= 8)) };
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         let size = ways << bits;
-        let (mut slots, used) = with_spare(|spare| {
+        let (mut slots, used, used_mask) = with_spare(|spare| {
             // The smallest table that is large enough, else the largest.
             let fits = (0..spare.len())
                 .filter(|&k| spare[k].0.capacity() >= size)
@@ -381,18 +404,25 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
         });
         let shift = index_shift(len);
         let indexed = (len >> shift).min(MAX_INDEXED);
-        // In 64 bits: on 32-bit targets the sum may not fit `usize` either.
-        let floor = match u32::try_from(u64::from(used) + indexed as u64 + 1) {
-            Ok(_) if slots.capacity() >= size => {
-                slots.truncate(size);
-                slots.resize(size, 0);
-                used
-            }
-            _ => {
-                slots.clear();
-                slots.resize(size, 0);
-                0
-            }
+        #[allow(clippy::cast_possible_truncation)]
+        let tag_mask = if Self::TAGS && tags {
+            let free = (indexed as u32 + 1).leading_zeros().min(TAG_BITS);
+            !(u32::MAX >> free)
+        } else {
+            0
+        };
+        // A reused table's values are at most `used` only under tags as wide as its own (else
+        // its tags read as values). In 64 bits: on 32-bit targets the sum may not fit `usize`
+        // either.
+        let fits = used_mask == tag_mask && u64::from(used) + (indexed as u64) < u64::from(!tag_mask);
+        let floor = if fits && slots.capacity() >= size {
+            slots.truncate(size);
+            slots.resize(size, 0);
+            used
+        } else {
+            slots.clear();
+            slots.resize(size, 0);
+            0
         };
         #[allow(clippy::cast_possible_truncation)]
         let top = floor + indexed as u32 + 1;
@@ -404,29 +434,32 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
             shift,
             low: 0,
             top,
-            tag_mask: 0,
+            tag_mask,
         }
     }
 
-    /// The same empty index, with tags in the slots' free high bits.
-    fn tagged(mut self) -> Self {
-        if TAGS {
-            self.tag_mask = !(u32::MAX >> self.top.leading_zeros().min(8));
-        }
-        self
-    }
-
-    /// The tag bits of a slot whose bytes' hash bits below the bucket are `below` (from
-    /// [`slot_hash_tag`]).
+    /// Whether the slots hold tags.
     #[inline(always)]
-    fn tag_of(tag_mask: u32, below: u32) -> u32 {
-        if TAGS { below & tag_mask } else { 0 }
+    fn tagged(&self) -> bool {
+        Self::TAGS && self.tag_mask != 0
+    }
+
+    /// The bucket of the `LEN` bytes at `pos` and their tag in a table of `1 << bits`
+    /// buckets with tags `tag_mask`.
+    #[inline(always)]
+    fn hash_tag<const TAGGED: bool>(data: &[u8], pos: usize, bits: u32, tag_mask: u32) -> (usize, u32) {
+        if Self::TAGS && TAGGED {
+            let (h, tag) = slot_hash_tag::<LEN, TAG_MIN>(data, pos, bits);
+            (h, tag & tag_mask)
+        } else {
+            (slot_hash::<LEN>(data, pos, bits), 0)
+        }
     }
 
     /// The mask of a slot's value.
     #[inline(always)]
     fn value_mask(&self) -> u32 {
-        if TAGS { !self.tag_mask } else { u32::MAX }
+        if Self::TAGS { !self.tag_mask } else { u32::MAX }
     }
 
     /// Stops offering positions below `low`.
@@ -446,9 +479,12 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
     fn insert(&mut self, data: &[u8], pos: usize) {
         let pos = pos >> self.shift << self.shift;
         if pos + LEN <= data.len() && pos >> self.shift < MAX_INDEXED {
-            let (h, tag) = slot_hash_tag::<LEN>(data, pos, self.bits);
+            let (h, tag) = if self.tagged() {
+                Self::hash_tag::<true>(data, pos, self.bits, self.tag_mask)
+            } else {
+                Self::hash_tag::<false>(data, pos, self.bits, 0)
+            };
             let at = h * self.ways;
-            let tag = if TAGS && self.tag_mask != 0 { Self::tag_of(self.tag_mask, tag) } else { 0 };
             push_front(&mut self.slots[at..at + self.ways], Self::value(self.floor, self.shift, pos) | tag);
         }
     }
@@ -458,7 +494,7 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
     /// their buckets first: a parser's dense index is larger than the cache.
     #[inline]
     fn insert_block(&mut self, data: &[u8], range: (usize, usize), dense: usize, far: usize) {
-        if TAGS && self.tag_mask != 0 {
+        if self.tagged() {
             self.insert_block_with::<true>(data, range, dense, far);
         } else {
             self.insert_block_with::<false>(data, range, dense, far);
@@ -485,9 +521,8 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
         while pos < stop && n < NEAR_BATCH {
             if rem != 0 {
                 let at = pos >> self.shift << self.shift;
-                let (h, tag) = slot_hash_tag::<LEN>(data, at, self.bits);
+                let (h, tag) = Self::hash_tag::<TAGGED>(data, at, self.bits, self.tag_mask);
                 prefetch(&self.slots, h * self.ways);
-                let tag = if TAGGED { Self::tag_of(self.tag_mask, tag) } else { 0 };
                 let value = Self::value(self.floor, self.shift, at) | tag;
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -536,7 +571,7 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
     /// positions, sorted out by the range of buckets they fall in, and each range is then
     /// filled by one thread.
     fn fill_round(&mut self, data: &[u8], runs: &[Run], threads: usize) {
-        if TAGS && self.tag_mask != 0 {
+        if self.tagged() {
             self.fill_round_with::<true>(data, runs, threads);
         } else {
             self.fill_round_with::<false>(data, runs, threads);
@@ -557,8 +592,8 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
         let hashed = move |pos: usize| {
             let pos = pos >> shift << shift;
             (pos + LEN <= data.len() && pos >> shift < MAX_INDEXED).then(|| {
-                let (h, tag) = slot_hash_tag::<LEN>(data, pos, bits);
-                (h, Self::value(floor, shift, pos) | if TAGGED { Self::tag_of(tag_mask, tag) } else { 0 })
+                let (h, tag) = Self::hash_tag::<TAGGED>(data, pos, bits, tag_mask);
+                (h, Self::value(floor, shift, pos) | tag)
             })
         };
         if parts <= 1 && shift == 0 {
@@ -573,8 +608,8 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
                 };
                 let body_run = (0..body).map(|k| {
                     let pos = start + k * step;
-                    let (h, tag) = slot_hash_tag::<LEN>(data, pos, bits);
-                    (h, Self::value(floor, 0, pos) | if TAGGED { Self::tag_of(tag_mask, tag) } else { 0 })
+                    let (h, tag) = Self::hash_tag::<TAGGED>(data, pos, bits, tag_mask);
+                    (h, Self::value(floor, 0, pos) | tag)
                 });
                 fill_slots(&mut self.slots, ways, body_run);
                 let run = (body..count).map(|k| start + k * step);
@@ -629,13 +664,6 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
         self.bucket_at(slot_hash::<LEN>(data, pos, self.bits))
     }
 
-    /// The bucket of the bytes whose first eight (zero past the end) are `word`.
-    #[inline]
-    fn bucket_of(&self, word: u64) -> impl Iterator<Item = usize> + '_ {
-        const { assert!(LEN <= 8) };
-        self.bucket_at(hash(word, LEN, self.bits))
-    }
-
     #[inline]
     fn bucket_at(&self, h: usize) -> impl Iterator<Item = usize> + '_ {
         let (floor, shift, low, mask) = (self.floor as usize + 1, self.shift, self.low, self.value_mask());
@@ -645,19 +673,38 @@ impl<const LEN: usize, const TAGS: bool> Index<LEN, TAGS> {
             .filter(move |&p| p >= low)
     }
 
-    /// [`Index::bucket`] without the candidates whose tag shows they do not start with the
-    /// `LEN` bytes at `pos` (all of them if the index keeps no tags).
+    /// [`Index::bucket`] without the candidates whose tag shows they match fewer than
+    /// `TAG_MIN` bytes at `pos` (all of them if the index keeps no tags).
     #[inline(always)]
     fn bucket_tagged(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
-        let (h, tag) = slot_hash_tag::<LEN>(data, pos, self.bits);
+        let (h, tag) = Self::hash_tag::<true>(data, pos, self.bits, self.tag_mask);
+        self.tagged_at(h, tag)
+    }
+
+    /// The candidates of bucket `h` with the tag bits `tag`.
+    #[inline(always)]
+    fn tagged_at(&self, h: usize, tag: u32) -> impl Iterator<Item = usize> + '_ {
         let (floor, shift, low, mask) = (self.floor as usize + 1, self.shift, self.low, self.value_mask());
-        let tag = Self::tag_of(self.tag_mask, tag);
         self.slots[h * self.ways..(h + 1) * self.ways]
             .iter()
             .map_while(move |&slot| {
                 ((slot & mask) as usize).checked_sub(floor).map(|p| (slot & !mask == tag, p << shift))
             })
             .filter_map(move |(same, p)| (same && p >= low).then_some(p))
+    }
+
+    /// [`Index::bucket`] of the bytes whose first eight (zero past the end) are `word`, in a
+    /// table without tags (the greedy parser's: text), whose values need no mask (the mask
+    /// cost level 1 0.8% more instructions on mostly new text).
+    #[inline]
+    fn untagged_bucket_of(&self, word: u64) -> impl Iterator<Item = usize> + '_ {
+        const { assert!(LEN <= 8) };
+        debug_assert!(!self.tagged());
+        let (floor, shift, low) = (self.floor as usize + 1, self.shift, self.low);
+        self.slots[hash(word, LEN, self.bits) * self.ways..][..self.ways]
+            .iter()
+            .map_while(move |&slot| (slot as usize).checked_sub(floor).map(|p| p << shift))
+            .filter(move |&p| p >= low)
     }
 }
 
@@ -776,7 +823,7 @@ fn push_front(bucket: &mut [u32], value: u32) {
     bucket[0] = value;
 }
 
-type BaseIndex = Index<BASE_HASH_LEN, true>;
+type BaseIndex = Index<BASE_HASH_LEN, MIN_BASE_COPY>;
 /// Long strings of the base at every `LONG_STRIDE`th position: matches that the short index
 /// loses among many repeats of common strings.
 type LongIndex = Index<LONG_HASH_LEN>;
@@ -1790,7 +1837,7 @@ struct Parser<'a> {
 /// short matches far from the diagonal led the greedy parser astray (L1 sizes: data -16%,
 /// tarballs -11%, curl -13%, sample -0.8%).
 struct Near {
-    index: NearIndex,
+    index: BaseIndex,
     /// One bit per block of `1 << NEAR_BLOCK_LOG` base bytes: whether it is indexed.
     touched: Vec<u64>,
     /// The blocks around the last two blocks asked for are indexed.
@@ -1839,71 +1886,15 @@ const NEAR_SPAN_LOG: u32 = 17;
 const NEAR_SPAN_CHANGED: usize = 2;
 const NEAR_SPAN_MIN: usize = 1 << 12;
 
-/// A parser's own index of the base: tagged for the scan's searches ([`Index::tag_mask`]),
-/// plain for the other parsers, whose lookups the tags' masking made slower (text at level
-/// 3: 0.5% more instructions).
-enum NearIndex {
-    Plain(Index<BASE_HASH_LEN>),
-    Tagged(BaseIndex),
-}
-
-impl NearIndex {
-    #[inline]
-    fn bucket(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
-        match self {
-            Self::Plain(index) => Either::Left(index.bucket(data, pos)),
-            Self::Tagged(index) => Either::Right(index.bucket(data, pos)),
-        }
-    }
-
-    #[inline]
-    fn bucket_of(&self, word: u64) -> impl Iterator<Item = usize> + '_ {
-        match self {
-            Self::Plain(index) => Either::Left(index.bucket_of(word)),
-            Self::Tagged(index) => Either::Right(index.bucket_of(word)),
-        }
-    }
-
-    #[inline(always)]
-    fn bucket_tagged(&self, data: &[u8], pos: usize) -> impl Iterator<Item = usize> + '_ {
-        match self {
-            Self::Plain(index) => Either::Left(index.bucket(data, pos)),
-            Self::Tagged(index) => Either::Right(index.bucket_tagged(data, pos)),
-        }
-    }
-}
-
-/// One of two iterators.
-enum Either<A, B> {
-    Left(A),
-    Right(B),
-}
-
-impl<A: Iterator<Item = usize>, B: Iterator<Item = usize>> Iterator for Either<A, B> {
-    type Item = usize;
-
-    #[inline]
-    fn next(&mut self) -> Option<usize> {
-        match self {
-            Self::Left(a) => a.next(),
-            Self::Right(b) => b.next(),
-        }
-    }
-}
-
 impl Near {
     /// An empty index for a parser over `changed` new bytes, with the shared index holding
     /// every `far`th position and this one every `dense`th of the others.
-    fn new(base: &[u8], dense: usize, far: usize, changed: usize, tagged: bool) -> Self {
+    fn new(base: &[u8], dense: usize, far: usize, changed: usize, tags: bool) -> Self {
         let span = (base.len() / dense)
             .min(1 << NEAR_SPAN_LOG)
             .min((changed * NEAR_SPAN_CHANGED / dense).max(NEAR_SPAN_MIN));
         Self {
-            index: if tagged {
-                NearIndex::Tagged(Index::new(span, 4, base.len()).tagged())
-            } else {
-                NearIndex::Plain(Index::new(span, 4, base.len()))
-            },
+            index: Index::with_tags(span, 4, base.len(), tags),
             touched: vec![0; (base.len() >> NEAR_BLOCK_LOG) / 64 + 1],
             last: [usize::MAX; 2],
             dense,
@@ -1936,10 +1927,7 @@ impl Near {
             let step = NEAR_BATCH * self.dense;
             for from in (start..end).step_by(step) {
                 let range = (from, (from + step).min(end));
-                match &mut self.index {
-                    NearIndex::Plain(index) => index.insert_block(base, range, self.dense, self.far),
-                    NearIndex::Tagged(index) => index.insert_block(base, range, self.dense, self.far),
-                }
+                self.index.insert_block(base, range, self.dense, self.far);
             }
         }
     }
@@ -2022,6 +2010,7 @@ impl Parser<'_> {
     /// relaxations were all made already. Returns whether any candidate was found, left out
     /// or not.
     #[inline(never)]
+    #[allow(clippy::too_many_lines)] // lookups inline: in helpers, level 3 took 0.3% longer
     fn candidates(
         &self,
         st: &State,
@@ -2088,12 +2077,25 @@ impl Parser<'_> {
             *self.sa_buf.borrow_mut() = found;
         }
         if rest.len() >= BASE_HASH_LEN {
-            for p in self.base_index.bucket(self.new, i) {
-                base_cand(p, cands);
-            }
-            if let Some(near) = &self.near {
-                for p in near.index.bucket(self.new, i) {
+            // Text's indexes keep no tags and are looked up without their masking.
+            if self.base_index.tagged() {
+                for p in self.base_index.bucket_tagged(self.new, i) {
                     base_cand(p, cands);
+                }
+                if let Some(near) = &self.near {
+                    for p in near.index.bucket_tagged(self.new, i) {
+                        base_cand(p, cands);
+                    }
+                }
+            } else {
+                let word = read_u64(self.new, i);
+                for p in self.base_index.untagged_bucket_of(word) {
+                    base_cand(p, cands);
+                }
+                if let Some(near) = &self.near {
+                    for p in near.index.untagged_bucket_of(word) {
+                        base_cand(p, cands);
+                    }
                 }
             }
         }
@@ -2838,20 +2840,23 @@ impl Parser<'_> {
         if search && i + 9 <= new.len() {
             self.base_index.prefetch(new, i + 1);
             self.target_index.prefetch(new, i + 1);
+            if let Some(near) = &self.near {
+                near.index.prefetch(new, i + 1);
+            }
         }
         if search && pick.longest < REP_ENOUGH {
             if limit >= BASE_HASH_LEN {
-                for p in self.base_index.bucket_of(pick.here) {
+                for p in self.base_index.untagged_bucket_of(pick.here) {
                     pick.base_candidate(p);
                 }
                 if let Some(near) = &self.near {
-                    for p in near.index.bucket_of(pick.here) {
+                    for p in near.index.untagged_bucket_of(pick.here) {
                         pick.base_candidate(p);
                     }
                 }
             }
             if limit > MIN_TARGET_COPY {
-                for p in self.target_index.bucket_of(pick.here) {
+                for p in self.target_index.untagged_bucket_of(pick.here) {
                     if p < i {
                         pick.target_at(i - p, MIN_TARGET_COPY);
                     }
@@ -3047,8 +3052,7 @@ impl Parser<'_> {
                 }
             }
         }
-        // Only candidates that start with the same `BASE_HASH_LEN` bytes are taken, and
-        // those have the same tag.
+        // Only candidates that start with the same `BASE_HASH_LEN` bytes are taken.
         let near = self.near.as_ref().map(|near| near.index.bucket_tagged(new, i));
         for p in self.base_index.bucket_tagged(new, i).chain(near.into_iter().flatten()) {
             let len = word_match(base, p, new, i, here, new.len() - i);
@@ -3447,10 +3451,14 @@ impl<'a> Shared<'a> {
         } else {
             ((hi - lo) / dense, lo, hi.saturating_sub(BASE_HASH_LEN))
         };
-        let mut base_index = BaseIndex::new(span >> cfg.index_shrink, cfg.base_ways, base.len());
-        if binary {
-            base_index = base_index.tagged();
-        }
+        // Tags pay where most candidates do not match and reading each misses the cache: in
+        // binary data. Most of text's match their first bytes, and its parse is bound by
+        // instructions, which tags only add (fair12-14 level 1, 23 pairs of mostly new text:
+        // 1.4% more time; small edits: up to 10% more instructions, filling the index).
+        // Not where the greedy parser takes binary data, which it looks up untagged
+        // ([`Index::untagged_bucket_of`]): at the greedy levels binary data is scanned.
+        let tags = textual == Some(false) && (cfg.scan || !cfg.greedy);
+        let mut base_index = BaseIndex::with_tags(span >> cfg.index_shrink, cfg.base_ways, base.len(), tags);
         let runs = if base.len() >= BASE_HASH_LEN {
             stepped_runs(first, last, (lo, hi), dense, far)
         } else {
@@ -3801,7 +3809,7 @@ impl<'a> Shared<'a> {
             suffix: self.suffix,
             near: self
                 .touch
-                .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()), cfg.scan)),
+                .map(|(dense, far)| Near::new(base, dense, far, self.changed.min(new.len()), self.base_index.tagged())),
             approx_min: 0,
             inexact: false,
             followed: false,
@@ -5779,29 +5787,33 @@ pub mod stats {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use super::{BaseIndex, MAX_INDEXED};
+    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY};
 
     /// A reused table finds only what was inserted since, also once its floor would pass
-    /// the largest slot value and it is cleared instead.
+    /// the largest slot value and it is cleared instead, with tags or without.
     #[test]
     fn reused_tables_start_empty() {
         let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
-        for len in [data.len(), MAX_INDEXED / 3] {
-            for round in 0..5 {
-                let mut index = BaseIndex::new(1024, 4, len);
+        for len in [data.len(), MAX_INDEXED / 3, MAX_INDEXED / 300] {
+            for round in 0..12 {
+                let mut index = BaseIndex::with_tags(1024, 4, len, round % 3 != 0);
                 assert!(
-                    (0..data.len() - 8).all(|p| index.bucket(&data, p).next().is_none()),
+                    (0..data.len() - 8).all(|p| index.bucket(&data, p).next().is_none()
+                        && index.bucket_tagged(&data, p).next().is_none()),
                     "round {round}"
                 );
                 index.insert(&data, 100 + round);
                 let found: Vec<usize> = index.bucket(&data, 100 + round).collect();
                 assert_eq!(found, [100 + round]);
+                assert!(index.bucket_tagged(&data, 100 + round).eq([100 + round]));
             }
         }
     }
 
     /// A tagged index holds the same positions as a plain one, alternating reused tables of
-    /// both kinds, and its tagged lookups pass over only candidates that do not match.
+    /// both kinds, and its tagged lookups pass over only candidates that match fewer than
+    /// `MIN_BASE_COPY` bytes, also in tables of fewer than 16 bits of buckets, whose
+    /// candidates can start with the same `MIN_BASE_COPY` bytes.
     #[test]
     fn tags_keep_every_match() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -5811,24 +5823,21 @@ mod tests {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                b"abcd"[(state >> 32) as usize % 4]
+                b"abcdefghijklmnop"[(state >> 32) as usize % 16]
             })
             .collect();
         let runs = [(0, 3, (data.len() - 8) / 3)];
         let (mut kept, mut passed) = (0, 0);
-        for round in 0..4 {
-            let mut plain = BaseIndex::new(1 << 10, 4, data.len());
-            let mut tagged = BaseIndex::new(1 << 10, 4, data.len());
-            if round % 2 == 1 {
-                tagged = tagged.tagged();
-            }
+        for (round, span) in [1 << 10, 1 << 10, 1 << 17, 1 << 17].into_iter().enumerate() {
+            let mut plain = BaseIndex::new(span, 4, data.len());
+            let mut tagged = BaseIndex::with_tags(span, 4, data.len(), round % 2 == 1);
             plain.fill(&data, &runs, 1);
             tagged.fill(&data, &runs, 1);
             for i in (0..data.len() - 8).step_by(5) {
                 let all: Vec<usize> = plain.bucket(&data, i).collect();
                 assert_eq!(all, tagged.bucket(&data, i).collect::<Vec<_>>());
                 let some: Vec<usize> = tagged.bucket_tagged(&data, i).collect();
-                let matching = |p: &&usize| data[**p..**p + 6] == data[i..i + 6];
+                let matching = |p: &&usize| data[**p..**p + MIN_BASE_COPY] == data[i..i + MIN_BASE_COPY];
                 assert!(all.iter().filter(matching).all(|p| some.contains(p)));
                 assert!(some.iter().all(|p| all.contains(p)));
                 kept += some.len();
