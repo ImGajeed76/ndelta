@@ -603,15 +603,20 @@ impl OpProbs {
         static TRAINED: OnceLock<Box<OpProbs>> = OnceLock::new();
         TRAINED.get_or_init(|| {
             let mut probs = Self::cold();
-            let mut i = 0;
+            let mut packed = PACKED_PRIORS.iter();
+            let mut next = packed.next();
+            let mut skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
             // (The binary copy flags start from the trained flags after "other" bytes, below.)
             probs.visit(&mut |p| {
-                if let Some(&prior) = crate::priors::PRIORS.get(i)
-                    && prior != 0
-                {
+                if skip > 0 {
+                    skip -= 1;
+                    return;
+                }
+                if let Some(&(_, prior)) = next {
                     *p = crate::rc::make_prob(prior, PRIOR_COUNT);
                 }
-                i += 1;
+                next = packed.next();
+                skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
             });
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
@@ -621,6 +626,35 @@ impl OpProbs {
             Box::new(probs)
         })
     }
+}
+
+/// [`crate::priors::PRIORS`] as the binary holds them (mostly zeros: 7.6 KB instead of
+/// 25 KB): per nonzero prior, the zero priors before it and its value.
+static PACKED_PRIORS: [(u16, u16); pack_priors(&mut [])] = {
+    let mut out = [(0, 0); pack_priors(&mut [])];
+    pack_priors(&mut out);
+    out
+};
+
+/// Writes [`PACKED_PRIORS`] to `out` (if long enough) and returns its length.
+#[allow(clippy::cast_possible_truncation)]
+const fn pack_priors(out: &mut [(u16, u16)]) -> usize {
+    let priors = &crate::priors::PRIORS;
+    assert!(priors.len() <= 1 << 16);
+    let (mut i, mut n, mut zeros) = (0, 0, 0);
+    while i < priors.len() {
+        if priors[i] == 0 {
+            zeros += 1;
+        } else {
+            if n < out.len() {
+                out[n] = (zeros, priors[i]);
+            }
+            n += 1;
+            zeros = 0;
+        }
+        i += 1;
+    }
+    n
 }
 
 /// What one search for a predicted length found: the key's place in the base, the window
@@ -1370,6 +1404,19 @@ fn x86_slot_by_search(data: &[u8], i: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
+
+    #[test]
+    fn packed_priors_expand_exactly() {
+        let mut expanded = Vec::new();
+        for &(zeros, prior) in &super::PACKED_PRIORS {
+            expanded.extend(core::iter::repeat_n(0, usize::from(zeros)));
+            expanded.push(prior);
+        }
+        let priors = &crate::priors::PRIORS;
+        assert!(priors[expanded.len()..].iter().all(|&p| p == 0));
+        assert_eq!(expanded, priors[..expanded.len()]);
+    }
+
     #[test]
     fn x86_slots_match_a_plain_search() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
