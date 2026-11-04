@@ -29,30 +29,28 @@ const fn squash(x: i32) -> i32 {
     (SQUASH_POINTS[i] * (128 - w) + SQUASH_POINTS[i + 1] * w + 64) >> 7
 }
 
-/// The inverse of [`squash`]: `ln(p / (1 - p))` in 1/256 units.
+/// The inverse of [`squash`]: `ln(p / (1 - p))` in 1/256 units, per probability; built on
+/// first use (8 KB a decoder needs only for level 6).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-static STRETCH: [i16; 4096] = {
-    let mut t = [0i16; 4096];
-    let mut next = 0usize;
-    let mut x = -2047;
-    while x <= 2047 {
-        let v = squash(x) as usize;
-        while next <= v {
-            t[next] = x as i16;
-            next += 1;
+fn stretch_table() -> &'static [i16; 4096] {
+    static TABLE: crate::sync::Once<Box<[i16; 4096]>> = crate::sync::Once::new();
+    TABLE.get_or_init(|| {
+        let mut t = Box::new([2047i16; 4096]);
+        let mut next = 0usize;
+        for x in -2047..=2047 {
+            let v = squash(x) as usize;
+            while next <= v {
+                t[next] = x as i16;
+                next += 1;
+            }
         }
-        x += 1;
-    }
-    while next < 4096 {
-        t[next] = 2047;
-        next += 1;
-    }
-    t
-};
+        t
+    })
+}
 
 #[inline(always)]
-fn stretch(p: u32) -> i32 {
-    i32::from(STRETCH[(p as usize) & 4095])
+fn stretch(table: &[i16; 4096], p: u32) -> i32 {
+    i32::from(table[(p as usize) & 4095])
 }
 
 /// Inputs of the mixer: the three orders' and the word model's stretched probabilities and a
@@ -129,6 +127,7 @@ pub(crate) struct Cm {
     followers: Vec<u8>,
     looked_up: bool,
     cumulative: Option<Box<[u16; 257]>>,
+    stretch: &'static [i16; 4096],
 }
 
 /// One bit's prediction, kept for the update.
@@ -168,6 +167,7 @@ impl Cm {
             followers: Vec::new(),
             looked_up: false,
             cumulative: None,
+            stretch: stretch_table(),
         }
     }
 
@@ -232,7 +232,8 @@ impl Cm {
             0 => crate::rc::make_prob(p3 as u16, 0),
             cell => cell,
         };
-        let st = [stretch(p1), stretch(p2), stretch(p3), 256, stretch(crate::rc::get(word))];
+        let t = self.stretch;
+        let st = [stretch(t, p1), stretch(t, p2), stretch(t, p3), 256, stretch(t, crate::rc::get(word))];
         // How far the order-3 cell can be trusted: unseen in the sample, young, settled
         // (fair3 tuning at level 6: −0.3% against one set per depth).
         let confidence = match o3 >> PROB_BITS {
@@ -245,7 +246,7 @@ impl Cm {
         let dot: i64 = st.iter().zip(w).map(|(&s, &w)| i64::from(s) * i64::from(w)).sum();
         let mixed = squash((dot >> 16).clamp(-2047, 2047) as i32);
         // The map interpolates between the two points around the mixed probability.
-        let s = (stretch(mixed as u32) + 2048) * 32;
+        let s = (stretch(t, mixed as u32) + 2048) * 32;
         let (lo, wt) = ((s >> 12) as usize, s & 0xfff);
         let row = ((self.before << 8) | node) * APM_POINTS + lo;
         let at = |j: usize| i32::from(self.apm[row + j].wrapping_add(APM_START[lo + j]));
@@ -347,8 +348,8 @@ mod tests {
     fn stretch_inverts_squash() {
         for x in (-1200..1200).step_by(37) {
             let p = squash(x).cast_unsigned();
-            assert!((stretch(p) - x).abs() <= 40, "{x} {p} {}", stretch(p));
+            assert!((stretch(stretch_table(), p) - x).abs() <= 40, "{x} {p}");
         }
-        assert!(squash(0) == 2047 && stretch(2047) == 0);
+        assert!(squash(0) == 2047 && stretch(stretch_table(), 2047) == 0);
     }
 }
