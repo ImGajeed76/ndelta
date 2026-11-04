@@ -736,6 +736,43 @@ fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
 }
 
 /// Decoding states per group and context (no table: states that decode as invalid).
+/// Research: the decoded symbols, appended to the file `NDT_SYMDUMP_OUT` names (u32 records
+/// group << 28 | ctx << 16 | symbol; a stream starts with `u32::MAX`).
+#[cfg(feature = "research")]
+mod dump {
+    use crate::prelude::*;
+    use std::cell::{Cell, RefCell};
+    use std::io::Write;
+    std::thread_local! {
+        static RECORDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static LAST: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn set_last(code: usize) {
+        LAST.with(|l| l.set(code));
+    }
+    pub(super) fn last() -> usize {
+        LAST.with(Cell::get)
+    }
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("NDT_SYMDUMP_OUT").is_some())
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn push(group: usize, ctx: usize, symbol: usize) {
+        if on() {
+            RECORDS.with(|r| r.borrow_mut().push((group as u32) << 28 | (ctx as u32) << 16 | symbol as u32));
+        }
+    }
+    pub(super) fn flush() {
+        let Some(path) = std::env::var_os("NDT_SYMDUMP_OUT") else { return };
+        let records = RECORDS.with(|r| core::mem::take(&mut *r.borrow_mut()));
+        let mut bytes = u32::MAX.to_le_bytes().to_vec();
+        bytes.extend(records.iter().flat_map(|r| r.to_le_bytes()));
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("dump file");
+        f.write_all(&bytes).expect("dump written");
+    }
+}
+
 type States<'t> = Vec<Vec<crate::fast::Slot<'t>>>;
 
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Tables, Error> {
@@ -820,6 +857,8 @@ fn read_source(
     st: &FastState,
 ) -> Result<Src, Error> {
     let code = slot.symbol(r);
+    #[cfg(feature = "research")]
+    dump::set_last(code);
     let recent = recent(st);
     Ok(match code {
         0..REPS => Src::Rep(code),
@@ -946,6 +985,8 @@ fn decode_ops<'a>(
         }
         let before = out.last().copied().unwrap_or(0);
         let run = read_length(r.get(RUNS), &mut s[RUNS][run_context(&st, before)])?;
+        #[cfg(feature = "research")]
+        dump::push(RUNS, run_context(&st, before), len_code(run).0);
         let run = usize::try_from(run).map_err(|_| Error::Corrupt)?;
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -956,6 +997,8 @@ fn decode_ops<'a>(
             let lr = r.get(LITERALS);
             for k in 0..run {
                 let byte = s[LITERALS][literal_context(k, before, m)].symbol(lr);
+                #[cfg(feature = "research")]
+                dump::push(LITERALS, literal_context(k, before, m), byte);
                 let byte = u8::try_from(byte).map_err(|_| Error::Corrupt)?;
                 out.push(byte);
                 before = byte;
@@ -969,8 +1012,12 @@ fn decode_ops<'a>(
         tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(r.get(SOURCES), &mut s[SOURCES][ctx], &st)?;
+        #[cfg(feature = "research")]
+        dump::push(SOURCES, ctx, dump::last());
         let len = read_length(r.get(LENGTHS), &mut s[LENGTHS][length_context(&st, src)])?
             .saturating_add(1);
+        #[cfg(feature = "research")]
+        dump::push(LENGTHS, length_context(&st, src), len_code(len - 1).0);
         let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
@@ -984,6 +1031,8 @@ fn decode_ops<'a>(
         return Err(Error::Truncated);
     }
     tally.report("fast2", out.len(), 0);
+    #[cfg(feature = "research")]
+    dump::flush();
     Ok(out)
 }
 
