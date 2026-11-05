@@ -111,6 +111,26 @@ After a copy of `len` bytes:
 Every copy must lie within the base or the output produced so far; a decoder must reject
 anything else.
 
+## Static dictionary
+
+New text may refer to the words of a static dictionary: 3,902 words (`dict.bin`: per word, in
+rank order, a length byte and its bytes, 4 to 24 of them; 32,760 bytes of words in all). They
+are words of brotli's dictionary (RFC 7932, MIT; research/CREDITS.md): the 32 KiB of them that
+saved brotli -q11 the most on files independent of any benchmark set, most often used first
+(`research/tools/dict`). A *word* names one by its rank and one of 12 *forms*
+`f = 6·b + 2·c + a`: `b` a space before it, `a` a space after it, and `c` its case: 0 as it
+is, 1 its first byte in upper case (only words starting with a lower-case ASCII letter), 2
+every ASCII letter in upper case (only words with a lower-case one). A form that does not
+exist, a rank without a word, or a word that does not fit (in the output, or in the literal
+run that holds it) is corrupt.
+
+A word of `n` bytes moves the operation state as `n` literals do (`pos` and `run` advance;
+cursors, `last_end`, target distances and `kind` stay), except that the inline layout's
+operation context sees a target copy and a literal right after it has no matched byte (below).
+Which layouts have words, and how they say so: the inline layout behind model flag bit 5, the
+fast layout's two forms by a group mode and an entry count (below); deltas without words are as
+they were before there was a dictionary.
+
 ## Inline layout (adaptive)
 
 An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
@@ -148,6 +168,10 @@ Near codes are on in the inline layout and the separated layout's mode `0`, and 
 inline modes unless model flag bit 3 is set; off in the other separated modes.
 A target copy at the previous target distance may be 1 or 2 bytes
 long; its length minus one has its own number coder (other target copies: length minus 3).
+With dictionary words (model flag bit 5), the target flag, if set, is followed by a word
+flag (per operation context, starting at ½); if set, the copy is a word: its rank in a number
+coder of its own (a modeled bit length, 4 modeled mantissa bits, raw bits; starting at ½) and
+its form in a 4-bit tree (starting at ½; values 12–15 are corrupt), and nothing more.
 
 **Predicted lengths.** In the inline layout and the separated layout's ops stream, except
 where the copy flags are in binary contexts, base copies are approximate or target distances
@@ -270,8 +294,11 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 15; bit 2 only
-with bit 0):
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 63; bit 2 and
+bit 4 only with bit 0):
+
+- bit 5, **dictionary words** (encoders set it for text with at least 8 words; fewer did not
+  pay for the 2 header bytes): target copies may be words (see the inline layout).
 
 - bit 3, **exact target distances**: no near codes for target distances (encoders set it for
   binary data, whose near distances cost more than they saved).
@@ -365,12 +392,25 @@ Then per sequence:
 
 - literal-run code in context `kind`, then each literal in the context the table set assigns
   to its `codec::lit_context` value (byte before, class of the byte two before): 48
-  clusters, `literal_context` in `fast_tables.rs`;
+  clusters, `literal_context` in `fast_tables.rs`; with dictionary words, the run's bytes are
+  literals and words (below);
 - unless the output is complete: source code, in context `0` if `run > 0`, else
   `1 + kind`; then a length code in context of the copy's kind. Source codes: 0–3 the
   repeats, 4 the diagonal, 5 a base copy at the repeat delta position (valid when
   `delta != 0`), 6 a target copy at the previous target distance (valid when it is not 0),
   then base forward, base backward and target distance codes.
+
+**Dictionary words.** A group mode of 3 says the delta has words: as the runs group's, every
+table is static and no further modes or descriptions follow; as the literal group's, the
+literal group's own mode follows in 2 more bits (then the descriptions). With words, literal
+symbols 256–267 are a word in form `symbol − 256` (fitted literal tables have 268 symbols, the
+escape is 268), each followed by its rank as a length-like value: a code from the rank table
+(`fast_words.rs`: one static table of 32 codes, with the escape, which is corrupt here) and the
+code's raw bits. The static literal tables of a delta with words are the table set's with the
+words' frequencies of `fast_words.rs` (per set, context and form) in them: each byte's trained
+frequency `f` becomes `max(1, ⌊f · F / 2^16⌋)`, `F = ⌊(1023 − W) · 2^16 / 1023⌋` for `W` the
+words' sum, and the first byte with the largest result takes what makes the bytes sum to
+`1023 − W` (the escape keeps 1).
 
 Run, length and distance values use zstd-style codes: exact below 16, then two codes per
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape
@@ -399,6 +439,13 @@ its rank plus one. Encoders cluster only the literal group, from level 2 (brotli
 contexts with at least 24 symbols start alone, the rest together, the pair whose merge saves
 most is merged until none saves, in batches of 32 and then all survivors; each context then
 moves to the table that codes it in fewest bits), and only where the delta comes out smaller.
+
+**Dictionary words.** Where the literal group's shared-table flag is set and its entry count is
+258 (more than it has without words), the delta has words: the literal group's description
+starts again from its flag, over 268 symbols (256–267 a word in that form, as in the first
+form), and after the four groups a fifth follows, the words' ranks (one context; 112 codes, this
+form's length codes), described as the others. Each word symbol is followed by its rank's code
+and raw bits (in the literals' stream, where the groups have streams).
 
 After the tables a bit says whether the groups have *streams* of their own. If 0, all
 symbols and raw bits follow in this stream. If 1, three 8-bit varint groups give the byte

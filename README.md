@@ -721,4 +721,5 @@ ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-d
 `ndelta-xz`, `ndelta-zstd`); there are no third-party dependencies and no C code. The compiled
 library is about 1.5 MB (encoder and decoder with the default features; the decoder alone
 1.04 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
-[research/CREDITS.md](research/CREDITS.md).
+[research/CREDITS.md](research/CREDITS.md). The static dictionary's words are brotli's (MIT; its notice is in
+[crates/ndelta/CREDITS.md](crates/ndelta/CREDITS.md)).

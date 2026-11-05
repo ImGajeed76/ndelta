@@ -38,6 +38,11 @@ Ideas this work builds on, and who they come from. Details and links are in
   Huffman table building, optimal parser and its statistics, block splitters, the tool's
   multithreaded framing), so that zstd frames in the container layer are rebuilt byte for
   byte; written after reading libzstd's source, see that crate's CREDITS.md.
+- **brotli's static dictionary** (RFC 7932; Jyrki Alakuijala, Zoltán Szabadka and the Brotli
+  Authors, Google; MIT): ndelta's static dictionary of new text is 3,902 of its words and
+  brotli's word forms (case and spaces) in part; the words were ranked by how much brotli -q11
+  saved with them on files independent of every benchmark set (Rust crates' READMEs and
+  sources, /usr/share/doc, language standard libraries). Licence in `crates/ndelta/CREDITS.md`.
 - **Training corpora**: tokio, rust-analyzer, mdn/content, React, pandas, Rails and
   PostgreSQL histories (their respective authors and licences).
 - **preflate**: Dirk Steinke (original C++ preflate); Microsoft's Rust port `preflate-rs`

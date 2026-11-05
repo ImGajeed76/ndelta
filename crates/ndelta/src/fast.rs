@@ -156,7 +156,7 @@ struct Static {
 }
 
 impl Static {
-    fn new(trained: &'static [(u16, u16)], alphabet: usize) -> Self {
+    const fn new(trained: &'static [(u16, u16)], alphabet: usize) -> Self {
         Self {
             trained,
             alphabet,
@@ -219,6 +219,7 @@ const fn escape_of(trained: &[(u16, u16)], alphabet: usize) -> (u16, u16) {
 type Trained = &'static [&'static [(u16, u16)]];
 
 struct Tables {
+    set: usize,
     literal_context: &'static [u8; LIT_CONTEXT_VALUES],
     runs: Vec<Static>,
     sources: Vec<Static>,
@@ -245,6 +246,7 @@ fn set_tables(set: usize) -> &'static Tables {
     let trained = &SETS[set];
     let group = |trained: Trained, alphabet| trained.iter().map(|t| Static::new(t, alphabet)).collect();
     TABLES[set].get_or_init(|| Tables {
+        set,
         literal_context: &trained.literal_context,
         runs: group(trained.runs, LEN_CODES),
         sources: group(trained.sources, SRC_CODES),
@@ -278,9 +280,126 @@ fn static_table(t: &Tables, group: usize, ctx: usize) -> &Static {
     }
 }
 
+/// The static table of `ctx` in `group` for coding, in a delta with dictionary words if
+/// `words`.
+fn static_full(t: &Tables, words: bool, group: usize, ctx: usize) -> &Table {
+    match group {
+        RANKS_GROUP => rank_table().full(),
+        LITERALS_GROUP if words => word_literals(t.set, ctx).full(),
+        _ => static_table(t, group, ctx).full(),
+    }
+}
+
+/// Literal symbols of a delta with dictionary words: the bytes, then a word in each form
+/// (its rank follows in the ranks group).
+const WORD_LITERALS: usize = 256 + crate::dict::FORMS;
+/// The ranks of dictionary words, as length codes ([`len_code`]) and raw bits.
+const RANKS_GROUP: usize = FIELD_GROUP + FIELD_GROUPS;
+const RANK_CODES: usize = crate::fast_words::RANK_CODES;
+
+/// A group's alphabet in a delta with dictionary words or without.
+const fn alphabet(group: usize, words: bool) -> usize {
+    if words && group == LITERALS_GROUP { WORD_LITERALS } else { ALPHABETS[group] }
+}
+
+/// A trained byte frequency in a literal table with dictionary words: `f * factor / 2^16`
+/// ([`word_factor`]), at least 1.
+#[inline]
+const fn scaled(f: u16, factor: u32) -> u16 {
+    let f = (f as u32 * factor) >> 16;
+    #[allow(clippy::cast_possible_truncation)]
+    if f == 0 { 1 } else { f as u16 }
+}
+
+/// The share of a literal table the bytes keep beside the words' trained frequencies `words`,
+/// in units of `2^-16`.
+const fn word_factor(words: &[u16; crate::dict::FORMS]) -> u32 {
+    let mut taken = 0;
+    let mut k = 0;
+    while k < words.len() {
+        taken += words[k] as u32;
+        k += 1;
+    }
+    // The trained frequencies sum to the scale less the escape's.
+    ((SCALE - ESC_FREQ as u32 - taken) << 16) / (SCALE - ESC_FREQ as u32)
+}
+
+/// Per table set and literal context: which byte's frequency is the largest when scaled (the
+/// first of them), and what it is instead: what the others leave of the bytes' share.
+#[allow(clippy::cast_possible_truncation)]
+static WORD_TOPS: [[(u16, u16); LITERAL_CONTEXTS]; SETS.len()] = {
+    let mut tops = [[(0, 0); LITERAL_CONTEXTS]; SETS.len()];
+    let mut set = 0;
+    while set < SETS.len() {
+        let mut c = 0;
+        while c < LITERAL_CONTEXTS {
+            let (trained, words) = (SETS[set].literals[c], &crate::fast_words::WORDS[set][c]);
+            let mut left = SCALE - ESC_FREQ as u32;
+            let mut k = 0;
+            while k < words.len() {
+                left -= words[k] as u32;
+                k += 1;
+            }
+            let factor = word_factor(words);
+            let (mut sum, mut big, mut most) = (0u32, 0, 0u32);
+            k = 0;
+            while k < trained.len() {
+                let f = scaled(trained[k].1, factor) as u32;
+                if k == 0 || f > most {
+                    (big, most) = (k, f);
+                }
+                sum += f;
+                k += 1;
+            }
+            tops[set][c] = (big as u16, (most + left - sum) as u16);
+            c += 1;
+        }
+        set += 1;
+    }
+    tops
+};
+
+/// Table set `set`'s literal table of context `ctx` in a delta with dictionary words: the
+/// bytes keep their shares of what the words leave ([`scaled`], [`WORD_TOPS`]), the words'
+/// trained frequencies follow (`fast_words.rs`). Made at compile time but for the scaling of
+/// each byte: whole tables would be 33-67 KB of the decoder, and finding the sum and the
+/// largest at run time cost more than a small delta decodes with the table.
+#[allow(clippy::cast_possible_truncation)]
+fn word_pairs(set: usize, ctx: usize) -> Vec<(u16, u16)> {
+    let (trained, words) = (SETS[set].literals[ctx], &crate::fast_words::WORDS[set][ctx]);
+    let (big, top) = WORD_TOPS[set][ctx];
+    let factor = word_factor(words);
+    let mut pairs = Vec::with_capacity(trained.len() + words.len());
+    pairs.extend(trained.iter().map(|&(b, f)| (b, scaled(f, factor))));
+    if let Some(pair) = pairs.get_mut(usize::from(big)) {
+        pair.1 = top;
+    }
+    pairs.extend(words.iter().enumerate().map(|(form, &f)| ((256 + form) as u16, f)));
+    pairs
+}
+
+/// The static literal table of context `ctx` of table set `set` in a delta with dictionary
+/// words (made on first use, as a small delta uses a few).
+fn word_literals(set: usize, ctx: usize) -> &'static Static {
+    // Each set's row of cells is allocated when first used (static, its cells were 29 KB of
+    // the decoder), and each table's frequencies live as long as the process, as the static
+    // tables' do.
+    static TABLES: [OnceLock<Box<[OnceLock<Static>]>>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
+    TABLES[set].get_or_init(|| (0..LITERAL_CONTEXTS).map(|_| OnceLock::new()).collect())[ctx]
+        .get_or_init(|| Static::new(Box::leak(word_pairs(set, ctx).into_boxed_slice()), WORD_LITERALS))
+}
+
+/// The static table of the words' rank codes.
+fn rank_table() -> &'static Static {
+    static TABLE: Static = Static::new(&crate::fast_words::RANKS, RANK_CODES);
+    &TABLE
+}
+
 /// Collects symbols and raw bits in decoding order.
 struct Writer {
     items: Vec<Item>,
+    /// Whether the items have dictionary words.
+    words: bool,
 }
 
 impl Writer {
@@ -435,11 +554,11 @@ impl Fitted {
         work
     }
 
-    fn table<'t>(&'t self, t: &'t Tables, group: usize, ctx: usize) -> &'t Table {
+    fn table<'t>(&'t self, (t, words): (&'t Tables, bool), group: usize, ctx: usize) -> &'t Table {
         self.single[group]
             .as_ref()
             .or_else(|| self.per_context[group].get(ctx).and_then(Option::as_ref))
-            .unwrap_or_else(|| static_table(t, group, ctx).full())
+            .unwrap_or_else(|| static_full(t, words, group, ctx))
     }
 }
 
@@ -501,9 +620,14 @@ fn table_from(freq: &[u16], alphabet: usize) -> Table {
 const GROUP_STATIC: u64 = 0;
 const GROUP_SINGLE: u64 = 1;
 const GROUP_PER_CONTEXT: u64 = 2;
+/// The mode value that says the delta has dictionary words: as the literal group's, the
+/// group's own mode follows; as the runs' group's, every table is static and no other modes
+/// follow.
+const GROUP_WORDS: u64 = 3;
 
-/// The static table set under which `items` cost least, and the symbols per group.
-fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
+/// The static table set under which `items` (with dictionary words if `words`) cost least,
+/// and the symbols per group.
+fn choose_set(items: &[Item], words: bool) -> (usize, [u64; GROUPS]) {
     let prices = all_prices();
     let mut cost = [0u64; SETS.len()];
     let mut used = [0u64; GROUPS];
@@ -513,8 +637,12 @@ fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
         {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
             used[g] += 1;
-            for (total, p) in cost.iter_mut().zip(prices) {
-                *total += u64::from(p.symbol(g, c, s));
+            for (k, (total, p)) in cost.iter_mut().zip(prices).enumerate() {
+                *total += u64::from(if words && g == LITERALS_GROUP && s >= 256 {
+                    word_price(k, usize::from(SETS[k].literal_context[c]), s - 256)
+                } else {
+                    p.symbol(g, c, s)
+                });
             }
         }
     }
@@ -522,9 +650,10 @@ fn choose_set(items: &[Item]) -> (usize, [u64; GROUPS]) {
     (set, used)
 }
 
-/// Codes the collected items, fitting tables to the delta where that is smaller.
-fn finish(items: &[Item], out: &mut Vec<u8>) -> TableWork {
-    finish_with(items, out, None)
+/// Codes the collected items (with dictionary words if `words`), fitting tables to the delta
+/// where that is smaller.
+fn finish(items: &[Item], out: &mut Vec<u8>, words: bool) -> TableWork {
+    finish_with(items, out, None, words)
 }
 
 /// What a fast-layout coding's tables cost to decode: contexts that decode with a static
@@ -560,14 +689,15 @@ impl TableWork {
 
 /// [`finish`], for the approximate layout when `approx` is given: its header items (after
 /// the groups' tables), its field tables, and the range-coded stream that goes in front.
-fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -> TableWork {
-    let (set, used) = choose_set(items);
+fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>, words: bool) -> TableWork {
+    let (set, used) = choose_set(items, words);
     let static_tables = set_tables(set);
     let static_prices = &all_prices()[set];
     // Only groups with enough symbols may get tables of their own.
     let fits = used.map(|n| n >= FIT_MIN_GROUP);
+    let word_prices = (words && fits[LITERALS_GROUP]).then(|| word_prices_of(set));
     let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
-        .map(|g| vec![vec![0; ALPHABETS[g]]; if fits[g] { CONTEXTS[g] } else { 0 }])
+        .map(|g| vec![vec![0; alphabet(g, words)]; if fits[g] { CONTEXTS[g] } else { 0 }])
         .collect();
     let mut static_cost: Vec<Vec<u64>> = CONTEXTS.iter().map(|&n| vec![0; n]).collect();
     if fits.contains(&true) {
@@ -577,7 +707,10 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
             {
                 let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
                 if fits[g] {
-                    let cost = u64::from(static_prices.symbol(g, c, s));
+                    let cost = u64::from(match word_prices {
+                        Some(p) if g == LITERALS_GROUP => p.symbol(c, s),
+                        _ => static_prices.symbol(g, c, s),
+                    });
                     let c = static_tables.context(g, c);
                     counts[g][c][s] += 1;
                     static_cost[g][c] += cost;
@@ -591,7 +724,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
     let mut fitted = Fitted::default();
     for g in (0..GROUPS).filter(|&g| fits[g]) {
         let whole_static: u64 = static_cost[g].iter().sum();
-        let mut merged = vec![0u32; ALPHABETS[g]];
+        let mut merged = vec![0u32; alphabet(g, words)];
         for row in &counts[g] {
             for (m, &c) in merged.iter_mut().zip(row) {
                 *m += c;
@@ -622,7 +755,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
         if single_cost <= per_cost && single_cost < whole_static {
             modes[g] = GROUP_SINGLE;
             describe(&single_freq, &mut descriptions);
-            fitted.single[g] = Some(table_from(&single_freq, ALPHABETS[g]));
+            fitted.single[g] = Some(table_from(&single_freq, alphabet(g, words)));
         } else if per_cost < whole_static {
             modes[g] = GROUP_PER_CONTEXT;
             fitted.per_context[g] = per
@@ -631,7 +764,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
                     descriptions.push(Item::Bits(u64::from(f.is_some()), 1));
                     f.as_ref().map(|(freq, _)| {
                         describe(freq, &mut descriptions);
-                        table_from(freq, ALPHABETS[g])
+                        table_from(freq, alphabet(g, words))
                     })
                 })
                 .collect();
@@ -642,12 +775,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
         header.push(Item::Bits(APPROX_SET as u64, SET_BITS));
     }
     header.push(Item::Bits(set as u64, SET_BITS));
-    let any = modes.iter().any(|&m| m != GROUP_STATIC);
-    header.push(Item::Bits(u64::from(any), 1));
-    if any {
-        header.extend(modes.iter().map(|&m| Item::Bits(m, 2)));
-        header.extend(descriptions);
-    }
+    put_modes(&mut header, modes, descriptions, words);
     let mut field_tables = Vec::new();
     if let Some(parts) = approx {
         header.extend(parts.header);
@@ -655,8 +783,30 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>) -
         out.extend_from_slice(&parts.front);
     }
     let start = out.len();
-    let counts = write(&header, items, static_tables, &fitted, &field_tables, out);
-    fitted.work(&counts, out.len() - start)
+    let (counts, ranks) = write(&header, items, (static_tables, words), &fitted, &field_tables, out);
+    let mut work = fitted.work(&counts, out.len() - start);
+    work.add(ranks, false, out.len() - start);
+    work
+}
+
+/// The groups' modes and fitted tables' descriptions after the table set, with dictionary words
+/// if `words`.
+fn put_modes(header: &mut Vec<Item>, modes: [u64; GROUPS], descriptions: Vec<Item>, words: bool) {
+    let any = words || modes.iter().any(|&m| m != GROUP_STATIC);
+    header.push(Item::Bits(u64::from(any), 1));
+    if words && modes.iter().all(|&m| m == GROUP_STATIC) {
+        // Dictionary words with every table static: the runs' mode is `GROUP_WORDS`.
+        header.push(Item::Bits(GROUP_WORDS, 2));
+    } else if any {
+        // Dictionary words: the literal group's mode is `GROUP_WORDS`, and its own follows.
+        header.extend(modes.iter().enumerate().map(|(g, &m)| {
+            Item::Bits(if words && g == LITERALS_GROUP { GROUP_WORDS } else { m }, 2)
+        }));
+        if words {
+            header.push(Item::Bits(modes[LITERALS_GROUP], 2));
+        }
+        header.extend(descriptions);
+    }
 }
 
 /// Whether field context `ctx` of field group `g` is in use (has a table description) where
@@ -695,15 +845,17 @@ struct ApproxParts {
     front: Vec<u8>,
 }
 
-/// Codes `header` and `items` with the static tables `t` where `fitted` brings none.
+/// Codes `header` and `items` with the static tables `t` (with the word tables, if the
+/// delta has dictionary words) where `fitted` brings none. Returns the symbols per context,
+/// and the ranks.
 fn write(
     header: &[Item],
     items: &[Item],
-    t: &Tables,
+    (t, words): (&Tables, bool),
     fitted: &Fitted,
     field_tables: &[Vec<Option<Table>>],
     out: &mut Vec<u8>,
-) -> [Vec<u64>; GROUPS] {
+) -> ([Vec<u64>; GROUPS], u64) {
     let mut counts: [Vec<u64>; GROUPS] = core::array::from_fn(|g| vec![0; CONTEXTS[g]]);
     // Each context's table looked up when first used: a static table is built on its first
     // use in the process, and a small delta uses a few of the 67.
@@ -726,7 +878,7 @@ fn write(
                     if g >= FIELD_GROUP {
                         continue;
                     }
-                    let table = fitted.table(t, g, t.context(g, usize::from(ctx)));
+                    let table = fitted.table((t, words), g, t.context(g, usize::from(ctx)));
                     let f = table.freq(usize::from(symbol)).max(1);
                     bits[g] += f64::from(SCALE_BITS) - crate::math::log2(f64::from(f));
                     n[g] += 1;
@@ -740,11 +892,18 @@ fn write(
         );
     }
     let mut enc = crate::fse::Encoder::new();
+    let mut ranks = 0;
     for item in items.iter().rev().chain(header.iter().rev()) {
         match *item {
             Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
                 let g = usize::from(group);
+                if g == RANKS_GROUP {
+                    let table = rank_table().full();
+                    enc.symbol(&table.fse, symbol);
+                    ranks += 1;
+                    continue;
+                }
                 if g >= FIELD_GROUP {
                     let table = field_tables[g - FIELD_GROUP][usize::from(ctx)]
                         .as_ref()
@@ -760,7 +919,7 @@ fn write(
                     LENGTHS_GROUP => &mut lengths[c],
                     _ => &mut literals[c],
                 };
-                let table = *slot.get_or_insert_with(|| fitted.table(t, g, c));
+                let table = *slot.get_or_insert_with(|| fitted.table((t, words), g, c));
                 if table.freq(usize::from(symbol)) == 0 {
                     enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -772,7 +931,7 @@ fn write(
         }
     }
     enc.finish(out);
-    counts
+    (counts, ranks)
 }
 
 /// Groups with fewer symbols always use the static tables.
@@ -786,6 +945,8 @@ const SECOND_FORM_MIN_OPS: usize = 2048;
 
 /// Codes recorded operations (literal runs as `None`) in whichever form of the fast layout
 /// is smaller (the second with its literal contexts clustered if `cluster`: slower to encode).
+/// With fewer than [`crate::encode::FEW_WORDS`] dictionary words, the first form is also coded
+/// without them.
 pub(crate) fn encode_smaller(
     base: &[u8],
     new: &[u8],
@@ -793,7 +954,16 @@ pub(crate) fn encode_smaller(
     cursor: usize,
     cluster: bool,
 ) -> (Vec<u8>, TableWork) {
-    let first = encode(new, ops, cursor);
+    let plain = crate::encode::without_words(ops);
+    let mut first = encode(new, ops, cursor);
+    if let Some(plain) = plain.as_deref()
+        && crate::encode::word_count(ops) < crate::encode::FEW_WORDS
+    {
+        let without = encode(new, plain, cursor);
+        if without.0.len() <= first.0.len() {
+            first = without;
+        }
+    }
     if ops.len() < SECOND_FORM_MIN_OPS {
         return first;
     }
@@ -801,12 +971,39 @@ pub(crate) fn encode_smaller(
     if second.0.len() < first.0.len() { second } else { first }
 }
 
-/// Codes recorded operations (literal runs as `None`) in the fast layout.
+/// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
+/// layout.
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<u8>, TableWork) {
     let w = write_ops(new, ops, cursor, None);
+    #[cfg(feature = "research")]
+    if w.words && crate::tune::get("WORDDUMP", 0) == 1 {
+        dump_words(&w.items);
+    }
     let mut out = Vec::with_capacity(16 + w.items.len());
-    let work = finish(&w.items, &mut out);
+    let work = finish(&w.items, &mut out, w.words);
     (out, work)
+}
+
+/// Research: the literals and words per literal-context value and the rank codes of `items`,
+/// as a JSON line (`research/tools/dict/gen_word_tables.py` reads them).
+#[cfg(feature = "research")]
+fn dump_words(items: &[Item]) {
+    let mut lits = std::collections::BTreeMap::<u16, u64>::new();
+    let mut words = std::collections::BTreeMap::<u16, [u64; crate::dict::FORMS]>::new();
+    let mut ranks = [0u64; RANK_CODES];
+    for item in items {
+        if let Item::Symbol { group, ctx, symbol } = *item {
+            match usize::from(group) {
+                LITERALS_GROUP if symbol < 256 => *lits.entry(ctx).or_default() += 1,
+                LITERALS_GROUP => words.entry(ctx).or_default()[usize::from(symbol) - 256] += 1,
+                RANKS_GROUP => ranks[usize::from(symbol)] += 1,
+                _ => {}
+            }
+        }
+    }
+    let lits: Vec<String> = lits.iter().map(|(c, n)| format!("\"{c}\": {n}")).collect();
+    let words: Vec<String> = words.iter().map(|(c, n)| format!("\"{c}\": {n:?}")).collect();
+    eprintln!("{{\"lits\": {{{}}}, \"words\": {{{}}}, \"ranks\": {ranks:?}}}", lits.join(", "), words.join(", "));
 }
 
 /// Codes `ops` (literal runs as `None`) in the fast layout with approximate base copies: the
@@ -896,6 +1093,7 @@ fn encode_approx_in(
             tables,
             front,
         }),
+        false,
     );
     out
 }
@@ -1023,25 +1221,40 @@ fn write_ops(
 ) -> Writer {
     let mut w = Writer {
         items: Vec::with_capacity(ops.len() * 5),
+        words: false,
     };
     let mut fields = Vec::new();
     let mut st = State::at(cursor);
     let mut i = 0;
     let mut k = 0;
     while k < ops.len() || i < new.len() {
+        // A literal run holds the dictionary words among its literals.
         let mut run = 0;
-        while let Some(&(None, len)) = ops.get(k) {
+        let from = k;
+        while let Some(&(src, len)) = ops.get(k)
+            && src.is_none_or(|s| crate::codec::word_ref(s).is_some())
+        {
             run += len;
             k += 1;
         }
         w.length(RUNS_GROUP, st.kind(), run as u64);
         // The approximate layout has its literals in a stream of their own.
-        for p in (i..i + run).filter(|_| approx.is_none()) {
-            w.symbol(
-                LITERALS_GROUP,
-                usize::from(lit_context(new, p)),
-                usize::from(new[p]),
-            );
+        if approx.is_none() {
+            let mut p = i;
+            for &(src, len) in &ops[from..k] {
+                if let Some((rank, form)) = src.and_then(crate::codec::word_ref) {
+                    w.words = true;
+                    w.symbol(LITERALS_GROUP, usize::from(lit_context(new, p)), 256 + usize::from(form));
+                    let (code, extra) = len_code(u64::from(rank));
+                    w.symbol(RANKS_GROUP, 0, code);
+                    w.put_bits(u64::from(rank), extra);
+                } else {
+                    for q in p..p + len {
+                        w.symbol(LITERALS_GROUP, usize::from(lit_context(new, q)), usize::from(new[q]));
+                    }
+                }
+                p += len;
+            }
         }
         i += run;
         if run > 0 {
@@ -1179,6 +1392,84 @@ pub(crate) fn prices() -> &'static Prices {
     &all_prices()[0]
 }
 
+/// Static prices of a delta with dictionary words: its literal tables' and its ranks'.
+pub(crate) struct WordPrices {
+    literal_context: &'static [u8; LIT_CONTEXT_VALUES],
+    literals: Vec<[u16; WORD_LITERALS]>,
+}
+
+/// What each byte of a literal context of the first table set costs more in a delta with
+/// dictionary words: the share of the context its words take.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+static WORD_SHARE_PRICE: [u16; LITERAL_CONTEXTS] = {
+    let mut prices = [0; LITERAL_CONTEXTS];
+    let bytes = (SCALE - ESC_FREQ as u32) as f64;
+    let mut c = 0;
+    while c < LITERAL_CONTEXTS {
+        let mut words = 0;
+        let mut t = 0;
+        while t < crate::dict::FORMS {
+            words += crate::fast_words::WORDS[0][c][t] as u32;
+            t += 1;
+        }
+        let left = bytes - words as f64;
+        prices[c] = crate::math::round_u64(
+            (crate::math::log2(bytes) - crate::math::log2(left)) * (1u32 << crate::rc::PRICE_FRAC) as f64,
+        ) as u16;
+        c += 1;
+    }
+    prices
+};
+
+/// The price of a symbol of each frequency (see [`price_of`]).
+static FREQ_PRICE: [u32; SCALE as usize + 1] = price_of();
+
+/// The price of a word symbol of form `form` in context `ctx` of table set `set` (its
+/// frequency is the trained one), and that of a rank.
+fn word_price(set: usize, ctx: usize, form: usize) -> u32 {
+    FREQ_PRICE[usize::from(crate::fast_words::WORDS[set][ctx][form])]
+}
+
+fn rank_price(rank: u32) -> u32 {
+    let (code, extra) = len_code(u64::from(rank));
+    FREQ_PRICE[usize::from(crate::fast_words::RANKS[code].1)] + (extra << crate::rc::PRICE_FRAC)
+}
+
+fn word_prices_of(set: usize) -> &'static WordPrices {
+    static PRICES: [OnceLock<WordPrices>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
+    PRICES[set].get_or_init(|| {
+        WordPrices {
+            literal_context: &SETS[set].literal_context,
+            literals: (0..LITERAL_CONTEXTS).map(|c| symbol_prices(&FREQ_PRICE, word_literals(set, c).trained, LIT_ESC_BITS)).collect(),
+        }
+    })
+}
+
+/// The prices the parser plans dictionary words with, at a position whose literal context
+/// is `ctx`: the first table set's.
+pub(crate) fn word_prices(ctx: u16) -> WordPrice {
+    WordPrice { ctx: usize::from(SETS[0].literal_context[usize::from(ctx)]) }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WordPrice {
+    ctx: usize,
+}
+
+impl WordPrice {
+    /// A word of rank `rank` in form `form`.
+    pub(crate) fn price(self, form: u8, rank: u32) -> u32 {
+        word_price(0, self.ctx, usize::from(form)) + rank_price(rank)
+    }
+}
+
+impl WordPrices {
+    /// The static price of a literal-group symbol recorded with `ctx`.
+    fn symbol(&self, ctx: usize, symbol: usize) -> u32 {
+        u32::from(self.literals[usize::from(self.literal_context[ctx])][symbol])
+    }
+}
+
 impl Prices {
     /// Static price of `symbol` in context `ctx` of `group` (for literals, the byte before),
     /// escape bits included.
@@ -1201,6 +1492,14 @@ impl Prices {
     #[inline]
     pub(crate) fn literal(&self, ctx: u16, byte: u8) -> u32 {
         u32::from(self.literals[usize::from(self.literal_context[usize::from(ctx)])][usize::from(byte)])
+    }
+
+    /// [`Prices::literal`] in a delta with dictionary words: more by the words' share of the
+    /// context (the parser's prices are the first table set's).
+    #[inline]
+    pub(crate) fn word_literal(&self, ctx: u16, byte: u8) -> u32 {
+        let c = usize::from(self.literal_context[usize::from(ctx)]);
+        u32::from(self.literals[c][usize::from(byte)]) + u32::from(WORD_SHARE_PRICE[c])
     }
 
     /// Everything a copy from `src` costs except its length: the literal run before it and
@@ -1230,25 +1529,34 @@ impl Prices {
     }
 }
 
-/// Reads which tables the delta brings for itself, and those tables.
-fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Fitted, Error> {
+/// Reads which tables the delta brings for itself, and those tables; and whether it has
+/// dictionary words.
+fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> {
     let mut fitted = Fitted::default();
     if r.bits(1) == 0 {
-        return Ok(fitted);
+        return Ok((fitted, false));
     }
     let mut modes = [0u64; GROUPS];
-    for mode in &mut modes {
+    modes[RUNS_GROUP] = r.bits(2);
+    if modes[RUNS_GROUP] == GROUP_WORDS {
+        return Ok((fitted, true));
+    }
+    for mode in &mut modes[RUNS_GROUP + 1..] {
         *mode = r.bits(2);
+    }
+    let words = modes[LITERALS_GROUP] == GROUP_WORDS;
+    if words {
+        modes[LITERALS_GROUP] = r.bits(2);
     }
     for (g, &mode) in modes.iter().enumerate() {
         match mode {
             GROUP_STATIC => {}
-            GROUP_SINGLE => fitted.single[g] = Some(read_table(r, ALPHABETS[g])?),
+            GROUP_SINGLE => fitted.single[g] = Some(read_table(r, alphabet(g, words))?),
             GROUP_PER_CONTEXT => {
                 let mut tables = Vec::with_capacity(CONTEXTS[g]);
                 for _ in 0..CONTEXTS[g] {
                     tables.push(if r.bits(1) == 1 {
-                        Some(read_table(r, ALPHABETS[g])?)
+                        Some(read_table(r, alphabet(g, words))?)
                     } else {
                         None
                     });
@@ -1258,7 +1566,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Fitted, Error> {
             _ => return Err(Error::Corrupt),
         }
     }
-    Ok(fitted)
+    Ok((fitted, words))
 }
 
 pub(crate) fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
@@ -1337,25 +1645,26 @@ enum Lazy<'t> {
     Fitted(&'t crate::fse::Table),
 }
 
+/// The table `fitted` brings for `ctx` of `group`.
+fn fitted_table(fitted: &Fitted, group: usize, ctx: usize) -> Option<&Table> {
+    fitted.single[group]
+        .as_ref()
+        .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
+}
+
 impl<'t> Slot<'t> {
     #[allow(clippy::unnecessary_wraps)]
-    fn new(
-        fitted: &'t Fitted,
-        t: &'t Tables,
-        group: usize,
-        ctx: usize,
-        left: u32,
-    ) -> Result<Self, Error> {
-        if let Some(table) = fitted.single[group]
-            .as_ref()
-            .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
-        {
+    fn new(fitted: &'t Fitted, t: &'t Tables, group: usize, ctx: usize, left: u32) -> Result<Self, Error> {
+        if let Some(table) = fitted_table(fitted, group, ctx) {
             return Ok(Self::fitted(&table.fse, left));
         }
-        let lazy = static_table(t, group, ctx);
+        Ok(Self::of_static(static_table(t, group, ctx), left))
+    }
+
+    fn of_static(lazy: &'t Static, left: u32) -> Self {
         // Built by an earlier delta of this process.
         let states = lazy.decoding.get().map(|t| &**t);
-        Ok(Self { states, lazy: Lazy::Static(lazy), left })
+        Self { states, lazy: Lazy::Static(lazy), left }
     }
 
     /// The slot of a fitted table (one made by `fse::Table::for_decoding_pairs`).
@@ -1729,6 +2038,68 @@ fn decode_literals(
     }
 }
 
+/// The literal contexts of a delta with dictionary words, their decodings made when first
+/// used (a small delta uses a few), and the words' ranks.
+struct WordLiterals<'t> {
+    context: &'static [u8; LIT_CONTEXT_VALUES],
+    set: usize,
+    fitted: &'t Fitted,
+    left: u32,
+    slots: [Option<Slot<'t>>; CONTEXTS[LITERALS_GROUP]],
+    ranks: Slot<'t>,
+}
+
+impl<'t> WordLiterals<'t> {
+    fn new(set: usize, fitted: &'t Fitted, left: u32) -> Self {
+        let context = &SETS[set].literal_context;
+        let ranks = Slot::of_static(rank_table(), left);
+        Self { context, set, fitted, left, slots: [None; CONTEXTS[LITERALS_GROUP]], ranks }
+    }
+
+    fn slot(&mut self, ctx: usize) -> &mut Slot<'t> {
+        let (set, fitted, left) = (self.set, self.fitted, self.left);
+        self.slots[ctx].get_or_insert_with(|| match fitted_table(fitted, LITERALS_GROUP, ctx) {
+            Some(table) => Slot::fitted(&table.fse, left),
+            None => Slot::of_static(word_literals(set, ctx), left),
+        })
+    }
+}
+
+/// [`decode_literals`] for a delta with dictionary words: `run` bytes of literals and words.
+#[inline(never)]
+fn decode_word_literals(
+    r: &mut crate::fse::Reader<'_>,
+    literals: &mut WordLiterals<'_>,
+    out: &mut Vec<u8>,
+    run: usize,
+) -> Result<(), Error> {
+    let end = out.len() + run;
+    while out.len() < end {
+        let at = out.len();
+        let before = if at == 0 { 0 } else { out[at - 1] };
+        let earlier = if at < 2 { 0 } else { out[at - 2] };
+        let ctx = usize::from(literals.context[usize::from(earlier_class(earlier) << 8 | u16::from(before))]);
+        let symbol = literals.slot(ctx).symbol(r);
+        #[allow(clippy::cast_possible_truncation)]
+        if symbol < 256 {
+            out.push(symbol as u8);
+        } else if symbol >= WORD_LITERALS {
+            out.push(r.bits(LIT_ESC_BITS) as u8);
+        } else {
+            let code = literals.ranks.symbol(r);
+            if code >= RANK_CODES {
+                return Err(Error::Corrupt);
+            }
+            let rank = len_value(code, r.bits_long(extra_bits(code)));
+            let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
+            if !crate::dict::put_form(word, symbol - 256, out) || out.len() > end {
+                return Err(Error::Corrupt);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a delta written by [`encode`].
 pub(crate) fn decode(
     base: &[u8],
@@ -1762,14 +2133,13 @@ pub(crate) fn decode_into(
         }
     }
     let mut tally = crate::tune::Tally::default();
-    let (fitted, mut approx) = read_header(&mut r, base, set, approx_layout, new_len)?;
-    let t = set_tables(set);
+    let (fitted, words, mut approx) = read_header(&mut r, base, set, approx_layout, new_len)?;
     let field_tables = approx
         .as_mut()
         .map(|a| core::mem::take(&mut a.tables))
         .unwrap_or_default();
     let mut field_slots = field_slots(&field_tables, build_after(data.len()));
-    let left = build_after(data.len());
+    let (t, left) = (set_tables(set), build_after(data.len()));
     let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx, left);
     let mut runs: [Slot<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
     let mut sources: [Slot<'_>; CONTEXTS[SOURCES_GROUP]] =
@@ -1780,6 +2150,7 @@ pub(crate) fn decode_into(
         context: t.literal_context,
         slots: try_array(|ctx| group(LITERALS_GROUP, ctx))?,
     };
+    let mut word_slots = words.then(|| WordLiterals::new(set, &fitted, left));
     crate::codec::reserve_output(
         &mut out,
         new_len.min(
@@ -1801,6 +2172,8 @@ pub(crate) fn decode_into(
         if run > 0 {
             if let Some(a) = approx.as_mut() {
                 a.place_literals(&mut out, run)?;
+            } else if let Some(words) = word_slots.as_mut() {
+                decode_word_literals(&mut r, words, &mut out, run)?;
             } else {
                 let at = out.len();
                 let before = if at == 0 { 0 } else { out[at - 1] };
@@ -1963,17 +2336,20 @@ fn read_header<'a>(
     set: usize,
     approx_layout: bool,
     new_len: usize,
-) -> Result<(Fitted, Option<ApproxDecoder<'a>>), Error> {
+) -> Result<(Fitted, bool, Option<ApproxDecoder<'a>>), Error> {
     if set >= SETS.len() {
         return Err(Error::Corrupt);
     }
-    let fitted = read_tables(r)?;
+    let (fitted, words) = read_tables(r)?;
     let approx = if approx_layout {
+        if words {
+            return Err(Error::Corrupt);
+        }
         Some(read_approx(r, base, new_len)?)
     } else {
         None
     };
-    Ok((fitted, approx))
+    Ok((fitted, words, approx))
 }
 
 impl ApproxDecoder<'_> {
@@ -2177,6 +2553,72 @@ mod tests {
         }
     }
 
+    /// Text of dictionary words in various forms with bytes between them, after a copy of
+    /// `base`'s start: the new data and its operations.
+    fn words_text(base: &[u8], words: usize) -> (Vec<u8>, Vec<(Option<Src>, usize)>) {
+        let mut new = base[..600].to_vec();
+        let mut ops = vec![(Some(Src::Rep(0)), 600)];
+        let mut x = 0x9e37_79b9u32;
+        for k in 0..words {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let rank = (x >> 16) as usize % if k % 3 == 0 { 40 } else { crate::dict::WORDS };
+            let word = crate::dict::word(rank).unwrap_or_default();
+            let form = [0, 1, 7, 2, 6, 5, 10, 0, 1][k % 9];
+            let at = new.len();
+            if crate::dict::put_form(word, form, &mut new) {
+                #[allow(clippy::cast_possible_truncation)]
+                ops.push((Some(crate::codec::word_src(rank as u32, form as u8)), new.len() - at));
+            }
+            let gap: &[u8] = [b"".as_slice(), b", ", b".\n", b" (", b") ", b"_x"][k % 6];
+            new.extend_from_slice(gap);
+            if !gap.is_empty() {
+                ops.push((None, gap.len()));
+            }
+        }
+        (new, ops)
+    }
+
+    #[test]
+    fn dictionary_words_roundtrip_and_survive_corruption() {
+        let pattern = b"fn main() { let x = 1; }\n";
+        let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
+        let header = |new: &[u8]| {
+            let d = i64::try_from(new.len()).unwrap_or(0) - i64::try_from(base.len()).unwrap_or(0);
+            let mut delta = Vec::new();
+            #[allow(clippy::cast_sign_loss)]
+            crate::write_varint(&mut delta, (((d << 1) ^ (d >> 63)) as u64) << 4 | 3 << 2 | 0b10);
+            delta
+        };
+        let mut seeds = Vec::new();
+        for (name, words) in [("dict-words-fast-static", 6), ("dict-words-fast-fitted", 1200)] {
+            let (new, ops) = words_text(&base, words);
+            let body = encode(&new, &ops, 0).0;
+            let mut delta = header(&new);
+            delta.extend_from_slice(&body);
+            assert_eq!(crate::decode(&base, &delta).ok(), Some(new.clone()), "{name}");
+            corrupt(&base, &body, new.len());
+            seeds.push((name, delta));
+        }
+        let (new, ops) = words_text(&base, 1200);
+        let mut delta = header(&new);
+        delta.extend(crate::fast2::encode(&base, &new, &ops, 0, true).0);
+        assert_eq!(crate::decode(&base, &delta).ok(), Some(new.clone()), "second form");
+        seeds.push(("dict-words-fast2", delta));
+        let delta = crate::encode_with(&base[..], &new, crate::Options::level(5));
+        assert_eq!(crate::decode(&base, &delta).ok(), Some(new.clone()), "level 5");
+        // An inline coding with dictionary words: the separated layout's inline mode, model
+        // flag bit 5.
+        let (h, used) = crate::read_varint(&delta).unwrap_or_default();
+        assert_eq!(h >> 2 & 3, 1);
+        assert_eq!(crate::read_varint(&delta[used..]).map(|(m, _)| m & 7 | (m >> 3) & 32).ok(), Some(7 | 32));
+        seeds.push(("dict-words-l5", delta));
+        if let Ok(dir) = std::env::var("NDT_FUZZ_SEEDS") {
+            for (name, delta) in seeds {
+                std::fs::write(format!("{dir}/{name}"), &delta).unwrap_or_default();
+            }
+        }
+    }
+
     #[test]
     fn approximate_copies_roundtrip_and_survive_corruption() {
         let (base, new) = recompiled();
@@ -2261,6 +2703,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn word_tables_cover_the_scale() {
+        for (set, tables) in SETS.iter().enumerate() {
+            for ctx in 0..LITERAL_CONTEXTS {
+                // The compile-time scales make what scaling the trained table at run time made.
+                let (trained, words) = (tables.literals[ctx], &crate::fast_words::WORDS[set][ctx]);
+                let left = SCALE - u32::from(ESC_FREQ) - words.iter().map(|&w| u32::from(w)).sum::<u32>();
+                let factor = (left << 16) / (SCALE - u32::from(ESC_FREQ));
+                let mut made: Vec<(u16, u16)> =
+                    trained.iter().map(|&(b, f)| (b, ((u32::from(f) * factor) >> 16).max(1) as u16)).collect();
+                let sum: u32 = made.iter().map(|&(_, f)| u32::from(f)).sum();
+                let big = (0..made.len()).rev().max_by_key(|&k| made[k].1).unwrap_or(0);
+                made[big].1 = (u32::from(made[big].1) + left - sum) as u16;
+                made.extend(words.iter().enumerate().map(|(form, &w)| ((256 + form) as u16, w)));
+                assert_eq!(word_literals(set, ctx).trained, made);
+                let table = word_literals(set, ctx).full();
+                let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
+                assert_eq!(total, SCALE);
+                assert!((256..WORD_LITERALS).all(|s| table.freq(s) > 0));
+            }
+        }
+        let ranks = rank_table().full();
+        assert_eq!((0..=ranks.escape).map(|s| u32::from(ranks.freq(s))).sum::<u32>(), SCALE);
+        assert!((0..RANK_CODES).all(|s| ranks.freq(s) > 0));
+        assert!(len_code(crate::dict::WORDS as u64 - 1).0 < RANK_CODES);
     }
 
     #[test]

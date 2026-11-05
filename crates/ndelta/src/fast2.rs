@@ -62,15 +62,34 @@ const SOURCES: usize = 1;
 const LENGTHS: usize = 2;
 const LITERALS: usize = 3;
 const GROUPS: usize = 4;
+/// Dictionary words' ranks ([`len_code`]): a group after the others where the delta has words.
+const RANKS: usize = 4;
+const WORD_GROUPS: usize = 5;
+/// Rank codes: ranks below 4096.
+const RANK_CODES: usize = EXACT + (12 - EXACT_LOG as usize) * (1 << SUB_BITS);
+/// Literal symbols with dictionary words: the bytes, then a word in each form.
+const WORD_LITERALS: usize = 256 + crate::dict::FORMS;
 /// Byte classes of the byte before a literal run.
 const CLASSES: usize = 5;
 /// Contexts: runs by the last copy's kind and the byte before; sources as in the fast layout;
 /// lengths by kind, a repeated target distance apart; literals by the byte before, the first
 /// after a copy by the byte after its source (256 more).
-const CONTEXTS: [usize; GROUPS] = [6 * CLASSES, 7, 7, 512];
-const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256];
+const CONTEXTS: [usize; WORD_GROUPS] = [6 * CLASSES, 7, 7, 512, 1];
+const ALPHABETS: [usize; WORD_GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256, RANK_CODES];
+
+/// A group's alphabet in a delta with dictionary words or without.
+const fn alphabet(group: usize, words: bool) -> usize {
+    if words && group == LITERALS { WORD_LITERALS } else { ALPHABETS[group] }
+}
+
+const fn groups(words: bool) -> usize {
+    if words { WORD_GROUPS } else { GROUPS }
+}
 /// Deltas with at least this many items have their symbol groups in streams of their own.
 const STREAMS_MIN_ITEMS: usize = 1 << 16;
+
+/// The literal group's entry count that marks a delta with dictionary words.
+const WORDS_MARK: usize = ALPHABETS[LITERALS] + 2;
 
 /// Contexts with fewer symbols share their group's table.
 const OWN_MIN: u32 = 24;
@@ -206,24 +225,42 @@ fn length(items: &mut Vec<Item>, group: usize, ctx: usize, value: u64) {
     bits(items, value, extra);
 }
 
-/// The items of `ops` in decoding order.
-fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> Vec<Item> {
+/// The items of `ops` in decoding order, and whether they have dictionary words.
+fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<Item>, bool) {
     let mut items = Vec::with_capacity(ops.len() * 4);
+    let mut words = false;
     let mut st = State::at(cursor);
     let (mut i, mut k) = (0, 0);
     let mut after = None;
     while k < ops.len() || i < new.len() {
+        // A literal run holds the dictionary words among its literals.
         let mut run = 0;
-        while let Some(&(None, len)) = ops.get(k) {
+        let from = k;
+        while let Some(&(src, len)) = ops.get(k)
+            && src.is_none_or(|s| crate::codec::word_ref(s).is_some())
+        {
             run += len;
             k += 1;
         }
         let before = if i == 0 { 0 } else { new[i - 1] };
         length(&mut items, RUNS, run_context(&st, before), run as u64);
         let m = matched(after, base, &new[..i]);
-        for p in i..i + run {
+        let mut p = i;
+        for &(src, len) in &ops[from..k] {
             let before = if p == 0 { 0 } else { new[p - 1] };
-            symbol(&mut items, LITERALS, literal_context(p - i, before, m), usize::from(new[p]));
+            if let Some((rank, form)) = src.and_then(crate::codec::word_ref) {
+                words = true;
+                symbol(&mut items, LITERALS, literal_context(p - i, before, m), 256 + usize::from(form));
+                let (code, extra) = len_code(u64::from(rank));
+                symbol(&mut items, RANKS, 0, code);
+                bits(&mut items, u64::from(rank), extra);
+            } else {
+                for q in p..p + len {
+                    let before = if q == 0 { 0 } else { new[q - 1] };
+                    symbol(&mut items, LITERALS, literal_context(q - i, before, m), usize::from(new[q]));
+                }
+            }
+            p += len;
         }
         i += run;
         if run > 0 {
@@ -246,7 +283,7 @@ fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usiz
         st.apply(src, len);
         i += len;
     }
-    items
+    (items, words)
 }
 
 /// Bits of `counts` coded with frequencies `freq`, in `1 / 2^16` bits.
@@ -326,9 +363,12 @@ impl Fit {
 /// table and that table, then per context whether it has its own and that table. A context
 /// gets its own where that is smaller than coding its symbols with the shared one. The literal
 /// group may instead have its contexts clustered ([`fit_clustered`]), where that is smaller.
-fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool) -> Tables {
+/// With dictionary words (`words`), the literal group's description starts with a shared-table
+/// flag and an entry count of 258 (more than its alphabet without them has) and is then that
+/// of its tables over the words' larger alphabet; the ranks' group follows the others.
+fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Tables {
     let mut counts: Vec<Vec<Vec<u32>>> =
-        (0..GROUPS).map(|g| vec![vec![0; ALPHABETS[g]]; CONTEXTS[g]]).collect();
+        (0..groups(words)).map(|g| vec![vec![0; alphabet(g, words)]; CONTEXTS[g]]).collect();
     for item in items {
         if let Item::Symbol { group, ctx, symbol } = *item {
             counts[usize::from(group)][usize::from(ctx)][usize::from(symbol)] += 1;
@@ -343,11 +383,15 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool) -> Tables {
             }
         }
     }
-    let mut tables = Vec::with_capacity(GROUPS);
+    let mut tables = Vec::with_capacity(groups(words));
     for (g, rows) in counts.iter().enumerate() {
         let mut best = fit_plain(rows);
+        if g == LITERALS && words {
+            header.push(Item::Bits(1, 1));
+            crate::fast::put_gamma(header, WORDS_MARK as u64);
+        }
         if g == LITERALS && cluster && crate::tune::get("CLUSTER", 1) == 1
-            && let Some(clustered) = fit_clustered(rows, ALPHABETS[g])
+            && let Some(clustered) = fit_clustered(rows, alphabet(g, words))
         {
             #[cfg(feature = "research")]
             if crate::tune::get("CLUSTERSTATS", 0) == 1 {
@@ -618,12 +662,12 @@ fn encode_in(
     cluster: bool,
     work: Option<&mut crate::fast::TableWork>,
 ) -> Vec<u8> {
-    let items = write_ops(base, new, ops, cursor);
+    let (items, words) = write_ops(base, new, ops, cursor);
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
-    let tables = fit(&items, &mut header, cluster);
+    let tables = fit(&items, &mut header, cluster, words);
     #[cfg(feature = "research")]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         stats(&items, &tables, &header);
@@ -676,7 +720,8 @@ fn code_streams(items: &[Item], tables: &Tables, mut header: Vec<Item>, out: &mu
     let mut last = RUNS;
     for &item in items {
         if let Item::Symbol { group, .. } = item {
-            last = usize::from(group);
+            // Ranks go with the words' literal symbols.
+            last = usize::from(group).min(LITERALS);
         }
         parts[last].push(item);
     }
@@ -775,42 +820,55 @@ mod dump {
 
 type States<'t> = Vec<Vec<crate::fast::Slot<'t>>>;
 
-fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<Tables, Error> {
-    let mut groups = Vec::with_capacity(GROUPS);
-    for g in 0..GROUPS {
+/// The groups' tables, and whether the delta has dictionary words.
+fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Tables, bool), Error> {
+    let mut groups = Vec::with_capacity(WORD_GROUPS);
+    let mut words = false;
+    let mut g = 0;
+    while g < groups_of(words) {
         let mut group = Group { tables: Vec::new(), of: Vec::with_capacity(CONTEXTS[g]) };
         let mut shared = None;
         if r.bits(1) == 1 {
             let entries = crate::fast::read_gamma(r)?;
-            if entries == ALPHABETS[g] + 1 {
-                read_clusters(r, g, &mut group)?;
+            if g == LITERALS && !words && entries == WORDS_MARK {
+                words = true;
+                continue;
+            }
+            if entries == alphabet(g, words) + 1 {
+                read_clusters(r, g, words, &mut group)?;
                 groups.push(group);
+                g += 1;
                 continue;
             }
             shared = Some(0);
-            group.tables.push(crate::fast::read_compact_entries(r, ALPHABETS[g], entries)?);
+            group.tables.push(crate::fast::read_compact_entries(r, alphabet(g, words), entries)?);
         }
         for _ in 0..CONTEXTS[g] {
             group.of.push(if r.bits(1) == 1 {
-                group.tables.push(crate::fast::read_compact_table(r, ALPHABETS[g])?);
+                group.tables.push(crate::fast::read_compact_table(r, alphabet(g, words))?);
                 Some(u16::try_from(group.tables.len() - 1).map_err(|_| Error::Corrupt)?)
             } else {
                 shared
             });
         }
         groups.push(group);
+        g += 1;
     }
-    Ok(groups)
+    Ok((groups, words))
+}
+
+const fn groups_of(words: bool) -> usize {
+    groups(words)
 }
 
 /// A clustered group's tables and context map ([`fit_clustered`]).
-fn read_clusters(r: &mut crate::fse::Reader<'_>, g: usize, group: &mut Group) -> Result<(), Error> {
+fn read_clusters(r: &mut crate::fse::Reader<'_>, g: usize, words: bool, group: &mut Group) -> Result<(), Error> {
     let count = crate::fast::read_gamma(r)?;
     if count > CONTEXTS[g] {
         return Err(Error::Corrupt);
     }
     for _ in 0..count {
-        group.tables.push(crate::fast::read_compact_table(r, ALPHABETS[g])?);
+        group.tables.push(crate::fast::read_compact_table(r, alphabet(g, words))?);
     }
     #[allow(clippy::cast_possible_truncation)]
     let mut order: Vec<u16> = (0..=count as u16).collect();
@@ -911,10 +969,10 @@ pub(crate) fn decode(
 ) -> Result<Vec<u8>, Error> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add("fast2", &[("bytes", r.remaining_bytes() as u64)]);
-    let tables = read_tables(&mut r)?;
+    let (tables, words) = read_tables(&mut r)?;
     let s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
     if r.bits(1) == 0 {
-        return decode_ops(base, One(r), s, (new_len, cursor), out);
+        return decode_ops(base, One(r), s, (new_len, cursor, words), out);
     }
     let mut sizes = [0usize; GROUPS - 1];
     for size in &mut sizes {
@@ -933,7 +991,7 @@ pub(crate) fn decode(
         crate::fse::Reader::new(lengths)?,
         crate::fse::Reader::new(literals)?,
     ]);
-    decode_ops(base, streams, s, (new_len, cursor), out)
+    decode_ops(base, streams, s, (new_len, cursor, words), out)
 }
 
 /// The bitstreams of a delta's symbol groups: one for all, or one each.
@@ -966,11 +1024,43 @@ impl<'a> Streams<'a> for Many<'a> {
     }
 }
 
+/// `run` bytes of literals and dictionary words, the byte before them `before`, the byte after
+/// the last copy's source `m`.
+fn decode_word_literals(
+    lr: &mut crate::fse::Reader<'_>,
+    s: &mut States<'_>,
+    out: &mut Vec<u8>,
+    (run, mut before, m): (usize, u8, Option<u8>),
+) -> Result<(), Error> {
+    let (start, end) = (out.len(), out.len() + run);
+    while out.len() < end {
+        let symbol = s[LITERALS][literal_context(out.len() - start, before, m)].symbol(lr);
+        #[allow(clippy::cast_possible_truncation)]
+        if symbol < 256 {
+            out.push(symbol as u8);
+        } else if symbol < WORD_LITERALS {
+            let code = s[RANKS][0].symbol(lr);
+            if code >= RANK_CODES {
+                return Err(Error::Corrupt);
+            }
+            let rank = len_value(code, lr.bits_long(extra_bits(code)));
+            let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
+            if !crate::dict::put_form(word, symbol - 256, out) || out.len() > end {
+                return Err(Error::Corrupt);
+            }
+        } else {
+            return Err(Error::Corrupt);
+        }
+        before = out[out.len() - 1];
+    }
+    Ok(())
+}
+
 fn decode_ops<'a>(
     base: &[u8],
     mut r: impl Streams<'a>,
     mut s: States<'_>,
-    (new_len, cursor): (usize, usize),
+    (new_len, cursor, words): (usize, usize, bool),
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let mut out = out;
@@ -991,7 +1081,12 @@ fn decode_ops<'a>(
         if run > new_len - out.len() {
             return Err(Error::Corrupt);
         }
-        if run > 0 {
+        if run > 0 && words {
+            let m = matched(after, base, &out);
+            decode_word_literals(r.get(LITERALS), &mut s, &mut out, (run, before, m))?;
+            st.push_literals(run);
+            tally.literals(run);
+        } else if run > 0 {
             let m = matched(after, base, &out);
             let mut before = before;
             let lr = r.get(LITERALS);
@@ -1130,11 +1225,11 @@ mod tests {
         assert!(clustered.bits(&rows) < fit_plain(&rows).bits(&rows));
         assert!(clustered.freqs.len() <= 8, "{} tables", clustered.freqs.len());
         let mut header = Vec::new();
-        let tables = fit(&items, &mut header, true);
+        let tables = fit(&items, &mut header, true, false);
         let mut out = Vec::new();
         code_items(header.iter(), &tables, &mut out);
         let mut r = crate::fse::Reader::new(&out).expect("a stream");
-        let back = read_tables(&mut r).expect("tables");
+        let back = read_tables(&mut r).expect("tables").0;
         for (a, b) in tables.iter().zip(&back) {
             assert_eq!(a.of, b.of);
             assert_eq!(a.tables.len(), b.tables.len());

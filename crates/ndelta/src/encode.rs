@@ -1022,6 +1022,8 @@ pub(crate) struct Config {
     /// with the long index's -0.75% but more pairs larger (p90 +0.16%, not +0.01%), with the
     /// suffix array's -0.58% (p90 +0.20%).
     target_back: bool,
+    /// New text may refer to the static dictionary's words ([`crate::dict`]).
+    words: bool,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -1426,6 +1428,7 @@ impl Config {
                 rep_enough: REP_ENOUGH,
                 text_rep_enough: 0,
                 target_back: false,
+                words: false,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
@@ -1524,6 +1527,7 @@ impl Config {
                 rep_enough: REP_ENOUGH,
                 text_rep_enough: 0,
                 target_back: false,
+                words: true,
             },
             5 => Self {
                 suffix_array: true,
@@ -1572,6 +1576,7 @@ impl Config {
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
         c.fast = t("FAST", usize::from(c.fast)) == 1;
         c.fast_slack = t("FSLACK", c.fast_slack);
+        c.words = t("WORDS", usize::from(c.words)) == 1;
         c.slowdown_price = t("SLOWPRICE", c.slowdown_price);
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
         c.separate_slack = t("SLACK", c.separate_slack);
@@ -1895,6 +1900,8 @@ struct Parser<'a> {
     /// whoever needs it (level 2 keeps text in the fast layout, level 3 codes both layouts
     /// from the operations).
     codes: bool,
+    /// Dictionary words found at a node (reused).
+    words: Vec<(u32, u8, usize)>,
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -2348,7 +2355,7 @@ impl Parser<'_> {
                     21,
                     u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC,
                 );
-                furthest = furthest.max(self.relax_copies(&cands, j, limit));
+                furthest = furthest.max(self.relax_copies(&cands, j, limit)).max(self.relax_words(j, i, limit));
                 self.note_good(j, &cands, &mut good);
             }
             j += 1;
@@ -2613,7 +2620,12 @@ impl Parser<'_> {
             return;
         }
         let price = if self.cfg.fast_prices() {
-            crate::fast::prices().literal(crate::codec::lit_context(self.new, i), self.new[i])
+            let ctx = crate::codec::lit_context(self.new, i);
+            if self.model.words {
+                crate::fast::prices().word_literal(ctx, self.new[i])
+            } else {
+                crate::fast::prices().literal(ctx, self.new[i])
+            }
         } else {
             let st = &self.states[j];
             let ctx = self.literal_context(i);
@@ -2707,6 +2719,40 @@ impl Parser<'_> {
         furthest
     }
 
+    /// Offers the dictionary words that start at node `j` (new position `i`), in each of
+    /// their forms. Returns the furthest node reached.
+    #[allow(clippy::cast_possible_truncation)]
+    fn relax_words(&mut self, j: usize, i: usize, limit: usize) -> usize {
+        if !self.model.words || !crate::dict::starts_word(self.new, i) {
+            return 0;
+        }
+        let mut found = core::mem::take(&mut self.words);
+        found.clear();
+        crate::dict::find(self.new, i, |rank, form, len| found.push((rank, form, len)));
+        let mut furthest = 0;
+        let ctx = crate::codec::lit_pair(self.new, i);
+        let fast = self.cfg.fast_prices().then(|| crate::fast::word_prices(crate::codec::lit_context(self.new, i)));
+        for &(rank, form, len) in &found {
+            if j + len > limit {
+                continue;
+            }
+            if self.costs.len() < j + len + 1 {
+                self.costs.resize(j + len + 1, INF);
+                self.links.resize(j + len + 1, UNLINKED);
+            }
+            let price = match fast {
+                Some(p) => p.price(form, rank),
+                None => self.op_cost + self.model.word_price(&self.states[j], ctx, rank, form),
+            };
+            let link = Link { from: j as u32, len: 0, src: Some(crate::codec::word_src(rank, form)) };
+            let cost = self.costs[j] + price;
+            offer(&mut self.costs[j..], &mut self.links[j..], len, cost, link);
+            furthest = furthest.max(j + len);
+        }
+        self.words = found;
+        furthest
+    }
+
     fn path_to(&mut self, end: usize) {
         self.path.clear();
         let mut j = end;
@@ -2754,7 +2800,7 @@ impl Parser<'_> {
                     debug_assert!(
                         (self.inexact && k + 1 == self.path.len())
                             || if let Src::Target(d) = src {
-                                self.new[i - d..i - d + len] == self.new[i..i + len]
+                                d >= crate::codec::WORD_MARK || self.new[i - d..i - d + len] == self.new[i..i + len]
                             } else {
                                 let o = self.st.base_offset(src).unwrap_or(usize::MAX);
                                 self.base.get(o..o.saturating_add(len))
@@ -3713,6 +3759,7 @@ impl<'a> Shared<'a> {
                 // −0.2%).
                 && (textual || crate::tune::get("CMBIN", 1) == 1)
                 && crate::tune::get("CM", 1) == 1,
+            words: cfg.words && textual,
         }
     }
 
@@ -3924,6 +3971,7 @@ impl<'a> Shared<'a> {
             },
             begin: 0,
             codes: !cfg.fast_prices(),
+            words: Vec::new(),
         }
     }
 
@@ -4041,7 +4089,7 @@ impl<'a> Shared<'a> {
     /// settings used, and the inline coding of them if the parser produced it as it went.
     /// The operations of one parse of all of `new` from base cursor `cursor`, for level 0.
     pub(crate) fn raw_ops(&self, new: &[u8], start: usize, cursor: usize) -> Ops {
-        self.parse(new, start, cursor).0
+        plain_ops(self.parse(new, start, cursor).0)
     }
 
     /// The optimal parse of `upto[begin..]`, copying also from `upto[..begin]` (the window
@@ -4532,6 +4580,14 @@ impl<'a> Shared<'a> {
         models: InlineModels,
     ) -> Coded {
         let base = self.base;
+        // Dictionary words are in the inline coding (where enough to pay for its models' 2 bytes)
+        // and the fast layout; the others take them as literals. A coding without words is as it
+        // was before there was a dictionary, so the parser's coding with one is not it.
+        let (word_ops, plain) = (ops, without_words(ops));
+        let ops = plain.as_deref().unwrap_or(ops);
+        let with_words = InlineModels { words: models.words && word_count(word_ops) >= FEW_WORDS, ..models };
+        let inline = inline.filter(|_| with_words.words || !self.parse_models(cfg, new).words);
+        let models = InlineModels { words: false, ..models };
         // `best`'s decoding work is that of `ops` in its layout unless given; decode time
         // weighs here only where this coding is the whole delta (a segment's own size and time
         // are not the delta's: `price_segments` weighs it for the delta).
@@ -4551,13 +4607,13 @@ impl<'a> Shared<'a> {
                 models,
             )
         };
-        let inline = || inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor, models));
         // An inline coding with other models is a separated layout of inline mode.
-        let inline_layout = if models.plain() {
-            Layout::Inline
-        } else {
-            Layout::Separated
+        let layout_of = |models: InlineModels| if models.plain() { Layout::Inline } else { Layout::Separated };
+        let inline = || {
+            let (ops, models) = if with_words.words { (word_ops, with_words) } else { (ops, models) };
+            (inline.unwrap_or_else(|| encode_inline(base, new, ops, cursor, models)), layout_of(models))
         };
+        let inline_layout = layout_of(models);
         let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
         // Level 2 codes binary data in the fast layout's approximate form, as level 1 does,
         // for decoding speed.
@@ -4607,14 +4663,14 @@ impl<'a> Shared<'a> {
             return (scanned, None);
         }
         if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
-            return ((crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy).0, Layout::Fast), None);
+            return ((crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy).0, Layout::Fast), None);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
             // Clustered literal contexts from level 2: at level 1 their encoding time (+7%)
             // costs 1:1 updates more than their size (-0.9%) saves.
-            let (fast, tables) = crate::fast::encode_smaller(base, new, ops, cursor, !cfg.greedy);
+            let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy);
             let fast_work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
             // The fastest level codes text in the fast layout only: the adaptive one was never
             // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
@@ -4625,7 +4681,7 @@ impl<'a> Shared<'a> {
             // Against the adaptive codings the other levels compare: the parser's inline one is
             // there already (a separated one alone came out 9% larger on a 3.5 MB script).
             let adaptive =
-                inline_or_separated(base, new, ops, literals, cursor, (inline(), inline_layout));
+                inline_or_separated(base, new, ops, literals, cursor, inline());
             // Approximate copies must also pay for decoding more slowly than the fast layout.
             let faster = Some((fast.len(), fast_work.cost(fast.len())));
             let (adaptive, adaptive_work, passed) = approximate(adaptive, None, faster, cfg.greedy);
@@ -4645,7 +4701,7 @@ impl<'a> Shared<'a> {
                 None,
             );
         }
-        let inline = inline();
+        let (inline, inline_layout) = inline();
         if literals < SEPARATE_MIN_LITERALS {
             return timed(approximate((inline, inline_layout), None, None, false));
         }
@@ -5554,7 +5610,7 @@ fn cost_layout(coded: &[u8], layout: Layout, models: InlineModels) -> CostLayout
             });
             match inline {
                 // The decoder's loop: binary contexts, mixed literals, else the plain one (also
-                // for exact target distances alone).
+                // for exact target distances or dictionary words alone).
                 Some(mode) if mode.inline() && models.binary => CostLayout::InlineBinary,
                 Some(mode) if mode.inline() && models.mixed => CostLayout::InlineModels,
                 Some(mode) if mode.inline() => CostLayout::Inline,
@@ -5946,9 +6002,47 @@ fn encode_inline(
     write_inline(base, new, ops, cursor, enc, None, usize::MAX, models).unwrap_or_default().0
 }
 
+/// Inline codings with fewer dictionary words are made without them, and the fast layout's
+/// first form also without them.
+pub(crate) const FEW_WORDS: usize = 8;
+
+/// `ops` as the layouts without dictionary words take them.
+fn plain_ops(ops: Ops) -> Ops {
+    without_words(&ops).unwrap_or(ops)
+}
+
+/// `ops` with their dictionary words as literals, if they have any.
+pub(crate) fn without_words(ops: &[(Option<Src>, usize)]) -> Option<Ops> {
+    if !has_words(ops) {
+        return None;
+    }
+    let mut out: Ops = Vec::with_capacity(ops.len());
+    for &(src, len) in ops {
+        let src = src.filter(|&s| crate::codec::word_ref(s).is_none());
+        match (out.last_mut(), src) {
+            (Some((None, run)), None) => *run += len,
+            _ => out.push((src, len)),
+        }
+    }
+    Some(out)
+}
+
+fn has_words(ops: &[(Option<Src>, usize)]) -> bool {
+    ops.iter().any(is_word)
+}
+
+/// How many dictionary words `ops` has.
+pub(crate) fn word_count(ops: &[(Option<Src>, usize)]) -> usize {
+    ops.iter().filter(|op| is_word(op)).count()
+}
+
+fn is_word(op: &(Option<Src>, usize)) -> bool {
+    op.0.is_some_and(|s| crate::codec::word_ref(s).is_some())
+}
+
 /// The inline coding of `ops` after what `enc` holds, with approximate base copies if
 /// `approx` is given; `None` as soon as it would exceed `limit` bytes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
 fn write_inline(
     base: &[u8],
     new: &[u8],
@@ -5966,10 +6060,16 @@ fn write_inline(
     model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
     let mut i = 0;
+    #[cfg(feature = "research")]
+    stats::op_log(u32::MAX, new.len() as u32, 0.0);
     for &(src, len) in ops {
+        #[cfg(feature = "research")]
+        let before = enc.bits();
         match src {
             None => {
                 for p in i..i + len {
+                    #[cfg(feature = "research")]
+                    let lit_before = enc.bits();
                     let matched = st.match_byte(base, &new[..p]);
                     model.encode_literal(
                         &mut enc,
@@ -5982,6 +6082,8 @@ fn write_inline(
                         new[p],
                         matched,
                     );
+                    #[cfg(feature = "research")]
+                    stats::op_log(p as u32, 0, enc.bits() - lit_before);
                 }
             }
             Some(src) => {
@@ -5991,6 +6093,8 @@ fn write_inline(
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
+                #[cfg(feature = "research")]
+                stats::op_log(i as u32, len as u32, enc.bits() - before);
             }
         }
         if enc.len() > limit {
@@ -6318,6 +6422,23 @@ pub mod stats {
     #[must_use]
     pub fn take_ops() -> String {
         OPS.with(|o| core::mem::take(&mut *o.borrow_mut()))
+    }
+
+    thread_local! {
+        static OP_LOG: RefCell<Vec<(u32, u32, f32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records an inline coding's operation: position, copy length (0: a literal) and coded
+    /// bits; `u32::MAX` and the new data's length start a coding.
+    pub(crate) fn op_log(at: u32, len: u32, bits: f64) {
+        #[allow(clippy::cast_possible_truncation)]
+        OP_LOG.with(|l| l.borrow_mut().push((at, len, bits as f32)));
+    }
+
+    /// Operations [`op_log`] recorded since the last call.
+    #[must_use]
+    pub fn take_op_log() -> Vec<(u32, u32, f32)> {
+        OP_LOG.with(|l| core::mem::take(&mut *l.borrow_mut()))
     }
 
     pub(crate) fn literal_byte(b: u8) {

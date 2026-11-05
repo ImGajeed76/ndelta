@@ -26,6 +26,14 @@ fn main() {
     if let Ok(path) = std::env::var("DUMP_OPS") {
         std::fs::write(path, ndelta::stats::take_ops()).unwrap();
     }
+    if let Ok(path) = std::env::var("DUMP_OPLOG") {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (at, len, bits) in ndelta::stats::take_op_log() {
+            writeln!(out, "{at} {len} {bits:.3}").unwrap();
+        }
+        std::fs::write(path, out).unwrap();
+    }
     if let Ok(path) = std::env::var("DUMP_LITERALS") {
         std::fs::write(path, ndelta::stats::take_literals()).unwrap();
     }

@@ -895,7 +895,9 @@ pub(crate) trait Symbols {
 
 impl Model {
     /// Applies the differences to `out`, which holds the copied `base[src..]`, at output
-    /// position `at` (`out` is the copy alone).
+    /// position `at` (`out` is the copy alone). Not inlined into the fast layout's decoding
+    /// loop: inlined, it made the loop's other work slower (0.6% of light level 1 deltas).
+    #[inline(never)]
     pub(crate) fn decode(
         &mut self,
         base: &[u8],

@@ -56,6 +56,25 @@ pub(crate) enum Src {
     Target(usize),
 }
 
+/// Target distances from this on name dictionary words ([`crate::dict`]),
+/// `WORD_MARK + rank * 16 + form`: only between the parse and the codings that take them.
+pub(crate) const WORD_MARK: usize = 1 << 48;
+
+/// The rank and form of a dictionary word.
+#[inline]
+pub(crate) const fn word_ref(src: Src) -> Option<(u32, u8)> {
+    match src {
+        #[allow(clippy::cast_possible_truncation)]
+        Src::Target(d) if d >= WORD_MARK => Some((((d - WORD_MARK) >> 4) as u32, ((d - WORD_MARK) & 15) as u8)),
+        _ => None,
+    }
+}
+
+/// The source of a reference to the word of rank `rank` in form `form`.
+pub(crate) const fn word_src(rank: u32, form: u8) -> Src {
+    Src::Target(WORD_MARK + ((rank as usize) << 4) + form as usize)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Lit = 0,
@@ -154,6 +173,8 @@ pub(crate) struct State {
     /// what an edit inserted, which the same edit elsewhere inserts again.
     pos: usize,
     target_at: usize,
+    /// The last operation was a dictionary word.
+    after_word: bool,
 }
 
 impl State {
@@ -179,6 +200,7 @@ impl State {
             removed: (0, 0),
             pos: 0,
             target_at: NO_TARGET,
+            after_word: false,
         }
     }
 
@@ -236,6 +258,9 @@ impl State {
     /// would have continued with. `history` is the output so far.
     #[inline]
     pub(crate) fn match_byte(&self, base: &[u8], history: &[u8]) -> Option<u8> {
+        if self.after_word {
+            return None;
+        }
         match self.last() {
             l if l == Class::Lit as usize => None,
             l if l == Class::Target as usize => history
@@ -369,6 +394,11 @@ impl State {
     #[inline(always)]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn apply(&mut self, copy: Src, len: usize) {
+        if word_ref(copy).is_some() {
+            self.apply_word(len);
+            return;
+        }
+        self.after_word = false;
         if let Some(removed) = self.base_offset(copy).and_then(|o| self.removed_for(o)) {
             self.removed = removed;
         }
@@ -449,6 +479,29 @@ impl State {
             }
         }
     }
+}
+
+impl State {
+    /// A dictionary word of `len` bytes. The base state moves as over literals (the parse's
+    /// next copy is named against that); only the operation context sees a copy.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn apply_word(&mut self, len: usize) {
+        self.pos += len;
+        self.phase = self.phase.wrapping_add(len as u8) & 3;
+        let run = self.run + len;
+        self.push(Class::Target);
+        self.run = run;
+        self.after_word = true;
+    }
+}
+
+/// Probabilities of dictionary words, after the target flag: whether the copy is a word, its
+/// rank and its form.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WordProbs {
+    is_word: [Prob; STATES],
+    rank: NumCoder,
+    form: BitTree<16>,
 }
 
 /// Every adaptive probability outside the literal model. `Copy`: each delta's model starts
@@ -722,6 +775,9 @@ pub(crate) struct Model {
     predicting: bool,
     /// Length of the stream coded, where copies to its end say so ([`REST_MIN`]); 0: they do not.
     rest_len: usize,
+    /// Target copies may be dictionary words ([`InlineModels::words`]).
+    pub(crate) words: bool,
+    word_p: WordProbs,
 }
 
 impl Model {
@@ -741,7 +797,36 @@ impl Model {
             searches: [None; 2],
             predicting: true,
             rest_len: 0,
+            words: false,
+            word_p: WordProbs { is_word: [0; STATES], rank: NumCoder::new(), form: BitTree::new() },
         }
+    }
+
+    /// The price of dictionary word `rank` in form `form`.
+    pub(crate) fn word_price(&self, st: &State, ctx: u16, rank: u32, form: u8) -> u32 {
+        let s = st.ctx();
+        price(*self.p.copy_flag_ref(st, ctx), true)
+            + price(self.p.is_rep0[s], false)
+            + price(self.p.is_rep[s], false)
+            + price(self.p.is_target[s], true)
+            + price(self.word_p.is_word[s], true)
+            + self.word_p.rank.price(u64::from(rank))
+            + self.word_p.form.price(usize::from(form))
+    }
+
+    /// Codes dictionary word `rank` in form `form`, `len` bytes.
+    fn encode_word(&mut self, enc: &mut Encoder, st: &mut State, ctx: u16, (rank, form, len): (u32, u8, usize)) {
+        debug_assert!(self.words);
+        let s = st.ctx();
+        enc.bit(self.p.copy_flag(st, ctx), true);
+        enc.bit(&mut self.p.is_rep0[s], false);
+        enc.bit(&mut self.p.is_rep[s], false);
+        enc.bit(&mut self.p.is_target[s], true);
+        enc.bit(&mut self.word_p.is_word[s], true);
+        self.word_p.rank.encode(enc, u64::from(rank));
+        self.word_p.form.encode(enc, usize::from(form));
+        st.apply_word(len);
+        self.after_copy();
     }
 
     /// Uses the models `models` names.
@@ -751,6 +836,7 @@ impl Model {
         self.p.binary = models.binary;
         self.p.arm64 = models.binary && crate::approx::is_arm64(base);
         self.p.near = !models.exact_targets;
+        self.words = models.words;
         if models.mixed {
             self.lit.mix_binary(models.order2, models.cm, len);
         }
@@ -875,6 +961,10 @@ impl Model {
         ctx: u16,
         base: &[u8],
     ) {
+        if let Some(word) = word_ref(copy) {
+            self.encode_word(enc, st, ctx, (word.0, word.1, len));
+            return;
+        }
         crate::rc::cost_cat(0);
         enc.bit(self.p.copy_flag(st, ctx), true);
         self.encode_copy_body(enc, st, (copy, len), base);
@@ -1063,6 +1153,9 @@ impl Model {
                 enc.bit(&mut self.p.is_rep0[s], false);
                 enc.bit(&mut self.p.is_rep[s], false);
                 enc.bit(&mut self.p.is_target[s], true);
+                if self.words {
+                    enc.bit(&mut self.word_p.is_word[s], false);
+                }
                 self.encode_target_dist(enc, st, s, dist);
                 if st.repeats_target(dist) {
                     crate::rc::cost_cat(3);
@@ -1751,6 +1844,19 @@ fn decode_copy(
         };
         (Src::Rep(i), len)
     } else if dec.bit(&mut p.is_target[s]) {
+        if model.words && dec.bit(&mut model.word_p.is_word[s]) {
+            let rank = model.word_p.rank.decode(dec);
+            let form = model.word_p.form.decode(dec);
+            let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
+            let at = out.len();
+            if !crate::dict::put_form(word, form, out) || (out.len() - at) as u64 > remaining {
+                return Err(Error::Corrupt);
+            }
+            st.apply_word(out.len() - at);
+            model.after_copy();
+            return Ok(None);
+        }
+        let p = &mut model.p;
         let dist = decode_target_dist(dec, p, st, s)?;
         #[allow(clippy::cast_possible_truncation)]
         let len = if st.repeats_target(dist as usize) {
@@ -1952,6 +2058,8 @@ pub(crate) struct InlineModels {
     pub(crate) predicted: bool,
     /// Literals of the mixed model are coded by context mixing ([`crate::cm`]).
     pub(crate) cm: bool,
+    /// Target copies may be words of the static dictionary ([`crate::dict`]).
+    pub(crate) words: bool,
 }
 
 impl InlineModels {
@@ -1962,6 +2070,7 @@ impl InlineModels {
         exact_targets: false,
         predicted: false,
         cm: false,
+        words: false,
     };
 
     pub(crate) const fn bits(self) -> u64 {
@@ -1970,11 +2079,12 @@ impl InlineModels {
             | (self.order2 as u64) << 2
             | (self.exact_targets as u64) << 3
             | (self.cm as u64) << 4
+            | (self.words as u64) << 5
     }
 
     const fn from_bits(bits: usize) -> Option<Self> {
         // The order-2 contexts and context mixing belong to the mixed model.
-        if bits > 31 || bits & 5 == 4 || bits & 0x11 == 0x10 {
+        if bits > 63 || bits & 5 == 4 || bits & 0x11 == 0x10 {
             return None;
         }
         Some(Self {
@@ -1984,12 +2094,13 @@ impl InlineModels {
             exact_targets: bits & 8 == 8,
             predicted: false,
             cm: bits & 16 == 16,
+            words: bits & 32 == 32,
         })
     }
 
     /// Whether these are only the plain models.
     pub(crate) const fn plain(self) -> bool {
-        !self.mixed && !self.binary && !self.exact_targets
+        !self.mixed && !self.binary && !self.exact_targets && !self.words
     }
 }
 

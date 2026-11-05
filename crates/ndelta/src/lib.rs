@@ -84,6 +84,8 @@ mod raw;
 mod priors;
 mod rans;
 mod rc;
+mod dict;
+mod fast_words;
 mod sa;
 #[cfg(feature = "std")]
 mod stream;

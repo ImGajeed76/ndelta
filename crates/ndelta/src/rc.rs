@@ -342,6 +342,13 @@ impl Encoder {
         self.low = (self.low & 0x00FF_FFFF) << 8;
     }
 
+    /// Research: information coded so far in bits (differences are exact).
+    #[cfg(feature = "research")]
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn bits(&self) -> f64 {
+        (self.out.len() as f64 + self.cache_size as f64) * 8.0 - crate::math::log2(f64::from(self.range))
+    }
+
     /// Bytes written so far, including what the stream started with.
     pub(crate) fn len(&self) -> usize {
         self.out.len()
