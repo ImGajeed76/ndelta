@@ -47,8 +47,8 @@ Encoding options:
   --no-base64       code base64 text as it is, not decoded
   -q                no summary line on stderr
 Decoding options:
-  --threads N       use up to N threads (default: one per 8 segments of the delta, at most
-                    every core: less CPU time; every core decodes large deltas soonest)
+  --threads N       use up to N threads (default: one per few milliseconds of decoding work,
+                    at most every core: less CPU time; every core decodes large deltas soonest)
   --max-output SIZE refuse deltas that rebuild more than SIZE bytes (suffix K, M or G for
                     KiB, MiB, GiB), before decoding them: for deltas from untrusted sources";
 

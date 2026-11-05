@@ -887,7 +887,20 @@ fn decode_in_order(
     out: &mut impl Write,
     segments: usize,
 ) -> io::Result<()> {
-    let threads = crate::decode_threads(segments);
+    // The first segments, read ahead, say how long a segment takes to decode.
+    let cap = crate::decode_thread_cap(segments);
+    let mut first = VecDeque::new();
+    let mut work = 0;
+    while cap > 1 && first.len() < segments.min(2 * cap) {
+        let Some(job) = next()? else { break };
+        work += crate::segment_work(job.1, &job.2, job.3);
+        first.push_back(job);
+    }
+    let threads = crate::decode_threads(segments, (first.len(), work));
+    let mut next = move || match first.pop_front() {
+        Some(job) => Ok(Some(job)),
+        None => next(),
+    };
     if threads == 1 {
         let mut buffer = Vec::new();
         while let Some((cursor, layout, body, len)) = next()? {

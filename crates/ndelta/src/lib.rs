@@ -386,18 +386,75 @@ const fn parse_header(head: u64) -> (u64, u64) {
     ((head >> 2) & 3, head >> 4)
 }
 
-/// Threads decoding `segments` segments: as many as [`set_decode_threads`] asked for, else one
-/// per `SEGMENTS_PER_THREAD` of them, at most all available (`NDT_DTHREADS` sets the count,
-/// research). Each thread costs CPU time: its own output buffers and maps (page faults) and
-/// cold caches. 25 binaries' level 2 deltas (5 platforms, 3–50 MB): one thread 839 ms of CPU
-/// in 982 ms, four 1,061 ms in 599, sixteen 1,172 ms in 609.
-pub(crate) fn decode_threads(segments: usize) -> usize {
+/// Threads decoding `segments` segments, of which the first `read` take about `work`
+/// nanoseconds of one core to decode ([`segment_work`]): as many as [`set_decode_threads`] asked
+/// for, else one per [`THREAD_WORK`] of the work all are likely to take, at most one per segment
+/// and per core (`NDT_DTHREADS` sets the count, research). Each thread costs CPU time: its own
+/// output buffers and maps (page faults) and cold caches.
+pub(crate) fn decode_threads(segments: usize, (read, work): (usize, u64)) -> usize {
     let threads = match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
-        0 => segments.div_ceil(SEGMENTS_PER_THREAD).min(threads_available()),
+        0 => {
+            let likely = work.saturating_mul(segments as u64) / read.max(1) as u64;
+            usize::try_from(likely.div_ceil(tune::get("TWORK", THREAD_WORK) as u64))
+                .unwrap_or(usize::MAX)
+                .min(decode_thread_cap(segments))
+        }
         asked => asked.min(segments),
     };
     tune::get("DTHREADS", threads).max(1)
 }
+
+/// The most threads decoding `segments` segments may use: as many as [`set_decode_threads`]
+/// asked for, else one per core, at most one per segment.
+pub(crate) fn decode_thread_cap(segments: usize) -> usize {
+    match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => threads_available(),
+        asked => asked,
+    }
+    .min(segments)
+    .max(1)
+}
+
+/// The work a decoding thread is given at least, in nanoseconds of one core: about three times
+/// what a thread costs (its first segment faults in its own output buffer and model tables,
+/// about 900 pages: 2.5 ms of CPU, 2026-11-05), so that a thread adds at most about a third
+/// to the CPU time of the work it takes over and usually far less. Executables: level 3
+/// (approximate copies, a segment a thread) on 8 cores, wall time 0.67 of one thread per 8
+/// segments, CPU +8%; level 2 0.90, +9%; level 1 0.77, +27% (median per file, simulated from
+/// per-segment times); text and fonts of a few MB mostly stay on one thread.
+const THREAD_WORK: usize = 8_000_000;
+
+/// About how long one core takes to decode a segment of `len` bytes coded as `body` in
+/// `layout`, in nanoseconds: by bytes rebuilt and bytes of coded body, whose costs differ by how
+/// the body is coded.
+pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
+    let (per_byte, per_coded) = match layout {
+        LAYOUT_FAST => (FAST_WORK, FAST_CODED_WORK),
+        LAYOUT_SEPARATED => match read_varint(body)
+            .ok()
+            .and_then(|(head, _)| codec::LiteralMode::from_bits(head & ((1 << codec::MODE_BITS) - 1)).ok())
+        {
+            Some(mode) if mode.approximates() => (APPROX_WORK, APPROX_CODED_WORK),
+            Some(mode) if mode.inline() => (INLINE_WORK, INLINE_CODED_WORK),
+            _ => (SEPARATED_WORK, SEPARATED_CODED_WORK),
+        },
+        _ => (INLINE_WORK, INLINE_CODED_WORK),
+    };
+    (per_byte * len as u64 + per_coded * body.len() as u64) / 1000
+}
+
+/// [`segment_work`]'s costs in thousandths of a nanosecond per byte rebuilt and per byte coded,
+/// fitted to 3,183 segments' decode times on one core (2026-11-05: executables at levels 1-3,
+/// text and fonts of 1-22 MB at levels 1-3; median predicted/measured 0.98-1.01 per kind, p10
+/// 0.22-0.79, p90 1.41-3.34).
+const FAST_WORK: u64 = 769;
+const FAST_CODED_WORK: u64 = 11_210;
+const INLINE_WORK: u64 = 113;
+const INLINE_CODED_WORK: u64 = 69_870;
+const SEPARATED_WORK: u64 = 204;
+const SEPARATED_CODED_WORK: u64 = 3_860;
+const APPROX_WORK: u64 = 3_305;
+const APPROX_CODED_WORK: u64 = 75_400;
 
 /// Threads a decoding step that splits its work by core may use: as many as
 /// [`set_decode_threads`] asked for, else one per core.
@@ -412,10 +469,12 @@ pub(crate) fn decode_cores() -> usize {
 static DECODE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Sets how many threads every decode in this process may use from now on. 0, the default:
-/// one per 8 segments of the delta, at most one per core, which saves CPU time (for servers
-/// decoding many deltas at once) at some wall time on large deltas; a count: up to that many
-/// (one per core: the shortest wall time). Deltas are the same either way. Without the `std`
-/// feature decoding uses one thread.
+/// one per few milliseconds of decoding work (estimated from the delta's segments: a large
+/// delta of the fast layout gets a thread per several segments, one of approximate copies a
+/// thread per segment), at most one per core, which saves CPU time (for servers decoding many
+/// deltas at once) where threads would gain little; a count: up to that many (one per core: the
+/// shortest wall time). Deltas are the same either way. Without the `std` feature decoding uses
+/// one thread.
 pub fn set_decode_threads(threads: usize) {
     DECODE_THREADS.store(threads, core::sync::atomic::Ordering::Relaxed);
 }
@@ -439,7 +498,9 @@ pub(crate) fn prepare_output(room: &mut [core::mem::MaybeUninit<u8>]) {
     }
 }
 
-/// See [`decode_threads`].
+/// The encoder's measure of how many segments decode on one thread: up to it, coding them as one
+/// stream is taken to give up no decoding thread. True of fast-layout segments; [`decode_threads`]
+/// gives slower ones (approximate copies) a thread each.
 pub(crate) const SEGMENTS_PER_THREAD: usize = 8;
 
 /// Encodes a single replaced region: everything outside it is unchanged. Bit-packed header
@@ -1703,13 +1764,22 @@ fn decode_segment(
     cursor: usize,
     buffer: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    #[cfg(feature = "knobs")]
+    let t0 = std::time::Instant::now();
     let part = match layout {
-        LAYOUT_INLINE => codec::decode(base, body, len, cursor),
-        LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor),
+        LAYOUT_INLINE => codec::decode(base, body, len, cursor, buffer),
+        LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor, buffer),
         LAYOUT_FAST => fast::decode_into(base, body, len, cursor, buffer),
         LAYOUT_SEGMENTED => archive_entry(base, body, len, cursor),
         _ => Err(Error::Corrupt),
     }?;
+    // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
+    // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to.
+    #[cfg(feature = "knobs")]
+    if tune::get("SEGTIME", 0) == 1 {
+        let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
+        std::eprintln!("SEGTIME {layout} {} {len} {} {mode}", body.len(), t0.elapsed().as_nanos());
+    }
     // Both decoders (in memory and streaming) rely on this.
     if part.len() != len {
         return Err(Error::Corrupt);
@@ -1812,7 +1882,8 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         rest = after;
     }
     let buffers = Buffers::default();
-    let done = parallel(parts.len(), decode_threads(parts.len()), |k| {
+    let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units * segment)).sum();
+    let done = parallel(parts.len(), decode_threads(parts.len(), (parts.len(), work)), |k| {
         let (cursor, layout, body, _) = parts[k];
         let mut place = places[k].lock();
         let part = decode_segment(base, body, layout, place.len(), cursor, buffers.take())?;
@@ -1942,8 +2013,8 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         return Err(Error::TooLarge);
     }
     match layout {
-        LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0),
-        LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0),
+        LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0, Vec::new()),
+        LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0, Vec::new()),
         LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
         LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
         _ => Err(Error::Corrupt),

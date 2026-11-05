@@ -1808,14 +1808,16 @@ fn decode_copy(
     Ok(Some(offset))
 }
 
-/// Decodes a delta whose literals are coded inline with the operations.
+/// Decodes a delta whose literals are coded inline with the operations, into `out` (cleared;
+/// its memory reused).
 pub(crate) fn decode(
     base: &[u8],
     stream: &[u8],
     new_len: usize,
     cursor: usize,
+    out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    decode_inline(base, stream, new_len, cursor, None, InlineModels::PLAIN)
+    decode_inline(base, stream, (new_len, cursor), None, InlineModels::PLAIN, out)
 }
 
 /// Decodes inline-coded operations whose base copies are approximate if `approx` is given,
@@ -1823,16 +1825,16 @@ pub(crate) fn decode(
 fn decode_inline(
     base: &[u8],
     stream: &[u8],
-    new_len: usize,
-    cursor: usize,
+    (new_len, cursor): (usize, usize),
     approx: Option<crate::approx::Approx>,
     models: InlineModels,
+    out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     // Binary contexts get a loop of their own: the plain one stays as lean as before.
     if models.binary {
-        decode_inline_with::<true>(base, stream, new_len, cursor, approx, models)
+        decode_inline_with::<true>(base, stream, (new_len, cursor), approx, models, out)
     } else {
-        decode_inline_with::<false>(base, stream, new_len, cursor, approx, models)
+        decode_inline_with::<false>(base, stream, (new_len, cursor), approx, models, out)
     }
 }
 
@@ -1840,12 +1842,13 @@ fn decode_inline(
 fn decode_inline_with<const BINARY: bool>(
     base: &[u8],
     stream: &[u8],
-    new_len: usize,
-    cursor: usize,
+    (new_len, cursor): (usize, usize),
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
+    mut out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let mut out = output_buffer(output_capacity(base, stream, new_len));
+    out.clear();
+    reserve_output(&mut out, output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.set_up(models, base, new_len);
@@ -2039,6 +2042,18 @@ impl LiteralMode {
         )
     }
 
+    /// Whether base copies may be approximate.
+    pub(crate) fn approximates(self) -> bool {
+        matches!(
+            self,
+            Self::Approximate
+                | Self::ApproximateAhead
+                | Self::ApproximateClusters
+                | Self::InlineApproximate
+                | Self::InlineApproximateAhead
+        )
+    }
+
     /// For approximate copies, the model that codes their differences.
     pub(crate) fn approximate(self) -> Option<crate::approx::Approx> {
         use crate::approx::Approx;
@@ -2058,6 +2073,7 @@ pub(crate) fn decode_separated(
     data: &[u8],
     new_len: usize,
     cursor: usize,
+    mut out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let (header, used) = crate::read_varint(data)?;
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
@@ -2068,14 +2084,7 @@ pub(crate) fn decode_separated(
         if models.cm && !cfg!(feature = "cm") {
             return Err(Error::MissingFeature("cm"));
         }
-        return decode_inline(
-            base,
-            &data[used..],
-            new_len,
-            cursor,
-            mode.approximate(),
-            models,
-        );
+        return decode_inline(base, &data[used..], (new_len, cursor), mode.approximate(), models, out);
     }
     if count > new_len {
         return Err(Error::Corrupt);
@@ -2083,7 +2092,8 @@ pub(crate) fn decode_separated(
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;
     let stream = &data[pos..];
-    let mut out = output_buffer(output_capacity(base, stream, new_len));
+    out.clear();
+    reserve_output(&mut out, output_capacity(base, stream, new_len));
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.p.near = mode == LiteralMode::Raw;
