@@ -1098,64 +1098,80 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
     }
 }
 
-/// Exact static prices, in `1 / 2^PRICE_FRAC` bits, for parsing towards the fast layout.
+/// Exact static prices, in `1 / 2^PRICE_FRAC` bits, for parsing towards the fast layout (made
+/// at compile time: building all sets' rows was ~4% of a small light encode). Without pointers,
+/// so that the tables stay out of the data the loader relocates at start-up.
 pub(crate) struct Prices {
-    literal_context: &'static [u8; LIT_CONTEXT_VALUES],
-    runs: Vec<Vec<u32>>,
-    sources: Vec<Vec<u32>>,
-    lengths: Vec<Vec<u32>>,
-    literals: Vec<Vec<u32>>,
+    literal_context: [u8; LIT_CONTEXT_VALUES],
+    runs: [[u16; LEN_CODES]; CONTEXTS[RUNS_GROUP]],
+    sources: [[u16; SRC_CODES]; CONTEXTS[SOURCES_GROUP]],
+    lengths: [[u16; COPY_LEN_CODES]; CONTEXTS[LENGTHS_GROUP]],
+    literals: [[u16; 256]; LITERAL_CONTEXTS],
 }
 
 /// Price of each symbol of a trained table, escaped ones including their raw bits.
-fn symbol_prices(trained: &[(u16, u16)], alphabet: usize, escape_bits: u32) -> Vec<u32> {
-    let cost = price_of();
-    let (_, escape_freq) = escape_of(trained, alphabet);
-    let escape = cost[usize::from(escape_freq)] + (escape_bits << crate::rc::PRICE_FRAC);
-    let mut prices = vec![escape; alphabet];
-    for &(symbol, f) in trained.iter().filter(|&&(_, f)| f > 0) {
-        prices[usize::from(symbol)] = cost[usize::from(f)];
+#[allow(clippy::cast_possible_truncation)]
+const fn symbol_prices<const N: usize>(cost: &[u32], trained: &[(u16, u16)], escape_bits: u32) -> [u16; N] {
+    let (_, escape_freq) = escape_of(trained, N);
+    let escape = cost[escape_freq as usize] + (escape_bits << crate::rc::PRICE_FRAC);
+    assert!(escape <= u16::MAX as u32);
+    let mut prices = [escape as u16; N];
+    let mut k = 0;
+    while k < trained.len() {
+        let (symbol, f) = trained[k];
+        if f > 0 {
+            prices[symbol as usize] = cost[f as usize] as u16;
+        }
+        k += 1;
     }
     prices
 }
 
-/// The price of a symbol of each frequency up to the scale, in `1 / 2^PRICE_FRAC` bits (made
-/// at compile time).
-fn price_of() -> &'static [u32] {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    static PRICE: [u32; SCALE as usize + 1] = {
-        let scale = (1u32 << crate::rc::PRICE_FRAC) as f64;
-        // A zero frequency has no price (log2 of 0 is -inf); no symbol is priced with it.
-        let mut table = [u32::MAX; SCALE as usize + 1];
-        let mut f = 1;
-        while f <= SCALE as usize {
-            table[f] = crate::math::round_u64((SCALE_BITS as f64 - crate::math::log2(f as f64)) * scale) as u32;
-            f += 1;
-        }
-        table
-    };
-    &PRICE
+const fn group_prices<const N: usize, const C: usize>(
+    cost: &[u32],
+    trained: Trained,
+    escape_bits: u32,
+) -> [[u16; N]; C] {
+    assert!(trained.len() == C);
+    let mut rows = [[0; N]; C];
+    let mut c = 0;
+    while c < C {
+        rows[c] = symbol_prices(cost, trained[c], escape_bits);
+        c += 1;
+    }
+    rows
 }
 
-fn all_prices() -> &'static [Prices] {
-    static PRICES: OnceLock<Vec<Prices>> = OnceLock::new();
-    PRICES.get_or_init(|| {
-        let group = |tables: &[&[(u16, u16)]], alphabet: usize, escape_bits: u32| {
-            tables
-                .iter()
-                .map(|t| symbol_prices(t, alphabet, escape_bits))
-                .collect()
-        };
-        SETS.iter()
-            .map(|t| Prices {
-                literal_context: &t.literal_context,
-                runs: group(t.runs, LEN_CODES, LEN_ESC_BITS),
-                sources: group(t.sources, SRC_CODES, SRC_ESC_BITS),
-                lengths: group(t.lengths, COPY_LEN_CODES, LEN_ESC_BITS),
-                literals: group(t.literals, 256, LIT_ESC_BITS),
-            })
-            .collect()
-    })
+/// The price of a symbol of each frequency up to the scale, in `1 / 2^PRICE_FRAC` bits.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+const fn price_of() -> [u32; SCALE as usize + 1] {
+    let scale = (1u32 << crate::rc::PRICE_FRAC) as f64;
+    // A zero frequency has no price (log2 of 0 is -inf); no symbol is priced with it.
+    let mut table = [u32::MAX; SCALE as usize + 1];
+    let mut f = 1;
+    while f <= SCALE as usize {
+        table[f] = crate::math::round_u64((SCALE_BITS as f64 - crate::math::log2(f as f64)) * scale) as u32;
+        f += 1;
+    }
+    table
+}
+
+const fn set_prices(cost: &[u32], t: &TableSet) -> Prices {
+    Prices {
+        literal_context: t.literal_context,
+        runs: group_prices(cost, t.runs, LEN_ESC_BITS),
+        sources: group_prices(cost, t.sources, SRC_ESC_BITS),
+        lengths: group_prices(cost, t.lengths, LEN_ESC_BITS),
+        literals: group_prices(cost, t.literals, LIT_ESC_BITS),
+    }
+}
+
+fn all_prices() -> &'static [Prices; SETS.len()] {
+    static PRICES: [Prices; SETS.len()] = {
+        let cost = price_of();
+        [set_prices(&cost, &SETS[0]), set_prices(&cost, &SETS[1]), set_prices(&cost, &SETS[2])]
+    };
+    &PRICES
 }
 
 /// Prices the parser plans with: the first table set's.
@@ -1167,24 +1183,24 @@ impl Prices {
     /// Static price of `symbol` in context `ctx` of `group` (for literals, the byte before),
     /// escape bits included.
     fn symbol(&self, group: usize, ctx: usize, symbol: usize) -> u32 {
-        let table = match group {
+        let table: &[u16] = match group {
             RUNS_GROUP => &self.runs[ctx],
             SOURCES_GROUP => &self.sources[ctx],
             LENGTHS_GROUP => &self.lengths[ctx],
             _ => &self.literals[usize::from(self.literal_context[ctx])],
         };
-        table[symbol]
+        u32::from(table[symbol])
     }
 
-    fn value(table: &[u32], value: u64) -> u32 {
+    fn value(table: &[u16], value: u64) -> u32 {
         let (code, extra) = len_code(value);
-        table[code] + (extra << crate::rc::PRICE_FRAC)
+        u32::from(table[code]) + (extra << crate::rc::PRICE_FRAC)
     }
 
     /// A literal `byte` following `before`.
     #[inline]
     pub(crate) fn literal(&self, ctx: u16, byte: u8) -> u32 {
-        self.literals[usize::from(self.literal_context[usize::from(ctx)])][usize::from(byte)]
+        u32::from(self.literals[usize::from(self.literal_context[usize::from(ctx)])][usize::from(byte)])
     }
 
     /// Everything a copy from `src` costs except its length: the literal run before it and
@@ -1198,18 +1214,18 @@ impl Prices {
         } else {
             0
         };
-        run + self.sources[ctx][code] + (extra << crate::rc::PRICE_FRAC)
+        run + u32::from(self.sources[ctx][code]) + (extra << crate::rc::PRICE_FRAC)
     }
 
     /// Length prices for copies from `src`, for [`Prices::length_in`].
     #[inline]
-    pub(crate) fn lengths_for(&self, src: Src) -> &[u32] {
+    pub(crate) fn lengths_for(&self, src: Src) -> &[u16] {
         &self.lengths[kind_of(src)]
     }
 
     /// The length of a copy whose length prices are `table`.
     #[inline]
-    pub(crate) fn length_in(table: &[u32], len: usize) -> u32 {
+    pub(crate) fn length_in(table: &[u16], len: usize) -> u32 {
         Self::value(table, len as u64 - 1)
     }
 }
