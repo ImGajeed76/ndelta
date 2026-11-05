@@ -148,6 +148,25 @@ fn write_ops(
 /// Shorter exact stretches of an inexact base copy are written as literals.
 const MIN_RAW_COPY: usize = 4;
 
+/// Bytes of `value` as a varint.
+pub(crate) fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+/// Bytes of the varint an operation of `len` bytes starts with.
+pub(crate) fn op_len(len: usize) -> usize {
+    varint_len((len as u64 - 1) << 2)
+}
+
+/// Bytes of a base copy's offset from `from` with the cursor at `cursor` (none at the cursor).
+pub(crate) fn offset_len(from: usize, cursor: usize) -> usize {
+    if from == cursor {
+        return 0;
+    }
+    let d = from.wrapping_sub(cursor).cast_signed() as i64;
+    varint_len(((d << 1) ^ (d >> 63)).cast_unsigned())
+}
+
 struct Writer {
     out: Vec<u8>,
     cursor: usize,

@@ -391,6 +391,11 @@ impl State {
         }
     }
 
+    /// Where the last base copy ended: level 0's cursor.
+    pub(crate) const fn last_end(&self) -> usize {
+        self.last_end
+    }
+
     /// Literals coded since the last copy.
     pub(crate) const fn run(&self) -> usize {
         self.run

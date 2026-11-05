@@ -222,7 +222,8 @@ const SPARE_MAX_SLOTS: usize = 32 << 20;
 const SPARE_TABLES: usize = 4;
 
 /// The greedy parser's choice among the candidates offered at one position `i`.
-struct Pick<'s> {
+/// `RAW`: copies are priced in level 0's raw operations.
+struct Pick<'s, const RAW: bool> {
     base: &'s [u8],
     new: &'s [u8],
     i: usize,
@@ -240,11 +241,15 @@ struct Pick<'s> {
     longest: usize,
 }
 
-impl Pick<'_> {
+impl<const RAW: bool> Pick<'_, RAW> {
     #[inline(always)]
     fn offer(&mut self, src: Src, len: usize, back: usize) {
         self.longest = self.longest.max(len);
         if len < Parser::min_len(src) {
+            return;
+        }
+        if RAW {
+            self.offer_raw(src, len, back);
             return;
         }
         let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
@@ -264,6 +269,37 @@ impl Pick<'_> {
             _ => 0,
         };
         let score = gain - Parser::source_bits(st, named) - len_bits - leave;
+        if score >= self.score {
+            self.score = score;
+            self.best = Cand { src, len, back };
+        }
+    }
+
+    /// [`Pick::offer`] priced in level 0's raw operations, which name a source by its offset
+    /// from the cursor (no repeats) in whole bytes: the operation (its length, and its offset or
+    /// distance), the header of the literal run it splits, and for a base copy far from the
+    /// anchored alignment, its offset again to come back (repeats too: raw names none).
+    #[inline(always)]
+    fn offer_raw(&mut self, src: Src, len: usize, back: usize) {
+        #[allow(clippy::cast_possible_wrap)]
+        let gain = len as i64 * 8;
+        #[allow(clippy::cast_possible_wrap)]
+        let head = 8 * (crate::raw::op_len(len) + 1) as i64;
+        if gain - head < self.score {
+            return;
+        }
+        let st = self.st;
+        let bytes = match (st.base_offset(src), src) {
+            (Some(from), _) => {
+                let own = crate::raw::offset_len(from, st.last_end());
+                let far = self.anchor.is_some_and(|a| from.abs_diff(a) > ANCHOR_NEAR);
+                if far { 2 * own } else { own }
+            }
+            (None, Src::Target(dist)) => crate::raw::varint_len(dist as u64),
+            (None, _) => 0,
+        };
+        #[allow(clippy::cast_possible_wrap)]
+        let score = gain - head - 8 * bytes as i64;
         if score >= self.score {
             self.score = score;
             self.best = Cand { src, len, back };
@@ -947,6 +983,13 @@ pub(crate) struct Config {
     skip_max: usize,
     random_skip_max: usize,
     greedy: bool,
+    /// The greedy parse prices copies in level 0's raw operations' bytes ([`Pick::offer_raw`])
+    /// instead of level 1's coded bits (level 0 on fair12-14 tuning text and 3,320 history
+    /// pairs: median per file -0.05% data, -0.27% documents, -0.47% source, totals -0.4% to
+    /// -1.0%; 2.8% fewer decode and 0.9% more encode instructions). With no price for leaving
+    /// the anchored alignment, larger deltas came out 1.5% smaller still, but deltas under
+    /// 200 bytes 4% larger at p90 (the parse left the diagonal for short far matches).
+    raw_prices: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
     /// How a slower-decoding coding pays where this level weighs decoding time: it is kept
@@ -1421,6 +1464,7 @@ impl Config {
     pub(crate) fn raw(self) -> Self {
         Self {
             base_ways: crate::tune::get("BWAYS", 1).max(1),
+            raw_prices: crate::tune::get("RAWPRICE", 1) == 1,
             ..self
         }
     }
@@ -1455,6 +1499,7 @@ impl Config {
                 skip_max: SKIP_MAX,
                 random_skip_max: RANDOM_SKIP_MAX,
                 greedy: true,
+                raw_prices: false,
                 fast: true,
                 slowdown_price: 0,
                 price_joins: false,
@@ -1553,6 +1598,7 @@ impl Config {
                 skip_max: SKIP_MAX,
                 random_skip_max: SKIP_MAX,
                 greedy: false,
+                raw_prices: false,
                 fast: false,
                 adaptive_prices: false,
                 fast_slack: 0,
@@ -3044,11 +3090,20 @@ impl Parser<'_> {
         }
     }
 
+    /// [`Parser::best_greedy`] with this level's prices.
+    fn best_greedy_priced(&self, i: usize, pending: usize, search: bool, anchor: Option<usize>) -> Option<(i64, Cand)> {
+        if self.cfg.raw_prices {
+            self.best_greedy::<true>(i, pending, search, anchor)
+        } else {
+            self.best_greedy::<false>(i, pending, search, anchor)
+        }
+    }
+
     /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking,
     /// with the literals from `pending` on: score and candidate. The indexes are looked into
     /// only with `search`, and not when a repeat already matches `REP_ENOUGH` bytes.
     #[inline(never)]
-    fn best_greedy(
+    fn best_greedy<const RAW: bool>(
         &self,
         i: usize,
         pending: usize,
@@ -3062,7 +3117,7 @@ impl Parser<'_> {
         }
         let limit = self.cfg.nice.min(new.len() - i);
         let diagonal = st.diagonal();
-        let mut pick = Pick {
+        let mut pick = Pick::<RAW> {
             base,
             new,
             i,
@@ -3141,7 +3196,9 @@ impl Parser<'_> {
                 pick.offer(Src::Base(p), len, 0);
             }
         }
-        (pick.score > 8).then_some((pick.score, pick.best))
+        // Raw prices are whole bytes: a copy is taken where it saves at least one.
+        let least = if RAW { 8 } else { 9 };
+        (pick.score >= least).then_some((pick.score, pick.best))
     }
 
     /// One pass, taking the best-looking match at each position: the fast levels. Each
@@ -3181,7 +3238,7 @@ impl Parser<'_> {
                 .find(|a| a.0 == j)
             {
                 Some(&(_, found)) if search => found,
-                _ => parser.best_greedy(j, pending, search, aligned.map(|p| p + (j - i))),
+                _ => parser.best_greedy_priced(j, pending, search, aligned.map(|p| p + (j - i))),
             };
             let found = at(self, &ahead, i);
             if indexed <= i {
