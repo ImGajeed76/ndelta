@@ -247,6 +247,12 @@ struct Pick<'s, const RAW: bool> {
 impl<const RAW: bool> Pick<'_, RAW> {
     #[inline(always)]
     fn offer(&mut self, src: Src, len: usize, back: usize) {
+        self.offer_as(src, len, back, false);
+    }
+
+    /// [`Pick::offer`], for a copy that costs a repeat's symbol if `repeat`.
+    #[inline(always)]
+    fn offer_as(&mut self, src: Src, len: usize, back: usize, repeat: bool) {
         self.longest = self.longest.max(len);
         if len < Parser::min_len(src) {
             return;
@@ -271,7 +277,8 @@ impl<const RAW: bool> Pick<'_, RAW> {
             }
             _ => 0,
         };
-        let score = gain - Parser::source_bits(st, named) - len_bits - leave;
+        let source = Parser::source_bits(st, if repeat { Src::Rep(1) } else { named });
+        let score = gain - source - len_bits - leave;
         if score >= self.score {
             self.score = score;
             self.best = Cand { src, len, back };
@@ -344,7 +351,9 @@ impl<const RAW: bool> Pick<'_, RAW> {
         }
     }
 
-    /// Offers the output `dist` bytes back if it matches at least `min` bytes.
+    /// Offers the output `dist` bytes back, the last target distance, if it matches at least
+    /// `min` bytes: from [`REPEAT_TARGET_MIN`] bytes priced as a repeat, the symbol the fast
+    /// layouts name it with (shorter lengths are escaped there).
     #[inline(always)]
     fn target_at(&mut self, dist: usize, min: usize) {
         let len = word_match(
@@ -356,7 +365,7 @@ impl<const RAW: bool> Pick<'_, RAW> {
             self.limit,
         );
         if len >= min {
-            self.offer(Src::Target(dist), len, 0);
+            self.offer_as(Src::Target(dist), len, 0, len >= REPEAT_TARGET_MIN);
         }
     }
 
@@ -1442,6 +1451,10 @@ const ANCHOR_NEAR: usize = 64;
 /// Estimated bits by which the next position's match must beat the current one for the lazy
 /// parser to emit a literal first.
 const LAZY_MARGIN: i64 = 12;
+
+/// The shortest copy from the last target distance the greedy prices as a repeat
+/// ([`Pick::target_at`]).
+const REPEAT_TARGET_MIN: usize = 4;
 
 impl Config {
     /// The settings for `changed` bytes of new data between the common prefix and suffix:
