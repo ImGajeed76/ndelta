@@ -218,7 +218,7 @@ literal run before it. Modes:
     base word at `q` with `shift = p - q`: the relative map's entry for it is set and
     differs from `shift`, or the absolute map holds a nonzero difference for it (0 if
     `q + 4` exceeds the base), and the field class of `q` (0 unless the base is an x86-64
-    image: see x86-64 bases below).
+    or ARM64 image: see x86-64 bases and ARM64 bases below).
   - if changed, the nonzero difference `new - base` as an 8-bit bit tree. Context: if the
     previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
     the high nibble of the first difference of the last changed field (a run of adjacent
@@ -604,7 +604,8 @@ little-endian word at `f`) lies in the base, and the bytes before `f` are `E8` o
 (call, jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with
 `(b & C7) = 05` (RIP-relative) after an opcode `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89
 8B 8D FF`, or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. Nothing in the delta says
-so. Bases without code ranges (other kinds, ARM64, fat Mach-O) have class 0 everywhere.
+so. Bases without code ranges (other kinds, fat Mach-O) have class 0 everywhere; ARM64
+bases have classes of their own (next section).
 
 ### ARM64 bases (both approximate-copy codings)
 
@@ -653,6 +654,12 @@ for a base word `v` (little-endian) at base position `q`:
   none); naming entry `t` gives the branch's difference for `t` (none if `t - shift` is not
   a multiple of 4: then the word is left unchanged, which is invalid). The "relative"
   context's byte is the word's own last byte, `base[q + 3]`.
+- The changed flag's field class (modes 2, 3, 5 and 6, as for x86-64 bases; 13 classes, so
+  13 times as many contexts): the code ranges are those of filter 1 (the executable segments
+  after the headers, see "Filter layer"). For `q` in no code range the class is 0; else, with
+  `w = q - q mod 4` and `v` the word at `w`: 0 if `w + 4` exceeds the base, `5 + q mod 4` if
+  `v` is a branch (B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ: the masks above), `9 + q mod 4` if it
+  is an ADRP, else `1 + q mod 4`.
 
 ## Segmented layout
 

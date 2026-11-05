@@ -162,6 +162,49 @@ fn pe(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
     data
 }
 
+/// An `AArch64` ELF image: one executable segment of code (BL, B.cond, ADRP and ADD pairs among
+/// other words, `gap` words of new code inserted at its middle, which moves the targets after
+/// it) and a table of `data` after it.
+fn elf_arm64(seed: u64, gap: usize, data: &[u8]) -> Vec<u8> {
+    let code_at = 0x100;
+    let mut rng = Rng(seed);
+    let mut ops: Vec<(u8, usize)> = (0..3000).map(|_| (rng.below(5) as u8, rng.below(3000))).collect();
+    ops.splice(1500..1500, (0..gap).map(|_| (4, 0)));
+    let code_end = code_at + 4 * ops.len();
+    let data_at = code_end.next_multiple_of(4096);
+    let mut out = vec![0u8; data_at];
+    let mut filler = Rng(seed + 1);
+    for (i, &(op, target)) in ops.iter().enumerate() {
+        let at = code_at + 4 * i;
+        let to = code_at + 4 * (target * ops.len() / 3000);
+        // Both a multiple of 4: the field's bits of the word distance.
+        let words = (to as u32).wrapping_sub(at as u32) >> 2;
+        let word: u32 = match op {
+            0 => 0x9400_0000 | (words & 0x03ff_ffff),
+            1 => 0x5400_0000 | ((words & 0x7ffff) << 5) | (filler.below(16) as u32),
+            2 => {
+                let page = (((data_at + 8 * (target % 256)) >> 12) as u32).wrapping_sub((at >> 12) as u32);
+                0x9000_0000 | ((page & 3) << 29) | (((page >> 2) & 0x7ffff) << 5) | 3
+            }
+            3 => 0x9100_0000 | (((8 * (target % 256)) as u32 & 0xfff) << 10) | (3 << 5) | 3,
+            _ => 0x8b00_0000 | (filler.next() as u32 & 0x00ff_ffff),
+        };
+        out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(data);
+    out[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    out[16] = 2;
+    out[18] = 183;
+    out[0x20] = 64;
+    out[0x36] = 56;
+    out[0x38] = 1;
+    // PT_LOAD, R and X, the code from its start.
+    out[64..72].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+    out[64 + 8..64 + 16].copy_from_slice(&(code_at as u64).to_le_bytes());
+    out[64 + 32..64 + 40].copy_from_slice(&((code_end - code_at) as u64).to_le_bytes());
+    out
+}
+
 /// A thin x86-64 Mach-O image: one `__TEXT` segment with a `__text` section of code (calls
 /// and RIP-relative loads among other bytes, `gap` bytes of new code inserted at its middle,
 /// which moves the targets after it) and a `__const` section of `data`.
@@ -416,6 +459,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     cases.push(("pe-relocations", pe(&pages, &offsets), pe(&moved, &offsets)));
     let table = binary(51, 2048);
     cases.push(("macho-x64", macho_x64(52, 0, &table), macho_x64(52, 40, &table)));
+    cases.push(("elf-arm64", elf_arm64(53, 0, &table), elf_arm64(53, 40, &table)));
     let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
     let mut rows2 = rows.clone();
     for r in &mut rows2[20..28] {

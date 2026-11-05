@@ -63,7 +63,7 @@ pub(crate) fn executable(data: &[u8]) -> bool {
 
 /// The executable file ranges of an `AArch64` ELF or ARM64 Mach-O image, after its headers
 /// (which the filter must leave as they are: the decoder reads them from its output).
-fn code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+pub(crate) fn code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let (headers_end, segments) = if crate::approx::is_arm64(data) && data[0] == 0x7f {
         elf_segments(data)

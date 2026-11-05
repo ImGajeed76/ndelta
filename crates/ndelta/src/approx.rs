@@ -165,8 +165,9 @@ pub(crate) struct Approx {
     predicting: bool,
     started: bool,
     predicting_bit: Prob,
-    /// The file ranges of the base's x86-64 code, if any: there flags also know which byte
-    /// of a 32-bit reference field ([`crate::filter::x86_field_at`]) they are on.
+    /// The file ranges of the base's x86-64 or ARM64 code, if any: there flags also know which
+    /// byte of a 32-bit reference field ([`crate::filter::x86_field_at`]) or of a branch or
+    /// ADRP word ([`arm_class`]) they are on.
     code: Option<Vec<(usize, usize)>>,
     /// The decoding work of the copies coded so far (the encoder's estimate of decoding time).
     pub(crate) work: Work,
@@ -275,9 +276,13 @@ impl Approx {
             self.relative_map = vec![0; pages * if self.arm { 2 } else { 1 }];
             self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
             if !self.clusters {
-                let code = crate::filter::x86_code_ranges(base);
+                let (code, classes) = if self.arm {
+                    (crate::filter::code_ranges(base), ARM_CLASSES)
+                } else {
+                    (crate::filter::x86_code_ranges(base), FIELD_CLASSES)
+                };
                 if !code.is_empty() {
-                    self.changed = vec![0; FLAG_CONTEXTS * FIELD_CLASSES];
+                    self.changed = vec![0; FLAG_CONTEXTS * classes];
                     self.code = Some(code);
                 }
             }
@@ -484,7 +489,7 @@ impl Approx {
 
     #[inline(never)]
     fn context(&self, base: &[u8], q: usize, p: usize) -> usize {
-        let class = self.code.as_deref().map_or(0, |c| field_class(base, c, q));
+        let class = self.code.as_deref().map_or(0, |c| class_of(base, c, self.arm, q));
         self.context_in(base, q, p, class)
     }
 
@@ -941,7 +946,7 @@ impl Approx {
         self.size_maps(base);
         // The field classes of the copy's bytes, each base byte tested once.
         let code = self.code.take();
-        let mut classes = Classes::new(code.as_deref());
+        let mut classes = Classes::new(code.as_deref(), self.arm);
         let decoded = self.decode_inexact(dec, base, (src, at), out, &mut classes);
         self.code = code;
         decoded
@@ -1087,7 +1092,7 @@ impl Approx {
             usize::from(around) * 2 * PERIODS
                 + period
                 + usize::from(predicted) * PLAIN_CONTEXTS
-                + code.as_deref().map_or(0, |c| field_class(base, c, q)) * FLAG_CONTEXTS
+                + code.as_deref().map_or(0, |c| class_of(base, c, arm, q)) * FLAG_CONTEXTS
         }
     }
 
@@ -1632,6 +1637,41 @@ pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usi
     class_in(base, start, q)
 }
 
+/// The flag class of base position `q` in the code ranges `code`: [`arm_class`] on ARM64
+/// bases, else [`field_class`].
+#[inline]
+fn class_of(base: &[u8], code: &[(usize, usize)], arm: bool, q: usize) -> usize {
+    if !arm {
+        field_class(base, code, q)
+    } else if code.iter().any(|r| (r.0..r.1).contains(&q)) {
+        arm_class(base, q)
+    } else {
+        0
+    }
+}
+
+/// The flag class of base position `q` in ARM64 code, by the instruction word it is in and
+/// its place there (`q mod 4`): 1 to 4 in a word that is no reference, 5 to 8 in a branch (B,
+/// BL, B.cond, CBZ, CBNZ, TBZ, TBNZ), 9 to 12 in an ADRP; 0 if the word is not all in the base.
+#[inline]
+fn arm_class(base: &[u8], q: usize) -> usize {
+    let w = q & !(WORD - 1);
+    base.get(w..).and_then(<[u8]>::first_chunk::<WORD>).map_or(0, |v| arm_kind(u32::from_le_bytes(*v)) as usize + q % WORD)
+}
+
+/// [`arm_class`] of the first byte of the instruction word `v`, without branches: the masks
+/// of [`arm_ref`].
+#[allow(clippy::needless_bitwise_bool)]
+fn arm_kind(v: u32) -> u32 {
+    let branch = (v & 0x7c00_0000 == 0x1400_0000)
+        | (v & 0xff00_0010 == 0x5400_0000)
+        | (v & 0x7e00_0000 == 0x3400_0000)
+        | (v & 0x7e00_0000 == 0x3600_0000);
+    let adrp = v & 0x9f00_0000 == 0x9000_0000;
+    1 + 4 * u32::from(branch) + 8 * u32::from(adrp)
+}
+
+
 /// [`field_class`] for `q` inside the code range that starts at `start`.
 #[inline(always)]
 fn class_in(base: &[u8], start: usize, q: usize) -> usize {
@@ -1676,6 +1716,8 @@ struct Classes<'c> {
     block: usize,
     contexts: [u16; BLOCK],
     code: Option<&'c [(usize, usize)]>,
+    /// Whether the code is ARM64 ([`arm_class`]), else x86-64.
+    arm: bool,
     /// The last zone found: its kind, the code range it is in, and the positions it was
     /// found for.
     zone: (Zone, (usize, usize), (usize, usize)),
@@ -1689,9 +1731,10 @@ struct Classes<'c> {
 }
 
 impl<'c> Classes<'c> {
-    fn new(code: Option<&'c [(usize, usize)]>) -> Self {
+    fn new(code: Option<&'c [(usize, usize)]>, arm: bool) -> Self {
         Self {
             code,
+            arm,
             block: 0,
             contexts: [0; BLOCK],
             zone: (Zone::Plain, (0, 0), (0, 0)),
@@ -1760,7 +1803,20 @@ impl<'c> Classes<'c> {
                 *c = u16::from((b & high) | ((a >> 4) & low)) * (2 * PERIODS) as u16;
             }
         }
-        if code {
+        if code && self.arm {
+            // The classes of the block's bytes ([`arm_class`]), a word at a time.
+            let words = base[from..].first_chunk::<BLOCK>().unwrap_or(after);
+            for (word, contexts) in words.as_chunks::<WORD>().0.iter().zip(self.contexts.as_chunks_mut::<WORD>().0) {
+                let kind = arm_kind(u32::from_le_bytes(*word));
+                for (c, place) in contexts.iter_mut().zip(0..) {
+                    // At most 255 * 8 + 12 * 4096.
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *c += ((kind + place) * FLAG_CONTEXTS as u32) as u16;
+                    }
+                }
+            }
+        } else if code {
             self.add_fields(base, from);
         }
         Some(&mut self.contexts)
@@ -1840,6 +1896,9 @@ impl<'c> Classes<'c> {
                 None => return 0,
             }
             self.last = usize::MAX;
+        }
+        if self.arm {
+            return arm_class(base, q);
         }
         let start = self.range.0;
         if q.wrapping_sub(self.last).wrapping_sub(1) < 4 {
@@ -1922,6 +1981,8 @@ fn lead_mask_swar(bytes: &[u8; BLOCK + 1]) -> u64 {
 
 /// Flag contexts per field class: outside a field, or on its first to fourth byte.
 const FIELD_CLASSES: usize = 5;
+/// The same for [`arm_class`].
+const ARM_CLASSES: usize = 13;
 
 pub(crate) fn is_arm64(base: &[u8]) -> bool {
     let elf = base.len() >= 20
@@ -2392,6 +2453,47 @@ mod tests {
             .collect()
     }
 
+    /// ARM64-like words: top bytes of branches, ADRPs, page-offset words and others.
+    fn arm_like(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let tops = [0x14, 0x17, 0x94, 0x97, 0x54, 0x55, 0x34, 0xb5, 0x36, 0xb7, 0x90, 0xb0, 0xd0, 0xf0, 0x91, 0xf9, 0x39, 0xaa];
+        (0..len / 4)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let top = if state.is_multiple_of(4) { (state >> 40) as u8 } else { tops[(state >> 8) as usize % tops.len()] };
+                let low = (state >> 16) as u32 & 0x00ff_ffff;
+                (u32::from(top) << 24 | low).to_le_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arm_block_contexts_match_arm_classes() {
+        let base = arm_like(1 << 14);
+        let code = [(1002, 9000), (12004, 16000)];
+        for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
+            let mut classes = Classes::new(Some(&code), true);
+            let mut checked = 0;
+            for q in 0..base.len() {
+                let (_, end) = classes.zone(q);
+                let want = super::class_of(&base, &code, true, q);
+                let Some(contexts) = classes.block_contexts(base.as_slice(), q, end, (high, low)) else {
+                    assert_eq!(classes.at(&base, q), want, "{q}");
+                    continue;
+                };
+                let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
+                assert_eq!(usize::from(contexts[q % BLOCK]), usize::from(around) * 2 * PERIODS + want * FLAG_CONTEXTS, "{q}");
+                checked += 1;
+            }
+            assert!(checked > 12000, "{checked}");
+        }
+        // Every kind of word is there, at every place.
+        let found = (0..base.len()).map(|q| super::arm_class(&base, q)).fold(0u32, |m, c| m | 1 << c);
+        assert_eq!(found, 0x1ffe);
+    }
+
     #[test]
     fn branch_free_field_test_matches() {
         let base = code_like(1 << 16);
@@ -2423,7 +2525,7 @@ mod tests {
         let code = [(1000, 9000), (8990, 12000), (12003, 16000)];
         for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
             // Without code, every block but the first and last.
-            let mut classes = Classes::new(None);
+            let mut classes = Classes::new(None, false);
             let mut checked = 0;
             for q in 0..base.len() {
                 let (_, end) = classes.zone(q);
@@ -2435,7 +2537,7 @@ mod tests {
                 checked += 1;
             }
             assert_eq!(checked, base.len() - 2 * BLOCK);
-            let mut classes = Classes::new(Some(&code));
+            let mut classes = Classes::new(Some(&code), false);
             let mut checked = 0;
             for q in 0..base.len() {
                 let (_, end) = classes.zone(q);
