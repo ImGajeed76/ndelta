@@ -236,7 +236,8 @@ struct Pick<'s, const RAW: bool> {
     anchor: Option<usize>,
     /// [`Parser::returns`].
     returns: (u32, u32),
-    /// The best score so far (`i64::MIN` before the first) and its candidate.
+    /// The best score so far (before the first, the least that counts) and its candidate
+    /// (length 0: none).
     score: i64,
     best: Cand,
     /// The longest match offered, usable or not.
@@ -3136,17 +3137,22 @@ impl Parser<'_> {
     }
 
     /// [`Parser::best_greedy`] with this level's prices.
-    fn best_greedy_priced(&self, i: usize, pending: usize, search: bool, anchor: Option<usize>) -> Option<(i64, Cand)> {
+    fn best_greedy_priced(&self, i: usize, pending: usize, search: bool, anchor: Option<usize>, bar: i64) -> Option<(i64, Cand)> {
         if self.cfg.raw_prices {
-            self.best_greedy::<true>(i, pending, search, anchor)
+            self.best_greedy::<true>(i, pending, search, anchor, bar)
         } else {
-            self.best_greedy::<false>(i, pending, search, anchor)
+            self.best_greedy::<false>(i, pending, search, anchor, bar)
         }
     }
 
-    /// The best-scoring copy at `i` by the greedy parser's estimate, if any is worth taking,
-    /// with the literals from `pending` on: score and candidate. The indexes are looked into
-    /// only with `search`, and not when a repeat already matches `REP_ENOUGH` bytes.
+    /// The best-scoring copy at `i` by the greedy parser's estimate if it scores at least
+    /// `bar`, with the literals from `pending` on: score and candidate. The indexes are looked
+    /// into only with `search`, and not when a repeat already matches `REP_ENOUGH` bytes.
+    ///
+    /// Candidates below `bar` are dropped before they are extended back or scored in full:
+    /// the pick is the same whenever it reaches `bar` (the last of the highest scores either
+    /// way), and the caller asks only whether it does. The early drops are upper bounds of the
+    /// score at both prices (raw: for matches under 1 KiB; `nice` is 64 at the greedy levels).
     #[inline(never)]
     fn best_greedy<const RAW: bool>(
         &self,
@@ -3154,6 +3160,7 @@ impl Parser<'_> {
         pending: usize,
         search: bool,
         anchor: Option<usize>,
+        bar: i64,
     ) -> Option<(i64, Cand)> {
         let (base, new) = (self.base, self.new);
         let mut st = self.st;
@@ -3172,7 +3179,7 @@ impl Parser<'_> {
             st: &st,
             anchor,
             returns: self.returns,
-            score: i64::MIN,
+            score: bar,
             best: Cand {
                 src: Src::Rep(0),
                 len: 0,
@@ -3242,9 +3249,7 @@ impl Parser<'_> {
                 pick.offer(Src::Base(p), len, 0);
             }
         }
-        // Raw prices are whole bytes: a copy is taken where it saves at least one.
-        let least = if RAW { 8 } else { 9 };
-        (pick.score >= least).then_some((pick.score, pick.best))
+        (pick.best.len > 0).then_some((pick.score, pick.best))
     }
 
     /// Moves `anchor` (base position, output position) to the end of a long base copy `src` of
@@ -3272,6 +3277,9 @@ impl Parser<'_> {
     /// position is looked up in the target index before it is added to it.
     fn greedy(&mut self) {
         let n = self.new.len();
+        // The least score of a copy worth taking. Raw prices are whole bytes: a copy is taken
+        // where it saves at least one.
+        let least = if self.cfg.raw_prices { 8 } else { 9 };
         let mut pending = 0;
         // Base position aligned with output position, through the last long base copy.
         let mut anchor: Option<(usize, usize)> = None;
@@ -3302,14 +3310,16 @@ impl Parser<'_> {
                 }
             }
             // Looked-ahead results were found with a search, which is on again at once.
-            let at = |parser: &Self, ahead: &[(usize, Option<(i64, Cand)>)], j: usize| match ahead
+            // Each is asked for with the score that would change the parse: a looked-ahead
+            // result is used again only where it reached its bar, and then it is the full pick.
+            let at = |parser: &Self, ahead: &[(usize, Option<(i64, Cand)>)], j: usize, bar: i64| match ahead
                 .iter()
                 .find(|a| a.0 == j)
             {
                 Some(&(_, found)) if search => found,
-                _ => parser.best_greedy_priced(j, pending, search, aligned.map(|p| p + (j - i))),
+                _ => parser.best_greedy_priced(j, pending, search, aligned.map(|p| p + (j - i)), bar),
             };
-            let found = at(self, &ahead, i);
+            let found = at(self, &ahead, i, least);
             if indexed <= i {
                 self.target_index.insert(self.new, i);
                 indexed = i + 1;
@@ -3320,7 +3330,7 @@ impl Parser<'_> {
                 continue;
             };
             if self.cfg.lazy && c.len < self.cfg.nice && i + 1 < n {
-                let next = at(self, &ahead, i + 1);
+                let next = at(self, &ahead, i + 1, score + LAZY_MARGIN + 1);
                 let kept = if search { i + 1 } else { usize::MAX };
                 ahead = [(kept, next), (usize::MAX, None)];
                 if next.is_some_and(|(next_score, _)| next_score > score + LAZY_MARGIN) {
@@ -3334,7 +3344,7 @@ impl Parser<'_> {
                         self.target_index.insert(self.new, i + 1);
                         indexed = i + 2;
                     }
-                    let after = at(self, &ahead, i + 2);
+                    let after = at(self, &ahead, i + 2, score + 2 * LAZY_MARGIN + 1);
                     if search {
                         ahead[1] = (i + 2, after);
                     }
