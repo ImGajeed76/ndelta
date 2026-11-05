@@ -922,7 +922,7 @@ fn insert_range<const LEN: usize, const TAG_MIN: usize>(
 /// Starts loading `slots[at]` into the cache without waiting for it.
 #[inline(always)]
 #[allow(unsafe_code)]
-fn prefetch<T>(slots: &[T], at: usize) {
+pub(crate) fn prefetch<T>(slots: &[T], at: usize) {
     #[cfg(target_arch = "x86_64")]
     if let Some(slot) = slots.get(at) {
         // SAFETY: a prefetch only hints the cache; it neither reads into the program nor
@@ -2770,6 +2770,9 @@ impl Parser<'_> {
             }
             if let Some(t) = self.long_target.as_ref() {
                 t.prefetch(self.new, at);
+            }
+            if let Some(sa) = self.sa {
+                sa.prefetch(at + self.offset);
             }
         }
     }

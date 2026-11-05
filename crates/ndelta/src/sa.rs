@@ -5,10 +5,15 @@
 //! target suffix are its nearest such neighbours in suffix order. Their match lengths are
 //! running minima of the LCP array, found without comparing any bytes.
 
+use crate::encode::prefetch;
 use crate::prelude::*;
 
 /// About 10 bytes of memory per input byte are needed; larger inputs use hashing only.
 const MAX_INPUT: usize = 1 << 28;
+
+/// Inputs from this size on start loading a search's lines early ([`SaIndex::prefetch`]):
+/// below it the arrays stay in the near caches and the prefetches only cost.
+const PREFETCH_FROM: usize = 1 << 17;
 
 pub(crate) struct SaIndex {
     sa: Vec<u32>,
@@ -61,6 +66,20 @@ impl SaIndex {
             rank,
             base_len: base.len(),
         })
+    }
+
+    /// Starts loading the lines [`SaIndex::matches`] reads first for new position `i`.
+    #[inline]
+    pub(crate) fn prefetch(&self, i: usize) {
+        if self.sa.len() >= PREFETCH_FROM
+            && let Some(&r) = self.rank.get(i)
+        {
+            let r = r as usize;
+            for at in [r.saturating_sub(8), r + 8] {
+                prefetch(&self.sa, at);
+                prefetch(&self.lcp, at);
+            }
+        }
     }
 
     /// Pushes `(concat_position, len)` for the closest earlier suffixes in both directions,
