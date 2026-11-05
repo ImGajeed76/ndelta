@@ -763,7 +763,7 @@ impl Options {
 
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level);
-        let cfg = if self.single { cfg.without_mixed_literals() } else { cfg };
+        let cfg = if self.single { cfg.without_mixed_literals().with_fast_trial() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };
         if self.order2 { cfg.with_text_order2() } else { cfg }

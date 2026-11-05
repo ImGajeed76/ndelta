@@ -1157,6 +1157,9 @@ pub(crate) struct Config {
     target_back: bool,
     /// New text may refer to the static dictionary's words ([`crate::dict`]).
     words: bool,
+    /// Whether small codings of text parsed for the adaptive coder are also tried in the fast
+    /// layout, kept where smaller (level 4: [`FAST_TRIAL_MAX`]).
+    fast_trial: bool,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -1458,6 +1461,11 @@ impl Config {
         Self { mixed_literals: false, ..self }
     }
 
+    /// The same with small text codings also tried in the fast layout ([`Config::fast_trial`]).
+    pub(crate) const fn with_fast_trial(self) -> Self {
+        Self { fast_trial: true, ..self }
+    }
+
     /// The same without context mixing.
     pub(crate) const fn without_cm(self) -> Self {
         Self { cm: false, ..self }
@@ -1564,6 +1572,7 @@ impl Config {
                 text_rep_enough: 0,
                 target_back: false,
                 words: false,
+                fast_trial: false,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
@@ -1664,6 +1673,7 @@ impl Config {
                 text_rep_enough: 0,
                 target_back: false,
                 words: true,
+                fast_trial: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -4920,19 +4930,37 @@ impl<'a> Shared<'a> {
             );
         }
         let (inline, inline_layout) = inline();
-        if literals < SEPARATE_MIN_LITERALS {
-            return timed(approximate((inline, inline_layout), None, None, false));
-        }
-        let separated = encode_separated(base, new, ops, literals, cursor);
-        let tolerance = inline.len() / 100 * cfg.separate_slack;
-        let best = if separated.len() <= inline.len() + tolerance {
-            (separated, Layout::Separated)
-        } else {
-            (inline, inline_layout)
+        let separated = (literals >= SEPARATE_MIN_LITERALS).then(|| encode_separated(base, new, ops, literals, cursor));
+        let best = match separated {
+            Some(separated) if separated.len() <= inline.len() + inline.len() / 100 * cfg.separate_slack => (separated, Layout::Separated),
+            _ => (inline, inline_layout),
         };
-        timed(approximate(best, None, None, false))
+        let chosen = approximate(best, None, None, false);
+        if cfg.fast_trial && chosen.0.0.len() <= FAST_TRIAL_MAX && self.looks_textual(new) {
+            return fast_if_smaller((base, new), ops, word_ops, cursor, chosen);
+        }
+        timed(chosen)
     }
 }
+
+/// `chosen`, or the fast layout's coding of `word_ops` (`ops` with their dictionary words) where
+/// smaller ([`Config::fast_trial`]).
+fn fast_if_smaller((base, new): (&[u8], &[u8]), ops: &[(Option<Src>, usize)], word_ops: &[(Option<Src>, usize)], cursor: usize, chosen: Chosen) -> Coded {
+    let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, true);
+    if fast.len() >= chosen.0.0.len() {
+        return timed(chosen);
+    }
+    let work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
+    let time = work.segment_cost(fast.len());
+    ((fast, Layout::Fast), Some(Timed { time, without: None }))
+}
+
+/// Adaptive codings up to this size are also tried in the fast layout where the level asks for
+/// it ([`Config::fast_trial`]). Its static tables cost nothing to learn: level 4's parse coded
+/// so was smaller on 1,098 of 5,650 tuning pairs (fair12-14, histories), deltas under 100 bytes
+/// 3.5% smaller in total, and none larger; all but 8 of those deltas were under 1 KiB, and the
+/// 8 large ones (segments) saved 0.009% of their size.
+const FAST_TRIAL_MAX: usize = 1 << 10;
 
 /// Longest stretch between two copies on one base diagonal that [`merge_diagonals`] always
 /// bridges.
