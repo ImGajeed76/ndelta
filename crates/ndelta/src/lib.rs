@@ -1379,9 +1379,10 @@ const RAW_SHARE: usize = 64;
 const DEX_PLAIN_BELOW: usize = 4096;
 
 /// A delta without its version byte, no larger than the next lower level's: the levels above
-/// the default parse differently, not strictly better, so each also tries the one below. The
-/// default does not, to keep its speed, nor level 2, whose deltas are for fast decoding (level
-/// 1's of a CSV were smaller but decoded half as fast).
+/// the default parse differently, not strictly better, so each also tries the one below, but
+/// level 4, level 5's parse once (`Options::single`). The default does not, to keep its speed,
+/// nor level 2, whose deltas are for fast decoding (level 1's of a CSV were smaller but decoded
+/// half as fast).
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let level = options.level.min(Options::MAX_LEVEL);
     // Level 5 codes data that looks random throughout (compressed packages kept compressed) as

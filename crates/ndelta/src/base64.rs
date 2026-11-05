@@ -200,47 +200,91 @@ fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out:
     }
 }
 
-/// Whether all 8 bytes of `block` are base64 characters, without a branch per byte: per
-/// byte, the high bit of `y + (0x80 - lo)` says `y >= lo` and that of `y + (0x7f - hi)` says
-/// `y > hi`, for `y` the byte without its high bit (no carry crosses bytes).
-fn all_chars(block: &[u8]) -> bool {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = ONES * 0x80;
-    let x = u64::from_le_bytes(block.try_into().expect("8 bytes"));
-    let y = x & !HIGH;
-    let within = |lo: u8, hi: u8| (y + ONES * u64::from(0x80 - lo)) & !(y + ONES * u64::from(0x7f - hi));
-    let chars = within(b'A', b'Z') | within(b'a', b'z') | within(b'0', b'9') | within(b'+', b'+') | within(b'/', b'/');
-    chars & !x & HIGH == HIGH
+/// Bit `k` for byte `at + k` of `data`, `k` below 64: set for a base64 character (clear past
+/// the end). The test per byte is branch-free, so vectorized (a letter is `b | 0x20` in a-z; `/`
+/// and the digits are adjacent), and a multiplication gathers the bits of 8 bytes: it moves bit
+/// `8j + 7` to bit `56 + j`.
+fn char_bits(data: &[u8], at: usize) -> u64 {
+    let mut padded = [0; 64];
+    let chunk = if let Some(chunk) = data.get(at..at + 64) {
+        chunk
+    } else {
+        let rest = data.get(at..).unwrap_or_default();
+        padded[..rest.len()].copy_from_slice(rest);
+        &padded
+    };
+    let mut high = [0u8; 64];
+    for (h, &b) in high.iter_mut().zip(chunk) {
+        let miss = (b | 0x20).wrapping_sub(b'a').saturating_sub(25).min(b.wrapping_sub(b'/').saturating_sub(10)).min(b ^ b'+');
+        *h = if miss == 0 { 0x80 } else { 0 };
+    }
+    high.as_chunks::<8>().0.iter().enumerate().fold(0, |bits, (k, &word)| {
+        bits | (u64::from_le_bytes(word).wrapping_mul(0x0002_0408_1020_4081) >> 56) << (8 * k)
+    })
 }
 
-/// Where the next stretch of at least `MIN_LINE` characters starts from `from` on (one that
-/// started before `from` does not count): where a run can start, as a shorter first line and
-/// its padding are under `MIN_RUN`. Such a stretch holds an aligned block of 8 characters, so
-/// blocks are tested first (most text has no character block of 8 for many bytes).
-fn next_line(data: &[u8], from: usize) -> Option<usize> {
-    const _: () = assert!(MIN_LINE >= 16 && MIN_LINE + 2 < MIN_RUN);
-    let mut block = from / 8;
-    while (block + 1) * 8 <= data.len() {
-        let at = block * 8;
-        if !all_chars(&data[at..at + 8]) {
-            block += 1;
-            continue;
-        }
-        let mut start = at;
-        while start > 0 && is_char(data[start - 1]) {
-            start -= 1;
-        }
-        let mut end = at + 8;
-        while end < data.len() && is_char(data[end]) {
-            end += 1;
-        }
-        if start >= from && end - start >= MIN_LINE {
-            return Some(start);
-        }
-        // `data[end]` is no character: the next stretch starts in a later block.
-        block = end / 8 + 1;
+/// Where stretches of at least `MIN_LINE` characters start, in order: where a run can start, as
+/// a shorter first line and its padding are under `MIN_RUN`. It holds the character bits of the
+/// 64 bytes from `at` and of the 64 after them and finds starts with a few operations on them:
+/// 2.7 instructions a byte of text (3,495 files of the tuning pairs) against 5.9 testing aligned
+/// blocks of 8 characters and the bytes around them.
+struct LineStarts<'a> {
+    data: &'a [u8],
+    /// A multiple of 64.
+    at: usize,
+    bits: u64,
+    next: u64,
+    /// Whether the byte before `at` is a character.
+    before: bool,
+}
+
+impl<'a> LineStarts<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0, bits: char_bits(data, 0), next: char_bits(data, 64), before: false }
     }
-    None
+
+    fn advance(&mut self) {
+        self.before = self.bits >> 63 != 0;
+        self.bits = self.next;
+        self.at += 64;
+        self.next = char_bits(self.data, self.at + 64);
+    }
+
+    /// The first start at or after `from` (a stretch that started before `from` does not count).
+    #[allow(clippy::cast_possible_truncation)]
+    fn from(&mut self, from: usize) -> Option<usize> {
+        const _: () = assert!(MIN_LINE == 16 && MIN_LINE + 2 < MIN_RUN);
+        if from >= self.data.len() {
+            return None;
+        }
+        let chunk = from - from % 64;
+        if chunk == self.at + 64 {
+            self.advance();
+        } else if chunk != self.at {
+            self.at = chunk;
+            self.before = chunk > 0 && is_char(self.data[chunk - 1]);
+            self.bits = char_bits(self.data, chunk);
+            self.next = char_bits(self.data, chunk + 64);
+        }
+        let mut skip = from - chunk;
+        loop {
+            // Bit `k` of `long`: bytes `k` to `k + 15` are characters.
+            let both = u128::from(self.bits) | u128::from(self.next) << 64;
+            let mut long = both & both >> 1;
+            long &= long >> 2;
+            long &= long >> 4;
+            long &= long >> 8;
+            let starts = (long & !(both << 1 | u128::from(self.before))) as u64 & u64::MAX << skip;
+            if starts != 0 {
+                return Some(self.at + starts.trailing_zeros() as usize);
+            }
+            if self.at + 64 >= self.data.len() {
+                return None;
+            }
+            self.advance();
+            skip = 0;
+        }
+    }
 }
 
 /// The base64 runs of `data`: maximal, at least `MIN_RUN` characters, lines of equal length
@@ -248,11 +292,14 @@ fn next_line(data: &[u8], from: usize) -> Option<usize> {
 /// as found. The decoder finds the base's runs with this too: it is part of the format.
 fn runs(data: &[u8]) -> Vec<Run> {
     let mut found = Vec::new();
+    let mut starts = LineStarts::new(data);
+    let mut lines = Vec::new();
     let mut i = 0;
-    while let Some(start) = next_line(data, i) {
+    while let Some(start) = starts.from(i) {
         let (chars, pad) = line_at(data, start);
         let mut end = start + chars + pad;
-        let mut lines = vec![(start, chars)];
+        lines.clear();
+        lines.push((start, chars));
         let mut padded = pad > 0;
         let (mut line, mut separator) = (0, Separator::None);
         if !padded
@@ -524,12 +571,17 @@ mod tests {
     }
 
     #[test]
-    fn blocks_of_characters() {
+    fn bits_of_characters() {
         for b in 0..=255u8 {
-            for at in 0..8 {
-                let mut block = *b"QUJDRA+/";
-                block[at] = b;
-                assert_eq!(all_chars(&block), is_char(b), "{b} at {at}");
+            for len in [1, 9, 63, 64, 65, 128, 200] {
+                for at in [0, 7, 63, 64, 100, 127].into_iter().filter(|&at| at < len) {
+                    let mut data = vec![b'Q'; len];
+                    data[at] = b;
+                    for from in [0, 64, 128] {
+                        let want = (0..64).fold(0u64, |w, k| w | u64::from(data.get(from + k).is_some_and(|&c| is_char(c))) << k);
+                        assert_eq!(char_bits(&data, from), want, "{b} at {at} of {len} from {from}");
+                    }
+                }
             }
         }
     }
@@ -545,6 +597,8 @@ mod tests {
             data.extend((0..len).map(|k| ALPHABET[(k * 7 + len) % 64]));
             data.push(b" \n=-"[(x >> 8) as usize % 4]);
         }
+        // One finder for all: later searches start before where the earlier ones ended.
+        let mut starts = LineStarts::new(&data);
         for from in [0, 1, 7, 8, 9, 100, 1001] {
             let naive: Vec<usize> = (from..data.len())
                 .filter(|&i| is_char(data[i]) && (i == 0 || !is_char(data[i - 1])))
@@ -552,11 +606,23 @@ mod tests {
                 .collect();
             let mut fast = Vec::new();
             let mut at = from;
-            while let Some(start) = next_line(&data, at) {
+            while let Some(start) = starts.from(at) {
                 fast.push(start);
-                at = start + 1;
+                at = start + 1 + start % 70;
             }
-            assert_eq!(fast, naive, "{from}");
+            let mut at = from;
+            let naive_jumps: Vec<usize> = naive
+                .iter()
+                .filter(|&&start| {
+                    let keep = start >= at;
+                    if keep {
+                        at = start + 1 + start % 70;
+                    }
+                    keep
+                })
+                .copied()
+                .collect();
+            assert_eq!(fast, naive_jumps, "{from}");
         }
     }
 

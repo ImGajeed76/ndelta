@@ -388,24 +388,15 @@ fn deflate_start(data: &[u8], i: usize) -> Option<usize> {
 /// and the compressed data of deflate, xz and zstd streams. Data without them is not scanned
 /// (six substring searches, 5% of encoding a text pair), as no real stream is there.
 pub(crate) fn has_control_bytes(data: &[u8]) -> bool {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH: u64 = ONES * 0x80;
-    // Per byte, the high bit: set for bytes below 0x20 other than 0x09-0x0d and 0x1b (with `y`
-    // the byte without its high bit, `y + c` has it set where `y >= 0x80 - c`; no carry
-    // crosses bytes).
-    let control = |x: u64| {
-        let y = x & !HIGH;
-        let within = |lo: u64, hi: u64| (y + ONES * (0x80 - lo)) & !(y + ONES * (0x7f - hi));
-        !(y + ONES * 0x60) & !x & HIGH & !(within(0x09, 0x0d) | within(0x1b, 0x1b))
-    };
-    let (chunks, rest) = data.as_chunks::<64>();
-    for chunk in chunks {
-        let found = chunk.as_chunks::<8>().0.iter().fold(0, |found, &word| found | control(u64::from_le_bytes(word)));
-        if found != 0 {
-            return true;
-        }
-    }
-    rest.iter().any(|&b| b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b))
+    let control = |b: u8| b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b);
+    // Per block, the smallest of two saturating differences: zero exactly for bytes 0-8 and
+    // 0x0e-0x1f, the control bytes and escape. Branch-free, so vectorized: 0.5 instructions a byte
+    // of text against 1.3 testing 8 bytes at a time. A block with escape is tested byte by byte.
+    let (blocks, rest) = data.as_chunks::<256>();
+    blocks.iter().any(|block| {
+        block.iter().fold(u8::MAX, |low, &b| low.min(b.saturating_sub(8)).min(b.wrapping_sub(0x0e).saturating_sub(0x11))) == 0
+            && block.iter().any(|&b| control(b))
+    }) || rest.iter().any(|&b| control(b))
 }
 
 /// Finds the gzip (`1f 8b 08`) and zip local header (`PK 03 04`) signatures in order, each
@@ -1897,14 +1888,17 @@ mod tests {
     #[test]
     fn control_bytes_found_anywhere() {
         assert!(!super::has_control_bytes(b""));
-        let text: Vec<u8> = (0..200u8).map(|k| b"text\t\r\n\x0c\x1b\xc3\xa9"[usize::from(k) % 11]).collect();
-        assert!(!super::has_control_bytes(&text));
-        for b in 0..=255u8 {
-            for at in [0, 7, 63, 64, 130, 199] {
-                let mut data = text.clone();
-                data[at] = b;
-                let control = b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b);
-                assert_eq!(super::has_control_bytes(&data), control, "{b} at {at}");
+        // With escapes and without: blocks of 256 bytes are tested by their bytes or at once.
+        for chars in [&b"text\t\r\n\x0c\x1b\xc3\xa9"[..], b"text\t\r\n\x0c\xc3\xa9"] {
+            let text: Vec<u8> = (0..600).map(|k| chars[k % chars.len()]).collect();
+            assert!(!super::has_control_bytes(&text));
+            for b in 0..=255u8 {
+                for at in [0, 7, 63, 64, 130, 255, 256, 300, 511, 512, 599] {
+                    let mut data = text.clone();
+                    data[at] = b;
+                    let control = b < 0x20 && !matches!(b, 0x09..=0x0d | 0x1b);
+                    assert_eq!(super::has_control_bytes(&data), control, "{b} at {at}");
+                }
             }
         }
     }
