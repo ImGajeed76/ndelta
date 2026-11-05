@@ -1906,10 +1906,12 @@ fn offer_row(
 struct Parser<'a> {
     base: &'a [u8],
     new: &'a [u8],
-    /// Boxed: the parser is moved around, and the model is most of its size.
-    model: Box<Model>,
+    /// The adaptive model the parse prices with and codes its operations with as it goes,
+    /// if it is not priced with the static tables. Those leave the coding to whoever needs it
+    /// (level 2 keeps text in the fast layout, level 3 codes both layouts from the operations);
+    /// starting a model they never read took ~10,000 instructions (56 KB) per parse.
+    coder: Option<Box<Coder>>,
     st: State,
-    enc: Encoder,
     base_index: &'a BaseIndex,
     long_index: Option<&'a LongIndex>,
     target_index: TargetIndex,
@@ -1962,13 +1964,17 @@ struct Parser<'a> {
     good: usize,
     /// Where the optimal parse starts in `new` (the data before it can be copied from).
     begin: usize,
-    /// Whether the parse codes its operations with the adaptive model as it goes: where its
-    /// prices come from that model. Parses priced with the static tables leave the coding to
-    /// whoever needs it (level 2 keeps text in the fast layout, level 3 codes both layouts
-    /// from the operations).
-    codes: bool,
     /// Dictionary words found at a node (reused).
     words: Vec<(u32, u8, usize)>,
+    /// Whether the parse offers dictionary words (text at the levels that use them).
+    dict: bool,
+}
+
+/// A parse's adaptive model and the coder of its operations ([`Parser::coder`]). Boxed: the
+/// parser is moved around, and the model is larger than the rest of it.
+struct Coder {
+    model: Model,
+    enc: Encoder,
 }
 
 /// A parser's dense index of the parts of the base it needed: the blocks around each base
@@ -2078,17 +2084,13 @@ impl Near {
 }
 
 impl Parser<'_> {
-    fn prev(&self, i: usize) -> u16 {
-        crate::codec::lit_pair(self.new, i)
-    }
-
     /// The literal context of position `i`: the bytes before, the x86 field slot and the
     /// byte three before ([`crate::codec::Model::encode_literal`]).
-    fn literal_context(&self, i: usize) -> (u16, u8, u64) {
+    fn literal_context(model: &Model, new: &[u8], i: usize) -> (u16, u8, u64) {
         (
-            self.prev(i),
-            self.model.literal_slot(self.new, i),
-            crate::codec::older_bytes(self.new, i),
+            crate::codec::lit_pair(new, i),
+            model.literal_slot(new, i),
+            crate::codec::older_bytes(new, i),
         )
     }
 
@@ -2689,20 +2691,19 @@ impl Parser<'_> {
         if self.costs[j] >= self.costs[j + 1] {
             return;
         }
-        let price = if self.cfg.fast_prices() {
+        let price = if let Some(c) = self.coder.as_deref_mut() {
+            let st = &self.states[j];
+            let ctx = Self::literal_context(&c.model, self.new, i);
+            c.model.prepare_literal(ctx);
+            let matched = st.match_byte(self.base, &self.new[..i]);
+            c.model.literal_price(st, ctx, self.new[i], matched)
+        } else {
             let ctx = crate::codec::lit_context(self.new, i);
-            if self.model.words {
+            if self.dict {
                 crate::fast::prices().word_literal(ctx, self.new[i])
             } else {
                 crate::fast::prices().literal(ctx, self.new[i])
             }
-        } else {
-            let st = &self.states[j];
-            let ctx = self.literal_context(i);
-            self.model.prepare_literal(ctx);
-            let matched = st.match_byte(self.base, &self.new[..i]);
-            self.model
-                .literal_price(st, ctx, self.new[i], matched)
         };
         let cost = self.costs[j] + price;
         if cost < self.costs[j + 1] {
@@ -2720,7 +2721,8 @@ impl Parser<'_> {
     #[allow(clippy::cast_possible_truncation)]
     fn relax_copies(&mut self, cands: &[Cand], j: usize, limit: usize) -> usize {
         let mut furthest = 0;
-        let fast = self.cfg.fast_prices().then(crate::fast::prices);
+        let mut model = self.coder.as_deref_mut().map(|c| &mut c.model);
+        let fast = model.is_none().then(crate::fast::prices);
         let all = self.cfg.all_lengths;
         for &c in cands {
             let from = j - c.back;
@@ -2767,21 +2769,21 @@ impl Parser<'_> {
                     let price = crate::fast::Prices::length_in(table, len);
                     offer(costs, links, len, head + price, link);
                 }
-            } else {
+            } else if let Some(model) = model.as_deref_mut() {
                 let ctx = crate::codec::lit_pair(self.new, self.block_start + from);
-                let head = head + self.model.src_price(origin_st, src, ctx);
+                let head = head + model.src_price(origin_st, src, ctx);
                 let (coder, min) = Model::len_coder(origin_st, src);
                 let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {
-                    let row = &self.model.len_prices(coder, rowed + 1 - min)[first - min..];
+                    let row = &model.len_prices(coder, rowed + 1 - min)[first - min..];
                     offer_row(costs, links, first, head, row, link);
                 }
                 for l in first.max(rowed + 1)..=last {
-                    let price = self.model.coded_len_price(coder, l - min);
+                    let price = model.coded_len_price(coder, l - min);
                     offer(costs, links, l, head + price, link);
                 }
                 if len > last {
-                    let price = self.model.coded_len_price(coder, len - min);
+                    let price = model.coded_len_price(coder, len - min);
                     offer(costs, links, len, head + price, link);
                 }
             }
@@ -2793,7 +2795,7 @@ impl Parser<'_> {
     /// their forms. Returns the furthest node reached.
     #[allow(clippy::cast_possible_truncation)]
     fn relax_words(&mut self, j: usize, i: usize, limit: usize) -> usize {
-        if !self.model.words || !crate::dict::starts_word(self.new, i) {
+        if !self.dict || !crate::dict::starts_word(self.new, i) {
             return 0;
         }
         let mut found = core::mem::take(&mut self.words);
@@ -2810,9 +2812,10 @@ impl Parser<'_> {
                 self.costs.resize(j + len + 1, INF);
                 self.links.resize(j + len + 1, UNLINKED);
             }
-            let price = match fast {
-                Some(p) => p.price(form, rank),
-                None => self.op_cost + self.model.word_price(&self.states[j], ctx, rank, form),
+            let price = match (fast, self.coder.as_deref()) {
+                (Some(p), _) => p.price(form, rank),
+                (None, Some(c)) => self.op_cost + c.model.word_price(&self.states[j], ctx, rank, form),
+                (None, None) => continue,
             };
             let link = Link { from: j as u32, len: 0, src: Some(crate::codec::word_src(rank, form)) };
             let cost = self.costs[j] + price;
@@ -2844,18 +2847,12 @@ impl Parser<'_> {
                     #[cfg(feature = "research")]
                     stats::literal_byte(self.new[i]);
                     #[cfg(feature = "research")]
-                    {
+                    if let Some(c) = self.coder.as_deref_mut() {
                         let matched = self.st.match_byte(self.base, &self.new[..i]);
-                        let total =
-                            self.model
-                                .literal_price(
-                                    &self.st,
-                                    self.literal_context(i),
-                                    self.new[i],
-                                    matched,
-                                );
+                        let ctx = Self::literal_context(&c.model, self.new, i);
+                        let total = c.model.literal_price(&self.st, ctx, self.new[i], matched);
                         stats::add(0, total);
-                        stats::add(2, self.model.literal_flag_price(&self.st));
+                        stats::add(2, c.model.literal_flag_price(&self.st));
                         stats::add(3, u32::from(matched.is_some()) << crate::rc::PRICE_FRAC);
                         stats::add(1, 1 << crate::rc::PRICE_FRAC);
                     }
@@ -2898,8 +2895,8 @@ impl Parser<'_> {
                         }
                     }
                     #[cfg(feature = "research")]
-                    {
-                        let parts = self.model.copy_price_parts(&self.st, src, len);
+                    if let Some(c) = self.coder.as_deref() {
+                        let parts = c.model.copy_price_parts(&self.st, src, len);
                         let kind = match src {
                             Src::Rep(0) => 1,
                             Src::Rep(_) => 2,
@@ -2925,11 +2922,10 @@ impl Parser<'_> {
 
     /// Codes the literal at `i` if the parse codes as it goes, else only moves the state on.
     fn code_literal(&mut self, i: usize) {
-        if self.codes {
-            let ctx = self.literal_context(i);
+        if let Some(c) = self.coder.as_deref_mut() {
+            let ctx = Self::literal_context(&c.model, self.new, i);
             let matched = self.st.match_byte(self.base, &self.new[..i]);
-            self.model
-                .encode_literal(&mut self.enc, &mut self.st, ctx, self.new[i], matched);
+            c.model.encode_literal(&mut c.enc, &mut self.st, ctx, self.new[i], matched);
         } else {
             self.st.push_literal();
         }
@@ -2938,10 +2934,9 @@ impl Parser<'_> {
     /// Codes the copy of `len` bytes from `src` at `i` as [`Parser::code_literal`] does
     /// literals.
     fn code_copy(&mut self, i: usize, src: Src, len: usize) {
-        if self.codes {
-            let ctx = self.prev(i);
-            self.model
-                .encode_copy(&mut self.enc, &mut self.st, (src, len), ctx, self.base);
+        if let Some(c) = self.coder.as_deref_mut() {
+            let ctx = crate::codec::lit_pair(self.new, i);
+            c.model.encode_copy(&mut c.enc, &mut self.st, (src, len), ctx, self.base);
         } else {
             self.st.apply(src, len);
         }
@@ -3977,19 +3972,23 @@ impl<'a> Shared<'a> {
     fn parser<'s>(&'s self, new: &'s [u8], start: usize, cursor: usize, cfg: Config) -> Parser<'s> {
         let base = self.base;
         let target_span = self.target_span(cfg, new.len());
-        let mut model = Box::new(Model::new());
-        let models = self.parse_models(cfg, new);
-        let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
-        model.set_up(models, base, new.len());
-        if !cfg.greedy && !cfg.fast_prices() {
-            model.seed_literals(base);
-        }
+        let coder = (!cfg.fast_prices()).then(|| {
+            let models = self.parse_models(cfg, new);
+            let mut c = Box::new(Coder {
+                model: Model::new(),
+                enc: Encoder::new(inline_header(models, 16 + new.len() / 8)),
+            });
+            c.model.set_up(models, base, new.len());
+            if !cfg.greedy {
+                c.model.seed_literals(base);
+            }
+            c
+        });
         Parser {
             base,
             new,
-            model,
+            coder,
             st: State::at(cursor),
-            enc,
             base_index: &self.base_index,
             long_index: self.long_index.as_ref(),
             // Machine code repeats few strings at many places: one way finds as much.
@@ -4040,8 +4039,8 @@ impl<'a> Shared<'a> {
                 0
             },
             begin: 0,
-            codes: !cfg.fast_prices(),
             words: Vec::new(),
+            dict: cfg.words && self.looks_textual(new),
         }
     }
 
@@ -4231,7 +4230,9 @@ impl<'a> Shared<'a> {
         #[cfg(feature = "research")]
         if crate::sync::env("NDTRAIN") {
             let mut probs = Vec::new();
-            parser.model.visit(&mut |p| probs.push(*p));
+            if let Some(c) = parser.coder.as_deref_mut() {
+                c.model.visit(&mut |p| probs.push(*p));
+            }
             stats::record_probs(&probs);
         }
         let ops = core::mem::take(&mut parser.ops);
@@ -4241,7 +4242,11 @@ impl<'a> Shared<'a> {
         }
         // The greedy parser and those priced with the static tables do not code as they go.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
-        let inline = (!cfg.greedy && !cfg.approx_parse && parser.codes).then(|| parser.enc.finish(header));
+        let inline = parser
+            .coder
+            .take()
+            .filter(|_| !cfg.greedy && !cfg.approx_parse)
+            .map(|c| c.enc.finish(header));
         #[cfg(feature = "research")]
         if crate::sync::env("NDSPLIT") && !cfg.approx_parse {
             let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
