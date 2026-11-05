@@ -2366,6 +2366,20 @@ pub(crate) fn describe_compact(freq: &[u16], items: &mut Vec<Item>) {
     }
 }
 
+/// Bits [`describe_compact`] writes for `freq`.
+pub(crate) fn compact_bits(freq: &[u16]) -> u64 {
+    let gamma = |value: u64| u64::from(2 * value.ilog2() + 1);
+    let (mut bits, mut present, mut next, mut last) = (0, 0, 0, 0);
+    for (symbol, &f) in freq.iter().enumerate().filter(|&(_, &f)| f > 0) {
+        bits += gamma((symbol - next) as u64 + 1) + gamma(u64::from(f));
+        present += 1;
+        next = symbol + 1;
+        last = gamma(u64::from(f));
+    }
+    // The last frequency is implied.
+    bits + gamma(present) - last
+}
+
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn read_compact_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, Error> {
     let entries = read_gamma(r)?;
@@ -2565,6 +2579,18 @@ impl crate::fast_approx::Symbols for FieldReader<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_bits_counts_the_description() {
+        let rows: [&[u32]; 4] = [&[5], &[0, 3, 0, 0, 900, 1], &[1; 256], &[7, 0, 0, 0, 0, 0, 0, 0, 0, 2, 40_000]];
+        for row in rows {
+            let freq = normalize(row);
+            let mut items = Vec::new();
+            describe_compact(&freq, &mut items);
+            let bits: u64 = items.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+            assert_eq!(compact_bits(&freq), bits);
+        }
+    }
 
     /// Machine-code-like data: random bytes with relative calls (E8 + rel32) and a table of
     /// absolute pointers, then the same after 100 bytes were inserted in the middle, with
