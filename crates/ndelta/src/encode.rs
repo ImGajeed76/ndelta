@@ -234,6 +234,8 @@ struct Pick<'s, const RAW: bool> {
     room: usize,
     st: &'s State,
     anchor: Option<usize>,
+    /// [`Parser::returns`].
+    returns: (u32, u32),
     /// The best score so far (`i64::MIN` before the first) and its candidate.
     score: i64,
     best: Cand,
@@ -278,7 +280,8 @@ impl<const RAW: bool> Pick<'_, RAW> {
     /// [`Pick::offer`] priced in level 0's raw operations, which name a source by its offset
     /// from the cursor (no repeats) in whole bytes: the operation (its length, and its offset or
     /// distance), the header of the literal run it splits, and for a base copy far from the
-    /// anchored alignment, its offset again to come back (repeats too: raw names none).
+    /// anchored alignment, its offset again to come back (repeats too: raw names none) times the
+    /// share of the parse's detours that came back ([`Parser::returns`]).
     #[inline(always)]
     fn offer_raw(&mut self, src: Src, len: usize, back: usize) {
         #[allow(clippy::cast_possible_wrap)]
@@ -289,17 +292,18 @@ impl<const RAW: bool> Pick<'_, RAW> {
             return;
         }
         let st = self.st;
-        let bytes = match (st.base_offset(src), src) {
+        let bits = match (st.base_offset(src), src) {
             (Some(from), _) => {
                 let own = crate::raw::offset_len(from, st.last_end());
                 let far = self.anchor.is_some_and(|a| from.abs_diff(a) > ANCHOR_NEAR);
-                if far { 2 * own } else { own }
+                let (back, seen) = if far { self.returns } else { (0, 1) };
+                8 * own as u64 * u64::from(seen + back) / u64::from(seen)
             }
-            (None, Src::Target(dist)) => crate::raw::varint_len(dist as u64),
+            (None, Src::Target(dist)) => 8 * crate::raw::varint_len(dist as u64) as u64,
             (None, _) => 0,
         };
         #[allow(clippy::cast_possible_wrap)]
-        let score = gain - head - 8 * bytes as i64;
+        let score = gain - head - bits as i64;
         if score >= self.score {
             self.score = score;
             self.best = Cand { src, len, back };
@@ -1009,9 +1013,10 @@ pub(crate) struct Config {
     /// The greedy parse prices copies in level 0's raw operations' bytes ([`Pick::offer_raw`])
     /// instead of level 1's coded bits (level 0 on fair12-14 tuning text and 3,320 history
     /// pairs: median per file -0.05% data, -0.27% documents, -0.47% source, totals -0.4% to
-    /// -1.0%; 2.8% fewer decode and 0.9% more encode instructions). With no price for leaving
-    /// the anchored alignment, larger deltas came out 1.5% smaller still, but deltas under
-    /// 200 bytes 4% larger at p90 (the parse left the diagonal for short far matches).
+    /// -1.0%; 2.8% fewer decode and 0.9% more encode instructions). Leaving the anchored
+    /// alignment is priced as often as the parse's short detours came back ([`Parser::returns`]):
+    /// with no price, larger deltas came out 1-2% smaller, but deltas under 100 bytes 25% larger
+    /// at p99 (short far matches taken just before a long one could reach back over them).
     raw_prices: bool,
     /// Whether operations are coded in the fast layout (static tables).
     fast: bool,
@@ -2006,6 +2011,10 @@ struct Parser<'a> {
     sa_buf: core::cell::RefCell<Vec<(usize, usize)>>,
     cfg: Config,
     misses: usize,
+    /// The greedy parse's short detours from the anchored alignment that came back near it,
+    /// and all whose end it saw (back near it, or a long base copy elsewhere), each counted
+    /// once more: the share of leavings [`Pick::offer_raw`] charges coming back for.
+    returns: (u32, u32),
     /// Position of the block the optimal parser is working on.
     block_start: usize,
     ops: Vec<(Option<Src>, usize)>,
@@ -3159,6 +3168,7 @@ impl Parser<'_> {
             room: i - pending,
             st: &st,
             anchor,
+            returns: self.returns,
             score: i64::MIN,
             best: Cand {
                 src: Src::Rep(0),
@@ -3234,6 +3244,27 @@ impl Parser<'_> {
         (pick.score >= least).then_some((pick.score, pick.best))
     }
 
+    /// Moves `anchor` (base position, output position) to the end of a long base copy `src` of
+    /// `len` bytes at `from`; with raw prices, counts in [`Parser::returns`] where a short detour
+    /// away from it (`away`) ends.
+    fn follow_anchor(&mut self, anchor: &mut Option<(usize, usize)>, away: &mut bool, src: Src, from: usize, len: usize) {
+        let Some(o) = self.st.base_offset(src) else {
+            return;
+        };
+        if self.cfg.raw_prices
+            && let Some((b, a)) = *anchor
+        {
+            let near = o.abs_diff(b + (from - a)) <= ANCHOR_NEAR;
+            if *away && (near || len >= ANCHOR_LEN) {
+                self.returns = (self.returns.0 + u32::from(near), self.returns.1 + 1);
+            }
+            *away = !near && len < ANCHOR_LEN;
+        }
+        if len >= ANCHOR_LEN {
+            *anchor = Some((o + len, from + len));
+        }
+    }
+
     /// One pass, taking the best-looking match at each position: the fast levels. Each
     /// position is looked up in the target index before it is added to it.
     fn greedy(&mut self) {
@@ -3241,6 +3272,8 @@ impl Parser<'_> {
         let mut pending = 0;
         // Base position aligned with output position, through the last long base copy.
         let mut anchor: Option<(usize, usize)> = None;
+        // Whether the last base copy was a short one away from the anchored alignment.
+        let mut away = false;
         // Look-ahead results at positions after the current one, for when the parse moves on
         // to them without emitting anything.
         let mut ahead: [(usize, Option<(i64, Cand)>); 2] = [(usize::MAX, None); 2];
@@ -3319,11 +3352,7 @@ impl Parser<'_> {
             }
             let src = self.st.canonical(c.src);
             let len = c.len + self.extend(&self.st.clone(), src, from + c.len, c.len);
-            if len >= ANCHOR_LEN
-                && let Some(o) = self.st.base_offset(src)
-            {
-                anchor = Some((o + len, from + len));
-            }
+            self.follow_anchor(&mut anchor, &mut away, src, from, len);
             self.st.apply(src, len);
             self.ops.push((Some(src), len));
             let edge = self.cfg.target_edge;
@@ -4163,6 +4192,7 @@ impl<'a> Shared<'a> {
             sa_buf: core::cell::RefCell::new(Vec::new()),
             cfg,
             misses: 0,
+            returns: (1, 1),
             block_start: 0,
             ops: Vec::new(),
             offset: start,
