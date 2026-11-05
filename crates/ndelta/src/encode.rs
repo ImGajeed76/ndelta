@@ -5126,7 +5126,8 @@ impl Work {
     /// Modelled decoding cycles (user space, one thread) of a `bytes`-byte coding with
     /// this work, the start of a decoding and its base included: unit costs fitted to measured
     /// decodes of tuning pairs (levels 2 and 3, text and executables; LOG 2026-11-04
-    /// "decode-time model").
+    /// "decode-time model"), with level 3 executables' segmented deltas with and without
+    /// approximate copies weighed 5x (LOG 2026-11-05).
     pub(crate) fn cost(&self, bytes: usize) -> u64 {
         let [segment, copy, literal, out, byte, seeded] = UNIT_COSTS[self.layout as usize];
         let a = self.approx;
@@ -5150,28 +5151,28 @@ impl Work {
 }
 
 /// Decoding costs in `1/COST_SCALE` cycles: starting (beyond a segment's) and per base byte.
-const START_COST: u64 = 0;
-const BASE_COST: u64 = 4;
-/// Per layout ([`CostLayout`] order): a segment (with the start of a decoding), a copy, a
+const START_COST: u64 = 9_591_115;
+const BASE_COST: u64 = 1;
+/// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
 /// (inline layouts with literals). Approximate copies add theirs to their layout's.
 const UNIT_COSTS: [[u64; 6]; 6] = [
-    [11_166_589, 3_684, 2_082, 1, 2_451, 5_534_145],
-    [11_166_589, 3_684, 2_596, 1, 2_451, 5_534_145],
-    [11_867_493, 9_877, 0, 0, 173, 0],
-    [9_543_902, 1_586, 0, 2, 440, 0],
-    [11_166_589, 3_684, 2_082, 1, 2_451, 5_534_145],
-    [11_867_493, 9_877, 0, 0, 173, 0],
+    [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
+    [1_366_701, 3_763, 3_992, 5, 2_611, 5_364_604],
+    [2_167_000, 6_697, 185, 0, 290, 0],
+    [0, 1_552, 0, 4, 437, 0],
+    [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
+    [2_167_000, 6_697, 185, 0, 290, 0],
 ];
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
 /// variants.
-const APPROX_COSTS: [u64; 6] = [29_451, 139, 3_115, 0, 0, 0];
-const CLUSTER_COSTS: [u64; 6] = [640_401, 0, 4_122, 116, 339, 11];
+const APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
+const CLUSTER_COSTS: [u64; 6] = [1_172_038, 0, 3_187, 44, 384, 16];
 /// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
 /// table.
-const TABLE_COSTS: [u64; 5] = [18_895, 227_705, 115_792, 139_789, 2_060];
+const TABLE_COSTS: [u64; 5] = [18_084, 230_516, 201_948, 42_758, 2_055];
 const COST_SCALE: u64 = 16;
 
 /// `candidate` as a separated layout if it is smaller than `best` (whose decoding does
