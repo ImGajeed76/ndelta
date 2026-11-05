@@ -428,6 +428,40 @@ impl<'a> Decoder<'a> {
         bit
     }
 
+    /// [`Decoder::fine_bit`] down the bit tree `tree` from node 1, `levels` deep: the node
+    /// reached (`1 << levels` and up). Both children's probabilities are loaded and turned
+    /// into odds before the bit that chooses between them is known, and the coder's state
+    /// stays in registers.
+    #[inline(always)]
+    pub(crate) fn fine_tree<const N: usize>(&mut self, tree: &mut [FineProb; N], levels: u32) -> usize {
+        let (data, mut pos, mut range, mut code) = (self.data, self.pos, self.range, self.code);
+        let mut node = 1;
+        let mut prob = tree[node & (N - 1)];
+        let mut p = fine_get(prob);
+        for _ in 0..levels {
+            let k = 2 * node;
+            let children = [tree[k & (N - 1)], tree[(k + 1) & (N - 1)]];
+            let odds = [fine_get(children[0]), fine_get(children[1])];
+            let bound = (range >> 16) * p;
+            let bit = code >= bound;
+            let mask = u32::from(bit).wrapping_neg();
+            code -= bound & mask;
+            range = ((range - bound) & mask) | (bound & !mask);
+            fine_update(&mut prob, bit);
+            tree[node & (N - 1)] = prob;
+            while range < TOP {
+                range <<= 8;
+                code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
+                pos += 1;
+            }
+            node = k | usize::from(bit);
+            prob = children[usize::from(bit)];
+            p = odds[usize::from(bit)];
+        }
+        (self.pos, self.range, self.code) = (pos, range, code);
+        node
+    }
+
     /// As [`Decoder::fine_bit`], for bits that are nearly always zero: there a branch is
     /// predicted well and costs less than selecting both outcomes by mask.
     #[inline(always)]
@@ -764,6 +798,50 @@ mod tests {
                 dec.fine_bit(&mut fine[i % 3])
             };
             assert_eq!(got, b, "bit {i}");
+        }
+    }
+
+    #[test]
+    fn fine_trees_decode_as_bit_by_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut values = Vec::new();
+        for i in 0..20_000u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Skewed values, so that the trees' probabilities move apart and settle.
+            let v = usize::from(state.to_le_bytes()[0]);
+            values.push(if i % 3 == 0 { v } else { (v & 0x7) << (i % 5) & 0xff });
+        }
+        let mut tree = [0; 256];
+        let mut small = [0; 16];
+        let mut enc = Encoder::new(Vec::new());
+        for &v in &values {
+            for (t, bits, v) in [(&mut tree[..], 8, v), (&mut small[..], 4, v & 0xf)] {
+                let mut node = 1;
+                for i in (0..bits).rev() {
+                    let bit = (v >> i) & 1;
+                    enc.fine_bit(&mut t[node], bit != 0);
+                    node = (node << 1) | bit;
+                }
+            }
+        }
+        let out = enc.finish(0);
+        let (mut tree, mut small) = ([0; 256], [0; 16]);
+        let (mut serial, mut serial_small) = ([0; 256], [0; 16]);
+        let mut dec = Decoder::new(&out);
+        let mut check = Decoder::new(&out);
+        for &v in &values {
+            assert_eq!(dec.fine_tree(&mut tree, 8), 0x100 | v);
+            assert_eq!(dec.fine_tree(&mut small, 4), 0x10 | (v & 0xf));
+            for (t, bits) in [(&mut serial[..], 8), (&mut serial_small[..], 4)] {
+                let mut node = 1;
+                for _ in 0..bits {
+                    node = (node << 1) | usize::from(check.fine_bit(&mut t[node]));
+                }
+            }
+            assert_eq!((tree, small), (serial, serial_small));
+            assert_eq!((dec.pos, dec.range, dec.code), (check.pos, check.range, check.code));
         }
     }
 

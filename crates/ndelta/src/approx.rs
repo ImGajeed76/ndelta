@@ -1005,10 +1005,7 @@ impl Approx {
                 }
                 let dc = self.diff_context(base, src + k);
                 let tree = &mut self.diff[dc];
-                let mut node = 1;
-                for _ in 0..8 {
-                    node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
-                }
+                let node = dec.fine_tree(tree, 8);
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     diff = node as u8;
@@ -1367,10 +1364,7 @@ impl Approx {
     fn decode_diff(&mut self, dec: &mut Decoder<'_>, base: &[u8], q: usize) -> Result<u8, Error> {
         let dc = self.diff_context(base, q);
         let tree = &mut self.diff[dc];
-        let mut node = 1;
-        for _ in 0..8 {
-            node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
-        }
+        let node = dec.fine_tree(tree, 8);
         #[allow(clippy::cast_possible_truncation)]
         match node as u8 {
             0 => Err(Error::Corrupt),
@@ -2310,12 +2304,8 @@ fn code_tree(enc: &mut Encoder, tree: &mut [FineProb], value: usize, bits: u32) 
     }
 }
 
-fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize {
-    let mut node = 1;
-    for _ in 0..bits {
-        node = (node << 1) | usize::from(dec.fine_bit(&mut tree[node]));
-    }
-    node - (1 << bits)
+fn decode_tree<const N: usize>(dec: &mut Decoder<'_>, tree: &mut [FineProb; N], bits: u32) -> usize {
+    dec.fine_tree(tree, bits) - (1 << bits)
 }
 
 #[cfg(test)]
