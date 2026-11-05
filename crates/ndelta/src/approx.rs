@@ -1683,6 +1683,9 @@ struct Classes<'c> {
     /// Bit k: a field starts k bytes before the last position asked for.
     starts: u8,
     last: usize,
+    /// The code block whose field starts [`Classes::add_fields`] found last (its base position
+    /// plus one), and they (bit j: at its position j).
+    fields: (usize, u64),
 }
 
 impl<'c> Classes<'c> {
@@ -1695,6 +1698,7 @@ impl<'c> Classes<'c> {
             range: (0, 0),
             starts: 0,
             last: usize::MAX,
+            fields: (0, 0),
         }
     }
 
@@ -1723,7 +1727,18 @@ impl<'c> Classes<'c> {
     /// it, and in a [`Zone::Code`] from its fifth byte on, with six base bytes before it and
     /// three after. Positions asked for only increase, so a block of the plain zone may start
     /// in the code before it. Fields are tested only after a byte that can lead one.
-    fn block_contexts(&mut self, base: &[u8], q: usize, end: usize, (high, low): (u8, u8)) -> Option<&mut [u16; BLOCK]> {
+    #[inline]
+    fn block_contexts(&mut self, base: &[u8], q: usize, end: usize, around: (u8, u8)) -> Option<&mut [u16; BLOCK]> {
+        // A block worked out before fit the zone of a position before `q`, which is the zone at `q`.
+        if self.block == q / BLOCK * BLOCK + 1 {
+            return Some(&mut self.contexts);
+        }
+        self.new_block(base, q, end, around)
+    }
+
+    /// [`Classes::block_contexts`] of a block not worked out last.
+    #[inline(never)]
+    fn new_block(&mut self, base: &[u8], q: usize, end: usize, (high, low): (u8, u8)) -> Option<&mut [u16; BLOCK]> {
         let from = q / BLOCK * BLOCK;
         let code = self.zone.0 == Zone::Code && self.code.is_some();
         let fits = if code {
@@ -1734,21 +1749,19 @@ impl<'c> Classes<'c> {
         if !fits || from + BLOCK > end {
             return None;
         }
-        if self.block != from + 1 {
-            self.block = from + 1;
-            let (Some(before), Some(after)) = (base[from - 1..].first_chunk::<BLOCK>(), base[from + 1..].first_chunk::<BLOCK>()) else {
-                return None;
-            };
-            for ((c, &b), &a) in self.contexts.iter_mut().zip(before).zip(after) {
-                // At most 255 * 8.
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    *c = u16::from((b & high) | ((a >> 4) & low)) * (2 * PERIODS) as u16;
-                }
+        let (Some(before), Some(after)) = (base[from - 1..].first_chunk::<BLOCK>(), base[from + 1..].first_chunk::<BLOCK>()) else {
+            return None;
+        };
+        self.block = from + 1;
+        for ((c, &b), &a) in self.contexts.iter_mut().zip(before).zip(after) {
+            // At most 255 * 8.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *c = u16::from((b & high) | ((a >> 4) & low)) * (2 * PERIODS) as u16;
             }
-            if code {
-                self.add_fields(base, from);
-            }
+        }
+        if code {
+            self.add_fields(base, from);
         }
         Some(&mut self.contexts)
     }
@@ -1774,33 +1787,38 @@ impl<'c> Classes<'c> {
             crate::filter::x86_field_in(&window, from - 3 + i, len)
         };
         // Bit j: whether a field can, then does, start at position from + j.
-        let mut fields = bytes[5..].first_chunk::<BLOCK>().map_or(0, lead_mask);
+        #[cfg(not(target_arch = "x86_64"))]
+        use lead_mask_swar as lead_mask;
+        let mut fields = bytes[4..].first_chunk::<{ BLOCK + 1 }>().map_or(0, lead_mask);
         let mut leads = fields;
         while leads != 0 {
             let j = leads.trailing_zeros() as usize;
             leads &= leads - 1;
             fields &= !(u64::from(!field(j + 3)) << j);
         }
-        // Bit j: whether a field starts at position from - 3 + j.
-        let early = (0..3).fold(0, |bits, j| bits | u64::from(field(j)) << j);
-        // The class of position from - 3 + i at i; nearer starts come later and overwrite.
-        let mut class = [0u8; 2 * BLOCK];
-        for (bits, offset) in [(early, 0), (fields, 3)] {
-            let mut bits = bits;
-            while bits != 0 {
-                let start = offset + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                for (d, c) in (1..=4).enumerate() {
-                    class[(start + d) % (2 * BLOCK)] = c;
-                }
-            }
-        }
-        if let Some(class) = class[3..].first_chunk::<BLOCK>() {
-            for (c, &k) in self.contexts.iter_mut().zip(class) {
-                // At most 255 * 8 + 4 * 4096.
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    *c += u16::from(k) * FLAG_CONTEXTS as u16;
+        // Bit j: whether a field starts at position from - 3 + j (the last three of the code
+        // block before, if it was the last one).
+        let early = if self.fields.0 + BLOCK == from + 1 {
+            self.fields.1 >> (BLOCK - 3)
+        } else {
+            (0..3)
+                .filter(|&j| can_lead(bytes[1 + j], bytes[2 + j]))
+                .fold(0, |bits, j| bits | u64::from(field(j)) << j)
+        };
+        self.fields = (from + 1, fields);
+        // Bit i: whether a field starts at position from - 3 + i. Nearer starts come later and
+        // overwrite; the contexts hold no class before (they are below FLAG_CONTEXTS).
+        let mut starts = u128::from(early) | u128::from(fields) << 3;
+        while starts != 0 {
+            let start = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            for (k, class) in (1..=4).enumerate() {
+                if let Some(c) = self.contexts.get_mut((start + k).wrapping_sub(3)) {
+                    // At most 255 * 8 + 4 * 4096.
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *c = (*c & (FLAG_CONTEXTS as u16 - 1)) + class * FLAG_CONTEXTS as u16;
+                    }
                 }
             }
         }
@@ -1845,16 +1863,56 @@ impl<'c> Classes<'c> {
     }
 }
 
-/// Bit j: whether `bytes[j]` can lead a reference field ([`FIELD_LEAD`]), eight bytes at a time.
-fn lead_mask(bytes: &[u8; BLOCK]) -> u64 {
+/// Whether a reference field can start after the bytes `prev` and `b`: `b` is a
+/// [`FIELD_LEAD`], and a conditional jump's second byte comes after 0F.
+fn can_lead(prev: u8, b: u8) -> bool {
+    FIELD_LEAD[usize::from(b)] && (b & 0xf0 != 0x80 || prev == 0x0f)
+}
+
+/// Bit j: [`can_lead`] of `bytes[j]` and `bytes[j + 1]`, sixteen bytes at a time (in code most
+/// bytes 80-8F are opcodes of moves and arithmetic, not after 0F).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[allow(unsafe_code)]
+fn lead_mask(bytes: &[u8; BLOCK + 1]) -> u64 {
+    // SAFETY: SSE2 is part of every x86-64 processor (the target's baseline).
+    unsafe { lead_mask_sse2(bytes) }
+}
+
+/// See [`lead_mask`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+fn lead_mask_sse2(bytes: &[u8; BLOCK + 1]) -> u64 {
+    use core::arch::x86_64::{__m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8};
+    let word = |at: usize| bytes[at..].first_chunk::<8>().map_or(0, |w| i64::from_le_bytes(*w));
+    let load = |at: usize| _mm_set_epi64x(word(at + 8), word(at));
+    #[allow(clippy::cast_possible_wrap)] // byte values as SSE2 takes them
+    let set = |b: u8| _mm_set1_epi8(b as i8);
+    let is = |x: __m128i, keep: u8, value: u8| _mm_cmpeq_epi8(_mm_and_si128(x, set(keep)), set(value));
+    let mut mask = 0;
+    for k in 0..BLOCK / 16 {
+        let (prev, x) = (load(16 * k), load(16 * k + 1));
+        let jumps = _mm_and_si128(is(x, 0xf0, 0x80), is(prev, 0xff, 0x0f));
+        let leads = _mm_or_si128(_mm_or_si128(is(x, 0xfe, 0xe8), jumps), is(x, 0xc7, 0x05));
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // sixteen bits
+        let bits = u64::from(_mm_movemask_epi8(leads) as u16);
+        mask |= bits << (16 * k);
+    }
+    mask
+}
+
+/// [`lead_mask`] eight bytes at a time, without SSE2.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn lead_mask_swar(bytes: &[u8; BLOCK + 1]) -> u64 {
     const ONES: u64 = u64::from_le_bytes([1; 8]);
     // The top bit of each byte of `x` that is zero.
     let zeros = |x: u64| !((x & (0x7f * ONES)).wrapping_add(0x7f * ONES) | x | (0x7f * ONES));
     let mut mask = 0;
-    for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
-        let w = u64::from_le_bytes(*chunk);
+    for i in 0..BLOCK / 8 {
+        let word = |at: usize| bytes[at..].first_chunk::<8>().map_or(0, |w| u64::from_le_bytes(*w));
+        let (prev, w) = (word(8 * i), word(8 * i + 1));
         let leads = zeros((w & (0xfe * ONES)) ^ (0xe8 * ONES))
-            | zeros((w & (0xf0 * ONES)) ^ (0x80 * ONES))
+            | (zeros((w & (0xf0 * ONES)) ^ (0x80 * ONES)) & zeros(prev ^ (0x0f * ONES)))
             | zeros((w & (0xc7 * ONES)) ^ (0x05 * ONES));
         // Each byte's top bit gathered into bit 56 + its index.
         mask |= ((leads >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
@@ -2312,7 +2370,7 @@ fn decode_tree<const N: usize>(dec: &mut Decoder<'_>, tree: &mut [FineProb; N], 
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use crate::prelude::*;
-    use super::{Approx, BLOCK, Classes, FIELD_LEAD, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, field_class, lead_mask};
+    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, can_lead, field_class, lead_mask, lead_mask_swar};
     use crate::rc::{Decoder, Encoder};
 
     /// Bytes rich in x86-64 reference leads (E8, E9, 0F 8x, RIP-relative `ModRM` bytes after
@@ -2348,14 +2406,14 @@ mod tests {
     }
 
     #[test]
-    fn lead_mask_is_field_lead() {
-        let mut bytes = [0u8; BLOCK];
-        for round in 0..256 / BLOCK {
-            for (j, b) in bytes.iter_mut().enumerate() {
-                *b = (j + round * BLOCK) as u8;
-            }
-            let want = (0..BLOCK).fold(0u64, |m, j| m | u64::from(FIELD_LEAD[usize::from(bytes[j])]) << j);
-            assert_eq!(lead_mask(&bytes), want, "{round}");
+    fn lead_mask_is_can_lead() {
+        // Every byte after 0F, after itself and after 0x80.
+        let bytes: Vec<u8> = (0..=255u8).flat_map(|b| [0x0f, b, b, b, 0x80, b]).collect();
+        for at in (0..bytes.len() - BLOCK).step_by(BLOCK - 5) {
+            let Some(window) = bytes[at..].first_chunk::<{ BLOCK + 1 }>() else { continue };
+            let want = (0..BLOCK).fold(0u64, |m, j| m | u64::from(can_lead(window[j], window[j + 1])) << j);
+            assert_eq!(lead_mask(window), want, "{at}");
+            assert_eq!(lead_mask_swar(window), want, "{at}");
         }
     }
 
