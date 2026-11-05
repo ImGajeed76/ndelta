@@ -599,36 +599,39 @@ impl OpProbs {
         }
     }
 
-    /// Calls `f` on every probability, in a fixed order.
-    fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
+    /// Calls `f` on every probability, in a fixed order, a run of them at a time (one copy of
+    /// `f`'s loop, where one per run was 11 KB of the decoder; not inlined, so that `f` is
+    /// not either).
+    #[inline(never)]
+    fn visit(&mut self, f: &mut dyn FnMut(&mut [Prob])) {
         for table in [
             &mut self.is_copy,
             &mut self.is_rep0,
             &mut self.is_rep,
             &mut self.is_target,
         ] {
-            table.iter_mut().for_each(&mut *f);
+            f(table);
         }
         for tree in &mut self.rep_index {
             tree.visit(f);
         }
-        self.sign.iter_mut().for_each(&mut *f);
+        f(&mut self.sign);
         self.base_dist.visit(f);
         self.target_dist.visit(f);
         for coder in self.len.iter_mut().chain(&mut self.lit_run) {
             coder.visit(f);
         }
-        self.is_target_rep.iter_mut().for_each(&mut *f);
-        self.is_delta_rep.iter_mut().for_each(&mut *f);
+        f(&mut self.is_target_rep);
+        f(&mut self.is_delta_rep);
         for table in &mut self.is_copy_by {
-            table.iter_mut().for_each(&mut *f);
+            f(table);
         }
-        self.is_target_old.iter_mut().for_each(&mut *f);
+        f(&mut self.is_target_old);
         self.target_old_index.visit(f);
         self.len_target_rep.visit(f);
-        self.is_target_near.iter_mut().for_each(&mut *f);
+        f(&mut self.is_target_near);
         self.target_near_index.visit(f);
-        f(&mut self.target_near_below);
+        f(core::slice::from_mut(&mut self.target_near_below));
         self.target_near_gap.visit(f);
     }
 
@@ -678,16 +681,22 @@ impl OpProbs {
             let mut next = packed.next();
             let mut skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
             // (The binary copy flags start from the trained flags after "other" bytes, below.)
-            probs.visit(&mut |p| {
-                if skip > 0 {
-                    skip -= 1;
-                    return;
+            // Zero priors are passed over a stretch at a time.
+            probs.visit(&mut |mut run: &mut [Prob]| {
+                loop {
+                    let len = run.len();
+                    let Some((p, rest)) = core::mem::take(&mut run).get_mut(skip..).and_then(<[Prob]>::split_first_mut)
+                    else {
+                        skip -= len;
+                        return;
+                    };
+                    if let Some(&(_, prior)) = next {
+                        *p = crate::rc::make_prob(prior, PRIOR_COUNT);
+                    }
+                    next = packed.next();
+                    skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
+                    run = rest;
                 }
-                if let Some(&(_, prior)) = next {
-                    *p = crate::rc::make_prob(prior, PRIOR_COUNT);
-                }
-                next = packed.next();
-                skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
             });
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
@@ -887,7 +896,7 @@ impl Model {
     /// Every operation probability in a fixed order, for training priors.
     #[cfg(feature = "research")]
     pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
-        self.p.visit(f);
+        self.p.visit(&mut |run| run.iter_mut().for_each(&mut *f));
     }
 
     /// Codes the literal `byte` after the bytes `ctx` ([`lit_pair`]) in x86 field slot `slot`

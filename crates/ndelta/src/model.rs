@@ -17,8 +17,8 @@ impl<const SIZE: usize> BitTree<SIZE> {
         Self { probs: [0; SIZE] }
     }
 
-    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
-        self.probs[1..].iter_mut().for_each(f);
+    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut [Prob])) {
+        f(&mut self.probs[1..]);
     }
 
     #[inline]
@@ -94,7 +94,7 @@ impl NumCoder {
         }
     }
 
-    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {
+    pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut [Prob])) {
         self.slot.visit(f);
         for tree in &mut self.mantissa {
             tree.visit(f);
