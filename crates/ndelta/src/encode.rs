@@ -556,7 +556,6 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             (false, 1) => self.insert_direct_with::<false, 1>(data, range, dense, far),
             (false, 2) => self.insert_direct_with::<false, 2>(data, range, dense, far),
             (false, 4) => self.insert_direct_with::<false, 4>(data, range, dense, far),
-            (false, 8) => self.insert_direct_with::<false, 8>(data, range, dense, far),
             _ => return false,
         }
         true
