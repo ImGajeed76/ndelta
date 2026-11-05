@@ -358,15 +358,19 @@ impl Fit {
 /// flag and an entry count of 258 (more than its alphabet without them has) and is then that
 /// of its tables over the words' larger alphabet; the ranks' group follows the others.
 fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Tables {
-    let mut counts: Vec<Vec<Vec<u32>>> =
-        (0..groups(words)).map(|g| vec![vec![0; alphabet(g, words)]; CONTEXTS[g]]).collect();
-    // Each context's symbols in all: most of the literal contexts have none, and passing over
-    // their counts took most of the fitting.
+    // Each context's symbols in all, and their counts where it has any: most of the literal
+    // contexts have none, and clearing and passing over their counts took most of the fitting.
+    let alphabets: Vec<usize> = (0..groups(words)).map(|g| alphabet(g, words)).collect();
+    let mut counts: Vec<Vec<Vec<u32>>> = (0..groups(words)).map(|g| vec![Vec::new(); CONTEXTS[g]]).collect();
     let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
     for item in items {
         if let Item::Symbol { group, ctx, symbol } = *item {
             let (g, c) = (usize::from(group), usize::from(ctx));
-            counts[g][c][usize::from(symbol)] += 1;
+            let row = &mut counts[g][c];
+            if row.is_empty() {
+                *row = vec![0; alphabets[g]];
+            }
+            row[usize::from(symbol)] += 1;
             sums[g][c] += 1;
         }
     }
@@ -381,7 +385,7 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Ta
     }
     let mut tables = Vec::with_capacity(groups(words));
     for ((g, rows), sums) in counts.iter().enumerate().zip(&sums) {
-        let mut best = fit_plain(rows, sums);
+        let mut best = fit_plain(rows, sums, alphabets[g]);
         if g == LITERALS && words {
             header.push(Item::Bits(1, 1));
             crate::fast::put_gamma(header, WORDS_MARK as u64);
@@ -409,11 +413,11 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Ta
 }
 
 /// The shared table and the contexts' own ones, as [`fit`] describes, for contexts with
-/// `sums` symbols each.
+/// `sums` symbols each (the others' counts may be left empty) over `alphabet` symbols.
 #[allow(clippy::cast_possible_truncation)]
-fn fit_plain(rows: &[Vec<u32>], sums: &[u32]) -> Fit {
+fn fit_plain(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Fit {
     let merged = |own: &[Option<Vec<u16>>]| {
-        let mut sum = vec![0u32; rows[0].len()];
+        let mut sum = vec![0u32; alphabet];
         for ((row, _), _) in rows.iter().zip(own).zip(sums).filter(|((_, o), n)| o.is_none() && **n > 0) {
             for (s, &c) in sum.iter_mut().zip(row) {
                 *s += c;
@@ -1221,7 +1225,7 @@ mod tests {
             .collect();
         let sums: Vec<u32> = rows.iter().map(|row| row.iter().sum()).collect();
         let clustered = fit_clustered(&rows, &sums, 256).expect("clusters");
-        assert!(clustered.bits(&rows) < fit_plain(&rows, &sums).bits(&rows));
+        assert!(clustered.bits(&rows) < fit_plain(&rows, &sums, 256).bits(&rows));
         assert!(clustered.freqs.len() <= 8, "{} tables", clustered.freqs.len());
         let mut header = Vec::new();
         let tables = fit(&items, &mut header, true, false);
