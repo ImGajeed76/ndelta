@@ -217,7 +217,8 @@ literal run before it. Modes:
     and, if "predicting" was set, whether the page maps (below) predict a change of the
     base word at `q` with `shift = p - q`: the relative map's entry for it is set and
     differs from `shift`, or the absolute map holds a nonzero difference for it (0 if
-    `q + 4` exceeds the base).
+    `q + 4` exceeds the base), and the field class of `q` (0 unless the base is an x86-64
+    image: see x86-64 bases below).
   - if changed, the nonzero difference `new - base` as an 8-bit bit tree. Context: if the
     previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
     the high nibble of the first difference of the last changed field (a run of adjacent
@@ -571,6 +572,39 @@ Encoders choose per stream: level 2 codes both ways and keeps gaps unless candid
 smaller by more than 0.15 bytes per decision they code (their decoding time at 100 Mbit/s),
 level 1 always places by gaps. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
 1.42 MB, decoded in 2.3 times fewer user cycles.
+
+### x86-64 bases (approximate copies, modes 2, 3, 5 and 6)
+
+If the base is an x86-64 image, its *code ranges* (file ranges, each cut at the base's end,
+empty ones dropped; none at all if a header field read for them lies past the end) are:
+
+- ELF (`7f 45 4c 46`, class 2 at offset 4, `e_machine` 62 at offset 18): per program header
+  (`e_phnum` u16 at 0x38 of `e_phentsize` u16 at 0x36 bytes each, from `e_phoff` u64 at
+  0x20) of type `PT_LOAD` (1) with `PF_X` (flag bit 0), `p_offset .. p_offset + p_filesz`
+  (u64 at 8 and 32), starting no earlier than the end of the headers
+  `max(64, e_phoff + e_phentsize × e_phnum)`.
+- PE32+ (`MZ`, `PE\0\0` at the u32 at 0x3c, machine `0x8664` after it): per section (count
+  u16 at `pe + 6`, table at `pe + 24 +` the optional header's size, u16 at `pe + 20`; 40
+  bytes each) with `IMAGE_SCN_MEM_EXECUTE` (`0x20000000` in the u32 at 36),
+  `PointerToRawData .. + SizeOfRawData` (u32 at 20 and 16).
+- thin 64-bit Mach-O (`cf fa ed fe`, CPU type `0x01000007`): per section of each
+  `LC_SEGMENT_64` load command (cmd `0x19`; at most 4096 commands from offset 32, `ncmds` u32
+  at 16; the section count u32 at 64 of the command, at most `(cmdsize − 72) / 80`; 80-byte
+  sections from offset 72) whose flags (u32 at 64) have `S_ATTR_PURE_INSTRUCTIONS`
+  (`0x80000000`) or `S_ATTR_SOME_INSTRUCTIONS` (`0x400`), `offset .. offset + size` (u32 at
+  48, u64 at 40). A command with `cmdsize` below 8 ends the walk.
+
+With code ranges, the changed flag's context (modes 2, 3, 5 and 6; not mode 4) has a fifth
+part, the *field class* of `q`, five times as many contexts: 0 if `q` is in no code range;
+else, with `start` the first range holding `q`, `k + 1` for the smallest `k` in 0..4 with
+`q > start + k` where `base[q − k − 1]` can lead a field (`E8`, `E9`, `80`–`8F`, or
+`(b & C7) = 05`) and a 32-bit reference field starts at `f = q − k`; else 0. A field starts
+at `f` if `f + 4` is at most the base length, the target `f + 4 + v` (`v` the signed
+little-endian word at `f`) lies in the base, and the bytes before `f` are `E8` or `E9`
+(call, jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with
+`(b & C7) = 05` (RIP-relative) after an opcode `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89
+8B 8D FF`, or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. Nothing in the delta says
+so. Bases without code ranges (other kinds, ARM64, fat Mach-O) have class 0 everywhere.
 
 ### ARM64 bases (both approximate-copy codings)
 

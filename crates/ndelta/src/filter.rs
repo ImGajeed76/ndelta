@@ -148,7 +148,7 @@ pub(crate) fn arm64(data: &mut [u8], forward: bool) {
     }
 }
 
-/// The file ranges of the code of an x86-64 ELF or PE image.
+/// The file ranges of the code of an x86-64 ELF, PE or thin Mach-O image.
 pub(crate) fn x86_code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     if data.len() >= 20 && data[..4] == *b"\x7fELF" && data[4] == 2 && u16_at(data, 18) == Some(62) {
@@ -161,10 +161,46 @@ pub(crate) fn x86_code_ranges(data: &[u8]) -> Vec<(usize, usize)> {
                 }
             }
         }
-    } else if let Some(sections) = pe_code_sections(data) {
+    } else if let Some(sections) = pe_code_sections(data).or_else(|| macho_x86_sections(data)) {
         ranges = sections;
     }
     ranges
+}
+
+/// The file ranges of the sections of a thin x86-64 Mach-O image that hold instructions. Its
+/// executable segments would be wider: `__TEXT` also holds constants, strings, unwind tables
+/// and (Go) line tables, where testing for fields costs decode time and saves nothing (38
+/// tuning pairs at level 3: the same size, decode 1.5% slower).
+fn macho_x86_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if data.get(..8)? != [0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01] {
+        return None;
+    }
+    let count = usize::try_from(u32_at(data, 16)?).ok()?;
+    let mut ranges = Vec::new();
+    let mut at = 32;
+    for _ in 0..count.min(4096) {
+        let cmd = u32_at(data, at)?;
+        let len = usize::try_from(u32_at(data, at + 4)?).ok()?;
+        if cmd == 0x19 {
+            let sections = usize::try_from(u32_at(data, at + 64)?).ok()?;
+            for k in 0..sections.min(len.saturating_sub(72) / 80) {
+                let section = at + 72 + 80 * k;
+                // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS.
+                if u32_at(data, section + 64)? & 0x8000_0400 != 0 {
+                    let offset = usize::try_from(u32_at(data, section + 48)?).ok()?;
+                    let end = offset.saturating_add(u64_at(data, section + 40)?).min(data.len());
+                    if offset < end {
+                        ranges.push((offset, end));
+                    }
+                }
+            }
+        }
+        if len < 8 {
+            break;
+        }
+        at = at.checked_add(len)?;
+    }
+    Some(ranges)
 }
 
 /// The file ranges of the executable sections of an x86-64 PE image.

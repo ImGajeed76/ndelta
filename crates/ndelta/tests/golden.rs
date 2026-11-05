@@ -162,6 +162,60 @@ fn pe(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
     data
 }
 
+/// A thin x86-64 Mach-O image: one `__TEXT` segment with a `__text` section of code (calls
+/// and RIP-relative loads among other bytes, `gap` bytes of new code inserted at its middle,
+/// which moves the targets after it) and a `__const` section of `data`.
+fn macho_x64(seed: u64, gap: usize, data: &[u8]) -> Vec<u8> {
+    let code_at = 0x400;
+    let mut rng = Rng(seed);
+    let mut ops: Vec<(u8, usize)> = (0..3000).map(|_| (rng.below(4) as u8, rng.below(3000))).collect();
+    ops.splice(1500..1500, (0..gap).map(|_| (3, 0)));
+    // Positions of the instructions, then the code with their fields.
+    let size = |op: u8| [5, 7, 3, 1][usize::from(op)];
+    let starts: Vec<usize> = ops.iter().scan(code_at, |at, &(op, _)| Some(core::mem::replace(at, *at + size(op)))).collect();
+    let code_end = starts.last().unwrap() + size(ops.last().unwrap().0);
+    let const_at = code_end.next_multiple_of(16);
+    let mut out = vec![0u8; const_at];
+    let mut filler = Rng(seed + 1);
+    for (&(op, target), &at) in ops.iter().zip(&starts) {
+        let field = |to: usize| (to as u32).wrapping_sub((at + size(op)) as u32).to_le_bytes();
+        match op {
+            0 => {
+                out[at] = 0xe8;
+                out[at + 1..at + 5].copy_from_slice(&field(starts[target * starts.len() / 3000]));
+            }
+            1 => {
+                out[at..at + 3].copy_from_slice(&[0x48, 0x8b, 0x05]);
+                out[at + 3..at + 7].copy_from_slice(&field(const_at + 8 * (target % 256)));
+            }
+            2 => out[at..at + 3].copy_from_slice(&[0x48, 0x89, 0xc0 | (filler.below(64) as u8)]),
+            _ => out[at] = 0x50 + filler.below(8) as u8,
+        }
+    }
+    out.extend_from_slice(data);
+    out[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00, 0x00, 0x01]);
+    out[8..24].copy_from_slice(&[3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 232, 0, 0, 0]);
+    let segment = 32;
+    out[segment..segment + 8].copy_from_slice(&[0x19, 0, 0, 0, 232, 0, 0, 0]);
+    out[segment + 8..segment + 14].copy_from_slice(b"__TEXT");
+    let len = out.len() as u64;
+    out[segment + 48..segment + 56].copy_from_slice(&len.to_le_bytes());
+    out[segment + 56] = 5;
+    out[segment + 60] = 5;
+    out[segment + 64] = 2;
+    for (k, (name, at, len, flags)) in
+        [(&b"__text"[..], code_at, code_end - code_at, 0x8000_0400u32), (b"__const", const_at, data.len(), 0)].into_iter().enumerate()
+    {
+        let section = segment + 72 + 80 * k;
+        out[section..section + name.len()].copy_from_slice(name);
+        out[section + 16..section + 22].copy_from_slice(b"__TEXT");
+        out[section + 40..section + 48].copy_from_slice(&(len as u64).to_le_bytes());
+        out[section + 48..section + 52].copy_from_slice(&(at as u32).to_le_bytes());
+        out[section + 64..section + 68].copy_from_slice(&flags.to_le_bytes());
+    }
+    out
+}
+
 /// A PNG chunk: length, type, data, CRC.
 fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -360,6 +414,8 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let moved: Vec<u32> = pages.iter().map(|p| p + 0x1000).collect();
     let offsets: Vec<u16> = (0..60).map(|k| 8 * k).collect();
     cases.push(("pe-relocations", pe(&pages, &offsets), pe(&moved, &offsets)));
+    let table = binary(51, 2048);
+    cases.push(("macho-x64", macho_x64(52, 0, &table), macho_x64(52, 40, &table)));
     let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
     let mut rows2 = rows.clone();
     for r in &mut rows2[20..28] {
