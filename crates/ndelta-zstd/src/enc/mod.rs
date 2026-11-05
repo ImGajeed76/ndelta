@@ -326,7 +326,8 @@ fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f:
         return jobs.iter().map(&f).collect();
     }
     let next = AtomicUsize::new(0);
-    let done: std::sync::Mutex<Vec<(usize, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    // Each part in its job's slot (no sort by job afterwards: less code).
+    let done: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(alloc::vec![Vec::new(); jobs.len()]);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
@@ -334,14 +335,14 @@ fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f:
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(k) else { break };
                     let part = f(job);
-                    done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((k, part));
+                    if let Some(slot) = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(k) {
+                        *slot = part;
+                    }
                 }
             });
         }
     });
-    let mut done = done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    done.sort_unstable_by_key(|d| d.0);
-    done.into_iter().map(|d| d.1).collect()
+    done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(not(feature = "std"))]
