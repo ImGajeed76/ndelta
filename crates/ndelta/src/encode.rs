@@ -542,6 +542,61 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
         }
     }
 
+    /// Inserts the positions from `start` below `end` that are multiples of `dense` but not
+    /// of `far`, in order, as `insert_block` would, if the table is small enough to stay in
+    /// cache and holds every position: one loop with neither prefetches nor a batch. Returns
+    /// whether it did.
+    #[inline]
+    fn insert_direct(&mut self, data: &[u8], range: (usize, usize), dense: usize, far: usize) -> bool {
+        if self.shift != 0 || self.slots.len() >= PREFETCH_MIN_SLOTS {
+            return false;
+        }
+        match (self.tagged(), self.ways) {
+            (true, 4) => self.insert_direct_with::<true, 4>(data, range, dense, far),
+            (false, 1) => self.insert_direct_with::<false, 1>(data, range, dense, far),
+            (false, 2) => self.insert_direct_with::<false, 2>(data, range, dense, far),
+            (false, 4) => self.insert_direct_with::<false, 4>(data, range, dense, far),
+            (false, 8) => self.insert_direct_with::<false, 8>(data, range, dense, far),
+            _ => return false,
+        }
+        true
+    }
+
+    /// [`Index::insert_direct`] into buckets of `WAYS` slots, with tags or without.
+    #[inline]
+    fn insert_direct_with<const TAGGED: bool, const WAYS: usize>(
+        &mut self,
+        data: &[u8],
+        (start, end): (usize, usize),
+        dense: usize,
+        far: usize,
+    ) {
+        let (bits, tag_mask, floor) = (self.bits, self.tag_mask, self.floor);
+        let (buckets, _) = self.slots.as_chunks_mut::<WAYS>();
+        // `1 << bits` buckets, so masking the hash only drops the bounds check.
+        let mask = buckets.len() - 1;
+        let stop = end.min((data.len() + 1).saturating_sub(LEN)).min(MAX_INDEXED);
+        let mut pos = start.next_multiple_of(dense);
+        // The first multiple of `far` from `pos` on.
+        let mut next_far = pos.div_ceil(far).saturating_mul(far);
+        while pos < stop {
+            let run = next_far.min(stop);
+            while pos < run {
+                let (h, tag) = Self::hash_tag::<TAGGED>(data, pos, bits, tag_mask);
+                let bucket = &mut buckets[h & mask];
+                bucket.copy_within(..WAYS - 1, 1);
+                bucket[0] = Self::value(floor, 0, pos) | tag;
+                pos += dense;
+            }
+            if pos == next_far {
+                pos += dense;
+            }
+            while next_far < pos {
+                next_far = next_far.saturating_add(far);
+            }
+        }
+    }
+
     /// Inserts every position of `runs` in order, as repeated `insert` calls would, at most
     /// `FILL_ROUND` positions at a time: the positions handed between threads are buffered,
     /// and over a 20 GB base the long index's took 20 GB.
@@ -786,6 +841,19 @@ fn fill_buckets<const WAYS: usize>(slots: &mut [u32], hashed: impl Iterator<Item
     for k in n.saturating_sub(FILL_AHEAD)..n {
         let (h, value) = ring[k % FILL_AHEAD];
         push(&mut buckets[h], value);
+    }
+}
+
+/// Inserts the positions `start..end` of `data` into `index` in order.
+fn insert_range<const LEN: usize, const TAG_MIN: usize>(
+    index: &mut Index<LEN, TAG_MIN>,
+    data: &[u8],
+    (start, end): (usize, usize),
+) {
+    if !index.insert_direct(data, (start, end), 1, usize::MAX) {
+        for p in start..end {
+            index.insert(data, p);
+        }
     }
 }
 
@@ -1997,6 +2065,9 @@ impl Near {
             }
             self.touched[word] |= bit;
             let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
+            if self.index.insert_direct(base, (start, end), self.dense, self.far) {
+                continue;
+            }
             // `insert_block` takes at most `NEAR_BATCH` positions at a time.
             let step = NEAR_BATCH * self.dense;
             for from in (start..end).step_by(step) {
@@ -2817,14 +2888,14 @@ impl Parser<'_> {
                     } else {
                         self.cfg.base_copy_edge
                     };
-                    let head = (i + 1..i + len).take(edge);
+                    let head = i + 1..(i + 1).saturating_add(edge).min(i + len);
                     let tail = (i + 1)
                         .max((i + len).saturating_sub(edge))
                         .max(i + 1 + edge)..i + len;
-                    for p in head.chain(tail) {
-                        self.target_index.insert(self.new, p);
+                    for range in [(head.start, head.end), (tail.start, tail.end)] {
+                        insert_range(&mut self.target_index, self.new, range);
                         if let Some(t) = self.long_target.as_mut() {
-                            t.insert(self.new, p);
+                            insert_range(t, self.new, range);
                         }
                     }
                     #[cfg(feature = "research")]
@@ -6466,7 +6537,47 @@ pub mod stats {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY};
+    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, TargetIndex};
+
+    /// Direct inserts fill a table exactly as batched ones and one position at a time do:
+    /// strides with and without the `far` positions left out, tags, all bucket widths.
+    #[test]
+    fn direct_inserts_match() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..20_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"abcdefgh"[(state % 8) as usize]
+            })
+            .collect();
+        for (dense, far) in [(1, 8), (1, 2), (4, 16), (3, 10), (2, usize::MAX), (5, 7)] {
+            for tags in [false, true] {
+                for (start, end) in [(0, 512), (513, 4000), (19_000, 20_000), (7, 7)] {
+                    let mut direct = BaseIndex::with_tags(4096, 4, data.len(), tags);
+                    let mut batched = BaseIndex::with_tags(4096, 4, data.len(), tags);
+                    assert!(direct.insert_direct(&data, (start, end), dense, far));
+                    for from in (start..end).step_by(NEAR_BATCH * dense) {
+                        batched.insert_block(&data, (from, (from + NEAR_BATCH * dense).min(end)), dense, far);
+                    }
+                    let same = (0..data.len() - 8).all(|p| direct.bucket(&data, p).eq(batched.bucket(&data, p)));
+                    assert!(same, "{dense} {far} {tags} {start}");
+                }
+            }
+        }
+        for ways in [1, 2, 4, 8] {
+            let mut direct = TargetIndex::new(2048, ways, data.len());
+            let mut single = TargetIndex::new(2048, ways, data.len());
+            for range in [(1, 300), (300, 301), (5000, 4000), (19_990, 20_000)] {
+                super::insert_range(&mut direct, &data, range);
+                for p in range.0..range.1 {
+                    single.insert(&data, p);
+                }
+            }
+            assert!((0..data.len() - 8).all(|p| direct.bucket(&data, p).eq(single.bucket(&data, p))), "{ways}");
+        }
+    }
 
     /// A reused table finds only what was inserted since, also once its floor would pass
     /// the largest slot value and it is cleared instead, with tags or without.
