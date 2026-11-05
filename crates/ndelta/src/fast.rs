@@ -964,11 +964,13 @@ pub(crate) fn encode_smaller(
     cluster: bool,
 ) -> (Vec<u8>, TableWork) {
     let plain = crate::encode::without_words(ops);
-    let mut first = encode(new, ops, cursor);
+    // Each coding's items go into the memory of the one before (fresh memory is paged in).
+    let (mut first, mut room) = encode_with(new, ops, cursor, Vec::new());
     if let Some(plain) = plain.as_deref()
         && crate::encode::word_count(ops) < crate::encode::FEW_WORDS
     {
-        let without = encode(new, plain, cursor);
+        let without;
+        (without, room) = encode_with(new, plain, cursor, room);
         if without.0.len() <= first.0.len() {
             first = without;
         }
@@ -976,21 +978,27 @@ pub(crate) fn encode_smaller(
     if ops.len() < SECOND_FORM_MIN_OPS {
         return first;
     }
-    let second = crate::fast2::encode(base, new, ops, cursor, cluster);
+    let second = crate::fast2::encode_with(base, new, ops, cursor, cluster, room);
     if second.0.len() < first.0.len() { second } else { first }
 }
 
-/// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
-/// layout.
+/// [`encode_with`] in fresh memory.
+#[cfg(test)]
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<u8>, TableWork) {
-    let w = write_ops(new, ops, cursor, None);
+    encode_with(new, ops, cursor, Vec::new()).0
+}
+
+/// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
+/// layout, with their items in `room` (emptied first), which it gives back.
+fn encode_with(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, room: Vec<Item>) -> ((Vec<u8>, TableWork), Vec<Item>) {
+    let w = write_ops(new, ops, cursor, None, room);
     #[cfg(feature = "research")]
     if w.words && crate::tune::get("WORDDUMP", 0) == 1 {
         dump_words(&w.items);
     }
     let mut out = Vec::with_capacity(16 + w.items.len());
     let work = finish(&w.items, &mut out, w.words);
-    (out, work)
+    ((out, work), w.items)
 }
 
 /// Research: the literals and words per literal-context value and the rank codes of `items`,
@@ -1064,7 +1072,7 @@ fn encode_approx_in(
         .gaps(gaps)
         .with_filter();
     let mut decisions = Vec::new();
-    let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)));
+    let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)), Vec::new());
     let mut header = Vec::new();
     // The repeats, then the hot bytes: their count, then the gaps between them.
     // A value beyond the repeats marks fields placed by gaps.
@@ -1221,17 +1229,21 @@ type ApproxWriter<'w> = (
     &'w mut Vec<crate::fast_approx::Decision>,
 );
 
-/// The items of `ops`, with each base copy's differences if `approx` is given.
+/// The items of `ops` in `room` (emptied first), with each base copy's differences if
+/// `approx` is given.
 fn write_ops(
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     mut approx: Option<ApproxWriter<'_>>,
+    room: Vec<Item>,
 ) -> Writer {
-    let mut w = Writer {
-        items: Vec::with_capacity(ops.len() * 5),
-        words: false,
-    };
+    // Literals have an item each: room for them at once rather than grown into.
+    let literals: usize = if approx.is_none() { ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum() } else { 0 };
+    let mut items = room;
+    items.clear();
+    items.reserve(ops.len() * 5 + literals);
+    let mut w = Writer { items, words: false };
     let mut fields = Vec::new();
     let mut st = State::at(cursor);
     let mut i = 0;

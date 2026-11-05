@@ -226,8 +226,12 @@ fn length(items: &mut Vec<Item>, group: usize, ctx: usize, value: u64) {
 }
 
 /// The items of `ops` in decoding order, and whether they have dictionary words.
-fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<Item>, bool) {
-    let mut items = Vec::with_capacity(ops.len() * 4);
+fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, room: Vec<Item>) -> (Vec<Item>, bool) {
+    // Literals have an item each: room for them at once rather than grown into.
+    let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+    let mut items = room;
+    items.clear();
+    items.reserve(ops.len() * 4 + literals);
     let mut words = false;
     let mut st = State::at(cursor);
     let (mut i, mut k) = (0, 0);
@@ -640,8 +644,8 @@ fn xlog2(c: u32) -> f64 {
 
 const XLOG2_TABLE: u32 = 1 << 12;
 
-/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
-/// with the literal contexts clustered where that is smaller if `cluster`.
+/// [`encode_with`] in fresh memory.
+#[cfg(test)]
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
@@ -649,22 +653,36 @@ pub(crate) fn encode(
     cursor: usize,
     cluster: bool,
 ) -> (Vec<u8>, crate::fast::TableWork) {
+    encode_with(base, new, ops, cursor, cluster, Vec::new())
+}
+
+/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
+/// with the literal contexts clustered where that is smaller if `cluster`, with their items in
+/// `room` (emptied first).
+pub(crate) fn encode_with(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    cluster: bool,
+    room: Vec<Item>,
+) -> (Vec<u8>, crate::fast::TableWork) {
     let mut work = crate::fast::TableWork::default();
-    let coded = encode_in(base, new, ops, cursor, None, cluster, Some(&mut work));
+    let coded = encode_in(base, new, ops, cursor, (None, room), cluster, Some(&mut work));
     (coded, work)
 }
 
-/// [`encode`], with the symbol groups in streams of their own or not (`None`: by size).
+/// [`encode_with`], with the symbol groups in streams of their own or not (`None`: by size).
 fn encode_in(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    streams: Option<bool>,
+    (streams, room): (Option<bool>, Vec<Item>),
     cluster: bool,
     work: Option<&mut crate::fast::TableWork>,
 ) -> Vec<u8> {
-    let (items, words) = write_ops(base, new, ops, cursor);
+    let (items, words) = write_ops(base, new, ops, cursor, room);
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
@@ -1179,7 +1197,7 @@ mod tests {
             }
         }
         for streams in [false, true] {
-            let delta = encode_in(&base, &new, &ops, 0, Some(streams), true, None);
+            let delta = encode_in(&base, &new, &ops, 0, (Some(streams), Vec::new()), true, None);
             assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
             for cut in [1, delta.len() / 2] {
                 assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
