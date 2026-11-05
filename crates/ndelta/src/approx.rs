@@ -1261,8 +1261,10 @@ impl Approx {
         None
     }
 
-    /// [`Approx::unchanged_run`] with predicted flags.
+    /// [`Approx::unchanged_run`] with predicted flags: block by block as there, plus the maps'
+    /// prediction at each position.
     #[inline(never)]
+    #[allow(clippy::needless_bitwise_bool)]
     fn run_predicted(
         &mut self,
         dec: &mut Decoder<'_>,
@@ -1274,24 +1276,81 @@ impl Approx {
     ) -> Option<usize> {
         let [c0, c1, c2] = self.changes;
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
+        // The same as base positions.
+        let marks = [repeat1, repeat2].map(|p| p.wrapping_sub(at).wrapping_add(src));
         let shift = diagonal_shift(src, at);
         let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
         let ahead = self.ahead;
-        dec.fine_until_one(&mut self.changed, (k, len), |k| {
-            let (q, p) = (src + k, at + k);
-            let before = if q > 0 { base[q - 1] } else { 0 };
-            let around = if ahead {
-                (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
+        let (high, low) = if ahead { (0xf0, 0x0f) } else { (0xff, 0) };
+        let mut k = k;
+        while k < len {
+            let q = src + k;
+            let (_, zone_end) = classes.zone(q);
+            let from = q / BLOCK * BLOCK;
+            let one;
+            if let Some(contexts) = classes.block_contexts(base, q, zone_end, (high, low)) {
+                // The block's contexts with the period terms added for the run, then as they were.
+                let (lo, hi) = (q - from, (from + BLOCK).min(src + len) - from);
+                let marks = marks.map(|r| r.wrapping_sub(from)).map(|r| (lo..hi).contains(&r).then_some(r));
+                for (mark, term) in marks.into_iter().zip([2, 1]) {
+                    if let Some(r) = mark {
+                        contexts[r] += term;
+                    }
+                }
+                let contexts = &*contexts;
+                let window = base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>);
+                let absolute = <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok();
+                one = match (window, absolute) {
+                    // x86-64 code and data: the words from the block's bytes, the table's size fixed.
+                    (Some(window), Some(absolute)) if !maps.2 => {
+                        dec.fine_until_one(&mut self.changed, (lo, hi), |j| {
+                            let j = j % BLOCK;
+                            let v = window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
+                            let page = (v >> PAGE_BITS) + 1;
+                            let (tag, diff) = absolute[absolute_slot(page)];
+                            let predicted =
+                                relative_predicts(maps.0, from + j, v, shift) | ((tag == page) & (diff != 0));
+                            usize::from(contexts[j]) + usize::from(predicted) * PLAIN_CONTEXTS
+                        })
+                    }
+                    _ => dec.fine_until_one(&mut self.changed, (lo, hi), |j| {
+                        usize::from(contexts[j % BLOCK])
+                            + usize::from(predicts(maps, base, from + j, shift)) * PLAIN_CONTEXTS
+                    }),
+                }
+                .map(|j| from + j - src);
+                let contexts = classes.contexts_mut();
+                for (mark, term) in marks.into_iter().zip([2, 1]) {
+                    if let Some(r) = mark {
+                        contexts[r] -= term;
+                    }
+                }
+                k = from + hi - src;
             } else {
-                before
-            };
-            let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
-            let predicted = predicts(maps, base, q, shift);
-            usize::from(around) * 2 * PERIODS
-                + period
-                + usize::from(predicted) * PLAIN_CONTEXTS
-                + classes.at(base, q) * FLAG_CONTEXTS
-        })
+                // Near the base's ends and a zone's edges: byte by byte, to the block's end.
+                let end = (from + BLOCK - src).min(len);
+                one = dec.fine_until_one(&mut self.changed, (k, end), |k| {
+                    let (q, p) = (src + k, at + k);
+                    let before = if q > 0 { base[q - 1] } else { 0 };
+                    let around = if ahead {
+                        (before & 0xf0) | (base.get(q + 1).copied().unwrap_or(0) >> 4)
+                    } else {
+                        before
+                    };
+                    let period = usize::from(p == repeat1) * 2 + usize::from(p == repeat2);
+                    let predicted = predicts(maps, base, q, shift);
+                    usize::from(around) * 2 * PERIODS
+                        + period
+                        + usize::from(predicted) * PLAIN_CONTEXTS
+                        + classes.at(base, q) * FLAG_CONTEXTS
+                });
+                k = end;
+            }
+            if one.is_some() {
+                return one;
+            }
+        }
+        None
     }
 
     fn encode_diff(&mut self, enc: &mut Encoder, base: &[u8], q: usize, diff: u8) {
@@ -1509,20 +1568,28 @@ fn predicts(
         return false;
     };
     let v = u32::from_le_bytes(*word);
+    let page = (v >> PAGE_BITS) + 1;
+    let (tag, diff) = absolute.get(absolute_slot(page)).copied().unwrap_or_default();
+    let absolute = (tag == page) & (diff != 0);
     if arm {
-        let page = (v >> PAGE_BITS) + 1;
-        let (tag, diff) = absolute.get(absolute_slot(page)).copied().unwrap_or_default();
-        return arm_predict(relative, base, q, v, shift).is_some() | ((tag == page) & (diff != 0));
+        // Only whole instructions are references.
+        return absolute || (q.is_multiple_of(WORD) && arm_predict(relative, base, q, v, shift).is_some());
     }
+    relative_predicts(relative, q, v, shift) | absolute
+}
+
+/// The relative part of [`predicts`] for x86-64 code, for the word `v` at `q`.
+#[inline(always)]
+#[allow(clippy::needless_bitwise_bool)]
+fn relative_predicts(relative: &[u64], q: usize, v: u32, shift: u32) -> bool {
     #[allow(clippy::cast_possible_wrap)]
     let target = (q + WORD).wrapping_add_signed(v as i32 as isize);
     let outside = relative.len().saturating_sub(1);
     let entry = relative.get((target >> PAGE_BITS).min(outside)).copied().unwrap_or(0);
     #[allow(clippy::cast_possible_truncation)]
-    let rel = (entry != 0) & ((entry.wrapping_sub(1)) as u32 != shift);
-    let page = (v >> PAGE_BITS) + 1;
-    let (tag, diff) = absolute.get(absolute_slot(page)).copied().unwrap_or_default();
-    rel | ((tag == page) & (diff != 0))
+    {
+        (entry != 0) & ((entry.wrapping_sub(1)) as u32 != shift)
+    }
 }
 
 /// Whether a nonzero correction is negative, and its magnitude.
@@ -1702,20 +1769,26 @@ impl<'c> Classes<'c> {
     #[allow(clippy::needless_bitwise_bool)]
     fn add_fields(&mut self, base: &[u8], from: usize) {
         let len = base.len();
-        let field = |f: usize| {
-            let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
-            crate::filter::x86_field_in(&window, f, len)
+        // The bytes from - 6 to from + BLOCK + 3, which the block's fields and those of the three
+        // positions before it are tested on (the caller checked that they are in the base).
+        let Some(bytes) = base.get(from - 6..).and_then(<[u8]>::first_chunk::<{ BLOCK + 9 }>) else {
+            return;
+        };
+        // Whether a field starts at position from - 3 + i.
+        let field = |i: usize| {
+            let window = bytes[i % (BLOCK + 3)..].first_chunk::<7>().copied().unwrap_or_default();
+            crate::filter::x86_field_in(&window, from - 3 + i, len)
         };
         // Bit j: whether a field can, then does, start at position from + j.
-        let mut fields = base[from - 1..].first_chunk::<BLOCK>().map_or(0, lead_mask);
+        let mut fields = bytes[5..].first_chunk::<BLOCK>().map_or(0, lead_mask);
         let mut leads = fields;
         while leads != 0 {
             let j = leads.trailing_zeros() as usize;
             leads &= leads - 1;
-            fields &= !(u64::from(!field(from + j)) << j);
+            fields &= !(u64::from(!field(j + 3)) << j);
         }
         // Bit j: whether a field starts at position from - 3 + j.
-        let early = (0..3).fold(0, |bits, j| bits | u64::from(field(from - 3 + j)) << j);
+        let early = (0..3).fold(0, |bits, j| bits | u64::from(field(j)) << j);
         // The class of position from - 3 + i at i; nearer starts come later and overwrite.
         let mut class = [0u8; 2 * BLOCK];
         for (bits, offset) in [(early, 0), (fields, 3)] {
