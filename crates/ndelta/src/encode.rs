@@ -1920,7 +1920,8 @@ struct Parser<'a> {
     links: Vec<Link>,
     states: Vec<State>,
     cands: Vec<Cand>,
-    runs: Runs,
+    /// Base and target matches found in the current block ([`Parser::candidates`]).
+    runs: [Runs; 2],
     path: Vec<(Option<Src>, usize)>,
     sa: Option<&'a crate::sa::SaIndex>,
     sa_buf: core::cell::RefCell<Vec<(usize, usize)>>,
@@ -2103,9 +2104,9 @@ impl Parser<'_> {
     }
 
     /// Adds the target copy from `p` of `len` bytes at `i`, extended back (`target_back`)
-    /// within the block that starts at `floor`.
+    /// within the block that starts at `floor`. Returns how far back.
     #[inline]
-    fn push_target(&self, cands: &mut Vec<Cand>, i: usize, p: usize, floor: usize, len: usize) {
+    fn push_target(&self, cands: &mut Vec<Cand>, i: usize, p: usize, floor: usize, len: usize) -> usize {
         let back = if self.cfg.target_back {
             let k = (i - floor).min(p);
             common_suffix(&self.new[p - k..p], &self.new[i - k..i])
@@ -2113,6 +2114,7 @@ impl Parser<'_> {
             0
         };
         Self::push_cand(cands, Src::Target(i - p), len + back, back);
+        back
     }
 
     /// Candidates the state names without a search: the repeats, the diagonal and the last
@@ -2177,9 +2179,10 @@ impl Parser<'_> {
         floor: usize,
         search: bool,
         cands: &mut Vec<Cand>,
-        runs: &mut Runs,
+        runs: &mut [Runs; 2],
     ) -> bool {
         cands.clear();
+        let [runs, target_runs] = runs;
         // The longest left-out candidate, counting the bytes taken back.
         let known = core::cell::Cell::new(0);
         let rest = &self.new[i..(i + self.cfg.nice).min(self.new.len())];
@@ -2270,9 +2273,24 @@ impl Parser<'_> {
                 if p >= i {
                     continue;
                 }
+                // Extended back, a target match is a run as base ones are (`target_runs`
+                // keys the distance as `p - i`): in heavily and lightly changed text alike,
+                // half of the target-index lookups found a run of this block again.
+                if self.cfg.target_back
+                    && let Some((from, end)) = target_runs.get(floor, p, i)
+                {
+                    debug_assert_eq!(i + match_len(&self.new[p..], rest), end, "target run at {i}");
+                    if end - i >= MIN_TARGET_COPY {
+                        known.set(known.get().max(end - from));
+                    }
+                    continue;
+                }
                 let len = match_len(&self.new[p..], rest);
                 if len >= MIN_TARGET_COPY {
-                    self.push_target(cands, i, p, floor, len);
+                    let back = self.push_target(cands, i, p, floor, len);
+                    if self.cfg.target_back {
+                        target_runs.put(floor, p, i, back, len);
+                    }
                 }
             }
         }
@@ -4049,7 +4067,7 @@ impl<'a> Shared<'a> {
             links: Vec::new(),
             states: Vec::new(),
             cands: Vec::new(),
-            runs: Runs::default(),
+            runs: Default::default(),
             path: Vec::new(),
             sa: self.sa.as_ref().map(Sa::get),
             sa_buf: core::cell::RefCell::new(Vec::new()),
