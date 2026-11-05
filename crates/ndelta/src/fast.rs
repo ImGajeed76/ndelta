@@ -978,8 +978,11 @@ pub(crate) fn encode_smaller(
     if ops.len() < SECOND_FORM_MIN_OPS {
         return first;
     }
-    let second = crate::fast2::encode_with(base, new, ops, cursor, cluster, room);
-    if second.0.len() < first.0.len() { second } else { first }
+    // Only a smaller coding is wanted: not coded where its estimate shows it is not.
+    match crate::fast2::encode_below(base, new, ops, (cursor, cluster), room, first.0.len()) {
+        Some(second) if second.0.len() < first.0.len() => second,
+        _ => first,
+    }
 }
 
 /// [`encode_with`] in fresh memory.

@@ -341,12 +341,15 @@ impl Fit {
     /// Header and coded bits (in 1/65536 bits).
     fn bits(&self, rows: &[Vec<u32>]) -> u64 {
         let head: u64 = self.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
-        let coded: u64 = rows
-            .iter()
+        (head << 16) + self.coded(rows)
+    }
+
+    /// The symbols' coded bits by their tables' frequencies (in 1/65536 bits).
+    fn coded(&self, rows: &[Vec<u32>]) -> u64 {
+        rows.iter()
             .zip(&self.of)
             .filter_map(|(row, t)| Some(coded_bits(row, &self.freqs[usize::from((*t)?)])))
-            .sum();
-        (head << 16) + coded
+            .sum()
     }
 
     fn group(self) -> Group {
@@ -360,22 +363,27 @@ impl Fit {
 /// group may instead have its contexts clustered ([`fit_clustered`]), where that is smaller.
 /// With dictionary words (`words`), the literal group's description starts with a shared-table
 /// flag and an entry count of 258 (more than its alphabet without them has) and is then that
-/// of its tables over the words' larger alphabet; the ranks' group follows the others.
-fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Tables {
+/// of its tables over the words' larger alphabet; the ranks' group follows the others. Also
+/// the items' size by those frequencies, raw bits included (in 1/65536 bits).
+fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> (Vec<Fit>, u64) {
     // Each context's symbols in all, and their counts where it has any: most of the literal
     // contexts have none, and clearing and passing over their counts took most of the fitting.
     let alphabets: Vec<usize> = (0..groups(words)).map(|g| alphabet(g, words)).collect();
     let mut counts: Vec<Vec<Vec<u32>>> = (0..groups(words)).map(|g| vec![Vec::new(); CONTEXTS[g]]).collect();
     let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
+    let mut raw = 0u64;
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item {
-            let (g, c) = (usize::from(group), usize::from(ctx));
-            let row = &mut counts[g][c];
-            if row.is_empty() {
-                *row = vec![0; alphabets[g]];
+        match *item {
+            Item::Symbol { group, ctx, symbol } => {
+                let (g, c) = (usize::from(group), usize::from(ctx));
+                let row = &mut counts[g][c];
+                if row.is_empty() {
+                    *row = vec![0; alphabets[g]];
+                }
+                row[usize::from(symbol)] += 1;
+                sums[g][c] += 1;
             }
-            row[usize::from(symbol)] += 1;
-            sums[g][c] += 1;
+            Item::Bits(_, n) => raw += u64::from(n),
         }
     }
     #[cfg(feature = "research")]
@@ -387,7 +395,8 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Ta
             }
         }
     }
-    let mut tables = Vec::with_capacity(groups(words));
+    let mut fits = Vec::with_capacity(groups(words));
+    let mut size = raw << 16;
     for ((g, rows), sums) in counts.iter().enumerate().zip(&sums) {
         let mut best = fit_plain(rows, sums, alphabets[g]);
         if g == LITERALS && words {
@@ -411,9 +420,10 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> Ta
             }
         }
         header.extend_from_slice(&best.header);
-        tables.push(best.group());
+        size += best.coded(rows);
+        fits.push(best);
     }
-    tables
+    (fits, size)
 }
 
 /// The shared table and the contexts' own ones, as [`fit`] describes, for contexts with
@@ -644,7 +654,8 @@ fn xlog2(c: u32) -> f64 {
 
 const XLOG2_TABLE: u32 = 1 << 12;
 
-/// [`encode_with`] in fresh memory.
+/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
+/// with the literal contexts clustered where that is smaller if `cluster`.
 #[cfg(test)]
 pub(crate) fn encode(
     base: &[u8],
@@ -653,41 +664,58 @@ pub(crate) fn encode(
     cursor: usize,
     cluster: bool,
 ) -> (Vec<u8>, crate::fast::TableWork) {
-    encode_with(base, new, ops, cursor, cluster, Vec::new())
-}
-
-/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
-/// with the literal contexts clustered where that is smaller if `cluster`, with their items in
-/// `room` (emptied first).
-pub(crate) fn encode_with(
-    base: &[u8],
-    new: &[u8],
-    ops: &[(Option<Src>, usize)],
-    cursor: usize,
-    cluster: bool,
-    room: Vec<Item>,
-) -> (Vec<u8>, crate::fast::TableWork) {
     let mut work = crate::fast::TableWork::default();
-    let coded = encode_in(base, new, ops, cursor, (None, room), cluster, Some(&mut work));
+    let coded = encode_in(base, new, ops, cursor, (None, Vec::new(), None), cluster, Some(&mut work)).expect("no limit");
     (coded, work)
 }
 
-/// [`encode_with`], with the symbol groups in streams of their own or not (`None`: by size).
+/// Codes recorded operations (literal runs as `None`) in the second form of the fast layout,
+/// with the literal contexts clustered where that is smaller if `cluster` and its items in
+/// `room` (emptied first), unless the coding's size by its tables' frequencies is at least
+/// `limit` bytes: the coder comes a few bytes above that size (2,112 codings of the tuning
+/// text: 1 byte to 0.13% above), so the coding would not be smaller than one of `limit` bytes,
+/// and its tables are not built nor its items coded. Where the first form is smaller, that
+/// coding was most of the second form's time.
+pub(crate) fn encode_below(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    (cursor, cluster): (usize, bool),
+    room: Vec<Item>,
+    limit: usize,
+) -> Option<(Vec<u8>, crate::fast::TableWork)> {
+    let mut work = crate::fast::TableWork::default();
+    let coded = encode_in(base, new, ops, cursor, (None, room, Some(limit)), cluster, Some(&mut work))?;
+    Some((coded, work))
+}
+
+/// [`encode_below`], with the symbol groups in streams of their own or not (`None`: by size),
+/// and without a limit if `limit` is `None`.
 fn encode_in(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
-    (streams, room): (Option<bool>, Vec<Item>),
+    (streams, room, limit): (Option<bool>, Vec<Item>, Option<usize>),
     cluster: bool,
     work: Option<&mut crate::fast::TableWork>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let (items, words) = write_ops(base, new, ops, cursor, room);
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
-    let tables = fit(&items, &mut header, cluster, words);
+    let (fits, size) = fit(&items, &mut header, cluster, words);
+    // In bytes, with the header and the streams flag.
+    let head: u64 = header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+    let estimate = ((size >> 16) + head + 1) / 8;
+    // Research: `NDT_F2SKIP=0` codes it anyway.
+    #[cfg(feature = "knobs")]
+    let limit = limit.filter(|_| crate::tune::get("F2SKIP", 1) == 1);
+    if limit.is_some_and(|limit| estimate >= limit as u64) {
+        return None;
+    }
+    let tables: Tables = fits.into_iter().map(Fit::group).collect();
     #[cfg(feature = "research")]
     if crate::tune::get("FASTSTATS", 0) == 1 {
         stats(&items, &tables, &header);
@@ -707,7 +735,7 @@ fn encode_in(
     if let Some(work) = work {
         *work = table_work(&items, &tables, out.len());
     }
-    out
+    Some(out)
 }
 
 /// The tables' decoding work of `items` coded in `len` bytes with `tables`.
@@ -979,7 +1007,7 @@ fn read_source(
     })
 }
 
-/// Decodes a delta written by [`encode`], whose header `r` has read up to the tables.
+/// Decodes a delta written by [`encode_below`], whose header `r` has read up to the tables.
 pub(crate) fn decode(
     base: &[u8],
     mut r: crate::fse::Reader<'_>,
@@ -1197,7 +1225,7 @@ mod tests {
             }
         }
         for streams in [false, true] {
-            let delta = encode_in(&base, &new, &ops, 0, (Some(streams), Vec::new()), true, None);
+            let delta = encode_in(&base, &new, &ops, 0, (Some(streams), Vec::new(), None), true, None).expect("no limit");
             assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
             for cut in [1, delta.len() / 2] {
                 assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
@@ -1246,7 +1274,7 @@ mod tests {
         assert!(clustered.bits(&rows) < fit_plain(&rows, &sums, 256).bits(&rows));
         assert!(clustered.freqs.len() <= 8, "{} tables", clustered.freqs.len());
         let mut header = Vec::new();
-        let tables = fit(&items, &mut header, true, false);
+        let tables: Tables = fit(&items, &mut header, true, false).0.into_iter().map(Fit::group).collect();
         let mut out = Vec::new();
         code_items(header.iter(), &tables, &mut out);
         let mut r = crate::fse::Reader::new(&out).expect("a stream");
