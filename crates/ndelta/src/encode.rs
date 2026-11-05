@@ -887,6 +887,12 @@ pub(crate) struct Config {
     /// slowdown ([`Work::cost`]), of the whole delta also where it is coded in segments
     /// ([`price_segments`]); 0: not weighed.
     slowdown_price: usize,
+    /// Whether the choices between a joined stream and the segments it replaces also weigh
+    /// their modelled decoding times as `slowdown_price` does ([`Shared::join_weights`]): up to
+    /// `SEGMENTS_PER_THREAD` segments a joined stream gives up no decoding thread, but text
+    /// joined from windows decoded ~10% more slowly at the median on one core (up to 1.9x;
+    /// LOG 2026-11-05).
+    price_joins: bool,
     /// Whether the parse prices with the adaptive model although the fast layout is tried
     /// (large changes, see [`Config::for_changed`]).
     adaptive_prices: bool,
@@ -1382,6 +1388,7 @@ impl Config {
                 greedy: true,
                 fast: true,
                 slowdown_price: 0,
+                price_joins: false,
                 adaptive_prices: false,
                 fast_slack: 25,
                 lazy: true,
@@ -1427,6 +1434,7 @@ impl Config {
                 text_suffix_array: crate::tune::get("TEXTSA", 1) == 1,
                 binary_self_stream: false,
                 binary_window_prefix: false,
+                price_joins: false,
                 ..Self::level(3)
             },
             3 => Self {
@@ -1439,6 +1447,7 @@ impl Config {
                 // decode time counts more (user, 2026-11-02).
                 fast_slack: 3,
                 slowdown_price: SLOWDOWN_PRICE,
+                price_joins: crate::tune::get("PRICEJOIN", 1) == 1,
                 older_targets: false,
                 approx_search: false,
                 small_binary_segments: true,
@@ -1478,6 +1487,7 @@ impl Config {
                 adaptive_prices: false,
                 fast_slack: 0,
                 slowdown_price: 0,
+                price_joins: false,
                 lazy: false,
                 separate_slack: 0,
                 far: true,
@@ -3932,6 +3942,17 @@ impl<'a> Shared<'a> {
         self.code_ops(new, &ops, cursor, cfg, inline, true)
     }
 
+    /// [`Shared::encode_segment`] and its modelled decoding time (beyond the delta's start)
+    /// where the level prices joining.
+    pub(crate) fn encode_segment_timed(&self, new: &[u8], start: usize, cursor: usize) -> Coding {
+        let (ops, cfg, inline) = self.parse(new, start, cursor);
+        if self.abandoned() {
+            return ((Vec::new(), Layout::Fast), None);
+        }
+        let (coding, timed) = self.code_ops_priced(new, &ops, cursor, cfg, inline, true, cfg.price_joins);
+        (coding, timed.map(|t| t.time))
+    }
+
     /// Makes parses give up once they hold more than `ABANDON_OPS` operations or
     /// `ABANDON_LITERALS` literals: for a first, near-only try whose result is kept only if
     /// tiny.
@@ -4123,7 +4144,15 @@ impl<'a> Shared<'a> {
         threads: usize,
     ) -> Windows {
         let separate = self.encode_separate_windows(new, starts, cursors, threads);
-        let apart = separate.joined.0.len().min(separate.segments.iter().map(|s| s.0.len()).sum());
+        let segmented: usize = separate.segments.iter().map(|s| s.0.len()).sum();
+        let (joined_time, segments_time) = separate.times;
+        let parallel = starts.len() > crate::SEGMENTS_PER_THREAD;
+        let (wj, ws) = self.join_weights(new, joined_time, segments_time, parallel);
+        let (apart, apart_time) = if separate.joined.0.len() as u128 * wj <= segmented as u128 * ws {
+            (separate.joined.0.len(), joined_time)
+        } else {
+            (segmented, segments_time)
+        };
         // Small edits gain nothing from it: only where much of the new data is new.
         if !self.text_window_prefix()
             || separate.segments.is_empty()
@@ -4131,10 +4160,11 @@ impl<'a> Shared<'a> {
         {
             return separate;
         }
-        let Some(joined) = self.prefixed_windows(new, starts, cursors, threads) else {
+        let Some((joined, time)) = self.prefixed_windows(new, starts, cursors, threads) else {
             return Windows {
                 joined: (Vec::new(), Layout::Fast),
                 segments: Vec::new(),
+                times: (None, None),
             };
         };
         #[cfg(feature = "research")]
@@ -4144,24 +4174,59 @@ impl<'a> Shared<'a> {
         // It decodes on one thread: kept only where much smaller, unless the windows
         // apart would decode on one thread too.
         let gain = if starts.len() <= crate::SEGMENTS_PER_THREAD { 100 } else { PREFIX_GAIN };
-        if joined.0.len() * 100 <= apart * gain {
+        let (wp, wa) = self.join_weights(new, time, apart_time, parallel);
+        if (joined.0.len() * 100) as u128 * wp <= (apart * gain) as u128 * wa {
             return Windows {
                 joined,
                 segments: Vec::new(),
+                times: (time, None),
             };
         }
         separate
     }
 
+    /// Weights for a joined stream's size (decoding in `joined` modelled cycles beyond the
+    /// delta's start) and that of the segments it replaces (in `segments`) where the level
+    /// prices joining (`Config::price_joins`): as every other level 3 choice, each size times
+    /// `1 + (s - 1) / slowdown_price`, `s` its slowdown over the faster one; else (or without
+    /// both times) the sizes alone. Segments that decode on several threads (`parallel`) are
+    /// not charged for their time: only a joined stream decoding more slowly pays.
+    #[cfg_attr(feature = "knobs", track_caller)]
+    pub(crate) fn join_weights(&self, new: &[u8], joined: Option<u64>, segments: Option<u64>, parallel: bool) -> (u128, u128) {
+        // Research (`NDT_NOJOIN=1`): the segments wherever a joined stream is weighed.
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("NOJOIN", 0) == 1 {
+            return (1, 0);
+        }
+        let cfg = self.config_for(new);
+        let (Some(joined), Some(segments)) = (joined, segments) else {
+            return (1, 1);
+        };
+        if !cfg.price_joins || cfg.slowdown_price == 0 {
+            return (1, 1);
+        }
+        let start = (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE;
+        let segments = if parallel { segments.min(joined) } else { segments };
+        let (joined, segments) = (joined + start, segments + start);
+        let price = cfg.slowdown_price as u64;
+        let fastest = joined.min(segments);
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("JOINPRINT", 0) == 1 {
+            std::eprintln!("NDTJOIN {} {} joined {joined} segments {segments}", core::panic::Location::caller().line(), new.len());
+        }
+        (u128::from((price - 1) * fastest + joined), u128::from((price - 1) * fastest + segments))
+    }
+
     /// The windows of `new` starting at `starts`, parsed in parallel, each also copying from
-    /// the new data before it, coded as one stream (None if the encode was abandoned).
+    /// the new data before it, coded as one stream (None if the encode was abandoned), and its
+    /// modelled decoding time where the level prices joining.
     pub(crate) fn prefixed_windows(
         &self,
         new: &[u8],
         starts: &[usize],
         cursors: &[usize],
         threads: usize,
-    ) -> Option<(Vec<u8>, Layout)> {
+    ) -> Option<Coding> {
         let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
         let parsed = crate::parallel(starts.len(), threads, |k| {
             self.parse_after(&new[..end(k)], starts[k], cursors[k])
@@ -4178,7 +4243,8 @@ impl<'a> Shared<'a> {
         cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
         cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
         let ops = canonical_ops(&absolute, 0);
-        Some(self.code_ops(new, &ops, 0, cfg, None, false))
+        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, false, cfg.price_joins);
+        Some((coding, timed.map(|t| t.time)))
     }
 
     /// [`Shared::encode_windows`] with each window parsed on its own.
@@ -4197,6 +4263,7 @@ impl<'a> Shared<'a> {
             return Windows {
                 joined: (Vec::new(), Layout::Fast),
                 segments: Vec::new(),
+                times: (None, None),
             };
         }
         let absolute: Ops = parsed
@@ -4216,7 +4283,7 @@ impl<'a> Shared<'a> {
         let codings = crate::parallel(starts.len() + 1, threads, |k| {
             if k == 0 {
                 let ops = canonical_ops(&absolute, 0);
-                return (self.code_ops(new, &ops, 0, joined_cfg, None, false), None);
+                return self.code_ops_priced(new, &ops, 0, joined_cfg, None, false, joined_cfg.price_joins);
             }
             let taken = parsed[k - 1]
                 .lock()
@@ -4225,13 +4292,19 @@ impl<'a> Shared<'a> {
                 taken.unwrap_or_else(|| self.parse(window(k - 1), starts[k - 1], cursors[k - 1]));
             self.code_ops_timed(window(k - 1), &ops, cursors[k - 1], cfg, inline, true)
         });
-        let (mut codings, timed): (Vec<_>, Vec<_>) = codings.into_iter().unzip();
+        let (mut codings, mut timed): (Vec<_>, Vec<_>) = codings.into_iter().unzip();
         let mut segments = codings.split_off(1);
         let joined = codings.remove(0);
+        let joined_time = timed.remove(0).map(|t| t.time);
+        let mut segments_time = None;
         if joined_cfg.slowdown_price > 0 {
-            price_segments(&mut segments, timed.into_iter().skip(1).collect(), joined_cfg.slowdown_price, self.base.len());
+            segments_time = price_segments(&mut segments, timed, joined_cfg.slowdown_price, self.base.len());
         }
-        Windows { joined, segments }
+        Windows {
+            joined,
+            segments,
+            times: (joined_time, segments_time),
+        }
     }
 
     /// Codes the segments of `new` that start at `starts` (every `segment` bytes) in
@@ -4254,7 +4327,7 @@ impl<'a> Shared<'a> {
         });
         if self.abandoned() {
             let empty = cursors.iter().map(|&c| (Vec::new(), Layout::Fast, c, 1)).collect();
-            return (empty, 0);
+            return (empty, 0, None);
         }
         let (segments, timed): (Vec<_>, Vec<_>) = crate::parallel(count, threads, |k| {
             let (ops, cfg, inline) = &parsed[k];
@@ -4266,15 +4339,16 @@ impl<'a> Shared<'a> {
         .into_iter()
         .unzip();
         let price = self.config_for(new).slowdown_price;
-        let priced = |mut parts: Vec<Part>, timed: Vec<Option<Timed>>| -> Vec<Part> {
-            if price > 0 {
-                let mut codings: Vec<_> = parts.iter_mut().map(|p| (core::mem::take(&mut p.0), p.1)).collect();
-                price_segments(&mut codings, timed, price, self.base.len());
-                for (part, (body, layout)) in parts.iter_mut().zip(codings) {
-                    (part.0, part.1) = (body, layout);
-                }
+        let priced = |mut parts: Vec<Part>, timed: Vec<Option<Timed>>, shift: u32| -> Segments {
+            if price == 0 {
+                return (parts, shift, None);
             }
-            parts
+            let mut codings: Vec<_> = parts.iter_mut().map(|p| (core::mem::take(&mut p.0), p.1)).collect();
+            let time = price_segments(&mut codings, timed, price, self.base.len());
+            for (part, (body, layout)) in parts.iter_mut().zip(codings) {
+                (part.0, part.1) = (body, layout);
+            }
+            (parts, shift, time)
         };
         let total: usize = segments.iter().map(|s| s.0.len()).sum();
         let small = total < JOIN_SEGMENTS_BELOW * count;
@@ -4287,7 +4361,7 @@ impl<'a> Shared<'a> {
                 .collect()
         };
         if count < 2 || (!small && big == 0) {
-            return (priced(alone(segments), timed), 0);
+            return priced(alone(segments), timed, 0);
         }
         let shift = if small {
             let per = (total / count).max(1);
@@ -4322,9 +4396,9 @@ impl<'a> Shared<'a> {
                     .enumerate()
                     .map(|(k, (body, layout))| (body, layout, cursors[k * g], 1))
                     .collect();
-                (priced(parts, joined_timed), shift)
+                priced(parts, joined_timed, shift)
             } else {
-                (priced(alone(segments), timed), 0)
+                priced(alone(segments), timed, 0)
             };
         }
         // Large deltas: each group of segments coded as one stream where that is smaller.
@@ -4344,7 +4418,7 @@ impl<'a> Shared<'a> {
                 }
             }
         }
-        (priced(parts, parts_timed), 0)
+        priced(parts, parts_timed, 0)
     }
 
     /// The smallest coding of `ops` for `new`; `inline` is their inline coding if already made
@@ -4373,13 +4447,29 @@ impl<'a> Shared<'a> {
         inline: Option<Vec<u8>>,
         try_approximate: bool,
     ) -> Coded {
+        let priced = try_approximate && cfg.slowdown_price > 0 && new.len() != self.new_len;
+        self.code_ops_priced(new, ops, cursor, cfg, inline, try_approximate, priced)
+    }
+
+    /// [`Shared::code_ops`] and, if `priced`, the coding's [`Timed`].
+    #[allow(clippy::too_many_arguments)]
+    fn code_ops_priced(
+        &self,
+        new: &[u8],
+        ops: &[(Option<Src>, usize)],
+        cursor: usize,
+        cfg: Config,
+        inline: Option<Vec<u8>>,
+        try_approximate: bool,
+        priced: bool,
+    ) -> Coded {
         let models = self.inline_models(cfg, new);
         let (coding, timed) = if models.mixed {
             self.code_ops_mixed(new, ops, cursor, cfg, inline, try_approximate, models)
         } else {
             self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models)
         };
-        if !try_approximate || cfg.slowdown_price == 0 || new.len() == self.new_len {
+        if !priced {
             return (coding, None);
         }
         let timed = timed.unwrap_or_else(|| Timed {
@@ -4611,14 +4701,17 @@ pub(crate) struct Windows {
     pub(crate) joined: (Vec<u8>, Layout),
     /// Each window's operations as an independent segment.
     pub(crate) segments: Vec<(Vec<u8>, Layout)>,
+    /// Their modelled decoding times where the level prices joining ([`Shared::join_weights`]).
+    pub(crate) times: (Option<u64>, Option<u64>),
 }
 
 /// The coding of one or more consecutive segments: body, layout, the cursor it starts from
 /// and how many segments it covers.
 pub(crate) type Part = (Vec<u8>, Layout, usize, usize);
 
-/// Codings of segments and the shift by which the segments are larger than asked.
-pub(crate) type Segments = (Vec<Part>, u32);
+/// Codings of segments, the shift by which the segments are larger than asked, and their
+/// modelled decoding time where the level prices decoding time.
+pub(crate) type Segments = (Vec<Part>, u32, Option<u64>);
 
 /// `ops` with every base source as an absolute `Src::Base` offset.
 fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {
@@ -5174,7 +5267,7 @@ fn approximate(
 pub(crate) enum CostLayout {
     /// Adaptive range coding, literals inline (plain models).
     Inline,
-    /// Inline with the binary or mixed literal models.
+    /// Inline with the mixed literal models (text).
     InlineModels,
     /// Operations range coded, literals in rANS blocks.
     Separated,
@@ -5183,6 +5276,9 @@ pub(crate) enum CostLayout {
     /// Approximate copies with inline literals, and with separated ones.
     InlineApprox,
     SeparatedApprox,
+    /// Inline with binary contexts, without and with approximate copies: one decoder loop.
+    InlineBinary,
+    InlineBinaryApprox,
 }
 
 /// What a coding of operations costs to decode, as its encoder counts it.
@@ -5271,14 +5367,21 @@ const START_COST: u64 = 9_591_115;
 const BASE_COST: u64 = 1;
 /// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
-/// (inline layouts with literals). Approximate copies add theirs to their layout's.
-const UNIT_COSTS: [[u64; 6]; 6] = [
+/// (inline layouts with literals). Approximate copies add theirs to their layout's. The rows
+/// of binary contexts: fitted to the decoding time of every segment and stream (`NDT_SEGTIME`,
+/// at 4.5 cycles a nanosecond) of 204 level 3 deltas of executables, fonts, images and
+/// notebooks, joined and segmented codings of the same pairs among them, the other terms as
+/// they are (LOG 2026-11-05 "binary decode row"); before, binary data's approximate copies
+/// took text's row and its joined streams text's with mixed literals (1.2-1.6x as measured).
+const UNIT_COSTS: [[u64; 6]; 8] = [
     [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
     [1_366_701, 3_763, 3_992, 5, 2_611, 5_364_604],
     [2_167_000, 6_697, 185, 0, 290, 0],
     [0, 1_552, 0, 4, 437, 0],
     [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
     [2_167_000, 6_697, 185, 0, 290, 0],
+    [0, 6_072, 1_965, 12, 1_191, 0],
+    [0, 6_072, 1_965, 12, 1_191, 0],
 ];
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
@@ -5331,6 +5434,9 @@ type Chosen = ((Vec<u8>, Layout), Work, Option<((Vec<u8>, Layout), Work)>);
 /// A coding and, for a segment of a delta at a level that prices decoding time, its [`Timed`].
 type Coded = ((Vec<u8>, Layout), Option<Timed>);
 
+/// A coding and its modelled decoding time where the level prices it.
+pub(crate) type Coding = ((Vec<u8>, Layout), Option<u64>);
+
 /// A segment's modelled decoding time (beyond the delta's start) and, where it took
 /// approximate copies, the coding without them and its time.
 pub(crate) struct Timed {
@@ -5354,9 +5460,10 @@ fn timed((coding, work, passed): Chosen) -> Coded {
 /// the delta without them: the segments that save the most per unit of time first. A
 /// segment's own size and time are not the delta's (a segment 1.9% smaller for a 6.5x slowdown
 /// of its own was 1.18x for the delta).
-fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, price: usize, base_len: usize) {
+/// Returns the segments' modelled decoding time (beyond the delta's start), if all have one.
+fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, price: usize, base_len: usize) -> Option<u64> {
     if timed.iter().all(|t| t.as_ref().is_none_or(|t| t.without.is_none())) || crate::tune::get("SEGPRICE", 1) == 0 {
-        return;
+        return timed.iter().map(|t| t.as_ref().map(|t| t.time)).sum();
     }
     let start = BASE_COST * base_len as u64 / COST_SCALE;
     let (mut size, mut time) = (0u64, start);
@@ -5364,9 +5471,7 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
     // coding without them.
     let (mut gains, mut withouts) = (Vec::new(), Vec::new());
     for (k, (coding, t)) in codings.iter().zip(timed).enumerate() {
-        let Some(t) = t else {
-            return;
-        };
+        let t = t?;
         if let Some((without, faster)) = t.without {
             size += without.0.len() as u64;
             time += faster;
@@ -5406,7 +5511,9 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
     }
     for &g in &order[keep..] {
         codings[gains[g].0] = core::mem::replace(&mut withouts[g], (Vec::new(), Layout::Fast));
+        time -= gains[g].2;
     }
+    Some(time - start)
 }
 
 /// How decoding time weighs in [`clearly_smaller`]: the level's [`Config::slowdown_price`]
@@ -5446,8 +5553,11 @@ fn cost_layout(coded: &[u8], layout: Layout, models: InlineModels) -> CostLayout
                 LiteralMode::from_bits(h & ((1 << crate::codec::MODE_BITS) - 1)).ok()
             });
             match inline {
-                Some(mode) if mode.inline() && models.plain() => CostLayout::Inline,
-                Some(mode) if mode.inline() => CostLayout::InlineModels,
+                // The decoder's loop: binary contexts, mixed literals, else the plain one (also
+                // for exact target distances alone).
+                Some(mode) if mode.inline() && models.binary => CostLayout::InlineBinary,
+                Some(mode) if mode.inline() && models.mixed => CostLayout::InlineModels,
+                Some(mode) if mode.inline() => CostLayout::Inline,
                 _ => CostLayout::Separated,
             }
         }
@@ -6025,7 +6135,11 @@ fn encode_approximate(
     }
     let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limit, models)?;
     let work = Work {
-        layout: if mode.inline() { CostLayout::InlineApprox } else { CostLayout::SeparatedApprox },
+        layout: match (mode.inline(), models.binary) {
+            (true, true) => CostLayout::InlineBinaryApprox,
+            (true, false) => CostLayout::InlineApprox,
+            (false, _) => CostLayout::SeparatedApprox,
+        },
         clusters: mode == LiteralMode::ApproximateClusters,
         approx,
         ..Work::of(ops, base.len(), new.len())

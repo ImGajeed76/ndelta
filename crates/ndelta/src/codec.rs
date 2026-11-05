@@ -1916,7 +1916,8 @@ fn decode_inline_with<const BINARY: bool>(
     #[cfg(feature = "knobs")]
     {
         let layout = match (&approx, BINARY, model.lit.mixes()) {
-            (Some(_), ..) => "iapx",
+            (Some(_), true, _) => "iapb",
+            (Some(_), false, _) => "iapx",
             (None, true, _) => "inlb",
             (None, false, true) => "inlm",
             (None, false, false) => "inl",

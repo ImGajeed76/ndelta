@@ -1615,11 +1615,13 @@ fn code(
         }
         let (body, layout) = windows.joined;
         // The segments would decode on one thread per `SEGMENTS_PER_THREAD` of them: below
-        // that, joining gives up no decoding thread and keeps whatever it saves.
+        // that, joining gives up no decoding thread and keeps whatever it saves, less what the
+        // level prices its decoding more slowly (`Shared::join_weights`).
         let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
         let margin = if parallel == 1 { 0 } else { body.len() / JOIN_MARGIN };
+        let (wj, ws) = shared.join_weights(new, windows.times.0, windows.times.1, parallel > 1);
         // Windows that copy from the ones before have only the joined stream.
-        if windows.segments.is_empty() || body.len() + margin < segmented.len() {
+        if windows.segments.is_empty() || (body.len() + margin) as u128 * wj < segmented.len() as u128 * ws {
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
         } else {
@@ -1670,7 +1672,7 @@ fn binary_segments(
     let cursors: Vec<usize> = (0..count)
         .map(|k| shared.cursor_for(window(k), k * segment))
         .collect();
-    let (parts, shift) = shared.encode_segments(new, segment, &cursors, threads);
+    let (parts, shift, segments_time) = shared.encode_segments(new, segment, &cursors, threads);
     if shift > 0 {
         coded.clear();
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
@@ -1690,7 +1692,7 @@ fn binary_segments(
     }
     // Heavily changed data whose segments decode on one thread anyway: the windows parsed in
     // parallel, each copying also from the new data before it, coded as one stream, kept
-    // where smaller. Fonts and images of 2-32 MiB from earlier sets at level 3 (170 pairs):
+    // where smaller (at level 3 priced by its decoding time, `Shared::join_weights`). Fonts and images of 2-32 MiB from earlier sets at level 3 (170 pairs):
     // -1.4%, encode +21%; packages -0.8% (1.9x); executables -0.17% (+31%). A 6 MB CFF font
     // adding 10,000 glyphs: 2,051,823 -> 1,866,108 bytes (LOG 2026-10-30). Level 3 only
     // (`binary_window_prefix`; tuning sets 2026-11-02: packages -0.4% and decoded 9x faster).
@@ -1703,7 +1705,7 @@ fn binary_segments(
         && tune::get("BINWIN", 1) >= 1
     {
         let starts: Vec<usize> = (0..count).map(|k| k * segment).collect();
-        if let Some((body, layout)) = shared.prefixed_windows(new, &starts, &cursors, threads) {
+        if let Some(((body, layout), time)) = shared.prefixed_windows(new, &starts, &cursors, threads) {
             let mut joined = Vec::with_capacity(16 + body.len());
             coded_header(&mut joined, base, new, layout_code(layout));
             joined.extend_from_slice(&body);
@@ -1712,18 +1714,21 @@ fn binary_segments(
                 let (whole, _) = shared.encode_segment(new, 0, 0);
                 eprintln!("binwin: {count} segments {} prefixed windows joined {} one stream {}", coded.len(), joined.len(), whole.len());
             }
-            if joined.len() < coded.len() {
+            let (wj, ws) = shared.join_weights(new, time, segments_time, count > SEGMENTS_PER_THREAD);
+            if joined.len() as u128 * wj < coded.len() as u128 * ws {
                 coded = joined;
             }
         }
     }
     if one_stream {
         // Binary data the level would code as one stream: coded so too, and kept where smaller
-        // by `1/JOIN_MARGIN` when it gives up decoding on several threads.
-        let (body, layout) = shared.encode_segment(new, 0, 0);
+        // by `1/JOIN_MARGIN` when it gives up decoding on several threads (and priced by its
+        // decoding time at level 3).
+        let ((body, layout), time) = shared.encode_segment_timed(new, 0, 0);
         let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
         let margin = if parallel == 1 { 0 } else { body.len() / JOIN_MARGIN };
-        if body.len() + margin < coded.len() {
+        let (wj, ws) = shared.join_weights(new, time, segments_time, parallel > 1);
+        if (body.len() + margin) as u128 * wj < coded.len() as u128 * ws {
             coded.clear();
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
@@ -2013,13 +2018,24 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     if new_len > limit {
         return Err(Error::TooLarge);
     }
-    match layout {
+    #[cfg(feature = "knobs")]
+    let t0 = std::time::Instant::now();
+    let out = match layout {
         LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0, Vec::new()),
         LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0, Vec::new()),
         LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
         LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
         _ => Err(Error::Corrupt),
+    };
+    // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment` prints its
+    // segments (`SEGTIME1`).
+    #[cfg(feature = "knobs")]
+    if tune::get("SEGTIME", 0) == 1 && layout != LAYOUT_SEGMENTED {
+        let body = &delta[used..];
+        let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
+        std::eprintln!("SEGTIME1 {layout} {} {new_len} {} {mode}", body.len(), t0.elapsed().as_nanos());
     }
+    out
 }
 
 /// The data a splice delta (after its version byte) rebuilds.
