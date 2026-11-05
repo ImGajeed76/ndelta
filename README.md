@@ -103,6 +103,29 @@ feature 0.99 MB (measured by `research/tools/sizecheck/check.sh`, 2026-10-29). O
 
 ## Results
 
+**Milestone 15** (2026-11-05, ndelta `74e26aca`; milestone 13's held-out sets, ndelta at every level, the
+other tools' rows from the fair re-run below, same files and machine; c = ndelta's total size ÷ the
+smallest other tool's, s = the fastest other tool's encode or decode time ÷ ndelta's, all cores):
+
+| group (pairs) | level 1: c / s encode / s decode | level 3 | level 5 |
+|---|---|---|---|
+| data (368) | 1.19 / 0.97 / 1.15 | 0.90 / 0.20 / 1.07 | 0.81 / 0.03 / 0.65 |
+| documents (320) | 1.21 / 0.92 / 1.11 | 1.00 / 0.23 / 1.01 | 0.93 / 0.13 / 0.62 |
+| source (1,068) | 1.22 / 1.11 / 1.15 | 0.99 / 0.30 / 1.05 | 0.92 / 0.13 / 0.71 |
+| fonts (148) | 1.33 / 1.16 / 1.13 | 0.82 / 0.12 / 0.41 | 0.77 / 0.02 / 0.35 |
+| images (364) | 1.05 / 0.94 / 1.11 | 0.52 / 0.03 / 0.22 | 0.48 / 0.01 / 0.21 |
+| Linux x64 executables (66) | 1.08 / 0.81 / 1.29 | 0.85 / 0.06 / 0.35 | 0.80 / 0.01 / 0.23 |
+| Windows x64 executables (63) | 1.23 / 0.78 / 0.92 | 0.96 / 0.06 / 0.31 | 0.92 / 0.01 / 0.22 |
+| Arch packages (144) | 1.00 / 0.95 / 1.29 | 1.00 / 0.04 / 1.06 | 1.00 / 0.01 / 1.13 |
+
+94 of the 96 scenario cells are won (the two lost: a full update over 1 Mbit/s of documents, 1.025, and
+of source files, 1.003, both against brotli -q11). Against the fair re-run's ndelta on the same pairs, every
+level encodes and decodes faster (text: encode 0.71-0.88x, decode 0.87-0.93x per pair) with the same median
+size per pair; level 5 and 6 text are 3-4% smaller in total (the word layer). Level 1 now encodes source files
+faster than `zstd -3 --patch-from`, and levels 1-3 decode text faster than every other tool. With a history
+(16 earlier versions), level 5 stores the 120 version chains in 0.64-0.80x and level 3 in 0.74-0.89x the bytes
+of the best other tool given the same versions joined. Every decoded file matched.
+
 **Fair re-run of milestone 13's sets with the fast settings of the other tools** (2026-11-04,
 ndelta `bc0f293c`; zstd `--patch-from` -3 and -9, brotli -D -q5 and -q9 and xdelta3 -1 added to
 the tools below, every ndelta level, and ndelta on one core next to all cores; the other tools'
