@@ -354,6 +354,29 @@ impl<const RAW: bool> Pick<'_, RAW> {
             self.offer(Src::Target(dist), len, 0);
         }
     }
+
+    /// The target index's candidate at `p`, extended back over the literals before (the
+    /// distance stays) as base candidates are, without scoring one that could not beat the
+    /// best so far even with every literal before it. The greedy parse finds repeats of new
+    /// text late where a common bucket evicted the start or the search skips positions (levels
+    /// 0 and 1 on fair12-14 tuning text, median per file -0.3% to -1.1% and totals -3.6% to
+    /// -4.4% at level 0, -0.2% to -0.8% and -2.0% to -2.3% at level 1, p90 1.0000; executables
+    /// -0.5% / -0.8%; encode instructions +6.4% / +3.1%, decode -1% / -1.9%).
+    #[inline(always)]
+    fn target_candidate(&mut self, p: usize) {
+        let len = word_match(self.new, p, self.new, self.i, self.here, self.limit);
+        if len < MIN_TARGET_COPY {
+            return;
+        }
+        let k = p.min(self.room);
+        #[allow(clippy::cast_possible_wrap)]
+        let most = (len + k) as i64 * 8 - 2 * i64::from(usize::BITS - len.leading_zeros()) - 3;
+        if most < self.score {
+            return;
+        }
+        let back = common_suffix(&self.new[p - k..p], &self.new[self.i - k..self.i]);
+        self.offer(Src::Target(self.i - p), len + back, back);
+    }
 }
 
 /// How far `src[p..]` matches `new[i..]`, whose first eight bytes are `here`, up to `limit`
@@ -3181,7 +3204,7 @@ impl Parser<'_> {
             if limit > MIN_TARGET_COPY {
                 for p in self.target_index.untagged_bucket_of(pick.here) {
                     if p < i {
-                        pick.target_at(i - p, MIN_TARGET_COPY);
+                        pick.target_candidate(p);
                     }
                 }
             }
