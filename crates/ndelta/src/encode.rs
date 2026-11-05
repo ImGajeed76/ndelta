@@ -610,7 +610,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     /// of `far`, in order, as `insert_block` would, if the table is small enough to stay in
     /// cache and holds every position: one loop with neither prefetches nor a batch. Returns
     /// whether it did.
-    #[inline]
+    #[inline(always)]
     fn insert_direct(&mut self, data: &[u8], range: (usize, usize), dense: usize, far: usize) -> bool {
         if self.shift != 0 || self.slots.len() >= PREFETCH_MIN_SLOTS {
             return false;
@@ -908,6 +908,7 @@ fn fill_buckets<const WAYS: usize>(slots: &mut [u32], hashed: impl Iterator<Item
 }
 
 /// Inserts the positions `start..end` of `data` into `index` in order.
+#[inline(always)]
 fn insert_range<const LEN: usize, const TAG_MIN: usize>(
     index: &mut Index<LEN, TAG_MIN>,
     data: &[u8],
