@@ -487,10 +487,11 @@ impl Approx {
         self.record(p, diff);
     }
 
+    /// The changed flag's context at base position `q` and output position `p`, in clusters
+    /// (which know no code: field class 0).
     #[inline(never)]
     fn context(&self, base: &[u8], q: usize, p: usize) -> usize {
-        let class = self.code.as_deref().map_or(0, |c| class_of(base, c, self.arm, q));
-        self.context_in(base, q, p, class)
+        self.context_in(base, q, p, 0)
     }
 
     /// [`Approx::context`] for a byte of field class `class`.
@@ -573,21 +574,38 @@ impl Approx {
         }
         self.pending = None;
         self.size_maps(base);
+        // The field classes of the copy's bytes, as the decoder works them out.
+        let code = self.code.take();
+        let mut classes = Classes::new(code.as_deref(), self.arm);
+        self.encode_inexact(enc, base, (src, at), new, &mut classes);
+        self.code = code;
+    }
+
+    /// [`Approx::encode`] of a copy that is not exact.
+    fn encode_inexact(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        (src, at): (usize, usize),
+        new: &[u8],
+        classes: &mut Classes<'_>,
+    ) {
+        let source = &base[src..src + new.len()];
         let mut k = 0;
         while k < new.len() {
             self.learn_word(base, src, at, new, k);
             // The decoder finds a change after unchanged bytes before it learns what the
             // field before completed.
             let c = if self.prev_changed {
-                self.context(base, src + k, at + k)
+                self.context_in(base, src + k, at + k, classes.at(base, src + k))
             } else {
                 let change = k + crate::encode::match_len(&new[k..], &source[k..]);
-                self.encode_unchanged(enc, base, (src, at), k, change);
+                self.encode_unchanged(enc, base, (src, at), (k, change), classes);
                 if change == new.len() {
                     break;
                 }
                 k = change;
-                let c = self.context(base, src + k, at + k);
+                let c = self.context_in(base, src + k, at + k, classes.at(base, src + k));
                 self.learn_word(base, src, at, new, k);
                 c
             };
@@ -600,7 +618,7 @@ impl Approx {
             if diff != 0 && !self.prev_changed {
                 let hit = self
                     .find_word(base, src, at, new, k)
-                    .filter(|&hit| self.hit_pays(base, src, at, new, k, hit));
+                    .filter(|&hit| self.hit_pays(base, (src, at), new, k, hit, classes));
                 #[cfg(feature = "research")]
                 stats::add(3, || {
                     f64::from(self.word_price(base, (src, at), k, hit))
@@ -831,11 +849,11 @@ impl Approx {
     fn hit_pays(
         &mut self,
         base: &[u8],
-        src: usize,
-        at: usize,
+        (src, at): (usize, usize),
         new: &[u8],
         k: usize,
         (align, named): (usize, Named),
+        classes: &mut Classes<'_>,
     ) -> bool {
         let hit = self.word_price(base, (src, at), k, Some((align, named)));
         let mut bytes = self.word_price(base, (src, at), k, None);
@@ -849,7 +867,7 @@ impl Approx {
         for j in k..k - align + WORD {
             let diff = new[j].wrapping_sub(base[src + j]);
             if j > k {
-                let c = self.context(base, src + j, at + j);
+                let c = self.context_in(base, src + j, at + j, classes.at(base, src + j));
                 bytes += fine_price(self.changed[c], diff != 0);
             }
             if diff != 0 {
@@ -1063,7 +1081,8 @@ impl Approx {
     }
 
     /// [`Approx::context`] at copy offset `k` for the stretch of unchanged bytes that
-    /// follows an unchanged byte, with what stays fixed over the stretch worked out once.
+    /// follows an unchanged byte, with what stays fixed over the stretch worked out once,
+    /// outside code (field class 0).
     fn run_context<'b>(
         &self,
         maps: &'b (Vec<u64>, Vec<(u32, u32)>),
@@ -1077,7 +1096,6 @@ impl Approx {
         // Output positions where the gap since the last change repeats one of the last two.
         let (repeat1, repeat2) = (2 * c0 - c1, c0 + c1 - c2);
         let ahead = self.ahead;
-        let code = self.code.clone();
         move |k| {
             let (q, p) = (src + k, at + k);
             let before = if q > 0 { base[q - 1] } else { 0 };
@@ -1092,7 +1110,6 @@ impl Approx {
             usize::from(around) * 2 * PERIODS
                 + period
                 + usize::from(predicted) * PLAIN_CONTEXTS
-                + code.as_deref().map_or(0, |c| class_of(base, c, arm, q)) * FLAG_CONTEXTS
         }
     }
 
@@ -1103,9 +1120,13 @@ impl Approx {
         enc: &mut Encoder,
         base: &[u8],
         (src, at): (usize, usize),
-        k: usize,
-        end: usize,
+        (k, end): (usize, usize),
+        classes: &mut Classes<'_>,
     ) {
+        if classes.code.is_some() {
+            self.encode_code_run(enc, base, (src, at), (k, end), classes);
+            return;
+        }
         let maps = (
             core::mem::take(&mut self.relative_map),
             core::mem::take(&mut self.absolute_map),
@@ -1143,11 +1164,6 @@ impl Approx {
         (k, end): (usize, usize),
         context: impl Fn(usize) -> usize,
     ) {
-        if self.code.is_some() {
-            // The field class varies by byte: the full context everywhere.
-            enc.fine_zeros(&mut self.changed, (k..end).map(context));
-            return;
-        }
         let [c0, c1, c2] = self.changes;
         let repeats = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at));
         let mut k = k;
@@ -1185,6 +1201,56 @@ impl Approx {
         }
     }
 
+    /// [`Approx::encode_unchanged`] in a base with code: block by block with the classes the
+    /// decoder works out ([`Approx::unchanged_run`], [`Approx::run_predicted`]).
+    #[inline(never)]
+    fn encode_code_run(
+        &mut self,
+        enc: &mut Encoder,
+        base: &[u8],
+        (src, at): (usize, usize),
+        (k, end): (usize, usize),
+        classes: &mut Classes<'_>,
+    ) {
+        let [c0, c1, c2] = self.changes;
+        // The base positions where the gap since the last change repeats one of the last two.
+        let marks = [2 * c0 - c1, c0 + c1 - c2].map(|p| p.wrapping_sub(at).wrapping_add(src));
+        let period = |q: usize| usize::from(q == marks[0]) * 2 + usize::from(q == marks[1]);
+        let shift = diagonal_shift(src, at);
+        let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
+        let predicted = |q: usize| usize::from(self.predicting && predicts(maps, base, q, shift)) * PLAIN_CONTEXTS;
+        let (high, low) = if self.ahead { (0xf0, 0x0f) } else { (0xff, 0) };
+        let mut k = k;
+        while k < end {
+            let q = src + k;
+            let (zone, zone_end) = classes.zone(q);
+            if let Some(contexts) = classes.block_contexts(base, q, zone_end, (high, low)) {
+                let from = q / BLOCK * BLOCK;
+                let (lo, hi) = (q - from, (from + BLOCK).min(src + end) - from);
+                let contexts = &*contexts;
+                enc.fine_zeros(
+                    &mut self.changed,
+                    (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j) + predicted(from + j)),
+                );
+                k = from + hi - src;
+            } else if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
+                let stop = (zone_end.min(base.len() - 1) - src).min(end);
+                enc.fine_zeros(
+                    &mut self.changed,
+                    (src + k..src + stop).map(|q| {
+                        let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
+                        usize::from(around) * 2 * PERIODS + period(q) + predicted(q)
+                    }),
+                );
+                k = stop;
+            } else {
+                // Near the base's ends and a code range's edges: byte by byte.
+                let c = self.context_in(base, q, at + k, classes.at(base, q));
+                enc.fine_zeros(&mut self.changed, core::iter::once(c));
+                k += 1;
+            }
+        }
+    }
 
     /// Decodes the flags of copy offsets from `k` on while they say unchanged, after an
     /// unchanged byte; returns the offset of the first changed byte. Unchanged bytes need
@@ -1626,7 +1692,6 @@ pub(crate) fn arm_shift_word(base: &[u8], q: usize, target: u32, shift: u32) -> 
     (moved % 4 == 0).then(|| arm_with(kind, v, i64::from(moved / 4)).wrapping_sub(v))
 }
 
-/// Whether `base` holds ARM64 code: an ELF or Mach-O header for that machine.
 /// Which byte (1–4) of a 32-bit reference field in the x86-64 code ranges `code` of `base`
 /// position `q` is, or 0.
 #[inline]
@@ -1639,7 +1704,7 @@ pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usi
 
 /// The flag class of base position `q` in the code ranges `code`: [`arm_class`] on ARM64
 /// bases, else [`field_class`].
-#[inline]
+#[cfg(test)]
 fn class_of(base: &[u8], code: &[(usize, usize)], arm: bool, q: usize) -> usize {
     if !arm {
         field_class(base, code, q)
