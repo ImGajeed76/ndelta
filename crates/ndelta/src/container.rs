@@ -1470,12 +1470,13 @@ type Place<'a> = ((usize, usize, bool), Option<&'a [u8]>);
 /// The [`Place`]s of the base's streams at `places`, their plain texts at `ranges` of
 /// `base_plain`, the streams `remaps` names remapped.
 fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
-    let remapped: alloc::collections::BTreeSet<usize> = remaps.iter().map(|r| r.0).collect();
+    let mut remapped: Vec<usize> = remaps.iter().map(|r| r.0).collect();
+    remapped.sort_unstable();
     places
         .iter()
         .zip(ranges)
         .enumerate()
-        .map(|(k, (&place, range))| (place, (!remapped.contains(&k)).then(|| &base_plain[range.clone()])))
+        .map(|(k, (&place, range))| (place, remapped.binary_search(&k).is_err().then(|| &base_plain[range.clone()])))
         .collect()
 }
 

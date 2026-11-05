@@ -8,7 +8,7 @@
 
 use crate::prelude::*;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 
 use crate::{Error, read_varint, write_varint};
 
@@ -384,7 +384,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
             out[off..off + 2].copy_from_slice(&new.to_le_bytes());
         }
     };
-    let mut lists = BTreeSet::new();
+    let mut lists = Vec::new();
     for i in 0..t.counts[TYPE] {
         put(STRING, t.entry(TYPE, i), true);
     }
@@ -392,7 +392,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
         let e = t.entry(PROTO, i);
         put(STRING, e, true);
         put(TYPE, e + 4, true);
-        lists.insert(at(base, e + 8).unwrap_or(0));
+        lists.push(at(base, e + 8).unwrap_or(0));
     }
     for i in 0..t.counts[FIELD] {
         let e = t.entry(FIELD, i);
@@ -413,7 +413,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
         if u32_at(base, e + 8) != Some(NO_INDEX) {
             put(TYPE, e + 8, true);
         }
-        lists.insert(at(base, e + 12).unwrap_or(0));
+        lists.push(at(base, e + 12).unwrap_or(0));
         if u32_at(base, e + 16) != Some(NO_INDEX) {
             put(STRING, e + 16, true);
         }
@@ -421,8 +421,9 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
             class_code(base, data, &mut codes);
         }
     }
-    lists.remove(&0);
-    for list in lists {
+    lists.sort_unstable();
+    lists.dedup();
+    for list in lists.into_iter().filter(|&l| l != 0) {
         let n = at(base, list).unwrap_or(0);
         if list.saturating_add(4).saturating_add(n.saturating_mul(2)) <= base.len() {
             for k in 0..n {
