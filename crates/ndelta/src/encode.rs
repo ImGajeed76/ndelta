@@ -1004,6 +1004,18 @@ pub(crate) struct Config {
     /// Oxford covid policy CSV 1->2, rows of commas: 22,433 -> 15,943 bytes), source +0.00%;
     /// bigcorpus binaries -0.45%, fonts -0.23%.
     rep_enough: usize,
+    /// `rep_enough` for text (0: the same): inside a copy that goes on for a few more bytes,
+    /// a new one rarely starts that the parse would rather take (see `TEXT_REP_ENOUGH`).
+    text_rep_enough: usize,
+    /// Whether target candidates the target index finds in text are extended back over the
+    /// bytes before them that match too, as base candidates are: the index holds the starts
+    /// of copied stretches only near their edges, and the parse does not look at every
+    /// position (`rep_enough`), so it often finds a repeat of new text a few bytes in (level 3,
+    /// fair12-14 tuning text: -0.70% in total, 300 of 2,330 pairs 1% smaller and 28 larger,
+    /// for 4% more encode instructions). Not the long index's or the suffix array's candidates:
+    /// with the long index's -0.75% but more pairs larger (p90 +0.16%, not +0.01%), with the
+    /// suffix array's -0.58% (p90 +0.20%).
+    target_back: bool,
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -1261,6 +1273,14 @@ const RANDOM_BITS: f64 = 7.9;
 /// A repeat, diagonal or proportional candidate this long skips the index search.
 const REP_ENOUGH: usize = 16;
 
+/// `rep_enough` for text at levels 2 and 3: a repeat that goes on for as long as the shortest
+/// base copy. Most of the optimal parse's nodes lie inside copies it already holds; searching
+/// the indexes there rarely found a copy it would rather start (fair12-14 tuning text, 2,330
+/// pairs, level 3, one thread, with `target_back`; size total / encode instructions total /
+/// median per pair: 16 -0.70% / 1.04 / 1.03, 8 -0.62% / 0.93 / 0.98, 6 -0.57% / 0.88 / 0.95, 4
+/// -0.47% / 0.83 / 0.93, 3 -0.28% / 0.80 / 0.92). Level 2 had 32: with 4 -0.51%, 0.76 / 0.90.
+const TEXT_REP_ENOUGH: usize = MIN_BASE_COPY;
+
 /// Base copies at least this long anchor the greedy parser: the position aligned with them
 /// stays a candidate after it wanders off to short matches elsewhere.
 const ANCHOR_LEN: usize = 32;
@@ -1397,6 +1417,8 @@ impl Config {
                 good: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
+                text_rep_enough: 0,
+                target_back: false,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
@@ -1426,6 +1448,8 @@ impl Config {
                 binary_window_prefix: true,
                 text_touch: true,
                 good: GOOD,
+                text_rep_enough: TEXT_REP_ENOUGH,
+                target_back: true,
                 text_suffix_array: crate::tune::get("TEXTSA3", 1) == 1,
                 // Searched only where the suffix array is built (text; see `Shared::new`).
                 sa_side: 1,
@@ -1488,6 +1512,8 @@ impl Config {
                 good: 0,
                 copy_price: 0,
                 rep_enough: REP_ENOUGH,
+                text_rep_enough: 0,
+                target_back: false,
             },
             5 => Self {
                 suffix_array: true,
@@ -1555,6 +1581,8 @@ impl Config {
         c.good = t("GOOD", c.good);
         c.copy_price = u32::try_from(t("OPCOST", c.copy_price as usize)).unwrap_or(0);
         c.rep_enough = t("REPENOUGH", c.rep_enough);
+        c.text_rep_enough = t("TREPENOUGH", c.text_rep_enough);
+        c.target_back = t("TBACK", usize::from(c.target_back)) == 1;
         c.older_targets = t("OLDER", usize::from(c.older_targets)) == 1;
         c.text_touch = t("TTOUCH", usize::from(c.text_touch)) == 1;
         c
@@ -1985,6 +2013,19 @@ impl Parser<'_> {
         }
     }
 
+    /// Adds the target copy from `p` of `len` bytes at `i`, extended back (`target_back`)
+    /// within the block that starts at `floor`.
+    #[inline]
+    fn push_target(&self, cands: &mut Vec<Cand>, i: usize, p: usize, floor: usize, len: usize) {
+        let back = if self.cfg.target_back {
+            let k = (i - floor).min(p);
+            common_suffix(&self.new[p - k..p], &self.new[i - k..i])
+        } else {
+            0
+        };
+        Self::push_cand(cands, Src::Target(i - p), len + back, back);
+    }
+
     /// Candidates the state names without a search: the repeats, the diagonal and the last
     /// four target distances.
     fn repeat_candidates(&self, st: &State, i: usize, rest: &[u8], cands: &mut Vec<Cand>) {
@@ -2142,7 +2183,7 @@ impl Parser<'_> {
                 }
                 let len = match_len(&self.new[p..], rest);
                 if len >= MIN_TARGET_COPY {
-                    Self::push_cand(cands, Src::Target(i - p), len, 0);
+                    self.push_target(cands, i, p, floor, len);
                 }
             }
         }
@@ -3936,6 +3977,15 @@ impl<'a> Shared<'a> {
         // binaries +1.15% with it, fonts +0.94%).
         if !self.looks_textual(new) {
             cfg.copy_price = 0;
+        }
+        // Text, not the text-like stretches of binary data (string tables; 11 of 30 executable
+        // pairs at level 3 changed, +0.05% in total).
+        if self.looks_textual(new) && self.textual != Some(false) {
+            if cfg.text_rep_enough > 0 {
+                cfg.rep_enough = cfg.text_rep_enough;
+            }
+        } else {
+            cfg.target_back = false;
         }
         // In binary data, text-like segments (string tables, scripts) are scanned too: the
         // text parse took twice as long, for 1% less.
