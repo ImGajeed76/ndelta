@@ -9,7 +9,7 @@
 use crate::prelude::*;
 
 use crate::Error;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 pub(crate) const LOG: u32 = 10;
 pub(crate) const SIZE: usize = 1 << LOG;
@@ -25,9 +25,11 @@ pub(crate) struct Table {
     /// Encoder state transitions, indexed by `(state >> bits) + delta_state`.
     next: Vec<u16>,
     /// The same, for tables made by [`Table::for_static_encoding`]: each symbol's own
-    /// transitions (`ready`) are filled when it is first coded.
+    /// transitions are filled when it is first coded, with its entry in `coding` (0 until then;
+    /// see [`packed`]), from where its states start in `start`.
     lazy: Vec<AtomicU16>,
-    ready: Vec<AtomicBool>,
+    coding: Vec<AtomicU32>,
+    start: Vec<u16>,
     /// A decoding table's frequencies `(symbol, frequency)`, the last apart (see [`index`]),
     /// and their [`Index`]: its states are built when first asked for, and until then single
     /// entries can be computed without them ([`Table::entry`]).
@@ -54,14 +56,24 @@ impl Table {
     }
 
     /// [`Table::for_encoding`] for a table kept for the whole process, of which a delta codes
-    /// a few symbols: each symbol's transitions are made when it is first coded (light text
-    /// deltas used 19-55 static tables, and building them took a tenth of the encode).
+    /// a few symbols: each symbol's entry and transitions are made when it is first coded
+    /// (light text deltas used 19-55 static tables, and building them took a tenth of the
+    /// encode).
     pub(crate) fn for_static_encoding(freq: &[u16]) -> Self {
+        let mut at = 0u16;
+        let start = freq
+            .iter()
+            .map(|&f| {
+                let s = at;
+                at = at.wrapping_add(f);
+                s
+            })
+            .collect();
         Self {
-            encode: encode_entries(freq),
             freq: freq.to_vec(),
+            start,
             lazy: (0..SIZE).map(|_| AtomicU16::new(0)).collect(),
-            ready: freq.iter().map(|_| AtomicBool::new(false)).collect(),
+            coding: freq.iter().map(|_| AtomicU32::new(0)).collect(),
             ..Self::empty()
         }
     }
@@ -73,7 +85,8 @@ impl Table {
             freq: Vec::new(),
             next: Vec::new(),
             lazy: Vec::new(),
-            ready: Vec::new(),
+            coding: Vec::new(),
+            start: Vec::new(),
             pairs: Vec::new(),
             last: (0, 0),
             index: [(0, 0); BUCKETS],
@@ -81,27 +94,38 @@ impl Table {
         }
     }
 
-    /// The state after coding `symbol` from transition `index`.
+    /// The coding entry of `symbol`, of a lazy table made with its transitions if it is the
+    /// symbol's first.
     #[inline]
-    fn next_state(&self, symbol: u16, index: usize) -> u32 {
+    fn coding_entry(&self, symbol: u16) -> (u32, i32) {
+        let symbol = usize::from(symbol);
+        if self.lazy.is_empty() {
+            return self.encode[symbol];
+        }
+        let mut packed = self.coding[symbol].load(Ordering::Acquire);
+        if packed == 0 {
+            packed = self.make_transitions(symbol);
+        }
+        unpacked(packed)
+    }
+
+    /// The state after transition `index`.
+    #[inline]
+    fn next_state(&self, index: usize) -> u32 {
         if self.lazy.is_empty() {
             return u32::from(self.next[index]);
-        }
-        let symbol = usize::from(symbol);
-        if !self.ready[symbol].load(Ordering::Acquire) {
-            self.make_transitions(symbol);
         }
         u32::from(self.lazy[index].load(Ordering::Relaxed))
     }
 
-    /// Fills the transitions of `symbol` in a lazy table: its states in ascending order, as
-    /// [`Table::encoder`] finds them going through all of them. Threads that race here store
-    /// the same values.
+    /// Fills the transitions of `symbol` in a lazy table, its states in ascending order as
+    /// [`Table::encoder`] finds them going through all of them, and then its entry, which it
+    /// returns [`packed`]. Threads that race here store the same values.
     #[cold]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn make_transitions(&self, symbol: usize) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn make_transitions(&self, symbol: usize) -> u32 {
         let f = usize::from(self.freq[symbol]);
-        let first = (self.encode[symbol].1 + i32::from(self.freq[symbol])) as usize;
+        let first = usize::from(self.start[symbol]);
         // Its states as a set, read out in order.
         let mut set = [0u64; SIZE / 64];
         for c in first..first + f {
@@ -118,7 +142,9 @@ impl Table {
                 bits &= bits - 1;
             }
         }
-        self.ready[symbol].store(true, Ordering::Release);
+        let packed = packed(entry_of(self.freq[symbol], first as i32));
+        self.coding[symbol].store(packed, Ordering::Release);
+        packed
     }
 
     /// A table that can only decode, from its symbols' frequencies `(symbol, frequency)` in
@@ -187,24 +213,41 @@ impl Table {
 }
 
 /// The coding entries `(delta_bits, delta_state)` of each symbol, as in FSE.
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn encode_entries(freq: &[u16]) -> Vec<(u32, i32)> {
     let mut cumul = 0i32;
     freq.iter()
         .map(|&f| {
             let at = cumul;
             cumul += i32::from(f);
-            match f {
-                0 => (0, 0),
-                1 => ((LOG << 16) - SIZE as u32, at - 1),
-                _ => {
-                    let max_bits = LOG - (u32::from(f) - 1).ilog2();
-                    let min_state_plus = u32::from(f) << max_bits;
-                    ((max_bits << 16).wrapping_sub(min_state_plus), at - i32::from(f))
-                }
-            }
+            entry_of(f, at)
         })
         .collect()
+}
+
+/// The coding entry of a symbol of frequency `f` whose states start at `at`.
+#[allow(clippy::cast_possible_truncation)]
+const fn entry_of(f: u16, at: i32) -> (u32, i32) {
+    match f {
+        0 => (0, 0),
+        1 => ((LOG << 16) - SIZE as u32, at - 1),
+        _ => {
+            let max_bits = LOG - (f as u32 - 1).ilog2();
+            let min_state_plus = (f as u32) << max_bits;
+            ((max_bits << 16).wrapping_sub(min_state_plus), at - f as i32)
+        }
+    }
+}
+
+/// A coding entry of a frequency above 0 in one word that is never 0: `delta_bits` (below
+/// `2^20`) in the low 20 bits, `delta_state + SIZE` (below `2 * SIZE`) above.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+const fn packed((delta_bits, delta_state): (u32, i32)) -> u32 {
+    delta_bits | ((delta_state + SIZE as i32) as u32) << 20
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+const fn unpacked(packed: u32) -> (u32, i32) {
+    (packed & 0xf_ffff, (packed >> 20) as i32 - SIZE as i32)
 }
 
 /// The symbol of each state: symbols in order, each spread over its share of the states.
@@ -512,11 +555,11 @@ impl Encoder {
     #[inline]
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     pub(crate) fn symbol(&mut self, table: &Table, symbol: u16) {
-        let (delta_bits, delta_state) = table.encode[usize::from(symbol)];
+        let (delta_bits, delta_state) = table.coding_entry(symbol);
         let bits = self.state.wrapping_add(delta_bits) >> 16;
         self.w.put(u64::from(self.state), bits);
         let index = (i64::from(self.state >> bits) + i64::from(delta_state)) as usize;
-        self.state = table.next_state(symbol, index);
+        self.state = table.next_state(index);
     }
 
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
@@ -749,6 +792,12 @@ mod tests {
             a.finish(&mut x);
             b.finish(&mut y);
             assert_eq!(x, y, "{alphabet}");
+            // Every symbol's entry and transitions, those coded above and the rest.
+            for &s in &used {
+                assert_eq!(lazy.coding_entry(s), whole.encode[usize::from(s)], "{alphabet} {s}");
+            }
+            let lazy: Vec<u16> = lazy.lazy.iter().map(|t| t.load(Ordering::Relaxed)).collect();
+            assert_eq!(lazy, whole.next, "{alphabet}");
         }
     }
 
