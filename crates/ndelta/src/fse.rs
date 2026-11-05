@@ -169,7 +169,7 @@ impl Table {
     /// The decoding entry of `state` of a table made by [`Table::for_decoding_pairs`],
     /// without building its states.
     pub(crate) fn entry(&self, state: usize) -> u32 {
-        entry_without_table(&self.pairs, self.last, &self.index, state)
+        entry_without_table(&self.pairs[..], self.last, &self.index, state)
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -381,15 +381,41 @@ pub(crate) const BUCKETS: usize = 32;
 /// symbol at its first place and that symbol's first place.
 pub(crate) type Index = [(u16, u16); BUCKETS];
 
+/// A table's `(symbol, frequency)` pairs as [`index`] and [`entry_without_table`] read them.
+pub(crate) trait Pairs {
+    fn len(&self) -> usize;
+    /// The symbol of pair `i` (below the length).
+    fn symbol(&self, i: usize) -> u16;
+    /// The frequency of pair `i`, if there is one.
+    fn freq(&self, i: usize) -> Option<u16>;
+}
+
+impl Pairs for [(u16, u16)] {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn symbol(&self, i: usize) -> u16 {
+        self.get(i).map_or(0, |&(s, _)| s)
+    }
+
+    #[inline(always)]
+    fn freq(&self, i: usize) -> Option<u16> {
+        self.get(i).map(|&(_, f)| f)
+    }
+}
+
 /// The [`Index`] of a table's frequencies: `pairs` as for [`decoding_states`],
 /// then `last`.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
+pub(crate) fn index<P: Pairs + ?Sized>(pairs: &P, last: (u16, u16)) -> Index {
     let mut index = [(0u16, 0u16); BUCKETS];
     let (mut i, mut start) = (0, 0usize);
     for (b, slot) in index.iter_mut().enumerate() {
         // The symbol whose places cover the bucket's first place.
-        while let Some(&(_, f)) = pairs.get(i) {
+        while let Some(f) = pairs.freq(i) {
             if start + usize::from(f) > b * BUCKET {
                 break;
             }
@@ -411,8 +437,8 @@ pub(crate) fn index(pairs: &[(u16, u16)], last: (u16, u16)) -> Index {
 /// memory, new to the process, more again). `u` is at place `u * STEP_INVERSE`; its
 /// symbol's counter there is its frequency plus the number of the symbol's states below
 /// `u` (or, for a frequent symbol, `u` less the other symbols' states below it).
-pub(crate) fn entry_without_table(
-    pairs: &[(u16, u16)],
+pub(crate) fn entry_without_table<P: Pairs + ?Sized>(
+    pairs: &P,
     last: (u16, u16),
     index: &Index,
     u: usize,
@@ -424,15 +450,16 @@ pub(crate) fn entry_without_table(
     let (i, start) = index[place / BUCKET];
     let (mut i, mut start) = (usize::from(i), usize::from(start));
     loop {
-        let (s, f) = match pairs.get(i) {
-            Some(&pair) => pair,
-            None if i == pairs.len() => last,
+        let f = match pairs.freq(i) {
+            Some(f) => f,
+            None if i == pairs.len() => last.1,
             // Frequencies that do not cover the place (never for valid tables): what a
             // built table holds there, symbol 0 with counter 0.
             None => return after(0),
         };
         let f = usize::from(f);
         if place < start + f {
+            let s = if i < pairs.len() { pairs.symbol(i) } else { last.0 };
             let below = if 2 * f <= SIZE {
                 states_below(start, start + f, u)
             } else {

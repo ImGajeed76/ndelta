@@ -114,22 +114,18 @@ pub(crate) struct Table {
 
 /// Frequencies of a trained table over `alphabet` symbols plus the escape.
 #[allow(clippy::cast_possible_truncation)]
-fn trained_freq(trained: &[(u16, u16)], alphabet: usize) -> Vec<u16> {
+fn trained_freq(trained: Packed<'_>, alphabet: usize) -> Vec<u16> {
     let mut freq = vec![0u16; alphabet + 1];
-    if trained.is_empty() {
-        freq[alphabet] = SCALE as u16;
-    } else {
-        for &(symbol, f) in trained {
-            freq[usize::from(symbol)] = f;
-        }
-        freq[alphabet] = ESC_FREQ;
+    for (symbol, f) in trained.iter() {
+        freq[usize::from(symbol)] = f;
     }
+    freq[alphabet] = escape_of(trained.freqs.is_empty(), alphabet).1;
     freq
 }
 
 impl Table {
     /// A table for coding only: decoding goes through [`Static::entry`] / [`Static::decoding`].
-    fn for_encoding(trained: &[(u16, u16)], alphabet: usize) -> Self {
+    fn for_encoding(trained: Packed<'_>, alphabet: usize) -> Self {
         Self {
             fse: crate::fse::Table::for_static_encoding(&trained_freq(trained, alphabet)),
             escape: alphabet,
@@ -145,7 +141,7 @@ impl Table {
 /// small delta's decode built all of them both ways, half its time and most of its page
 /// faults).
 struct Static {
-    trained: &'static [(u16, u16)],
+    trained: Packed<'static>,
     alphabet: usize,
     /// Computed on first use, as few tables decode without states (a decode of the set builds
     /// all its `Static`s).
@@ -159,7 +155,7 @@ struct Static {
 }
 
 impl Static {
-    const fn new(trained: &'static [(u16, u16)], alphabet: usize) -> Self {
+    const fn new(trained: Packed<'static>, alphabet: usize) -> Self {
         Self {
             trained,
             alphabet,
@@ -175,7 +171,7 @@ impl Static {
     }
 
     fn escape(&self) -> (u16, u16) {
-        escape_of(self.trained, self.alphabet)
+        escape_of(self.trained.freqs.is_empty(), self.alphabet)
     }
 
     /// Whether the process has decoded [`BUILD_AFTER`] symbols without the decoding states,
@@ -193,9 +189,9 @@ impl Static {
         let index = self.index.get_or_init(|| {
             #[cfg(feature = "knobs")]
             crate::tune::work::add("tables", &[("indexed", 1)]);
-            crate::fse::index(self.trained, escape)
+            crate::fse::index(&self.trained, escape)
         });
-        crate::fse::entry_without_table(self.trained, escape, index, state)
+        crate::fse::entry_without_table(&self.trained, escape, index, state)
     }
 
     /// The decoding states, built when first asked for.
@@ -204,22 +200,161 @@ impl Static {
         self.decoding.get_or_init(|| {
             #[cfg(feature = "knobs")]
             crate::tune::work::add("tables", &[("built", 1)]);
-            crate::fse::decoding_states(self.trained.iter().copied().chain(core::iter::once(escape)))
+            crate::fse::decoding_states(self.trained.iter().chain(core::iter::once(escape)))
         })
     }
 }
 
-/// The escape of a trained table over `alphabet` symbols, with its frequency.
+/// The escape of a trained table over `alphabet` symbols (`empty` if it has no others),
+/// with its frequency.
 #[allow(clippy::cast_possible_truncation)]
-const fn escape_of(trained: &[(u16, u16)], alphabet: usize) -> (u16, u16) {
-    (
-        alphabet as u16,
-        if trained.is_empty() { SCALE as u16 } else { ESC_FREQ },
-    )
+const fn escape_of(empty: bool, alphabet: usize) -> (u16, u16) {
+    (alphabet as u16, if empty { SCALE as u16 } else { ESC_FREQ })
 }
 
 /// A group's trained tables, one per context.
 type Trained = &'static [&'static [(u16, u16)]];
+
+/// A table's pairs as the binary holds them: the frequencies, the symbols' low bytes, and the
+/// first pair whose symbol is 256 or more (alphabets are below 512).
+#[derive(Clone, Copy)]
+struct Packed<'a> {
+    freqs: &'a [u16],
+    symbols: &'a [u8],
+    high: u16,
+}
+
+impl crate::fse::Pairs for Packed<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.freqs.len()
+    }
+
+    #[inline(always)]
+    fn symbol(&self, i: usize) -> u16 {
+        self.symbols.get(i).map_or(0, |&low| u16::from(low) | if i >= usize::from(self.high) { 0x100 } else { 0 })
+    }
+
+    #[inline(always)]
+    fn freq(&self, i: usize) -> Option<u16> {
+        self.freqs.get(i).copied()
+    }
+}
+
+impl Packed<'_> {
+    fn iter(self) -> impl Iterator<Item = (u16, u16)> {
+        let high = usize::from(self.high);
+        self.freqs.iter().zip(self.symbols).enumerate().map(move |(i, (&f, &low))| {
+            (u16::from(low) | if i >= high { 0x100 } else { 0 }, f)
+        })
+    }
+}
+
+/// The trained tables of [`SETS`] as the binary holds them ([`Packed`]; 55 KB instead of
+/// 73 KB, and no pointers to relocate). Table `t` (in set order, groups in order) has pairs
+/// `PACKED_STARTS[t]..PACKED_STARTS[t + 1]`.
+static PACKED_FREQS: [u16; pack(&mut [], &mut [], &mut [], &mut [])] = {
+    let mut freqs = [0; pack(&mut [], &mut [], &mut [], &mut [])];
+    pack(&mut freqs, &mut [], &mut [], &mut []);
+    freqs
+};
+
+static PACKED_SYMBOLS: [u8; pack(&mut [], &mut [], &mut [], &mut [])] = {
+    let mut symbols = [0; pack(&mut [], &mut [], &mut [], &mut [])];
+    pack(&mut [], &mut symbols, &mut [], &mut []);
+    symbols
+};
+
+static PACKED_STARTS: [u16; SETS.len() * SET_CONTEXTS + 1] = {
+    let mut starts = [0; SETS.len() * SET_CONTEXTS + 1];
+    pack(&mut [], &mut [], &mut starts, &mut []);
+    starts
+};
+
+/// Per table, [`Packed::high`].
+static PACKED_HIGH: [u16; SETS.len() * SET_CONTEXTS] = {
+    let mut high = [0; SETS.len() * SET_CONTEXTS];
+    pack(&mut [], &mut [], &mut [], &mut high);
+    high
+};
+
+/// Contexts of a table set.
+const SET_CONTEXTS: usize = CONTEXTS[0] + CONTEXTS[1] + CONTEXTS[2] + CONTEXTS[3];
+
+/// Writes the trained tables' [`PACKED_FREQS`], [`PACKED_SYMBOLS`], [`PACKED_STARTS`] and
+/// [`PACKED_HIGH`] (each if long enough) and returns how many pairs there are.
+#[allow(clippy::cast_possible_truncation)]
+const fn pack(freqs: &mut [u16], symbols: &mut [u8], starts: &mut [u16], high: &mut [u16]) -> usize {
+    let (mut pairs, mut table) = (0, 0);
+    let mut set = 0;
+    while set < SETS.len() {
+        let groups = [SETS[set].runs, SETS[set].sources, SETS[set].lengths, SETS[set].literals];
+        let mut group = 0;
+        while group < GROUPS {
+            assert!(groups[group].len() == CONTEXTS[group]);
+            let mut ctx = 0;
+            while ctx < groups[group].len() {
+                if table < starts.len() {
+                    starts[table] = pairs as u16;
+                }
+                let first_high = pack_table(groups[group][ctx], freqs, symbols, pairs);
+                if table < high.len() {
+                    high[table] = first_high;
+                }
+                pairs += groups[group][ctx].len();
+                table += 1;
+                ctx += 1;
+            }
+            group += 1;
+        }
+        set += 1;
+    }
+    if table < starts.len() {
+        starts[table] = pairs as u16;
+    }
+    assert!(pairs < 1 << 16);
+    pairs
+}
+
+/// Writes `pairs` (in ascending symbol order, below 512) to `freqs` and `symbols` from `n`
+/// (as far as they are long enough); returns the first pair whose symbol is 256 or more.
+#[allow(clippy::cast_possible_truncation)]
+const fn pack_table(pairs: &[(u16, u16)], freqs: &mut [u16], symbols: &mut [u8], n: usize) -> u16 {
+    let mut high = pairs.len();
+    let mut k = 0;
+    while k < pairs.len() {
+        let (symbol, f) = pairs[k];
+        assert!(symbol < 0x200 && (k == 0 || symbol > pairs[k - 1].0));
+        if symbol >= 0x100 && high == pairs.len() {
+            high = k;
+        }
+        if n + k < freqs.len() {
+            freqs[n + k] = f;
+        }
+        if n + k < symbols.len() {
+            symbols[n + k] = symbol as u8;
+        }
+        k += 1;
+    }
+    high as u16
+}
+
+/// Table `t` of the trained tables.
+fn packed(t: usize) -> Packed<'static> {
+    let (from, to) = (usize::from(PACKED_STARTS[t]), usize::from(PACKED_STARTS[t + 1]));
+    Packed { freqs: &PACKED_FREQS[from..to], symbols: &PACKED_SYMBOLS[from..to], high: PACKED_HIGH[t] }
+}
+
+/// Each table set's [`TableSet::literal_context`].
+static LITERAL_CONTEXT: [[u8; LIT_CONTEXT_VALUES]; SETS.len()] = {
+    let mut contexts = [[0; LIT_CONTEXT_VALUES]; SETS.len()];
+    let mut set = 0;
+    while set < SETS.len() {
+        contexts[set] = SETS[set].literal_context;
+        set += 1;
+    }
+    contexts
+};
 
 struct Tables {
     set: usize,
@@ -246,15 +381,21 @@ impl Tables {
 /// needs only one set.
 fn set_tables(set: usize) -> &'static Tables {
     static TABLES: [OnceLock<Tables>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
-    let trained = &SETS[set];
-    let group = |trained: Trained, alphabet| trained.iter().map(|t| Static::new(t, alphabet)).collect();
-    TABLES[set].get_or_init(|| Tables {
-        set,
-        literal_context: &trained.literal_context,
-        runs: group(trained.runs, LEN_CODES),
-        sources: group(trained.sources, SRC_CODES),
-        lengths: group(trained.lengths, COPY_LEN_CODES),
-        literals: group(trained.literals, 256),
+    TABLES[set].get_or_init(|| {
+        let mut first = set * SET_CONTEXTS;
+        let mut group = |g: usize| -> Vec<Static> {
+            let tables: Vec<Static> = (first..first + CONTEXTS[g]).map(|t| Static::new(packed(t), ALPHABETS[g])).collect();
+            first += CONTEXTS[g];
+            tables
+        };
+        Tables {
+            set,
+            literal_context: &LITERAL_CONTEXT[set],
+            runs: group(RUNS_GROUP),
+            sources: group(SOURCES_GROUP),
+            lengths: group(LENGTHS_GROUP),
+            literals: group(LITERALS_GROUP),
+        }
     })
 }
 
@@ -368,17 +509,22 @@ static WORD_TOPS: [[(u16, u16); LITERAL_CONTEXTS]; SETS.len()] = {
 /// each byte: whole tables would be 33-67 KB of the decoder, and finding the sum and the
 /// largest at run time cost more than a small delta decodes with the table.
 #[allow(clippy::cast_possible_truncation)]
-fn word_pairs(set: usize, ctx: usize) -> Vec<(u16, u16)> {
-    let (trained, words) = (SETS[set].literals[ctx], &crate::fast_words::WORDS[set][ctx]);
+fn word_table(set: usize, ctx: usize) -> Packed<'static> {
+    let (trained, words) = (set_tables(set).literals[ctx].trained, &crate::fast_words::WORDS[set][ctx]);
     let (big, top) = WORD_TOPS[set][ctx];
     let factor = word_factor(words);
-    let mut pairs = Vec::with_capacity(trained.len() + words.len());
-    pairs.extend(trained.iter().map(|&(b, f)| (b, scaled(f, factor))));
-    if let Some(pair) = pairs.get_mut(usize::from(big)) {
-        pair.1 = top;
+    let n = trained.freqs.len();
+    let mut freqs = Vec::with_capacity(n + words.len());
+    freqs.extend(trained.freqs.iter().map(|&f| scaled(f, factor)));
+    if let Some(f) = freqs.get_mut(usize::from(big)) {
+        *f = top;
     }
-    pairs.extend(words.iter().enumerate().map(|(form, &f)| ((256 + form) as u16, f)));
-    pairs
+    freqs.extend_from_slice(words);
+    // The bytes' symbols, then the words' from 256.
+    let mut symbols = Vec::with_capacity(n + words.len());
+    symbols.extend_from_slice(trained.symbols);
+    symbols.extend((0..words.len()).map(|form| form as u8));
+    Packed { freqs: Box::leak(freqs.into_boxed_slice()), symbols: Box::leak(symbols.into_boxed_slice()), high: n as u16 }
 }
 
 /// The static literal table of context `ctx` of table set `set` in a delta with dictionary
@@ -389,12 +535,26 @@ fn word_literals(set: usize, ctx: usize) -> &'static Static {
     // tables' do.
     static TABLES: [OnceLock<Box<[OnceLock<Static>]>>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
     TABLES[set].get_or_init(|| (0..LITERAL_CONTEXTS).map(|_| OnceLock::new()).collect())[ctx]
-        .get_or_init(|| Static::new(Box::leak(word_pairs(set, ctx).into_boxed_slice()), WORD_LITERALS))
+        .get_or_init(|| Static::new(word_table(set, ctx), WORD_LITERALS))
 }
 
 /// The static table of the words' rank codes.
 fn rank_table() -> &'static Static {
-    static TABLE: Static = Static::new(&crate::fast_words::RANKS, RANK_CODES);
+    const RANKS: &[(u16, u16)] = &crate::fast_words::RANKS;
+    static FREQS: [u16; RANKS.len()] = {
+        let mut freqs = [0; RANKS.len()];
+        pack_table(RANKS, &mut freqs, &mut [], 0);
+        freqs
+    };
+    static SYMBOLS: [u8; RANKS.len()] = {
+        let mut symbols = [0; RANKS.len()];
+        pack_table(RANKS, &mut [], &mut symbols, 0);
+        symbols
+    };
+    static TABLE: Static = Static::new(
+        Packed { freqs: &FREQS, symbols: &SYMBOLS, high: pack_table(RANKS, &mut [], &mut [], 0) },
+        RANK_CODES,
+    );
     &TABLE
 }
 
@@ -642,7 +802,7 @@ fn choose_set(items: &[Item], words: bool) -> (usize, [u64; GROUPS]) {
             used[g] += 1;
             for (k, (total, p)) in cost.iter_mut().zip(prices).enumerate() {
                 *total += u64::from(if words && g == LITERALS_GROUP && s >= 256 {
-                    word_price(k, usize::from(SETS[k].literal_context[c]), s - 256)
+                    word_price(k, usize::from(LITERAL_CONTEXT[k][c]), s - 256)
                 } else {
                     p.symbol(g, c, s)
                 });
@@ -1356,7 +1516,7 @@ pub(crate) struct Prices {
 /// Price of each symbol of a trained table, escaped ones including their raw bits.
 #[allow(clippy::cast_possible_truncation)]
 const fn symbol_prices<const N: usize>(cost: &[u32], trained: &[(u16, u16)], escape_bits: u32) -> [u16; N] {
-    let (_, escape_freq) = escape_of(trained, N);
+    let (_, escape_freq) = escape_of(trained.is_empty(), N);
     let escape = cost[escape_freq as usize] + (escape_bits << crate::rc::PRICE_FRAC);
     assert!(escape <= u16::MAX as u32);
     let mut prices = [escape as u16; N];
@@ -1526,8 +1686,10 @@ fn word_prices_of(set: usize) -> &'static WordPrices {
     static PRICES: [OnceLock<WordPrices>; SETS.len()] = [const { OnceLock::new() }; SETS.len()];
     PRICES[set].get_or_init(|| {
         WordPrices {
-            literal_context: &SETS[set].literal_context,
-            literals: (0..LITERAL_CONTEXTS).map(|c| symbol_prices(&FREQ_PRICE, word_literals(set, c).trained, LIT_ESC_BITS)).collect(),
+            literal_context: &LITERAL_CONTEXT[set],
+            literals: (0..LITERAL_CONTEXTS)
+                .map(|c| symbol_prices(&FREQ_PRICE, &word_literals(set, c).trained.iter().collect::<Vec<_>>(), LIT_ESC_BITS))
+                .collect(),
         }
     })
 }
@@ -1535,7 +1697,7 @@ fn word_prices_of(set: usize) -> &'static WordPrices {
 /// The prices the parser plans dictionary words with, at a position whose literal context
 /// is `ctx`: the first table set's.
 pub(crate) fn word_prices(ctx: u16) -> WordPrice {
-    WordPrice { ctx: usize::from(SETS[0].literal_context[usize::from(ctx)]) }
+    WordPrice { ctx: usize::from(LITERAL_CONTEXT[0][usize::from(ctx)]) }
 }
 
 #[derive(Clone, Copy)]
@@ -2157,7 +2319,7 @@ struct WordLiterals<'t> {
 
 impl<'t> WordLiterals<'t> {
     fn new(set: usize, fitted: &'t Fitted, left: u32) -> Self {
-        let context = &SETS[set].literal_context;
+        let context = &LITERAL_CONTEXT[set];
         let ranks = Slot::of_static(rank_table(), left);
         Self { context, set, fitted, left, slots: [None; CONTEXTS[LITERALS_GROUP]], ranks }
     }
@@ -2821,6 +2983,19 @@ mod tests {
     }
 
     #[test]
+    fn packed_tables_hold_the_trained_ones() {
+        let mut t = 0;
+        for set in &SETS {
+            for table in set.runs.iter().chain(set.sources).chain(set.lengths).chain(set.literals) {
+                assert_eq!(packed(t).iter().collect::<Vec<_>>(), *table);
+                t += 1;
+            }
+        }
+        assert_eq!(t + 1, PACKED_STARTS.len());
+        assert_eq!(usize::from(PACKED_STARTS[t]), PACKED_FREQS.len());
+    }
+
+    #[test]
     fn static_entries_without_tables() {
         for (k, set) in SETS.iter().enumerate() {
             assert_eq!(set.runs.len(), CONTEXTS[RUNS_GROUP]);
@@ -2852,7 +3027,7 @@ mod tests {
                 let big = (0..made.len()).rev().max_by_key(|&k| made[k].1).unwrap_or(0);
                 made[big].1 = (u32::from(made[big].1) + left - sum) as u16;
                 made.extend(words.iter().enumerate().map(|(form, &w)| ((256 + form) as u16, w)));
-                assert_eq!(word_literals(set, ctx).trained, made);
+                assert_eq!(word_literals(set, ctx).trained.iter().collect::<Vec<_>>(), made);
                 let table = word_literals(set, ctx).full();
                 let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();
                 assert_eq!(total, SCALE);
