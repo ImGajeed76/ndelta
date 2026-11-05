@@ -786,19 +786,26 @@ impl Approx {
 
     /// Once the word of the last missed field is complete (`k` bytes of the copy known),
     /// makes its difference and its target shift the most recent.
+    #[inline]
     fn learn_word(&mut self, base: &[u8], src: usize, at: usize, new: &[u8], k: usize) {
         if let Some(s) = self.pending
             && s + WORD <= k
         {
-            self.pending = None;
-            let d = word_diff(base, src + s, &new[s..s + WORD]);
-            let shift = diagonal_shift(src, at);
-            self.push_word(0, d);
-            if let Some(target) = self.target_shift(base, src + s, d, shift) {
-                self.push_word(1, target);
-            }
-            self.learn_maps(base, src + s, d, shift);
+            self.learn_pending(base, (src, at), &new[s..s + WORD], s);
         }
+    }
+
+    /// [`Approx::learn_word`] for the missed field's complete word `word` at copy offset `s`.
+    #[inline(never)]
+    fn learn_pending(&mut self, base: &[u8], (src, at): (usize, usize), word: &[u8], s: usize) {
+        self.pending = None;
+        let d = word_diff(base, src + s, word);
+        let shift = diagonal_shift(src, at);
+        self.push_word(0, d);
+        if let Some(target) = self.target_shift(base, src + s, d, shift) {
+            self.push_word(1, target);
+        }
+        self.learn_maps(base, src + s, d, shift);
     }
 
     /// The base byte before the word at base position `q` (an opcode, for references in
@@ -1212,18 +1219,33 @@ impl Approx {
                 usize::from(q == repeat1) * 2 + usize::from(q == repeat2)
             };
             let one;
-            if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
+            if let Some(contexts) = classes.block_contexts(base, q, zone_end, (high, low)) {
+                // The block's contexts with the period terms added for the run, then as they were.
+                let from = q / BLOCK * BLOCK;
+                let (lo, hi) = (q - from, (from + BLOCK).min(src + len) - from);
+                let marks = [repeat1, repeat2].map(|r| r.wrapping_sub(from)).map(|r| (lo..hi).contains(&r).then_some(r));
+                for (mark, term) in marks.into_iter().zip([2, 1]) {
+                    if let Some(r) = mark {
+                        contexts[r] += term;
+                    }
+                }
+                let contexts = &*contexts;
+                one = dec
+                    .fine_until_one(&mut self.changed, (lo, hi), |j| usize::from(contexts[j % BLOCK]))
+                    .map(|j| from + j - src);
+                let contexts = classes.contexts_mut();
+                for (mark, term) in marks.into_iter().zip([2, 1]) {
+                    if let Some(r) = mark {
+                        contexts[r] -= term;
+                    }
+                }
+                k = from + hi - src;
+            } else if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
                 let end = (zone_end.min(base.len() - 1) - src).min(len);
                 one = dec.fine_until_one(&mut self.changed, (k, end), |k| {
                     let q = src + k;
                     let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
                     usize::from(around) * 2 * PERIODS + period(q)
-                });
-                k = end;
-            } else if let Some(contexts) = classes.block_contexts(base, q, zone_end, (high, low)) {
-                let end = (q / BLOCK * BLOCK + BLOCK - src).min(len);
-                one = dec.fine_until_one(&mut self.changed, (k, end), |k| {
-                    usize::from(contexts[(src + k) % BLOCK]) + period(src + k)
                 });
                 k = end;
             } else {
@@ -1583,18 +1605,6 @@ enum Zone {
     Code,
 }
 
-/// [`Approx::context`]'s term for the field class, by whether fields start at the four
-/// positions up to a byte (bit 3: the byte itself).
-const WINDOW_CONTEXTS: [usize; 16] = {
-    let mut contexts = [0; 16];
-    let mut window = 1;
-    while window < 16 {
-        contexts[window] = (window.leading_zeros() - (usize::BITS - 4) + 1) as usize * FLAG_CONTEXTS;
-        window += 1;
-    }
-    contexts
-};
-
 /// Base positions whose flag contexts [`Classes::block_contexts`] works out at once.
 const BLOCK: usize = 64;
 
@@ -1648,55 +1658,85 @@ impl<'c> Classes<'c> {
 
     /// [`Approx::context`] after an unchanged byte, less the period term, for the block of
     /// base positions that holds `q`, the base byte(s) around as `high` and `low` select: if
-    /// the block lies in the [`Zone::Code`] at `q` (which ends at `end`) from its fifth byte
-    /// on, with six base bytes before it and three after. Fields are tested only after a byte
-    /// that can lead one.
-    #[allow(clippy::needless_bitwise_bool)]
-    fn block_contexts(&mut self, base: &[u8], q: usize, end: usize, (high, low): (u8, u8)) -> Option<&[u16; BLOCK]> {
+    /// the block lies in the zone at `q` (which ends at `end`) with a base byte before and after
+    /// it, and in a [`Zone::Code`] from its fifth byte on, with six base bytes before it and
+    /// three after. Positions asked for only increase, so a block of the plain zone may start
+    /// in the code before it. Fields are tested only after a byte that can lead one.
+    fn block_contexts(&mut self, base: &[u8], q: usize, end: usize, (high, low): (u8, u8)) -> Option<&mut [u16; BLOCK]> {
         let from = q / BLOCK * BLOCK;
-        if self.zone.0 != Zone::Code
-            || from < (self.zone.1.0 + 4).max(6)
-            || from + BLOCK > end
-            || from + BLOCK + 3 > base.len()
-        {
+        let code = self.zone.0 == Zone::Code && self.code.is_some();
+        let fits = if code {
+            from >= (self.zone.1.0 + 4).max(6) && from + BLOCK + 3 <= base.len()
+        } else {
+            from > 0 && from + BLOCK < base.len()
+        };
+        if !fits || from + BLOCK > end {
             return None;
         }
         if self.block != from + 1 {
             self.block = from + 1;
-            let len = base.len();
-            let field = |f: usize| {
-                let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
-                crate::filter::x86_field_in(&window, f, len)
+            let (Some(before), Some(after)) = (base[from - 1..].first_chunk::<BLOCK>(), base[from + 1..].first_chunk::<BLOCK>()) else {
+                return None;
             };
-            // Bit j: whether a field can, then does, start at position from + j.
-            let mut fields = 0u64;
-            if let Some(leads) = base[from - 1..].first_chunk::<BLOCK>() {
-                for (j, &b) in leads.iter().enumerate() {
-                    let lead = (b & 0xfe == 0xe8) | (b & 0xf0 == 0x80) | (b & 0xc7 == 5);
-                    fields |= u64::from(lead) << j;
-                }
-            }
-            let mut leads = fields;
-            while leads != 0 {
-                let j = leads.trailing_zeros() as usize;
-                leads &= leads - 1;
-                fields &= !(u64::from(!field(from + j)) << j);
-            }
-            // Bit j: whether a field starts at position from - 3 + j.
-            let early = (0..3).fold(0, |bits, j| bits | u64::from(field(from - 3 + j)) << j);
-            let joined = fields << 3 | early;
-            let around = base[from - 1..=from + BLOCK].windows(3);
-            for (j, (c, b)) in self.contexts.iter_mut().zip(around).enumerate() {
-                let around = (b[0] & high) | ((b[2] >> 4) & low);
-                let window = if j + 3 < 64 { joined >> j } else { fields >> (j - 3) } & 0xf;
-                // At most 255 * 8 + 4 * 4096.
+            for ((c, &b), &a) in self.contexts.iter_mut().zip(before).zip(after) {
+                // At most 255 * 8.
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    *c = (usize::from(around) * 2 * PERIODS + WINDOW_CONTEXTS[window as usize]) as u16;
+                    *c = u16::from((b & high) | ((a >> 4) & low)) * (2 * PERIODS) as u16;
+                }
+            }
+            if code {
+                self.add_fields(base, from);
+            }
+        }
+        Some(&mut self.contexts)
+    }
+
+    /// The contexts [`Classes::block_contexts`] worked out last.
+    fn contexts_mut(&mut self) -> &mut [u16; BLOCK] {
+        &mut self.contexts
+    }
+
+    /// Adds the field classes to the contexts of the code block at `from`: on the four bytes
+    /// from a field's start on, one plus the distance to the nearest start before.
+    #[allow(clippy::needless_bitwise_bool)]
+    fn add_fields(&mut self, base: &[u8], from: usize) {
+        let len = base.len();
+        let field = |f: usize| {
+            let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
+            crate::filter::x86_field_in(&window, f, len)
+        };
+        // Bit j: whether a field can, then does, start at position from + j.
+        let mut fields = base[from - 1..].first_chunk::<BLOCK>().map_or(0, lead_mask);
+        let mut leads = fields;
+        while leads != 0 {
+            let j = leads.trailing_zeros() as usize;
+            leads &= leads - 1;
+            fields &= !(u64::from(!field(from + j)) << j);
+        }
+        // Bit j: whether a field starts at position from - 3 + j.
+        let early = (0..3).fold(0, |bits, j| bits | u64::from(field(from - 3 + j)) << j);
+        // The class of position from - 3 + i at i; nearer starts come later and overwrite.
+        let mut class = [0u8; 2 * BLOCK];
+        for (bits, offset) in [(early, 0), (fields, 3)] {
+            let mut bits = bits;
+            while bits != 0 {
+                let start = offset + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                for (d, c) in (1..=4).enumerate() {
+                    class[(start + d) % (2 * BLOCK)] = c;
                 }
             }
         }
-        Some(&self.contexts)
+        if let Some(class) = class[3..].first_chunk::<BLOCK>() {
+            for (c, &k) in self.contexts.iter_mut().zip(class) {
+                // At most 255 * 8 + 4 * 4096.
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *c += u16::from(k) * FLAG_CONTEXTS as u16;
+                }
+            }
+        }
     }
 
     /// Whether a field starts at `f`, inside the code range that starts at `start`.
@@ -1736,6 +1776,23 @@ impl<'c> Classes<'c> {
             self.starts.trailing_zeros() as usize + 1
         }
     }
+}
+
+/// Bit j: whether `bytes[j]` can lead a reference field ([`FIELD_LEAD`]), eight bytes at a time.
+fn lead_mask(bytes: &[u8; BLOCK]) -> u64 {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    // The top bit of each byte of `x` that is zero.
+    let zeros = |x: u64| !((x & (0x7f * ONES)).wrapping_add(0x7f * ONES) | x | (0x7f * ONES));
+    let mut mask = 0;
+    for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let leads = zeros((w & (0xfe * ONES)) ^ (0xe8 * ONES))
+            | zeros((w & (0xf0 * ONES)) ^ (0x80 * ONES))
+            | zeros((w & (0xc7 * ONES)) ^ (0x05 * ONES));
+        // Each byte's top bit gathered into bit 56 + its index.
+        mask |= ((leads >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+    }
+    mask
 }
 
 /// Flag contexts per field class: outside a field, or on its first to fourth byte.
@@ -2192,7 +2249,7 @@ fn decode_tree(dec: &mut Decoder<'_>, tree: &mut [FineProb], bits: u32) -> usize
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use crate::prelude::*;
-    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, field_class};
+    use super::{Approx, BLOCK, Classes, FIELD_LEAD, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, field_class, lead_mask};
     use crate::rc::{Decoder, Encoder};
 
     /// Bytes rich in x86-64 reference leads (E8, E9, 0F 8x, RIP-relative `ModRM` bytes after
@@ -2228,10 +2285,35 @@ mod tests {
     }
 
     #[test]
+    fn lead_mask_is_field_lead() {
+        let mut bytes = [0u8; BLOCK];
+        for round in 0..256 / BLOCK {
+            for (j, b) in bytes.iter_mut().enumerate() {
+                *b = (j + round * BLOCK) as u8;
+            }
+            let want = (0..BLOCK).fold(0u64, |m, j| m | u64::from(FIELD_LEAD[usize::from(bytes[j])]) << j);
+            assert_eq!(lead_mask(&bytes), want, "{round}");
+        }
+    }
+
+    #[test]
     fn block_contexts_match_field_classes() {
         let base = code_like(1 << 14);
         let code = [(1000, 9000), (8990, 12000), (12003, 16000)];
         for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
+            // Without code, every block but the first and last.
+            let mut classes = Classes::new(None);
+            let mut checked = 0;
+            for q in 0..base.len() {
+                let (_, end) = classes.zone(q);
+                let Some(contexts) = classes.block_contexts(base.as_slice(), q, end, (high, low)) else {
+                    continue;
+                };
+                let around = (base[q - 1] & high) | ((base[q + 1] >> 4) & low);
+                assert_eq!(usize::from(contexts[q % BLOCK]), usize::from(around) * 2 * PERIODS, "{q}");
+                checked += 1;
+            }
+            assert_eq!(checked, base.len() - 2 * BLOCK);
             let mut classes = Classes::new(Some(&code));
             let mut checked = 0;
             for q in 0..base.len() {
