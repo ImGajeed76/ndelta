@@ -3371,11 +3371,8 @@ impl Parser<'_> {
             let edge = self.cfg.target_edge;
             let tail = (from + len).saturating_sub(edge).max(from + 1 + edge);
             let head = indexed.max(i + 1);
-            for p in (head..from + len)
-                .take(edge)
-                .chain(tail.max(head)..from + len)
-            {
-                self.target_index.insert(self.new, p);
+            for range in [(head, (from + len).min(head.saturating_add(edge))), (tail.max(head), from + len)] {
+                insert_range(&mut self.target_index, self.new, range);
             }
             i = from + len;
             pending = i;
