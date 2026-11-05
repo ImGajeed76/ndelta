@@ -2335,7 +2335,7 @@ impl Parser<'_> {
 
     /// Finds the cheapest parse from `start` up to a point every path passes through,
     /// then encodes it. Returns the position reached.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     #[inline(never)]
     fn optimal_block(&mut self, start: usize) -> usize {
         let n = self.new.len();
@@ -2427,7 +2427,13 @@ impl Parser<'_> {
                     21,
                     u32::try_from(cands.len()).unwrap_or(0) << crate::rc::PRICE_FRAC,
                 );
-                furthest = furthest.max(self.relax_copies(&cands, j, limit)).max(self.relax_words(j, i, limit));
+                // After a dictionary word the state's run is open, so there is no copy to continue.
+                let reach = if self.cfg.fast_prices() && self.links[j].src.is_some() {
+                    self.relax_after_copy(&mut cands, j, limit)
+                } else {
+                    self.relax_copies(&cands, j, limit)
+                };
+                furthest = furthest.max(reach).max(self.relax_words(j, i, limit));
                 self.note_good(j, &cands, &mut good);
             }
             j += 1;
@@ -2714,6 +2720,45 @@ impl Parser<'_> {
                 src: None,
             };
         }
+    }
+
+    /// Which of the candidates `cands` at node `j` continues the copy that reached it, where
+    /// relaxing it cannot lower any cost: under the static prices that copy's own offer of
+    /// each length up to `all_lengths` costs less than reaching `j` and going on from there
+    /// ([`crate::fast::CONTINUED_MAX`]), and its match ended where the continuation's ends (a
+    /// match cut at `nice` is taken at once). About a fifth of the candidates of statically
+    /// priced text parses (tuning text, light and heavy edits).
+    fn continuation(&self, j: usize, cands: &[Cand], limit: usize) -> Option<usize> {
+        let link = self.links[j];
+        let src = self.states[j].continuation()?;
+        let room = self.cfg.all_lengths.min(crate::fast::CONTINUED_MAX).saturating_sub(link.len as usize);
+        let k = cands
+            .iter()
+            .position(|c| c.back == 0 && c.src == src && c.len.min(limit - j) <= room)?;
+        #[cfg(debug_assertions)]
+        {
+            let p = crate::fast::prices();
+            let head = self.costs[j] + self.op_cost + p.head(&self.states[j], src);
+            for l in 1..=cands[k].len.min(limit - j) {
+                let price = crate::fast::Prices::length_in(p.lengths_for(src), l);
+                debug_assert!(head + price >= self.costs[j + l], "continuation at {j} would pay");
+            }
+        }
+        Some(k)
+    }
+
+    /// [`Parser::relax_copies`] at a node a copy reached, in a parse priced with the static
+    /// tables: without the candidate that continues the copy ([`Parser::continuation`]), which
+    /// stays in place in `cands`.
+    #[inline(never)]
+    fn relax_after_copy(&mut self, cands: &mut Vec<Cand>, j: usize, limit: usize) -> usize {
+        let Some(k) = self.continuation(j, cands, limit) else {
+            return self.relax_copies(cands, j, limit);
+        };
+        let c = cands.remove(k);
+        let reach = self.relax_copies(cands, j, limit);
+        cands.insert(k, c);
+        reach
     }
 
     /// Offers every useful length of the copy candidates `cands`, found at node `j`, to the

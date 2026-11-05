@@ -380,6 +380,17 @@ impl State {
             .filter(|_| self.base_delta != 0)
     }
 
+    /// The copy that goes on from where the last operation, a copy, ended: the repeat its
+    /// end became, or its target distance again (none after literals).
+    pub(crate) fn continuation(&self) -> Option<Src> {
+        match self.kind {
+            _ if self.run > 0 => None,
+            0 => None,
+            5 => Some(Src::Target(self.target_dist)),
+            _ => self.reps.iter().position(|&r| r == self.last_end).map(Src::Rep),
+        }
+    }
+
     /// Literals coded since the last copy.
     pub(crate) const fn run(&self) -> usize {
         self.run

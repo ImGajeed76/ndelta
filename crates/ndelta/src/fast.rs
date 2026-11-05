@@ -65,7 +65,7 @@ const REST_FROM_BITS: u32 = 3;
 /// Code of a length-like value and how many raw bits follow it: exact below 16, then the
 /// power of two and the next `SUB_BITS` bits.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn len_code(v: u64) -> (usize, u32) {
+pub(crate) const fn len_code(v: u64) -> (usize, u32) {
     if v < 16 {
         return (v as usize, 0);
     }
@@ -1382,9 +1382,65 @@ const fn set_prices(cost: &[u32], t: &TableSet) -> Prices {
 fn all_prices() -> &'static [Prices; SETS.len()] {
     static PRICES: [Prices; SETS.len()] = {
         let cost = price_of();
-        [set_prices(&cost, &SETS[0]), set_prices(&cost, &SETS[1]), set_prices(&cost, &SETS[2])]
+        let sets = [set_prices(&cost, &SETS[0]), set_prices(&cost, &SETS[1]), set_prices(&cost, &SETS[2])];
+        assert!(
+            continuations_dominated(&sets[0]),
+            "the parse prices must make a copy's continuation dominated"
+        );
+        sets
     };
     &PRICES
+}
+
+/// Copy lengths up to which [`continuations_dominated`] holds for the parse's prices (the
+/// parser offers each length up to 128 at the levels that price with them).
+pub(crate) const CONTINUED_MAX: usize = 128;
+
+/// Whether in `p` continuing a copy by the copy that goes on from its end (with no literal
+/// between: the repeat its end became, or its target distance again) never pays: for lengths
+/// `k` and `m` with `k + m <= CONTINUED_MAX`, a copy of `k + m` bytes costs less than one of
+/// `k` and the continuation's head and length `m`. The parser then leaves out offering it
+/// ([`State::continuation`]).
+#[allow(clippy::cast_lossless)] // `u32::from` is not `const`
+const fn continuations_dominated(p: &Prices) -> bool {
+    let mut length = [[0u32; CONTINUED_MAX + 1]; 6];
+    let mut kind = 1;
+    while kind <= 5 {
+        let mut l = 1;
+        while l <= CONTINUED_MAX {
+            let (code, extra) = len_code(l as u64 - 1);
+            length[kind][l] = p.lengths[kind][code] as u32 + (extra << crate::rc::PRICE_FRAC);
+            l += 1;
+        }
+        kind += 1;
+    }
+    let mut kind = 1;
+    while kind <= 5 {
+        let mut x = 0;
+        while x < if kind == 5 { 1 } else { REPS } {
+            let (code, next) = if kind == 5 {
+                (SRC_REPEAT_TARGET, kind_of(Src::Target(1)))
+            } else {
+                (x, kind_of(Src::Rep(x)))
+            };
+            let head = p.runs[kind][0] as u32 + p.sources[1 + kind][code] as u32;
+            let (this, next) = (&length[kind], &length[next]);
+            let mut k = 1;
+            while k < CONTINUED_MAX {
+                let mut m = 1;
+                while k + m <= CONTINUED_MAX {
+                    if this[k + m] >= this[k] + head + next[m] {
+                        return false;
+                    }
+                    m += 1;
+                }
+                k += 1;
+            }
+            x += 1;
+        }
+        kind += 1;
+    }
+    true
 }
 
 /// Prices the parser plans with: the first table set's.
