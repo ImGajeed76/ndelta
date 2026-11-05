@@ -1359,11 +1359,15 @@ impl Trees {
 /// as miniz keeps them): its sort by frequency (stable), its minimum-redundancy lengths
 /// (Moffat and Katajainen's in-place method), its limiting of the lengths.
 fn miniz_lengths(freq: &[u32], limit: usize) -> Vec<u8> {
+    // Stable by frequency: the indices (below 2^16, alphabets are) are distinct and ascending,
+    // so frequency then index orders as a stable sort would (an unstable sort of one `usize`
+    // per symbol is less code: the decoder sorts `usize`s elsewhere).
     #[allow(clippy::cast_possible_truncation)]
-    let mut syms: Vec<(u16, usize)> = freq.iter().enumerate().map(|(i, &f)| (f as u16, i)).filter(|s| s.0 != 0).collect();
-    // Stable by frequency: the indices are distinct and ascending, so the whole pair orders as
-    // a stable sort would (an unstable sort is less code).
-    syms.sort_unstable();
+    let mut keys: Vec<usize> =
+        freq.iter().enumerate().map(|(i, &f)| usize::from(f as u16) << 16 | i).filter(|&k| k >> 16 != 0).collect();
+    keys.sort_unstable();
+    #[allow(clippy::cast_possible_truncation)]
+    let mut syms: Vec<(u16, usize)> = keys.into_iter().map(|k| ((k >> 16) as u16, k & 0xffff)).collect();
     let n = syms.len();
     let mut out = vec![0u8; freq.len()];
     if n == 0 {
