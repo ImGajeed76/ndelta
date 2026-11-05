@@ -562,6 +562,18 @@ impl Encoder {
         self.state = table.next_state(index);
     }
 
+    /// [`Encoder::symbol`] for the first symbol coded, the last decoded, where the decoder knows
+    /// it is the last: its bits (zeros, the low bits of the start state) are not written.
+    #[inline]
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn last_symbol(&mut self, table: &Table, symbol: u16) {
+        debug_assert_eq!(self.state, SIZE as u32);
+        let (delta_bits, delta_state) = table.coding_entry(symbol);
+        let bits = self.state.wrapping_add(delta_bits) >> 16;
+        let index = (i64::from(self.state >> bits) + i64::from(delta_state)) as usize;
+        self.state = table.next_state(index);
+    }
+
     pub(crate) fn finish(mut self, out: &mut Vec<u8>) {
         self.w.put(u64::from(self.state) - SIZE as u64, LOG);
         self.w.finish(out);

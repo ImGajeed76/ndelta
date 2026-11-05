@@ -44,10 +44,17 @@ const SUB_BITS: u32 = 1;
 pub(crate) const LEN_CODES: usize = 16 + (64 - 4) * (1 << SUB_BITS);
 /// The copy-length code after the others: the copy runs to the end of the output (its length is
 /// implied). 299 of 300 real small deltas end with such a copy, whose length took a code and
-/// ~13 raw bits; this code costs ~7 (frequency 8 of 1024 in every trained length table).
+/// ~13 raw bits. Outside the approximate layout it is the last symbol decoded and reads no state
+/// bits: it costs nothing (its frequency, 8 of 1024 in every trained length table, costs ~0.01
+/// bit per other length).
 const LEN_REST: usize = LEN_CODES;
 /// Copy lengths' alphabet: the length codes and [`LEN_REST`].
 const COPY_LEN_CODES: usize = LEN_CODES + 1;
+/// A copy to the end takes [`LEN_REST`] where its length code has at least this many raw bits
+/// (shorter ones cost about as much coded), or else outside the approximate layout in a delta
+/// whose length tables are static: there it costs nothing, where in a fitted table it would be
+/// one more symbol to describe.
+const REST_FROM_BITS: u32 = 3;
 /// Source codes: the four repeats, the diagonal, the last base copy's distance from the
 /// cursor again, the last target distance again, then distance codes.
 const SRC_REPEAT_DELTA: usize = 5;
@@ -57,10 +64,6 @@ const SRC_CODES: usize = SRC_DISTANCES + 3 * LEN_CODES;
 const LEN_ESC_BITS: u32 = 8;
 const SRC_ESC_BITS: u32 = 9;
 const LIT_ESC_BITS: u32 = 8;
-
-/// A copy to the end takes [`LEN_REST`] where its length code has at least this many raw bits
-/// (shorter ones cost about as much coded).
-const REST_FROM_BITS: u32 = 3;
 
 /// Code of a length-like value and how many raw bits follow it: exact below 16, then the
 /// power of two and the next `SUB_BITS` bits.
@@ -771,7 +774,8 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>, w
         }
     }
     let mut header = Vec::with_capacity(2 + GROUPS);
-    if approx.is_some() {
+    let approx_layout = approx.is_some();
+    if approx_layout {
         header.push(Item::Bits(APPROX_SET as u64, SET_BITS));
     }
     header.push(Item::Bits(set as u64, SET_BITS));
@@ -783,7 +787,7 @@ fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>, w
         out.extend_from_slice(&parts.front);
     }
     let start = out.len();
-    let (counts, ranks) = write(&header, items, (static_tables, words), &fitted, &field_tables, out);
+    let (counts, ranks) = write(&header, items, (static_tables, words), &fitted, &field_tables, approx_layout, out);
     let mut work = fitted.work(&counts, out.len() - start);
     work.add(ranks, false, out.len() - start);
     work
@@ -846,14 +850,16 @@ struct ApproxParts {
 }
 
 /// Codes `header` and `items` with the static tables `t` (with the word tables, if the
-/// delta has dictionary words) where `fitted` brings none. Returns the symbols per context,
-/// and the ranks.
+/// delta has dictionary words) where `fitted` brings none; `approx` for the approximate layout.
+/// Returns the symbols per context, and the ranks.
+#[allow(clippy::too_many_arguments)]
 fn write(
     header: &[Item],
     items: &[Item],
     (t, words): (&Tables, bool),
     fitted: &Fitted,
     field_tables: &[Vec<Option<Table>>],
+    approx: bool,
     out: &mut Vec<u8>,
 ) -> ([Vec<u64>; GROUPS], u64) {
     let mut counts: [Vec<u64>; GROUPS] = core::array::from_fn(|g| vec![0; CONTEXTS[g]]);
@@ -893,7 +899,7 @@ fn write(
     }
     let mut enc = crate::fse::Encoder::new();
     let mut ranks = 0;
-    for item in items.iter().rev().chain(header.iter().rev()) {
+    for (k, item) in items.iter().rev().chain(header.iter().rev()).enumerate() {
         match *item {
             Item::Bits(value, count) => enc.bits(value, count),
             Item::Symbol { group, ctx, symbol } => {
@@ -924,6 +930,9 @@ fn write(
                     enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
                     #[allow(clippy::cast_possible_truncation)]
                     enc.symbol(&table.fse, table.escape as u16);
+                } else if k == 0 && !approx && g == LENGTHS_GROUP && usize::from(symbol) == LEN_REST {
+                    // A copy to the end, the last symbol decoded (see `LEN_REST`).
+                    enc.last_symbol(&table.fse, symbol);
                 } else {
                     enc.symbol(&table.fse, symbol);
                 }
@@ -1227,6 +1236,7 @@ fn write_ops(
     let mut st = State::at(cursor);
     let mut i = 0;
     let mut k = 0;
+    let mut copies = 0;
     while k < ops.len() || i < new.len() {
         // A literal run holds the dictionary words among its literals.
         let mut run = 0;
@@ -1270,7 +1280,10 @@ fn write_ops(
         if code >= SRC_DISTANCES {
             w.put_bits(value, len_code(value).1);
         }
-        if i + len == new.len() && len_code(len as u64 - 1).1 >= REST_FROM_BITS {
+        copies += 1;
+        if i + len == new.len()
+            && (len_code(len as u64 - 1).1 >= REST_FROM_BITS || (approx.is_none() && copies < FIT_MIN_GROUP))
+        {
             w.symbol(LENGTHS_GROUP, kind_of(src), LEN_REST);
         } else {
             w.length(LENGTHS_GROUP, kind_of(src), len as u64 - 1);
@@ -1285,6 +1298,9 @@ fn write_ops(
         }
         st.apply(src, len);
         i += len;
+        if i == new.len() {
+            break;
+        }
     }
     w
 }
@@ -1740,11 +1756,17 @@ impl<'t> Slot<'t> {
     /// The next symbol.
     #[inline(always)]
     pub(crate) fn symbol(&mut self, r: &mut crate::fse::Reader<'_>) -> usize {
-        let entry = match self.states {
+        let entry = self.entry_at(r);
+        r.take(entry)
+    }
+
+    /// The next symbol's decoding entry, before it is taken.
+    #[inline(always)]
+    fn entry_at(&mut self, r: &crate::fse::Reader<'_>) -> u32 {
+        match self.states {
             Some(states) => states[r.state()],
             None => self.entry(r.state()),
-        };
-        r.take(entry)
+        }
     }
 
     #[inline(never)]
@@ -1794,10 +1816,23 @@ fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>) -> Result<u6
     Ok(len_value(code, r.bits_long(extra_bits(code))))
 }
 
-/// A copy's length: its code and raw bits, or [`LEN_REST`]: `rest`, the output still to come.
+/// A copy's length: its code and raw bits, or [`LEN_REST`]: `rest`, the output still to come
+/// (where `last`, the last symbol: its state bits are not read).
 #[inline(always)]
-fn read_copy_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>, rest: usize) -> Result<usize, Error> {
-    match escaped(r, slot, COPY_LEN_CODES, LEN_ESC_BITS) {
+fn read_copy_length(
+    r: &mut crate::fse::Reader<'_>,
+    slot: &mut Slot<'_>,
+    rest: usize,
+    last: bool,
+) -> Result<usize, Error> {
+    let entry = slot.entry_at(r);
+    if last && (entry & 0xffff) as usize == LEN_REST {
+        return Ok(rest);
+    }
+    let s = r.take(entry);
+    #[allow(clippy::cast_possible_truncation)]
+    let code = if s == COPY_LEN_CODES { r.bits(LEN_ESC_BITS) as usize } else { s };
+    match code {
         LEN_REST => Ok(rest),
         code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
             .ok()
@@ -2246,7 +2281,7 @@ pub(crate) fn decode_into(
         tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let src = read_source(&mut r, &mut sources[ctx], &st)?;
-        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len())?;
+        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len(), !approx_layout)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);
         }

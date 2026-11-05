@@ -416,9 +416,11 @@ Run, length and distance values use zstd-style codes: exact below 16, then two c
 power of two, the remaining low bits raw. A symbol a table cannot code is an escape
 followed by its raw value. Copy lengths (length minus one) have one more code after those,
 136: the copy runs to the end of the output (its length is implied; every trained length table
-gives it frequency 8, taken from its most frequent code; the escape is 137). Encoders use it
-for a copy to the end whose length code has at least 3 raw bits (1,039 real small deltas:
--3.2%; text360 at levels 1 and 3 and exec40 unchanged within 0.02%).
+gives it frequency 8, taken from its most frequent code; the escape is 137). Outside the
+approximate layout (table set 3) it is the last symbol of the delta, and its decoding entry
+reads no state bits: the decoder takes its entry and stops (an escaped 136 reads its raw bits as
+any escape). Encoders use it for every copy to the end there; in the approximate layout, where
+the copy's fields follow it, for a copy to the end whose length code has at least 3 raw bits.
 
 ### Second form (table set 3, twice)
 
