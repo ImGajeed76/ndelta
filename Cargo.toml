@@ -37,6 +37,15 @@ debug = 1
 [profile.bench]
 inherits = "release"
 
+# The test gate's profile: optimized, with overflow checks and debug assertions, so that an
+# overflow fails the tests instead of wrapping silently (release) or reaching a downstream debug
+# build first (a +inf price in round_u64, 2026-11-04, found by fuzzing and by a library user).
+[profile.gate]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+lto = "thin"
+
 # Distributed binaries: no symbols. Linked statically the CLI starts about 0.3 ms sooner, which
 # decides small-file timings; its ~3,800 start-up relocations packed (RELR, binutils 2.38+) make
 # the binary 89 KB smaller and save ~4% of the kernel's work at start (a few page faults):

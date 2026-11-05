@@ -54,9 +54,14 @@ pub(crate) const fn log2(x: f64) -> f64 {
     exponent as f64 + 2.0 * s * sum * core::f64::consts::LOG2_E
 }
 
-/// `x` rounded to the nearest integer, halves away from zero, for `0 <= x < 2^64`.
+/// `x` rounded to the nearest integer, halves away from zero, for `0 <= x < 2^64`; saturating
+/// outside (`u64::MAX` from 2^64 and for +inf, 0 below 0 and for NaN), where adding the half
+/// overflowed (+inf prices of zero frequencies, fixed at the source in 3cf5ca58).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 pub(crate) const fn round_u64(x: f64) -> u64 {
+    if x >= u64::MAX as f64 {
+        return u64::MAX;
+    }
     let whole = x as u64;
     whole + (x - whole as f64 >= 0.5) as u64
 }
@@ -64,6 +69,16 @@ pub(crate) const fn round_u64(x: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_u64_saturates() {
+        assert_eq!(round_u64(f64::INFINITY), u64::MAX);
+        assert_eq!(round_u64(18_446_744_073_709_551_616.0), u64::MAX);
+        assert_eq!(round_u64(1e30), u64::MAX);
+        assert_eq!(round_u64(f64::NAN), 0);
+        assert_eq!(round_u64(-1.0), 0);
+        assert_eq!(round_u64(2.5), 3);
+    }
 
     #[test]
     fn log2_close_to_std() {
