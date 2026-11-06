@@ -1595,12 +1595,15 @@ const UNMATCHED_LEN: usize = 8;
 const SHARE_LOOK: usize = 256;
 const EXTEND_SAMPLES: usize = 64;
 const REPEAT_LEN: usize = 64;
-const REPEAT_STRIDE: usize = 32;
+const REPEAT_STRIDE: usize = 48;
 const REPEAT_MIN: usize = 10;
 /// Bytes a key of [`repeats_before`] hashes, and the table entries it may visit a position
 /// read on average.
-const REPEAT_KEY: usize = 32;
-const REPEAT_VISITS: usize = 8;
+const REPEAT_KEY: usize = 16;
+const REPEAT_VISITS: usize = 4;
+/// Compares of a sample's bytes at one distance that may fail before [`repeats_before`] stops
+/// asking there.
+const REPEAT_TRIES: u8 = 4;
 
 /// Binary segments where at least this percentage of samples is unmatched count as heavily
 /// changed: there the parse prices literals with the mixed model, and copy flags are in the
@@ -1685,7 +1688,8 @@ fn misses_reach(
 /// has one of its first `REPEAT_STRIDE` positions there, holding the key of the sample's at
 /// the same distance. Gives up (the samples not found so far count as not repeated) after
 /// `REPEAT_VISITS` table entries a position read, so that keys many samples share cannot make
-/// it slow. (Slots are below the table size.)
+/// it slow, and asks a sample at one distance no more after `REPEAT_TRIES` failed compares.
+/// (Slots are below the table size.)
 #[allow(clippy::cast_possible_truncation)]
 fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
     let Some(&last) = samples.last() else {
@@ -1697,14 +1701,20 @@ fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
             .iter()
             .fold(0u64, |h, w| (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
     };
-    let bits = (samples.len() * REPEAT_STRIDE * 2).next_power_of_two().ilog2();
+    let bits = (samples.len() * REPEAT_STRIDE * 4).next_power_of_two().ilog2();
     let mask = (1usize << bits) - 1;
     // Per slot: the key's high 32 bits, and the sample number times `REPEAT_STRIDE` plus the
     // distance, plus one (0: empty); linear probing.
     let mut table = vec![(0u32, 0u32); 1 << bits];
     for (n, &i) in samples.iter().enumerate() {
+        // A key once a sample: in a run of one repeated pattern all distances have the same.
+        let mut keys = [0u64; REPEAT_STRIDE];
         for j in 0..REPEAT_STRIDE {
             let k = key(i + j);
+            keys[j] = k;
+            if keys[..j].contains(&k) {
+                continue;
+            }
             let mut at = (k >> (64 - bits)) as usize;
             while table[at].1 != 0 {
                 at = (at + 1) & mask;
@@ -1713,6 +1723,10 @@ fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
         }
     }
     let mut found = vec![false; samples.len()];
+    // Compares that failed per slot: a key common in the data (indentation, a table rule)
+    // would otherwise be compared at each of its occurrences (8 MB of Markdown: 73 M
+    // instructions, the encode's own 65 M).
+    let mut failed = vec![0u8; 1 << bits];
     let mut count = 0;
     let mut budget = (last / REPEAT_STRIDE + 1) * REPEAT_VISITS;
     let mut at_new = 0;
@@ -1726,9 +1740,13 @@ fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
             };
             let (n, j) = ((id as usize - 1) / REPEAT_STRIDE, (id as usize - 1) % REPEAT_STRIDE);
             let i = samples[n];
-            if tag == (k >> 32) as u32 && !found[n] && at_new >= j && at_new - j < i && new[at_new - j..at_new - j + len] == new[i..i + len] {
-                found[n] = true;
-                count += 1;
+            if tag == (k >> 32) as u32 && !found[n] && failed[at] < REPEAT_TRIES && at_new >= j && at_new - j < i {
+                if new[at_new - j..at_new - j + len] == new[i..i + len] {
+                    found[n] = true;
+                    count += 1;
+                } else {
+                    failed[at] += 1;
+                }
             }
             at = (at + 1) & mask;
         }
@@ -4616,7 +4634,7 @@ impl<'a> Shared<'a> {
     /// and where that leaves at least `REPEAT_MIN` per mille, those whose next `REPEAT_LEN`
     /// bytes occur earlier in `new` count as found ([`repeats_before`]); the share found among
     /// them is taken for all.
-    pub(crate) fn missing_share(&self, new: &[u8]) -> usize {
+    pub(crate) fn missing_share(&self, new: &[u8], ask: impl FnOnce(usize) -> bool) -> usize {
         let step = self.index_step;
         let look = crate::tune::get("MISSLOOK", SHARE_LOOK).max(step);
         let repeat = crate::tune::get("MISSREP", REPEAT_LEN);
@@ -4637,10 +4655,15 @@ impl<'a> Shared<'a> {
             .filter(|&i| !found(i, step, look))
             .collect();
         let share = |left: usize| (missed.len() * left * 1000).checked_div(tried * picked).unwrap_or(0);
-        if repeat == 0 || share(still.len()) < REPEAT_MIN {
+        if repeat == 0 || share(still.len()) < REPEAT_MIN || !ask(share(still.len())) {
             return share(still.len());
         }
-        share(still.len() - repeats_before(new, &still, repeat))
+        let repeated = repeats_before(new, &still, repeat);
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("SHAREPRINT", 0) == 3 {
+            std::eprintln!("NDTREPEAT {} {} {}", new.len(), share(still.len()), share(repeated));
+        }
+        share(still.len() - repeated)
     }
 
     /// Threads, at most `threads`, that parsing the text `new` at the level pays for: one per
@@ -4657,7 +4680,7 @@ impl<'a> Shared<'a> {
         }
         #[cfg(feature = "knobs")]
         if crate::tune::get("SHAREPRINT", 0) == 2 {
-            std::eprintln!("NDTSHARE {} {}", new.len(), self.missing_share(new));
+            std::eprintln!("NDTSHARE {} {}", new.len(), self.missing_share(new, |_| true));
             std::process::exit(0);
         }
         // Text below two of the smallest windows or segments is parsed as one stream anyway.
@@ -4668,11 +4691,17 @@ impl<'a> Shared<'a> {
         if new.len() < 2 * least {
             return (threads, 0);
         }
-        let share = self.missing_share(new);
-        let work = new.len() as u64 * (fixed + missing * share as u64) / 1000;
-        let wanted = usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads);
+        let wanted = |share: usize| {
+            let work = new.len() as u64 * (fixed + missing * share as u64) / 1000;
+            usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads)
+        };
+        // Repeats are looked for only where they can matter: where the share as read asks for
+        // more than one thread (fewer unmatched samples cannot ask for more, and one thread
+        // has no prefixed windows).
+        let share = self.missing_share(new, |share| wanted(share) > 1);
+        let wanted = wanted(share);
         #[cfg(feature = "knobs")]
-        if crate::tune::get("SHAREPRINT", 0) == 1 {
+        if matches!(crate::tune::get("SHAREPRINT", 0), 1 | 3) {
             std::eprintln!("NDTSHARE {} {share} {wanted}", new.len());
         }
         (wanted, share)
@@ -4691,7 +4720,16 @@ impl<'a> Shared<'a> {
         } else {
             (len / 2).min(WINDOW_PREFIX)
         };
-        parse >= 2 * PREFILL_WORK * positions as u64
+        let pays = parse >= 2 * PREFILL_WORK * positions as u64;
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("SHAREPRINT", 0) == 3 {
+            std::eprintln!("NDTPREFIX {len} {window} {share} {parse} {positions} {pays}");
+        }
+        match crate::tune::get("PREFIXPAYS", 2) {
+            0 => false,
+            1 => true,
+            _ => pays,
+        }
     }
 
     /// The size of the windows text the level would parse as one stream is parsed in on all
