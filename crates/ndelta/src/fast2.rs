@@ -406,6 +406,7 @@ fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, boo
             && let Some(clustered) = fit_clustered(rows, sums, alphabet(g, words))
         {
             #[cfg(feature = "research")]
+            #[allow(clippy::cast_precision_loss)]
             if crate::tune::get("CLUSTERSTATS", 0) == 1 {
                 let head = |f: &Fit| f.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum::<u64>();
                 eprintln!(
@@ -898,10 +899,10 @@ fn code_into<'i>(
 }
 
 #[cfg(feature = "research")]
-fn stats(items: &[Item], tables: &Tables, header: &[Item]) {
+fn stats(items: &[Vec<Item>], tables: &Tables, header: &[Item]) {
     let log2 = crate::fast::log2_of();
     let (mut bits, mut n, mut raw) = ([0f64; GROUPS], [0u64; GROUPS], 0f64);
-    for item in items {
+    for item in items.iter().flatten() {
         match *item {
             Item::Bits(_, c) => raw += f64::from(c),
             Item::Symbol { group, ctx, symbol } => {

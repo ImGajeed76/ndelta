@@ -1921,6 +1921,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "corrections")]
     fn gzip(plain: &[u8], level: u8) -> Vec<u8> {
         let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
         out.extend_from_slice(&compress_to_vec(plain, level));

@@ -2192,6 +2192,7 @@ impl Output {
     }
 
     /// The output in order: pieces of `buf` and the base bytes of the holes.
+    #[cfg(feature = "std")]
     pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
         let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
         let mut done = 0;
@@ -2580,6 +2581,7 @@ fn decode_copy(
 
 /// Decodes a delta whose literals are coded inline with the operations, into `out` (cleared;
 /// its memory reused).
+#[cfg(feature = "std")]
 pub(crate) fn decode(
     base: &[u8],
     stream: &[u8],
@@ -2892,6 +2894,7 @@ impl LiteralMode {
 
 /// Decodes a delta whose literals are a separate block-coded stream: the operations only
 /// say how many of them come before each copy.
+#[cfg(feature = "std")]
 pub(crate) fn decode_separated(
     base: &[u8],
     data: &[u8],

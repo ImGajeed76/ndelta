@@ -665,11 +665,13 @@ fn step_u32(word: &mut [u8; 4], last: &mut u32, forward: bool) -> u32 {
 
 /// Bytes read through [`Reads`]: the ranges, for checking that nothing undone before they
 /// would be read changes them.
+#[cfg(feature = "std")]
 struct Reads<'a, B: ?Sized> {
     data: &'a B,
     ranges: core::cell::RefCell<Vec<(usize, usize)>>,
 }
 
+#[cfg(feature = "std")]
 impl<B: Bytes + ?Sized> Bytes for Reads<'_, B> {
     fn size(&self) -> usize {
         self.data.size()
@@ -682,6 +684,7 @@ impl<B: Bytes + ?Sized> Bytes for Reads<'_, B> {
 }
 
 /// A table [`Undo`] restores as one pass over its file range.
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug)]
 enum Table {
     Rela,
@@ -694,6 +697,7 @@ enum Table {
 /// them are, and the data before the next one still to restore is final. The result is the
 /// whole data's [`Choice::apply`] undoing: the tables lie apart and apart from the headers that
 /// locate them, and Go's table is restored after every table before it, as there after all.
+#[cfg(feature = "std")]
 #[derive(Debug)]
 pub(crate) struct Undo {
     /// The table filter's tables in file order, and how many are restored.
@@ -710,6 +714,7 @@ pub(crate) struct Undo {
     pub(crate) changed: core::ops::Range<usize>,
 }
 
+#[cfg(feature = "std")]
 impl Undo {
     /// How `choice` is undone on the new data `data` (read from its headers), or `None` if it
     /// is only undone on the whole data: a filter other than the ELF relocation one, the PE

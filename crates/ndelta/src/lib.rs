@@ -2039,6 +2039,7 @@ fn layout_code(layout: encode::Layout) -> u64 {
     }
 }
 
+#[cfg(feature = "std")]
 /// Decodes one segment of `len` bytes coded in `layout`.
 fn decode_segment(
     base: &[u8],
@@ -2097,9 +2098,11 @@ pub(crate) fn group_valid(units: usize, layout: u64) -> bool {
 /// Decoded segments' memory, for the next segments to decode into (see
 /// [`fast::decode_into`]): parallel decoding otherwise touched new memory for every segment
 /// (ELF arm64 caddy, 27 segments: 13,267 page faults against 2,321 on one thread).
+#[cfg(feature = "std")]
 #[derive(Debug, Default)]
 pub(crate) struct Buffers(sync::Lock<Vec<Vec<u8>>>);
 
+#[cfg(feature = "std")]
 impl Buffers {
     pub(crate) fn take(&self) -> Vec<u8> {
         self.0.lock().pop()
@@ -2298,6 +2301,7 @@ impl Decoder {
 }
 
 /// [`decode_one`] changing `base` in place for a filter that can restore it (and restoring it).
+#[cfg(any(feature = "std", feature = "containers"))]
 pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;

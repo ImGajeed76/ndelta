@@ -2587,6 +2587,7 @@ pub(crate) fn decode(
 
 /// [`decode`] into `out`'s memory (its contents are dropped): a buffer the caller reuses is
 /// memory the process has touched already, where a new one takes a page fault every 4 KB.
+#[cfg(feature = "std")]
 pub(crate) fn decode_into(
     base: &[u8],
     data: &[u8],

@@ -487,6 +487,7 @@ fn pe_exception_table_after_an_insertion() {
 
 /// A small DEX file: `strings` sorted names, a type per name, one proto, a field and a
 /// method per type, one class whose methods run code referencing them all.
+#[cfg(feature = "jvm")]
 fn dex(strings: &[String], seed: u64) -> Vec<u8> {
     let n = strings.len();
     let mut rng = Rng(seed);
@@ -629,7 +630,7 @@ fn dex_map_shifts_out_of_range_are_errors() {
 }
 
 /// A deflated zip entry (local header and data).
-#[cfg(feature = "containers")]
+#[cfg(all(feature = "corrections", feature = "jvm"))]
 #[allow(clippy::cast_possible_truncation)]
 fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
     let data = miniz_oxide::deflate::compress_to_vec(plain, 6);

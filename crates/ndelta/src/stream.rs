@@ -1380,7 +1380,6 @@ mod tests {
     }
 
     /// Text of numbered lines of pseudo-random words.
-    #[cfg(feature = "containers")]
     fn text(lines: usize, seed: u64) -> Vec<u8> {
         let words = noise(lines * 8, seed);
         let mut out = Vec::new();
