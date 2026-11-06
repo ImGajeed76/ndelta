@@ -4408,6 +4408,11 @@ impl<'a> Shared<'a> {
         }
         let mut parser = self.parser(upto, 0, cursor, cfg);
         parser.begin = begin;
+        // As the window's own parse: without them the prefixed windows of heavily changed
+        // ARM64 programs came out 9-13% larger than their segments and never won.
+        if self.approximate_runs(&upto[begin..], cfg) {
+            parser.approx_min = cfg.approximate_runs;
+        }
         // The new data before that, sparsely, in the long-string index: repeats further back
         // (a 49 MB JSON from a 3 MB one: −10%).
         let near = begin.saturating_sub(WINDOW_PREFIX);
@@ -4430,18 +4435,22 @@ impl<'a> Shared<'a> {
         (core::mem::take(&mut parser.ops), cfg)
     }
 
-    fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
-        let mut cfg = self.config_for(new);
-        let mut parser = self.parser(new, start, cursor, cfg);
-        // Heavily changed binary data: approximate runs spare the parse most of the work.
-        if cfg.approximate_runs > 0
+    /// Whether the parse of `new` with `cfg` takes approximate runs: heavily changed binary
+    /// data, where they spare the parse most of the work.
+    fn approximate_runs(&self, new: &[u8], cfg: Config) -> bool {
+        cfg.approximate_runs > 0
             && !cfg.fast
             && !cfg.greedy
             && !cfg.scan
             && self.x86.is_empty()
             && !self.looks_textual(new)
             && self.unmatched_reaches(new, HEAVY_CHANGE_UNMATCHED)
-        {
+    }
+
+    fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
+        let mut cfg = self.config_for(new);
+        let mut parser = self.parser(new, start, cursor, cfg);
+        if self.approximate_runs(new, cfg) {
             parser.approx_min = cfg.approximate_runs;
         }
         #[cfg(feature = "research")]
@@ -4513,7 +4522,7 @@ impl<'a> Shared<'a> {
         {
             return separate;
         }
-        let Some((joined, time)) = self.prefixed_windows(new, starts, cursors, threads) else {
+        let Some((joined, time)) = self.prefixed_windows(new, starts, cursors, threads, &[]) else {
             return Windows {
                 joined: (Vec::new(), Layout::Fast),
                 segments: Vec::new(),
@@ -4572,17 +4581,20 @@ impl<'a> Shared<'a> {
 
     /// The windows of `new` starting at `starts`, parsed in parallel, each also copying from
     /// the new data before it, coded as one stream (None if the encode was abandoned), and its
-    /// modelled decoding time where the level prices joining.
+    /// modelled decoding time where the level prices joining. A window with a parse in `kept`
+    /// takes that one (a parse of the first window on its own is the same).
     pub(crate) fn prefixed_windows(
         &self,
         new: &[u8],
         starts: &[usize],
         cursors: &[usize],
         threads: usize,
+        kept: &[Option<(&Ops, Config)>],
     ) -> Option<Coding> {
         let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
-        let parsed = crate::parallel(starts.len(), threads, |k| {
-            self.parse_after(&new[..end(k)], starts[k], cursors[k])
+        let parsed = crate::parallel(starts.len(), threads, |k| match kept.get(k).copied().flatten() {
+            Some((ops, cfg)) => (ops.clone(), cfg),
+            None => self.parse_after(&new[..end(k)], starts[k], cursors[k]),
         });
         if self.abandoned() {
             return None;
@@ -4660,7 +4672,17 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// Codes the segments of `new` that start at `starts` (every `segment` bytes) in
+    /// Parses the segments of `new` (every `segment` bytes, each from its cursor in `cursors`)
+    /// in parallel.
+    pub(crate) fn parse_segments(&self, new: &[u8], segment: usize, cursors: &[usize], threads: usize) -> Vec<Parsed> {
+        crate::parallel(cursors.len(), threads, |k| {
+            let window = &new[k * segment..((k + 1) * segment).min(new.len())];
+            let (ops, cfg, inline) = self.parse(window, k * segment, cursors[k]);
+            (ops, cfg, crate::sync::Lock::new(inline))
+        })
+    }
+
+    /// Codes the segments of `new` (every `segment` bytes) from their parses `parsed` in
     /// parallel. If their codings are small on average, consecutive segments are joined into
     /// groups of `1 << shift` and coded again from the same parse; returns the codings, the
     /// shift and the cursor each coding starts from.
@@ -4670,14 +4692,11 @@ impl<'a> Shared<'a> {
         segment: usize,
         cursors: &[usize],
         threads: usize,
+        parsed: &[Parsed],
     ) -> Segments {
         let count = cursors.len();
         let window =
             |k: usize, g: usize| &new[k * g * segment..((k + 1) * g * segment).min(new.len())];
-        let parsed: Vec<_> = crate::parallel(count, threads, |k| {
-            let (ops, cfg, inline) = self.parse(window(k, 1), k * segment, cursors[k]);
-            (ops, cfg, crate::sync::Lock::new(inline))
-        });
         if self.abandoned() {
             let empty = cursors.iter().map(|&c| (Vec::new(), Layout::Fast, c, 1)).collect();
             return (empty, 0, None);
@@ -5095,6 +5114,10 @@ pub(crate) type Part = (Vec<u8>, Layout, usize, usize);
 /// Codings of segments, the shift by which the segments are larger than asked, and their
 /// modelled decoding time where the level prices decoding time.
 pub(crate) type Segments = (Vec<Part>, u32, Option<u64>);
+
+/// A segment's parse: its operations, the settings used, and their inline coding if the
+/// parser made it (taken by the first coding of them).
+pub(crate) type Parsed = (Ops, Config, crate::sync::Lock<Option<Vec<u8>>>);
 
 /// `ops` with every base source as an absolute `Src::Base` offset.
 fn absolute_ops(ops: &[(Option<Src>, usize)], cursor: usize) -> Ops {

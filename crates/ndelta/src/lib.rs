@@ -1799,7 +1799,8 @@ fn binary_segments(
     let cursors: Vec<usize> = (0..count)
         .map(|k| shared.cursor_for(window(k), k * segment))
         .collect();
-    let (parts, shift, segments_time) = shared.encode_segments(new, segment, &cursors, threads);
+    let parsed = shared.parse_segments(new, segment, &cursors, threads);
+    let (parts, shift, segments_time) = shared.encode_segments(new, segment, &cursors, threads, &parsed);
     if shift > 0 {
         coded.clear();
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
@@ -1832,7 +1833,9 @@ fn binary_segments(
         && tune::get("BINWIN", 1) >= 1
     {
         let starts: Vec<usize> = (0..count).map(|k| k * segment).collect();
-        if let Some(((body, layout), time)) = shared.prefixed_windows(new, &starts, &cursors, threads) {
+        // The first window sees no data before it: its parse as a segment is the same.
+        let kept: Vec<_> = parsed.iter().take(1).map(|(ops, cfg, _)| Some((ops, *cfg))).collect();
+        if let Some(((body, layout), time)) = shared.prefixed_windows(new, &starts, &cursors, threads, &kept) {
             let mut joined = Vec::with_capacity(16 + body.len());
             coded_header(&mut joined, base, new, layout_code(layout));
             joined.extend_from_slice(&body);
