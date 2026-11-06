@@ -486,7 +486,7 @@ const fn scaled(f: u16, factor: u32) -> u16 {
 
 /// The share of a literal table the bytes keep beside the words' trained frequencies `words`,
 /// in units of `2^-16`.
-const fn word_factor(words: &[u16; crate::dict::FORMS]) -> u32 {
+const fn word_factor(words: &[u8; crate::dict::FORMS]) -> u32 {
     let mut taken = 0;
     let mut k = 0;
     while k < words.len() {
@@ -534,7 +534,7 @@ static WORD_TOPS: [[(u16, u16); LITERAL_CONTEXTS]; SETS.len()] = {
                 } else if k < trained.len() {
                     scaled(trained[k].1, factor)
                 } else {
-                    words[k - trained.len()]
+                    words[k - trained.len()] as u16
                 };
                 wides += (f >= WIDE as u16) as usize;
                 k += 1;
@@ -565,7 +565,7 @@ fn word_table(set: usize, ctx: usize) -> Packed<'static> {
             .iter()
             .enumerate()
             .map(|(k, (_, f))| if k == usize::from(big) { top } else { scaled(f, factor) })
-            .chain(words.iter().copied())
+            .chain(words.iter().map(|&w| u16::from(w)))
             .map(|f| narrowed(f, &mut wide, &mut wides)),
     );
     // The bytes' symbols, then the words' from 256.
@@ -3298,7 +3298,7 @@ mod tests {
                 let sum: u32 = made.iter().map(|&(_, f)| u32::from(f)).sum();
                 let big = (0..made.len()).rev().max_by_key(|&k| made[k].1).unwrap_or(0);
                 made[big].1 = (u32::from(made[big].1) + left - sum) as u16;
-                made.extend(words.iter().enumerate().map(|(form, &w)| ((256 + form) as u16, w)));
+                made.extend(words.iter().enumerate().map(|(form, &w)| ((256 + form) as u16, u16::from(w))));
                 assert_eq!(word_literals(set, ctx).trained.iter().collect::<Vec<_>>(), made);
                 let table = word_literals(set, ctx).full();
                 let total: u32 = (0..=table.escape).map(|s| u32::from(table.freq(s))).sum();

@@ -7,7 +7,7 @@ use crate::fast_tables::LITERAL_CONTEXTS;
 
 pub(crate) const RANK_CODES: usize = 32;
 
-pub(crate) static WORDS: [[[u16; FORMS]; LITERAL_CONTEXTS]; 3] = [
+pub(crate) static WORDS: [[[u8; FORMS]; LITERAL_CONTEXTS]; 3] = [
     [
         [69, 6, 20, 1, 3, 1, 49, 41, 3, 1, 1, 1],
         [5, 4, 1, 1, 1, 1, 10, 6, 4, 8, 1, 1],
