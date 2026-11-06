@@ -282,7 +282,7 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
                     v => {
                         let z = v - 1;
                         let shift = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
-                        Some(u32::try_from(i + shift).map_err(|_| Error::Corrupt)?)
+                        Some(i.checked_add(shift).and_then(|j| u32::try_from(j).ok()).ok_or(Error::Corrupt)?)
                     }
                 });
             }

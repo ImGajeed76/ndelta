@@ -610,6 +610,24 @@ fn dex_indices_shift_after_insertions() {
     }
 }
 
+/// Index maps: an entry without a counterpart, then entries whose shift (zigzagged
+/// `u64::MAX - 1`) overflows when added to their index. Decoding must refuse them, not
+/// overflow (decode fuzzer).
+#[cfg(feature = "jvm")]
+const OVERFLOWING_MAPS: [u8; 14] = [2, 1, 0, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1];
+
+/// A DEX filter delta with [`OVERFLOWING_MAPS`] is refused.
+#[cfg(feature = "jvm")]
+#[test]
+fn dex_map_shifts_out_of_range_are_errors() {
+    let names: Vec<String> = (0..40).map(|i| format!("name{i:05}")).collect();
+    let base = dex(&names, 7);
+    let mut delta = vec![0x20, 3, 14];
+    delta.extend_from_slice(&OVERFLOWING_MAPS);
+    delta.extend_from_slice(&ndelta::encode(&base, &base));
+    assert!(ndelta::decode(&base, &delta).is_err());
+}
+
 /// A deflated zip entry (local header and data).
 #[cfg(feature = "containers")]
 #[allow(clippy::cast_possible_truncation)]
@@ -887,6 +905,15 @@ fn java_classes_in_jars_are_remapped() {
             let _ = ndelta::decode(&base, &bad);
         }
     }
+    // The class's maps (after the layer bytes, the count, the stream and the kind) replaced
+    // by maps whose shift overflows.
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
+    assert_eq!(&delta[2..5], &[1, 0, 1], "one stream of class maps");
+    let len_end = 5 + delta[5..].iter().position(|&b| b < 0x80).unwrap() + 1;
+    let len = delta[5..len_end].iter().rev().fold(0, |v, &b| v << 7 | usize::from(b & 0x7f));
+    let mut bad = [&delta[..5], &[14], &OVERFLOWING_MAPS].concat();
+    bad.extend_from_slice(&delta[len_end + len..]);
+    assert!(ndelta::decode(&base, &bad).is_err());
 }
 
 /// Container and filter deltas decode through the streaming decoder too (the command line
