@@ -38,9 +38,109 @@ pub(crate) struct SaIndex {
 /// median, 4,096 159 (+0.44%) for 0.691.
 const EDGE: usize = 2048;
 
-/// Content-defined anchors: positions whose 8 bytes hash below `1 << (64 - ANCHOR_BITS)`, one
-/// in `1 << ANCHOR_BITS`; base and new data agree on them where they agree.
+/// Content-defined anchors: positions whose 8 bytes hash below [`ANCHOR_LIMIT`], one in
+/// `1 << ANCHOR_BITS`; base and new data agree on them where they agree.
 const ANCHOR_BITS: u32 = 6;
+const ANCHOR_LIMIT: u64 = 1 << (64 - ANCHOR_BITS);
+
+fn anchor_hash(word: u64) -> u64 {
+    word.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn word_at(data: &[u8], p: usize) -> u64 {
+    data.get(p..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |w| u64::from_le_bytes(*w))
+}
+
+/// The anchor hashes of the eight positions from `i` on, if their bytes lie in `data[..end]`.
+fn block_hashes(data: &[u8], i: usize, end: usize) -> Option<[u64; 8]> {
+    let w = data.get(i..end)?.first_chunk::<15>()?;
+    Some(core::array::from_fn(|k| anchor_hash(u64::from_le_bytes(w[k..k + 8].try_into().unwrap_or_default()))))
+}
+
+/// Whether one of eight anchor hashes is an anchor's: only their smallest is compared.
+fn any_anchor(h: &[u64; 8]) -> bool {
+    h[0].min(h[1]).min(h[2].min(h[3])).min(h[4].min(h[5]).min(h[6].min(h[7]))) < ANCHOR_LIMIT
+}
+
+/// The first anchor from `i` on whose 8 bytes lie in `data[..end]`.
+fn next_anchor(data: &[u8], i: usize, end: usize) -> Option<usize> {
+    let mut i = i;
+    while let Some(h) = block_hashes(data, i, end) {
+        if any_anchor(&h) {
+            return h.iter().position(|&h| h < ANCHOR_LIMIT).map(|k| i + k);
+        }
+        i += 8;
+    }
+    (i..end.checked_sub(7)?).find(|&p| anchor_hash(word_at(data, p)) < ANCHOR_LIMIT)
+}
+
+/// The first position in the base of each anchor's bytes, in a table open by address.
+struct Anchors {
+    /// Bytes and position; `u32::MAX` marks a free slot.
+    slots: Vec<(u64, u32)>,
+    bits: u32,
+}
+
+impl Anchors {
+    #[allow(clippy::cast_possible_truncation)]
+    fn new(base: &[u8]) -> Self {
+        // In a run of one byte every position is the same anchor: only the first is taken.
+        let mut found = Vec::new();
+        let mut previous = None;
+        let mut take = |a: usize| {
+            let w = word_at(base, a);
+            if previous.replace(w) != Some(w) {
+                found.push(a as u32);
+            }
+        };
+        // Eight positions at a time, each block's anchors from its hashes.
+        let mut p = 0;
+        while let Some(h) = block_hashes(base, p, base.len()) {
+            if any_anchor(&h) {
+                (0..8).filter(|&k| h[k] < ANCHOR_LIMIT).for_each(|k| take(p + k));
+            }
+            p += 8;
+        }
+        while let Some(a) = next_anchor(base, p, base.len()) {
+            take(a);
+            p = a + 1;
+        }
+        let bits = (2 * found.len()).max(2).next_power_of_two().trailing_zeros();
+        let mut anchors = Self { slots: vec![(0, u32::MAX); 1 << bits], bits };
+        for a in found {
+            let w = word_at(base, a as usize);
+            let mut s = anchors.slot(w);
+            while anchors.slots[s].1 != u32::MAX && anchors.slots[s].0 != w {
+                s = (s + 1) & (anchors.slots.len() - 1);
+            }
+            if anchors.slots[s].1 == u32::MAX {
+                anchors.slots[s] = (w, a);
+            }
+        }
+        anchors
+    }
+
+    /// The first slot to look in for the anchor bytes `w` (whose hash's top bits are zero).
+    #[allow(clippy::cast_possible_truncation)]
+    fn slot(&self, w: u64) -> usize {
+        (anchor_hash(w) >> (64 - ANCHOR_BITS - self.bits)) as usize & (self.slots.len() - 1)
+    }
+
+    /// The first base position of the anchor bytes `w`.
+    fn find(&self, w: u64) -> Option<usize> {
+        let mut s = self.slot(w);
+        loop {
+            let (bytes, p) = self.slots[s];
+            if p == u32::MAX {
+                return None;
+            }
+            if bytes == w {
+                return Some(p as usize);
+            }
+            s = (s + 1) & (self.slots.len() - 1);
+        }
+    }
+}
 
 /// The stretches of `new` that equal `base` along one diagonal, found from content-defined
 /// anchors and the common `prefix` and `suffix`, less `EDGE` bytes at each end inside the data
@@ -48,8 +148,6 @@ const ANCHOR_BITS: u32 = 6;
 /// such a stretch holds its base twin holds too. None unless they leave out at least half of
 /// `new`: where much changed, the array holds all of it.
 pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize)) -> Vec<(usize, usize, usize)> {
-    let word = |w: &[u8]| w.first_chunk::<8>().map_or(0, |w| u64::from_le_bytes(*w));
-    let anchor = |w: &[u8]| word(w).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - ANCHOR_BITS) == 0;
     let mut found = Vec::new();
     if prefix > 0 {
         found.push((0, prefix, 0));
@@ -58,27 +156,17 @@ pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize
     let mut left_out = prefix.saturating_sub(EDGE) + suffix.saturating_sub(EDGE);
     let (from, to) = (prefix, new.len() - suffix);
     let enough = |left_out: usize, rest: usize| 2 * (left_out + rest) >= new.len();
-    if to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
-        // The base's anchors by their bytes: (bytes, position), the first of equal ones kept
-        // (in a run of one byte, every position is the same anchor).
-        let mut previous = None;
-        let mut anchors: Vec<(u64, usize)> = base
-            .windows(8)
-            .enumerate()
-            .filter(|(_, w)| anchor(w) && previous.replace(word(w)) != Some(word(w)))
-            .map(|(p, w)| (word(w), p))
-            .collect();
-        anchors.sort_unstable();
-        anchors.dedup_by_key(|a| a.0);
+    // Larger inputs get no array (and base positions fit in 32 bits).
+    if base.len() + new.len() <= MAX_INPUT && to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
+        let anchors = Anchors::new(base);
         let mut i = from;
         let mut last = from;
         while enough(left_out, to - i)
-            && let Some(k) = new[i..to].windows(8).position(anchor)
+            && let Some(k) = next_anchor(new, i, to)
         {
-            i += k;
+            i = k;
             let mut step = 1;
-            if let Ok(a) = anchors.binary_search_by_key(&word(&new[i..]), |a| a.0) {
-                let b = anchors[a].1;
+            if let Some(b) = anchors.find(word_at(new, i)) {
                 let back = crate::encode::common_suffix(&base[..b], &new[last..i]);
                 let ahead = crate::encode::match_len(&base[b..], &new[i..to]);
                 if back + ahead > 2 * EDGE {
@@ -348,6 +436,32 @@ impl SaIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchors_as_scanned_one_by_one() {
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for letters in [2, 4, 256] {
+            let mut data: Vec<u8> = (0..20_000).map(|_| (next() % letters).to_le_bytes()[0]).collect();
+            data[5_000..6_000].fill(0);
+            let one = |p: usize| anchor_hash(word_at(&data, p)) < ANCHOR_LIMIT;
+            for end in [data.len(), 9_999, 7] {
+                for i in 0..end.min(3_000) {
+                    assert_eq!(next_anchor(&data, i, end), (i..end.saturating_sub(7)).find(|&p| one(p)), "{i} {end}");
+                }
+            }
+            let anchors = Anchors::new(&data);
+            for p in (0..data.len() - 7).filter(|&p| one(p)) {
+                let first = data.windows(8).position(|w| w == &data[p..p + 8]);
+                assert_eq!(anchors.find(word_at(&data, p)), first);
+            }
+        }
+    }
 
     #[test]
     fn matches_without_unchanged_stretches_hold() {
