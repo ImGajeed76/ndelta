@@ -1924,14 +1924,19 @@ fn fitted_table(fitted: &Fitted, group: usize, ctx: usize) -> Option<&Table> {
         .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
 }
 
-/// The slots of `group`'s contexts: their fitted tables, else the static ones of `t`.
+/// The slots of `group`'s contexts: the static tables of `t`, then (looked up only in a group
+/// `fitted` brings some for) its fitted ones.
 #[inline(never)]
 fn fill_slots<'t>(slots: &mut [Slot<'t>], fitted: &'t Fitted, t: &'t Tables, group: usize, left: u32) {
     for (ctx, slot) in slots.iter_mut().enumerate() {
-        *slot = match fitted_table(fitted, group, ctx) {
-            Some(table) => Slot::fitted(&table.fse, left),
-            None => Slot::of_static(static_table(t, group, ctx), left),
-        };
+        *slot = Slot::of_static(static_table(t, group, ctx), left);
+    }
+    if fitted.single[group].is_some() || !fitted.per_context[group].is_empty() {
+        for (ctx, slot) in slots.iter_mut().enumerate() {
+            if let Some(table) = fitted_table(fitted, group, ctx) {
+                *slot = Slot::fitted(&table.fse, left);
+            }
+        }
     }
 }
 
