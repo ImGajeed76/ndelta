@@ -1513,8 +1513,8 @@ pub(crate) struct Config {
     /// layout, kept where smaller (level 4: [`FAST_TRIAL_MAX`]).
     fast_trial: bool,
     /// The modelled one-thread work of parsing text (nanoseconds per 1000 bytes of new data):
-    /// at most `MISSING_FLOOR` per mille of samples unmatched, and per mille beyond (see
-    /// [`Shared::work_threads`]); `(0, 0)`: not modelled, as many threads as asked.
+    /// fixed, and per mille of samples unmatched (see [`Shared::work_threads`]); `(0, 0)`: not
+    /// modelled, as many threads as asked.
     parse_work: (u64, u64),
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
@@ -1580,6 +1580,27 @@ const ADAPTIVE_MIN_CHANGED: usize = 64 << 10;
 /// Positions [`Shared::unmatched_reaches`] samples, and the bytes it looks up at each.
 const UNMATCHED_SAMPLES: usize = 1024;
 const UNMATCHED_LEN: usize = 8;
+/// Positions [`Shared::missing_share`] looks a sample up from, and, where at least
+/// `REPEAT_MIN` per mille of samples are unmatched, the bytes after a sample that must occur
+/// earlier in the new data for it to count as found, read at every `REPEAT_STRIDE`th
+/// position ([`repeats_before`]). Fitted with [`Config::parse_work`] (see [`OPTIMAL_WORK`]):
+/// from 16, 32, 64, 128, 256, 512, 1,024 and 2,048 positions and repeats of 0, 16, 32, 64,
+/// 128 and 256 bytes, 256 and 64 were within 0.02 of the best mean |log| error at every
+/// level (levels 0-3, look 256 without repeats: 0.33, 0.38, 0.42, 0.43; with 64-byte
+/// repeats 0.29, 0.35, 0.39, 0.40), and asked of `EXTEND_SAMPLES` of the samples not found
+/// from their own positions, 0.31, 0.36, 0.39, 0.41 (32: 0.35, 0.36, 0.39, 0.41) for a
+/// fraction of the lookups. Below `REPEAT_MIN` the share hardly moves the modelled work, and
+/// the scan over the new data would cost light edits at level 0 up to a sixth of their
+/// encode.
+const SHARE_LOOK: usize = 256;
+const EXTEND_SAMPLES: usize = 64;
+const REPEAT_LEN: usize = 64;
+const REPEAT_STRIDE: usize = 32;
+const REPEAT_MIN: usize = 10;
+/// Bytes a key of [`repeats_before`] hashes, and the table entries it may visit a position
+/// read on average.
+const REPEAT_KEY: usize = 32;
+const REPEAT_VISITS: usize = 8;
 
 /// Binary segments where at least this percentage of samples is unmatched count as heavily
 /// changed: there the parse prices literals with the mixed model, and copy flags are in the
@@ -1654,6 +1675,66 @@ fn misses_reach(
         missed += usize::from(!found(i));
     }
     missed * 100 >= need && (last > 0 || percent == 0)
+}
+
+/// How many of `samples` (ascending positions of `new`, each followed by at least `len` bytes,
+/// `len` at least `REPEAT_STRIDE + REPEAT_KEY - 1`) have their next `len` bytes also at an
+/// earlier start in `new`. The samples' keys (hashes of `REPEAT_KEY` bytes) at each of their
+/// first `REPEAT_STRIDE` positions go into a table, and `new` is read at every
+/// `REPEAT_STRIDE`th position up to the last sample: an earlier occurrence starting anywhere
+/// has one of its first `REPEAT_STRIDE` positions there, holding the key of the sample's at
+/// the same distance. Gives up (the samples not found so far count as not repeated) after
+/// `REPEAT_VISITS` table entries a position read, so that keys many samples share cannot make
+/// it slow. (Slots are below the table size.)
+#[allow(clippy::cast_possible_truncation)]
+fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
+    let Some(&last) = samples.last() else {
+        return 0;
+    };
+    let key = |p: usize| {
+        let (words, _) = new[p..p + REPEAT_KEY].as_chunks::<8>();
+        words
+            .iter()
+            .fold(0u64, |h, w| (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    };
+    let bits = (samples.len() * REPEAT_STRIDE * 2).next_power_of_two().ilog2();
+    let mask = (1usize << bits) - 1;
+    // Per slot: the key's high 32 bits, and the sample number times `REPEAT_STRIDE` plus the
+    // distance, plus one (0: empty); linear probing.
+    let mut table = vec![(0u32, 0u32); 1 << bits];
+    for (n, &i) in samples.iter().enumerate() {
+        for j in 0..REPEAT_STRIDE {
+            let k = key(i + j);
+            let mut at = (k >> (64 - bits)) as usize;
+            while table[at].1 != 0 {
+                at = (at + 1) & mask;
+            }
+            table[at] = ((k >> 32) as u32, (n * REPEAT_STRIDE + j + 1) as u32);
+        }
+    }
+    let mut found = vec![false; samples.len()];
+    let mut count = 0;
+    let mut budget = (last / REPEAT_STRIDE + 1) * REPEAT_VISITS;
+    let mut at_new = 0;
+    while at_new < last + REPEAT_STRIDE && count < samples.len() {
+        let k = key(at_new);
+        let mut at = (k >> (64 - bits)) as usize;
+        while let (tag, id @ 1..) = table[at] {
+            budget = match budget.checked_sub(1) {
+                Some(left) => left,
+                None => return count,
+            };
+            let (n, j) = ((id as usize - 1) / REPEAT_STRIDE, (id as usize - 1) % REPEAT_STRIDE);
+            let i = samples[n];
+            if tag == (k >> 32) as u32 && !found[n] && at_new >= j && at_new - j < i && new[at_new - j..at_new - j + len] == new[i..i + len] {
+                found[n] = true;
+                count += 1;
+            }
+            at = (at + 1) & mask;
+        }
+        at_new += REPEAT_STRIDE;
+    }
+    count
 }
 
 /// Percentage of `UNMATCHED_SAMPLES` positions of `new` whose next 16 bytes occur earlier in
@@ -2176,14 +2257,14 @@ const FIELD_RUN: usize = 32;
 
 /// [`Config::parse_work`] of levels 0, 1 and 2-3, fitted to one-thread encodes of the fair12-14
 /// tuning pairs with new text of at least 256 KB (434 pairs, 3->4 and 0->4; instructions at 12
-/// a nanosecond): per byte 3.5 + 750 u, 6.5 + 1,100 u and 12 + 8,350 u instructions for the
-/// share `u` of unmatched samples beyond `MISSING_FLOOR` (median predicted/measured 0.97-1.10,
-/// p10-p90 0.3-3.6). Up to the floor the share hardly matters (light edits: changed numbers
-/// and names, 2-31 instructions a byte); past it, new text is parsed byte by byte.
-const RAW_WORK: (u64, u64) = (290, 62);
-const GREEDY_WORK: (u64, u64) = (540, 92);
-const OPTIMAL_WORK: (u64, u64) = (1_000, 696);
-pub(crate) const MISSING_FLOOR: usize = 40;
+/// a nanosecond; least mean |log| error): per byte 2.0 + 731 u, 4.0 + 1,231 u and 11.7 + 9,340
+/// u instructions for the share `u` of samples unmatched ([`Shared::missing_share`]); levels 0-3
+/// predicted/measured median 1.00, p10-p90 0.66-1.78, 0.59-1.82, 0.49-1.80 and 0.48-1.88,
+/// where the share read from each sample's own few positions, with a floor of 40 per mille
+/// below which it did not count, gave 0.52-7.7, 0.44-3.2, 0.33-4.5 and 0.31-4.8.
+const RAW_WORK: (u64, u64) = (170, 61);
+const GREEDY_WORK: (u64, u64) = (333, 103);
+const OPTIMAL_WORK: (u64, u64) = (976, 778);
 
 /// [`Config::text_segment_log`] below level 5.
 const TEXT_SEGMENT_LOG: u32 = 20;
@@ -4524,24 +4605,42 @@ impl<'a> Shared<'a> {
         })
     }
 
-    /// The share (per mille) of `UNMATCHED_SAMPLES` positions spread over `new` whose next
-    /// `UNMATCHED_LEN` bytes are nowhere in the base, sampled as [`Shared::missing_reaches`].
+    /// The share (per mille) of `UNMATCHED_SAMPLES` positions spread over `new` that the parse
+    /// will find neither in the base nor in the new data before them. Samples in the common
+    /// prefix and suffix count as found, and the others are looked up as in
+    /// [`Shared::missing_reaches`]. Of those not found, at most `EXTEND_SAMPLES` spread over
+    /// them are also looked up from their next `SHARE_LOOK` positions, so that an index of one
+    /// way, whose buckets keep only the last of the base positions hashed to them, finds them
+    /// as one of four ways does (level 0 read a CSV of 2.3 MB with light edits as 306 per mille
+    /// unmatched from each sample's next 16 positions, 95 with four ways; from 256, 4 and 0),
+    /// and where that leaves at least `REPEAT_MIN` per mille, those whose next `REPEAT_LEN`
+    /// bytes occur earlier in `new` count as found ([`repeats_before`]); the share found among
+    /// them is taken for all.
     pub(crate) fn missing_share(&self, new: &[u8]) -> usize {
-        let last = new.len().saturating_sub(UNMATCHED_LEN + self.index_step);
+        let step = self.index_step;
+        let look = crate::tune::get("MISSLOOK", SHARE_LOOK).max(step);
+        let repeat = crate::tune::get("MISSREP", REPEAT_LEN);
+        let last = new.len().saturating_sub(UNMATCHED_LEN + look + repeat);
         let kept = |i| i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
-        let (mut tried, mut missed) = (0usize, 0usize);
-        for i in (0..last).step_by((last / UNMATCHED_SAMPLES).max(1)) {
-            tried += 1;
-            if kept(i) {
-                continue;
-            }
+        let found = |i: usize, from: usize, to: usize| {
             let want = &new[i..i + UNMATCHED_LEN];
-            let found = (0..self.index_step).any(|j| {
+            (from..to).any(|j| {
                 self.base_index.bucket(new, i + j).any(|p| p >= j && match_len(&self.base[p - j..], want) == UNMATCHED_LEN)
-            });
-            missed += usize::from(!found);
+            })
+        };
+        let samples = (0..last).step_by((last / UNMATCHED_SAMPLES).max(1));
+        let tried = samples.len();
+        let missed: Vec<usize> = samples.filter(|&i| !kept(i) && !found(i, 0, step)).collect();
+        let picked = missed.len().min(crate::tune::get("MISSEXT", EXTEND_SAMPLES).max(1));
+        let still: Vec<usize> = (0..picked)
+            .map(|k| missed[k * missed.len() / picked.max(1)])
+            .filter(|&i| !found(i, step, look))
+            .collect();
+        let share = |left: usize| (missed.len() * left * 1000).checked_div(tried * picked).unwrap_or(0);
+        if repeat == 0 || share(still.len()) < REPEAT_MIN {
+            return share(still.len());
         }
-        (missed * 1000).checked_div(tried).unwrap_or(0)
+        share(still.len() - repeats_before(new, &still, repeat))
     }
 
     /// Threads, at most `threads`, that parsing the text `new` at the level pays for: one per
@@ -4556,9 +4655,27 @@ impl<'a> Shared<'a> {
         if threads < 2 || fixed == 0 || crate::tune::get("WORKTHREADS", 1) == 0 {
             return (threads, 0);
         }
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("SHAREPRINT", 0) == 2 {
+            std::eprintln!("NDTSHARE {} {}", new.len(), self.missing_share(new));
+            std::process::exit(0);
+        }
+        // Text below two of the smallest windows or segments is parsed as one stream anyway.
+        let least = match self.parse_window() {
+            0 => 1 << self.cfg.text_segment_log,
+            window => window.min(1 << self.cfg.text_segment_log),
+        };
+        if new.len() < 2 * least {
+            return (threads, 0);
+        }
         let share = self.missing_share(new);
-        let work = new.len() as u64 * (fixed + missing * share.saturating_sub(MISSING_FLOOR) as u64) / 1000;
-        (usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads), share)
+        let work = new.len() as u64 * (fixed + missing * share as u64) / 1000;
+        let wanted = usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads);
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("SHAREPRINT", 0) == 1 {
+            std::eprintln!("NDTSHARE {} {share} {wanted}", new.len());
+        }
+        (wanted, share)
     }
 
     /// Whether parsing windows of `window` bytes of text `len` bytes long, `share` per mille of
@@ -4568,7 +4685,7 @@ impl<'a> Shared<'a> {
     /// changed in 6% of its samples took longer on two threads so than on one.
     pub(crate) fn prefix_pays(&self, len: usize, window: usize, share: usize) -> bool {
         let (fixed, missing) = self.cfg.parse_work;
-        let parse = window as u64 * (fixed + missing * share.saturating_sub(MISSING_FLOOR) as u64) / 1000;
+        let parse = window as u64 * (fixed + missing * share as u64) / 1000;
         let positions = if self.cfg.greedy {
             GREEDY_PREFIX + (len / 2 / GREEDY_FAR_STRIDE).min(GREEDY_FAR_POSITIONS)
         } else {
@@ -7552,7 +7669,35 @@ pub mod stats {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, TargetIndex};
+    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, REPEAT_LEN, TargetIndex};
+
+    /// `repeats_before` finds a sample's bytes copied to any earlier start, whatever its
+    /// distance from the positions read, and nothing in data that does not repeat.
+    #[test]
+    fn repeats_found_at_any_start() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut data: Vec<u8> = (0..1 << 16)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect();
+        let fresh: Vec<usize> = (0..40).map(|k| 1000 + k * 1500).collect();
+        assert_eq!(super::repeats_before(&data, &fresh, REPEAT_LEN), 0);
+        // Each sample's bytes copied before it, to starts of every remainder.
+        let samples: Vec<usize> = (0..40).map(|k| 4000 + k * 1500).collect();
+        for (k, &i) in samples.iter().enumerate() {
+            let from = 100 + k * 97;
+            data.copy_within(i..i + REPEAT_LEN, from);
+        }
+        assert_eq!(super::repeats_before(&data, &samples, REPEAT_LEN), samples.len());
+        // A copy one byte short is not a repeat.
+        data[100 + REPEAT_LEN - 1] ^= 1;
+        assert_eq!(super::repeats_before(&data, &samples, REPEAT_LEN), samples.len() - 1);
+        assert_eq!(super::repeats_before(&data, &samples[..1], REPEAT_LEN), 0);
+    }
 
     /// Direct inserts fill a table exactly as batched ones and one position at a time do:
     /// strides with and without the `far` positions left out, tags, all bucket widths.
