@@ -5612,43 +5612,79 @@ pub(crate) fn looks_textual(data: &[u8]) -> bool {
     if crate::tune::get("FORCETEXT", 0) == 1 {
         return true;
     }
-    printable_share(data) >= TEXT_SHARE
+    printable_at_least(data, TEXT_SHARE)
 }
 
-/// Percentage of printable bytes among the non-zero ones, over a sample.
-#[allow(clippy::needless_bitwise_bool)]
-fn printable_share(data: &[u8]) -> usize {
-    let chunks = data.chunks(TEXT_SAMPLE_CHUNK);
+/// Whether at least `share`% of the non-zero bytes of a sample of `data` are printable.
+/// Bytes of UTF-8 sequences count as printable (text in other scripts: a Russian translation
+/// file, coded as binary, was 13% larger at level 5), checked only in the chunks that can still
+/// change the answer: validating every sampled chunk that held such a byte was up to 15% of
+/// small text encodes at levels 0 and 1.
+fn printable_at_least(data: &[u8], share: usize) -> bool {
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
-    let (mut printable, mut other) = (0usize, 0usize);
-    for chunk in chunks.step_by(step) {
-        // Counted without branches, which the compiler turns into vector compares, in byte
-        // lanes up to 255 at a time.
-        let (mut text, mut zero, mut high) = (0u32, 0u32, 0u32);
-        for part in chunk.chunks(255) {
-            let (mut t, mut z, mut h) = (0u8, 0u8, 0u8);
-            for &b in part {
-                let shown = b.wrapping_sub(0x20) < 0x5f;
-                t += u8::from(shown | (b == b'\t') | (b == b'\n') | (b == b'\r'));
-                z += u8::from(b == 0);
-                h += u8::from(b >= 0x80);
+    let (mut printable, mut all) = (0, 0);
+    // The sampled chunks with bytes from 0x80 up, and how many.
+    let mut high = Vec::new();
+    for chunk in data.chunks(TEXT_SAMPLE_CHUNK).step_by(step) {
+        let (text, zero, h) = byte_classes(chunk);
+        printable += text;
+        all += chunk.len() - zero;
+        if h > 0 {
+            high.push((chunk, h));
+        }
+    }
+    let mut most = printable + high.iter().map(|&(_, h)| h).sum::<usize>();
+    for &(chunk, h) in &high {
+        if printable * 100 >= share * all || most * 100 < share * all {
+            break;
+        }
+        if utf8(chunk) {
+            printable += h;
+        } else {
+            most -= h;
+        }
+    }
+    printable * 100 >= share * all
+}
+
+/// The printable ASCII bytes and line breaks, the zero bytes and the bytes from 0x80 up in
+/// `chunk`, counted in byte lanes of 16 (vector compares, no branches).
+#[allow(clippy::needless_bitwise_bool)]
+fn byte_classes(chunk: &[u8]) -> (usize, usize, usize) {
+    let class = |b: u8| {
+        let shown = b.wrapping_sub(0x20) < 0x5f;
+        [shown | (b == b'\t') | (b == b'\n') | (b == b'\r'), b == 0, b >= 0x80].map(u8::from)
+    };
+    // The sum of 16 byte lanes, in two words of four 16-bit lanes.
+    let lanes = |v: [u8; 16]| {
+        let (a, b) = (u64::from_le_bytes(*v.first_chunk().unwrap_or(&[0; 8])), u64::from_le_bytes(*v.last_chunk().unwrap_or(&[0; 8])));
+        let m = 0x00ff_00ff_00ff_00ff;
+        let pairs = (a & m) + (a >> 8 & m) + (b & m) + (b >> 8 & m);
+        usize::try_from(pairs.wrapping_mul(0x0001_0001_0001_0001) >> 48).unwrap_or_default()
+    };
+    let (blocks, rest) = chunk.as_chunks::<16>();
+    let mut counts = [0; 3];
+    // Up to 255 blocks at a time, so that the lanes cannot overflow.
+    for group in blocks.chunks(255) {
+        let mut sums = [[0u8; 16]; 3];
+        for block in group {
+            for k in 0..16 {
+                let c = class(block[k]);
+                for (sum, c) in sums.iter_mut().zip(c) {
+                    sum[k] += c;
+                }
             }
-            text += u32::from(t);
-            zero += u32::from(z);
-            high += u32::from(h);
         }
-        // Text in other scripts: the bytes of UTF-8 sequences count as printable (a Russian
-        // translation file, coded as binary, was 13% larger at level 5).
-        if high > 0 && utf8(chunk) {
-            text += high;
+        for (count, sum) in counts.iter_mut().zip(sums) {
+            *count += lanes(sum);
         }
-        printable += text as usize;
-        other += chunk.len() - text as usize - zero as usize;
     }
-    match printable + other {
-        0 => 100,
-        all => printable * 100 / all,
+    for &b in rest {
+        for (count, c) in counts.iter_mut().zip(class(b)) {
+            *count += usize::from(c);
+        }
     }
+    (counts[0], counts[1], counts[2])
 }
 
 /// Random-looking binary data up to this size is still parsed optimally at level 5 (about
@@ -5695,7 +5731,7 @@ fn utf8(chunk: &[u8]) -> bool {
     }
 }
 
-/// Whether the chunks [`printable_share`] samples hold zero bytes.
+/// Whether the chunks [`printable_at_least`] samples hold zero bytes.
 fn padded(data: &[u8]) -> bool {
     let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
     data.chunks(TEXT_SAMPLE_CHUNK)
@@ -5789,7 +5825,7 @@ fn approximate(
     let mut smallest = encode_approximate(base, new, &first, cursor, first_mode, close, models);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     if records_family
-        && printable_share(new) < PURE_TEXT_SHARE
+        && !printable_at_least(new, PURE_TEXT_SHARE)
         && let Some(machine) = merge_diagonals(
             base,
             new,
@@ -7099,6 +7135,49 @@ mod tests {
                     }
                 }
                 assert!(filled.slots == single.slots, "{len} {ways} {span} {tags}");
+            }
+        }
+    }
+
+    /// The share test is that of counting every sampled byte, UTF-8 validated in each sampled
+    /// chunk: ASCII, other scripts, broken sequences, zero padding, sizes around the sampling.
+    #[test]
+    fn printable_share_is_exact() {
+        use super::{TEXT_SAMPLE_CHUNK, TEXT_SAMPLE_CHUNKS};
+        fn share(data: &[u8]) -> usize {
+            let step = (data.len() / TEXT_SAMPLE_CHUNK / TEXT_SAMPLE_CHUNKS).max(1);
+            let (mut printable, mut other) = (0, 0);
+            for chunk in data.chunks(TEXT_SAMPLE_CHUNK).step_by(step) {
+                let text = chunk.iter().filter(|&&b| (0x20..0x7f).contains(&b) || b"\t\n\r".contains(&b)).count();
+                let high = chunk.iter().filter(|&&b| b >= 0x80).count();
+                let text = if high > 0 && super::utf8(chunk) { text + high } else { text };
+                printable += text;
+                other += chunk.len() - text - chunk.iter().map(|&b| usize::from(b == 0)).sum::<usize>();
+            }
+            (printable * 100).checked_div(printable + other).unwrap_or(100)
+        }
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let pieces: [&[u8]; 6] = ["Привет, мир! ".as_bytes(), b"plain text, line\n", b"\0\0\0\0", b"\xff\xfe\x80", "日本語".as_bytes(), b"\x01\x02\x7f\t"];
+        for len in [0, 1, 700, 1023, 1024, 1025, 5000, 16 * 1024 + 7, 40_000, 300_001] {
+            for mix in 0..12u64 {
+                let mut data = Vec::with_capacity(len);
+                while data.len() < len {
+                    let r = next();
+                    // Mostly one kind of text per sample, with some of the others in it.
+                    let k = if r % 8 < 6 { (mix % 6) as usize } else { (r >> 8) as usize % 6 };
+                    data.extend_from_slice(pieces[k]);
+                }
+                data.truncate(len);
+                let want = share(&data);
+                for at_least in [0, 1, 50, 69, 70, 71, 89, 90, 91, 100] {
+                    assert_eq!(super::printable_at_least(&data, at_least), want >= at_least, "{len} {mix} {at_least} {want}");
+                }
             }
         }
     }
