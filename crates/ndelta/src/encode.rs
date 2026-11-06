@@ -1118,25 +1118,26 @@ fn insert_range<const LEN: usize, const TAG_MIN: usize>(
 }
 
 /// [`insert_range`] for the optimal parser's path, whose ranges include long copies: into a
-/// table larger than the cache without a shift, the positions whose hashed bytes lie inside the
-/// data in one loop ([`Index::fill_inside`]; level 5 took 6-11% fewer instructions on light
-/// edits of medium-size text), the rest one at a time. The greedy parser keeps
-/// [`insert_range`]: with this in it, heavily edited text took up to 1.2% more instructions at
-/// level 0, also where the loop never ran.
+/// table without a shift, the positions whose hashed bytes lie inside the data in one loop out
+/// of line ([`Index::fill_inside`]; level 5 took 6-11% fewer instructions on light edits of
+/// medium-size text), the rest one at a time. Also into tables that fit the cache: the inline
+/// loop took 36 instructions a position of the long target index, this one 20. The greedy
+/// parser keeps [`insert_range`]: with this in it, heavily edited text took up to 1.2% more
+/// instructions at level 0, also where the loop never ran.
 #[inline(always)]
 fn insert_path_range<const LEN: usize, const TAG_MIN: usize>(
     index: &mut Index<LEN, TAG_MIN>,
     data: &[u8],
     range: (usize, usize),
 ) {
-    if index.slots.len() >= PREFETCH_MIN_SLOTS && index.shift == 0 {
+    if index.shift == 0 {
         insert_range_large(index, data, range);
     } else {
         insert_range(index, data, range);
     }
 }
 
-/// [`insert_path_range`] into a large table.
+/// [`insert_path_range`] into a table without a shift.
 #[inline(never)]
 fn insert_range_large<const LEN: usize, const TAG_MIN: usize>(
     index: &mut Index<LEN, TAG_MIN>,
