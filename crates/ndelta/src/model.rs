@@ -293,7 +293,12 @@ const MIX_CELLS: usize = 2 << (2 * (crate::rc::PROB_BITS - MIX_SHIFT));
 /// Adaptation rate of the [`Mix`] table, as a shift.
 const MIX_RATE: u32 = 6;
 
-/// Log2 of the hash buckets of the order-2 sample index.
+/// Groups of the order-2 sample from this many pairs are sorted in four lanes: a lane costs
+/// about 1K instructions to set up, and saves up to a few cycles per pair where pairs repeat.
+const LANES_FROM: usize = 1 << 10;
+
+/// Log2 of the hash buckets of the order-2 sample index (of whole bases, or with the
+/// context-mixing model).
 const O2_BUCKET_BITS: u32 = 12;
 
 /// Log2 of the hash buckets of the order-3 sample index.
@@ -330,7 +335,21 @@ struct Mix {
     mask: usize,
     probs: Vec<Prob>,
     table: Vec<u16>,
-    /// What followed byte pairs in a sample of the base ([`LitCoder::seed_order2`]):
+    /// Whether order-2 nodes start from what followed their byte pair in the base sample.
+    seeded: bool,
+    /// For a base larger than its sample (without the context-mixing model), what followed
+    /// each byte pair of the sample ([`LitCoder::seed_from`]), at the pair's place in the
+    /// order-1 model's followers: grouped by the pair's first byte, those with a byte after
+    /// them in their piece first (up to `group_end`). A group is sorted by second byte on its
+    /// first use, into `sorted`, with the start of each second byte's run in `runs`.
+    thirds: Vec<u8>,
+    sorted: Vec<u8>,
+    group_start: [u16; 257],
+    group_end: [u16; 256],
+    /// Per first byte, one plus the index of its group's runs.
+    run_slot: [u16; 256],
+    runs: Vec<[u16; 257]>,
+    /// Otherwise (or with the context-mixing model), what followed byte pairs in the sample:
     /// entries `pair << 8 | follower` grouped by hash buckets (`O2_BUCKET_BITS`).
     sample: Vec<u32>,
     /// With the context-mixing model, the same for the sample's three-byte contexts (those
@@ -367,6 +386,13 @@ impl Mix {
             mask: if order2 { 0xff } else { 0x3ff },
             probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
             table,
+            seeded: false,
+            thirds: Vec::new(),
+            sorted: Vec::new(),
+            group_start: [0; 257],
+            group_end: [0; 256],
+            run_slot: [0; 256],
+            runs: Vec::new(),
             sample: Vec::new(),
             sample3: Vec::new(),
             bucket3_start: Vec::new(),
@@ -389,16 +415,17 @@ impl Mix {
         (pair.wrapping_mul(0x9e37_79b1) >> (32 - O2_BUCKET_BITS)) as usize
     }
 
-    /// Indexes what followed each byte pair in `chunks`.
+    /// Indexes what followed each byte pair in `chunks` (a whole base, or for the context-mixing
+    /// model), and with it what followed three bytes.
+    #[inline(never)]
     #[allow(clippy::cast_possible_truncation)]
-    fn index_sample<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
+    fn index_sample<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]>) {
         // Counted in `u16`: no more triples than byte pairs of the wide order-1 sample. With
         // the context-mixing model, the triples with a byte before them in their piece are
         // also indexed by all three bytes. Two passes over plain slices for both indexes (an
         // iterator chain per pass took 0.85 ms per delta).
         let mut budget = O1_WIDE_SAMPLE;
         let pieces: Vec<(&[u8], usize)> = chunks
-            .clone()
             .map_while(|c| {
                 (budget > 0).then(|| {
                     let n = c.len().saturating_sub(2).min(budget);
@@ -457,10 +484,10 @@ impl Mix {
     }
 
     /// Start of the table for the bytes `before` and `earlier` (two before), allocating it on
-    /// first use.
+    /// first use (`followers`: the order-1 model's, [`LitCoder::seed_from`]).
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn table_index(&mut self, before: u8, earlier: u8) -> usize {
+    fn table_index(&mut self, before: u8, earlier: u8, followers: &[u8]) -> usize {
         let ctx = if self.order2 {
             usize::from(before) << 8 | usize::from(earlier)
         } else {
@@ -473,21 +500,100 @@ impl Mix {
         let start = self.probs.len();
         self.probs.resize(start + self.width, 0);
         self.slot[ctx] = (start / self.width + 1) as u32;
-        if !self.bucket_start.is_empty() {
-            let pair = u32::from(before) << 8 | u32::from(earlier);
-            let b = Self::bucket(pair);
-            let mut cum = [0u16; 257];
-            for &e in &self.sample[self.bucket_start[b] as usize..self.bucket_start[b + 1] as usize] {
-                if e >> 8 == pair {
-                    cum[(e & 0xff) as usize + 1] += 1;
+        if self.seeded {
+            let cum = if self.bucket_start.is_empty() {
+                self.seed_counts(before, earlier, followers)
+            } else {
+                let pair = u32::from(before) << 8 | u32::from(earlier);
+                let b = Self::bucket(pair);
+                let mut cum = [0u16; 257];
+                for &e in &self.sample[self.bucket_start[b] as usize..self.bucket_start[b + 1] as usize] {
+                    if e >> 8 == pair {
+                        cum[(e & 0xff) as usize + 1] += 1;
+                    }
                 }
-            }
-            for i in 1..257 {
-                cum[i] += cum[i - 1];
-            }
+                for i in 1..257 {
+                    cum[i] += cum[i - 1];
+                }
+                cum
+            };
             self.seeds.push(cum);
         }
         start
+    }
+
+    /// Cumulative counts of what followed the bytes `earlier`, `before` in the sample.
+    #[cold]
+    #[allow(clippy::cast_possible_truncation)]
+    fn seed_counts(&mut self, before: u8, earlier: u8, followers: &[u8]) -> [u16; 257] {
+        let e = usize::from(earlier);
+        let from = usize::from(self.group_start[e]);
+        if self.run_slot[e] == 0 {
+            // Counting sort of the group by second byte (no more than `O1_WIDE_SAMPLE`).
+            let group = &followers[from..usize::from(self.group_end[e])];
+            if self.sorted.is_empty() {
+                self.sorted = vec![0u8; self.thirds.len()];
+            }
+            let (thirds, sorted) = (&self.thirds[from..], &mut self.sorted[from..]);
+            let runs = if group.len() >= LANES_FROM {
+                Self::sort_group::<4>(group, thirds, sorted)
+            } else {
+                Self::sort_group::<1>(group, thirds, sorted)
+            };
+            self.runs.push(runs);
+            self.run_slot[e] = self.runs.len() as u16;
+        }
+        let runs = &self.runs[usize::from(self.run_slot[e]) - 1];
+        let b = usize::from(before);
+        let mut cum = [0u16; 257];
+        for &third in &self.sorted[from + usize::from(runs[b])..from + usize::from(runs[b + 1])] {
+            cum[usize::from(third) + 1] += 1;
+        }
+        for i in 1..257 {
+            cum[i] += cum[i - 1];
+        }
+        cum
+    }
+
+    /// Sorts the bytes after the pairs of a group, `thirds`, by the pairs' second bytes, `group`,
+    /// into `sorted`, in `L` lanes of an equal part each (the last one also takes the rest):
+    /// in one, runs of one byte would chain each count's update on the one before. The start
+    /// of each second byte's run.
+    #[allow(clippy::cast_possible_truncation)]
+    fn sort_group<const L: usize>(group: &[u8], thirds: &[u8], sorted: &mut [u8]) -> [u16; 257] {
+        let part = group.len() / L;
+        let mut counts = [[0u16; 256]; L];
+        for k in 0..part {
+            for (l, c) in counts.iter_mut().enumerate() {
+                c[usize::from(group[l * part + k])] += 1;
+            }
+        }
+        for &b in &group[L * part..] {
+            counts[L - 1][usize::from(b)] += 1;
+        }
+        let mut runs = [0u16; 257];
+        let mut fill = [[0u16; 256]; L];
+        for b in 0..256 {
+            let mut at = runs[b];
+            for (f, c) in fill.iter_mut().zip(&counts) {
+                f[b] = at;
+                at += c[b];
+            }
+            runs[b + 1] = at;
+        }
+        for k in 0..part {
+            for (l, f) in fill.iter_mut().enumerate() {
+                let at = &mut f[usize::from(group[l * part + k])];
+                sorted[usize::from(*at)] = thirds[l * part + k];
+                *at += 1;
+            }
+        }
+        for k in L * part..group.len() {
+            let at = &mut fill[L - 1][usize::from(group[k])];
+            sorted[usize::from(*at)] = thirds[k];
+            *at += 1;
+        }
+        runs
     }
 
     /// What followed the bytes three before (lowest of `older`), `earlier` and `before` in
@@ -637,13 +743,6 @@ impl LitCoder {
         self.mix = Some(Box::new(Mix::new(order2, cm, len)));
     }
 
-    /// Seeds the second model's order-2 nodes from what followed each byte pair in `chunks`.
-    pub(crate) fn seed_order2<'a>(&mut self, chunks: &(impl Iterator<Item = &'a [u8]> + Clone)) {
-        if let Some(mix) = self.mix.as_deref_mut().filter(|m| m.order2) {
-            mix.index_sample(chunks);
-        }
-    }
-
     /// Whether the second model has order-2 contexts (text).
     pub(crate) fn mixes_order2(&self) -> bool {
         self.mix.as_ref().is_some_and(|m| m.order2)
@@ -661,7 +760,9 @@ impl LitCoder {
 
     /// Learns byte statistics from `chunks` of the base to start new contexts from. Byte
     /// frequencies use all of them, byte pairs only the first `O1_SAMPLE` bytes, or with
-    /// `wide` all (`O1_WIDE_SAMPLE`) at less weight.
+    /// `wide` all (`O1_WIDE_SAMPLE`) at less weight; with `wide`, the second model's order-2
+    /// nodes also start from what followed each byte pair (and three bytes, with context
+    /// mixing) in `chunks`.
     /// With `lanes` (chunks start at multiples of four), byte frequencies are also kept per
     /// place in four.
     pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
@@ -690,13 +791,6 @@ impl LitCoder {
                 firsts[usize::from(last)] -= 1;
             }
         }
-        for (k, chunk) in chunks.enumerate() {
-            let taken = pair_chunks.get(k).map_or(0, |c| c.len());
-            count_lanes(&mut lane_counts, &chunk[taken..], taken);
-        }
-        let o0: [u64; 256] = core::array::from_fn(|b| {
-            u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
-        });
         let mut start = [0u16; 257];
         #[allow(clippy::cast_possible_truncation)]
         for (s, &n) in start[1..].iter_mut().zip(&firsts) {
@@ -706,15 +800,14 @@ impl LitCoder {
         for i in 1..257 {
             start[i] += start[i - 1];
         }
-        let mut fill = start;
-        let mut next = vec![0u8; usize::from(start[256])];
-        for chunk in &pair_chunks {
-            for (&prev, &b) in chunk.iter().zip(chunk.get(1..).unwrap_or_default()) {
-                let slot = &mut fill[usize::from(prev)];
-                next[usize::from(*slot)] = b;
-                *slot += 1;
-            }
+        let next = self.scatter_pairs(&pair_chunks, chunks.clone(), &start, wide);
+        for (k, chunk) in chunks.enumerate() {
+            let taken = pair_chunks.get(k).map_or(0, |c| c.len());
+            count_lanes(&mut lane_counts, &chunk[taken..], taken);
         }
+        let o0: [u64; 256] = core::array::from_fn(|b| {
+            u64::from(lane_counts[0][b] + lane_counts[1][b] + lane_counts[2][b] + lane_counts[3][b])
+        });
         Self::cumulate(&o0, &mut self.o0);
         self.lanes = lanes.then(|| {
             Box::new(core::array::from_fn(|l| {
@@ -746,6 +839,67 @@ impl LitCoder {
         self.probs.reserve(LIT_TABLE * RESERVED_CONTEXTS);
         self.contexts.reserve(RESERVED_CONTEXTS);
         self.own.reserve(RESERVED_CONTEXTS);
+    }
+
+    /// What followed each byte of the pairs `pair_chunks` (prefixes of `chunks`), grouped by
+    /// byte from `start`; with `wide`, the second model's order-2 seeds from them.
+    fn scatter_pairs<'a>(
+        &mut self,
+        pair_chunks: &[&[u8]],
+        chunks: impl Iterator<Item = &'a [u8]> + Clone,
+        start: &[u16; 257],
+        wide: bool,
+    ) -> Vec<u8> {
+        // With order-2 contexts from pieces of a larger base (and no context mixing), the pairs
+        // that have a byte after them in their piece (all but the last, of no more pieces than
+        // byte pairs of the wide sample) also keep that byte, at the start of their group; the
+        // others go to its end. A whole base is indexed instead: its index costs as much as
+        // the base is long, where the groups a delta uses cost about 1K instructions each.
+        let order2 = wide && pair_chunks.len() > 1 && self.mix.as_ref().is_some_and(|m| m.order2 && m.cm.is_none());
+        let mut fill = *start;
+        let mut end: [u16; 256] = core::array::from_fn(|b| start[b + 1]);
+        let mut next = vec![0u8; usize::from(start[256])];
+        let mut thirds = vec![0u8; if order2 { next.len() } else { 0 }];
+        let mut budget = O1_WIDE_SAMPLE;
+        for (chunk, piece) in pair_chunks.iter().zip(chunks.clone()) {
+            let triples = if order2 { piece.len().saturating_sub(2).min(budget) } else { 0 };
+            budget -= triples;
+            let pairs = chunk.iter().zip(chunk.get(1..).unwrap_or_default());
+            if !order2 {
+                for (&prev, &b) in pairs {
+                    let at = &mut fill[usize::from(prev)];
+                    next[usize::from(*at)] = b;
+                    *at += 1;
+                }
+                continue;
+            }
+            let (with, rest) = chunk.split_at(triples.min(chunk.len()));
+            let (seconds, after) = (chunk.get(1..).unwrap_or_default(), piece.get(2..).unwrap_or_default());
+            for ((&prev, &b), &third) in with.iter().zip(seconds).zip(after) {
+                let at = &mut fill[usize::from(prev)];
+                next[usize::from(*at)] = b;
+                thirds[usize::from(*at)] = third;
+                *at += 1;
+            }
+            for (&prev, &b) in rest.iter().zip(chunk.get(triples + 1..).unwrap_or_default()) {
+                let at = &mut end[usize::from(prev)];
+                *at -= 1;
+                next[usize::from(*at)] = b;
+            }
+        }
+        if let Some(mix) = self.mix.as_deref_mut().filter(|m| wide && m.order2) {
+            mix.seeded = true;
+            // Room for the seeds of as many tables as `probs` has (only those in use are touched).
+            mix.seeds.reserve(mix.probs.capacity() / mix.width);
+            if order2 {
+                mix.thirds = thirds;
+                mix.group_start = *start;
+                mix.group_end = core::array::from_fn(|b| fill[b]);
+            } else {
+                mix.index_sample(chunks);
+            }
+        }
+        next
     }
 
     /// Cumulative counts of what followed byte `c` in the base sample.
@@ -983,7 +1137,7 @@ impl LitCoder {
         let Some(mut mix) = self.mix.take() else {
             return self.encode(enc, key, byte, matched);
         };
-        let t2 = mix.table_index(before, earlier);
+        let t2 = mix.table_index(before, earlier, &self.o1_next);
         if mix.cm.is_some() {
             self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, i| {
                 let bit = (byte >> i) & 1 == 1;
@@ -1037,7 +1191,7 @@ impl LitCoder {
     ) -> u8 {
         let t = self.table_index(key);
         if let Some(mut mix) = self.mix.take_if(|m| m.cm.is_some()) {
-            let t2 = mix.table_index(before, earlier);
+            let t2 = mix.table_index(before, earlier, &self.o1_next);
             let byte = self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, _| {
                 dec.bit_at(p)
             });
@@ -1047,7 +1201,7 @@ impl LitCoder {
         let Some(mix) = self.mix.as_deref_mut() else {
             return self.decode(dec, key, matched);
         };
-        let t2 = mix.table_index(before, earlier);
+        let t2 = mix.table_index(before, earlier, &self.o1_next);
         let ctx = self.contexts[t];
         let sums = Weights {
             own: &self.own[usize::from(self.own_slot[usize::from(ctx & 0xff)]) - 1],
@@ -1144,7 +1298,7 @@ impl LitCoder {
         let Some(mut mix) = self.mix.take() else {
             return self.price(key, byte, matched);
         };
-        let t2 = mix.table_index(before, earlier);
+        let t2 = mix.table_index(before, earlier, &self.o1_next);
         if mix.cm.is_some() {
             let total = self.price_cm(&mut mix, (t, t2), (before, earlier, older), byte, matched);
             self.mix = Some(mix);
@@ -1363,11 +1517,8 @@ mod tests {
     fn order2_size_with(base: &[u8], data: &[u8], seeded: bool, cm: bool) -> usize {
         let fresh = || {
             let mut coder = LitCoder::new();
-            coder.seed_from([base].into_iter(), false, false);
             coder.mix_binary(true, cm, 1 << 20);
-            if seeded {
-                coder.seed_order2(&base.chunks(1024));
-            }
+            coder.seed_from(base.chunks(1024), false, seeded);
             coder
         };
         let matched = |i: usize| i.is_multiple_of(7).then(|| data[i] ^ 2);
@@ -1417,6 +1568,49 @@ mod tests {
             let mixed = order2_size_with(&base, &data, true, true);
             assert!(mixed < seeded, "{mixed} vs {seeded}");
             order2_size_with(&vec![0; 70 << 10], &data, true, true);
+        }
+    }
+
+    /// The seeds of every order-2 context against counts of the triples of the base sample's
+    /// pieces (each piece's last two bytes start none; no more than `O1_WIDE_SAMPLE`).
+    #[test]
+    fn order2_seeds_count_the_triples_of_the_base_sample() {
+        for len in [0, 1, 2, 3, 1000, 65_534, 65_535, 65_536, 65_537, 64 * 1024 + 63, 64 * 1100 + 37, 200_000] {
+            let mut base = sample(len, len as u64 + 1);
+            // Long runs of one pair too.
+            for b in base.iter_mut().skip(len / 3).take(len / 5) {
+                *b = 0x20;
+            }
+            let chunks = crate::codec::base_sample(&base, false, O2_SAMPLE_CHUNKS);
+            let mut counts = vec![[0u16; 256]; 1 << 16];
+            let mut budget = O1_WIDE_SAMPLE;
+            for c in chunks.clone() {
+                if budget == 0 {
+                    break;
+                }
+                let n = c.len().saturating_sub(2).min(budget);
+                budget -= n;
+                for i in 0..n {
+                    counts[usize::from(c[i]) << 8 | usize::from(c[i + 1])][usize::from(c[i + 2])] += 1;
+                }
+            }
+            let mut coder = LitCoder::new();
+            coder.mix_binary(true, false, 1 << 20);
+            coder.seed_from(chunks, false, true);
+            let Some(mut mix) = coder.mix.take() else {
+                panic!("a mixed coder");
+            };
+            for (ctx, counts) in counts.iter().enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                let (earlier, before) = ((ctx >> 8) as u8, ctx as u8);
+                let t = mix.table_index(before, earlier, &coder.o1_next);
+                let Some(cum) = mix.seeds_of(t) else {
+                    panic!("no seeds");
+                };
+                for (x, &n) in counts.iter().enumerate() {
+                    assert_eq!(cum[x + 1] - cum[x], n, "len {len} context {ctx:04x} byte {x}");
+                }
+            }
         }
     }
 

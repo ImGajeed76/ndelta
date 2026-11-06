@@ -885,9 +885,7 @@ impl Model {
             return;
         }
         if self.lit.mixes_order2() {
-            let sample = base_sample(base, false, crate::model::O2_SAMPLE_CHUNKS);
-            self.lit.seed_from(sample.clone(), false, true);
-            self.lit.seed_order2(&sample);
+            self.lit.seed_from(base_sample(base, false, crate::model::O2_SAMPLE_CHUNKS), false, true);
         } else {
             self.lit.seed_from(base_sample(base, self.p.arm64, SAMPLE_CHUNKS), self.p.arm64, false);
         }
@@ -1418,7 +1416,7 @@ const SAMPLE_CHUNK: usize = 1024;
 const SAMPLE_CHUNKS: usize = 4;
 
 /// Up to `chunks` evenly spaced chunks of the base, enough to estimate byte statistics.
-fn base_sample(base: &[u8], aligned: bool, chunks: usize) -> impl Iterator<Item = &[u8]> + Clone {
+pub(crate) fn base_sample(base: &[u8], aligned: bool, chunks: usize) -> impl Iterator<Item = &[u8]> + Clone {
     let whole = base.len() <= SAMPLE_CHUNK * chunks;
     let step = if whole {
         base.len().max(1)

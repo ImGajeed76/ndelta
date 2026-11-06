@@ -1112,7 +1112,7 @@ pub(crate) struct Config {
     /// (see `BINARY_SELF_STREAM`).
     binary_self_stream: bool,
     /// Text literals of every segment are coded with the mixed model's seeded order-2
-    /// contexts ([`crate::model::LitCoder::seed_order2`]), wherever smaller.
+    /// contexts ([`crate::model::LitCoder::seed_from`]), wherever smaller.
     text_order2: bool,
     /// Whether level 6's literals may be coded by context mixing (the `cm` feature,
     /// `Options::cm`).
