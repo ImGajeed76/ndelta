@@ -196,12 +196,17 @@ pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize
     left
 }
 
-/// The common prefix lengths of neighbours in the suffix array `sa` (Kasai et al.), of the text
-/// whose bytes `byte` gives, saturated; `rank` is the inverse of `sa`.
-#[allow(clippy::cast_possible_truncation)]
-fn prefix_lengths(sa: &[u32], rank: &[u32], byte: impl Fn(usize) -> u8) -> Vec<u16> {
+/// The common prefix lengths of neighbours in the suffix array `sa` (Kasai et al.) of the text
+/// `a` followed by `b`, saturated; `rank` is the inverse of `sa`. Each comparison runs inside
+/// the pieces the two suffixes start in, byte by byte without bounds checks (most stop within a
+/// few bytes); only one that reaches the end of a piece goes on across the join.
+#[allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
+fn prefix_lengths(sa: &[u32], rank: &[u32], (a, b): (&[u8], &[u8])) -> Vec<u16> {
     let n = sa.len();
-    let mut lcp = vec![0u16; n];
+    debug_assert_eq!(a.len() + b.len(), n);
+    let from = |i: usize| if i < a.len() { &a[i..] } else { &b[i - a.len()..] };
+    let byte = |i: usize| if i < a.len() { a[i] } else { b[i - a.len()] };
+    let mut lcp = crate::encode::filled(n, 0u16);
     let mut h = 0usize;
     for (p, &r) in rank.iter().enumerate() {
         let r = r as usize;
@@ -210,13 +215,29 @@ fn prefix_lengths(sa: &[u32], rank: &[u32], byte: impl Fn(usize) -> u8) -> Vec<u
             continue;
         }
         let q = sa[r - 1] as usize;
-        while p + h < n && q + h < n && byte(p + h) == byte(q + h) {
+        let (x, y) = (from(p), from(q));
+        let m = x.len().min(y.len());
+        while h < m && x[h] == y[h] {
             h += 1;
+        }
+        if h == m {
+            while p + h < n && q + h < n && byte(p + h) == byte(q + h) {
+                h += 1;
+            }
         }
         lcp[r] = u16::try_from(h).unwrap_or(u16::MAX);
         h = h.saturating_sub(1);
     }
     lcp
+}
+
+/// An encoder's lent pool keeps the arrays ([`crate::encode::give_vec`]).
+impl Drop for SaIndex {
+    fn drop(&mut self) {
+        crate::encode::give_vec(core::mem::take(&mut self.sa));
+        crate::encode::give_vec(core::mem::take(&mut self.lcp));
+        crate::encode::give_vec(core::mem::take(&mut self.rank));
+    }
 }
 
 impl SaIndex {
@@ -229,7 +250,7 @@ impl SaIndex {
             return None;
         }
         let mut held = Vec::with_capacity(left.len() + 1);
-        let mut text = Vec::with_capacity(base.len() + new.len());
+        let mut text = crate::encode::vec_for(base.len() + new.len());
         text.extend_from_slice(base);
         let mut at = 0;
         for (lo, hi) in left.iter().map(|s| (s.0, s.1)).chain([(new.len(), new.len())]) {
@@ -244,21 +265,25 @@ impl SaIndex {
         twins.sort_unstable_by_key(|s| s.2);
         let n = text.len();
         let sa = ndelta_sais::suffix_array(&text);
-        let mut rank = vec![0u32; n];
+        let mut rank = crate::encode::filled(n, 0u32);
         for (r, &p) in sa.iter().enumerate() {
             rank[p as usize] = r as u32;
         }
         let lcp = if twins.is_empty() {
             // The bytes are compared where they are: the copy would take as much memory as the
             // prefix lengths.
-            drop(text);
-            prefix_lengths(&sa, &rank, |p| if p < base.len() { base[p] } else { new[p - base.len()] })
+            crate::encode::give_vec(text);
+            prefix_lengths(&sa, &rank, (base, new))
         } else {
             // Without the stretches left out, base and text take less than the whole input.
-            prefix_lengths(&sa, &rank, |p| text[p])
+            let lcp = prefix_lengths(&sa, &rank, (&text, &[]));
+            crate::encode::give_vec(text);
+            lcp
         };
         rank.drain(..base.len());
-        rank.shrink_to_fit();
+        if !crate::encode::lent() {
+            rank.shrink_to_fit();
+        }
         debug_assert_eq!(rank.len(), new_held);
         Some(Self {
             sa,

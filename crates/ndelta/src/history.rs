@@ -231,11 +231,18 @@ struct Table {
     shift: u32,
 }
 
+/// An encoder's lent pool keeps the slots ([`crate::encode::give_vec`]).
+impl Drop for Table {
+    fn drop(&mut self) {
+        crate::encode::give_vec(core::mem::take(&mut self.slots));
+    }
+}
+
 impl Table {
     /// The table of `prints`; of equal ones the first.
     fn new(prints: &[u64]) -> Self {
         let size = (prints.len() * 2).next_power_of_two().max(64);
-        let mut table = Self { slots: vec![0; size], shift: 64 - size.trailing_zeros() };
+        let mut table = Self { slots: crate::encode::filled(size, 0), shift: 64 - size.trailing_zeros() };
         for (i, &f) in prints.iter().enumerate() {
             let mut at = table.home(f);
             loop {
@@ -256,26 +263,24 @@ impl Table {
     /// for each of `list` its place among them.
     fn distinct(list: &[u64]) -> (Vec<u64>, Self, Vec<u32>) {
         let size = (list.len() * 2).next_power_of_two().max(64);
-        let mut table = Self { slots: vec![0; size], shift: 64 - size.trailing_zeros() };
-        let mut prints = Vec::with_capacity(list.len());
-        let place = list
-            .iter()
-            .map(|&f| {
-                let mut at = table.home(f);
-                loop {
-                    match table.slots[at] {
-                        0 => {
-                            prints.push(f);
-                            let place = u32::try_from(prints.len()).expect("fingerprints of at most 64 GiB");
-                            table.slots[at] = place;
-                            break place - 1;
-                        }
-                        s if prints[s as usize - 1] == f => break s - 1,
-                        _ => at = (at + 1) & (size - 1),
+        let mut table = Self { slots: crate::encode::filled(size, 0), shift: 64 - size.trailing_zeros() };
+        let mut prints = crate::encode::vec_for(list.len());
+        let mut place = crate::encode::vec_for(list.len());
+        place.extend(list.iter().map(|&f| {
+            let mut at = table.home(f);
+            loop {
+                match table.slots[at] {
+                    0 => {
+                        prints.push(f);
+                        let place = u32::try_from(prints.len()).expect("fingerprints of at most 64 GiB");
+                        table.slots[at] = place;
+                        break place - 1;
                     }
+                    s if prints[s as usize - 1] == f => break s - 1,
+                    _ => at = (at + 1) & (size - 1),
                 }
-            })
-            .collect();
+            }
+        }));
         (prints, table, place)
     }
 
@@ -339,6 +344,13 @@ struct Cuts {
     table: Table,
 }
 
+/// An encoder's lent pool keeps the wanted cuts ([`crate::encode::give_vec`]).
+impl Drop for Cuts {
+    fn drop(&mut self) {
+        crate::encode::give_vec(core::mem::take(&mut self.wanted));
+    }
+}
+
 /// A version known by some of its cuts. An earlier (or later) version is compared with it,
 /// and where they match, the other one's cuts are its cuts (a cut depends on the 64 bytes up
 /// to it); only where they differ is the other one hashed, and it becomes known in turn. Each
@@ -369,13 +381,25 @@ enum Keep {
 /// The fingerprints of `new` and `new` known with all of them wanted (their places in the
 /// distinct ones).
 fn known_new(new: &[u8]) -> (Prints, Known<'_>) {
+    use crate::encode::{give_vec, vec_for};
     let (lanes, len) = lanes(new.len());
-    let mut lists: [Vec<(usize, u64)>; LANES] = Default::default();
+    // About one cut in 16 bytes.
+    let mut lists: [Vec<(usize, u64)>; LANES] = core::array::from_fn(|lane| if lane < lanes { vec_for(len / 16) } else { Vec::new() });
     for_each_print(new, |cut, f| lists[(cut / len).min(lanes - 1)].push((cut, f)));
-    let (cuts, list): (Vec<usize>, Vec<u64>) = lists.concat().into_iter().unzip();
+    let total = lists.iter().map(Vec::len).sum();
+    let (mut cuts, mut list) = (vec_for(total), vec_for(total));
+    for lane in &lists {
+        cuts.extend(lane.iter().map(|&(cut, _)| cut));
+        list.extend(lane.iter().map(|&(_, f)| f));
+    }
+    lists.into_iter().for_each(give_vec);
     let (distinct, table, place) = Table::distinct(&list);
-    let wanted = cuts.iter().copied().zip(place).collect();
-    let (anchored, anchors): (Vec<usize>, Vec<u64>) = cuts.into_iter().zip(list).filter(|&(_, f)| is_anchor(f)).unzip();
+    let mut wanted = vec_for(total);
+    wanted.extend(cuts.iter().copied().zip(place.iter().copied()));
+    give_vec(place);
+    let (anchored, anchors): (Vec<usize>, Vec<u64>) = cuts.iter().zip(&list).filter(|&(_, &f)| is_anchor(f)).map(|(&cut, &f)| (cut, f)).unzip();
+    give_vec(cuts);
+    give_vec(list);
     let cuts = Cuts { wanted, table: Table::new(&anchors), anchored, anchors };
     (Prints { distinct, table }, Known { data: new, cuts, shared: Vec::new(), reach: Vec::new() })
 }
@@ -714,7 +738,9 @@ fn picks(window: &[&[u8]], before: &[u8], new: &[u8]) -> Picks {
             chain.push(next);
             (k, (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect())
         });
-    pick(&missing, candidates)
+    let picked = pick(&missing, candidates);
+    crate::encode::give_vec(prints.distinct);
+    picked
 }
 
 /// Research: how far back each version is that `encode` would join (1 first, then the picked
@@ -804,6 +830,7 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
         0 => encode_one(before, new, options),
         _ => encode_one(&joined, new, options),
     });
+    crate::encode::give_vec(joined);
     let inner = both.pop().expect("two deltas");
     let alone = both.pop().expect("two deltas");
     let out = layered(&backs, &inner);
@@ -1213,14 +1240,14 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
         let mut picked = others.to_vec();
         picked.sort_unstable_by(|a, b| b.cmp(a));
         let backs: Vec<usize> = core::iter::once(1).chain(picked.iter().map(|&k| n - k)).collect();
-        let delta = layered(&backs, &encode_one(&join(versions, &backs, n), new, options));
+        let delta = layered(&backs, &encode_joined(versions, &backs, new, options));
         if delta.len() < best.len() {
             best = delta;
         }
     }
     if distinct.len() > 2 {
         let backs: Vec<usize> = distinct.iter().map(|&k| n - k).collect();
-        let delta = layered(&backs, &encode_one(&join(versions, &backs, n), new, options));
+        let delta = layered(&backs, &encode_joined(versions, &backs, new, options));
         if delta.len() < best.len() {
             best = delta;
         }
@@ -1231,7 +1258,19 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
 /// The versions `backs` back (increasing) joined, nearest first.
 fn join(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], n: usize) -> Vec<u8> {
     let parts: Vec<&[u8]> = backs.iter().map(|&b| versions[n - b].as_deref().expect("rebuilt")).collect();
-    parts.concat()
+    let mut joined = crate::encode::vec_for(parts.iter().map(|p| p.len()).sum());
+    for part in &parts {
+        joined.extend_from_slice(part);
+    }
+    joined
+}
+
+/// [`encode_one`] after the versions `backs` back joined ([`join`]).
+fn encode_joined(versions: &[Option<Cow<'_, [u8]>>], backs: &[usize], new: &[u8], options: Options) -> Vec<u8> {
+    let joined = join(versions, backs, versions.len());
+    let delta = encode_one(&joined, new, options);
+    crate::encode::give_vec(joined);
+    delta
 }
 
 /// The layer's header naming the versions `backs` back (increasing), then `inner`: one byte for

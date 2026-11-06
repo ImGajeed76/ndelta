@@ -191,13 +191,74 @@ pub(crate) struct Work {
     pub(crate) searched: u64,
 }
 
+/// The memory of an [`Approx`]: what [`Approx::renewed`] keeps.
+struct Tables {
+    changed: Vec<FineProb>,
+    diff: Vec<[FineProb; 256]>,
+    keys: Option<Box<KeyIndex>>,
+    word_relative: Vec<FineProb>,
+    relative_map: Vec<u64>,
+    absolute_map: Vec<(u32, u32)>,
+    correction_bits: Vec<FineProb>,
+}
+
+/// Flag contexts of a model with clusters or without.
+const fn flag_contexts(clusters: bool) -> usize {
+    FLAG_CONTEXTS * if clusters { CLUSTER_STATES } else { 1 }
+}
+
+/// `vec![x; n]` in the memory of `v` if it has any.
+fn refilled<T: Clone>(mut v: Vec<T>, n: usize, x: T) -> Vec<T> {
+    if v.capacity() == 0 {
+        return vec![x; n];
+    }
+    v.clear();
+    v.resize(n, x);
+    v
+}
+
 impl Approx {
     pub(crate) fn new(ahead: bool, clusters: bool) -> Self {
+        let tables = Tables {
+            changed: vec![0; flag_contexts(clusters)],
+            diff: vec![[0; 256]; DIFF_CONTEXTS],
+            keys: None,
+            word_relative: vec![0; 512],
+            relative_map: Vec::new(),
+            absolute_map: Vec::new(),
+            correction_bits: vec![0; 2 * 16 * 16],
+        };
+        Self::with_tables(ahead, clusters, tables)
+    }
+
+    /// [`Approx::new`] in the memory of this model, which is done (an encoder's kept one,
+    /// [`crate::encode`]): its tables cleared instead of allocated again.
+    pub(crate) fn renewed(self, ahead: bool, clusters: bool) -> Self {
+        let mut relative_map = self.relative_map;
+        let mut absolute_map = self.absolute_map;
+        relative_map.clear();
+        absolute_map.clear();
+        let tables = Tables {
+            changed: refilled(self.changed, flag_contexts(clusters), 0),
+            diff: refilled(self.diff, DIFF_CONTEXTS, [0; 256]),
+            keys: self.keys.map(|mut keys| {
+                keys.reset();
+                keys
+            }),
+            word_relative: refilled(self.word_relative, 512, 0),
+            relative_map,
+            absolute_map,
+            correction_bits: refilled(self.correction_bits, 2 * 16 * 16, 0),
+        };
+        Self::with_tables(ahead, clusters, tables)
+    }
+
+    fn with_tables(ahead: bool, clusters: bool, tables: Tables) -> Self {
         Self {
             ahead,
             exact: [0; 2],
-            changed: vec![0; FLAG_CONTEXTS * if clusters { CLUSTER_STATES } else { 1 }],
-            diff: vec![[0; 256]; DIFF_CONTEXTS],
+            changed: tables.changed,
+            diff: tables.diff,
             last_exact: false,
             changes: [0; 3],
             prev_changed: false,
@@ -216,26 +277,26 @@ impl Approx {
             byte_counts: None,
             last_miss: usize::MAX,
             missed: 0,
-            keys: None,
+            keys: tables.keys,
             words: [[0; WORDS]; 2],
             word_hit: [0; 2],
             last_hit: false,
             word_align: [0; WORD],
             word_index: [[0; WORDS]; 2],
-            word_relative: vec![0; 512],
+            word_relative: tables.word_relative,
             last_relative: false,
             pending: None,
-            relative_map: Vec::new(),
+            relative_map: tables.relative_map,
             arm: false,
             adrp_new: (usize::MAX, 0),
-            absolute_map: Vec::new(),
+            absolute_map: tables.absolute_map,
             word_mapped: [0; 8],
             last_mapped: false,
             word_which: [0; 2],
             word_exact: [0; 2],
             correction_sign: [0; 2],
             correction_length: [[0; 16]; 2],
-            correction_bits: vec![0; 2 * 16 * 16],
+            correction_bits: tables.correction_bits,
             predicting: false,
             started: false,
             predicting_bit: 0,
@@ -278,8 +339,8 @@ impl Approx {
         let pages = (base.len() >> PAGE_BITS) + 2;
         if self.relative_map.len() != pages * if self.arm { 2 } else { 1 } {
             self.arm = is_arm64(base);
-            self.relative_map = vec![0; pages * if self.arm { 2 } else { 1 }];
-            self.absolute_map = vec![(0, 0); 1 << ABS_BITS];
+            self.relative_map = refilled(core::mem::take(&mut self.relative_map), pages * if self.arm { 2 } else { 1 }, 0);
+            self.absolute_map = refilled(core::mem::take(&mut self.absolute_map), 1 << ABS_BITS, (0, 0));
             if !self.clusters {
                 let (code, classes) = if self.arm {
                     (crate::filter::code_ranges(base), ARM_CLASSES)
@@ -287,7 +348,7 @@ impl Approx {
                     (crate::filter::x86_code_ranges(base), FIELD_CLASSES)
                 };
                 if !code.is_empty() {
-                    self.changed = vec![0; FLAG_CONTEXTS * classes];
+                    self.changed = refilled(core::mem::take(&mut self.changed), FLAG_CONTEXTS * classes, 0);
                     self.code = Some(code);
                 }
             }
@@ -2441,6 +2502,13 @@ impl KeyIndex {
             last: unset(),
             next: unset(),
         }
+    }
+
+    /// Back to the state [`KeyIndex::new`] makes.
+    fn reset(&mut self) {
+        (self.lo, self.hi) = (usize::MAX, 0);
+        self.last.fill(NONE);
+        self.next.fill(NONE);
     }
 
     /// Whether position `at` is linked.

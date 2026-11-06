@@ -2882,13 +2882,22 @@ impl LiteralMode {
 
     /// For approximate copies, the model that codes their differences.
     pub(crate) fn approximate(self) -> Option<crate::approx::Approx> {
+        self.approximate_reusing(None)
+    }
+
+    /// [`LiteralMode::approximate`] in the memory of `old`, a model that is done, if given.
+    pub(crate) fn approximate_reusing(self, old: Option<crate::approx::Approx>) -> Option<crate::approx::Approx> {
         use crate::approx::Approx;
-        match self {
-            Self::Approximate | Self::InlineApproximate => Some(Approx::new(false, false)),
-            Self::ApproximateAhead | Self::InlineApproximateAhead => Some(Approx::new(true, false)),
-            Self::ApproximateClusters => Some(Approx::new(false, true)),
-            Self::Raw | Self::Diffs | Self::Inline => None,
-        }
+        let (ahead, clusters) = match self {
+            Self::Approximate | Self::InlineApproximate => (false, false),
+            Self::ApproximateAhead | Self::InlineApproximateAhead => (true, false),
+            Self::ApproximateClusters => (false, true),
+            Self::Raw | Self::Diffs | Self::Inline => return None,
+        };
+        Some(match old {
+            Some(old) => old.renewed(ahead, clusters),
+            None => Approx::new(ahead, clusters),
+        })
     }
 }
 

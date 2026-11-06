@@ -4,8 +4,11 @@
 //! encodes. `check` encodes each both ways and compares the deltas. Env `FREED`: one 8 MB
 //! buffer dropped first.
 //!
-//! Usage: encloop pairs <list: lines "base<TAB>delta<TAB>new"> <level> plain|reuse|check|load
-//!        encloop history <list: lines "dir n", versions dir/v0..> <level> plain|reuse|check|load
+//! Usage: encloop pairs <list: lines "base<TAB>delta<TAB>new"> <level> <mode>
+//!        encloop history <list: lines "dir n", versions dir/v0..> <level> <mode>
+//!        encloop many <list as history> <level> <mode>: every later version after v0 (one base,
+//!        many new versions; env `MANY`: only the first that many)
+//! with <mode> plain|reuse|check|load
 
 #![allow(clippy::print_stdout, clippy::unwrap_used, clippy::cast_precision_loss)]
 
@@ -68,8 +71,11 @@ fn main() {
     let mode = args[3].as_str();
     let rounds: usize = std::env::var("ROUNDS").map_or(1, |r| r.parse().unwrap());
     let mut encoder = ndelta::Encoder::new();
+
     let mut out = Vec::new();
     let (mut n, mut bytes) = (0usize, 0usize);
+    // FNV-1a over the deltas, to compare binaries.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
     // `code(encoder, None)` is the plain function's delta, `code(encoder, Some(out))` the
     // encoder's into `out`.
     let mut one = |code: &Code, encoder: &mut ndelta::Encoder, new: &[u8]| {
@@ -84,6 +90,9 @@ fn main() {
                 assert!(plain == out, "deltas differ");
             }
             _ => return,
+        }
+        for &b in &out {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
         n += 1;
         bytes += new.len();
@@ -110,15 +119,30 @@ fn main() {
             }
         }
         report(n, bytes, a0, b0);
+        println!("deltas hash {hash:016x}");
+    } else if args[0] == "many" {
+        let chains = read_chains(&list);
+        let targets: usize = std::env::var("MANY").map_or(usize::MAX, |t| t.parse().unwrap());
+        let (a0, b0) = start();
+        for _ in 0..rounds {
+            for versions in &chains {
+                let base = &versions[0];
+                for new in versions[1..].iter().take(targets) {
+                    let call = |encoder: &mut ndelta::Encoder, into: Option<&mut Vec<u8>>| match into {
+                        None => ndelta::encode_with(&base[..], new, options),
+                        Some(into) => {
+                            encoder.encode_into(&base[..], new, options, into).unwrap();
+                            Vec::new()
+                        }
+                    };
+                    one(&call, &mut encoder, new);
+                }
+            }
+        }
+        report(n, bytes, a0, b0);
+        println!("deltas hash {hash:016x}");
     } else {
-        let chains: Vec<Vec<Vec<u8>>> = list
-            .lines()
-            .map(|l| {
-                let (dir, count) = l.rsplit_once(' ').unwrap();
-                let count: usize = count.trim().parse().unwrap();
-                (0..count).map(|k| std::fs::read(format!("{dir}/v{k}")).unwrap()).collect()
-            })
-            .collect();
+        let chains = read_chains(&list);
         let (a0, b0) = start();
         for _ in 0..rounds {
             for versions in &chains {
@@ -137,7 +161,19 @@ fn main() {
             }
         }
         report(n, bytes, a0, b0);
+        println!("deltas hash {hash:016x}");
     }
+}
+
+/// The versions of each history of a list (lines "dir n", versions dir/v0..).
+fn read_chains(list: &str) -> Vec<Vec<Vec<u8>>> {
+    list.lines()
+        .map(|l| {
+            let (dir, count) = l.rsplit_once(' ').unwrap();
+            let count: usize = count.trim().parse().unwrap();
+            (0..count).map(|k| std::fs::read(format!("{dir}/v{k}")).unwrap()).collect()
+        })
+        .collect()
 }
 
 fn start() -> (usize, usize) {
