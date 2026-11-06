@@ -652,7 +652,7 @@ impl<'a> Reader<'a> {
             overrun: false,
         };
         r.refill();
-        r.state = usize::try_from(r.bits(LOG)).map_err(|_| Error::Corrupt)?;
+        r.state = usize::try_from(r.bits_cold(LOG)).map_err(|_| Error::Corrupt)?;
         if r.overrun {
             return Err(Error::Truncated);
         }
@@ -738,6 +738,12 @@ impl<'a> Reader<'a> {
         }
         self.remaining -= count;
         (self.window >> (self.remaining - self.window_start)) & ((1u64 << count) - 1)
+    }
+
+    /// [`Reader::bits`] out of line: for headers, read once a delta.
+    #[inline(never)]
+    pub(crate) fn bits_cold(&mut self, count: u32) -> u64 {
+        self.bits(count)
     }
 
     #[inline(always)]

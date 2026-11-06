@@ -812,7 +812,7 @@ impl Model {
         Self {
             p: *OpProbs::trained(),
             lit: LitCoder::new(),
-            len_cache: core::array::from_fn(|_| core::array::from_fn(|_| Cell::new((0, u32::MAX)))),
+            len_cache: [const { [crate::model::STALE; LEN_CACHE] }; 5],
             len_rows: [[0; LEN_CACHE]; 5],
             len_rows_valid: [(u32::MAX, 0); 5],
             base_dist_prices: NumPrices::new(),

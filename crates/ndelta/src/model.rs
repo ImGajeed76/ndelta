@@ -195,13 +195,13 @@ pub(crate) struct NumPrices {
     top: [[core::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; SLOTS],
 }
 
+/// A price cache entry that holds no price (only ever copied into new caches).
+#[allow(clippy::declare_interior_mutable_const)]
+pub(crate) const STALE: core::cell::Cell<(u32, u32)> = core::cell::Cell::new((0, u32::MAX));
+
 impl NumPrices {
     pub(crate) fn new() -> Self {
-        let stale = || core::cell::Cell::new((0, u32::MAX));
-        Self {
-            slot: core::array::from_fn(|_| stale()),
-            top: core::array::from_fn(|_| core::array::from_fn(|_| stale())),
-        }
+        Self { slot: [STALE; SLOTS], top: [const { [STALE; 1 << MODELED_BITS] }; SLOTS] }
     }
 }
 

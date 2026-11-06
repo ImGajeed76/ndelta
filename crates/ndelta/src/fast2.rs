@@ -876,7 +876,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Tables, bool), Error> 
     while g < groups_of(words) {
         let mut group = Group { tables: Vec::new(), of: Vec::with_capacity(CONTEXTS[g]) };
         let mut shared = None;
-        if r.bits(1) == 1 {
+        if r.bits_cold(1) == 1 {
             let entries = crate::fast::read_gamma(r)?;
             if g == LITERALS && !words && entries == WORDS_MARK {
                 words = true;
@@ -892,7 +892,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Tables, bool), Error> 
             group.tables.push(crate::fast::read_compact_entries(r, alphabet(g, words), entries)?);
         }
         for _ in 0..CONTEXTS[g] {
-            group.of.push(if r.bits(1) == 1 {
+            group.of.push(if r.bits_cold(1) == 1 {
                 group.tables.push(crate::fast::read_compact_table(r, alphabet(g, words))?);
                 Some(u16::try_from(group.tables.len() - 1).map_err(|_| Error::Corrupt)?)
             } else {
@@ -1013,7 +1013,7 @@ pub(crate) fn decode(
     crate::tune::work::add("fast2", &[("bytes", r.remaining_bytes() as u64)]);
     let (tables, words) = read_tables(&mut r)?;
     let s = states(&tables, crate::fast::build_after(r.remaining_bytes()));
-    if r.bits(1) == 0 {
+    if r.bits_cold(1) == 0 {
         return decode_ops(base, One(r), s, (new_len, cursor, words), out);
     }
     let mut sizes = [0usize; GROUPS - 1];

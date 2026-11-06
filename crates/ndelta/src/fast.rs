@@ -1782,20 +1782,20 @@ impl Prices {
 /// dictionary words.
 fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> {
     let mut fitted = Fitted::default();
-    if r.bits(1) == 0 {
+    if r.bits_cold(1) == 0 {
         return Ok((fitted, false));
     }
     let mut modes = [0u64; GROUPS];
-    modes[RUNS_GROUP] = r.bits(2);
+    modes[RUNS_GROUP] = r.bits_cold(2);
     if modes[RUNS_GROUP] == GROUP_WORDS {
         return Ok((fitted, true));
     }
     for mode in &mut modes[RUNS_GROUP + 1..] {
-        *mode = r.bits(2);
+        *mode = r.bits_cold(2);
     }
     let words = modes[LITERALS_GROUP] == GROUP_WORDS;
     if words {
-        modes[LITERALS_GROUP] = r.bits(2);
+        modes[LITERALS_GROUP] = r.bits_cold(2);
     }
     for (g, &mode) in modes.iter().enumerate() {
         match mode {
@@ -1804,7 +1804,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> 
             GROUP_PER_CONTEXT => {
                 let mut tables = Vec::with_capacity(CONTEXTS[g]);
                 for _ in 0..CONTEXTS[g] {
-                    tables.push(if r.bits(1) == 1 {
+                    tables.push(if r.bits_cold(1) == 1 {
                         Some(read_table(r, alphabet(g, words))?)
                     } else {
                         None
@@ -1821,7 +1821,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> 
 pub(crate) fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error> {
     let mut value = 0u64;
     for shift in (0..63).step_by(7) {
-        let byte = r.bits(8);
+        let byte = r.bits_cold(8);
         value |= (byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return usize::try_from(value).map_err(|_| Error::Corrupt);
@@ -2392,10 +2392,10 @@ pub(crate) fn decode_into(
         return Ok(out);
     }
     let mut r = crate::fse::Reader::new(data)?;
-    let mut set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+    let mut set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
     let approx_layout = set == APPROX_SET;
     if approx_layout {
-        set = usize::try_from(r.bits(SET_BITS)).map_err(|_| Error::Corrupt)?;
+        set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
         if set == APPROX_SET {
             return crate::fast2::decode(base, r, new_len, cursor, out);
         }
@@ -2681,9 +2681,9 @@ fn read_approx<'a>(
         .gaps(gaps);
     let mut probs = Vec::with_capacity(model.decisions());
     for _ in 0..model.decisions() {
-        probs.push(if r.bits(1) == 1 {
+        probs.push(if r.bits_cold(1) == 1 {
             #[allow(clippy::cast_possible_truncation)]
-            crate::fast_approx::code_probability(r.bits(9) as u32)
+            crate::fast_approx::code_probability(r.bits_cold(9) as u32)
         } else {
             1 << 15
         });
@@ -2692,7 +2692,7 @@ fn read_approx<'a>(
     for g in 0..FIELD_GROUPS - 1 + usize::from(gaps) {
         let mut group = Vec::with_capacity(FIELD_CONTEXTS[g]);
         for ctx in 0..FIELD_CONTEXTS[g] {
-            group.push(if field_context_in(g, ctx, gaps) && r.bits(1) == 1 {
+            group.push(if field_context_in(g, ctx, gaps) && r.bits_cold(1) == 1 {
                 Some(read_compact_table(r, FIELD_ALPHABETS[g])?)
             } else {
                 None
