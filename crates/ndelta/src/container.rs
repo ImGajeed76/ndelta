@@ -854,38 +854,43 @@ pub(crate) type RemapTable<'a> = (usize, u8, &'a [u8]);
 /// Kinds of maps.
 const DEX_MAPS: u8 = 0;
 const CLASS_MAPS: u8 = 1;
+/// DEX maps rewriting the references of annotations and encoded arrays too (as filter
+/// [`crate::filter::DEX_VALUES`]).
+const DEX_VALUE_MAPS: u8 = 2;
 
 /// Maps of a base stream's references into the numbering of the new stream paired with it.
 enum Maps {
-    Dex(crate::dex::Maps),
+    /// DEX maps, and whether they reach annotations and encoded arrays.
+    Dex(crate::dex::Maps, bool),
     Class(crate::jclass::Maps),
 }
 
 impl Maps {
     fn kind(&self) -> u8 {
         match self {
-            Self::Dex(_) => DEX_MAPS,
+            Self::Dex(_, false) => DEX_MAPS,
+            Self::Dex(_, true) => DEX_VALUE_MAPS,
             Self::Class(_) => CLASS_MAPS,
         }
     }
 
     fn write(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Dex(maps) => crate::dex::write_maps(maps, out),
+            Self::Dex(maps, _) => crate::dex::write_maps(maps, out),
             Self::Class(maps) => crate::jclass::write_maps(maps, out),
         }
     }
 
     fn remap(&self, base: &[u8]) -> Vec<u8> {
         match self {
-            Self::Dex(maps) => crate::dex::remap(base, maps),
+            Self::Dex(maps, values) => crate::dex::remap(base, maps, *values),
             Self::Class(maps) => crate::jclass::remap(base, maps),
         }
     }
 
     fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
         match kind {
-            DEX_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?)),
+            DEX_MAPS | DEX_VALUE_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?, kind == DEX_VALUE_MAPS)),
             CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
             _ => Err(Error::Corrupt),
         }
@@ -1165,7 +1170,7 @@ pub(crate) fn encode(
         if options.jvm_maps() {
             let mut pairs: Vec<(usize, Maps)> = dex_pairs(&base_plains, &plains, threads)
                 .into_iter()
-                .map(|(k, maps)| (k, Maps::Dex(maps)))
+                .map(|(k, maps)| (k, Maps::Dex(maps, true)))
                 .collect();
             let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
             pairs.extend(

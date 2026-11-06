@@ -636,6 +636,17 @@ fn stored_layer_deltas_decode_and_are_written_again() {
     }
 }
 
+/// DEX deltas of filter 3, written before filter 9 rewrote annotations too, still decode.
+#[test]
+fn stored_filter3_dex_deltas_decode() {
+    let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
+    for level in [1, 3, 5] {
+        let stored = std::fs::read(golden(&format!("dex-filter3-{level}.delta"))).unwrap();
+        assert_eq!(stored[..2], [0x20, 3]);
+        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "level {level}");
+    }
+}
+
 /// Large binary data in segments (four threads) and through the stream encoder.
 #[test]
 fn stored_large_deltas_decode_and_are_written_again() {
