@@ -1694,12 +1694,24 @@ pub(crate) fn arm_shift_word(base: &[u8], q: usize, target: u32, shift: u32) -> 
 
 /// Which byte (1–4) of a 32-bit reference field in the x86-64 code ranges `code` of `base`
 /// position `q` is, or 0.
-#[inline]
+#[cfg(test)]
 pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usize {
     let Some(&(start, _)) = code.iter().find(|r| (r.0..r.1).contains(&q)) else {
         return 0;
     };
     class_in(base, start, q)
+}
+
+/// Where the 32-bit reference field of the x86-64 code ranges `code` of `base` that position
+/// `q` lies in ends, if it does, no further than its code range or the next one's start:
+/// every position from `q` up to there has a nonzero [`field_class`].
+#[inline]
+pub(crate) fn field_end(base: &[u8], code: &[(usize, usize)], q: usize) -> Option<usize> {
+    let &(start, end) = code.iter().find(|r| (r.0..r.1).contains(&q))?;
+    match class_in(base, start, q) {
+        0 => None,
+        class => Some(code.iter().map(|r| r.0).filter(|&s| s > q).fold((q + 5 - class).min(end), usize::min)),
+    }
 }
 
 /// The flag class of base position `q` in the code ranges `code`: [`arm_class`] on ARM64
@@ -2583,6 +2595,29 @@ mod tests {
             let want = (0..BLOCK).fold(0u64, |m, j| m | u64::from(can_lead(window[j], window[j + 1])) << j);
             assert_eq!(lead_mask(window), want, "{at}");
             assert_eq!(lead_mask_swar(window), want, "{at}");
+        }
+    }
+
+    #[test]
+    fn field_ends_are_field_classes() {
+        let mut base = code_like(1 << 14);
+        // Calls every 13 bytes, some of them across the ranges' edges.
+        for k in (64..base.len() - 8).step_by(13) {
+            base[k] = 0xe8;
+            base[k + 1..k + 5].copy_from_slice(&0x100u32.to_le_bytes());
+        }
+        for code in [vec![(1000, 9000), (8990, 12000), (12003, 16000)], vec![(5000, 6000), (1000, 9000)]] {
+            let mut fields = 0;
+            for q in 0..base.len() {
+                let end = super::field_end(&base, &code, q);
+                assert_eq!(end.is_some(), field_class(&base, &code, q) != 0, "{q}");
+                if let Some(end) = end {
+                    assert!(end > q && end <= q + 4, "{q}");
+                    assert!((q..end).all(|x| field_class(&base, &code, x) != 0), "{q}");
+                    fields += 1;
+                }
+            }
+            assert!(fields > 1000, "{fields}");
         }
     }
 

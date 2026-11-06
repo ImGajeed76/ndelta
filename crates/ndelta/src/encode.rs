@@ -2971,9 +2971,9 @@ impl Parser<'_> {
             if k == limit {
                 break;
             }
-            if crate::approx::field_class(self.base, self.code, q + k) != 0 {
+            if let Some(end) = crate::approx::field_end(self.base, self.code, q + k) {
                 changed += 1;
-                k += 1;
+                k = (end - q).min(limit);
                 continue;
             }
             // An absolute pointer into the image (PE), changed with what it points to.
