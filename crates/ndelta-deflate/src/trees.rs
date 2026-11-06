@@ -272,6 +272,11 @@ pub(crate) fn gzip_stop(symbols: usize, dist_freq: &[u32], in_length: usize) -> 
     copies < symbols as u64 / 2 && bits >> 3 < in_length as u64 / 2
 }
 
+/// A node in zlib's heap, ordered by frequency, then depth: the node number in the low 16 bits.
+const fn entry(freq: u32, depth: u8, node: usize) -> u64 {
+    (freq as u64) << 24 | (depth as u64) << 16 | node as u64
+}
+
 /// The block being collected and the stream written so far.
 pub(crate) struct Blocks {
     lit: Tree,
@@ -281,10 +286,10 @@ pub(crate) struct Blocks {
     syms: Vec<(u16, u8)>,
     /// The block ends when it holds this many symbols.
     sym_end: usize,
-    heap: [usize; HEAP_SIZE + 1],
+    /// zlib's heap: in `1..=heap_len` [`entry`]s, from `heap_max` on the nodes in order.
+    heap: [u64; HEAP_SIZE + 1],
     heap_len: usize,
     heap_max: usize,
-    depth: [u8; HEAP_SIZE],
     bl_count: [u16; MAX_BITS + 1],
     /// Bits of the block with its own codes and with the fixed ones (zlib's `opt_len` and
     /// `static_len`; wrapping as zlib's unsigned longs do).
@@ -308,7 +313,6 @@ impl Blocks {
             heap: [0; HEAP_SIZE + 1],
             heap_len: 0,
             heap_max: 0,
-            depth: [0; HEAP_SIZE],
             bl_count: [0; MAX_BITS + 1],
             opt_len: 0,
             static_len: 0,
@@ -366,18 +370,17 @@ impl Blocks {
         !self.syms.is_empty()
     }
 
-    fn smaller(&self, tree: &Tree, n: usize, m: usize) -> bool {
-        tree.freq[n] < tree.freq[m] || (tree.freq[n] == tree.freq[m] && self.depth[n] <= self.depth[m])
-    }
-
-    fn down_heap(&mut self, tree: &Tree, mut k: usize) {
+    fn down_heap(&mut self, mut k: usize) {
+        // zlib's `smaller`: frequency, then depth, no greater (the node numbers below them
+        // left out of the comparison).
+        let smaller = |a: u64, b: u64| a <= b | 0xffff;
         let v = self.heap[k];
         let mut j = k << 1;
         while j <= self.heap_len {
-            if j < self.heap_len && self.smaller(tree, self.heap[j + 1], self.heap[j]) {
+            if j < self.heap_len && smaller(self.heap[j + 1], self.heap[j]) {
                 j += 1;
             }
-            if self.smaller(tree, v, self.heap[j]) {
+            if smaller(v, self.heap[j]) {
                 break;
             }
             self.heap[k] = self.heap[j];
@@ -397,12 +400,11 @@ impl Blocks {
                 tree.len[n] = 0;
             } else {
                 self.heap_len += 1;
-                self.heap[self.heap_len] = n;
+                self.heap[self.heap_len] = entry(tree.freq[n], 0, n);
                 #[allow(clippy::cast_possible_wrap)]
                 {
                     max_code = n as isize;
                 }
-                self.depth[n] = 0;
             }
         }
         // At least two codes: zlib adds symbol 0 or 1 (or 2) with a frequency of one.
@@ -414,9 +416,8 @@ impl Blocks {
                 0
             };
             self.heap_len += 1;
-            self.heap[self.heap_len] = node;
+            self.heap[self.heap_len] = entry(1, 0, node);
             tree.freq[node] = 1;
-            self.depth[node] = 0;
             self.opt_len = self.opt_len.wrapping_sub(1);
             if let Some(fixed) = tree.fixed {
                 self.static_len = self.static_len.wrapping_sub(u64::from(fixed[node]));
@@ -424,35 +425,35 @@ impl Blocks {
         }
         tree.max_code = max_code.unsigned_abs();
         for n in (1..=self.heap_len / 2).rev() {
-            self.down_heap(tree, n);
+            self.down_heap(n);
         }
         let mut node = tree.elems;
+        #[allow(clippy::cast_possible_truncation)]
         loop {
-            let n = self.heap[1];
+            let a = self.heap[1];
             self.heap[1] = self.heap[self.heap_len];
             self.heap_len -= 1;
-            self.down_heap(tree, 1);
-            let m = self.heap[1];
+            self.down_heap(1);
+            let b = self.heap[1];
+            let (n, m) = (a as u16, b as u16);
             self.heap_max -= 1;
-            self.heap[self.heap_max] = n;
+            self.heap[self.heap_max] = u64::from(n);
             self.heap_max -= 1;
-            self.heap[self.heap_max] = m;
+            self.heap[self.heap_max] = u64::from(m);
+            let (n, m) = (usize::from(n), usize::from(m));
             tree.freq[node] = tree.freq[n] + tree.freq[m];
-            self.depth[node] = self.depth[n].max(self.depth[m]) + 1;
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                tree.dad[n] = node as u16;
-                tree.dad[m] = node as u16;
-            }
-            self.heap[1] = node;
+            let depth = ((a >> 16) as u8).max((b >> 16) as u8) + 1;
+            tree.dad[n] = node as u16;
+            tree.dad[m] = node as u16;
+            self.heap[1] = entry(tree.freq[node], depth, node);
             node += 1;
-            self.down_heap(tree, 1);
+            self.down_heap(1);
             if self.heap_len < 2 {
                 break;
             }
         }
         self.heap_max -= 1;
-        self.heap[self.heap_max] = self.heap[1];
+        self.heap[self.heap_max] = self.heap[1] & 0xffff;
         self.bit_lengths(tree);
         let mut count = [0u16; MAX_BITS + 1];
         count.copy_from_slice(&self.bl_count);
@@ -474,11 +475,13 @@ impl Blocks {
     /// Code lengths from the tree's shape, limited to `max_length` as zlib limits them.
     fn bit_lengths(&mut self, tree: &mut Tree) {
         self.bl_count = [0; MAX_BITS + 1];
-        tree.len[self.heap[self.heap_max]] = 0;
+        #[allow(clippy::cast_possible_truncation)]
+        let node = |e: u64| e as usize;
+        tree.len[node(self.heap[self.heap_max])] = 0;
         let mut overflow = 0i32;
         let mut h = self.heap_max + 1;
         while h < HEAP_SIZE {
-            let n = self.heap[h];
+            let n = node(self.heap[h]);
             h += 1;
             let mut bits = usize::from(tree.len[usize::from(tree.dad[n])]) + 1;
             if bits > tree.max_length {
@@ -520,7 +523,7 @@ impl Blocks {
             let mut n = self.bl_count[bits];
             while n != 0 {
                 h -= 1;
-                let m = self.heap[h];
+                let m = node(self.heap[h]);
                 if m > tree.max_code {
                     continue;
                 }
