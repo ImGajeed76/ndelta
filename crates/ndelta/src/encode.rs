@@ -4070,6 +4070,9 @@ pub(crate) struct Shared<'a> {
     /// A stream's base window: what [`Shared::slide_to`] extends.
     #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     slide: Option<Slide>,
+    /// Threads the encode may use: a coding of all of the new data that runs alone (not of a
+    /// segment) uses them.
+    threads: usize,
 }
 
 /// A base window indexed as it slides: its span and bounds, the strides of the base and long
@@ -4265,6 +4268,7 @@ impl<'a> Shared<'a> {
             x86: crate::filter::x86_code_ranges(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
             slide: window.map(|window| Slide::new(window, dense)),
+            threads,
         };
         match new {
             Some(new) if text_sa => shared.with_text_sa(new, sa_cell),
@@ -4688,7 +4692,7 @@ impl<'a> Shared<'a> {
         if self.abandoned() {
             return ((Vec::new(), Layout::Fast), None);
         }
-        let (coding, timed) = self.code_ops_priced(new, &ops, cursor, cfg, inline, true, cfg.price_joins);
+        let (coding, timed) = self.code_ops_priced(new, &ops, cursor, cfg, inline, (true, cfg.price_joins), self.threads);
         (coding, timed.map(|t| t.time))
     }
 
@@ -5021,7 +5025,7 @@ impl<'a> Shared<'a> {
         cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
         cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
         let ops = canonical_ops(&absolute, 0);
-        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, false, cfg.price_joins);
+        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, (false, cfg.price_joins), threads);
         Some((coding, timed.map(|t| t.time)))
     }
 
@@ -5061,11 +5065,12 @@ impl<'a> Shared<'a> {
             .into_iter()
             .map(|p| crate::sync::Lock::new(Some(p)))
             .collect();
-        // The joined coding takes longest, so it goes first.
+        // The joined coding takes longest, so it goes first (on one thread: the segments' codings
+        // take the others).
         let codings = crate::parallel(starts.len() + 1, threads, |k| {
             if k == 0 {
                 let ops = canonical_ops(&absolute.lock().take().unwrap_or_default(), 0);
-                return self.code_ops_priced(new, &ops, 0, joined_cfg, None, false, joined_cfg.price_joins);
+                return self.code_ops_priced(new, &ops, 0, joined_cfg, None, (false, joined_cfg.price_joins), 1);
             }
             let taken = parsed[k - 1]
                 .lock()
@@ -5226,7 +5231,8 @@ impl<'a> Shared<'a> {
         self.code_ops_timed(new, ops, cursor, cfg, inline, try_approximate).0
     }
 
-    /// [`Shared::code_ops`] and, for a segment of the delta, what [`price_segments`] needs.
+    /// [`Shared::code_ops`] and, for a segment of the delta, what [`price_segments`] needs. A
+    /// coding of all of the new data uses the encode's threads.
     fn code_ops_timed(
         &self,
         new: &[u8],
@@ -5237,10 +5243,12 @@ impl<'a> Shared<'a> {
         try_approximate: bool,
     ) -> Coded {
         let priced = try_approximate && cfg.slowdown_price > 0 && new.len() != self.new_len;
-        self.code_ops_priced(new, ops, cursor, cfg, inline, try_approximate, priced)
+        let threads = if new.len() == self.new_len { self.threads } else { 1 };
+        self.code_ops_priced(new, ops, cursor, cfg, inline, (try_approximate, priced), threads)
     }
 
-    /// [`Shared::code_ops`] and, if `priced`, the coding's [`Timed`].
+    /// [`Shared::code_ops`] and, if `priced`, the coding's [`Timed`]; the fast layout's on up
+    /// to `threads` threads.
     #[allow(clippy::too_many_arguments)]
     fn code_ops_priced(
         &self,
@@ -5249,14 +5257,14 @@ impl<'a> Shared<'a> {
         cursor: usize,
         cfg: Config,
         inline: Option<Vec<u8>>,
-        try_approximate: bool,
-        priced: bool,
+        (try_approximate, priced): (bool, bool),
+        threads: usize,
     ) -> Coded {
         let models = self.inline_models(cfg, new);
         let (coding, timed) = if models.mixed {
-            self.code_ops_mixed(new, ops, cursor, cfg, inline, try_approximate, models)
+            self.code_ops_mixed(new, ops, cursor, cfg, inline, (try_approximate, threads), models)
         } else {
-            self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models)
+            self.code_ops_with(new, ops, cursor, cfg, inline, (try_approximate, threads), models)
         };
         if !priced {
             return (coding, None);
@@ -5278,7 +5286,7 @@ impl<'a> Shared<'a> {
         cursor: usize,
         cfg: Config,
         inline: Option<Vec<u8>>,
-        try_approximate: bool,
+        (try_approximate, threads): (bool, usize),
         models: InlineModels,
     ) -> Coded {
         // A parse priced with the mixed model codes smaller with it (L5: same sizes, 3–5% less
@@ -5286,7 +5294,7 @@ impl<'a> Shared<'a> {
         // slowly, and keeps only where clearly smaller.
         let textual = self.looks_textual(new);
         if self.parses_mixed(cfg, new) && !textual {
-            return self.code_ops_with(new, ops, cursor, cfg, inline, try_approximate, models);
+            return self.code_ops_with(new, ops, cursor, cfg, inline, (try_approximate, threads), models);
         }
         let unmixed = InlineModels {
             mixed: false,
@@ -5299,8 +5307,8 @@ impl<'a> Shared<'a> {
         } else {
             (None, inline)
         };
-        let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, try_approximate, models);
-        let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, try_approximate, unmixed);
+        let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, (try_approximate, threads), models);
+        let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, (try_approximate, threads), unmixed);
         if plain.0.0.len() <= first.0.0.len() {
             plain
         } else {
@@ -5308,7 +5316,8 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// [`Shared::code_ops`] with the inline models `models`.
+    /// [`Shared::code_ops`] with the inline models `models`, the fast layout's on up to
+    /// `threads` threads.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn code_ops_with(
         &self,
@@ -5317,7 +5326,7 @@ impl<'a> Shared<'a> {
         cursor: usize,
         cfg: Config,
         inline: Option<Vec<u8>>,
-        try_approximate: bool,
+        (try_approximate, threads): (bool, usize),
         models: InlineModels,
     ) -> Coded {
         let base = self.base;
@@ -5376,7 +5385,7 @@ impl<'a> Shared<'a> {
             // decoded 5x faster). Executables' segments are 0.1-23% literals.
             let exact = canonical_ops(&exact_runs(base, new, &absolute_ops(ops, cursor)), cursor);
             let exact_cfg = Config { approx_parse: false, ..cfg };
-            return self.code_ops_with(new, &exact, cursor, exact_cfg, None, try_approximate, models);
+            return self.code_ops_with(new, &exact, cursor, exact_cfg, None, (try_approximate, threads), models);
         }
         if cfg.approx_parse {
             // Approximate copies are all it can be coded as: as parsed, and chained along
@@ -5409,14 +5418,14 @@ impl<'a> Shared<'a> {
             return (scanned, None);
         }
         if cfg.fast_slack == FAST_ALWAYS && self.looks_textual(new) {
-            return ((crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy).0, Layout::Fast), None);
+            return ((crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy, threads).0, Layout::Fast), None);
         }
         if cfg.fast {
             // Static tables fit text; other data keeps the adaptive coder unless the fast
             // layout is nearly as small.
             // Clustered literal contexts from level 2: at level 1 their encoding time (+7%)
             // costs 1:1 updates more than their size (-0.9%) saves.
-            let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy);
+            let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy, threads);
             let fast_work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
             // The fastest level codes text in the fast layout only: the adaptive one was never
             // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
@@ -5477,7 +5486,7 @@ impl<'a> Shared<'a> {
 /// `chosen`, or the fast layout's coding of `word_ops` (`ops` with their dictionary words) where
 /// smaller ([`Config::fast_trial`]).
 fn fast_if_smaller((base, new): (&[u8], &[u8]), ops: &[(Option<Src>, usize)], word_ops: &[(Option<Src>, usize)], cursor: usize, chosen: Chosen) -> Coded {
-    let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, true);
+    let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, true, 1);
     if fast.len() >= chosen.0.0.len() {
         return timed(chosen);
     }

@@ -781,6 +781,41 @@ fn table_from(freq: &[u16], alphabet: usize) -> Table {
     }
 }
 
+/// Symbol counts per group, context and symbol, for the groups that `fits` (with dictionary
+/// words if `words`), and their cost with the static tables per group and context.
+type Counts = (Vec<Vec<Vec<u32>>>, Vec<Vec<u64>>);
+
+fn empty_counts(fits: [bool; GROUPS], words: bool) -> Counts {
+    let counts = (0..GROUPS)
+        .map(|g| vec![vec![0; alphabet(g, words)]; if fits[g] { CONTEXTS[g] } else { 0 }])
+        .collect();
+    (counts, CONTEXTS.iter().map(|&n| vec![0; n]).collect())
+}
+
+/// Adds the symbols of `items` in the groups that `fits` to `counts`, by the contexts of
+/// static table set `set`.
+fn count_symbols(items: &[Item], set: usize, fits: [bool; GROUPS], words: bool, (counts, static_cost): &mut Counts) {
+    let static_tables = set_tables(set);
+    let static_prices = &all_prices()[set];
+    let word_prices = (words && fits[LITERALS_GROUP]).then(|| word_prices_of(set));
+    for item in items {
+        if let Item::Symbol { group, ctx, symbol } = *item
+            && usize::from(group) < GROUPS
+        {
+            let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
+            if fits[g] {
+                let cost = u64::from(match word_prices {
+                    Some(p) if g == LITERALS_GROUP => p.symbol(c, s),
+                    _ => static_prices.symbol(g, c, s),
+                });
+                let c = static_tables.context(g, c);
+                counts[g][c][s] += 1;
+                static_cost[g][c] += cost;
+            }
+        }
+    }
+}
+
 const GROUP_STATIC: u64 = 0;
 const GROUP_SINGLE: u64 = 1;
 const GROUP_PER_CONTEXT: u64 = 2;
@@ -789,9 +824,21 @@ const GROUP_PER_CONTEXT: u64 = 2;
 /// follow.
 const GROUP_WORDS: u64 = 3;
 
-/// The static table set under which `items` (with dictionary words if `words`) cost least,
-/// and the symbols per group.
-fn choose_set(items: &[Item], words: bool) -> (usize, [u64; GROUPS]) {
+/// The static table set under which `items` (with dictionary words if `words`), in chunks
+/// summed on up to `threads` threads, cost least, and the symbols per group.
+fn choose_set(items: &[Vec<Item>], words: bool, threads: usize) -> (usize, [u64; GROUPS]) {
+    let mut cost = [0u64; SETS.len()];
+    let mut used = [0u64; GROUPS];
+    for (c, u) in crate::parallel(items.len(), threads, |k| set_costs(&items[k], words)) {
+        cost.iter_mut().zip(c).for_each(|(total, c)| *total += c);
+        used.iter_mut().zip(u).for_each(|(total, u)| *total += u);
+    }
+    let set = (0..SETS.len()).min_by_key(|&k| (cost[k], k)).unwrap_or(0);
+    (set, used)
+}
+
+/// What `items` cost under each static table set, and the symbols per group.
+fn set_costs(items: &[Item], words: bool) -> ([u64; SETS.len()], [u64; GROUPS]) {
     let prices = all_prices();
     let mut cost = [0u64; SETS.len()];
     let mut used = [0u64; GROUPS];
@@ -810,14 +857,14 @@ fn choose_set(items: &[Item], words: bool) -> (usize, [u64; GROUPS]) {
             }
         }
     }
-    let set = (0..SETS.len()).min_by_key(|&k| (cost[k], k)).unwrap_or(0);
-    (set, used)
+    (cost, used)
 }
 
-/// Codes the collected items (with dictionary words if `words`), fitting tables to the delta
-/// where that is smaller.
-fn finish(items: &[Item], out: &mut Vec<u8>, words: bool) -> TableWork {
-    finish_with(items, out, None, words)
+/// Codes the collected items, in chunks (with dictionary words if `words`), fitting tables to
+/// the delta where that is smaller; the chunks are priced and counted on up to `threads`
+/// threads.
+fn finish(items: &[Vec<Item>], out: &mut Vec<u8>, words: bool, threads: usize) -> TableWork {
+    finish_with(items, out, None, words, threads)
 }
 
 /// What a fast-layout coding's tables cost to decode: contexts that decode with a static
@@ -853,32 +900,26 @@ impl TableWork {
 
 /// [`finish`], for the approximate layout when `approx` is given: its header items (after
 /// the groups' tables), its field tables, and the range-coded stream that goes in front.
-fn finish_with(items: &[Item], out: &mut Vec<u8>, approx: Option<ApproxParts>, words: bool) -> TableWork {
-    let (set, used) = choose_set(items, words);
+fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxParts>, words: bool, threads: usize) -> TableWork {
+    let (set, used) = choose_set(items, words, threads);
     let static_tables = set_tables(set);
-    let static_prices = &all_prices()[set];
     // Only groups with enough symbols may get tables of their own.
     let fits = used.map(|n| n >= FIT_MIN_GROUP);
-    let word_prices = (words && fits[LITERALS_GROUP]).then(|| word_prices_of(set));
-    let mut counts: Vec<Vec<Vec<u32>>> = (0..GROUPS)
-        .map(|g| vec![vec![0; alphabet(g, words)]; if fits[g] { CONTEXTS[g] } else { 0 }])
-        .collect();
-    let mut static_cost: Vec<Vec<u64>> = CONTEXTS.iter().map(|&n| vec![0; n]).collect();
+    let (mut counts, mut static_cost) = empty_counts(fits, words);
     if fits.contains(&true) {
-        for item in items {
-            if let Item::Symbol { group, ctx, symbol } = *item
-                && usize::from(group) < GROUPS
-            {
-                let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
-                if fits[g] {
-                    let cost = u64::from(match word_prices {
-                        Some(p) if g == LITERALS_GROUP => p.symbol(c, s),
-                        _ => static_prices.symbol(g, c, s),
-                    });
-                    let c = static_tables.context(g, c);
-                    counts[g][c][s] += 1;
-                    static_cost[g][c] += cost;
+        let chunks = crate::parallel(items.len(), threads, |k| {
+            let mut sums = empty_counts(fits, words);
+            count_symbols(&items[k], set, fits, words, &mut sums);
+            sums
+        });
+        for (chunk, chunk_cost) in chunks {
+            for (rows, chunk_rows) in counts.iter_mut().zip(chunk) {
+                for (row, chunk_row) in rows.iter_mut().zip(chunk_rows) {
+                    row.iter_mut().zip(chunk_row).for_each(|(n, k)| *n += k);
                 }
+            }
+            for (row, chunk_row) in static_cost.iter_mut().zip(chunk_cost) {
+                row.iter_mut().zip(chunk_row).for_each(|(n, k)| *n += k);
             }
         }
     }
@@ -1010,13 +1051,13 @@ struct ApproxParts {
     front: Vec<u8>,
 }
 
-/// Codes `header` and `items` with the static tables `t` (with the word tables, if the
-/// delta has dictionary words) where `fitted` brings none; `approx` for the approximate layout.
-/// Returns the symbols per context, and the ranks.
+/// Codes `header` and `items` (in chunks) with the static tables `t` (with the word tables, if
+/// the delta has dictionary words) where `fitted` brings none; `approx` for the approximate
+/// layout. Returns the symbols per context, and the ranks.
 #[allow(clippy::too_many_arguments)]
 fn write(
     header: &[Item],
-    items: &[Item],
+    items: &[Vec<Item>],
     (t, words): (&Tables, bool),
     fitted: &Fitted,
     field_tables: &[Vec<Option<Table>>],
@@ -1034,7 +1075,7 @@ fn write(
     if crate::tune::get("FASTSTATS", 0) == 1 {
         let mut bits = [0f64; 6];
         let mut n = [0u64; 6];
-        for item in items {
+        for item in items.iter().flatten() {
             match *item {
                 Item::Bits(_, count) => {
                     bits[5] += f64::from(count);
@@ -1060,46 +1101,52 @@ fn write(
     }
     let mut enc = crate::fse::Encoder::new();
     let mut ranks = 0;
-    for (k, item) in items.iter().rev().chain(header.iter().rev()).enumerate() {
-        match *item {
-            Item::Bits(value, count) => enc.bits(value, count),
-            Item::Symbol { group, ctx, symbol } => {
-                let g = usize::from(group);
-                if g == RANKS_GROUP {
-                    let table = rank_table().full();
-                    enc.symbol(&table.fse, symbol);
-                    ranks += 1;
-                    continue;
-                }
-                if g >= FIELD_GROUP {
-                    let table = field_tables[g - FIELD_GROUP][usize::from(ctx)]
-                        .as_ref()
-                        .expect("every field context in use has a table");
-                    enc.symbol(&table.fse, symbol);
-                    continue;
-                }
-                let c = t.context(g, usize::from(ctx));
-                counts[g][c] += 1;
-                let slot = match g {
-                    RUNS_GROUP => &mut runs[c],
-                    SOURCES_GROUP => &mut sources[c],
-                    LENGTHS_GROUP => &mut lengths[c],
-                    _ => &mut literals[c],
-                };
-                let table = *slot.get_or_insert_with(|| fitted.table((t, words), g, c));
-                if table.freq(usize::from(symbol)) == 0 {
-                    enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
-                    #[allow(clippy::cast_possible_truncation)]
-                    enc.symbol(&table.fse, table.escape as u16);
-                } else if k == 0
-                    && !approx
-                    && (g == LENGTHS_GROUP && usize::from(symbol) == LEN_REST
-                        || g == SOURCES_GROUP && usize::from(symbol) == SRC_SUFFIX)
-                {
-                    // A copy to the end, the last symbol decoded (see `LEN_REST`, `SRC_SUFFIX`).
-                    enc.last_symbol(&table.fse, symbol);
-                } else {
-                    enc.symbol(&table.fse, symbol);
+    // In reverse decoding order: the last item decoded first.
+    let parts: Vec<&[Item]> = items.iter().rev().map(Vec::as_slice).chain([header]).collect();
+    let mut first = true;
+    for part in &parts {
+        for item in part.iter().rev() {
+            let last = core::mem::replace(&mut first, false);
+            match *item {
+                Item::Bits(value, count) => enc.bits(value, count),
+                Item::Symbol { group, ctx, symbol } => {
+                    let g = usize::from(group);
+                    if g == RANKS_GROUP {
+                        let table = rank_table().full();
+                        enc.symbol(&table.fse, symbol);
+                        ranks += 1;
+                        continue;
+                    }
+                    if g >= FIELD_GROUP {
+                        let table = field_tables[g - FIELD_GROUP][usize::from(ctx)]
+                            .as_ref()
+                            .expect("every field context in use has a table");
+                        enc.symbol(&table.fse, symbol);
+                        continue;
+                    }
+                    let c = t.context(g, usize::from(ctx));
+                    counts[g][c] += 1;
+                    let slot = match g {
+                        RUNS_GROUP => &mut runs[c],
+                        SOURCES_GROUP => &mut sources[c],
+                        LENGTHS_GROUP => &mut lengths[c],
+                        _ => &mut literals[c],
+                    };
+                    let table = *slot.get_or_insert_with(|| fitted.table((t, words), g, c));
+                    if table.freq(usize::from(symbol)) == 0 {
+                        enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
+                        #[allow(clippy::cast_possible_truncation)]
+                        enc.symbol(&table.fse, table.escape as u16);
+                    } else if last
+                        && !approx
+                        && (g == LENGTHS_GROUP && usize::from(symbol) == LEN_REST
+                            || g == SOURCES_GROUP && usize::from(symbol) == SRC_SUFFIX)
+                    {
+                        // A copy to the end, the last symbol decoded (see `LEN_REST`, `SRC_SUFFIX`).
+                        enc.last_symbol(&table.fse, symbol);
+                    } else {
+                        enc.symbol(&table.fse, symbol);
+                    }
                 }
             }
         }
@@ -1127,20 +1174,44 @@ pub(crate) fn encode_smaller(
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     cluster: bool,
+    threads: usize,
 ) -> (Vec<u8>, TableWork) {
     let plain = crate::encode::without_words(ops);
+    let plain = plain.as_deref().filter(|_| crate::encode::word_count(ops) < crate::encode::FEW_WORDS);
+    let second = ops.len() >= SECOND_FORM_MIN_OPS;
+    let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+    if threads > 1 && second && literals + 4 * ops.len() >= 2 * CHUNK_ITEMS {
+        // On several threads the forms are coded at the same time, each in chunks on its
+        // share of them: the second form whole, then dropped where its estimate shows the
+        // first smaller, as one thread does without coding it.
+        let jobs = 2 + usize::from(plain.is_some());
+        let each = (threads / jobs).max(1);
+        let codings = crate::parallel(jobs, threads, |j| match j {
+            0 => (encode_with((base.len(), new), ops, cursor, Vec::new(), each).0, 0),
+            1 => crate::fast2::encode_estimated(base, new, ops, (cursor, cluster), each),
+            _ => (encode_with((base.len(), new), plain.unwrap_or_default(), cursor, Vec::new(), each).0, 0),
+        });
+        let mut codings = codings.into_iter();
+        let (Some((mut first, _)), Some((second, estimate))) = (codings.next(), codings.next()) else {
+            unreachable!("every job ran");
+        };
+        if let Some((without, _)) = codings.next()
+            && without.0.len() <= first.0.len()
+        {
+            first = without;
+        }
+        return if estimate < first.0.len() && second.0.len() < first.0.len() { second } else { first };
+    }
     // Each coding's items go into the memory of the one before (fresh memory is paged in).
-    let (mut first, mut room) = encode_with((base.len(), new), ops, cursor, Vec::new());
-    if let Some(plain) = plain.as_deref()
-        && crate::encode::word_count(ops) < crate::encode::FEW_WORDS
-    {
+    let (mut first, mut room) = encode_with((base.len(), new), ops, cursor, Vec::new(), 1);
+    if let Some(plain) = plain {
         let without;
-        (without, room) = encode_with((base.len(), new), plain, cursor, room);
+        (without, room) = encode_with((base.len(), new), plain, cursor, room, 1);
         if without.0.len() <= first.0.len() {
             first = without;
         }
     }
-    if ops.len() < SECOND_FORM_MIN_OPS {
+    if !second {
         return first;
     }
     // Only a smaller coding is wanted: not coded where its estimate shows it is not.
@@ -1153,25 +1224,36 @@ pub(crate) fn encode_smaller(
 /// [`encode_with`] in fresh memory.
 #[cfg(test)]
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<u8>, TableWork) {
-    encode_with((0, new), ops, cursor, Vec::new()).0
+    encode_with((0, new), ops, cursor, Vec::new(), 1).0
 }
 
 /// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
-/// layout, with their items in `room` (emptied first), which it gives back.
+/// layout, with their items in `room` (emptied first), which it gives back; their items written,
+/// counted and priced in chunks on up to `threads` threads ([`chunk_starts`]).
 fn encode_with(
     (base_len, new): (usize, &[u8]),
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     room: Vec<Item>,
+    threads: usize,
 ) -> ((Vec<u8>, TableWork), Vec<Item>) {
-    let w = write_ops((base_len, new), ops, cursor, None, room);
+    let starts = if threads > 1 { chunk_starts(new.len(), ops, cursor, threads) } else { vec![Start::at(cursor)] };
+    let end = |c: usize| starts.get(c + 1).map_or(ops.len(), |s| s.k);
+    let room = crate::sync::Lock::new(Some(room));
+    let written = crate::parallel(starts.len(), threads, |c| {
+        let room = if c == 0 { room.lock().take().unwrap_or_default() } else { Vec::new() };
+        write_ops((base_len, new), ops, &starts[c], end(c), None, room)
+    });
+    let words = written.iter().any(|w| w.words);
+    let mut items: Vec<Vec<Item>> = written.into_iter().map(|w| w.items).collect();
     #[cfg(feature = "research")]
-    if w.words && crate::tune::get("WORDDUMP", 0) == 1 {
-        dump_words(&w.items);
+    if words && crate::tune::get("WORDDUMP", 0) == 1 {
+        dump_words(&items.concat());
     }
-    let mut out = Vec::with_capacity(16 + w.items.len());
-    let work = finish(&w.items, &mut out, w.words);
-    ((out, work), w.items)
+    let len: usize = items.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(16 + len);
+    let work = finish(&items, &mut out, words, threads);
+    ((out, work), items.swap_remove(0))
 }
 
 /// Research: the literals and words per literal-context value and the rank codes of `items`,
@@ -1245,7 +1327,7 @@ fn encode_approx_in(
         .gaps(gaps)
         .with_filter();
     let mut decisions = Vec::new();
-    let w = write_ops((base.len(), new), ops, cursor, Some((base, &mut model, &mut decisions)), Vec::new());
+    let w = write_ops((base.len(), new), ops, &Start::at(cursor), ops.len(), Some((base, &mut model, &mut decisions)), Vec::new());
     let mut header = Vec::new();
     // The repeats, then the hot bytes: their count, then the gaps between them.
     // A value beyond the repeats marks fields placed by gaps.
@@ -1276,7 +1358,7 @@ fn encode_approx_in(
     put_number(&mut header, (front.len() - decisions_len) as u64);
     let mut out = Vec::with_capacity(16 + front.len() + w.items.len());
     finish_with(
-        &w.items,
+        &[w.items],
         &mut out,
         Some(ApproxParts {
             header,
@@ -1284,6 +1366,7 @@ fn encode_approx_in(
             front,
         }),
         false,
+        1,
     );
     out
 }
@@ -1402,27 +1485,91 @@ type ApproxWriter<'w> = (
     &'w mut Vec<crate::fast_approx::Decision>,
 );
 
-/// The items of `ops` in `room` (emptied first), with each base copy's differences if
-/// `approx` is given.
+/// Where a chunk of a coding's items starts (see [`chunk_starts`]): the operation, the position
+/// in the new data, the state there and the copies before it, and the last copy before it with
+/// its position and the state it was coded in.
+#[derive(Clone, Copy)]
+pub(crate) struct Start {
+    pub(crate) k: usize,
+    pub(crate) i: usize,
+    pub(crate) st: State,
+    copies: u64,
+    pub(crate) last: Option<(State, Src, usize, usize)>,
+}
+
+impl Start {
+    pub(crate) const fn at(cursor: usize) -> Self {
+        Self { k: 0, i: 0, st: State::at(cursor), copies: 0, last: None }
+    }
+}
+
+/// Items a chunk of a coding has at least ([`chunk_starts`]): the threads' start and the passes
+/// over their results cost about as much as coding a few thousand.
+pub(crate) const CHUNK_ITEMS: usize = 1 << 16;
+
+/// Starts of up to `chunks` chunks of the items of `ops` (for `new` from `cursor`), of about
+/// equal size and at least [`CHUNK_ITEMS`] each, each after a copy: the writers' loops start
+/// an operation there with the state that the operations before left. Each chunk's items can
+/// then be written, counted and priced on a thread of its own; all of it adds up to the same.
+pub(crate) fn chunk_starts(new_len: usize, ops: &[(Option<Src>, usize)], cursor: usize, chunks: usize) -> Vec<Start> {
+    let mut starts = vec![Start::at(cursor)];
+    // A literal has an item, a copy about four.
+    let weight = |&(src, len): &(Option<Src>, usize)| match src {
+        Some(s) if crate::codec::word_ref(s).is_none() => 4,
+        Some(_) => 3,
+        None => len,
+    };
+    let total: usize = ops.iter().map(weight).sum();
+    let size = (total / chunks.max(1)).max(CHUNK_ITEMS);
+    if total < 2 * size {
+        return starts;
+    }
+    let mut at = Start::at(cursor);
+    let (mut run, mut done) = (0, 0);
+    for (k, op) in ops.iter().enumerate() {
+        done += weight(op);
+        match *op {
+            (Some(src), len) if crate::codec::word_ref(src).is_none() => {
+                if run > 0 {
+                    at.st.push_literals(run);
+                    run = 0;
+                }
+                at.copies += 1;
+                at.last = Some((at.st, src, at.i, len));
+                at.st.apply(src, len);
+                at.i += len;
+                if done >= size * starts.len() && total - done >= size / 2 && at.i < new_len && k + 1 < ops.len() {
+                    starts.push(Start { k: k + 1, ..at });
+                }
+            }
+            (_, len) => {
+                run += len;
+                at.i += len;
+            }
+        }
+    }
+    starts
+}
+
+/// The items of `ops` from `start` up to operation `end` (`ops.len()`, or one after a copy) in
+/// `room` (emptied first), with each base copy's differences if `approx` is given.
 fn write_ops(
     (base_len, new): (usize, &[u8]),
     ops: &[(Option<Src>, usize)],
-    cursor: usize,
+    start: &Start,
+    end: usize,
     mut approx: Option<ApproxWriter<'_>>,
     room: Vec<Item>,
 ) -> Writer {
+    let Start { mut k, mut i, mut st, mut copies, .. } = *start;
     // Literals have an item each: room for them at once rather than grown into.
-    let literals: usize = if approx.is_none() { ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum() } else { 0 };
+    let literals: usize = if approx.is_none() { ops[k..end].iter().filter(|op| op.0.is_none()).map(|op| op.1).sum() } else { 0 };
     let mut items = room;
     items.clear();
-    items.reserve(ops.len() * 5 + literals);
+    items.reserve((end - k) * 5 + literals);
     let mut w = Writer { items, words: false };
     let mut fields = Vec::new();
-    let mut st = State::at(cursor);
-    let mut i = 0;
-    let mut k = 0;
-    let mut copies = 0;
-    while k < ops.len() || i < new.len() {
+    while k < end || end == ops.len() && i < new.len() {
         // A literal run holds the dictionary words among its literals.
         let mut run = 0;
         let from = k;

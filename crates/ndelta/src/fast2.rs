@@ -9,7 +9,7 @@ use crate::prelude::*;
 use crate::Error;
 use crate::codec::{DIAGONAL, NEAR_MIN_DIST, REPS, Src, State};
 use crate::fast::{FastState, Ops};
-use crate::fast::{Item, Table};
+use crate::fast::{Item, Start, Table};
 
 /// Lengths below `EXACT` have codes of their own; each power of two above is split into
 /// `1 << SUB_BITS` codes.
@@ -225,18 +225,18 @@ fn length(items: &mut Vec<Item>, group: usize, ctx: usize, value: u64) {
     bits(items, value, extra);
 }
 
-/// The items of `ops` in decoding order, and whether they have dictionary words.
-fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, room: Vec<Item>) -> (Vec<Item>, bool) {
+/// The items of `ops` from `start` up to operation `end` (`ops.len()`, or one after a copy) in
+/// decoding order, and whether they have dictionary words.
+fn write_ops(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], start: &Start, end: usize, room: Vec<Item>) -> (Vec<Item>, bool) {
+    let Start { mut k, mut i, mut st, last, .. } = *start;
     // Literals have an item each: room for them at once rather than grown into.
-    let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
+    let literals: usize = ops[k..end].iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
     let mut items = room;
     items.clear();
-    items.reserve(ops.len() * 4 + literals);
+    items.reserve((end - k) * 4 + literals);
     let mut words = false;
-    let mut st = State::at(cursor);
-    let (mut i, mut k) = (0, 0);
-    let mut after = None;
-    while k < ops.len() || i < new.len() {
+    let mut after = last.and_then(|(st, src, at, len)| after_copy(&st, src, at, len));
+    while k < end || end == ops.len() && i < new.len() {
         // A literal run holds the dictionary words among its literals.
         let mut run = 0;
         let from = k;
@@ -357,7 +357,7 @@ impl Fit {
     }
 }
 
-/// Fits the tables of `items`, describing them in `header`: per group whether it has a shared
+/// Fits the tables of `items` (in chunks, counted on up to `threads` threads), describing them in `header`: per group whether it has a shared
 /// table and that table, then per context whether it has its own and that table. A context
 /// gets its own where that is smaller than coding its symbols with the shared one. The literal
 /// group may instead have its contexts clustered ([`fit_clustered`]), where that is smaller.
@@ -365,26 +365,25 @@ impl Fit {
 /// flag and an entry count of 258 (more than its alphabet without them has) and is then that
 /// of its tables over the words' larger alphabet; the ranks' group follows the others. Also
 /// the items' size by those frequencies, raw bits included (in 1/65536 bits).
-fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> (Vec<Fit>, u64) {
-    // Each context's symbols in all, and their counts where it has any: most of the literal
-    // contexts have none, and clearing and passing over their counts took most of the fitting.
+fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, bool), threads: usize) -> (Vec<Fit>, u64) {
     let alphabets: Vec<usize> = (0..groups(words)).map(|g| alphabet(g, words)).collect();
-    let mut counts: Vec<Vec<Vec<u32>>> = (0..groups(words)).map(|g| vec![Vec::new(); CONTEXTS[g]]).collect();
-    let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
-    let mut raw = 0u64;
-    for item in items {
-        match *item {
-            Item::Symbol { group, ctx, symbol } => {
-                let (g, c) = (usize::from(group), usize::from(ctx));
-                let row = &mut counts[g][c];
+    let chunks = crate::parallel(items.len(), threads, |k| count(&items[k], &alphabets, words));
+    let mut chunks = chunks.into_iter();
+    let (mut counts, mut sums, mut raw) = chunks.next().unwrap_or_else(|| count(&[], &alphabets, words));
+    for (chunk_counts, chunk_sums, chunk_raw) in chunks {
+        for (rows, chunk_rows) in counts.iter_mut().zip(chunk_counts) {
+            for (row, chunk_row) in rows.iter_mut().zip(chunk_rows).filter(|(_, r)| !r.is_empty()) {
                 if row.is_empty() {
-                    *row = vec![0; alphabets[g]];
+                    *row = chunk_row;
+                } else {
+                    row.iter_mut().zip(chunk_row).for_each(|(n, k)| *n += k);
                 }
-                row[usize::from(symbol)] += 1;
-                sums[g][c] += 1;
             }
-            Item::Bits(_, n) => raw += u64::from(n),
         }
+        for (row, chunk_row) in sums.iter_mut().zip(chunk_sums) {
+            row.iter_mut().zip(chunk_row).for_each(|(n, k)| *n += k);
+        }
+        raw += chunk_raw;
     }
     #[cfg(feature = "research")]
     if crate::tune::get("FITDUMP", 0) == 1 {
@@ -424,6 +423,34 @@ fn fit(items: &[Item], header: &mut Vec<Item>, cluster: bool, words: bool) -> (V
         fits.push(best);
     }
     (fits, size)
+}
+
+/// Symbol counts per group, context and symbol (empty where none), per group and context, and
+/// raw bits ([`count`]).
+type Counted = (Vec<Vec<Vec<u32>>>, Vec<Vec<u32>>, u64);
+
+/// Each context's symbols of `items` per symbol where it has any (most of the literal contexts
+/// have none, and clearing and passing over their counts took most of the fitting) and in all,
+/// and their raw bits.
+fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
+    let mut counts: Vec<Vec<Vec<u32>>> = (0..groups(words)).map(|g| vec![Vec::new(); CONTEXTS[g]]).collect();
+    let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
+    let mut raw = 0u64;
+    for item in items {
+        match *item {
+            Item::Symbol { group, ctx, symbol } => {
+                let (g, c) = (usize::from(group), usize::from(ctx));
+                let row = &mut counts[g][c];
+                if row.is_empty() {
+                    *row = vec![0; alphabets[g]];
+                }
+                row[usize::from(symbol)] += 1;
+                sums[g][c] += 1;
+            }
+            Item::Bits(_, n) => raw += u64::from(n),
+        }
+    }
+    (counts, sums, raw)
 }
 
 /// The shared table and the contexts' own ones, as [`fit`] describes, for contexts with
@@ -665,7 +692,7 @@ pub(crate) fn encode(
     cluster: bool,
 ) -> (Vec<u8>, crate::fast::TableWork) {
     let mut work = crate::fast::TableWork::default();
-    let coded = encode_in(base, new, ops, cursor, (None, Vec::new(), None), cluster, Some(&mut work)).expect("no limit");
+    let coded = encode_in(base, new, ops, (cursor, cluster), (None, Vec::new(), None), Some(&mut work), 1).expect("no limit").0;
     (coded, work)
 }
 
@@ -685,34 +712,59 @@ pub(crate) fn encode_below(
     limit: usize,
 ) -> Option<(Vec<u8>, crate::fast::TableWork)> {
     let mut work = crate::fast::TableWork::default();
-    let coded = encode_in(base, new, ops, cursor, (None, room, Some(limit)), cluster, Some(&mut work))?;
+    let coded = encode_in(base, new, ops, (cursor, cluster), (None, room, Some(limit)), Some(&mut work), 1)?.0;
     Some((coded, work))
 }
 
+/// [`encode_below`] without a limit, its items written, counted and coded in chunks on up to
+/// `threads` threads; also its size estimate in bytes, which `encode_below` compares with its
+/// limit.
+pub(crate) fn encode_estimated(
+    base: &[u8],
+    new: &[u8],
+    ops: &[(Option<Src>, usize)],
+    (cursor, cluster): (usize, bool),
+    threads: usize,
+) -> ((Vec<u8>, crate::fast::TableWork), usize) {
+    let mut work = crate::fast::TableWork::default();
+    let (coded, estimate) = encode_in(base, new, ops, (cursor, cluster), (None, Vec::new(), None), Some(&mut work), threads).expect("no limit");
+    ((coded, work), estimate)
+}
+
 /// [`encode_below`], with the symbol groups in streams of their own or not (`None`: by size),
-/// and without a limit if `limit` is `None`.
+/// and without a limit if `limit` is `None`; on up to `threads` threads. Also the estimate.
+#[allow(clippy::too_many_arguments)]
 fn encode_in(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
-    cursor: usize,
+    (cursor, cluster): (usize, bool),
     (streams, room, limit): (Option<bool>, Vec<Item>, Option<usize>),
-    cluster: bool,
     work: Option<&mut crate::fast::TableWork>,
-) -> Option<Vec<u8>> {
-    let (items, words) = write_ops(base, new, ops, cursor, room);
+    threads: usize,
+) -> Option<(Vec<u8>, usize)> {
+    let starts = if threads > 1 { crate::fast::chunk_starts(new.len(), ops, cursor, threads) } else { vec![Start::at(cursor)] };
+    let end = |c: usize| starts.get(c + 1).map_or(ops.len(), |s| s.k);
+    let room = crate::sync::Lock::new(Some(room));
+    let written = crate::parallel(starts.len(), threads, |c| {
+        let room = if c == 0 { room.lock().take().unwrap_or_default() } else { Vec::new() };
+        write_ops(base, new, ops, &starts[c], end(c), room)
+    });
+    let words = written.iter().any(|w| w.1);
+    let items: Vec<Vec<Item>> = written.into_iter().map(|w| w.0).collect();
     let mut header = vec![
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
         Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
-    let (fits, size) = fit(&items, &mut header, cluster, words);
+    let (fits, size) = fit(&items, &mut header, (cluster, words), threads);
     // In bytes, with the header and the streams flag.
     let head: u64 = header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
-    let estimate = ((size >> 16) + head + 1) / 8;
+    #[allow(clippy::cast_possible_truncation)]
+    let estimate = (((size >> 16) + head + 1) / 8) as usize;
     // Research: `NDT_F2SKIP=0` codes it anyway.
     #[cfg(feature = "knobs")]
     let limit = limit.filter(|_| crate::tune::get("F2SKIP", 1) == 1);
-    if limit.is_some_and(|limit| estimate >= limit as u64) {
+    if limit.is_some_and(|limit| estimate >= limit) {
         return None;
     }
     let tables: Tables = fits.into_iter().map(Fit::group).collect();
@@ -722,26 +774,32 @@ fn encode_in(
     }
     // The streams' sizes and final states cost about 12 bytes: only for deltas large enough
     // to decode measurably faster (godot ru.po 0->4: 5-8% fewer cycles).
+    let len: usize = items.iter().map(Vec::len).sum();
     let streams = streams.unwrap_or(
-        crate::tune::get("STREAMS", usize::from(items.len() >= STREAMS_MIN_ITEMS)) == 1,
+        crate::tune::get("STREAMS", usize::from(len >= STREAMS_MIN_ITEMS)) == 1,
     );
     header.push(Item::Bits(u64::from(streams), 1));
-    let mut out = Vec::with_capacity(16 + items.len());
+    let mut out = Vec::with_capacity(16 + len);
     if streams {
-        code_streams(&items, &tables, header, &mut out);
+        code_streams(&items, &tables, header, &mut out, threads);
     } else {
-        code_items(header.iter().chain(&items), &tables, &mut out);
+        let mut enc = crate::fse::Encoder::new();
+        for chunk in items.iter().rev() {
+            code_into(&mut enc, chunk.iter(), &tables);
+        }
+        code_into(&mut enc, header.iter(), &tables);
+        enc.finish(&mut out);
     }
     if let Some(work) = work {
         *work = table_work(&items, &tables, out.len());
     }
-    Some(out)
+    Some((out, estimate))
 }
 
 /// The tables' decoding work of `items` coded in `len` bytes with `tables`.
-fn table_work(items: &[Item], tables: &Tables, len: usize) -> crate::fast::TableWork {
+fn table_work(items: &[Vec<Item>], tables: &Tables, len: usize) -> crate::fast::TableWork {
     let mut counts: Vec<Vec<u64>> = tables.iter().map(|g| vec![0; g.of.len()]).collect();
-    for item in items {
+    for item in items.iter().flat_map(|c| c.iter()) {
         if let Item::Symbol { group, ctx, .. } = *item
             && let Some(n) = counts.get_mut(usize::from(group)).and_then(|row| row.get_mut(usize::from(ctx)))
         {
@@ -758,40 +816,66 @@ fn table_work(items: &[Item], tables: &Tables, len: usize) -> crate::fast::Table
     work
 }
 
-/// Codes the header and `items` with the sources, lengths and literals in streams of their
-/// own.
-fn code_streams(items: &[Item], tables: &Tables, mut header: Vec<Item>, out: &mut Vec<u8>) {
+/// Codes the header and `items` (in chunks) with the sources, lengths and literals in streams
+/// of their own, each on a thread of its own (of up to `threads`).
+fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out: &mut Vec<u8>, threads: usize) {
     // Sources, lengths and literals in streams of their own (each symbol's raw bits with
     // it), in front of the main one (header, runs) that gives their sizes: the decoder's
-    // symbol chains then overlap instead of waiting on one bit position.
-    let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
-    let mut last = RUNS;
-    for &item in items {
-        if let Item::Symbol { group, .. } = item {
-            // Ranks go with the words' literal symbols.
-            last = usize::from(group).min(LITERALS);
+    // symbol chains then overlap instead of waiting on one bit position. A chunk starts with
+    // a run's symbol.
+    let parts: Vec<[Vec<Item>; GROUPS]> = crate::parallel(items.len(), threads, |k| {
+        let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
+        let mut last = RUNS;
+        for &item in &items[k] {
+            if let Item::Symbol { group, .. } = item {
+                // Ranks go with the words' literal symbols.
+                last = usize::from(group).min(LITERALS);
+            }
+            parts[last].push(item);
         }
-        parts[last].push(item);
+        parts
+    });
+    // The main stream's runs are coded with the others, its header (which gives their sizes)
+    // after.
+    let mut coded = crate::parallel(GROUPS, threads, |g| {
+        let mut enc = crate::fse::Encoder::new();
+        for chunk in parts.iter().rev() {
+            code_into(&mut enc, chunk[g].iter(), tables);
+        }
+        if g == RUNS {
+            return (Some(enc), Vec::new());
+        }
+        let mut out = Vec::new();
+        enc.finish(&mut out);
+        (None, out)
+    });
+    for (_, stream) in &coded[SOURCES..] {
+        crate::fast::put_number(&mut header, stream.len() as u64);
+        out.extend_from_slice(stream);
     }
-    let mut sizes = Vec::new();
-    for part in &parts[SOURCES..] {
-        let start = out.len();
-        code_items(part.iter(), tables, out);
-        sizes.push(out.len() - start);
-    }
-    for size in sizes {
-        crate::fast::put_number(&mut header, size as u64);
-    }
-    code_items(header.iter().chain(&parts[RUNS]), tables, out);
+    let mut enc = coded.swap_remove(RUNS).0.unwrap_or_else(crate::fse::Encoder::new);
+    code_into(&mut enc, header.iter(), tables);
+    enc.finish(out);
 }
 
 /// Codes `items` (in decoding order) as one tANS stream appended to `out`.
+#[cfg(test)]
 fn code_items<'i>(
     items: impl DoubleEndedIterator<Item = &'i Item>,
     tables: &Tables,
     out: &mut Vec<u8>,
 ) {
     let mut enc = crate::fse::Encoder::new();
+    code_into(&mut enc, items, tables);
+    enc.finish(out);
+}
+
+/// Codes `items` (in decoding order) with `enc`, which codes the items before them next.
+fn code_into<'i>(
+    enc: &mut crate::fse::Encoder,
+    items: impl DoubleEndedIterator<Item = &'i Item>,
+    tables: &Tables,
+) {
     for item in items.rev() {
         match *item {
             Item::Bits(value, count) => enc.bits(value, count),
@@ -803,7 +887,6 @@ fn code_items<'i>(
             }
         }
     }
-    enc.finish(out);
 }
 
 #[cfg(feature = "research")]
@@ -1219,7 +1302,7 @@ mod tests {
             }
         }
         for streams in [false, true] {
-            let delta = encode_in(&base, &new, &ops, 0, (Some(streams), Vec::new(), None), true, None).expect("no limit");
+            let delta = encode_in(&base, &new, &ops, (0, true), (Some(streams), Vec::new(), None), None, 1).expect("no limit").0;
             assert_eq!(crate::fast::decode(&base, &delta, new.len(), 0), Ok(new.clone()));
             for cut in [1, delta.len() / 2] {
                 assert_ne!(crate::fast::decode(&base, &delta[cut..], new.len(), 0), Ok(new.clone()));
@@ -1237,6 +1320,48 @@ mod tests {
 
     /// Literal contexts in four families of distributions are clustered, and the header gives
     /// every context its table back.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn chunks_on_threads_code_the_same() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let base: Vec<u8> = (0..200_000).map(|i| b"0123456789,abc\n"[i * 7 % 15]).collect();
+        let (mut new, mut ops) = (Vec::new(), Vec::new());
+        while new.len() < 1_500_000 {
+            let run = next(24);
+            new.extend((0..run).map(|_| b"abcdefgh ,\n0123"[next(15)]));
+            if run > 0 {
+                ops.push((None, run));
+            }
+            let len = 1 + next(40);
+            if next(2) == 0 || new.len() < 6000 {
+                let o = next(base.len() - len);
+                new.extend_from_slice(&base[o..o + len]);
+                ops.push((Some(Src::Base(o)), len));
+            } else {
+                let d = 1 + next(5000);
+                let start = new.len() - d;
+                for k in 0..len {
+                    new.push(new[start + k]);
+                }
+                ops.push((Some(Src::Target(d)), len));
+            }
+        }
+        assert_eq!(crate::fast::chunk_starts(new.len(), &ops, 0, 4).len(), 4);
+        for streams in [false, true] {
+            let one = encode_in(&base, &new, &ops, (0, true), (Some(streams), Vec::new(), None), None, 1);
+            assert_eq!(one, encode_in(&base, &new, &ops, (0, true), (Some(streams), Vec::new(), None), None, 4));
+        }
+        let one = crate::fast::encode_smaller(&base, &new, &ops, 0, true, 1);
+        assert_eq!(one, crate::fast::encode_smaller(&base, &new, &ops, 0, true, 8));
+        assert_eq!(crate::fast::decode(&base, &one.0, new.len(), 0), Ok(new));
+    }
+
     #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn clustered_tables_come_back() {
@@ -1268,7 +1393,7 @@ mod tests {
         assert!(clustered.bits(&rows) < fit_plain(&rows, &sums, 256).bits(&rows));
         assert!(clustered.freqs.len() <= 8, "{} tables", clustered.freqs.len());
         let mut header = Vec::new();
-        let tables: Tables = fit(&items, &mut header, true, false).0.into_iter().map(Fit::group).collect();
+        let tables: Tables = fit(&[items], &mut header, (true, false), 1).0.into_iter().map(Fit::group).collect();
         let mut out = Vec::new();
         code_items(header.iter(), &tables, &mut out);
         let mut r = crate::fse::Reader::new(&out).expect("a stream");
