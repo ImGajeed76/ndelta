@@ -703,6 +703,8 @@ pub(crate) struct Undo {
     records_done: usize,
     /// The last record's plain fields.
     last: [u32; GO_STEPPED.len()],
+    /// What the last [`Undo::advance`] rewrote, about.
+    pub(crate) changed: core::ops::Range<usize>,
 }
 
 impl Undo {
@@ -742,7 +744,7 @@ impl Undo {
             }
             go_functab(data, at)
         };
-        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()] })
+        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()], changed: 0..0 })
     }
 
     /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
@@ -750,10 +752,13 @@ impl Undo {
     /// restore starts (`usize::MAX`: none).
     pub(crate) fn advance(&mut self, held: &mut [u8], held_at: usize, size: usize) -> usize {
         let decoded = held_at + held.len();
+        let (mut from, mut to) = (usize::MAX, 0);
+        let mut change = |s: usize, e: usize| (from, to) = (from.min(s), to.max(e));
         while let Some(&(s, e, table)) = self.tables.get(self.restored) {
             if e > decoded {
                 break;
             }
+            change(s, e);
             let range = &mut held[s - held_at..e - held_at];
             match table {
                 Table::Rela => rela_entries(range, false),
@@ -769,6 +774,7 @@ impl Undo {
             let end = table + 8 * (count + 1);
             if self.records.is_none() {
                 if end <= decoded && end <= pending {
+                    change(table, end);
                     let mut records = Vec::new();
                     go_entries(&mut held[table - held_at..end - held_at], count, size - end, false, |at| {
                         records.push(end + at);
@@ -784,11 +790,13 @@ impl Undo {
                         next = next.min(at);
                         break;
                     }
+                    change(at, at + 40);
                     go_record(&mut held[at - held_at..at - held_at + 40], &mut self.last, false);
                     self.records_done += 1;
                 }
             }
         }
+        self.changed = from..to;
         next
     }
 }

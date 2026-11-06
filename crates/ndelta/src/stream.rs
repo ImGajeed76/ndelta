@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
+use crate::codesign::Signing;
 use crate::{
     Error, Options, decode_segment, encode, filter, layout_code, parallel, segmented_header,
     write_varint,
@@ -789,7 +790,30 @@ pub fn decode_stream_mut_with_limit(
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
-    if let Some(written) = decode_filtered(base, &whole, &mut out, limit)? {
+    let (choice, inner) = filter::split(&whole[1..]).map_err(invalid)?;
+    if choice.filter == filter::MACHO_SIGNATURE {
+        let (tables, inner) = crate::signed_inner(inner).map_err(invalid)?;
+        let size = crate::decoded_len(base.len(), inner).map_err(invalid)?;
+        if size > limit {
+            return Err(invalid(Error::TooLarge));
+        }
+        let signing = Signing::new(&tables, size).map_err(invalid)?;
+        let mut out = Signed { out: &mut out, signing: &signing, at: 0, carry: Vec::new() };
+        if inner.first().is_some_and(|&b| b & 3 == 0b10)
+            && crate::read_varint(inner).is_ok_and(|(head, _)| (head >> 2) & 3 == crate::LAYOUT_SEGMENTED)
+        {
+            return decode_stream_signed(base, &mut &inner[..], &mut out, limit, Some(&signing));
+        }
+        if inner.first() == Some(&filter::FILTER_BYTE)
+            && let Some(written) = decode_filtered(base, inner, &mut out, limit, Some(&signing))?
+        {
+            return Ok(written);
+        }
+        let data = crate::decode_one_mut(base, inner, limit).map_err(invalid)?;
+        out.write_all(&data)?;
+        return Ok(data.len() as u64);
+    }
+    if let Some(written) = decode_filtered(base, &whole, &mut out, limit, None)? {
         return Ok(written);
     }
     let data = crate::decode_one_mut(base, &whole, limit).map_err(invalid)?;
@@ -797,12 +821,40 @@ pub fn decode_stream_mut_with_limit(
     Ok(data.len() as u64)
 }
 
+/// `out` for the data of a signed Mach-O image, its page hashes written into the slots
+/// ([`Signing::write`]).
+struct Signed<'s, 't, 'w> {
+    out: &'w mut dyn Write,
+    signing: &'s Signing<'t>,
+    at: usize,
+    carry: Vec<u8>,
+}
+
+impl Write for Signed<'_, '_, '_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let out = &mut *self.out;
+        self.signing.write(self.at, data, &mut self.carry, &mut |bytes| out.write_all(bytes))?;
+        self.at += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
 /// Decodes `delta` if it is an in-place filter's around a segmented delta (as most
 /// executables' are), returning `None` for others: the segments are decoded in parallel
 /// against the base filtered in place, while this thread undoes the filter on them in order and
 /// writes what is final ([`filter::Undo`]). Written after the whole decode, the output was the
 /// serial part (ELF ARM64 gh, 39 MB on two threads: 30 ms to decode, as long again to write).
-fn decode_filtered(base: &mut [u8], delta: &[u8], out: &mut impl Write, limit: usize) -> io::Result<Option<u64>> {
+fn decode_filtered(
+    base: &mut [u8],
+    delta: &[u8],
+    out: &mut dyn Write,
+    limit: usize,
+    sign: Option<&Signing>,
+) -> io::Result<Option<u64>> {
     let (choice, inner) = filter::split(&delta[1..]).map_err(invalid)?;
     if !filter::in_place(choice.filter) || inner.first().is_none_or(|&b| b & 3 != 0b10) {
         return Ok(None);
@@ -817,7 +869,7 @@ fn decode_filtered(base: &mut [u8], delta: &[u8], out: &mut impl Write, limit: u
     }
     let (segment, parts) = crate::segment_parts(base.len(), &inner[used..], size).map_err(invalid)?;
     choice.apply(base, 0, true);
-    let written = undo_in_order(base, choice, &parts, segment, size, out);
+    let written = undo_in_order(base, choice, &parts, (segment, size), out, sign);
     choice.apply(base, 0, false);
     written.map(Some)
 }
@@ -861,23 +913,33 @@ impl filter::Bytes for Decoded<'_> {
 /// Decodes the segments `parts` of `size` bytes of filtered data against `base` (filtered),
 /// writing the data to `out` with `choice` undone. The segments the filter's headers are in go
 /// first; until those are read nothing is written. Filters [`filter::Undo`] cannot undo as the
-/// data comes are undone on all of it at the end.
+/// data comes are undone on all of it at the end. With `sign`, the workers hash the pages of
+/// the segments they decode, and the pages the undoing changes are hashed again as written.
+#[allow(clippy::too_many_lines)]
 fn undo_in_order(
     base: &[u8],
     choice: filter::Choice,
     parts: &[crate::Part<'_>],
-    segment: usize,
-    size: usize,
-    out: &mut impl Write,
+    (segment, size): (usize, usize),
+    out: &mut dyn Write,
+    sign: Option<&Signing>,
 ) -> io::Result<u64> {
     let starts: Vec<usize> = parts.iter().scan(0, |at, p| Some(core::mem::replace(at, *at + p.3 * segment))).collect();
-    let work = parts.iter().map(|&(_, layout, body, units)| crate::segment_work(layout, body, units * segment)).sum();
-    let threads = crate::decode_threads(parts.len(), (parts.len(), work));
+    // Hashed in the workers only where the filter is undone in pieces (others change all).
+    let sign = sign.filter(|_| matches!(choice.filter & !filter::GO_FUNCS, 0 | filter::ELF_RELA | filter::PE_TABLES));
+    let work = parts.iter().map(|&(_, layout, body, units)| {
+        crate::segment_work(layout, body, units * segment) + hash_work(sign, units * segment)
+    });
+    let threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
     let buffers = crate::Buffers::default();
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
         let len = (units * segment).min(size - starts[k]);
-        decode_segment(base, body, layout, len, cursor, buffers.take())
+        let part = decode_segment(base, body, layout, len, cursor, buffers.take());
+        if let (Some(sign), Ok(part)) = (sign, &part) {
+            sign.hash_inside(starts[k], part, false);
+        }
+        part
     };
     let mut order: VecDeque<usize> = (0..parts.len()).collect();
     let mut ready = std::collections::BTreeMap::new();
@@ -950,6 +1012,9 @@ fn undo_in_order(
                 next += 1;
                 if let Some(undo) = undo {
                     let done = undo.advance(&mut held, held_at, size).min(held_at + held.len()) - held_at;
+                    if let Some(sign) = sign {
+                        sign.forget(undo.changed.clone());
+                    }
                     out.write_all(&held[..done])?;
                     held.drain(..done);
                     held_at += done;
@@ -960,6 +1025,9 @@ fn undo_in_order(
     })?;
     match plan {
         Some(None) => {
+            if let Some(sign) = sign {
+                sign.forget(0..size);
+            }
             choice.apply(&mut held, 1, false);
             out.write_all(&held)?;
         }
@@ -986,11 +1054,18 @@ pub fn decode_stream(base: &[u8], delta: impl Read, out: impl Write) -> io::Resu
 /// # Errors
 ///
 /// As [`decode_stream`], with `InvalidData` carrying [`Error::TooLarge`] for such deltas.
-pub fn decode_stream_with_limit(
+pub fn decode_stream_with_limit(base: &[u8], mut delta: impl Read, mut out: impl Write, limit: usize) -> io::Result<u64> {
+    decode_stream_signed(base, &mut delta, &mut out, limit, None)
+}
+
+/// [`decode_stream_with_limit`], with the workers hashing the pages of `sign` in the segments
+/// they decode.
+fn decode_stream_signed(
     base: &[u8],
-    mut delta: impl Read,
-    mut out: impl Write,
+    mut delta: &mut dyn Read,
+    mut out: &mut dyn Write,
     limit: usize,
+    sign: Option<&Signing>,
 ) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
@@ -1078,16 +1153,23 @@ pub fn decode_stream_with_limit(
         at += len;
         Ok(Some((cursor, layout, body, len)))
     };
-    decode_in_order(base, next, &mut out, new_len.div_ceil(segment))?;
+    decode_in_order(base, next, &mut out, new_len.div_ceil(segment), sign)?;
     Ok(new_len as u64)
 }
 
-/// Decodes the segments `next` reads, in parallel, writing them to `out` in order.
+/// The hashing of `sign` on `len` bytes, in nanoseconds of one core, as [`crate::segment_work`].
+fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
+    sign.map_or(0, |_| crate::codesign::HASH_WORK * len as u64 / 1000)
+}
+
+/// Decodes the segments `next` reads, in parallel, writing them to `out` in order (the workers
+/// hashing the pages of `sign` in them).
 fn decode_in_order(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment>>,
-    out: &mut impl Write,
+    out: &mut dyn Write,
     segments: usize,
+    sign: Option<&Signing>,
 ) -> io::Result<()> {
     // The first segments, read ahead, say how long a segment takes to decode.
     let cap = crate::decode_thread_cap(segments);
@@ -1095,7 +1177,7 @@ fn decode_in_order(
     let mut work = 0;
     while cap > 1 && first.len() < segments.min(2 * cap) {
         let Some(job) = next()? else { break };
-        work += crate::segment_work(job.1, &job.2, job.3);
+        work += crate::segment_work(job.1, &job.2, job.3) + hash_work(sign, job.3);
         first.push_back(job);
     }
     let threads = crate::decode_threads(segments, (first.len(), work));
@@ -1116,7 +1198,7 @@ fn decode_in_order(
     // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
     let ahead = 2 * threads;
     let buffers = crate::Buffers::default();
-    let (jobs, queue) = mpsc::channel::<(usize, Segment)>();
+    let (jobs, queue) = mpsc::channel::<(usize, usize, Segment)>();
     let queue = Mutex::new(queue);
     std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
@@ -1127,7 +1209,7 @@ fn decode_in_order(
         // spawned all of them (a 2.5 MB font in 3 segments: 16 threads, a third of its time).
         let mut workers = 0;
         let mut ready = std::collections::BTreeMap::new();
-        let (mut sent, mut written, mut more) = (0, 0, true);
+        let (mut sent, mut written, mut more, mut at) = (0, 0, true, 0);
         loop {
             while more && sent - written < ahead {
                 match next()? {
@@ -1141,7 +1223,7 @@ fn decode_in_order(
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .recv();
-                                    let Ok((k, (cursor, layout, body, len))) = job else {
+                                    let Ok((k, at, (cursor, layout, body, len))) = job else {
                                         break;
                                     };
                                     let part = decode_segment(
@@ -1152,6 +1234,9 @@ fn decode_in_order(
                                         cursor,
                                         buffers.take(),
                                     );
+                                    if let (Some(sign), Ok(part)) = (sign, &part) {
+                                        sign.hash_inside(at, part, false);
+                                    }
                                     if results.send((k, part)).is_err() {
                                         break;
                                     }
@@ -1159,8 +1244,10 @@ fn decode_in_order(
                             });
                         }
                         // Workers only stop once the queue is dropped.
-                        let _ = jobs.send((sent, job));
+                        let len = job.3;
+                        let _ = jobs.send((sent, at, job));
                         sent += 1;
+                        at += len;
                     }
                     None => more = false,
                 }
@@ -1403,6 +1490,46 @@ mod tests {
             let (mut back, mut changing) = (Vec::new(), base.clone());
             decode_stream_mut(&mut changing, &delta[..], &mut back).unwrap();
             assert!(back == new && changing == base, "{threads} threads");
+        }
+    }
+
+    #[test]
+    fn signed_data_is_hashed_while_decoded() {
+        let entries: Vec<(u64, u64)> = (0..3000u64).map(|k| (0x10_0000 + 8 * k, 0x40_0000 + 48 * k)).collect();
+        let moved: Vec<(u64, u64)> = entries.iter().map(|&(o, a)| (o + 64, a + 4096)).collect();
+        let filler = noise(6 << 20, 7);
+        let mut changed = filler.clone();
+        changed.splice(3 << 20..3 << 20, noise(5000, 8));
+        let (base, new) = (elf(&entries, &filler), elf(&moved, &changed));
+        // Tables at odd offsets (start, limit, gap to the slots, page log): pages across
+        // segments, pages of the relocation table the undoing changes, 4 and 64 KiB pages,
+        // slots across segments.
+        let large = [1000, 5 << 19, (3 << 19) - 2000, 12, (4 << 20) + 30_000, 3 << 19, 0, 16];
+        let (small_base, small_new) = (noise(300_000, 1), [noise(1000, 2), noise(300_000, 1)].concat());
+        for (base, new, level, table) in [
+            (&base, &new, 1, &large[..]),
+            (&filler, &changed, 1, &large[..]),
+            (&small_base, &small_new, 3, &[100, 200_000, 10, 12][..]),
+        ] {
+            let mut head = Vec::new();
+            write_varint(&mut head, table.len() as u64 / 4);
+            for &v in table {
+                write_varint(&mut head, v);
+            }
+            let (tables, _) = crate::codesign::read(&head).unwrap();
+            let mut zeroed = new.clone();
+            crate::codesign::zero(&mut zeroed, &tables);
+            let mut delta = vec![filter::FILTER_BYTE, 8];
+            crate::codesign::write(&tables, &mut delta);
+            delta.extend_from_slice(&crate::encode_with(&base[..], &zeroed, Options::level(level).threads(2)));
+            let whole = crate::decode_one(base, &delta, usize::MAX).unwrap();
+            assert!(whole != zeroed && whole.len() == zeroed.len());
+            for threads in [1, 3, 0] {
+                crate::set_decode_threads(threads);
+                let (mut back, mut changing) = (Vec::new(), base.clone());
+                decode_stream_mut(&mut changing, &delta[..], &mut back).unwrap();
+                assert!(back == whole && changing == *base, "{threads} threads, {} bytes", new.len());
+            }
         }
     }
 }

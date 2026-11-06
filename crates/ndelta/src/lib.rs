@@ -2079,7 +2079,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
 
 /// The page hash tables of a delta of [`filter::MACHO_SIGNATURE`] and its inner delta, which
 /// may be any other.
-fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8]), Error> {
+pub(crate) fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8]), Error> {
     let (tables, inner) = codesign::read(delta)?;
     if inner.first() == Some(&filter::FILTER_BYTE) && read_varint(&inner[1..])?.0 == filter::MACHO_SIGNATURE {
         return Err(Error::Corrupt);

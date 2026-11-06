@@ -293,6 +293,129 @@ pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The page hashes of `tables` as a streaming decode computes them ([`crate::stream`]): the
+/// workers hash the pages inside the segments they decoded, the writing thread the others,
+/// and it writes the hashes into the slots as it reaches them.
+#[cfg(feature = "std")]
+pub(crate) struct Signing<'t> {
+    tables: &'t [Table],
+    /// Each table's first page among all the tables' pages.
+    first: Vec<usize>,
+    hashes: crate::sync::Lock<Vec<Option<[u8; 32]>>>,
+}
+
+#[cfg(feature = "std")]
+impl<'t> Signing<'t> {
+    /// As [`fill`] accepts `tables` for decoded data of `size` bytes.
+    pub(crate) fn new(tables: &'t [Table], size: usize) -> Result<Self, Error> {
+        if !tables.iter().all(|t| t.fits(size)) || !apart(tables) {
+            return Err(Error::Corrupt);
+        }
+        let first: Vec<usize> = tables.iter().scan(0, |n, t| Some(core::mem::replace(n, *n + t.count()))).collect();
+        let pages = tables.iter().map(|t| t.count()).sum();
+        Ok(Self { tables, first, hashes: crate::sync::Lock::new(vec![None; pages]) })
+    }
+
+    /// The pages, each as its index among all and its bytes, that lie wholly in `at..end`.
+    fn pages(&self, at: usize, end: usize) -> impl Iterator<Item = (usize, core::ops::Range<usize>)> + '_ {
+        self.tables.iter().zip(&self.first).flat_map(move |(&t, &first)| {
+            (at.saturating_sub(t.start).div_ceil(t.page())..t.count())
+                .map(move |k| (first + k, t.start + k * t.page()..t.start + t.limit.min((k + 1) * t.page())))
+                .take_while(move |(_, r)| r.end <= end)
+        })
+    }
+
+    /// The page that `at` lies inside of (not at its start), if any.
+    fn across(&self, at: usize) -> Option<(usize, core::ops::Range<usize>)> {
+        self.tables.iter().zip(&self.first).find_map(|(&t, &first)| {
+            let k = at.checked_sub(t.start).filter(|&d| d < t.limit && d % t.page() != 0)? >> t.page_log;
+            Some((first + k, t.start + k * t.page()..t.start + t.limit.min((k + 1) * t.page())))
+        })
+    }
+
+    /// Hashes the pages wholly inside `data`, the final data from `at` on, that are not yet;
+    /// on as many threads as the work is worth if `spread`.
+    pub(crate) fn hash_inside(&self, at: usize, data: &[u8], spread: bool) {
+        let todo: Vec<_> = {
+            let hashes = self.hashes.lock();
+            self.pages(at, at + data.len()).filter(|(k, _)| hashes[*k].is_none()).collect()
+        };
+        let jobs = todo.len().div_ceil(CHUNK_PAGES);
+        let work = HASH_WORK * todo.iter().map(|(_, r)| r.len() as u64).sum::<u64>() / 1000;
+        let threads = if spread { crate::decode_threads(jobs, (jobs, work)) } else { 1 };
+        let found = crate::parallel(jobs, threads, |c| {
+            todo[c * CHUNK_PAGES..todo.len().min((c + 1) * CHUNK_PAGES)]
+                .iter()
+                .map(|(k, r)| (*k, ndelta_sha256::sha256(&data[r.start - at..r.end - at])))
+                .collect::<Vec<_>>()
+        });
+        let mut hashes = self.hashes.lock();
+        for (k, h) in found.into_iter().flatten() {
+            hashes[k] = Some(h);
+        }
+    }
+
+    /// Forgets the hashes of the pages that overlap `changed` (rewritten since they were hashed).
+    pub(crate) fn forget(&self, changed: core::ops::Range<usize>) {
+        let mut hashes = self.hashes.lock();
+        for (&t, &first) in self.tables.iter().zip(&self.first) {
+            let (from, to) = (changed.start.max(t.start), changed.end.min(t.start + t.limit));
+            if from < to {
+                hashes[first + ((from - t.start) >> t.page_log)..first + (to - t.start).div_ceil(t.page())].fill(None);
+            }
+        }
+    }
+
+    /// Writes `data`, the final data from `at` on, after `carry`, the bytes before it of the page
+    /// `at` is inside of: hashes the pages it completes that are not yet (with that page from
+    /// `carry`), puts the hashes into the slots it holds, and leaves in `carry` the bytes of the
+    /// page its end is inside of.
+    pub(crate) fn write(
+        &self,
+        at: usize,
+        data: &[u8],
+        carry: &mut Vec<u8>,
+        out: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let corrupt = || std::io::Error::new(std::io::ErrorKind::InvalidData, Error::Corrupt);
+        let end = at + data.len();
+        if let Some((k, r)) = self.across(at).filter(|(_, r)| r.end <= end) {
+            if carry.len() != at - r.start {
+                return Err(corrupt());
+            }
+            carry.extend_from_slice(&data[..r.end - at]);
+            let mut hashes = self.hashes.lock();
+            hashes[k] = Some(hashes[k].unwrap_or_else(|| ndelta_sha256::sha256(carry)));
+        }
+        self.hash_inside(at, data, true);
+        match self.across(end) {
+            Some((_, r)) if r.start < at => carry.extend_from_slice(data),
+            Some((_, r)) => *carry = data[r.start - at..].to_vec(),
+            None => carry.clear(),
+        }
+        // The slots in `data`, in order: all their pages lie before them.
+        let mut from = at;
+        while let Some((t, first)) = self
+            .tables
+            .iter()
+            .zip(&self.first)
+            .filter(|(t, _)| t.slots < end && from < end.min(t.slot_bytes().end))
+            .min_by_key(|(t, _)| t.slots)
+        {
+            let (s, e) = (t.slots.max(from), t.slot_bytes().end.min(end));
+            out(&data[from - at..s - at])?;
+            let mut bytes = Vec::with_capacity(e - s + 64);
+            for h in &self.hashes.lock()[first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32)] {
+                bytes.extend_from_slice(h.as_ref().ok_or_else(corrupt)?);
+            }
+            let skip = (s - t.slots) % 32;
+            out(&bytes[skip..skip + e - s])?;
+            from = e;
+        }
+        out(&data[from - at..])
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 pub(crate) mod tests {
