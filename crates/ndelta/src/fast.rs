@@ -707,11 +707,16 @@ impl Fitted {
     fn work(&self, counts: &[Vec<u64>; GROUPS], len: usize) -> TableWork {
         let mut work = TableWork::default();
         for (g, row) in counts.iter().enumerate() {
+            // A group's single table is built once, when the first of its contexts needs it.
+            let mut single = false;
             for (c, &n) in row.iter().enumerate() {
-                let own = self.single[g].is_some()
-                    || self.per_context[g].get(c).is_some_and(Option::is_some);
-                work.add(n, own, len);
+                if self.single[g].is_some() {
+                    single |= work.add_shared(n, len);
+                } else {
+                    work.add(n, self.per_context[g].get(c).is_some_and(Option::is_some), len);
+                }
             }
+            work.fitted_built += u64::from(single);
             work.fitted += u64::from(self.single[g].is_some())
                 + self.per_context[g].iter().filter(|t| t.is_some()).count() as u64;
         }
@@ -869,7 +874,8 @@ fn finish(items: &[Vec<Item>], out: &mut Vec<u8>, words: bool, threads: usize) -
 
 /// What a fast-layout coding's tables cost to decode: contexts that decode with a static
 /// table and those tables built, fitted tables described and built, and symbols decoded
-/// before their context's table is built.
+/// before their context's table is built; and whether it is the second form, whose decoder
+/// costs differ.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TableWork {
     pub(crate) indexed: u64,
@@ -877,6 +883,7 @@ pub(crate) struct TableWork {
     pub(crate) fitted: u64,
     pub(crate) fitted_built: u64,
     pub(crate) slow: u64,
+    pub(crate) second: bool,
 }
 
 impl TableWork {
@@ -895,6 +902,15 @@ impl TableWork {
             self.indexed += 1;
             self.built += built;
         }
+    }
+
+    /// Adds a context that decodes `n` symbols of a `len`-byte coding from a fitted table it
+    /// shares with other contexts (the decoder builds a table once): whether this one needs it
+    /// built.
+    pub(crate) fn add_shared(&mut self, n: u64, len: usize) -> bool {
+        let after = u64::from(build_after(len));
+        self.slow += n.min(after);
+        n > after
     }
 }
 

@@ -6223,7 +6223,11 @@ impl Work {
     /// this work, the start of a decoding and its base included: unit costs fitted to measured
     /// decodes of tuning pairs ([`UNIT_COSTS`]).
     pub(crate) fn cost(&self, bytes: usize) -> u64 {
-        let [segment, copy, literal, out, byte, seeded] = UNIT_COSTS[self.layout as usize];
+        let [segment, copy, literal, out, byte, seeded] = if self.layout == CostLayout::Fast && self.tables.second {
+            FAST2_COSTS
+        } else {
+            UNIT_COSTS[self.layout as usize]
+        };
         let a = self.approx;
         let approx = match (self.clusters, self.layout) {
             (true, _) => CLUSTER_COSTS,
@@ -6240,6 +6244,7 @@ impl Work {
             + copy * self.copies
             + literal * self.literals
             + out * self.out
+            + LARGE_OUT_COST * self.out.saturating_sub(LARGE_OUT)
             + byte * bytes as u64
             + if self.literals > 0 { seeded } else { 0 }
             + dot(&approx, &units)
@@ -6273,6 +6278,16 @@ const UNIT_COSTS: [[u64; 6]; 8] = [
     [0, 6_072, 1_965, 12, 1_191, 0],
     [0, 6_072, 1_965, 12, 1_191, 0],
 ];
+/// [`UNIT_COSTS`] of the fast layout's second form (its tables fitted, literals in contexts of
+/// their own): fitted with the other rows kept (LOG 2026-11-06 "second form's row"). The first
+/// form's row had charged its literal-heavy codings up to 1.5x their measured time.
+const FAST2_COSTS: [u64; 6] = [289_988, 2_934, 327, 6, 0, 0];
+/// Output bytes beyond `LARGE_OUT` cost `LARGE_OUT_COST` more each, in every layout: large
+/// outputs had decoded in 1.19x their modelled time (median of 54 text decodes of 8 MB or
+/// more). The bound minimised the error out of fold over all decodes of 1 MB or more (from
+/// 1 to 16 MiB tried); it is about this machine's last-level cache.
+const LARGE_OUT: u64 = 8 << 20;
+const LARGE_OUT_COST: u64 = 2;
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
 /// variants, and plain ones in binary contexts (fitted to executables' segments with and

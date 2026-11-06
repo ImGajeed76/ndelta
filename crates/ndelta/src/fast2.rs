@@ -807,12 +807,20 @@ fn table_work(items: &[Vec<Item>], tables: &Tables, len: usize) -> crate::fast::
         }
     }
     let mut work = crate::fast::TableWork::default();
-    for row in &counts {
-        for &n in row {
-            work.add(n, true, len);
+    // Contexts share tables, each built once (when the first of its contexts needs it).
+    for (group, row) in tables.iter().zip(&counts) {
+        let mut built = vec![false; group.tables.len()];
+        for (&n, of) in row.iter().zip(&group.of) {
+            if work.add_shared(n, len)
+                && let Some(t) = of
+            {
+                built[usize::from(*t)] = true;
+            }
         }
+        work.fitted_built += built.iter().filter(|&&b| b).count() as u64;
     }
     work.fitted = tables.iter().map(|g| g.tables.len() as u64).sum();
+    work.second = true;
     work
 }
 
