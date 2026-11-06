@@ -44,16 +44,35 @@ const RELA_MIN_ENTRIES: usize = 64;
 
 const PAGE_BITS: u32 = 12;
 
-fn u16_at(data: &[u8], i: usize) -> Option<usize> {
-    Some(usize::from(u16::from_le_bytes(*data.get(i..)?.first_chunk()?)))
+/// Bytes the filters' headers are read from: a slice, or the parts of the new data decoded so
+/// far ([`Undo`]).
+pub(crate) trait Bytes {
+    /// The whole data's length.
+    fn size(&self) -> usize;
+    /// The `N` bytes at `at`, if inside the data.
+    fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]>;
 }
 
-fn u32_at(data: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*data.get(i..)?.first_chunk()?))
+impl Bytes for [u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        self.get(at..)?.first_chunk().copied()
+    }
 }
 
-fn u64_at(data: &[u8], i: usize) -> Option<usize> {
-    usize::try_from(u64::from_le_bytes(*data.get(i..)?.first_chunk()?)).ok()
+fn u16_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
+    Some(usize::from(u16::from_le_bytes(data.read(i)?)))
+}
+
+fn u32_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.read(i)?))
+}
+
+fn u64_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
+    usize::try_from(u64::from_le_bytes(data.read(i)?)).ok()
 }
 
 /// Whether `data` starts like an executable: ELF, PE (with .NET assemblies) or thin Mach-O.
@@ -309,7 +328,7 @@ pub(crate) fn x86_field_in(window: &[u8; 7], f: usize, len: usize) -> bool {
 
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
-fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
+fn pdata_range(data: &(impl Bytes + ?Sized)) -> Option<(usize, usize)> {
     let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
     if u16_at(data, pe + 4)? != 0x8664 {
         return None;
@@ -319,12 +338,12 @@ fn pdata_range(data: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// The file range of data directory `k` of a PE32+ image, after the headers that locate it.
-fn pe_directory(data: &[u8], k: usize) -> Option<(usize, usize)> {
-    if data.get(..2)? != b"MZ" {
+fn pe_directory(data: &(impl Bytes + ?Sized), k: usize) -> Option<(usize, usize)> {
+    if data.read(0)? != *b"MZ" {
         return None;
     }
     let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
-    if data.get(pe..pe + 4)? != b"PE\0\0" {
+    if data.read(pe)? != *b"PE\0\0" {
         return None;
     }
     let (sections, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
@@ -348,7 +367,7 @@ fn pe_directory(data: &[u8], k: usize) -> Option<(usize, usize)> {
         let end = start
             .checked_add(size)?
             .min(raw.checked_add(raw_size)?)
-            .min(data.len());
+            .min(data.size());
         // The headers that locate the table must stay as they are.
         let start = start.max(table + 40 * sections);
         (start < end).then_some((start, end))
@@ -375,10 +394,15 @@ pub(crate) fn pe_image(data: &[u8]) -> Option<(u64, u64)> {
 /// in the block (`forward`), or back; the block sizes and entry types stay. Runs of pointers
 /// that moved then read the same (gh −4.4%, Electron −2.4% at level 3).
 pub(crate) fn relocations(data: &mut [u8], forward: bool) {
-    let Some((start, end)) = pe_directory(data, 5) else {
-        return;
-    };
-    let (mut at, mut last_page) = (start, 0u32);
+    if let Some((start, end)) = pe_directory(data, 5) {
+        relocation_blocks(&mut data[start..end], forward);
+    }
+}
+
+/// [`relocations`] on the base relocation directory `data`: blocks read past its end stop the
+/// walk as they would in the whole image (their end would lie past the directory's).
+fn relocation_blocks(data: &mut [u8], forward: bool) {
+    let (mut at, mut last_page, end) = (0, 0u32, data.len());
     while let (Some(page), Some(size)) = (u32_at(data, at), u32_at(data, at + 4)) {
         let Some(block_end) = usize::try_from(size).ok().and_then(|s| at.checked_add(s)) else {
             break;
@@ -417,11 +441,15 @@ fn pe_tables(data: &mut [u8], forward: bool) {
 /// the previous entry's end, its end as its length, its unwind data as the step from the
 /// previous one's (`forward`), or back. Functions that only moved then read the same.
 pub(crate) fn pdata(data: &mut [u8], forward: bool) {
-    let Some((start, end)) = pdata_range(data) else {
-        return;
-    };
+    if let Some((start, end)) = pdata_range(data) {
+        pdata_entries(&mut data[start..end], forward);
+    }
+}
+
+/// [`pdata`] on the exception table `data` (whole entries).
+fn pdata_entries(data: &mut [u8], forward: bool) {
     let (mut last_end, mut last_unwind) = (0u32, 0u32);
-    for at in (start..end).step_by(12) {
+    for at in (0..data.len()).step_by(12) {
         let field = |k: usize| u32_at(data, at + 4 * k).unwrap_or(0);
         let (a, b, c) = (field(0), field(1), field(2));
         let (begin, finish, unwind) = if forward {
@@ -447,9 +475,9 @@ pub(crate) fn pdata(data: &mut [u8], forward: bool) {
 /// The file ranges of the RELA tables (section type 4, 24-byte entries) of a little-endian
 /// ELF64 file, whole entries, apart from each other and from the ELF and section headers
 /// (which the filter must leave as they are: the decoder reads them from its output).
-fn rela_ranges(data: &[u8]) -> Vec<(usize, usize)> {
+fn rela_ranges(data: &(impl Bytes + ?Sized)) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    if data.get(..6) != Some(b"\x7fELF\x02\x01") {
+    if data.read(0) != Some(*b"\x7fELF\x02\x01") {
         return ranges;
     }
     let (Some(shoff), Some(entsize), Some(count)) =
@@ -457,7 +485,7 @@ fn rela_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     else {
         return ranges;
     };
-    let Some(table_end) = shoff.checked_add(entsize * count).filter(|&e| e <= data.len()) else {
+    let Some(table_end) = shoff.checked_add(entsize * count).filter(|&e| e <= data.size()) else {
         return ranges;
     };
     if entsize < 0x40 || shoff < 0x40 {
@@ -476,7 +504,7 @@ fn rela_ranges(data: &[u8]) -> Vec<(usize, usize)> {
         let Some(end) = offset.checked_add(size / 24 * 24) else {
             continue;
         };
-        if kind == 4 && entry == 24 && offset >= 0x40 && end > offset && end <= data.len()
+        if kind == 4 && entry == 24 && offset >= 0x40 && end > offset && end <= data.size()
             && (end <= shoff || offset >= table_end)
         {
             ranges.push((offset, end));
@@ -499,26 +527,31 @@ fn rela_ranges(data: &[u8]) -> Vec<(usize, usize)> {
 /// the same (Chrome 155 at level 3: −15%).
 pub(crate) fn rela(data: &mut [u8], forward: bool) {
     for (start, end) in rela_ranges(data) {
-        let (mut last_offset, mut last_addend) = (0u64, 0u64);
-        for at in (start..end).step_by(24) {
-            let word = |data: &[u8], k: usize| {
-                u64::from_le_bytes(*data[at + k..].first_chunk().unwrap_or(&[0; 8]))
-            };
-            let (a, c) = (word(data, 0), word(data, 16));
-            let (offset, addend) = if forward {
-                (a, c)
-            } else {
-                (a.wrapping_add(last_offset), c.wrapping_add(last_addend))
-            };
-            let (a, c) = if forward {
-                (offset.wrapping_sub(last_offset), addend.wrapping_sub(last_addend))
-            } else {
-                (offset, addend)
-            };
-            data[at..at + 8].copy_from_slice(&a.to_le_bytes());
-            data[at + 16..at + 24].copy_from_slice(&c.to_le_bytes());
-            (last_offset, last_addend) = (offset, addend);
-        }
+        rela_entries(&mut data[start..end], forward);
+    }
+}
+
+/// [`rela`] on one RELA table `data` (whole entries).
+fn rela_entries(data: &mut [u8], forward: bool) {
+    let (mut last_offset, mut last_addend) = (0u64, 0u64);
+    for at in (0..data.len()).step_by(24) {
+        let word = |data: &[u8], k: usize| {
+            u64::from_le_bytes(*data[at + k..].first_chunk().unwrap_or(&[0; 8]))
+        };
+        let (a, c) = (word(data, 0), word(data, 16));
+        let (offset, addend) = if forward {
+            (a, c)
+        } else {
+            (a.wrapping_add(last_offset), c.wrapping_add(last_addend))
+        };
+        let (a, c) = if forward {
+            (offset.wrapping_sub(last_offset), addend.wrapping_sub(last_addend))
+        } else {
+            (offset, addend)
+        };
+        data[at..at + 8].copy_from_slice(&a.to_le_bytes());
+        data[at + 16..at + 24].copy_from_slice(&c.to_le_bytes());
+        (last_offset, last_addend) = (offset, addend);
     }
 }
 
@@ -531,9 +564,9 @@ fn has_rela(data: &[u8]) -> bool {
 /// `at` (magic F1 FF FF FF, two zero bytes, an instruction size of 1, 2 or 4 and 8-byte
 /// pointers) whose table offsets rise from its end and whose function table fits in `data`.
 /// Read from the header alone, which [`go_funcs`] leaves as it is.
-fn go_functab(data: &[u8], at: usize) -> Option<(usize, usize)> {
-    let header = data.get(at..)?.first_chunk::<72>()?;
-    let field = |k: usize| u64_at(header, 8 + 8 * k).unwrap_or(usize::MAX);
+fn go_functab(data: &(impl Bytes + ?Sized), at: usize) -> Option<(usize, usize)> {
+    let header: [u8; 72] = data.read(at)?;
+    let field = |k: usize| u64_at(&header[..], 8 + 8 * k).unwrap_or(usize::MAX);
     // Function count; name, compile unit, file, pc and function table offsets.
     let (count, offsets) = (field(0), [3, 4, 5, 6, 7].map(field));
     let end = count.checked_add(1)?.checked_mul(8)?.checked_add(offsets[4])?;
@@ -543,7 +576,7 @@ fn go_functab(data: &[u8], at: usize) -> Option<(usize, usize)> {
         && count > 0
         && offsets[0] >= 72
         && offsets.is_sorted()
-        && end <= data.len() - at)
+        && end <= data.size() - at)
         .then_some((at + offsets[4], count))
 }
 
@@ -577,26 +610,39 @@ pub(crate) fn go_funcs(data: &mut [u8], header: usize, forward: bool) {
         return;
     };
     let (head, records) = data.split_at_mut(table + 8 * (count + 1));
-    let entries = &mut head[table..];
+    let mut last = [0u32; GO_STEPPED.len()];
+    go_entries(&mut head[table..], count, records.len(), forward, |at| {
+        go_record(&mut records[at..at + 40], &mut last, forward);
+    });
+}
+
+/// Rewrites the entries of Go's function table `entries` ([`go_funcs`]), calling `record` with
+/// each function record's offset in the `records` bytes after the table, in order: records
+/// start after the one before and end inside.
+#[inline(always)]
+fn go_entries(entries: &mut [u8], count: usize, records: usize, forward: bool, mut record: impl FnMut(usize)) {
     let start = entries.len();
-    let (mut last_entry, mut last) = ([0u32; 2], [0u32; GO_STEPPED.len()]);
+    let mut last_entry = [0u32; 2];
     // Where the next record may start, from the end of the table.
     let mut free = 0;
     for (k, entry) in entries.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let [code, record] = entry.as_chunks_mut::<4>().0 else { break };
+        let [code, record_at] = entry.as_chunks_mut::<4>().0 else { break };
         step_u32(code, &mut last_entry[0], forward);
-        let at = step_u32(record, &mut last_entry[1], forward) as usize;
-        let Some(at) = at.checked_sub(start).filter(|&at| at >= free && k < count) else {
-            continue;
-        };
-        let Some(record) = records.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<40>) else {
+        let at = step_u32(record_at, &mut last_entry[1], forward) as usize;
+        let Some(at) = at.checked_sub(start).filter(|&at| at >= free && k < count && at + 40 <= records) else {
             continue;
         };
         free = at + 40;
-        let fields = record.as_chunks_mut::<4>().0;
-        for (last, f) in last.iter_mut().zip(GO_STEPPED) {
-            step_u32(&mut fields[f], last, forward);
-        }
+        record(at);
+    }
+}
+
+/// Rewrites the [`GO_STEPPED`] fields of the 40-byte function record `record`, from `last`.
+#[inline(always)]
+fn go_record(record: &mut [u8], last: &mut [u32; GO_STEPPED.len()], forward: bool) {
+    let fields = record.as_chunks_mut::<4>().0;
+    for (last, f) in last.iter_mut().zip(GO_STEPPED) {
+        step_u32(&mut fields[f], last, forward);
     }
 }
 
@@ -609,6 +655,139 @@ fn step_u32(word: &mut [u8; 4], last: &mut u32, forward: bool) -> u32 {
     *word = (if forward { v.wrapping_sub(*last) } else { plain }).to_le_bytes();
     *last = plain;
     plain
+}
+
+/// Bytes read through [`Reads`]: the ranges, for checking that nothing undone before they
+/// would be read changes them.
+struct Reads<'a, B: ?Sized> {
+    data: &'a B,
+    ranges: core::cell::RefCell<Vec<(usize, usize)>>,
+}
+
+impl<B: Bytes + ?Sized> Bytes for Reads<'_, B> {
+    fn size(&self) -> usize {
+        self.data.size()
+    }
+
+    fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        self.ranges.borrow_mut().push((at, at.saturating_add(N)));
+        self.data.read(at)
+    }
+}
+
+/// A table [`Undo`] restores as one pass over its file range.
+#[derive(Clone, Copy, Debug)]
+enum Table {
+    Rela,
+    Pdata,
+    Relocations,
+}
+
+/// A filter undone on the new data while it is decoded, front to back: each table the filter
+/// rewrote is restored once all of it is decoded, Go's function records once the tables before
+/// them are, and the data before the next one still to restore is final. The result is the
+/// whole data's [`Choice::apply`] undoing: the tables lie apart and apart from the headers that
+/// locate them, and Go's table is restored after every table before it, as there after all.
+#[derive(Debug)]
+pub(crate) struct Undo {
+    /// The table filter's tables in file order, and how many are restored.
+    tables: Vec<(usize, usize, Table)>,
+    restored: usize,
+    /// Go's function table: where it starts and its function count; where its records start
+    /// once it is restored, and how many of them are.
+    go: Option<(usize, usize)>,
+    records: Option<Vec<usize>>,
+    records_done: usize,
+    /// The last record's plain fields.
+    last: [u32; GO_STEPPED.len()],
+}
+
+impl Undo {
+    /// How `choice` is undone on the new data `data` (read from its headers), or `None` if it
+    /// is only undone on the whole data: a filter other than the ELF relocation one, the PE
+    /// tables one and Go's function table, or tables that overlap.
+    pub(crate) fn plan(choice: Choice, data: &(impl Bytes + ?Sized)) -> Option<Self> {
+        let mut tables = Vec::new();
+        match choice.filter & !GO_FUNCS {
+            0 => {}
+            ELF_RELA => tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela))),
+            PE_TABLES => {
+                // The whole data's undoing reads the exception table's headers after restoring
+                // the base relocations: both are read here, if those are none of these headers.
+                let reads = Reads { data, ranges: core::cell::RefCell::new(Vec::new()) };
+                let pdata = pdata_range(&reads);
+                if let Some((s, e)) = pe_directory(data, 5) {
+                    if reads.ranges.borrow().iter().any(|r| r.0 < e && s < r.1) {
+                        return None;
+                    }
+                    tables.push((s, e, Table::Relocations));
+                }
+                tables.extend(pdata.map(|(s, e)| (s, e, Table::Pdata)));
+                tables.sort_unstable_by_key(|t| t.0);
+            }
+            _ => return None,
+        }
+        if tables.windows(2).any(|w| w[0].1 > w[1].0) {
+            return None;
+        }
+        let go = if choice.filter & GO_FUNCS == 0 {
+            None
+        } else {
+            let at = choice.go[1];
+            if tables.iter().any(|t| t.0 < at.saturating_add(72) && at < t.1) {
+                return None;
+            }
+            go_functab(data, at)
+        };
+        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()] })
+    }
+
+    /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
+    /// of the data's `size` bytes when it ends there), and returns where the data still to
+    /// restore starts (`usize::MAX`: none).
+    pub(crate) fn advance(&mut self, held: &mut [u8], held_at: usize, size: usize) -> usize {
+        let decoded = held_at + held.len();
+        while let Some(&(s, e, table)) = self.tables.get(self.restored) {
+            if e > decoded {
+                break;
+            }
+            let range = &mut held[s - held_at..e - held_at];
+            match table {
+                Table::Rela => rela_entries(range, false),
+                Table::Pdata => pdata_entries(range, false),
+                Table::Relocations => relocation_blocks(range, false),
+            }
+            self.restored += 1;
+        }
+        // Go's table and records follow every table that starts before their end.
+        let pending = self.tables.get(self.restored).map_or(usize::MAX, |t| t.0);
+        let mut next = pending;
+        if let Some((table, count)) = self.go {
+            let end = table + 8 * (count + 1);
+            if self.records.is_none() {
+                if end <= decoded && end <= pending {
+                    let mut records = Vec::new();
+                    go_entries(&mut held[table - held_at..end - held_at], count, size - end, false, |at| {
+                        records.push(end + at);
+                    });
+                    self.records = Some(records);
+                } else {
+                    next = next.min(table);
+                }
+            }
+            if let Some(records) = &self.records {
+                while let Some(&at) = records.get(self.records_done) {
+                    if at + 40 > decoded || at + 40 > pending {
+                        next = next.min(at);
+                        break;
+                    }
+                    go_record(&mut held[at - held_at..at - held_at + 40], &mut self.last, false);
+                    self.records_done += 1;
+                }
+            }
+        }
+        next
+    }
 }
 
 /// A filter, and where Go's function table header is in the base and in the new data (for
@@ -659,7 +838,7 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Ch
 fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     if [base, new]
         .iter()
-        .all(|d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
+        .all(|&d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
     {
         Some(PE_TABLES)
     } else if crate::tune::get("RELA", 1) == 1 && has_rela(base) && has_rela(new) {
@@ -729,5 +908,196 @@ pub(crate) fn write(choice: Choice, out: &mut Vec<u8>) {
         for at in choice.go {
             crate::write_varint(out, at as u64);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n.max(1) as u64) as usize
+        }
+
+        /// Up to `max` random bytes.
+        fn filler(&mut self, max: usize) -> Vec<u8> {
+            let len = self.below(max);
+            (0..len).map(|_| self.below(256) as u8).collect()
+        }
+    }
+
+    fn put(data: &mut [u8], at: usize, bytes: &[u8]) {
+        data[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Go's function table of `n` functions at the 8-aligned end of `out`, returning where its
+    /// header is.
+    fn go_table(out: &mut Vec<u8>, n: usize, rng: &mut Rng) -> usize {
+        out.resize(out.len().next_multiple_of(8), 0);
+        let at = out.len();
+        out.extend_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        for v in [n, 1, 0x40_1000, 72, 72, 72, 72, 72] {
+            out.extend_from_slice(&(v as u64).to_le_bytes());
+        }
+        let table = out.len();
+        let start = 8 * (n + 1);
+        out.resize(table + start + 40 * n + 64, 0);
+        let mut code = 0;
+        for k in 0..n {
+            code += 16 + rng.below(400) as u32;
+            put(out, table + 8 * k, &code.to_le_bytes());
+            put(out, table + 8 * k + 4, &((start + 40 * k) as u32).to_le_bytes());
+            let fields: Vec<u8> = (0..10).flat_map(|f| ((k * 40 + f * 7 + rng.below(3)) as u32).to_le_bytes()).collect();
+            put(out, table + start + 40 * k, &fields);
+        }
+        at
+    }
+
+    /// An ELF64 image: two RELA tables among filler, Go's function table between them if
+    /// `go`, the section headers last; with the filter's choice.
+    fn elf(rng: &mut Rng, go: bool) -> (Vec<u8>, Choice) {
+        let mut out = vec![0u8; 0x40];
+        put(&mut out, 0, b"\x7fELF\x02\x01");
+        out.extend(rng.filler(3000));
+        let mut ranges = Vec::new();
+        let mut header = 0;
+        for k in 0..2 {
+            let start = out.len();
+            let mut offset = 0x1000u64;
+            for _ in 0..64 + rng.below(300) {
+                offset += 8 * rng.below(4) as u64;
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&8u64.to_le_bytes());
+                out.extend_from_slice(&(offset * 3).to_le_bytes());
+            }
+            ranges.push((start, out.len()));
+            out.extend(rng.filler(5000));
+            if k == 0 && go {
+                header = go_table(&mut out, 50 + rng.below(200), rng);
+                out.extend(rng.filler(5000));
+            }
+        }
+        let shoff = out.len();
+        put(&mut out, 0x28, &(shoff as u64).to_le_bytes());
+        put(&mut out, 0x3a, &0x40u16.to_le_bytes());
+        put(&mut out, 0x3c, &3u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 0x40]);
+        for (start, end) in ranges {
+            let mut section = [0u8; 0x40];
+            put(&mut section, 4, &4u32.to_le_bytes());
+            put(&mut section, 0x18, &(start as u64).to_le_bytes());
+            put(&mut section, 0x20, &((end - start) as u64).to_le_bytes());
+            put(&mut section, 0x38, &24u64.to_le_bytes());
+            out.extend_from_slice(&section);
+        }
+        let filter = if go { ELF_RELA | GO_FUNCS } else { ELF_RELA };
+        (out, Choice { filter, go: [0, header] })
+    }
+
+    /// A PE32+ image, one section from 0x400 on its file offsets: Go's function table if `go`,
+    /// the exception table, then the base relocations.
+    fn pe(rng: &mut Rng, go: bool) -> (Vec<u8>, Choice) {
+        let mut out = vec![0u8; 0x400];
+        put(&mut out, 0, b"MZ");
+        out[0x3c] = 0x40;
+        put(&mut out, 0x40, b"PE\0\0");
+        put(&mut out, 0x44, &0x8664u16.to_le_bytes());
+        out[0x46] = 1;
+        out[0x54] = 0xf0;
+        let header = 0x58;
+        put(&mut out, header, &0x20bu16.to_le_bytes());
+        out[header + 108] = 16;
+        out.extend(rng.filler(4000));
+        let go_at = if go { go_table(&mut out, 50 + rng.below(200), rng) } else { 0 };
+        out.extend(rng.filler(4000));
+        let pdata = out.len();
+        let mut begin = 0x1000u32;
+        for _ in 0..rng.below(500) {
+            let end = begin + 1 + rng.below(300) as u32;
+            for v in [begin, end, 0x9000 + begin / 4] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            begin = end + rng.below(16) as u32;
+        }
+        let pdata_end = out.len();
+        out.extend(rng.filler(4000));
+        let relocs = out.len();
+        for page in 0..rng.below(40) as u32 {
+            let n = 1 + rng.below(30);
+            out.extend_from_slice(&(0x1000 * (page + 1)).to_le_bytes());
+            out.extend_from_slice(&(8 + 2 * n as u32).to_le_bytes());
+            for _ in 0..n {
+                out.extend_from_slice(&(0xa000 | rng.below(0x1000) as u16).to_le_bytes());
+            }
+        }
+        let relocs_end = out.len();
+        out.extend(rng.filler(4000));
+        for (k, (start, end)) in [(3, (pdata, pdata_end)), (5, (relocs, relocs_end))] {
+            put(&mut out, header + 112 + 8 * k, &(start as u32).to_le_bytes());
+            put(&mut out, header + 116 + 8 * k, &((end - start) as u32).to_le_bytes());
+        }
+        let size = (out.len() - 0x400) as u32;
+        let section = header + 0xf0;
+        for (k, v) in [size, 0x400, size, 0x400].iter().enumerate() {
+            put(&mut out, section + 8 + 4 * k, &v.to_le_bytes());
+        }
+        let filter = if go { PE_TABLES | GO_FUNCS } else { PE_TABLES };
+        (out, Choice { filter, go: [0, go_at] })
+    }
+
+    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
+    /// random sizes, or whole where it cannot.
+    fn streamed(choice: Choice, data: &[u8], rng: &mut Rng) -> Vec<u8> {
+        let Some(mut undo) = Undo::plan(choice, data) else {
+            let mut whole = data.to_vec();
+            choice.apply(&mut whole, 1, false);
+            return whole;
+        };
+        let (mut out, mut held, mut held_at, mut at) = (Vec::new(), Vec::new(), 0, 0);
+        while at < data.len() {
+            let n = (1 + rng.below(6000)).min(data.len() - at);
+            held.extend_from_slice(&data[at..at + n]);
+            at += n;
+            let done = undo.advance(&mut held, held_at, data.len()).min(held_at + held.len()) - held_at;
+            out.extend_from_slice(&held[..done]);
+            held.drain(..done);
+            held_at += done;
+        }
+        assert_eq!(held.len(), 0);
+        out
+    }
+
+    /// Undone while decoded, filtered images come back as undone whole: as made, and with
+    /// bytes of their headers and tables damaged (any delta must decode one way).
+    #[test]
+    fn undo_in_order_matches_the_whole_undoing() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut planned = 0;
+        for case in 0..400 {
+            let (plain, choice) = if case % 2 == 0 { elf(&mut rng, case % 4 == 0) } else { pe(&mut rng, case % 4 == 1) };
+            let mut data = plain.clone();
+            choice.apply(&mut data, 1, true);
+            if case % 3 != 0 {
+                for _ in 0..=rng.below(4) {
+                    let at = if rng.below(2) == 0 { rng.below(0x200) } else { rng.below(data.len()) };
+                    data[at] = rng.below(256) as u8;
+                }
+            }
+            planned += usize::from(Undo::plan(choice, &data[..]).is_some());
+            let mut whole = data.clone();
+            choice.apply(&mut whole, 1, false);
+            if case % 3 == 0 {
+                assert_eq!(whole, plain, "case {case}");
+            }
+            assert_eq!(streamed(choice, &data, &mut rng), whole, "case {case}");
+        }
+        assert!(planned > 300, "{planned}");
     }
 }

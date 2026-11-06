@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::{
-    Error, Options, decode_segment, encode, layout_code, parallel, segmented_header,
+    Error, Options, decode_segment, encode, filter, layout_code, parallel, segmented_header,
     write_varint,
 };
 
@@ -755,14 +755,189 @@ pub fn decode_stream_mut_with_limit(
 ) -> io::Result<u64> {
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
-    if version[0] != crate::filter::FILTER_BYTE {
+    if version[0] != filter::FILTER_BYTE {
         return decode_stream_with_limit(base, io::Cursor::new(version).chain(delta), out, limit);
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
+    if let Some(written) = decode_filtered(base, &whole, &mut out, limit)? {
+        return Ok(written);
+    }
     let data = crate::decode_one_mut(base, &whole, limit).map_err(invalid)?;
     out.write_all(&data)?;
     Ok(data.len() as u64)
+}
+
+/// Decodes `delta` if it is an in-place filter's around a segmented delta (as most
+/// executables' are), returning `None` for others: the segments are decoded in parallel
+/// against the base filtered in place, while this thread undoes the filter on them in order and
+/// writes what is final ([`filter::Undo`]). Written after the whole decode, the output was the
+/// serial part (ELF ARM64 gh, 39 MB on two threads: 30 ms to decode, as long again to write).
+fn decode_filtered(base: &mut [u8], delta: &[u8], out: &mut impl Write, limit: usize) -> io::Result<Option<u64>> {
+    let (choice, inner) = filter::split(&delta[1..]).map_err(invalid)?;
+    if !filter::in_place(choice.filter) || inner.first().is_none_or(|&b| b & 3 != 0b10) {
+        return Ok(None);
+    }
+    let (head, used) = crate::read_varint(inner).map_err(invalid)?;
+    if (head >> 2) & 3 != crate::LAYOUT_SEGMENTED {
+        return Ok(None);
+    }
+    let size = crate::decoded_len(base.len(), inner).map_err(invalid)?;
+    if size > limit {
+        return Err(invalid(Error::TooLarge));
+    }
+    let (segment, parts) = crate::segment_parts(base.len(), &inner[used..], size).map_err(invalid)?;
+    choice.apply(base, 0, true);
+    let written = undo_in_order(base, choice, &parts, segment, size, out);
+    choice.apply(base, 0, false);
+    written.map(Some)
+}
+
+/// The segments decoded so far, as [`filter::Undo::plan`] reads the headers from them; the first
+/// byte it needs that is not decoded yet is noted.
+struct Decoded<'a> {
+    ready: &'a std::collections::BTreeMap<usize, Vec<u8>>,
+    starts: &'a [usize],
+    size: usize,
+    missing: core::cell::Cell<Option<usize>>,
+}
+
+impl filter::Bytes for Decoded<'_> {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
+        if at.checked_add(N)? > self.size {
+            return None;
+        }
+        let mut bytes = [0u8; N];
+        let mut done = 0;
+        while done < N {
+            let pos = at + done;
+            let k = self.starts.partition_point(|&s| s <= pos) - 1;
+            let Some(part) = self.ready.get(&k) else {
+                self.missing.set(self.missing.get().or(Some(pos)));
+                return None;
+            };
+            let from = &part[pos - self.starts[k]..];
+            let n = from.len().min(N - done);
+            bytes[done..done + n].copy_from_slice(&from[..n]);
+            done += n;
+        }
+        Some(bytes)
+    }
+}
+
+/// Decodes the segments `parts` of `size` bytes of filtered data against `base` (filtered),
+/// writing the data to `out` with `choice` undone. The segments the filter's headers are in go
+/// first; until those are read nothing is written. Filters [`filter::Undo`] cannot undo as the
+/// data comes are undone on all of it at the end.
+fn undo_in_order(
+    base: &[u8],
+    choice: filter::Choice,
+    parts: &[crate::Part<'_>],
+    segment: usize,
+    size: usize,
+    out: &mut impl Write,
+) -> io::Result<u64> {
+    let starts: Vec<usize> = parts.iter().scan(0, |at, p| Some(core::mem::replace(at, *at + p.3 * segment))).collect();
+    let work = parts.iter().map(|&(_, layout, body, units)| crate::segment_work(layout, body, units * segment)).sum();
+    let threads = crate::decode_threads(parts.len(), (parts.len(), work));
+    let buffers = crate::Buffers::default();
+    let decode = |k: usize| {
+        let (cursor, layout, body, units) = parts[k];
+        let len = (units * segment).min(size - starts[k]);
+        decode_segment(base, body, layout, len, cursor, buffers.take())
+    };
+    let mut order: VecDeque<usize> = (0..parts.len()).collect();
+    let mut ready = std::collections::BTreeMap::new();
+    // `None` while the headers are read; then how the filter is undone (`None`: at the end).
+    let mut plan: Option<Option<filter::Undo>> = None;
+    let (mut held, mut held_at, mut next) = (Vec::new(), 0, 0);
+    let (jobs, queue) = mpsc::channel::<usize>();
+    let queue = Mutex::new(queue);
+    std::thread::scope(|scope| -> io::Result<()> {
+        // Dropped on any return, which ends the workers.
+        let jobs = jobs;
+        let (results, decoded) = mpsc::channel();
+        let (mut workers, mut decoding) = (0, 0);
+        while next < parts.len() {
+            if threads == 1 {
+                let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
+                ready.insert(k, decode(k).map_err(invalid)?);
+            } else {
+                // Segments are decoded at most `2 * threads` ahead of the writing (any number
+                // while the headers are read: the ones they are in are waited for; those decoded
+                // early wait in `ready`, so one is always decoding).
+                while decoding < 2 * threads && (plan.is_none() || decoding == 0 || decoding + ready.len() < 2 * threads) {
+                    let Some(k) = order.pop_front() else { break };
+                    if workers < threads {
+                        workers += 1;
+                        let (queue, results, decode) = (&queue, results.clone(), &decode);
+                        scope.spawn(move || {
+                            loop {
+                                let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+                                let Ok(k) = job else { break };
+                                if results.send((k, decode(k))).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    // Workers only stop once the queue is dropped.
+                    let _ = jobs.send(k);
+                    decoding += 1;
+                }
+                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                decoding -= 1;
+                ready.insert(k, part.map_err(invalid)?);
+            }
+            if plan.is_none() {
+                let view = Decoded { ready: &ready, starts: &starts, size, missing: core::cell::Cell::new(None) };
+                let undo = filter::Undo::plan(choice, &view);
+                if let Some(at) = view.missing.get() {
+                    let k = starts.partition_point(|&s| s <= at) - 1;
+                    if let Some(i) = order.iter().position(|&j| j == k) {
+                        order.remove(i);
+                        order.push_front(k);
+                    }
+                    continue;
+                }
+                if undo.is_none() {
+                    held.reserve(size);
+                }
+                plan = Some(undo);
+            }
+            let Some(undo) = &mut plan else { continue };
+            while let Some(part) = ready.remove(&next) {
+                if held.is_empty() {
+                    held_at = starts[next];
+                    buffers.give(core::mem::replace(&mut held, part));
+                } else {
+                    held.extend_from_slice(&part);
+                    buffers.give(part);
+                }
+                next += 1;
+                if let Some(undo) = undo {
+                    let done = undo.advance(&mut held, held_at, size).min(held_at + held.len()) - held_at;
+                    out.write_all(&held[..done])?;
+                    held.drain(..done);
+                    held_at += done;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    match plan {
+        Some(None) => {
+            choice.apply(&mut held, 1, false);
+            out.write_all(&held)?;
+        }
+        _ if !held.is_empty() => return Err(invalid(Error::Corrupt)),
+        _ => {}
+    }
+    Ok(size as u64)
 }
 
 /// Decodes a delta read from `delta` against `base`, writing the rebuilt data to `out` with
@@ -1131,5 +1306,55 @@ mod tests {
         let options = Options::default().threads(2);
         assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
+    }
+
+    /// An ELF64 image: a RELA table of `(offset, addend)` entries, `filler`, the section headers.
+    fn elf(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
+        let table = 0x100;
+        let mut data = vec![0u8; table];
+        data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        for &(offset, addend) in entries {
+            for v in [offset, 8, addend] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let size = data.len() - table;
+        data.extend_from_slice(filler);
+        let shoff = data.len();
+        data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+        data[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+        let mut header = [0u8; 0x40];
+        data.extend_from_slice(&header);
+        header[4..8].copy_from_slice(&4u32.to_le_bytes());
+        header[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+        header[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&24u64.to_le_bytes());
+        data.extend_from_slice(&header);
+        data
+    }
+
+    /// A filtered executable in segments decodes from a stream as in memory, the filter undone
+    /// while the segments decode (the section headers it needs last), on one thread and several;
+    /// the base comes back as it was.
+    #[test]
+    fn filtered_segments_are_undone_while_decoded() {
+        let entries: Vec<(u64, u64)> = (0..3000u64).map(|k| (0x10_0000 + 8 * k, 0x40_0000 + 48 * k)).collect();
+        let moved: Vec<(u64, u64)> = entries.iter().map(|&(o, a)| (o + 64, a + 4096)).collect();
+        let filler = noise(6 << 20, 7);
+        let mut changed = filler.clone();
+        changed.splice(3 << 20..3 << 20, noise(5000, 8));
+        changed[5 << 20..(5 << 20) + 300].copy_from_slice(&noise(300, 9));
+        let (base, new) = (elf(&entries, &filler), elf(&moved, &changed));
+        let delta = crate::encode_with(&base[..], &new, Options::level(1).threads(2));
+        let (_, inner) = filter::split(&delta[1..]).unwrap();
+        assert_eq!(delta[0], filter::FILTER_BYTE);
+        assert_eq!((crate::read_varint(inner).unwrap().0 >> 2) & 3, crate::LAYOUT_SEGMENTED);
+        for threads in [1, 3, 0] {
+            crate::set_decode_threads(threads);
+            let (mut back, mut changing) = (Vec::new(), base.clone());
+            decode_stream_mut(&mut changing, &delta[..], &mut back).unwrap();
+            assert!(back == new && changing == base, "{threads} threads");
+        }
     }
 }
