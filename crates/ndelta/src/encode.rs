@@ -6518,8 +6518,14 @@ impl Work {
 }
 
 /// Decoding costs in `1/COST_SCALE` cycles: starting (beyond a segment's: the process and the
-/// container, measured on deltas of a few bytes) and per base byte.
-const START_COST: u64 = 3_200_000;
+/// container, measured on deltas of a few bytes) and per base byte. The start, and text's rows'
+/// cost of an output byte, refitted to the decoder that writes segments in place (8,967
+/// decodes of the fair12-14 and everyday tuning pairs, one thread, LOG 2026-11-06 "decode
+/// model level"): predicted/measured by output size below 64 KB, 64 KB-1 MB, 1-8 MB and from
+/// 8 MB 0.93/1.01/1.21/1.23 -> 0.97/1.01/1.09/0.97, mean |log| 0.131 -> 0.107; the output
+/// bytes cost a quarter of before (none at all fits best, 0.107 out of fold, but left decodes
+/// of 8 MB or more at 0.83).
+const START_COST: u64 = 3_800_000;
 const BASE_COST: u64 = 1;
 /// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
@@ -6533,19 +6539,19 @@ const BASE_COST: u64 = 1;
 /// executables, fonts, images and notebooks, joined and segmented codings of the same pairs
 /// among them (LOG 2026-11-05 "binary decode row").
 const UNIT_COSTS: [[u64; 6]; 8] = [
-    [1_818_449, 2_614, 2_458, 4, 3_212, 1_855_549],
-    [1_818_449, 2_614, 4_873, 4, 3_212, 1_855_549],
-    [2_228_067, 10_307, 84, 6, 0, 0],
-    [561_578, 2_745, 386, 5, 0, 0],
-    [0, 3_134, 0, 5, 6_439, 8_920_122],
-    [8_497_849, 9_642, 0, 6, 253, 0],
+    [1_818_449, 2_614, 2_458, 1, 3_212, 1_855_549],
+    [1_818_449, 2_614, 4_873, 1, 3_212, 1_855_549],
+    [2_228_067, 10_307, 84, 2, 0, 0],
+    [561_578, 2_745, 386, 1, 0, 0],
+    [0, 3_134, 0, 1, 6_439, 8_920_122],
+    [8_497_849, 9_642, 0, 2, 253, 0],
     [0, 6_072, 1_965, 12, 1_191, 0],
     [0, 6_072, 1_965, 12, 1_191, 0],
 ];
 /// [`UNIT_COSTS`] of the fast layout's second form (its tables fitted, literals in contexts of
 /// their own): fitted with the other rows kept (LOG 2026-11-06 "second form's row"). The first
 /// form's row had charged its literal-heavy codings up to 1.5x their measured time.
-const FAST2_COSTS: [u64; 6] = [289_988, 2_934, 327, 6, 0, 0];
+const FAST2_COSTS: [u64; 6] = [289_988, 2_934, 327, 2, 0, 0];
 /// Output bytes beyond `LARGE_OUT` cost `LARGE_OUT_COST` more each, in every layout: large
 /// outputs had decoded in 1.19x their modelled time (median of 54 text decodes of 8 MB or
 /// more). The bound minimised the error out of fold over all decodes of 1 MB or more (from
