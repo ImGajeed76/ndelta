@@ -1908,8 +1908,6 @@ impl<'c> Classes<'c> {
             crate::filter::x86_field_in(&window, from - 3 + i, len)
         };
         // Bit j: whether a field can, then does, start at position from + j.
-        #[cfg(not(target_arch = "x86_64"))]
-        use lead_mask_swar as lead_mask;
         let mut fields = bytes[4..].first_chunk::<{ BLOCK + 1 }>().map_or(0, lead_mask);
         let mut leads = fields;
         while leads != 0 {
@@ -2002,6 +2000,10 @@ fn lead_mask(bytes: &[u8; BLOCK + 1]) -> u64 {
     // SAFETY: SSE2 is part of every x86-64 processor (the target's baseline).
     unsafe { lead_mask_sse2(bytes) }
 }
+
+/// Without SSE2 (targets other than x86-64), the portable form.
+#[cfg(not(target_arch = "x86_64"))]
+use lead_mask_swar as lead_mask;
 
 /// See [`lead_mask`].
 #[cfg(target_arch = "x86_64")]
