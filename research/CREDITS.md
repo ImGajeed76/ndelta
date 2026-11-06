@@ -27,6 +27,10 @@ Ideas this work builds on, and who they come from. Details and links are in
 - **Skip acceleration over incompressible data**: LZ4 (Yann Collet).
 - **BCJ filters** (xz/LZMA SDK, Igor Pavlov and Lasse Collin): the ARM64 filter layer (`0x44`,
   BL and ADRP made absolute) follows xz's ARM64 BCJ; the x86 BCJ was tried and was negative here.
+- **Code signatures** (filter 8): the layout of Mach-O embedded signatures and code
+  directories as Apple's xnu `cs_blobs.h` and `codesign` describe them; SHA-256 (FIPS 180-4)
+  with the x86 SHA extensions as in Intel's white paper (Gulley, Gopal, Yap, Feghali, Guilford,
+  Wolrich, 2013) and with the ARMv8 cryptographic extension's SHA2 instructions.
 - **deltabench** corpus and harness: Oliver Seifert.
 - **tANS / FSE**: Jarek Duda (ANS); Yann Collet (FSE, the table construction and the
   backward bitstream used by the fast layout).

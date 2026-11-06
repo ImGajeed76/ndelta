@@ -1,8 +1,13 @@
 //! SHA-256 (FIPS 180-4) for ndelta: the check of xz streams, and the page hashes of code
-//! signatures that a delta's decoder recomputes.
+//! signatures that a delta's decoder recomputes. With the processor's SHA instructions where it
+//! has them (x86-64 SHA-NI, `AArch64` SHA2: about 1.5-2 cycles a byte against 12), detected at run
+//! time (`std` on `AArch64` targets that do not have them by default); else plain Rust.
 
 #![no_std]
 #![deny(unsafe_code)]
+
+#[cfg(feature = "std")]
+extern crate std;
 
 /// SHA-256 round constants.
 const K: [u32; 64] = [
@@ -16,14 +21,95 @@ const K: [u32; 64] = [
     0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
+/// The initial state.
+const H0: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
 /// The SHA-256 digest of `data`.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    let block = |h: &mut [u32; 8], chunk: &[u8; 64]| {
+    digest(data, compress)
+}
+
+/// [`sha256`] with the blocks compressed by `compress`.
+fn digest(data: &[u8], compress: fn(&mut [u32; 8], &[[u8; 64]])) -> [u8; 32] {
+    let mut h = H0;
+    let (blocks, rest) = data.as_chunks::<64>();
+    compress(&mut h, blocks);
+    // The rest, a one bit, zeros, and the length in bits.
+    let mut tail = [0u8; 128];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let blocks = if rest.len() < 56 { 1 } else { 2 };
+    let bits = (data.len() as u64).wrapping_mul(8);
+    tail[blocks * 64 - 8..blocks * 64].copy_from_slice(&bits.to_be_bytes());
+    compress(&mut h, &tail.as_chunks::<64>().0[..blocks]);
+    let mut out = [0u8; 32];
+    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *o = x.to_be_bytes();
+    }
+    out
+}
+
+/// Compresses `blocks` into `h` with the processor's SHA instructions if it has them.
+fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_sha_ni() {
+        #[allow(unsafe_code)]
+        // SAFETY: the processor has SHA-NI, SSSE3 and SSE4.1 (detected above).
+        unsafe {
+            x86::compress(h, blocks);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if has_sha2() {
+        #[allow(unsafe_code)]
+        // SAFETY: the processor has the SHA2 instructions (detected above).
+        unsafe {
+            arm::compress(h, blocks);
+        }
+        return;
+    }
+    portable(h, blocks);
+}
+
+/// Whether the processor has SHA-NI, SSSE3 and SSE4.1 (`cpuid` leaf 7 EBX bit 29, leaf 1 ECX
+/// bits 9 and 19), detected once.
+#[cfg(target_arch = "x86_64")]
+fn has_sha_ni() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0: not yet known, 1: no, 2: yes.
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    match KNOWN.load(Ordering::Relaxed) {
+        0 => {
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            let ecx = __cpuid(1).ecx;
+            let yes = ecx & (1 << 9) != 0 && ecx & (1 << 19) != 0 && __cpuid_count(7, 0).ebx & (1 << 29) != 0;
+            KNOWN.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+        known => known == 2,
+    }
+}
+
+/// Whether the processor has the SHA2 instructions: every target that has them by default
+/// (Apple's), else detected by `std`.
+#[cfg(target_arch = "aarch64")]
+fn has_sha2() -> bool {
+    #[cfg(target_feature = "sha2")]
+    return true;
+    #[cfg(all(not(target_feature = "sha2"), feature = "std"))]
+    return std::arch::is_aarch64_feature_detected!("sha2");
+    #[allow(unreachable_code)]
+    false
+}
+
+/// [`compress`] in plain Rust.
+#[allow(clippy::many_single_char_names)]
+fn portable(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    for chunk in blocks {
         let mut w = [0u32; 64];
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes(*word);
@@ -53,29 +139,114 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *x = x.wrapping_add(y);
         }
+    }
+}
+
+/// SHA-NI: two rounds an instruction on the state as (A, B, E, F) and (C, D, G, H).
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_extract_epi32, _mm_set_epi32, _mm_sha256msg1_epu32,
+        _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
     };
-    let (blocks_of_data, rest) = data.as_chunks::<64>();
-    for chunk in blocks_of_data {
-        block(&mut h, chunk);
+
+    /// Four words as lanes 0 to 3.
+    #[allow(clippy::cast_possible_wrap)]
+    #[target_feature(enable = "sse2")]
+    fn lanes(w: [u32; 4]) -> __m128i {
+        _mm_set_epi32(w[3] as i32, w[2] as i32, w[1] as i32, w[0] as i32)
     }
-    // The rest, a one bit, zeros, and the length in bits.
-    let mut tail = [0u8; 128];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    let blocks = if rest.len() < 56 { 1 } else { 2 };
-    let bits = (data.len() as u64).wrapping_mul(8);
-    tail[blocks * 64 - 8..blocks * 64].copy_from_slice(&bits.to_be_bytes());
-    for chunk in tail[..blocks * 64].as_chunks::<64>().0 {
-        block(&mut h, chunk);
+
+    #[allow(clippy::cast_sign_loss, clippy::many_single_char_names)]
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    pub(crate) fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        let [a, b, c, d, e, f, g, hh] = *h;
+        let (mut abef, mut cdgh) = (lanes([f, e, b, a]), lanes([hh, g, d, c]));
+        let k: [__m128i; 16] = core::array::from_fn(|i| lanes([super::K[4 * i], super::K[4 * i + 1], super::K[4 * i + 2], super::K[4 * i + 3]]));
+        for block in blocks {
+            let (abef0, cdgh0) = (abef, cdgh);
+            let mut w: [__m128i; 4] = core::array::from_fn(|i| {
+                let word = |j: usize| u32::from_be_bytes(*block[16 * i + 4 * j..].first_chunk().unwrap_or(&[0; 4]));
+                lanes([word(0), word(1), word(2), word(3)])
+            });
+            for (i, k) in k.iter().enumerate() {
+                if i >= 4 {
+                    let next = _mm_sha256msg1_epu32(w[i % 4], w[(i + 1) % 4]);
+                    let next = _mm_add_epi32(next, _mm_alignr_epi8::<4>(w[(i + 3) % 4], w[(i + 2) % 4]));
+                    w[i % 4] = _mm_sha256msg2_epu32(next, w[(i + 3) % 4]);
+                }
+                let t = _mm_add_epi32(w[i % 4], *k);
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, t);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(t));
+            }
+            abef = _mm_add_epi32(abef, abef0);
+            cdgh = _mm_add_epi32(cdgh, cdgh0);
+        }
+        let lane = |v: __m128i, i: usize| -> u32 {
+            (match i {
+                0 => _mm_extract_epi32::<0>(v),
+                1 => _mm_extract_epi32::<1>(v),
+                2 => _mm_extract_epi32::<2>(v),
+                _ => _mm_extract_epi32::<3>(v),
+            }) as u32
+        };
+        *h = [lane(abef, 3), lane(abef, 2), lane(cdgh, 3), lane(cdgh, 2), lane(abef, 1), lane(abef, 0), lane(cdgh, 1), lane(cdgh, 0)];
     }
-    let mut out = [0u8; 32];
-    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        *o = x.to_be_bytes();
+}
+
+/// `AArch64` SHA2: four rounds an instruction pair on the state as (A, B, C, D) and (E, F, G, H).
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use core::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vdupq_n_u32, vgetq_lane_u32, vsetq_lane_u32, vsha256h2q_u32, vsha256hq_u32,
+        vsha256su0q_u32, vsha256su1q_u32,
+    };
+
+    #[target_feature(enable = "neon")]
+    fn lanes(w: [u32; 4]) -> uint32x4_t {
+        let v = vdupq_n_u32(w[0]);
+        let v = vsetq_lane_u32::<1>(w[1], v);
+        let v = vsetq_lane_u32::<2>(w[2], v);
+        vsetq_lane_u32::<3>(w[3], v)
     }
-    out
+
+    #[target_feature(enable = "neon,sha2")]
+    pub(crate) fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        let (mut abcd, mut efgh) = (lanes([h[0], h[1], h[2], h[3]]), lanes([h[4], h[5], h[6], h[7]]));
+        let k: [uint32x4_t; 16] = core::array::from_fn(|i| lanes([super::K[4 * i], super::K[4 * i + 1], super::K[4 * i + 2], super::K[4 * i + 3]]));
+        for block in blocks {
+            let (abcd0, efgh0) = (abcd, efgh);
+            let mut w: [uint32x4_t; 4] = core::array::from_fn(|i| {
+                let word = |j: usize| u32::from_be_bytes(*block[16 * i + 4 * j..].first_chunk().unwrap_or(&[0; 4]));
+                lanes([word(0), word(1), word(2), word(3)])
+            });
+            for (i, k) in k.iter().enumerate() {
+                if i >= 4 {
+                    w[i % 4] = vsha256su1q_u32(vsha256su0q_u32(w[i % 4], w[(i + 1) % 4]), w[(i + 2) % 4], w[(i + 3) % 4]);
+                }
+                let t = vaddq_u32(w[i % 4], *k);
+                let before = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, t);
+                efgh = vsha256h2q_u32(efgh, before, t);
+            }
+            abcd = vaddq_u32(abcd, abcd0);
+            efgh = vaddq_u32(efgh, efgh0);
+        }
+        *h = [
+            vgetq_lane_u32::<0>(abcd),
+            vgetq_lane_u32::<1>(abcd),
+            vgetq_lane_u32::<2>(abcd),
+            vgetq_lane_u32::<3>(abcd),
+            vgetq_lane_u32::<0>(efgh),
+            vgetq_lane_u32::<1>(efgh),
+            vgetq_lane_u32::<2>(efgh),
+            vgetq_lane_u32::<3>(efgh),
+        ];
+    }
 }
 
 #[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
 mod tests {
     extern crate alloc;
     use alloc::string::String;
@@ -100,5 +271,15 @@ mod tests {
         assert_eq!(hex(super::sha256(&long[..55])), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
         assert_eq!(hex(super::sha256(&long[..56])), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
         assert_eq!(hex(super::sha256(&long[..64])), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    }
+
+    /// The processor's instructions (where it has them) and plain Rust agree at every length
+    /// around the block and padding edges.
+    #[test]
+    fn instructions_as_plain() {
+        let data: alloc::vec::Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
+        for len in (0..300).chain([4095, 4096, 4097, 5000]) {
+            assert_eq!(super::sha256(&data[..len]), super::digest(&data[..len], super::portable), "{len}");
+        }
     }
 }

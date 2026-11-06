@@ -10,5 +10,11 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["std"]
+# Run-time detection of the SHA2 instructions on AArch64 targets without them by default; without
+# it the crate is `no_std`.
+std = []
+
 [lints]
 workspace = true

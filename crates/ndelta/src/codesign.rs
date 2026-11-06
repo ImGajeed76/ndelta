@@ -27,8 +27,10 @@ const PAGE_LOGS: core::ops::RangeInclusive<u32> = 12..=16;
 const MAX_TABLES: usize = 64;
 /// Pages hashed per job of the threads that verify or compute them (256 KiB of 4 KiB pages).
 const CHUNK_PAGES: usize = 64;
-/// SHA-256 as `ndelta-sha256` computes it, in thousandths of a nanosecond per byte of one core
-/// (about 12 cycles a byte at the 4.5 a nanosecond [`crate::segment_work`] is fitted at).
+/// SHA-256 in plain Rust, in thousandths of a nanosecond per byte of one core (about 12 cycles
+/// a byte at the 4.5 a nanosecond [`crate::segment_work`] is fitted at; measured 10-15 over 40
+/// pairs). The encoder does not know the decoder's processor, so it prices this rate although
+/// `ndelta-sha256` uses the SHA instructions where there are some (about 1.6 cycles a byte).
 pub(crate) const HASH_WORK: u64 = 2_700;
 
 impl Table {
