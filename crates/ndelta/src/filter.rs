@@ -568,49 +568,47 @@ const GO_STEPPED: [usize; 6] = [0, 1, 4, 5, 6, 9];
 /// or record's (`forward`), or back. Each kind of offset moves by its own amount after a
 /// change, so nearly every record differed; the steps of functions that did not change
 /// read the same. A record is rewritten only after the table and the record rewritten
-/// before, so any data comes back exactly.
+/// before, so any data comes back exactly. One pass, entry by entry, each record through its
+/// entry's plain offset (an entry before it is coded, after it is restored): the table and the
+/// records were walked twice, which at level 1 was most of what the filter cost (k9s, 162,000
+/// functions over 14 MB).
 pub(crate) fn go_funcs(data: &mut [u8], header: usize, forward: bool) {
     let Some((table, count)) = go_functab(data, header) else {
         return;
     };
-    // The records are found through the entries: before those are coded, after they are restored.
-    if !forward {
-        go_entries(data, table, count, false);
-    }
-    let mut last = [0u32; GO_STEPPED.len()];
-    let mut free = table + 8 * (count + 1);
-    for k in 0..count {
-        let at = table.saturating_add(u32_at(data, table + 8 * k + 4).unwrap_or(0) as usize);
-        if at < free || data.len().saturating_sub(at) < 40 {
+    let (head, records) = data.split_at_mut(table + 8 * (count + 1));
+    let entries = &mut head[table..];
+    let start = entries.len();
+    let (mut last_entry, mut last) = ([0u32; 2], [0u32; GO_STEPPED.len()]);
+    // Where the next record may start, from the end of the table.
+    let mut free = 0;
+    for (k, entry) in entries.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let [code, record] = entry.as_chunks_mut::<4>().0 else { break };
+        step_u32(code, &mut last_entry[0], forward);
+        let at = step_u32(record, &mut last_entry[1], forward) as usize;
+        let Some(at) = at.checked_sub(start).filter(|&at| at >= free && k < count) else {
             continue;
-        }
+        };
+        let Some(record) = records.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<40>) else {
+            continue;
+        };
         free = at + 40;
+        let fields = record.as_chunks_mut::<4>().0;
         for (last, f) in last.iter_mut().zip(GO_STEPPED) {
-            step_u32(data, at + 4 * f, last, forward);
+            step_u32(&mut fields[f], last, forward);
         }
     }
-    if forward {
-        go_entries(data, table, count, true);
-    }
 }
 
-/// [`go_funcs`] on the entries of the function table at `table`: code and record offsets.
-fn go_entries(data: &mut [u8], table: usize, count: usize, forward: bool) {
-    let mut last = [0u32; 2];
-    for at in (table..table + 8 * (count + 1)).step_by(4) {
-        step_u32(data, at, &mut last[(at - table) / 4 % 2], forward);
-    }
-}
-
-/// Codes the u32 at `at` as its step from `last` (`forward`), or back; `last` becomes its value.
-#[inline(never)]
-fn step_u32(data: &mut [u8], at: usize, last: &mut u32, forward: bool) {
-    if let Some(word) = data.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<4>) {
-        let v = u32::from_le_bytes(*word);
-        let plain = if forward { v } else { v.wrapping_add(*last) };
-        *word = (if forward { v.wrapping_sub(*last) } else { plain }).to_le_bytes();
-        *last = plain;
-    }
+/// Codes `word` as its step from `last` (`forward`), or back; `last` becomes its plain value,
+/// which is returned.
+#[inline(always)]
+fn step_u32(word: &mut [u8; 4], last: &mut u32, forward: bool) -> u32 {
+    let v = u32::from_le_bytes(*word);
+    let plain = if forward { v } else { v.wrapping_add(*last) };
+    *word = (if forward { v.wrapping_sub(*last) } else { plain }).to_le_bytes();
+    *last = plain;
+    plain
 }
 
 /// A filter, and where Go's function table header is in the base and in the new data (for
