@@ -532,6 +532,9 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     cases.push(("elf-arm64", elf_arm64(53, 0, &table), elf_arm64(53, 40, &table)));
     cases.push(("go-functab", go_elf(54, 0, &table), go_elf(54, 3, &table)));
     cases.push(("macho-signed", macho_signed(55, 24, 0), macho_signed(55, 24, 24)));
+    // New code pages: a delta slow enough to decode that level 5 takes the signature filter
+    // within its cap (the shifted one keeps the hashes at every level).
+    cases.push(("macho-signed-code", macho_signed(55, 24, 0), macho_signed(56, 24, 24)));
     let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
     let mut rows2 = rows.clone();
     for r in &mut rows2[20..28] {

@@ -7020,7 +7020,7 @@ fn capped_from(cfg: Config, start: u64) -> Option<(u16, u64)> {
 impl Price {
     /// Whether a coding decoding in `time` is within the cap of the fastest coding (`replaced`:
     /// the time of the coding it would replace, where no fastest is fixed); `site`: see
-    /// [`capped`].
+    /// [`capped_at`].
     fn capped(self, site: u8, time: u64, replaced: u64) -> bool {
         self.cap.is_none_or(|(cap, start)| {
             let fastest = self.fastest.unwrap_or_else(|| {
@@ -7078,11 +7078,6 @@ const SLOWDOWN_CAP: u16 = 125;
 /// Whether `time` is within `cap` percent of `fastest` (modelled cycles; 0: no cap).
 fn within_cap(time: u64, fastest: u64, cap: u16) -> bool {
     cap == 0 || u128::from(time) * 100 <= u128::from(fastest) * u128::from(cap)
-}
-
-/// [`capped_at`] the levels 1-3 cap, [`SLOWDOWN_CAP`].
-pub(crate) fn capped(site: u8, pays: bool, time: u64, fastest: u64) -> bool {
-    capped_at(site, SLOWDOWN_CAP, pays, time, fastest)
 }
 
 /// `pays` (a choice of a coding decoding in `time` the level would make) where `time` is

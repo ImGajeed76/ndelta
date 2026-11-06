@@ -1163,11 +1163,10 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     } else {
         0
     };
-    // At levels 1-3 not where it decodes more slowly than the cap allows (`encode::capped`):
-    // the transforms take 5-33 cycles per byte of glyph data, so a light edit of a 16 MB CJK
-    // font, 427 bytes through the layer, decoded in 678 M cycles, 672 bytes plain in 7.8 M.
-    let fast = level > DEFAULT_LEVEL
-        || encode::capped(8, true, font::delta_work(base, new, &layered), delta_work(&plain, base.len(), new.len()));
+    // Not where it decodes more slowly than the level's cap allows (`Config::capped`): the
+    // transforms take 5-33 cycles per byte of glyph data, so a light edit of a 16 MB CJK font,
+    // 427 bytes through the layer, decoded in 678 M cycles, 672 bytes plain in 7.8 M.
+    let fast = options.tuned().config().capped(8, true, font::delta_work(base, new, &layered), delta_work(&plain, base.len(), new.len()));
     Some(if layered.len() + margin < plain.len() && fast { layered } else { plain })
 }
 
@@ -1326,7 +1325,7 @@ impl Signed {
     /// How a level weighs the decoder's hashing time (about 12 cycles a byte of the image
     /// without SHA instructions, as much as decoding a level 3 delta of an executable takes,
     /// 5-10x levels 1-2's; 3.4 on ARM64 Macs, [`codesign::hash_work`]): not at
-    /// all at levels 4-6 (`Some(0)`: size first), at level 3 as its other choices
+    /// all at levels 4-6 (`Some(0)`: size first, within the level's cap), at level 3 as its other choices
     /// ([`encode::SLOWDOWN_PRICE`]); levels 0-2 leave the hashes in the delta (`None`):
     /// under level 2's size times decode time rule they would have to be most of the delta.
     /// `NDT_CODESIGN` (research): 0 never, 2 at every level by size alone.
@@ -1360,9 +1359,8 @@ impl Signed {
         // second encode (no bound on that time decides it before).
         let hashing = u128::from(self.hashing);
         let time = u128::from(delta_work(&inner, self.base_len, new.len()));
-        let pays = price == 0
-            || (delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time
-                && encode::capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX)));
+        let pays = (price == 0 || delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time)
+            && options.tuned().config().capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX));
         pays.then_some(delta)
     }
 }

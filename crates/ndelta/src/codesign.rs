@@ -517,22 +517,32 @@ pub(crate) mod tests {
 
     #[test]
     fn hashes_left_to_the_decoder() {
-        let (base, new) = (signed(5, 40, 0), signed(5, 40, 24));
-        for level in 1..=6 {
-            let options = crate::Options::level(level).threads(2);
-            let delta = crate::encode_one(&base, &new, options);
-            // Level 3 leaves them where hashing would slow decoding more than the cap allows
-            // (`encode::capped`): here, a small delta of 40 signed pages.
-            assert_eq!(delta[0] == crate::filter::FILTER_BYTE, level >= 4, "level {level}");
-            assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
-            let (mut b, mut n) = (base.clone(), new.clone());
-            assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
-            assert!(b == base && n == new);
-            assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
-            assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
-            if level >= 4 {
-                let plain = crate::encode_inner(&base, &new, options);
-                assert!(delta.len() + 40 * 32 - 64 < plain.len(), "level {level}: {} {}", delta.len(), plain.len());
+        let base = signed(5, 40, 0);
+        // A small delta of 40 signed pages keeps them at every level: hashing would slow its
+        // decoding more than the level's cap allows (`Config::capped`). Pages of new code (a
+        // larger delta, slower to decode) take the filter from level 5 (cap 4x), never at
+        // levels 1-2.
+        for (seed, from) in [(5, None), (6, Some(5))] {
+            let new = signed(seed, 40, 24);
+            for level in 1..=6 {
+                let options = crate::Options::level(level).threads(2);
+                let delta = crate::encode_one(&base, &new, options);
+                let filtered = delta[0] == crate::filter::FILTER_BYTE;
+                match from {
+                    None => assert!(!filtered, "level {level}"),
+                    Some(from) if level <= 2 || level >= from => assert_eq!(filtered, level >= from, "level {level}"),
+                    Some(_) => {}
+                }
+                assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
+                let (mut b, mut n) = (base.clone(), new.clone());
+                assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
+                assert!(b == base && n == new);
+                assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
+                assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
+                if filtered {
+                    let plain = crate::encode_inner(&base, &new, options);
+                    assert!(delta.len() + 40 * 32 - 64 < plain.len(), "level {level}: {} {}", delta.len(), plain.len());
+                }
             }
         }
     }

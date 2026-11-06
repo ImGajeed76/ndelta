@@ -1254,7 +1254,7 @@ mod tests {
         g[100] = glyphs(9, 2, 3).pop().unwrap();
         let new = font(&g, false);
         // Level 3 keeps the plain delta where the transforms would slow decoding more than the
-        // cap allows (`encode::capped`); level 5 takes the layer wherever smaller.
+        // cap allows (`Config::capped`); level 5 takes the layer wherever smaller.
         let third = crate::encode_one(&base, &new, crate::Options::level(3));
         assert_eq!(crate::decode(&base, &third).unwrap(), new);
         let delta = crate::encode_one(&base, &new, crate::Options::level(5));
