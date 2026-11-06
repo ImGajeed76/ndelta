@@ -1196,8 +1196,9 @@ next byte that byte, any other byte itself. The result must be `new_len` bytes.
 
 ## Level 0: raw operations (`0x50`)
 
-`0x50`, a varint `new_len`, then operations until `new_len` bytes are written. Each starts with
-a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
+`0x50`, a varint with the zigzagged size difference `new_len - base_len` (as in a coded
+delta's header), then operations until `new_len` bytes are written. Each starts with a varint
+`t`: `len = (t >> 2) + 1`, kind `t & 3`:
 - 0: `len` literal bytes follow;
 - 1: copy `len` bytes from the base at the cursor;
 - 2: a zigzagged varint `d` follows; copy from the base at `cursor + d`;
@@ -1205,15 +1206,19 @@ a varint `t`: `len = (t >> 2) + 1`, kind `t & 3`:
   (overlapping copies repeat).
 
 The cursor starts at 0 and moves to the end of every base copy. An operation may not write
-past `new_len`.
+past `new_len`. Where the operations end before `new_len` bytes are written, the last one must
+be a copy (kinds 1-3) of 1 byte (`t >> 2 = 0`), and that copy goes on to the end: base copies at
+the cursor, copies from the output with the same `dist`. Almost every delta ends with a copy of
+the common suffix, whose length took 2-3 varint bytes. (The encoder writes other one-byte base
+copies as literals, so that a delta cut after an operation is refused.)
 
 ### In segments (`0x60`)
 
-`0x60`, a varint `new_len`, a varint `count`, then for each segment a varint `len` (the bytes
+`0x60`, the zigzagged size difference as above, a varint `count`, then for each segment a varint `len` (the bytes
 it rebuilds) and a varint `size` (the bytes of its operations), then the segments' operations
 one after another. The `len`s add up to `new_len` and the `size`s to the rest of the delta.
-Each segment's operations are as above for its own `len` bytes, with its own cursor starting at
-0, and copies from the output reach only within the segment, so segments decode independently
+Each segment's operations are as above for its own `len` bytes, all of them (no copy goes on
+past the operations), with its own cursor starting at 0, and copies from the output reach only within the segment, so segments decode independently
 (in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
 windows on several threads.
 

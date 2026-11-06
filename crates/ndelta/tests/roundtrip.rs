@@ -963,6 +963,31 @@ fn level_zero_round_trips() {
     }
 }
 
+/// Level 0's header holds the size difference, and a copy to the end leaves its length out:
+/// shorter, longer and empty new data, ending in a copy or in literals.
+#[test]
+fn level_zero_size_difference_and_copy_to_end() {
+    let mut rng = Rng(0x10_0e4d);
+    let base = text(&mut rng, 20_000);
+    let mut cut = base[..12_000].to_vec();
+    cut.extend_from_slice(b"inserted text that is new");
+    cut.extend_from_slice(&base[15_000..]);
+    let mut longer = base.clone();
+    longer.splice(100..100, bytes(&mut rng, 3000));
+    let mut ends_new = base[..10_000].to_vec();
+    ends_new.extend(bytes(&mut rng, 40));
+    for (base, new) in [(&base, &cut), (&base, &longer), (&base, &ends_new), (&base, &Vec::new()), (&Vec::new(), &base)] {
+        let delta = ndelta::encode_with(base, new, ndelta::Options::level(0));
+        assert_eq!(ndelta::decode(base, &delta).unwrap(), *new);
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+    }
+    // A single byte that ends the output is the copy to the end.
+    let mut one_off = base.clone();
+    one_off[5000] ^= 1;
+    let delta = ndelta::encode_with(&base, &one_off, ndelta::Options::level(0));
+    assert_eq!(ndelta::decode(&base, &delta).unwrap(), one_off);
+}
+
 #[test]
 fn large_raw_deltas_decode_in_parallel() {
     let mut rng = Rng(0x5eed_1a7e);

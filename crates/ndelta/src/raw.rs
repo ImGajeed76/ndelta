@@ -7,15 +7,20 @@
 //! while the parse (cursor-relative copies from the base, copies from the new data) keeps the
 //! delta about half the size of gdelta's.
 //!
-//! After the first byte ([`RAW_BYTE`]) and a varint with the new data's length come operations
-//! until the new data is complete. Each starts with a varint `(len - 1) << 2 | kind`:
+//! After the first byte ([`RAW_BYTE`]) and a varint with the zigzagged size difference
+//! `new_len - base_len` (as a coded delta's header has it) come operations until the new data
+//! is complete. Each starts with a varint `(len - 1) << 2 | kind`:
 //! - kind 0: `len` literal bytes follow;
 //! - kind 1: copy `len` bytes from the base at the cursor;
 //! - kind 2: a zigzagged varint `d` follows; copy from the base at `cursor + d`;
 //! - kind 3: a varint `dist` (at least 1) follows; copy from `dist` bytes back in the new data
 //!   (overlapping copies repeat bytes).
 //!
-//! The cursor starts at 0 and moves to the end of every base copy.
+//! The cursor starts at 0 and moves to the end of every base copy. Where the operations end
+//! before the new data is complete, the last one must be a copy of 1 byte (`len - 1` of 0), and
+//! that copy goes on to the end: almost every delta ends with a copy of the common suffix,
+//! whose length took two or three bytes. (One-byte base copies are written as literals
+//! elsewhere, so that a delta cut after one is refused.)
 
 use crate::prelude::*;
 
@@ -26,10 +31,10 @@ use crate::{Error, read_varint, write_varint};
 /// First byte of a level-0 delta.
 pub(crate) const RAW_BYTE: u8 = 0x50;
 
-/// First byte of a level-0 delta in segments: after the new data's length, a varint count and
+/// First byte of a level-0 delta in segments: after the size difference, a varint count and
 /// for each segment varints with the length of the data it rebuilds and of its operations; then
 /// the segments' operations, each as after a [`RAW_BYTE`] header but referring only to the data
-/// it rebuilds itself, with the base cursor starting at 0.
+/// it rebuilds itself, with the base cursor starting at 0 (they write every operation whole).
 pub(crate) const SEGMENTED_BYTE: u8 = 0x60;
 
 const LITERALS: u64 = 0;
@@ -56,6 +61,7 @@ pub(crate) fn encode(
                 out: Vec::new(),
                 cursor: 0,
                 literals: 0..0,
+                single: parts.len() == 1,
             };
             i = write_ops(&mut w, base, new, start, ops, *cursor, edges);
             w.flush(new);
@@ -63,7 +69,7 @@ pub(crate) fn encode(
         })
         .collect();
     let mut out = vec![if bodies.len() == 1 { RAW_BYTE } else { SEGMENTED_BYTE }];
-    write_varint(&mut out, new.len() as u64);
+    write_varint(&mut out, crate::size_diff(base, new));
     if bodies.len() > 1 {
         write_varint(&mut out, bodies.len() as u64);
         for (len, body) in &bodies {
@@ -89,6 +95,7 @@ fn write_ops(
     (prefix, suffix): (usize, usize),
 ) -> usize {
     let mut st = State::at(cursor);
+    let end = i + ops.iter().map(|op| op.1).sum::<usize>();
     for &(src, len) in ops {
         match src {
             None => {
@@ -125,8 +132,9 @@ fn write_ops(
                                 same += exact(stop - i);
                             }
                         }
-                        if same >= MIN_RAW_COPY || (same > 0 && k + same == len) {
-                            w.base_copy(new, from + k, same);
+                        let last = i + k + same == end;
+                        if same >= MIN_RAW_COPY || (same > 0 && k + same == len && (same > 1 || last || !w.single)) {
+                            w.base_copy(new, from + k, same, last);
                             k += same;
                         } else {
                             let run = same.max(1);
@@ -135,7 +143,7 @@ fn write_ops(
                         }
                     }
                 } else if let Src::Target(dist) = src {
-                    w.target_copy(new, dist, len);
+                    w.target_copy(new, dist, len, i + len == end);
                 }
                 st.apply(src, len);
             }
@@ -172,6 +180,8 @@ struct Writer {
     cursor: usize,
     /// Literals not written yet, as a range of the new data (adjacent runs merge).
     literals: core::ops::Range<usize>,
+    /// The delta is one stream ([`RAW_BYTE`]).
+    single: bool,
 }
 
 impl Writer {
@@ -200,12 +210,18 @@ impl Writer {
         write_varint(&mut self.out, ((len as u64 - 1) << 2) | kind);
     }
 
-    fn base_copy(&mut self, new: &[u8], from: usize, len: usize) {
+    /// A copy's operation; `last`: it ends a delta in one stream, so 1 byte is written and the
+    /// decoder goes on to the end.
+    fn copy_op(&mut self, kind: u64, len: usize, last: bool) {
+        self.op(kind, if last && self.single { 1 } else { len });
+    }
+
+    fn base_copy(&mut self, new: &[u8], from: usize, len: usize, last: bool) {
         self.flush(new);
         if from == self.cursor {
-            self.op(AT_CURSOR, len);
+            self.copy_op(AT_CURSOR, len, last);
         } else {
-            self.op(BASE, len);
+            self.copy_op(BASE, len, last);
             // Offsets fit in 63 bits: inputs are slices.
             let d = from.wrapping_sub(self.cursor).cast_signed() as i64;
             write_varint(&mut self.out, ((d << 1) ^ (d >> 63)).cast_unsigned());
@@ -213,9 +229,9 @@ impl Writer {
         self.cursor = from + len;
     }
 
-    fn target_copy(&mut self, new: &[u8], dist: usize, len: usize) {
+    fn target_copy(&mut self, new: &[u8], dist: usize, len: usize, last: bool) {
         self.flush(new);
-        self.op(TARGET, len);
+        self.copy_op(TARGET, len, last);
         write_varint(&mut self.out, dist as u64);
     }
 }
@@ -226,15 +242,31 @@ fn read(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
     Ok(value)
 }
 
-/// The length of the data a level-0 delta rebuilds.
-pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    usize::try_from(read(delta, &mut 1)?).map_err(|_| Error::Corrupt)
+/// The length of the data a level-0 delta rebuilds from a base of `base_len` bytes.
+pub(crate) fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    crate::len_after(base_len, read(delta, &mut 1)?)
+}
+
+/// Where the operations `ops` end before the output does (reading the next one stopped at `pos`),
+/// the last one, whose tag is at `last`, must be a copy of 1 byte, and it goes on to the end: the
+/// source it goes on from (base copies at the cursor, `cursor`).
+#[cold]
+fn going_on(ops: &[u8], pos: usize, last: usize, cursor: usize) -> Option<From> {
+    if pos != ops.len() {
+        return None;
+    }
+    let mut at = last;
+    match varint(ops, &mut at).ok()? {
+        AT_CURSOR | BASE => Some(From::Base(cursor)),
+        TARGET => usize::try_from(varint(ops, &mut at).ok()?).ok().map(From::Back),
+        _ => None,
+    }
 }
 
 /// Rebuilds the new data from a level-0 delta.
 pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut pos = 1;
-    let new_len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+    let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
     if new_len > limit {
         return Err(Error::TooLarge);
     }
@@ -244,9 +276,22 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     }
     let mut out =
         crate::codec::output_buffer(new_len.min(base.len().saturating_add(delta.len() << 8)));
-    let mut cursor = 0usize;
+    let (mut cursor, mut last) = (0usize, usize::MAX);
     while out.len() < new_len {
-        let tag = varint(delta, &mut pos)?;
+        let at = pos;
+        let tag = match varint(delta, &mut pos) {
+            Ok(tag) => tag,
+            Err(error) => {
+                let rest = new_len - out.len();
+                match going_on(delta, pos, last, cursor).ok_or(error)? {
+                    From::Base(from) => append(&mut out, base.get(from..).and_then(|b| b.get(..rest)).ok_or(Error::Corrupt)?),
+                    From::Back(dist) if dist > 0 && dist <= out.len() => crate::codec::copy_back(&mut out, dist, rest),
+                    _ => return Err(Error::Corrupt),
+                }
+                break;
+            }
+        };
+        last = at;
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -284,7 +329,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
 /// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
 pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut pos = 1;
-    let new_len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+    let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
     if new_len > limit {
         return Err(Error::TooLarge);
     }
@@ -439,7 +484,20 @@ fn operations(
     let mut ops = Vec::new();
     let (mut at, mut cursor) = (0usize, 0usize);
     while at < new_len {
-        let tag = varint(delta, &mut pos)?;
+        let tag = match varint(delta, &mut pos) {
+            Ok(tag) => tag,
+            Err(error) => {
+                // The operations ended early: the last one goes on, a copy of 1 byte.
+                let rest = new_len - at;
+                let from = match ops.last() {
+                    Some(&(_, 1, From::Base(p))) if pos == delta.len() && p + 1 + rest <= base.len() => From::Base(p + 1),
+                    Some(&(_, 1, From::Back(dist))) if pos == delta.len() => From::Back(dist),
+                    _ => return Err(error),
+                };
+                ops.push((at, rest, from));
+                break;
+            }
+        };
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -489,7 +547,7 @@ pub(crate) fn pieces<'a>(
     limit: usize,
 ) -> Result<Option<Vec<&'a [u8]>>, Error> {
     let mut pos = 1;
-    let new_len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+    let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
     if new_len > limit {
         return Err(Error::TooLarge);
     }

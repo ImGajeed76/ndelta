@@ -866,7 +866,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         };
     }
     if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
-        return raw::decoded_len(delta);
+        return raw::decoded_len(base_len, delta);
     }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
@@ -882,7 +882,12 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         return (base_len - removed).checked_add(inserted).ok_or(Error::Corrupt);
     }
     let (head, _) = read_varint(delta)?;
-    let (_, zigzag) = parse_header(head);
+    len_after(base_len, parse_header(head).1)
+}
+
+/// The length of the data a delta rebuilds from `base_len` bytes, where it says its size
+/// difference is `zigzag` ([`size_diff_of`]).
+pub(crate) fn len_after(base_len: usize, zigzag: u64) -> Result<usize, Error> {
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
     usize::try_from(len).map_err(|_| Error::Corrupt)
@@ -2020,9 +2025,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     }
     let (head, used) = read_varint(delta)?;
     let (layout, zigzag) = parse_header(head);
-    let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
-    let new_len = i128::try_from(base.len()).map_err(|_| Error::Corrupt)? + diff;
-    let new_len = usize::try_from(new_len).map_err(|_| Error::Corrupt)?;
+    let new_len = len_after(base.len(), zigzag)?;
     if new_len > limit {
         return Err(Error::TooLarge);
     }
