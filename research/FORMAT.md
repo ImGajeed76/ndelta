@@ -392,8 +392,8 @@ Bytes before the start of the segment count as 0.
   units, ±2047, 12-bit probabilities; stretch is squash's inverse by table). The mixer: 48
   weight sets (the bit's depth 0..7, + 8 for a matched-literal node, + 16 × the order-3 cell's
   update count class 0 / 1–2 / 3+) over the inputs `st(p1), st(p2), st(p3), 256, st(p4)`; weights
-  (16.16) start at 65536/3 for the three orders and 0 for the bias and the word model; `pm = squash(clamp(Σ wᵢ·stᵢ >> 16, ±2047))`. An APM of 256 × 256
-  contexts (byte before, node) × 33 points starting at `squash((j − 16)·128)·16`: with
+  (16.16) start at 65536/3 for the three orders and 0 for the bias and the word model; `pm = squash(clamp(Σ wᵢ·stᵢ >> 16, ±2047))`. An APM of 256
+  contexts (the node: the bits of the byte so far) × 33 points starting at `squash((j − 16)·128)·16`: with
   `s = (st(pm) + 2048)·32`, `lo = s >> 12`, `wt = s & 4095`, `pa = (t[lo]·(4096 − wt) +
   t[lo+1]·wt) >> 16`; the bit is coded at `p = clamp((pm + 3·pa + 2) >> 2, 1, 4095)`. After the
   bit: the four models' cells update as usual; each weight `wᵢ += (stᵢ · ((z << 12) − pm)) >> 11`
