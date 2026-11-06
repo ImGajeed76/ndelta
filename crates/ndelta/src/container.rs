@@ -482,9 +482,11 @@ const fn limits(scan: Scan) -> (usize, usize) {
 /// allowed were left: with less left, a scan finds the same stream or none (that it is too
 /// large), so the scan below takes those results in order exactly as if it had found them
 /// itself, and passes over those inside a stream it took.
-fn streams(data: &[u8], scan: Scan, threads: usize) -> Vec<Stream> {
+///
+/// `known`: deflate streams known before (their plain text is taken without inflating).
+fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>) -> Vec<Stream> {
     let (stream_max, max_plain) = limits(scan);
-    let mut ahead = found_ahead(data, scan, threads);
+    let mut ahead = found_ahead(data, scan, threads, known);
     let mut found = Vec::new();
     let mut total = 0;
     let mut signatures = Signatures::new(data, scan);
@@ -502,7 +504,7 @@ fn streams(data: &[u8], scan: Scan, threads: usize) -> Vec<Stream> {
         }
         let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
             Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
-            None => stream_at(data, i, scan, stream_max, left),
+            None => stream_at(data, i, scan, stream_max, left, known),
         };
         let Some((stream, end)) = stream else {
             i += 1;
@@ -527,7 +529,7 @@ const PARALLEL_SCAN: usize = 1 << 16;
 /// one). Large streams' (`Scan::big`) are not: on several threads at once they would take
 /// gigabytes each. Once those found hold as much plain text as a scan takes, the rest are not
 /// tried (a scan stops there).
-fn found_ahead(data: &[u8], scan: Scan, threads: usize) -> Ahead {
+fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>) -> Ahead {
     if threads < 2 || scan.big || data.len() < PARALLEL_SCAN {
         return Vec::new();
     }
@@ -549,7 +551,7 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize) -> Ahead {
         if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
             return None;
         }
-        let stream = stream_at(data, at[k], scan, stream_max, max_plain);
+        let stream = stream_at(data, at[k], scan, stream_max, max_plain, known);
         if let Some((s, _)) = &stream {
             held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
         }
@@ -576,7 +578,7 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
 
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
 /// and where the scan goes on after it. Any larger `left` finds the same stream.
-fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize) -> Option<(Stream, usize)> {
+fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, known: Option<Known<'_>>) -> Option<(Stream, usize)> {
     let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false }, i + len);
     if scan.xz && data[i..].starts_with(XZ_MAGIC) {
         let (len, plain) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
@@ -598,7 +600,10 @@ fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize) 
     let pdf = scan.pdf && data[i..].starts_with(b"stream");
     let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
     let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
-    let (len, plain) = inflate(&data[start..], limit.min(left), stated)?;
+    let (len, plain) = match known.and_then(|known| known(&data[start..], limit.min(left))) {
+        Some(found) => found,
+        None => inflate(&data[start..], limit.min(left), stated)?,
+    };
     let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
     (len >= MIN_STREAM).then_some((Stream { start, len, plain, kind: Kind::Deflate, name, pdf }, start + len))
 }
@@ -953,17 +958,51 @@ fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPai
     found
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-    })
+/// The bytes and plain text of a known deflate stream that data starts with, if it has at most
+/// so much plain text: what inflating the data would give ([`streams`]). A function: the
+/// decoder, which knows none, has none of the code.
+type Known<'a> = &'a (dyn Fn(&[u8], usize) -> Option<(usize, Vec<u8>)> + Sync);
+
+/// Deflate streams of the base by their first compressed bytes. A stream of the new data that
+/// is one of them byte for byte inflates to that one's plain text, which is taken instead
+/// (most entries of a new release's zip are its base's, unchanged).
+struct BaseStreams<'a> {
+    base: &'a [u8],
+    streams: &'a [Stream],
+    /// The first bytes of each, and its index in `streams`; sorted.
+    by_start: Vec<([u8; 16], usize)>,
+}
+
+impl<'a> BaseStreams<'a> {
+    fn new(base: &'a [u8], streams: &'a [Stream]) -> Self {
+        let mut by_start: Vec<_> = streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.kind == Kind::Deflate)
+            .filter_map(|(k, s)| Some((*base[s.start..s.start + s.len].first_chunk()?, k)))
+            .collect();
+        by_start.sort_unstable();
+        Self { base, streams, by_start }
+    }
+
+    /// The bytes and plain text of the base's stream `data` starts with, if that has at most
+    /// `limit` bytes of plain text: what inflating `data` gives.
+    fn plain(&self, data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+        let key = data.first_chunk::<16>()?;
+        let from = self.by_start.partition_point(|(start, _)| start < key);
+        self.by_start[from..].iter().take_while(|(start, _)| start == key).find_map(|&(_, k)| {
+            let s = &self.streams[k];
+            (s.plain.len() <= limit && data.starts_with(&self.base[s.start..s.start + s.len])).then(|| (s.len, s.plain.clone()))
+        })
+    }
 }
 
 /// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
 /// either side holds (a scan without a kind finds the same streams of the other kinds).
 fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stream>, Vec<Stream>, Scan) {
-    let found = streams(new, wanted, threads);
-    let base_streams = streams(base, wanted, threads);
+    let base_streams = streams(base, wanted, threads, None);
+    let known = BaseStreams::new(base, &base_streams);
+    let found = streams(new, wanted, threads, Some(&|data, limit| known.plain(data, limit)));
     let all = || found.iter().chain(&base_streams);
     let used = Scan {
         xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
@@ -978,7 +1017,9 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stre
     let total: usize = all().map(|s| s.plain.len()).sum();
     if !wanted.big && (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
         // Without xz streams or zstd frames the scan stops at less plain text.
-        return (streams(new, used, threads), streams(base, used, threads), used);
+        let base_streams = streams(base, used, threads, None);
+        let known = BaseStreams::new(base, &base_streams);
+        return (streams(new, used, threads, Some(&|data, limit| known.plain(data, limit))), base_streams, used);
     }
     (found, base_streams, used)
 }
@@ -1062,14 +1103,15 @@ pub(crate) fn encode(
     if found.is_empty() {
         return Err(false);
     }
-    let verbatim: alloc::collections::BTreeSet<(usize, u64)> = base_streams
-        .iter()
-        .map(|s| (s.len, hash(&base[s.start..s.start + s.len])))
-        .collect();
+    // Streams the base holds byte for byte are left as they are.
+    let mut by_len: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
+    for s in &base_streams {
+        by_len.entry(s.len).or_default().push(&base[s.start..s.start + s.len]);
+    }
     let changed: Vec<usize> = (0..found.len())
         .filter(|&k| {
             let s = &found[k];
-            !verbatim.contains(&(s.len, hash(&new[s.start..s.start + s.len])))
+            !by_len.get(&s.len).is_some_and(|same| same.contains(&&new[s.start..s.start + s.len]))
         })
         .collect();
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
@@ -1749,7 +1791,7 @@ pub(crate) fn decode(
         }
     }
     let threads = crate::decode_cores();
-    let mut base_streams = streams(base, scan, threads);
+    let mut base_streams = streams(base, scan, threads, None);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
@@ -1981,7 +2023,7 @@ mod tests {
     #[cfg(feature = "corrections")]
     #[test]
     fn streams_found_ahead_are_those_found_in_order() {
-        use super::{Scan, Stream, streams};
+        use super::{BaseStreams, Scan, Stream, streams};
         // Zip entries, gzip members between some, and a signature with no stream after it.
         let parts: Vec<Vec<u8>> = (0..12).map(|k| text(k, 9_000 + 700 * k as usize)).collect();
         let mut data = Vec::new();
@@ -1994,11 +2036,15 @@ mod tests {
         }
         let scan = Scan { pdf: true, ..Scan::default() };
         let key = |s: &Stream| (s.start, s.len, s.plain.clone(), s.kind as u8, s.name.clone(), s.pdf);
-        let serial: Vec<_> = streams(&data, scan, 1).iter().map(key).collect();
+        let serial: Vec<_> = streams(&data, scan, 1, None).iter().map(key).collect();
         assert_eq!(serial.len(), 15);
         for threads in [2, 5] {
-            assert_eq!(streams(&data, scan, threads).iter().map(key).collect::<Vec<_>>(), serial);
+            assert_eq!(streams(&data, scan, threads, None).iter().map(key).collect::<Vec<_>>(), serial);
         }
+        let base_streams = streams(&data, scan, 1, None);
+        let known = BaseStreams::new(&data, &base_streams);
+        let found = streams(&data, scan, 3, Some(&|data, limit| known.plain(data, limit)));
+        assert_eq!(found.iter().map(key).collect::<Vec<_>>(), serial);
     }
 
     #[test]
