@@ -2082,11 +2082,22 @@ const FIELD_RUN: usize = 32;
 const RAW_WORK: (u64, u64) = (290, 62);
 const GREEDY_WORK: (u64, u64) = (540, 92);
 const OPTIMAL_WORK: (u64, u64) = (1_000, 696);
-const MISSING_FLOOR: usize = 40;
+pub(crate) const MISSING_FLOOR: usize = 40;
 
 /// [`Config::text_segment_log`] below level 5.
 const TEXT_SEGMENT_LOG: u32 = 20;
 
+/// New data just before a text window that the greedy parse indexes in full
+/// ([`Shared::parse_after`]), and the stride it indexes the new data before that at: mostly new
+/// JSON of 4.4 MB at level 1 in windows of 1 MiB on 8 threads 1.0% larger than one stream for
+/// 1.18x the instructions; only the 1 MiB before, 7.3%; all of it, 0.35% for 1.46x.
+const GREEDY_PREFIX: usize = 256 << 10;
+const GREEDY_FAR_STRIDE: usize = 4;
+/// ...at most this many positions of it (the stride grows on large data).
+const GREEDY_FAR_POSITIONS: usize = 1 << 20;
+/// Nanoseconds a position of a window's prefill takes ([`Shared::prefix_pays`]): 50-70
+/// instructions (the profile pack's disassembly of the prefill loop and `slot_hash`).
+const PREFILL_WORK: u64 = 5;
 /// New data before a text window that its parse indexes ([`Shared::parse_after`]).
 const WINDOW_PREFIX: usize = 4 << 20;
 /// Of the new data before that, every this many positions go to the long-string index...
@@ -3611,7 +3622,7 @@ impl Parser<'_> {
         // The least score of a copy worth taking. Raw prices are whole bytes: a copy is taken
         // where it saves at least one.
         let least = if self.cfg.raw_prices { 8 } else { 9 };
-        let mut pending = 0;
+        let mut pending = self.begin;
         // Base position aligned with output position, through the last long base copy.
         let mut anchor: Option<(usize, usize)> = None;
         // Whether the last base copy was a short one away from the anchored alignment.
@@ -3620,8 +3631,8 @@ impl Parser<'_> {
         // to them without emitting anything.
         let mut ahead: [(usize, Option<(i64, Cand)>); 2] = [(usize::MAX, None); 2];
         // The positions up to which the target index is filled.
-        let mut indexed = 0;
-        let mut i = 0;
+        let mut indexed = self.begin;
+        let mut i = self.begin;
         // Literals in the operations so far, for giving up.
         let mut literals = 0;
         while i < n {
@@ -4418,14 +4429,43 @@ impl<'a> Shared<'a> {
     /// thread parses its windows apart, at a cost in size that light edits of large data do not
     /// pay for in time (fair12-14, new text >= 256 KB, level 1 on 8 threads: 12 of 440 pairs
     /// more than 5% larger than on one, which took 3-19 ms; 22 MB of JSON 6,333 -> 8,386 bytes).
-    pub(crate) fn work_threads(&self, new: &[u8], threads: usize) -> usize {
+    /// Also returns the sampled unmatched share (per mille, [`Shared::missing_share`]; 0 where
+    /// not sampled).
+    pub(crate) fn work_threads(&self, new: &[u8], threads: usize) -> (usize, usize) {
         let (fixed, missing) = self.cfg.parse_work;
         if threads < 2 || fixed == 0 || crate::tune::get("WORKTHREADS", 1) == 0 {
-            return threads;
+            return (threads, 0);
         }
-        let share = self.missing_share(new).saturating_sub(MISSING_FLOOR) as u64;
-        let work = new.len() as u64 * (fixed + missing * share) / 1000;
-        usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads)
+        let share = self.missing_share(new);
+        let work = new.len() as u64 * (fixed + missing * share.saturating_sub(MISSING_FLOOR) as u64) / 1000;
+        (usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads), share)
+    }
+
+    /// Whether parsing windows of `window` bytes of text `len` bytes long, `share` per mille of
+    /// it unmatched ([`Shared::missing_share`]), each indexing the new data before it
+    /// ([`Shared::parse_after`]), does at least twice the modelled work in each window's parse
+    /// ([`Config::parse_work`]) as in its prefill (`PREFILL_WORK` a position): a 7.7 MB JSON
+    /// changed in 6% of its samples took longer on two threads so than on one.
+    pub(crate) fn prefix_pays(&self, len: usize, window: usize, share: usize) -> bool {
+        let (fixed, missing) = self.cfg.parse_work;
+        let parse = window as u64 * (fixed + missing * share.saturating_sub(MISSING_FLOOR) as u64) / 1000;
+        let positions = if self.cfg.greedy {
+            GREEDY_PREFIX + (len / 2 / GREEDY_FAR_STRIDE).min(GREEDY_FAR_POSITIONS)
+        } else {
+            (len / 2).min(WINDOW_PREFIX)
+        };
+        parse >= 2 * PREFILL_WORK * positions as u64
+    }
+
+    /// The size of the windows text the level would parse as one stream is parsed in on all
+    /// threads instead (0: none): levels 0-3 (research `NDT_PARSEWIN`, log2; 0 off).
+    pub(crate) fn parse_window(&self) -> usize {
+        let fast = self.cfg.fast && (self.cfg.greedy || self.cfg.text_window_prefix);
+        match crate::tune::get("PARSEWIN", 20) {
+            0 => 0,
+            _ if !fast => 0,
+            log => 1 << log,
+        }
     }
 
     /// Whether windows see the data before them (see `Config::text_window_prefix`).
@@ -4740,14 +4780,28 @@ impl<'a> Shared<'a> {
         if crate::sync::env("NDPREFIX") {
             eprintln!("parse_after: {begin}..{} scan {} greedy {}", upto.len(), cfg.scan, cfg.greedy);
         }
-        // The scan and the greedy parser start at the beginning of their data: a window they
-        // parse (binary or random-looking) does without the data before it.
-        if cfg.scan || cfg.greedy {
+        // The scan starts at the beginning of its data: a window it parses (binary or
+        // random-looking) does without the data before it.
+        if cfg.scan || (cfg.greedy && crate::tune::get("GREEDYAFTER", 1) == 0) {
             let (ops, cfg, _) = self.parse(&upto[begin..], begin, cursor);
             return (ops, cfg);
         }
         let mut parser = self.parser(upto, 0, cursor, cfg);
         parser.begin = begin;
+        if cfg.greedy {
+            // The greedy parser's target index holds every position it passed; the window's
+            // holds the new data just before it too.
+            let near = begin.saturating_sub(crate::tune::get("GREEDYPREFIX", GREEDY_PREFIX));
+            let stride = (near / GREEDY_FAR_POSITIONS).max(crate::tune::get("GREEDYFAR", GREEDY_FAR_STRIDE).max(1));
+            for p in (0..near).step_by(stride) {
+                parser.target_index.insert(upto, p);
+            }
+            for p in near..begin {
+                parser.target_index.insert(upto, p);
+            }
+            parser.run();
+            return (core::mem::take(&mut parser.ops), cfg);
+        }
         // As the window's own parse: without them the prefixed windows of heavily changed
         // ARM64 programs came out 9-13% larger than their segments and never won.
         if self.approximate_runs(&upto[begin..], cfg) {
