@@ -682,27 +682,9 @@ impl OpProbs {
         static TRAINED: OnceLock<Box<OpProbs>> = OnceLock::new();
         TRAINED.get_or_init(|| {
             let mut probs = Self::cold();
-            let mut packed = PACKED_PRIORS.iter();
-            let mut next = packed.next();
-            let mut skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
+            let mut priors = Priors::new();
             // (The binary copy flags start from the trained flags after "other" bytes, below.)
-            // Zero priors are passed over a stretch at a time.
-            probs.visit(&mut |mut run: &mut [Prob]| {
-                loop {
-                    let len = run.len();
-                    let Some((p, rest)) = core::mem::take(&mut run).get_mut(skip..).and_then(<[Prob]>::split_first_mut)
-                    else {
-                        skip -= len;
-                        return;
-                    };
-                    if let Some(&(_, prior)) = next {
-                        *p = crate::rc::make_prob(prior, PRIOR_COUNT);
-                    }
-                    next = packed.next();
-                    skip = next.map_or(usize::MAX, |&(zeros, _)| usize::from(zeros));
-                    run = rest;
-                }
-            });
+            probs.visit(&mut |run| priors.fill(run));
             probs.is_copy_binary = [probs.is_copy_by[FLAG_CLASSES - 2]; BINARY_CLASSES * BINARY_CLASSES];
             probs.is_target_near = [crate::rc::make_prob(NEAR_PRIOR, PRIOR_COUNT); STATES];
             probs.len_predicted = [[crate::rc::make_prob(PREDICT_PRIOR, PRIOR_COUNT); 3]; 2];
@@ -713,33 +695,90 @@ impl OpProbs {
     }
 }
 
-/// [`crate::priors::PRIORS`] as the binary holds them (mostly zeros: 7.6 KB instead of
-/// 25 KB): per nonzero prior, the zero priors before it and its value.
-static PACKED_PRIORS: [(u16, u16); pack_priors(&mut [])] = {
-    let mut out = [(0, 0); pack_priors(&mut [])];
+/// [`crate::priors::PRIORS`] as the binary holds them (mostly zeros: 3.8 KB instead of
+/// 25 KB): per nonzero prior (12 bits), a word with the zero priors before it in the top four
+/// bits; 15 or more zeros are words of their own ([`LONG_ZEROS`] and a count) before it.
+static PACKED_PRIORS: [u16; pack_priors(&mut [])] = {
+    let mut out = [0; pack_priors(&mut [])];
     pack_priors(&mut out);
     out
 };
 
+/// The top bits of a [`PACKED_PRIORS`] word that counts zeros only.
+const LONG_ZEROS: u16 = 15;
+
 /// Writes [`PACKED_PRIORS`] to `out` (if long enough) and returns its length.
 #[allow(clippy::cast_possible_truncation)]
-const fn pack_priors(out: &mut [(u16, u16)]) -> usize {
+const fn pack_priors(out: &mut [u16]) -> usize {
     let priors = &crate::priors::PRIORS;
-    assert!(priors.len() <= 1 << 16);
     let (mut i, mut n, mut zeros) = (0, 0, 0);
     while i < priors.len() {
         if priors[i] == 0 {
             zeros += 1;
         } else {
-            if n < out.len() {
-                out[n] = (zeros, priors[i]);
+            assert!(priors[i] < 1 << 12);
+            while zeros >= LONG_ZEROS {
+                let long = if zeros < 1 << 12 { zeros } else { (1 << 12) - 1 };
+                if n < out.len() {
+                    out[n] = LONG_ZEROS << 12 | long;
+                }
+                (n, zeros) = (n + 1, zeros - long);
             }
-            n += 1;
-            zeros = 0;
+            if n < out.len() {
+                out[n] = zeros << 12 | priors[i];
+            }
+            (n, zeros) = (n + 1, 0);
         }
         i += 1;
     }
     n
+}
+
+/// Reads [`PACKED_PRIORS`] into the probabilities: per nonzero prior, the zero priors before
+/// it (passed over a stretch at a time) and its value.
+struct Priors {
+    words: core::slice::Iter<'static, u16>,
+    /// Zero priors before the next (all the rest after the last).
+    skip: usize,
+    prior: u16,
+}
+
+impl Priors {
+    fn new() -> Self {
+        let mut priors = Self { words: PACKED_PRIORS.iter(), skip: 0, prior: 0 };
+        priors.advance();
+        priors
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        let mut zeros = 0;
+        self.skip = usize::MAX;
+        for &word in self.words.by_ref() {
+            if word >> 12 != LONG_ZEROS {
+                (self.skip, self.prior) = (zeros + usize::from(word >> 12), word & 0xFFF);
+                return;
+            }
+            zeros += usize::from(word & 0xFFF);
+        }
+    }
+
+    /// The priors of the next `run` of probabilities (not inlined: `OpProbs::visit` unrolls its
+    /// loop over the tables).
+    #[inline(never)]
+    fn fill(&mut self, mut run: &mut [Prob]) {
+        loop {
+            let len = run.len();
+            let Some((p, rest)) = core::mem::take(&mut run).get_mut(self.skip..).and_then(<[Prob]>::split_first_mut)
+            else {
+                self.skip -= len;
+                return;
+            };
+            *p = crate::rc::make_prob(self.prior, PRIOR_COUNT);
+            self.advance();
+            run = rest;
+        }
+    }
 }
 
 /// What one search for a predicted length found: the key's place in the base, the window
@@ -1668,9 +1707,11 @@ mod tests {
     #[test]
     fn packed_priors_expand_exactly() {
         let mut expanded = Vec::new();
-        for &(zeros, prior) in &super::PACKED_PRIORS {
-            expanded.extend(core::iter::repeat_n(0, usize::from(zeros)));
-            expanded.push(prior);
+        let mut packed = super::Priors::new();
+        while packed.skip != usize::MAX {
+            expanded.extend(core::iter::repeat_n(0, packed.skip));
+            expanded.push(packed.prior);
+            packed.advance();
         }
         let priors = &crate::priors::PRIORS;
         assert!(priors[expanded.len()..].iter().all(|&p| p == 0));
