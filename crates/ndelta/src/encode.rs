@@ -1411,6 +1411,10 @@ pub(crate) struct Config {
     /// Whether small codings of text parsed for the adaptive coder are also tried in the fast
     /// layout, kept where smaller (level 4: [`FAST_TRIAL_MAX`]).
     fast_trial: bool,
+    /// The modelled one-thread work of parsing text (nanoseconds per 1000 bytes of new data):
+    /// at most `MISSING_FLOOR` per mille of samples unmatched, and per mille beyond (see
+    /// [`Shared::work_threads`]); `(0, 0)`: not modelled, as many threads as asked.
+    parse_work: (u64, u64),
     /// Whether text gets the parsers' own dense indexes around where they leave diagonals
     /// (`touch`), a shared index of every `TEXT_FAR_STRIDE`th position, and target copies
     /// indexed only at their edges (`TEXT_TARGET_EDGE`). The parsers' indexes add ways near
@@ -1751,6 +1755,7 @@ impl Config {
         Self {
             base_ways: crate::tune::get("BWAYS", 1).max(1),
             raw_prices: crate::tune::get("RAWPRICE", 1) == 1,
+            parse_work: RAW_WORK,
             ..self
         }
     }
@@ -1829,6 +1834,7 @@ impl Config {
                 target_back: false,
                 words: false,
                 fast_trial: false,
+                parse_work: GREEDY_WORK,
             },
             2 => Self {
                 fast_slack: FAST_ALWAYS,
@@ -1868,6 +1874,7 @@ impl Config {
                 // Searched only where the suffix array is built (text; see `Shared::new`).
                 sa_side: 1,
                 sa_steps: 8,
+                parse_work: OPTIMAL_WORK,
                 ..Self::level(4)
             },
             4 => Self {
@@ -1933,6 +1940,7 @@ impl Config {
                 target_back: false,
                 words: true,
                 fast_trial: false,
+                parse_work: (0, 0),
             },
             5 => Self {
                 suffix_array: true,
@@ -2064,6 +2072,17 @@ const APPROXIMATE_RUN: usize = 48;
 /// faster to encode, Electron −1.5%, gh −1.8%, Chrome +0.45% (twice as fast); at L5 mixed
 /// (Electron +2.1%), so not there.
 const FIELD_RUN: usize = 32;
+
+/// [`Config::parse_work`] of levels 0, 1 and 2-3, fitted to one-thread encodes of the fair12-14
+/// tuning pairs with new text of at least 256 KB (434 pairs, 3->4 and 0->4; instructions at 12
+/// a nanosecond): per byte 3.5 + 750 u, 6.5 + 1,100 u and 12 + 8,350 u instructions for the
+/// share `u` of unmatched samples beyond `MISSING_FLOOR` (median predicted/measured 0.97-1.10,
+/// p10-p90 0.3-3.6). Up to the floor the share hardly matters (light edits: changed numbers
+/// and names, 2-31 instructions a byte); past it, new text is parsed byte by byte.
+const RAW_WORK: (u64, u64) = (290, 62);
+const GREEDY_WORK: (u64, u64) = (540, 92);
+const OPTIMAL_WORK: (u64, u64) = (1_000, 696);
+const MISSING_FLOOR: usize = 40;
 
 /// [`Config::text_segment_log`] below level 5.
 const TEXT_SEGMENT_LOG: u32 = 20;
@@ -4374,6 +4393,41 @@ impl<'a> Shared<'a> {
         })
     }
 
+    /// The share (per mille) of `UNMATCHED_SAMPLES` positions spread over `new` whose next
+    /// `UNMATCHED_LEN` bytes are nowhere in the base, sampled as [`Shared::missing_reaches`].
+    pub(crate) fn missing_share(&self, new: &[u8]) -> usize {
+        let last = new.len().saturating_sub(UNMATCHED_LEN + self.index_step);
+        let kept = |i| i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
+        let (mut tried, mut missed) = (0usize, 0usize);
+        for i in (0..last).step_by((last / UNMATCHED_SAMPLES).max(1)) {
+            tried += 1;
+            if kept(i) {
+                continue;
+            }
+            let want = &new[i..i + UNMATCHED_LEN];
+            let found = (0..self.index_step).any(|j| {
+                self.base_index.bucket(new, i + j).any(|p| p >= j && match_len(&self.base[p - j..], want) == UNMATCHED_LEN)
+            });
+            missed += usize::from(!found);
+        }
+        (missed * 1000).checked_div(tried).unwrap_or(0)
+    }
+
+    /// Threads, at most `threads`, that parsing the text `new` at the level pays for: one per
+    /// [`crate::THREAD_WORK`] of its modelled one-thread work ([`Config::parse_work`]). Each
+    /// thread parses its windows apart, at a cost in size that light edits of large data do not
+    /// pay for in time (fair12-14, new text >= 256 KB, level 1 on 8 threads: 12 of 440 pairs
+    /// more than 5% larger than on one, which took 3-19 ms; 22 MB of JSON 6,333 -> 8,386 bytes).
+    pub(crate) fn work_threads(&self, new: &[u8], threads: usize) -> usize {
+        let (fixed, missing) = self.cfg.parse_work;
+        if threads < 2 || fixed == 0 || crate::tune::get("WORKTHREADS", 1) == 0 {
+            return threads;
+        }
+        let share = self.missing_share(new).saturating_sub(MISSING_FLOOR) as u64;
+        let work = new.len() as u64 * (fixed + missing * share) / 1000;
+        usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads)
+    }
+
     /// Whether windows see the data before them (see `Config::text_window_prefix`).
     pub(crate) const fn text_window_prefix(&self) -> bool {
         self.cfg.text_window_prefix && !self.cfg.greedy && !self.cfg.scan
@@ -4442,11 +4496,17 @@ impl<'a> Shared<'a> {
     }
 
     /// A base position to start the cursor at for the segment `window`, which begins at
-    /// `start` in the new data: where its first bytes occur in the base, or the proportional
-    /// position.
+    /// `start` in the new data: on the diagonal of the common prefix or suffix, where its first
+    /// bytes occur in the base, or the proportional position.
     pub(crate) fn cursor_for(&self, window: &[u8], start: usize) -> usize {
-        if start == 0 {
-            return 0;
+        // In the common prefix or suffix, its diagonal: an edit near the end of a large file
+        // left the windows before it to the index, which the fast levels keep sparse there
+        // (5.7 MB of JSON at level 1: 96 bytes on one thread, 600 on two to 32).
+        if start < self.prefix.max(1) {
+            return start;
+        }
+        if self.suffix > 0 && start >= self.new_len.saturating_sub(self.suffix) {
+            return start + self.base.len() - self.new_len;
         }
         let rest = &window[..4096.min(window.len())];
         let found = if rest.len() >= BASE_HASH_LEN {

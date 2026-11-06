@@ -427,7 +427,7 @@ pub(crate) fn decode_thread_cap(segments: usize) -> usize {
 /// (approximate copies, a segment a thread) on 8 cores, wall time 0.67 of one thread per 8
 /// segments, CPU +8%; level 2 0.90, +9%; level 1 0.77, +27% (median per file, simulated from
 /// per-segment times); text and fonts of a few MB mostly stay on one thread.
-const THREAD_WORK: usize = 8_000_000;
+pub(crate) const THREAD_WORK: usize = 8_000_000;
 
 /// About how long one core takes to decode a segment of `len` bytes coded as `body` in
 /// `layout`, in nanoseconds: by bytes rebuilt and bytes of coded body, whose costs differ by how
@@ -1670,11 +1670,9 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         cfg,
         threads,
     );
-    let min_log = if shared.looks_textual(new) {
-        MIN_SEGMENT_LOG
-    } else {
-        MIN_BINARY_SEGMENT_LOG
-    };
+    let textual = shared.looks_textual(new);
+    let threads = if textual { shared.work_threads(new, threads) } else { threads };
+    let min_log = if textual { MIN_SEGMENT_LOG } else { MIN_BINARY_SEGMENT_LOG };
     let segment = 1usize << (new.len() / (2 * threads).max(1)).max(1).ilog2().max(min_log);
     let parts = if threads > 1 && new.len() >= 2 * segment {
         parallel(new.len().div_ceil(segment), threads, |k| {
@@ -1708,6 +1706,7 @@ fn code(
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least the level's smallest segment.
     let textual = shared.looks_textual(new);
+    let threads = if textual { shared.work_threads(new, threads) } else { threads };
     // New text mostly not in the base copies from itself, also across segments: parsed
     // apart, they lost that (a 4 MB YAML from a 71 KB one: 307 → 368 KB in 1 MiB segments).
     let min_log = if textual && base.len() * 2 >= new.len() {
