@@ -5232,6 +5232,26 @@ impl<'a> Shared<'a> {
         threads: usize,
         kept: &[Option<(&Ops, Config)>],
     ) -> Option<Coding> {
+        let (ops, cfg) = self.prefixed_ops(new, starts, cursors, threads, kept)?;
+        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, (false, cfg.price_joins), threads);
+        Some((coding, timed.map(|t| t.time)))
+    }
+
+    /// Level 0's [`Shared::prefixed_windows`]: their operations from cursor 0, for writing raw.
+    pub(crate) fn prefixed_raw_ops(&self, new: &[u8], starts: &[usize], cursors: &[usize], threads: usize) -> Option<Ops> {
+        self.prefixed_ops(new, starts, cursors, threads, &[]).map(|(ops, _)| plain_ops(ops))
+    }
+
+    /// The parses of [`Shared::prefixed_windows`] as one stream's operations from cursor 0, and
+    /// the settings to code them with.
+    fn prefixed_ops(
+        &self,
+        new: &[u8],
+        starts: &[usize],
+        cursors: &[usize],
+        threads: usize,
+        kept: &[Option<(&Ops, Config)>],
+    ) -> Option<(Ops, Config)> {
         let end = |k: usize| starts.get(k + 1).copied().unwrap_or(new.len());
         let parsed = crate::parallel(starts.len(), threads, |k| match kept.get(k).copied().flatten() {
             Some((ops, cfg)) => (ops.clone(), cfg),
@@ -5244,13 +5264,8 @@ impl<'a> Shared<'a> {
         let mut cfg = self.config_for(new);
         cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
         cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
-        let ops = joined_ops(&windows, 0);
-        // The windows' op lists dropped once joined: one op list of all the new data less while
-        // it is coded.
-        drop(windows);
-        drop(parsed);
-        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, (false, cfg.price_joins), threads);
-        Some((coding, timed.map(|t| t.time)))
+        // The windows' op lists are dropped on return, before the joined ones are coded.
+        Some((joined_ops(&windows, 0), cfg))
     }
 
     /// [`Shared::encode_windows`] with each window parsed on its own.

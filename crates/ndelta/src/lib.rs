@@ -1778,10 +1778,22 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         threads,
     );
     let textual = shared.looks_textual(new);
-    let threads = if textual { shared.work_threads(new, threads).0 } else { threads };
+    let (threads, missing) = if textual { shared.work_threads(new, threads) } else { (threads, 0) };
     let min_log = if textual { MIN_SEGMENT_LOG } else { MIN_BINARY_SEGMENT_LOG };
     let segment = 1usize << (new.len() / (2 * threads).max(1)).max(1).ilog2().max(min_log);
-    let parts = if threads > 1 && new.len() >= 2 * segment {
+    let split = threads > 1 && new.len() >= 2 * segment;
+    // Text the level would parse as one stream, parsed instead in windows that also copy from
+    // the new data before them, as level 1 does where that pays ([`prefixed_text`]), and
+    // written as one stream.
+    // (Where the level splits text in segments, prefixed windows were 0.7-10.8% smaller and
+    // 1.0-1.38x slower: fair12-14 0->4 pairs of 4-22 MB on two threads.)
+    let prefixed = (textual && !split)
+        .then(|| prefixed_starts(new, &shared, threads, missing))
+        .flatten()
+        .and_then(|(starts, cursors)| shared.prefixed_raw_ops(new, &starts, &cursors, threads));
+    let parts = if let Some(ops) = prefixed {
+        vec![(0, ops)]
+    } else if split {
         parallel(new.len().div_ceil(segment), threads, |k| {
             let start = k * segment;
             let window = &new[start..(start + segment).min(new.len())];
@@ -1910,6 +1922,12 @@ fn code(
 /// level's `parse_window` bytes: each indexes what is before it, and 1 MiB windows of 22 MB
 /// of JSON on two threads took twice as long as two per thread at level 3.
 fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<(Vec<u8>, encode::Layout)> {
+    let (starts, cursors) = prefixed_starts(new, shared, threads, missing)?;
+    shared.prefixed_windows(new, &starts, &cursors, threads, &[]).map(|(coding, _)| coding)
+}
+
+/// The starts and base cursors of [`prefixed_text`]'s windows, if it has them.
+fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     let least = shared.parse_window();
     if least == 0 || new.len() < 2 * least || threads < 2 {
         return None;
@@ -1921,7 +1939,7 @@ fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missin
     let count = new.len().div_ceil(window);
     let starts: Vec<usize> = (0..count).map(|k| k * window).collect();
     let cursors: Vec<usize> = starts.iter().map(|&s| shared.cursor_for(&new[s..(s + window).min(new.len())], s)).collect();
-    shared.prefixed_windows(new, &starts, &cursors, threads, &[]).map(|(coding, _)| coding)
+    Some((starts, cursors))
 }
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
