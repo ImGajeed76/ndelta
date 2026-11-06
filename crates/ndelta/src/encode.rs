@@ -6792,7 +6792,12 @@ impl Work {
             + LARGE_OUT_COST * self.out.saturating_sub(LARGE_OUT)
             + byte * bytes as u64
             + if self.literals > 0 { seeded } else { 0 }
-            + if self.cm_tables > 0 { CM_COSTS[0] * self.literals + CM_COSTS[1] * self.cm_tables } else { 0 }
+            + if self.literals > 0 && self.layout == CostLayout::InlineModels {
+                SEED_SAMPLE_COST * self.base.min(crate::codec::O2_SAMPLE as u64)
+            } else {
+                0
+            }
+            + if self.cm_tables > 0 { CM_COSTS[0] * self.literals + CM_COSTS[1] * self.cm_tables + CM_COSTS[2] } else { 0 }
             + dot(&approx, &units)
             + dot(&TABLE_COSTS, &tables))
             / COST_SCALE
@@ -6820,13 +6825,12 @@ const BASE_COST: u64 = 1;
 /// and stream (`NDT_SEGTIME`, at 4.5 cycles a nanosecond) of 204 level 3 deltas of
 /// executables, fonts, images and notebooks, joined and segmented codings of the same pairs
 /// among them (LOG 2026-11-05 "binary decode row"). The mixed models' row, which levels 1-3
-/// never use: fitted with [`CM_COSTS`] to 537 level 5 and 6 text deltas of tuning pairs, with
-/// and without context mixing (out of fold by case, median measured time predicted 0.34x ->
-/// 0.87x; LOG 2026-11-06 core round 16), its output bytes a quarter of that fit's as the
-/// other text rows' were refitted to the decoder that writes in place.
+/// never use, fitted with [`CM_COSTS`] and [`SEED_SAMPLE_COST`] to 937 level 5 and 6 text
+/// deltas of 300 tuning pairs, with and without context mixing, to the decoder that writes in
+/// place (LOG 2026-11-06 core rounds 16 and 19): its seeding is most of a small delta's time.
 const UNIT_COSTS: [[u64; 6]; 8] = [
     [1_818_449, 2_614, 2_458, 1, 3_212, 1_855_549],
-    [17_645_161, 0, 4_655, 2, 11_226, 0],
+    [0, 0, 7_646, 0, 9_803, 5_024_111],
     [2_228_067, 10_307, 84, 2, 0, 0],
     [561_578, 2_745, 386, 1, 0, 0],
     [0, 3_134, 0, 1, 6_439, 8_920_122],
@@ -6857,10 +6861,19 @@ const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
 const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
 const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
 const BINARY_APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
-/// Context mixing's costs beyond the mixed models' row: per literal and per table entry (the
-/// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages).
-/// Context-mixing deltas predicted 0.15x -> 0.91x of their measured time.
-const CM_COSTS: [u64; 2] = [37_508, 8];
+/// Context mixing's costs beyond the mixed models' row: per literal, per table entry (the
+/// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages)
+/// and per segment. Context-mixing deltas predicted 0.15x -> 0.91x of their measured time
+/// (core round 16), 0.83x median, p10-p90 0.51-1.33 (round 19, out of fold).
+const CM_COSTS: [u64; 3] = [34_668, 5, 7_522_014];
+/// The mixed models' seeding per base byte they learn from (at most
+/// [`crate::codec::O2_SAMPLE`]): their order-2 contexts start from what followed each byte pair
+/// there: 1.6 M cycles with a 64 KB sample (with the row's seeding), where a 40-byte delta's
+/// copies take 0.3 M.
+/// With it, level 6's slowdown over the fastest candidate modelled/measured |log| 0.154 ->
+/// 0.102 (median, out of fold by case), mixed deltas without context mixing predicted
+/// 0.43-1.27x -> 0.50-1.29x (p10-p90), at worst 3.44x -> 1.95x.
+const SEED_SAMPLE_COST: u64 = 307;
 /// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
 /// table.

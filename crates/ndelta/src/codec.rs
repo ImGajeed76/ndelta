@@ -1553,6 +1553,8 @@ const EPOCH_COPIES: u32 = 1;
 
 const SAMPLE_CHUNK: usize = 1024;
 const SAMPLE_CHUNKS: usize = 4;
+/// The most base bytes the order-2 models learn from ([`Model::seed_literals`]).
+pub(crate) const O2_SAMPLE: usize = SAMPLE_CHUNK * crate::model::O2_SAMPLE_CHUNKS;
 
 /// Up to `chunks` evenly spaced chunks of the base, enough to estimate byte statistics.
 pub(crate) fn base_sample(base: &[u8], aligned: bool, chunks: usize) -> impl Iterator<Item = &[u8]> + Clone {
