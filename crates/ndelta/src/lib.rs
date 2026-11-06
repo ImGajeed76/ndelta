@@ -1082,7 +1082,12 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     } else {
         0
     };
-    Some(if layered.len() + margin < plain.len() { layered } else { plain })
+    // At levels 1-3 not where it decodes more slowly than the cap allows (`encode::capped`):
+    // the transforms take 5-33 cycles per byte of glyph data, so a light edit of a 16 MB CJK
+    // font, 427 bytes through the layer, decoded in 678 M cycles, 672 bytes plain in 7.8 M.
+    let fast = level > DEFAULT_LEVEL
+        || encode::capped(8, true, font::delta_work(base, new, &layered), delta_work(&plain, base.len(), new.len()));
+    Some(if layered.len() + margin < plain.len() && fast { layered } else { plain })
 }
 
 /// The base64 layer's delta, if `new` has enough base64 text and the layer makes the delta
@@ -1268,7 +1273,9 @@ impl Signed {
         // `size (1 + (s - 1) / price) < size + saved` for the slowdown `s` hashing adds.
         let hashing = u128::from(codesign::HASH_WORK) * codesign::hashed_bytes(&self.tables) as u128 / 1000;
         let time = u128::from(delta_work(&inner, self.base_len, new.len()));
-        let pays = price == 0 || delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time;
+        let pays = price == 0
+            || (delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time
+                && encode::capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX)));
         pays.then_some(delta)
     }
 }

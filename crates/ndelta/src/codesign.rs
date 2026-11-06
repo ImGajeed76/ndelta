@@ -508,14 +508,16 @@ pub(crate) mod tests {
         for level in 1..=6 {
             let options = crate::Options::level(level).threads(2);
             let delta = crate::encode_one(&base, &new, options);
-            assert_eq!(delta[0] == crate::filter::FILTER_BYTE, level >= 3, "level {level}");
+            // Level 3 leaves them where hashing would slow decoding more than the cap allows
+            // (`encode::capped`): here, a small delta of 40 signed pages.
+            assert_eq!(delta[0] == crate::filter::FILTER_BYTE, level >= 4, "level {level}");
             assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
             let (mut b, mut n) = (base.clone(), new.clone());
             assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
             assert!(b == base && n == new);
             assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
             assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
-            if level >= 3 {
+            if level >= 4 {
                 let plain = crate::encode_inner(&base, &new, options);
                 assert!(delta.len() + 40 * 32 - 64 < plain.len(), "level {level}: {} {}", delta.len(), plain.len());
             }

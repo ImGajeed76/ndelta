@@ -994,6 +994,25 @@ pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<V
     Some(out)
 }
 
+/// Modelled decoding time (nanoseconds, as [`crate::delta_work`]) of `delta`, a font delta of
+/// `new` against `base`: its inner delta's, and the transforms' of both fonts' glyph data
+/// (`GLYF_WORK`).
+pub(crate) fn delta_work(base: &[u8], new: &[u8], delta: &[u8]) -> u64 {
+    let Ok((_, _, inner)) = header(delta) else {
+        return u64::MAX;
+    };
+    let glyf = |d: &[u8]| sfnt(d).map_or(0, |s| s.glyf.1) as u64;
+    crate::delta_work(inner, base.len(), new.len()) + GLYF_WORK * (glyf(base) + glyf(new)) / 1000
+}
+
+/// Nanoseconds the decoder's transforms take at least per 1000 bytes of `glyf` data (base and
+/// new): light edits of 31 fonts (everyday2 tuning pairs at level 3, the layer's delta against
+/// the plain one, cycles:u at 4.4 GHz) took 4.7-33 cycles a byte more, a median 20 (CJK and
+/// icon fonts 19-23); the least, so that the cap does not refuse a layer that may decode fast
+/// (a pixel font's whole-font edits decoded 2.5x faster through it at a median 20 would have
+/// been refused).
+const GLYF_WORK: u64 = 1_000;
+
 /// The repeat threshold a transformed form `t` was written with.
 fn min_run_of(t: &[u8]) -> Option<usize> {
     let mut r = Reader::new(t);
@@ -1234,9 +1253,13 @@ mod tests {
         g.splice(300..300, more.drain(..));
         g[100] = glyphs(9, 2, 3).pop().unwrap();
         let new = font(&g, false);
-        let delta = crate::encode_one(&base, &new, crate::Options::level(3));
+        // Level 3 keeps the plain delta where the transforms would slow decoding more than the
+        // cap allows (`encode::capped`); level 5 takes the layer wherever smaller.
+        let third = crate::encode_one(&base, &new, crate::Options::level(3));
+        assert_eq!(crate::decode(&base, &third).unwrap(), new);
+        let delta = crate::encode_one(&base, &new, crate::Options::level(5));
         assert_eq!(delta[0], FONT_BYTE);
-        let plain = crate::encode_one(&base, &new, crate::Options::level(3).fonts(false));
+        let plain = crate::encode_one(&base, &new, crate::Options::level(5).fonts(false));
         assert!(delta.len() < plain.len(), "{} vs {}", delta.len(), plain.len());
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
@@ -1261,13 +1284,20 @@ mod tests {
         let new = font(&g, false);
         for level in [3, 5] {
             let delta = crate::encode_one(&base, &new, crate::Options::level(level).threads(1));
-            assert_eq!(delta[0], FONT_BYTE);
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/golden/font-{level}.delta"));
-            if std::env::var_os("NDELTA_BLESS").is_some() {
-                std::fs::write(&path, &delta).unwrap();
+            // Level 3 now keeps this small edit plain (the decode-time cap): its stored layer
+            // delta must still decode.
+            if level == 3 {
+                assert_ne!(delta[0], FONT_BYTE);
+            } else {
+                assert_eq!(delta[0], FONT_BYTE);
+                if std::env::var_os("NDELTA_BLESS").is_some() {
+                    std::fs::write(&path, &delta).unwrap();
+                }
             }
             let stored = std::fs::read(&path).unwrap();
-            assert!(stored == delta, "font level {level}: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
+            assert_eq!(stored[0], FONT_BYTE);
+            assert!(level == 3 || stored == delta, "font level {level}: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
             assert_eq!(crate::decode(&base, &stored).unwrap(), new);
         }
     }

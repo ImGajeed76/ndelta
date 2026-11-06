@@ -4812,6 +4812,13 @@ impl<'a> Shared<'a> {
         let (joined, segments) = (joined + start, segments + start);
         let price = cfg.slowdown_price as u64;
         let fastest = joined.min(segments);
+        // Neither may decode more slowly than the cap allows.
+        if !capped(5, true, joined, fastest) {
+            return (1, 0);
+        }
+        if !capped(6, true, segments, fastest) {
+            return (0, 1);
+        }
         #[cfg(feature = "knobs")]
         if crate::tune::get("JOINPRINT", 0) == 1 {
             std::eprintln!("NDTJOIN {} {} joined {joined} segments {segments}", core::panic::Location::caller().line(), new.len());
@@ -5160,6 +5167,8 @@ impl<'a> Shared<'a> {
         let coder_models = self.parse_models(cfg, new);
         let inline = inline.filter(|_| (with_words.words || !coder_models.words) && soft == coder_models.soft);
         let models = InlineModels { words: false, ..models };
+        // What the cap leaves out of a segment's modelled time: the start, which is the delta's.
+        let start = if new.len() == self.new_len { 0 } else { (START_COST + BASE_COST * base.len() as u64) / COST_SCALE };
         // `best`'s decoding work is that of `ops` in its layout unless given; decode time
         // weighs here only where this coding is the whole delta (a segment's own size and time
         // are not the delta's: `price_segments` weighs it for the delta).
@@ -5174,7 +5183,7 @@ impl<'a> Shared<'a> {
                 new,
                 ops,
                 cursor,
-                (best, work, Price { price, faster }),
+                (best, work, Price { rate: price, faster, cap: capped_from(cfg, start) }),
                 (quick, cfg.approx_search, self.known_textual(new)),
                 models,
             )
@@ -5267,6 +5276,15 @@ impl<'a> Shared<'a> {
                 let time = fast_work.segment_cost(fast_len);
                 return ((fast, Layout::Fast), Some(Timed { time, without: None }));
             }
+            // Research (`NDT_CAPLAYOUT=1`): the adaptive layout too only within the cap of the
+            // fast one ([`SLOWDOWN_CAP`]).
+            if crate::tune::get("CAPLAYOUT", 0) == 1
+                && let Some(start) = capped_from(cfg, start)
+                && !capped(3, true, adaptive_work.cost(adaptive.0.len()) - start, fast_work.cost(fast_len) - start)
+            {
+                let time = fast_work.segment_cost(fast_len);
+                return ((fast, Layout::Fast), Some(Timed { time, without: None }));
+            }
             // Without approximate copies, the fast layout may have won.
             let passed = passed.map(|(other, work)| if wins(other.0.len()) { ((fast, Layout::Fast), fast_work) } else { (other, work) });
             // An inline coding chosen so takes soft sources where they pay for their decoding
@@ -5276,7 +5294,9 @@ impl<'a> Shared<'a> {
                 let soft = encode_inline(base, new, o, cursor, InlineModels { soft: true, ..m });
                 let time = adaptive_work.cost(adaptive.0.len());
                 let slower = time + weighed as u64 * SOFT_CYCLES;
-                if pays_for_time(cfg.slowdown_price, (soft.len(), slower), (adaptive.0.len(), time)) {
+                let pays = pays_for_time(cfg.slowdown_price, (soft.len(), slower), (adaptive.0.len(), time));
+                let fastest = if crate::tune::get("CAPREF", 0) == 1 { fast_work.cost(fast_len).min(time) } else { time };
+                if capped_from(cfg, start).is_none_or(|start| capped(4, pays, slower - start, fastest - start)) && pays {
                     (soft, Layout::Separated)
                 } else {
                     adaptive
@@ -5887,7 +5907,7 @@ fn approximate(
     // or decode clearly faster; segments can return to what they replace ([`price_segments`]).
     let mut replaced = None;
     if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar)
-        && forced(1, separated.len() < best.0.len() && (!quick || clearly_pays_or_faster((separated.len(), &work), (best.0.len(), &best_work), price, margin)))
+        && forced(1, separated.len() < best.0.len() && (if quick { clearly_pays_or_faster((separated.len(), &work), (best.0.len(), &best_work), price, margin) } else { within_price_cap(work.cost(separated.len()), (best.0.len(), &best_work), price, 2) }))
     {
         let before = (core::mem::replace(&mut best, (separated, Layout::Separated)), core::mem::replace(&mut best_work, work));
         replaced = quick.then_some(before);
@@ -6154,14 +6174,28 @@ fn clearly_pays((size, work): (usize, &Work), (best, best_work): (usize, &Work),
         && [Some((best, best_work.cost(best))), price.faster]
             .into_iter()
             .flatten()
-            .all(|other| pays_for_time(price.price, (size, work.cost(size)), other))
+            .all(|other| pays_for_time(price.rate, (size, work.cost(size)), other))
+        // A segment's approximate copies are capped for the delta (`price_segments`): a segment
+        // that hardly changed decodes 3x as slowly with them in executables, for 1% of the delta.
+        && (price.cap.is_some_and(|start| start > 0) || within_price_cap(work.cost(size), (best, best_work), price, 1))
+}
+
+/// Whether a coding decoding in `time` modelled cycles is within [`SLOWDOWN_CAP`] of `best`,
+/// the coding it would replace, where the level caps decoding time (`site`: see [`capped`]).
+fn within_price_cap(time: u64, (best, best_work): (usize, &Work), price: Price, site: u8) -> bool {
+    price.cap.is_none_or(|start| {
+        let faster = price.faster.filter(|_| crate::tune::get("CAPREF", 0) == 1);
+        let fastest = faster.map_or(u64::MAX, |f| f.1).min(best_work.cost(best));
+        capped(site, true, time.saturating_sub(start), fastest.saturating_sub(start))
+    })
 }
 
 /// [`clearly_pays`], or decoding faster than `best` by `1/margin` of its modelled time (a smaller
 /// coding).
 fn clearly_pays_or_faster(coding: (usize, &Work), (best, best_work): (usize, &Work), price: Price, margin: usize) -> bool {
     let time = best_work.cost(best);
-    clearly_pays(coding, (best, best_work), price, margin) || coding.1.cost(coding.0) + time / (margin as u64) < time
+    clearly_pays(coding, (best, best_work), price, margin)
+        || (coding.1.cost(coding.0) + time / (margin as u64) < time && within_price_cap(coding.1.cost(coding.0), (best, best_work), price, 1))
 }
 
 /// A coding, its decoding work, and the coding (with its work) that approximate copies were
@@ -6194,9 +6228,9 @@ fn timed((coding, work, passed): Chosen) -> Coded {
 /// Level 3's price for decoding time over the segments of a delta (`codings`, decoding from a
 /// `base_len`-byte base): approximate copies, taken in each segment where smaller, are kept
 /// where the delta's size `(1 + (s - 1) / price)` is smallest, `s` its modelled slowdown over
-/// the delta without them: the segments that save the most per unit of time first. A
-/// segment's own size and time are not the delta's (a segment 1.9% smaller for a 6.5x slowdown
-/// of its own was 1.18x for the delta).
+/// the delta without them, within [`SLOWDOWN_CAP`]: the segments that save the most per unit
+/// of time first. A segment's own size and time are not the delta's (a segment 1.9% smaller
+/// for a 6.5x slowdown of its own was 1.18x for the delta).
 /// Returns the segments' modelled decoding time (beyond the delta's start), if all have one.
 fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, price: usize, base_len: usize) -> Option<u64> {
     if timed.iter().all(|t| t.as_ref().is_none_or(|t| t.without.is_none())) || crate::tune::get("SEGPRICE", 1) == 0 {
@@ -6237,6 +6271,10 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
     for (n, &(_, saved, slower)) in order.iter().map(|&g| &gains[g]).enumerate() {
         size -= saved;
         time += slower;
+        // The level's cap on decoding time, for the delta (see `clearly_pays`).
+        if !capped(1, true, time, fastest) {
+            break;
+        }
         if value(size, time) < best {
             (best, keep) = (value(size, time), n + 1);
         }
@@ -6258,8 +6296,17 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
 /// must also beat, if any.
 #[derive(Clone, Copy)]
 struct Price {
-    price: usize,
+    rate: usize,
     faster: Option<(usize, u64)>,
+    /// Where the level caps decoding time ([`SLOWDOWN_CAP`]), the modelled cycles that are not
+    /// the coding's own (a segment's: the delta's start).
+    cap: Option<u64>,
+}
+
+/// [`Price::cap`] for a coding at `cfg`'s level: decoding time is capped where the level
+/// prices it (levels 1-3; levels 4-6 put size first).
+fn capped_from(cfg: Config, start: u64) -> Option<u64> {
+    (cfg.slowdown_price > 0).then_some(start)
 }
 
 /// Whether a coding of `size` bytes that decodes in `time` beats one of `other` bytes in
@@ -6273,6 +6320,40 @@ fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): 
     let slower = time.saturating_sub(other_time);
     let size = size as u128 * u128::from(price * other_time + slower);
     size < other as u128 * u128::from(price * other_time)
+}
+
+/// At levels 1-3 a coding is taken over another only where its modelled decoding time
+/// ([`Work::cost`]) is at most `SLOWDOWN_CAP.0 / SLOWDOWN_CAP.1` times the other's, however
+/// much smaller it is; within that the level's price ([`Config::slowdown_price`]) weighs size
+/// and time as before. The price alone is linear in the slowdown: level 3's `1 + (s - 1) / 20`
+/// took a 3.5 MB script 15% smaller at 4-4.85x the decode cycles. At levels 0-3 decoding speed
+/// comes first (user, 2026-11-06). Encoder only. The other is the coding the choice replaces
+/// (approximate copies, difference literals, soft sources: the adaptive coding; a joined stream:
+/// the segments, and the other way round; a layer or filter: the delta without it), not the
+/// fast layout where the level took the adaptive one by its slack: capped against that
+/// (research `NDT_CAPREF=1`), level 3 refused soft sources in a third of the text tuning pairs
+/// (+1.9% in total) for decodes 0.83x as long, still slower than the fast layout.
+const SLOWDOWN_CAP: (u64, u64) = (5, 4);
+
+/// Whether `time` is within [`SLOWDOWN_CAP`] of `fastest` (modelled cycles).
+pub(crate) fn within_cap(time: u64, fastest: u64) -> bool {
+    u128::from(time) * u128::from(SLOWDOWN_CAP.1) <= u128::from(fastest) * u128::from(SLOWDOWN_CAP.0)
+}
+
+/// `pays` (a choice of a coding decoding in `time` the level would make) where `time` is
+/// within [`SLOWDOWN_CAP`] of `fastest`. Research: `NDT_CAP=0` turns the cap off;
+/// `NDT_CAPPRINT=1` prints every choice it refuses with its `site` (1 approximate copies, 2
+/// difference literals, 3 the adaptive layout, 4 soft sources, 5 a joined stream, 6 segments
+/// for a joined stream, 7 signature hashing, 8 the font layer).
+pub(crate) fn capped(site: u8, pays: bool, time: u64, fastest: u64) -> bool {
+    let within = within_cap(time, fastest) || crate::tune::get("CAP", 1) == 0;
+    #[cfg(feature = "knobs")]
+    if pays && !within_cap(time, fastest) && crate::tune::get("CAPPRINT", 0) == 1 {
+        std::eprintln!("NDTCAP {site} {time} {fastest}");
+    }
+    #[cfg(not(feature = "knobs"))]
+    let _ = site;
+    pays && within
 }
 
 /// Decoding cycles a distance weighed by soft sources ([`crate::soft`]) adds: 9.46M more for
