@@ -633,6 +633,91 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     }
 
     /// Inserts the positions from `start` below `end` that are multiples of `dense` but not
+    /// of `far`, in order, as `insert` would, into a table of buckets of 4 slots without a
+    /// shift: those whose hashed bytes lie inside the data in one loop
+    /// ([`Index::insert_spaced_inside`]), the few others one at a time. Returns whether it did.
+    fn insert_spaced(&mut self, data: &[u8], (start, end): (usize, usize), dense: usize, far: usize) -> bool {
+        if self.shift != 0 || self.ways != 4 {
+            return false;
+        }
+        let stop = end.min((data.len() + 1).saturating_sub(LEN.max(8))).min(MAX_INDEXED);
+        let keys = (self.bits, self.tag_mask, self.floor);
+        let range = (start, stop);
+        match (self.tagged(), self.slots.len() >= PREFETCH_MIN_SLOTS) {
+            (true, true) => Self::insert_spaced_inside::<true, 4, true>(&mut self.slots, data, range, dense, far, keys),
+            (true, false) => Self::insert_spaced_inside::<true, 4, false>(&mut self.slots, data, range, dense, far, keys),
+            (false, true) => Self::insert_spaced_inside::<false, 4, true>(&mut self.slots, data, range, dense, far, keys),
+            (false, false) => Self::insert_spaced_inside::<false, 4, false>(&mut self.slots, data, range, dense, far, keys),
+        }
+        let mut pos = start.max(stop).next_multiple_of(dense);
+        while pos < end {
+            if pos % far != 0 {
+                self.insert(data, pos);
+            }
+            pos += dense;
+        }
+        true
+    }
+
+    /// [`Index::insert_spaced`] of the positions below `stop`, whose hashed bytes lie inside
+    /// `data`, into buckets of `WAYS` slots (`keys`: bits, tag mask, floor). With `AHEAD`, the
+    /// buckets of `NEAR_BATCH` positions are asked for before any of them is written (tables
+    /// larger than the cache).
+    #[inline(never)]
+    fn insert_spaced_inside<const TAGGED: bool, const WAYS: usize, const AHEAD: bool>(
+        slots: &mut [u32],
+        data: &[u8],
+        (start, stop): (usize, usize),
+        dense: usize,
+        far: usize,
+        (bits, tag_mask, floor): (u32, u32, u32),
+    ) {
+        let key = LEN.max(8);
+        let (buckets, _) = slots.as_chunks_mut::<WAYS>();
+        // `1 << bits` buckets, so masking the hash only drops the bounds check.
+        let mask = buckets.len() - 1;
+        let push = |bucket: &mut [u32; WAYS], value: u32| {
+            bucket.copy_within(..WAYS - 1, 1);
+            bucket[0] = value;
+        };
+        let mut batch = [(0, 0); NEAR_BATCH];
+        let mut n = 0;
+        let mut pos = start.next_multiple_of(dense);
+        // The first multiple of `far` from `pos` on.
+        let mut next_far = pos.div_ceil(far).saturating_mul(far);
+        while pos < stop {
+            let run = next_far.min(stop);
+            while pos < run {
+                let (h, tag) = Self::hash_tag::<TAGGED>(&data[pos..pos + key], 0, bits, tag_mask);
+                let value = Self::value(floor, 0, pos) | tag;
+                if AHEAD {
+                    prefetch(buckets, h & mask);
+                    batch[n % NEAR_BATCH] = (h & mask, value);
+                    n += 1;
+                    if n == NEAR_BATCH {
+                        for &(h, value) in &batch {
+                            push(&mut buckets[h & mask], value);
+                        }
+                        n = 0;
+                    }
+                } else {
+                    push(&mut buckets[h & mask], value);
+                }
+                pos += dense;
+            }
+            if pos == next_far {
+                pos += dense;
+            }
+            while next_far < pos {
+                next_far = next_far.saturating_add(far);
+            }
+        }
+        for &(h, value) in &batch[..n] {
+            push(&mut buckets[h & mask], value);
+        }
+    }
+
+    /// Inserts the positions from `start` below `end` that are multiples of `dense` but not
     /// of `far`, in order, as `insert_block` would, if the table is small enough to stay in
     /// cache and holds every position: one loop with neither prefetches nor a batch. Returns
     /// whether it did.
@@ -2328,7 +2413,9 @@ impl Near {
             }
             self.touched[word] |= bit;
             let end = (start + (1 << NEAR_BLOCK_LOG)).min(base.len());
-            if self.index.insert_direct(base, (start, end), self.dense, self.far) {
+            if self.index.insert_spaced(base, (start, end), self.dense, self.far)
+                || self.index.insert_direct(base, (start, end), self.dense, self.far)
+            {
                 continue;
             }
             // `insert_block` takes at most `NEAR_BATCH` positions at a time.
@@ -7088,6 +7175,15 @@ mod tests {
                     }
                     let same = (0..data.len() - 8).all(|p| direct.bucket(&data, p).eq(batched.bucket(&data, p)));
                     assert!(same, "{dense} {far} {tags} {start}");
+                    for span in [4096, 1 << 17] {
+                        let mut spaced = BaseIndex::with_tags(span, 4, data.len(), tags);
+                        let mut batched = BaseIndex::with_tags(span, 4, data.len(), tags);
+                        assert!(spaced.insert_spaced(&data, (start, end), dense, far));
+                        for from in (start..end).step_by(NEAR_BATCH * dense) {
+                            batched.insert_block(&data, (from, (from + NEAR_BATCH * dense).min(end)), dense, far);
+                        }
+                        assert!(spaced.slots == batched.slots, "{dense} {far} {tags} {start} {span}");
+                    }
                 }
             }
         }
