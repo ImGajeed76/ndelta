@@ -5742,26 +5742,40 @@ impl<'a> Shared<'a> {
         };
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, (try_approximate, threads), models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, (try_approximate, threads), unmixed);
-        let (size, plain_size) = (first.0.0.len(), plain.0.0.len());
-        if plain_size <= size || crate::tune::get("NOMIX", 0) == 1 {
+        if plain.0.0.len() <= first.0.0.len() || crate::tune::get("NOMIX", 0) == 1 {
             return plain;
         }
-        // Where the level caps decoding time, the mixed coding only within the cap of the
+        // Where the level caps decoding time, a mixed coding only within the cap of the
         // fastest candidate: the plain coding or either one without its approximate copies (a
         // segment: its own time, as `approximate` caps it).
         let whole = new.len() == self.new_len;
         let start = if whole { (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE } else { 0 };
-        let pays = match (&first.1, &plain.1) {
-            (Some(timed), Some(plain_timed)) => {
+        let without = |t: &Timed| t.without.as_ref().map_or(t.time, |w| w.1.min(t.time));
+        let fastest = match (&first.1, &plain.1) {
+            (Some(timed), Some(plain_timed)) => Some(without(timed).min(without(plain_timed)) + start),
+            _ => None,
+        };
+        let pays = |coded: &Coded| match (&coded.1, &plain.1, fastest) {
+            (Some(timed), Some(plain_timed), Some(fastest)) => {
                 let (time, plain_time) = (timed.time + start, plain_timed.time + start);
-                let pays = !(cfg.mixed_priced && whole) || pays_for_time(cfg.slowdown_price, (size, time), (plain_size, plain_time));
-                let without = |t: &Timed| t.without.as_ref().map_or(t.time, |w| w.1.min(t.time));
-                let fastest = without(timed).min(without(plain_timed)) + start;
+                let sizes = (coded.0.0.len(), plain.0.0.len());
+                let pays = !(cfg.mixed_priced && whole) || pays_for_time(cfg.slowdown_price, (sizes.0, time), (sizes.1, plain_time));
                 cfg.capped(9, pays, time, fastest)
             }
             _ => true,
         };
-        if pays { first } else { plain }
+        if pays(&first) {
+            return first;
+        }
+        // Context mixing decodes several times as slowly as the mixed models alone: where the
+        // cap refuses it, the mixed coding without it (level 5's) is the next candidate.
+        if models.cm {
+            let mixed = self.code_ops_with(new, ops, cursor, cfg, None, (try_approximate, threads), InlineModels { cm: false, ..models });
+            if mixed.0.0.len() < plain.0.0.len() && pays(&mixed) {
+                return mixed;
+            }
+        }
+        plain
     }
 
     /// [`Shared::code_ops`] with the inline models `models`, the fast layout's on up to
