@@ -38,6 +38,9 @@ pub(crate) const MACHO_SIGNATURE: u64 = 8;
 /// DEX files as [`DEX`], the references in annotations and encoded arrays rewritten too
 /// ([`crate::dex::remap`]).
 pub(crate) const DEX_VALUES: u64 = 9;
+/// DEX files as [`DEX_VALUES`], the base's offsets into its data section moved by an offset map
+/// too ([`crate::dex::remap`]).
+pub(crate) const DEX_OFFSETS: u64 = 10;
 /// Go's function table ([`go_funcs`]): alone, or added to the ARM64, ELF relocation or PE
 /// table filter, which then follows it.
 pub(crate) const GO_FUNCS: u64 = 16;
@@ -898,7 +901,7 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
 pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
     let with_go = filter & GO_FUNCS != 0 && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES);
-    if !(ARM64..=DEX_VALUES).contains(&filter) && !with_go {
+    if !(ARM64..=DEX_OFFSETS).contains(&filter) && !with_go {
         return Err(Error::Corrupt);
     }
     let mut go = [0; 2];

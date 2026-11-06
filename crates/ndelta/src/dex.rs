@@ -9,6 +9,7 @@
 use crate::prelude::*;
 
 use alloc::collections::BTreeMap;
+use core::cell::Cell;
 
 use crate::{Error, read_varint, write_varint};
 
@@ -163,21 +164,192 @@ impl<'a> Keys<'a> {
     }
 }
 
-/// Where each base entry of each table went in the new file (`None`: removed).
-pub(crate) struct Maps([Vec<Option<u32>>; SPACES]);
+/// Where each base entry of each table went in the new file (`None`: removed), and where the
+/// items of the data section went ([`Offsets`]).
+pub(crate) struct Maps([Vec<Option<u32>>; SPACES], Offsets);
 
 impl Maps {
-    /// Whether every base entry kept its index: remapping would change nothing.
+    /// Whether every base entry kept its index and every item its offset: remapping would
+    /// change nothing.
     pub(crate) fn is_identity(&self) -> bool {
-        self.0.iter().all(|map| {
-            map.iter()
-                .enumerate()
-                .all(|(i, &m)| m.and_then(|m| usize::try_from(m).ok()) == Some(i))
-        })
+        self.1.0.is_empty()
+            && self.0.iter().all(|map| {
+                map.iter()
+                    .enumerate()
+                    .all(|(i, &m)| m.and_then(|m| usize::try_from(m).ok()) == Some(i))
+            })
     }
 
     fn get(&self, space: usize, index: u32) -> Option<u32> {
         self.0[space].get(usize::try_from(index).ok()?).copied().flatten()
+    }
+}
+
+/// The data section's offset map: runs of a first base offset and the shift (new minus base
+/// offset, modulo 2^32) of every offset from there to the next run's start, by start; offsets
+/// before the first run stay. Inserting or resizing an item moves every item after it, and so
+/// changes every offset to them: of string data, type lists, class data, code items, debug
+/// info, annotations and static values.
+/// The second field is the count of runs starting at or below the offset looked up last:
+/// offsets mostly come in increasing order.
+#[derive(Default)]
+struct Offsets(Vec<(u32, u32)>, Cell<usize>);
+
+impl Offsets {
+    /// Where the item at base offset `off` went.
+    fn get(&self, off: u32) -> u32 {
+        let runs = &self.0;
+        let mut k = self.1.get();
+        while runs.get(k).is_some_and(|r| r.0 <= off) && k < self.1.get() + 2 {
+            k += 1;
+        }
+        if runs.get(k).is_some_and(|r| r.0 <= off) || k.checked_sub(1).is_some_and(|j| runs[j].0 > off) {
+            k = runs.partition_point(|r| r.0 <= off);
+        }
+        self.1.set(k);
+        match k {
+            0 => off,
+            k => off.wrapping_add(runs[k - 1].1),
+        }
+    }
+
+    /// The map moving the base offset of each of `anchors` (base offset in the high half, new
+    /// in the low) to its new one, the one most often paired with it where there are several
+    /// (items shared by several others, as debug info): a run starts at each anchor whose shift
+    /// differs from the one before.
+    #[allow(clippy::cast_possible_truncation)]
+    fn from_anchors(mut anchors: Vec<u64>) -> Self {
+        anchors.sort_unstable();
+        let mut kept: Vec<(u64, usize)> = Vec::new();
+        for same in anchors.chunk_by(|a, b| a == b) {
+            match kept.last_mut() {
+                Some(last) if last.0 >> 32 == same[0] >> 32 => {
+                    if same.len() > last.1 {
+                        *last = (same[0], same.len());
+                    }
+                }
+                _ => kept.push((same[0], same.len())),
+            }
+        }
+        let mut runs = Vec::new();
+        let mut shift = 0;
+        for (b, n) in kept.into_iter().map(|(a, _)| ((a >> 32) as u32, a as u32)) {
+            if n.wrapping_sub(b) != shift {
+                shift = n.wrapping_sub(b);
+                runs.push((b, shift));
+            }
+        }
+        Self(runs, Cell::new(0))
+    }
+
+    /// Rewrites the u32 offset at `at` in `out` (read in `base`; 0, no item, stays).
+    fn put(&self, base: &[u8], out: &mut [u8], at: usize) {
+        if let Some(off) = u32_at(base, at).filter(|&o| o != 0 && !self.0.is_empty()) {
+            out[at..at + 4].copy_from_slice(&self.get(off).to_le_bytes());
+        }
+    }
+}
+
+/// Offsets of matched items in a base and a new file, as [`maps`] finds them.
+struct Anchors<'a> {
+    base: &'a [u8],
+    new: &'a [u8],
+    /// The base offset in the high half, the new one in the low.
+    found: Vec<u64>,
+    /// The new class's methods or annotations being paired: key and offset, sorted.
+    keyed: Vec<(u64, u32)>,
+}
+
+impl Anchors<'_> {
+    /// Notes the offsets at `b` in the base and `n` in the new file, if both are items.
+    fn at(&mut self, b: usize, n: usize) {
+        self.pair(u32_at(self.base, b), u32_at(self.new, n));
+    }
+
+    fn pair(&mut self, b: Option<u32>, n: Option<u32>) {
+        if let (Some(b), Some(n)) = (b, n)
+            && b != 0
+            && n != 0
+        {
+            self.found.push(u64::from(b) << 32 | u64::from(n));
+        }
+    }
+
+    /// Pairs the entries of the offset lists (u32 count, then u32 offsets) at `b` and `n` one by
+    /// one if they are as long: annotation sets, or with `depth` 1 set lists, whose sets are
+    /// paired in turn.
+    fn lists(&mut self, b: Option<u32>, n: Option<u32>, depth: u32) {
+        let (Some(b), Some(n)) = (b.and_then(|b| usize::try_from(b).ok()), n.and_then(|n| usize::try_from(n).ok())) else {
+            return;
+        };
+        let Some(len) = at(self.base, b).filter(|&len| b != 0 && n != 0 && at(self.new, n) == Some(len)) else {
+            return;
+        };
+        for k in 0..len {
+            let (Some(x), Some(y)) = (u32_at(self.base, b + 4 + 4 * k), u32_at(self.new, n + 4 + 4 * k)) else {
+                return;
+            };
+            self.pair(Some(x), Some(y));
+            if depth > 0 {
+                self.lists(Some(x), Some(y), depth - 1);
+            }
+        }
+    }
+
+    /// The class definitions at `b` and `n` (of the same class): their type lists, class data,
+    /// static values, code items, debug info and annotations.
+    fn class(&mut self, b: usize, n: usize, maps: &Maps) {
+        let (base, new) = (self.base, self.new);
+        for f in [12, 20, 24, 28] {
+            self.at(b + f, n + f);
+        }
+        let mut keyed = core::mem::take(&mut self.keyed);
+        keyed.clear();
+        if let Some(off) = at(new, n + 24).filter(|&d| d != 0) {
+            class_methods(new, off, |m, code, _, _| keyed.push((u64::from(m), code)));
+        }
+        keyed.sort_unstable();
+        let find = |keyed: &[(u64, u32)], key: u64| keyed.binary_search_by_key(&key, |e| e.0).ok().map(|k| keyed[k].1);
+        if let Some(off) = at(base, b + 24).filter(|&d| d != 0) {
+            class_methods(base, off, |m, code, _, _| {
+                let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
+                if code != 0 && to != 0 {
+                    self.pair(Some(code), Some(to));
+                    if let (Ok(code), Ok(to)) = (usize::try_from(code), usize::try_from(to)) {
+                        self.at(code + 8, to + 8);
+                    }
+                }
+            });
+        }
+        // Annotation directories: the class's set, then per field, method and parameter list
+        // (keyed by kind and index).
+        let entries = |data: &[u8], p: usize, f: &mut dyn FnMut(u64, usize)| -> Option<()> {
+            let mut q = p + 16;
+            for k in 0..3 {
+                for _ in 0..at(data, p + 4 + 4 * k)? {
+                    f((k as u64) << 32 | u64::from(u32_at(data, q)?), q + 4);
+                    q += 8;
+                }
+            }
+            Some(())
+        };
+        let dir = |data: &[u8], e: usize| at(data, e + 20).filter(|&d| d != 0);
+        if let (Some(pb), Some(pn)) = (dir(base, b), dir(new, n)) {
+            self.lists(u32_at(base, pb), u32_at(new, pn), 0);
+            keyed.clear();
+            entries(new, pn, &mut |key, at| keyed.extend(u32_at(new, at).map(|off| (key, off))));
+            keyed.sort_unstable();
+            entries(base, pb, &mut |key, at| {
+                let space = if key >> 32 == 0 { FIELD } else { METHOD };
+                #[allow(clippy::cast_possible_truncation)]
+                let Some(to) = maps.get(space, key as u32).and_then(|i| find(&keyed, key >> 32 << 32 | u64::from(i))) else {
+                    return;
+                };
+                self.pair(u32_at(base, at), Some(to));
+                self.lists(u32_at(base, at), Some(to), u32::from(key >> 32 == 2));
+            });
+        }
+        self.keyed = keyed;
     }
 }
 
@@ -191,9 +363,13 @@ fn index<K: Ord>(keys: impl Iterator<Item = K>) -> BTreeMap<K, u32> {
     map
 }
 
-/// Matches the entries of the base's ID tables to the new file's, by content.
+/// Matches the entries of the base's ID tables to the new file's, by content, and the items of
+/// their data sections by those; none for equal files.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
+    if base == new {
+        return None;
+    }
     let (tb, tn) = (Tables::read(base)?, Tables::read(new)?);
     let (kb, kn) = (Keys::read(base, &tb)?, Keys::read(new, &tn)?);
     let strings = index(kn.strings.iter().copied());
@@ -228,7 +404,27 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         .iter()
         .map(|&[c, pr, n]| methods.get(&[t(c)?, p(pr)?, s(n)?]).copied())
         .collect();
-    Some(Maps([smap, tmap, pmap, fmap, mmap]))
+    let mut maps = Maps([smap, tmap, pmap, fmap, mmap], Offsets::default());
+    let mut anchors = Anchors { base, new, found: Vec::new(), keyed: Vec::new() };
+    for i in 0..tb.counts[STRING] {
+        if let Some(n) = maps.get(STRING, i as u32) {
+            anchors.at(tb.entry(STRING, i), tn.entry(STRING, n as usize));
+        }
+    }
+    for i in 0..tb.counts[PROTO] {
+        if let Some(n) = maps.get(PROTO, i as u32) {
+            anchors.at(tb.entry(PROTO, i) + 8, tn.entry(PROTO, n as usize) + 8);
+        }
+    }
+    let classes = index((0..tn.classes).map(|k| u32_at(new, tn.classes_off + 32 * k)));
+    for k in 0..tb.classes {
+        let e = tb.classes_off + 32 * k;
+        if let Some(&n) = u32_at(base, e).and_then(|c| classes.get(&Some(maps.get(TYPE, c)?))) {
+            anchors.class(e, tn.classes_off + 32 * n as usize, &maps);
+        }
+    }
+    maps.1 = Offsets::from_anchors(anchors.found);
+    Some(maps)
 }
 
 /// Appends the maps: per table a varint count of runs, then per run a varint length and a
@@ -255,10 +451,19 @@ pub(crate) fn write_maps(maps: &Maps, out: &mut Vec<u8>) {
             write_varint(out, v);
         }
     }
+    write_varint(out, maps.1.0.len() as u64);
+    let (mut start, mut shift) = (0u32, 0u32);
+    for &(s, d) in &maps.1.0 {
+        let z = d.wrapping_sub(shift).cast_signed();
+        write_varint(out, u64::from(s - start));
+        write_varint(out, u64::from(((z << 1) ^ (z >> 31)).cast_unsigned()));
+        (start, shift) = (s, d);
+    }
 }
 
-/// Reads maps for `base`'s tables from `data`; their lengths must match the base's tables.
-pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
+/// Reads maps for `base`'s tables from `data`, with an offset map after them if `offsets`; their
+/// lengths must match the base's tables.
+pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps, Error> {
     let t = Tables::read(base).ok_or(Error::Corrupt)?;
     let mut pos = 0;
     let next = |pos: &mut usize| -> Result<u64, Error> {
@@ -291,10 +496,21 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
             return Err(Error::Corrupt);
         }
     }
+    let mut runs = Vec::new();
+    if offsets {
+        let (mut start, mut shift) = (0u32, 0u32);
+        for _ in 0..next(&mut pos)? {
+            let gap = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+            let z = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+            start = start.checked_add(gap).ok_or(Error::Corrupt)?;
+            shift = shift.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+            runs.push((start, shift));
+        }
+    }
     if pos != data.len() {
         return Err(Error::Corrupt);
     }
-    Ok(Maps(maps))
+    Ok(Maps(maps, Offsets(runs, Cell::new(0))))
 }
 
 /// Code units of each instruction by opcode (payloads apart).
@@ -368,7 +584,8 @@ const fn operand(op: u8) -> Option<(usize, bool)> {
 /// The base with its references rewritten into the new file's numbering, where the maps
 /// know them: instruction operands, the ID tables' own references, class definitions and
 /// type lists; with `values` also those of annotations, encoded arrays, annotation
-/// directories and method handles ([`Values`]). Class data and debug info stay.
+/// directories and method handles ([`Values`]); and its offsets into the data section moved by
+/// the offset map. Indices in class data and debug info stay.
 pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
     let mut out = base.to_vec();
     let Some(t) = Tables::read(base) else {
@@ -408,6 +625,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
         put(STRING, e + 4, true);
     }
     let mut codes = Vec::new();
+    let mut datas = Vec::new();
     for i in 0..t.classes {
         let e = t.classes_off + 32 * i;
         put(TYPE, e, true);
@@ -419,7 +637,12 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
             put(STRING, e + 16, true);
         }
         if let Some(data) = at(base, e + 24).filter(|&d| d != 0) {
-            class_code(base, data, &mut codes);
+            class_methods(base, data, |_, code, _, _| {
+                if let Ok(code) = usize::try_from(code) && code != 0 {
+                    codes.push(code);
+                }
+            });
+            datas.push(data);
         }
     }
     lists.sort_unstable();
@@ -434,12 +657,30 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
     }
     codes.sort_unstable();
     codes.dedup();
-    for code in codes {
+    for &code in &codes {
         instructions(base, code, |p, op| {
             if let Some((space, wide)) = operand(op) {
                 put(space, p + 2, wide);
             }
         });
+    }
+    let offsets = &maps.1;
+    if !offsets.0.is_empty() {
+        let fields = (0..t.counts[STRING])
+            .map(|i| t.entry(STRING, i))
+            .chain((0..t.counts[PROTO]).map(|i| t.entry(PROTO, i) + 8))
+            .chain((0..4 * t.classes).map(|k| t.classes_off + 32 * (k % t.classes) + [12, 20, 24, 28][k / t.classes]))
+            .chain(codes.iter().map(|&code| code + 8));
+        for at in fields {
+            offsets.put(base, &mut out, at);
+        }
+        for data in datas {
+            class_methods(base, data, |_, code, pos, end| {
+                if code != 0 {
+                    uleb_into(&mut out[pos..end], offsets.get(code));
+                }
+            });
+        }
     }
     if values {
         Values { base, maps, out: &mut out }.walk();
@@ -483,6 +724,7 @@ impl Values<'_> {
                     0x2004 => self.annotation(p + 1, 0),
                     0x2005 => self.array(p, 0),
                     0x2006 => self.directory(p.next_multiple_of(4)),
+                    0x1002 | 0x1003 if !self.maps.1.0.is_empty() => self.offsets(p.next_multiple_of(4)),
                     _ => None,
                 };
                 let Some(next) = next.filter(|&q| q <= base.len()) else { break };
@@ -507,14 +749,19 @@ impl Values<'_> {
 
     /// The ULEB index of `space` at `off`, ending at `end`.
     fn put_uleb(&mut self, space: usize, off: usize, end: usize, old: u32) {
-        let Some(mut new) = self.maps.get(space, old) else { return };
-        if new.max(1).ilog2() as usize / 7 + 1 != end - off {
-            return;
+        if let Some(new) = self.maps.get(space, old) {
+            uleb_into(&mut self.out[off..end], new);
         }
-        for b in &mut self.out[off..end] {
-            *b = u8::try_from(new & 0x7f).unwrap_or(0) | if new >= 0x80 { 0x80 } else { 0 };
-            new >>= 7;
+    }
+
+    /// The offset list (annotation set or set list) at `p`: u32 count, then u32 offsets; where
+    /// it ends.
+    fn offsets(&mut self, p: usize) -> Option<usize> {
+        let end = at(self.base, p)?.checked_mul(4)?.checked_add(p + 4).filter(|&e| e <= self.base.len())?;
+        for q in (p + 4..end).step_by(4) {
+            self.maps.1.put(self.base, self.out, q);
         }
+        Some(end)
     }
 
     /// The encoded value at `p`; where it ends.
@@ -564,6 +811,7 @@ impl Values<'_> {
     /// The annotations directory at `p`: its field and method indices; where it ends.
     fn directory(&mut self, p: usize) -> Option<usize> {
         let counts = [at(self.base, p + 4)?, at(self.base, p + 8)?, at(self.base, p + 12)?];
+        self.maps.1.put(self.base, self.out, p);
         let mut q = p + 16;
         for (k, &n) in counts.iter().enumerate() {
             let space = if k == 0 { FIELD } else { METHOD };
@@ -572,6 +820,7 @@ impl Values<'_> {
                     return None;
                 }
                 self.put(space, q, 4, false);
+                self.maps.1.put(self.base, self.out, q + 4);
                 q += 8;
             }
         }
@@ -579,8 +828,9 @@ impl Values<'_> {
     }
 }
 
-/// Adds the code item offsets of the class data at `off` to `codes`.
-fn class_code(data: &[u8], off: usize, codes: &mut Vec<usize>) -> Option<()> {
+/// Calls `f` with the method index, the code offset and where the code offset's ULEB128 starts
+/// and ends, for each method of the class data at `off`.
+fn class_methods(data: &[u8], off: usize, mut f: impl FnMut(u32, u32, usize, usize)) -> Option<()> {
     let mut i = off;
     let mut counts = [0u32; 4];
     for c in &mut counts {
@@ -590,16 +840,30 @@ fn class_code(data: &[u8], off: usize, codes: &mut Vec<usize>) -> Option<()> {
         (_, i) = uleb(data, i)?;
         (_, i) = uleb(data, i)?;
     }
-    for _ in 0..u64::from(counts[2]) + u64::from(counts[3]) {
-        (_, i) = uleb(data, i)?;
-        (_, i) = uleb(data, i)?;
-        let code;
-        (code, i) = uleb(data, i)?;
-        if code != 0 {
-            codes.push(usize::try_from(code).ok()?);
+    for list in [counts[2], counts[3]] {
+        let mut method = 0u32;
+        for _ in 0..list {
+            let step;
+            (step, i) = uleb(data, i)?;
+            method = method.wrapping_add(step);
+            (_, i) = uleb(data, i)?;
+            let (code, end) = uleb(data, i)?;
+            f(method, code, i, end);
+            i = end;
         }
     }
     Some(())
+}
+
+/// Writes `value` as a ULEB128 over `out` if it takes exactly as many bytes.
+fn uleb_into(out: &mut [u8], mut value: u32) {
+    if value.max(1).ilog2() as usize / 7 + 1 != out.len() {
+        return;
+    }
+    for b in out {
+        *b = u8::try_from(value & 0x7f).unwrap_or(0) | if value >= 0x80 { 0x80 } else { 0 };
+        value >>= 7;
+    }
 }
 
 /// Calls `f` with the position and opcode of each instruction of the code item at `off`,
@@ -679,7 +943,7 @@ mod tests {
             Vec::new(),
             shift(10, |i| if i == 4 { 70_000 } else { i + 1 }),
             shift(0x1300, |i| if i == 0x1234 { 0x12ff } else { i }),
-        ]);
+        ], Offsets::default());
         let out = remap(&d, &maps, true);
         assert_eq!(remap(&d, &maps, false), d);
         let changed = [1, 6, 3, 8, 0x17, 0x11, 0xc9, 0x01, 0x1c, 2, 0x18, 3, 0x3a, 0xff, 0x12, 0x7f, 0x17, 0x80];
@@ -688,5 +952,67 @@ mod tests {
         assert_eq!(out[0x170..0x174], 70_000u32.to_le_bytes());
         assert_eq!(out[0x178..0x17c], 0x12ffu32.to_le_bytes());
         assert_eq!(out[0x194], 10);
+    }
+
+    /// The offset map moves string data, class definition, class data, code item and
+    /// annotation offsets by the run they fall in; 0 and same-length-only ULEB128s stay; the
+    /// map is read back as written, and bad maps are refused.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn offsets_move_by_their_run() {
+        let mut d = vec![0u8; 0x300];
+        d[..8].copy_from_slice(b"dex\n035\0");
+        let put = |d: &mut Vec<u8>, at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // Two strings (data at 0x90 and 0x1f0), one class.
+        for (at, v) in [(0x38, 2), (0x3c, 0x70), (0x70, 0x90), (0x74, 0x1f0), (0x60, 1), (0x64, 0x78)] {
+            put(&mut d, at, v);
+        }
+        // The class: interfaces 0 (none), annotations directory 0x200, class data 0x100.
+        for (f, v) in [(12, 0), (20, 0x200), (24, 0x100), (28, 0)] {
+            put(&mut d, 0x78 + f, v);
+        }
+        // Class data: two direct methods, code at 0x180 and at 0x3ffe (whose new offset would
+        // need 3 bytes).
+        d[0x100..0x10c].copy_from_slice(&[0, 0, 2, 0, 0, 1, 0x80, 0x03, 1, 1, 0xfe, 0x7f]);
+        put(&mut d, 0x180 + 8, 0x1f8);
+        // Annotations directory: class annotations 0x240 (a set of one annotation, 0x250).
+        put(&mut d, 0x200, 0x240);
+        put(&mut d, 0x240, 1);
+        put(&mut d, 0x244, 0x250);
+        put(&mut d, 0x34, 0x2a0);
+        put(&mut d, 0x2a0, 2);
+        for (k, (kind, at)) in [(0x2006u32, 0x200u32), (0x1003, 0x240)].iter().enumerate() {
+            put(&mut d, 0x2a4 + 12 * k, *kind);
+            put(&mut d, 0x2a8 + 12 * k, 1);
+            put(&mut d, 0x2ac + 12 * k, *at);
+        }
+        let ids = [vec![Some(0), Some(1)], Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let runs = vec![(0x80, 0x100), (0x1f0, 0u32.wrapping_sub(4)), (0x3000, 0x10)];
+        let mut table = Vec::new();
+        write_maps(&Maps(ids.clone(), Offsets::default()), &mut table);
+        table.pop();
+        let ids_only = table.len();
+        let maps = Maps(ids, Offsets(runs, Cell::new(0)));
+        table.clear();
+        write_maps(&maps, &mut table);
+        let read = read_maps(&table, &d, true).unwrap();
+        assert_eq!(read.1.0, maps.1.0);
+        assert!(read_maps(&table, &d, false).is_err());
+        let out = remap(&d, &read, true);
+        let u32s = |at: usize| u32_at(&out, at).unwrap();
+        assert_eq!([u32s(0x70), u32s(0x74)], [0x190, 0x1ec]);
+        assert_eq!([u32s(0x78 + 12), u32s(0x78 + 20), u32s(0x78 + 24)], [0, 0x1fc, 0x200]);
+        assert_eq!(out[0x106..0x108], [0x80, 0x05]);
+        assert_eq!(out[0x10a..0x10c], [0xfe, 0x7f]);
+        assert_eq!(u32s(0x180 + 8), 0x1f4);
+        assert_eq!([u32s(0x200), u32s(0x244)], [0x23c, 0x24c]);
+        // A gap and a shift difference beyond 32 bits, a start past 2^32, bytes left over.
+        let wide = [0x80, 0x80, 0x80, 0x80, 0x10];
+        let bad = [[&[1][..], &wide, &[0]].concat(), [&[1, 0][..], &wide].concat(), vec![2, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, 1, 0], vec![0, 0]];
+        for bad in bad {
+            let mut t = table[..ids_only].to_vec();
+            t.extend_from_slice(&bad);
+            assert!(read_maps(&t, &d, true).is_err());
+        }
     }
 }

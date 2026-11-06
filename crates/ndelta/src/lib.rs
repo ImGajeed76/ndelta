@@ -1323,7 +1323,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         let mut table = Vec::new();
         dex::write_maps(&maps, &mut table);
         let mut delta = vec![filter::FILTER_BYTE];
-        write_varint(&mut delta, filter::DEX_VALUES);
+        write_varint(&mut delta, filter::DEX_OFFSETS);
         write_varint(&mut delta, table.len() as u64);
         delta.extend_from_slice(&table);
         delta.extend_from_slice(&inner);
@@ -2134,18 +2134,18 @@ pub(crate) fn decode_one_output(base: &[u8], delta: &[u8], limit: usize, holes: 
             codesign::fill(&mut out, &tables)?;
             return Ok(whole(out));
         }
-        if choice == filter::DEX || choice == filter::DEX_VALUES {
+        if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
             let (len, used) = read_varint(inner)?;
             let end = usize::try_from(len)
                 .ok()
                 .and_then(|len| used.checked_add(len))
                 .ok_or(Error::Corrupt)?;
-            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
+            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base, choice == filter::DEX_OFFSETS)?;
             let inner = &inner[end..];
             if !inner.first().is_some_and(|&b| is_core(b)) {
                 return Err(Error::Corrupt);
             }
-            return decode_one(&dex::remap(base, &maps, choice == filter::DEX_VALUES), inner, limit).map(whole);
+            return decode_one(&dex::remap(base, &maps, choice != filter::DEX), inner, limit).map(whole);
         }
         if !inner.first().is_some_and(|&b| is_core(b)) {
             return Err(Error::Corrupt);

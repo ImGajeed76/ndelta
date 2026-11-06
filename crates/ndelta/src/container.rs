@@ -857,6 +857,8 @@ const CLASS_MAPS: u8 = 1;
 /// DEX maps rewriting the references of annotations and encoded arrays too (as filter
 /// [`crate::filter::DEX_VALUES`]).
 const DEX_VALUE_MAPS: u8 = 2;
+/// DEX maps with an offset map (as filter [`crate::filter::DEX_OFFSETS`]).
+const DEX_OFFSET_MAPS: u8 = 3;
 
 /// Maps of a base stream's references into the numbering of the new stream paired with it.
 enum Maps {
@@ -868,8 +870,7 @@ enum Maps {
 impl Maps {
     fn kind(&self) -> u8 {
         match self {
-            Self::Dex(_, false) => DEX_MAPS,
-            Self::Dex(_, true) => DEX_VALUE_MAPS,
+            Self::Dex(..) => DEX_OFFSET_MAPS,
             Self::Class(_) => CLASS_MAPS,
         }
     }
@@ -890,7 +891,9 @@ impl Maps {
 
     fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
         match kind {
-            DEX_MAPS | DEX_VALUE_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?, kind == DEX_VALUE_MAPS)),
+            DEX_MAPS | DEX_VALUE_MAPS | DEX_OFFSET_MAPS => {
+                Ok(Self::Dex(crate::dex::read_maps(table, base, kind == DEX_OFFSET_MAPS)?, kind != DEX_MAPS))
+            }
             CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
             _ => Err(Error::Corrupt),
         }

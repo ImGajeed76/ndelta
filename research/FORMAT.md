@@ -754,7 +754,9 @@ Filter 2: the exception table of x86-64 Windows images; the encoder uses it at e
 when both base and new have one. Filter 3: DEX files, at every level when both are DEX
 files and their ID tables do not all keep their indices (and, below 4096 bytes, only if
 smaller than the delta without it). Filter 9: filter 3 rewriting the references of
-annotations and encoded arrays too (below); encoders write it where they wrote filter 3. Filter 4: DEX files inside compressed containers (see
+annotations and encoded arrays too (below). Filter 10: filter 9 with an offset map that moves
+the base's offsets into its data section too (below); encoders write it where they wrote filter
+9, and also where only offsets changed. Filter 4: DEX files inside compressed containers (see
 "Filter 4" below); decoders built without the container layer refuse it. Filter 6: the
 relocation tables of ELF64 files (below), at every level from 1 when both base and new have
 at least 64 entries in them. Filter 7: filter 2 and then the base relocations of PE32+
@@ -896,6 +898,35 @@ Any other type, or an item reaching past the file, ends its section. An index in
 value is replaced if the new one needs exactly `a + 1` bytes, a ULEB128 one if the new one has
 as many bytes, a fixed one if the new one fits.
 
+**Filter 10 (DEX with offsets)**: as filter 9; the maps' bytes go on after the five tables
+with the offset map: a varint count of runs, then per run a varint gap (its start minus the
+previous run's start; the first's is its start) and a varint `z`, the zigzagged difference of
+its shift from the previous run's (the first's from 0): the shift is the previous one plus
+`(z >> 1) ^ -(z & 1)`, modulo 2^32. Starts must stay below 2^32, `z` must fit 32 bits, and the
+bytes must be used up. An offset `o` moves to `o` plus the shift of the last run whose start
+is at most `o`, modulo 2^32, and stays if no run starts at or below it. After filter 9's
+rewriting, every non-zero u32 offset among these is replaced by where it moves (all read in
+the base):
+- string ID entries (string data);
+- proto entries' parameter list (+8);
+- class definitions' interfaces (+12), annotations directory (+20), class data (+24) and
+  static values (+28);
+- code items' debug info (+8), each code item named by class data once;
+- in the class data of each class definition, every method's code offset (a ULEB128, not 0)
+  if its new value takes exactly as many bytes;
+- in the sections filter 9 walks: annotation directories' class annotations (+0) and each
+  field, method and parameter annotation's offset (the second u32 of its 8 bytes); and two
+  more section types, walked as filter 9 walks its own: annotation sets (0x1003) and
+  annotation set lists (0x1002), each item from the next multiple of 4, a u32 count and that
+  many u32 offsets, all replaced (an item reaching past the file ends its section).
+The encoder pairs the items of both files through the matched entries (strings by their
+index maps; protos; class definitions by their class; within those, methods by index for
+code items and debug info, annotation directory entries by field or method, and annotation
+sets and set lists, entry by entry where they are as long), keeps for each base offset the
+new offset paired with it most often (the smallest of a tie: d8 shares one debug info item
+among many code items), and starts a run at each base offset, in increasing order, whose shift
+differs from the run before.
+
 **Filter 4 (DEX in containers)**: `0x20`, varint 4, varint `count`, then per remapped base
 stream a varint gap (its index among the base's deflate streams, as the container layer
 finds them, minus the previous one's index plus one; the first's is its index), a varint
@@ -909,7 +940,8 @@ the pairs whose maps are not all identity.
 
 **Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
 naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class, 2
-DEX rewritten as filter 9 (encoders write 2 for DEX). The
+DEX rewritten as filter 9, 3 DEX rewritten as filter 10, its maps as filter 10's (encoders
+write 3 for DEX). The
 container delta may start with `0x10` or `0x30`. Encoders write filter 5; filter 4 still
 decodes.
 

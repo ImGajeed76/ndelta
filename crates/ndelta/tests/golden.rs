@@ -636,14 +636,15 @@ fn stored_layer_deltas_decode_and_are_written_again() {
     }
 }
 
-/// DEX deltas of filter 3, written before filter 9 rewrote annotations too, still decode.
+/// DEX deltas of filter 3, written before filter 9 rewrote annotations too, and of filter 9,
+/// written before filter 10 moved offsets too, still decode.
 #[test]
-fn stored_filter3_dex_deltas_decode() {
+fn stored_filter3_and_9_dex_deltas_decode() {
     let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
-    for level in [1, 3, 5] {
-        let stored = std::fs::read(golden(&format!("dex-filter3-{level}.delta"))).unwrap();
-        assert_eq!(stored[..2], [0x20, 3]);
-        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "level {level}");
+    for (filter, level) in [3, 9].into_iter().flat_map(|f| [1, 3, 5].map(|l| (f, l))) {
+        let stored = std::fs::read(golden(&format!("dex-filter{filter}-{level}.delta"))).unwrap();
+        assert_eq!(stored[..2], [0x20, filter]);
+        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "filter {filter} level {level}");
     }
 }
 
