@@ -1002,16 +1002,16 @@ pub(crate) fn delta_work(base: &[u8], new: &[u8], delta: &[u8]) -> u64 {
         return u64::MAX;
     };
     let glyf = |d: &[u8]| sfnt(d).map_or(0, |s| s.glyf.1) as u64;
-    crate::delta_work(inner, base.len(), new.len()) + GLYF_WORK * (glyf(base) + glyf(new)) / 1000
+    crate::delta_work(inner, base.len(), new.len()) + crate::tune::get("GLYFWORK", GLYF_WORK as usize) as u64 * (glyf(base) + glyf(new)) / 1000
 }
 
-/// Nanoseconds the decoder's transforms take at least per 1000 bytes of `glyf` data (base and
-/// new): light edits of 31 fonts (everyday2 tuning pairs at level 3, the layer's delta against
-/// the plain one, cycles:u at 4.4 GHz) took 4.7-33 cycles a byte more, a median 20 (CJK and
-/// icon fonts 19-23); the least, so that the cap does not refuse a layer that may decode fast
-/// (a pixel font's whole-font edits decoded 2.5x faster through it at a median 20 would have
-/// been refused).
-const GLYF_WORK: u64 = 1_000;
+/// Nanoseconds the decoder's transforms take per 1000 bytes of `glyf` data (base and new), for
+/// the decode-time cap: light edits of 31 fonts (everyday2 tuning pairs at level 3, the layer's
+/// delta against the plain one, cycles:u at 4.4 GHz) took 4.7-33 cycles a byte more, a median
+/// 20. Over the 49 tuning pairs that took the layer, 1,500-2,500 made the same choices (26
+/// kept, worst 1.64x the plain delta's decode, none refused that decoded faster); 1,000 kept
+/// 6.2x slower ones, 4,500 refused four that decoded faster. Research: `NDT_GLYFWORK`.
+const GLYF_WORK: u64 = 2_500;
 
 /// The repeat threshold a transformed form `t` was written with.
 fn min_run_of(t: &[u8]) -> Option<usize> {
