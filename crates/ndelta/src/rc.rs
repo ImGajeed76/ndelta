@@ -289,6 +289,20 @@ impl Encoder {
         }
     }
 
+    /// Codes the symbol whose frequency is `freq` of `total` (at most `1 << 16`), after
+    /// symbols of `cum` in all.
+    pub(crate) fn frequency(&mut self, cum: u32, freq: u32, total: u32) {
+        #[cfg(feature = "research")]
+        cost::add(f64::from(total).log2() - f64::from(freq).log2());
+        let r = self.range / total;
+        self.low += u64::from(r * cum);
+        self.range = r * freq;
+        while self.range < TOP {
+            self.range <<= 8;
+            self.shift_low();
+        }
+    }
+
     /// Codes `value` below `n` in about `log2(n)` bits (a truncated binary code).
     pub(crate) fn uniform(&mut self, value: u64, n: u64) {
         if n <= 1 {
@@ -584,6 +598,23 @@ impl<'a> Decoder<'a> {
             self.code = (self.code << 8) | u32::from(self.next_byte());
         }
         bit
+    }
+
+    /// The start of a symbol coded with [`Encoder::frequency`] of `total`: the scale for
+    /// [`Decoder::take`] and where in `0..total` the symbol is.
+    pub(crate) fn frequency(&mut self, total: u32) -> (u32, u32) {
+        let r = self.range / total;
+        (r, (self.code / r).min(total - 1))
+    }
+
+    /// Takes the symbol [`Decoder::frequency`] found, at `cum` with frequency `freq`.
+    pub(crate) fn take(&mut self, r: u32, cum: u32, freq: u32) {
+        self.code -= r * cum;
+        self.range = r * freq;
+        while self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | u32::from(self.next_byte());
+        }
     }
 
     /// A value coded with [`Encoder::uniform`]; at most `n - 1` for any input.

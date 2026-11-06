@@ -119,6 +119,42 @@ impl NumCoder {
         enc.direct(mantissa, raw);
     }
 
+    /// [`NumCoder::encode`] but for the lowest `low` raw bits (fewer if it has fewer), which
+    /// the caller codes: returns how many.
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn encode_above(&mut self, enc: &mut Encoder, value: u64, low: u32) -> u32 {
+        let (slot, bits, mantissa) = split(value);
+        self.slot.encode(enc, slot);
+        let modeled = bits.min(MODELED_BITS);
+        let raw = bits - modeled;
+        let top = (mantissa >> raw) as usize;
+        let tree = &mut self.mantissa[slot];
+        let mut node = 1;
+        for i in (0..modeled).rev() {
+            let bit = (top >> i) & 1;
+            enc.bit(&mut tree.probs[node], bit != 0);
+            node = (node << 1) | bit;
+        }
+        let low = raw.min(low);
+        enc.direct(mantissa >> low, raw - low);
+        low
+    }
+
+    /// [`NumCoder::decode`] without the lowest `low` raw bits (fewer if it has fewer): the
+    /// value plus one with those bits zero, and how many they are.
+    #[inline]
+    pub(crate) fn decode_above(&mut self, dec: &mut Decoder<'_>, low: u32) -> (u64, u32) {
+        let slot = self.slot.decode(dec);
+        #[allow(clippy::cast_possible_truncation)]
+        let bits = slot as u32;
+        let modeled = bits.min(MODELED_BITS);
+        let raw = bits - modeled;
+        let node = decode_tree(dec, &mut self.mantissa[slot & (SLOTS - 1)].probs, modeled);
+        let top = (node ^ (1 << modeled)) as u64;
+        let low = raw.min(low);
+        ((1u64 << bits) | (top << raw) | (dec.direct(raw - low) << low), low)
+    }
+
     #[inline]
     pub(crate) fn decode(&mut self, dec: &mut Decoder<'_>) -> u64 {
         let slot = self.slot.decode(dec);

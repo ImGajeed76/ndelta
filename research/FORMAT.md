@@ -295,8 +295,30 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 63; bit 2 and
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 127; bit 2 and
 bit 4 only with bit 0):
+
+- bit 6, **soft sources** (encoders set it at levels 4-6): a fresh base distance (after its
+  sign) and a fresh target distance (the number coder's case, not repeat, again, older or
+  near) code the slot, the modeled mantissa bits and all raw bits but the lowest
+  `m = min(raw, 4)` as before; the lowest `m` pick candidate `k` of the `2^m` distances
+  `lo + k` that share the higher bits (`lo` the distance with those bits 0). Candidate `k`'s
+  source position is `pos - (lo + k)` for a target copy (`pos` the output so far; none if
+  negative) and `cursor ∓ (lo + k)` in the base for a base copy (minus if the sign says
+  backward; none outside the base). Each live candidate has a cell (98): 49 if the byte before
+  its position (a newline before position 0) equals the byte before the copy (the output's
+  last, a newline at the start), plus 7 × the class of that byte before plus the class of the
+  position's byte, classes 0 `a`-`z`, 1 `A`-`Z`, 2 `0`-`9`, 3 space or tab, 4 newline,
+  5 `80`-`FF`, 6 other. With `w_k` the cell's weight (0 for no candidate), `W` their sum (none
+  live: corrupt) and `c_k` the sum before `k`, `k` is coded as a range-coder frequency: `r =
+  range / W`; the encoder adds `r × c_k` to low and sets range to `r × w_k`; the decoder takes
+  the first `k` with `code / r` (at most `W - 1`) below `c_{k+1}`, subtracts `r × c_k` from
+  code and sets range to `r × w_k`; both then normalize as after a bit. Weights, one set for
+  target and one for base distances, start at 256 with counts `s = n = 16` per cell. After each
+  such distance, every live candidate in turn adds 1 to its cell's `n` (a cell whose `n` reaches
+  65536 halves it and makes its `s` `⌈s/2⌉`), then the source's cell adds the number of live
+  candidates to its `s`, and the source cell's weight (every 16th such distance of the set, every
+  cell's) becomes `clamp(s × 256 / n, 1, 4095)`.
 
 - bit 5, **dictionary words** (encoders set it for text with at least 8 words; fewer did not
   pay for the 2 header bytes): target copies may be words (see the inline layout).

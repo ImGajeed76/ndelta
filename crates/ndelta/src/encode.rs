@@ -1126,6 +1126,9 @@ pub(crate) struct Config {
     /// Whether level 6's literals may be coded by context mixing (the `cm` feature,
     /// `Options::cm`).
     cm: bool,
+    /// Whether inline codings weigh the lowest raw bits of fresh distances by their
+    /// candidates' content ([`crate::soft`]).
+    soft_sources: bool,
     /// Whether the new data is text whatever its bytes look like: the word layer's rewritten
     /// text, whose code bytes are not printable.
     text: bool,
@@ -1597,6 +1600,7 @@ impl Config {
                 binary_self_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
+                soft_sources: false,
                 text: false,
                 structured_nice: 0,
                 text_window_prefix: false,
@@ -1633,6 +1637,8 @@ impl Config {
                 // decoded that much slower for -0.02..-0.07% in total; at the default level the
                 // decode time counts more (user, 2026-11-02).
                 fast_slack: 3,
+                // Its decoding is slower (the adaptive layout at the fast levels decodes for speed).
+                soft_sources: false,
                 slowdown_price: SLOWDOWN_PRICE,
                 price_joins: crate::tune::get("PRICEJOIN", 1) == 1,
                 older_targets: false,
@@ -1698,6 +1704,7 @@ impl Config {
                 binary_self_stream: false,
                 text_order2: false,
                 cm: cfg!(feature = "cm"),
+                soft_sources: crate::tune::get("SOFT", 1) == 1,
                 text: false,
                 structured_nice: 0,
                 text_window_prefix: false,
@@ -3125,7 +3132,7 @@ impl Parser<'_> {
     fn code_copy(&mut self, i: usize, src: Src, len: usize) {
         if let Some(c) = self.coder.as_deref_mut() {
             let ctx = crate::codec::lit_pair(self.new, i);
-            c.model.encode_copy(&mut c.enc, &mut self.st, (src, len), ctx, self.base);
+            c.model.encode_copy(&mut c.enc, &mut self.st, (src, len), ctx, (self.base, &self.new[..i]));
         } else {
             self.st.apply(src, len);
         }
@@ -4063,6 +4070,7 @@ impl<'a> Shared<'a> {
                 && (textual || crate::tune::get("CMBIN", 1) == 1)
                 && crate::tune::get("CM", 1) == 1,
             words: cfg.words && textual,
+            soft: !cfg.greedy && cfg.soft_sources,
         }
     }
 
@@ -4901,7 +4909,7 @@ impl<'a> Shared<'a> {
     }
 
     /// [`Shared::code_ops`] with the inline models `models`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn code_ops_with(
         &self,
         new: &[u8],
@@ -4918,8 +4926,11 @@ impl<'a> Shared<'a> {
         // was before there was a dictionary, so the parser's coding with one is not it.
         let (word_ops, plain) = (ops, without_words(ops));
         let ops = plain.as_deref().unwrap_or(ops);
+        let soft = models.soft && crate::codec::soft_distances(word_ops, cursor, !models.exact_targets) >= FEW_SOFT;
+        let models = InlineModels { soft, ..models };
         let with_words = InlineModels { words: models.words && word_count(word_ops) >= FEW_WORDS, ..models };
-        let inline = inline.filter(|_| with_words.words || !self.parse_models(cfg, new).words);
+        let coder_models = self.parse_models(cfg, new);
+        let inline = inline.filter(|_| (with_words.words || !coder_models.words) && soft == coder_models.soft);
         let models = InlineModels { words: false, ..models };
         // `best`'s decoding work is that of `ops` in its layout unless given; decode time
         // weighs here only where this coding is the whole delta (a segment's own size and time
@@ -6386,6 +6397,11 @@ fn encode_inline(
 /// first form also without them.
 pub(crate) const FEW_WORDS: usize = 8;
 
+/// Soft source weights ([`crate::soft`]) take a byte of the models' header; they start
+/// from no knowledge and save about that after 48-64 weighed distances (median of 435
+/// tuning text deltas at level 5: 0.2 bits after 8, 6.8 after 48, 12 after 64).
+pub(crate) const FEW_SOFT: usize = 64;
+
 /// `ops` as the layouts without dictionary words take them.
 fn plain_ops(ops: Ops) -> Ops {
     without_words(&ops).unwrap_or(ops)
@@ -6469,7 +6485,7 @@ fn write_inline(
             Some(src) => {
                 let offset = st.base_offset(src);
                 let ctx = crate::codec::lit_pair(new, i);
-                model.encode_copy(&mut enc, &mut st, (src, len), ctx, base);
+                model.encode_copy(&mut enc, &mut st, (src, len), ctx, (base, &new[..i]));
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
@@ -6519,7 +6535,7 @@ fn split_sizes(
                     st.push_literal();
                 }
                 run = 0;
-                ops_model.encode_copy_body(&mut a, &mut st, (src, len), base);
+                ops_model.encode_copy_body(&mut a, &mut st, (src, len), (base, &new[..i]));
             }
         }
         i += len;
@@ -6684,7 +6700,7 @@ fn write_separated(
                 model.encode_literal_run(&mut enc, &mut st, run);
                 run = 0;
                 let offset = st.base_offset(src);
-                model.encode_copy_body(&mut enc, &mut st, (src, len), base);
+                model.encode_copy_body(&mut enc, &mut st, (src, len), (base, &new[..i]));
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }

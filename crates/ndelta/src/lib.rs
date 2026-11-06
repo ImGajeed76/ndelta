@@ -85,6 +85,7 @@ mod raw;
 mod priors;
 mod rans;
 mod rc;
+mod soft;
 mod dict;
 mod fast_words;
 mod sa;

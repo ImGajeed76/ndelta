@@ -10,6 +10,7 @@ use crate::prelude::*;
 use crate::Error;
 use crate::model::{BitTree, LitCoder, NumCoder, NumPrices};
 use crate::rc::{Decoder, Encoder, Prob, price};
+use crate::soft::Soft;
 use core::cell::Cell;
 use crate::sync::Once as OnceLock;
 
@@ -803,6 +804,8 @@ pub(crate) struct Model {
     /// Target copies may be dictionary words ([`InlineModels::words`]).
     pub(crate) words: bool,
     word_p: WordProbs,
+    /// Weights of target and base distances' lowest raw bits ([`InlineModels::soft`]).
+    soft: Option<Box<[Soft; 2]>>,
 }
 
 impl Model {
@@ -824,6 +827,7 @@ impl Model {
             rest_len: 0,
             words: false,
             word_p: WordProbs { is_word: [0; STATES], rank: NumCoder::new(), form: BitTree::new() },
+            soft: None,
         }
     }
 
@@ -862,6 +866,7 @@ impl Model {
         self.p.arm64 = models.binary && crate::approx::is_arm64(base);
         self.p.near = !models.exact_targets;
         self.words = models.words;
+        self.soft = models.soft.then(|| Box::new([Soft::new(), Soft::new()]));
         if models.mixed {
             self.lit.mix_binary(models.order2, models.cm, len);
         }
@@ -982,7 +987,7 @@ impl Model {
         st: &mut State,
         (copy, len): (Src, usize),
         ctx: u16,
-        base: &[u8],
+        (base, out): (&[u8], &[u8]),
     ) {
         if let Some(word) = word_ref(copy) {
             self.encode_word(enc, st, ctx, (word.0, word.1, len));
@@ -990,7 +995,7 @@ impl Model {
         }
         crate::rc::cost_cat(0);
         enc.bit(self.p.copy_flag(st, ctx), true);
-        self.encode_copy_body(enc, st, (copy, len), base);
+        self.encode_copy_body(enc, st, (copy, len), (base, out));
     }
 
     /// The searches that predict the length of a base copy from `offset` with at least `min`
@@ -1108,13 +1113,13 @@ impl Model {
         }
     }
 
-    /// Codes a copy without the decision that it is one.
+    /// Codes a copy without the decision that it is one, after the output `out`.
     pub(crate) fn encode_copy_body(
         &mut self,
         enc: &mut Encoder,
         st: &mut State,
         (copy, len): (Src, usize),
-        base: &[u8],
+        (base, out): (&[u8], &[u8]),
     ) {
         let s = st.ctx();
         let last = st.last();
@@ -1166,7 +1171,13 @@ impl Model {
                     offset - cursor
                 };
                 crate::rc::cost_cat(2);
-                self.p.base_dist.encode(enc, dist as u64 - 1);
+                match self.soft.as_deref_mut() {
+                    Some([_, soft]) => {
+                        let at = Candidates { src: base, from: cursor, back, before: before(out) };
+                        encode_soft(enc, (&mut self.p.base_dist, soft), dist, at);
+                    }
+                    None => self.p.base_dist.encode(enc, dist as u64 - 1),
+                }
                 crate::rc::cost_cat(3);
                 if !self.encode_predicted(enc, (st, base), (offset, len), (2, MIN_BASE_COPY)) {
                     self.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
@@ -1179,7 +1190,7 @@ impl Model {
                 if self.words {
                     enc.bit(&mut self.word_p.is_word[s], false);
                 }
-                self.encode_target_dist(enc, st, s, dist);
+                self.encode_target_dist(enc, st, s, dist, out);
                 if st.repeats_target(dist) {
                     crate::rc::cost_cat(3);
                     self.p.len_target_rep.encode(enc, len as u64 - 1);
@@ -1194,7 +1205,7 @@ impl Model {
     }
 
     /// Codes a target copy's distance in operation context `s` (see [`decode_target_dist`]).
-    fn encode_target_dist(&mut self, enc: &mut Encoder, st: &State, s: usize, dist: usize) {
+    fn encode_target_dist(&mut self, enc: &mut Encoder, st: &State, s: usize, dist: usize, out: &[u8]) {
         let repeat = dist == st.target_dist;
         if TARGET_REP {
             enc.bit(&mut self.p.is_target_rep[s], repeat);
@@ -1222,7 +1233,13 @@ impl Model {
                         enc.bit(&mut self.p.target_near_below, below);
                         self.p.target_near_gap.encode(enc, gap);
                     }
-                    None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                    None => match self.soft.as_deref_mut() {
+                        Some([soft, _]) => {
+                            let at = Candidates { src: out, from: out.len(), back: true, before: before(out) };
+                            encode_soft(enc, (&mut self.p.target_dist, soft), dist, at);
+                        }
+                        None => self.p.target_dist.encode(enc, dist as u64 - 1),
+                    },
                 }
             }
         }
@@ -1796,12 +1813,14 @@ pub(crate) fn copy_from(
 /// Copies up to this long are made as one fixed-size move.
 const SHORT_COPY: usize = 64;
 
-/// Decodes the distance of a target copy in operation context `s`.
+/// Decodes the distance of a target copy in operation context `s`, after the output `out`
+/// (weighing fresh distances' lowest raw bits by `soft` where given).
 fn decode_target_dist(
     dec: &mut Decoder<'_>,
-    p: &mut OpProbs,
+    (p, soft): (&mut OpProbs, Option<&mut Soft>),
     st: &State,
     s: usize,
+    out: &[u8],
 ) -> Result<u64, Error> {
     Ok(if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
         st.target_dist as u64
@@ -1831,9 +1850,95 @@ fn decode_target_dist(
         } else {
             recent + gap
         }
+    } else if let Some(soft) = soft {
+        let at = Candidates { src: out, from: out.len(), back: true, before: before(out) };
+        decode_soft(dec, (&mut p.target_dist, soft), at)? as u64
     } else {
         p.target_dist.decode(dec) + 1
     })
+}
+
+/// How many distances of `ops`, coded from base cursor `cursor` (with near target codes if
+/// `near`), soft source weights would code: the fresh ones with raw bits.
+pub(crate) fn soft_distances(ops: &[(Option<Src>, usize)], cursor: usize, near: bool) -> usize {
+    let raw = |d: usize| d >> (crate::soft::LOW_BITS + 1) != 0;
+    let mut st = State::at(cursor);
+    let mut n = 0;
+    for &(src, len) in ops {
+        match src {
+            None => st.push_literals(len),
+            Some(src) => {
+                n += usize::from(match src {
+                    _ if word_ref(src).is_some() => false,
+                    Src::Base(offset) => Some(offset) != st.repeat_delta() && raw(offset.abs_diff(st.reps[0])),
+                    Src::Target(dist) => {
+                        !(TARGET_REP && dist == st.target_dist)
+                            && st.target_again() != Some(dist)
+                            && st.older_target(dist).is_none()
+                            && !(near && st.target_dist != 0 && st.near_target(dist).is_some())
+                            && raw(dist)
+                    }
+                    Src::Rep(_) => false,
+                });
+                st.apply(src, len);
+            }
+        }
+    }
+    n
+}
+
+/// The byte before a copy at the end of `out` (the data starts after a newline).
+fn before(out: &[u8]) -> u8 {
+    out.last().copied().unwrap_or(b'\n')
+}
+
+/// Where a distance's candidates are: in `src`, before `from` (target copies) or around it.
+#[derive(Clone, Copy)]
+struct Candidates<'a> {
+    src: &'a [u8],
+    from: usize,
+    back: bool,
+    /// The byte before the copy.
+    before: u8,
+}
+
+impl Candidates<'_> {
+    /// The source cells of distances `lo + k` for `k` below `n`.
+    fn cells(self, lo: usize, n: usize) -> [u8; crate::soft::CANDIDATES] {
+        let mut cells = [crate::soft::NONE; crate::soft::CANDIDATES];
+        for (k, c) in cells.iter_mut().enumerate().take(n) {
+            let p = if self.back { self.from.checked_sub(lo + k) } else { self.from.checked_add(lo + k) };
+            if let Some(p) = p.filter(|&p| p < self.src.len()) {
+                *c = Soft::cell(self.src, p, self.before);
+            }
+        }
+        cells
+    }
+}
+
+/// Codes distance `dist` (at least 1) with `coder`, its lowest raw bits by `soft` over the
+/// candidates `at` (see [`crate::soft`]).
+#[inline(never)]
+fn encode_soft(enc: &mut Encoder, (coder, soft): (&mut NumCoder, &mut Soft), dist: usize, at: Candidates<'_>) {
+    let low = coder.encode_above(enc, dist as u64 - 1, crate::soft::LOW_BITS);
+    if low == 0 {
+        return;
+    }
+    let (n, lo) = (1 << low, dist >> low << low);
+    soft.encode(enc, &at.cells(lo, n), n, dist - lo);
+}
+
+/// Decodes a distance coded by [`encode_soft`].
+#[inline(never)]
+fn decode_soft(dec: &mut Decoder<'_>, (coder, soft): (&mut NumCoder, &mut Soft), at: Candidates<'_>) -> Result<usize, Error> {
+    let (lo, low) = coder.decode_above(dec, crate::soft::LOW_BITS);
+    let lo = usize::try_from(lo).map_err(|_| Error::Corrupt)?;
+    if low == 0 {
+        return Ok(lo);
+    }
+    let n = 1 << low;
+    let k = soft.decode(dec, &at.cells(lo, n), n).ok_or(Error::Corrupt)?;
+    Ok(lo + k)
 }
 
 /// Decodes one copy (its `is_copy` decision already made) and appends its bytes.
@@ -1879,8 +1984,8 @@ fn decode_copy(
             model.after_copy();
             return Ok(None);
         }
+        let dist = decode_target_dist(dec, (&mut model.p, model.soft.as_deref_mut().map(|s| &mut s[0])), st, s, out)?;
         let p = &mut model.p;
-        let dist = decode_target_dist(dec, p, st, s)?;
         #[allow(clippy::cast_possible_truncation)]
         let len = if st.repeats_target(dist as usize) {
             p.len_target_rep.decode(dec).saturating_add(1)
@@ -1906,7 +2011,13 @@ fn decode_copy(
         (Src::Base(repeat), len)
     } else {
         let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
-        let dist = p.base_dist.decode(dec).saturating_add(1);
+        let dist = match model.soft.as_deref_mut() {
+            Some([_, soft]) => {
+                let at = Candidates { src: base, from: st.reps[0], back, before: before(out) };
+                decode_soft(dec, (&mut p.base_dist, soft), at)? as u64
+            }
+            None => p.base_dist.decode(dec).saturating_add(1),
+        };
         let cursor = st.reps[0] as u64;
         let offset = if back {
             cursor.checked_sub(dist).ok_or(Error::Corrupt)?
@@ -2083,6 +2194,9 @@ pub(crate) struct InlineModels {
     pub(crate) cm: bool,
     /// Target copies may be words of the static dictionary ([`crate::dict`]).
     pub(crate) words: bool,
+    /// The lowest raw bits of fresh copy distances are coded by the candidates' learned
+    /// weights ([`crate::soft`]).
+    pub(crate) soft: bool,
 }
 
 impl InlineModels {
@@ -2094,6 +2208,7 @@ impl InlineModels {
         predicted: false,
         cm: false,
         words: false,
+        soft: false,
     };
 
     pub(crate) const fn bits(self) -> u64 {
@@ -2103,11 +2218,12 @@ impl InlineModels {
             | (self.exact_targets as u64) << 3
             | (self.cm as u64) << 4
             | (self.words as u64) << 5
+            | (self.soft as u64) << 6
     }
 
     const fn from_bits(bits: usize) -> Option<Self> {
         // The order-2 contexts and context mixing belong to the mixed model.
-        if bits > 63 || bits & 5 == 4 || bits & 0x11 == 0x10 {
+        if bits > 127 || bits & 5 == 4 || bits & 0x11 == 0x10 {
             return None;
         }
         Some(Self {
@@ -2118,12 +2234,13 @@ impl InlineModels {
             predicted: false,
             cm: bits & 16 == 16,
             words: bits & 32 == 32,
+            soft: bits & 64 == 64,
         })
     }
 
     /// Whether these are only the plain models.
     pub(crate) const fn plain(self) -> bool {
-        !self.mixed && !self.binary && !self.exact_targets && !self.words
+        !self.mixed && !self.binary && !self.exact_targets && !self.words && !self.soft
     }
 }
 
