@@ -6043,13 +6043,15 @@ impl Work {
 
     /// Modelled decoding cycles (user space, one thread) of a `bytes`-byte coding with
     /// this work, the start of a decoding and its base included: unit costs fitted to measured
-    /// decodes of tuning pairs (levels 2 and 3, text and executables; LOG 2026-11-04
-    /// "decode-time model"), with level 3 executables' segmented deltas with and without
-    /// approximate copies weighed 5x (LOG 2026-11-05).
+    /// decodes of tuning pairs ([`UNIT_COSTS`]).
     pub(crate) fn cost(&self, bytes: usize) -> u64 {
         let [segment, copy, literal, out, byte, seeded] = UNIT_COSTS[self.layout as usize];
         let a = self.approx;
-        let approx = if self.clusters { CLUSTER_COSTS } else { APPROX_COSTS };
+        let approx = match (self.clusters, self.layout) {
+            (true, _) => CLUSTER_COSTS,
+            (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) => BINARY_APPROX_COSTS,
+            (false, _) => APPROX_COSTS,
+        };
         let units = [a.inexact, a.inexact_bytes, a.changed, a.cluster_bytes, a.linked, a.searched];
         let t = self.tables;
         let tables = [t.indexed, t.built, t.fitted, t.fitted_built, t.slow];
@@ -6068,36 +6070,42 @@ impl Work {
     }
 }
 
-/// Decoding costs in `1/COST_SCALE` cycles: starting (beyond a segment's) and per base byte.
-const START_COST: u64 = 9_591_115;
+/// Decoding costs in `1/COST_SCALE` cycles: starting (beyond a segment's: the process and the
+/// container, measured on deltas of a few bytes) and per base byte.
+const START_COST: u64 = 3_200_000;
 const BASE_COST: u64 = 1;
 /// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
-/// (inline layouts with literals). Approximate copies add theirs to their layout's. The rows
-/// of binary contexts: fitted to the decoding time of every segment and stream (`NDT_SEGTIME`,
-/// at 4.5 cycles a nanosecond) of 204 level 3 deltas of executables, fonts, images and
-/// notebooks, joined and segmented codings of the same pairs among them, the other terms as
-/// they are (LOG 2026-11-05 "binary decode row"); before, binary data's approximate copies
-/// took text's row and its joined streams text's with mixed literals (1.2-1.6x as measured).
+/// (inline layouts with literals). Approximate copies add theirs to their layout's. Text's
+/// rows: fitted to one-thread decoding cycles of 10,686 deltas of tuning pairs (fair12-14,
+/// everyday sets, every layout levels 1 and 3 choose between made for each pair), the start
+/// measured apart (LOG 2026-11-06 "decode-time model on cycles"); before, separated codings
+/// paid nothing per output byte (an 11 MB pair modelled at 0.40x the fast layout's time,
+/// measured 1.02x). The rows of binary contexts: fitted to the decoding time of every segment
+/// and stream (`NDT_SEGTIME`, at 4.5 cycles a nanosecond) of 204 level 3 deltas of
+/// executables, fonts, images and notebooks, joined and segmented codings of the same pairs
+/// among them (LOG 2026-11-05 "binary decode row").
 const UNIT_COSTS: [[u64; 6]; 8] = [
-    [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
-    [1_366_701, 3_763, 3_992, 5, 2_611, 5_364_604],
-    [2_167_000, 6_697, 185, 0, 290, 0],
-    [0, 1_552, 0, 4, 437, 0],
-    [1_366_701, 3_763, 1_577, 5, 2_611, 5_364_604],
-    [2_167_000, 6_697, 185, 0, 290, 0],
+    [1_818_449, 2_614, 2_458, 4, 3_212, 1_855_549],
+    [1_818_449, 2_614, 4_873, 4, 3_212, 1_855_549],
+    [2_228_067, 10_307, 84, 6, 0, 0],
+    [561_578, 2_745, 386, 5, 0, 0],
+    [0, 3_134, 0, 5, 6_439, 8_920_122],
+    [8_497_849, 9_642, 0, 6, 253, 0],
     [0, 6_072, 1_965, 12, 1_191, 0],
     [0, 6_072, 1_965, 12, 1_191, 0],
 ];
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
-/// variants.
-const APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
-const CLUSTER_COSTS: [u64; 6] = [1_172_038, 0, 3_187, 44, 384, 16];
+/// variants, and plain ones in binary contexts (fitted to executables' segments with and
+/// without them, LOG 2026-11-05).
+const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
+const CLUSTER_COSTS: [u64; 6] = [56_185, 3, 5_665, 83, 613, 2];
+const BINARY_APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
 /// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
 /// table.
-const TABLE_COSTS: [u64; 5] = [18_084, 230_516, 201_948, 42_758, 2_055];
+const TABLE_COSTS: [u64; 5] = [26_102, 190_937, 17_370, 250_188, 2_188];
 const COST_SCALE: u64 = 16;
 
 /// `candidate` as a separated layout if it is smaller than `best` (whose decoding does
