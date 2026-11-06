@@ -437,11 +437,66 @@ const LITERALS_GROUP: usize = 3;
 const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_SYMBOLS, COPY_LEN_CODES, 256];
 const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
 
-/// A symbol or raw bits, before tables are chosen.
+/// A symbol or raw bits, before tables are chosen, in 8 bytes ([`Kind`] unpacked): a coding's
+/// items were most of its memory (several per operation, one per literal outside the
+/// approximate layout; 1.8 bytes per byte of heavily changed executables at level 1). Each
+/// field in whole bytes, which read as loads: a symbol's group in the low byte, its context in
+/// bytes 2-3 and the symbol in bytes 4-5; raw bits marked by `BITS` in the low byte, their count
+/// in byte 1 and their value above.
 #[derive(Clone, Copy)]
-pub(crate) enum Item {
+pub(crate) struct Item(u64);
+
+/// An [`Item`] unpacked.
+pub(crate) enum Kind {
     Symbol { group: u8, ctx: u16, symbol: u16 },
     Bits(u64, u32),
+}
+
+impl Item {
+    /// Raw bits' values in one item have at most this many bits.
+    const MAX_BITS: u32 = 48;
+    /// The low byte of raw bits (no group).
+    const BITS: u8 = u8::MAX;
+
+    pub(crate) const fn symbol(group: u8, ctx: u16, symbol: u16) -> Self {
+        Self(((symbol as u64) << 32) | ((ctx as u64) << 16) | group as u64)
+    }
+
+    /// `count` raw bits of `value`, a value of at most [`Item::MAX_BITS`] bits: longer ones go
+    /// through [`push_bits`].
+    pub(crate) const fn bits(value: u64, count: u32) -> Self {
+        debug_assert!(count < 256 && value >> Self::MAX_BITS == 0);
+        Self((value << 16) | ((count as u64) << 8) | Self::BITS as u64)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn get(self) -> Kind {
+        if self.0 as u8 == Self::BITS {
+            Kind::Bits(self.0 >> 16, (self.0 >> 8) as u8 as u32)
+        } else {
+            Kind::Symbol { group: self.0 as u8, ctx: (self.0 >> 16) as u16, symbol: (self.0 >> 32) as u16 }
+        }
+    }
+}
+
+/// Appends `count` raw bits of `value` (as many as it has) to `items`: more than an item holds
+/// as two, high half first, which the coder writes as it writes one (see
+/// [`crate::fse::Encoder::bits`]).
+#[inline]
+pub(crate) fn push_bits(items: &mut Vec<Item>, value: u64, count: u32) {
+    if count > Item::MAX_BITS {
+        push_long(items, value, count);
+    } else {
+        items.push(Item::bits(value, count));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn push_long(items: &mut Vec<Item>, value: u64, count: u32) {
+    items.push(Item::bits(value >> 32, count - 32));
+    items.push(Item::bits(value & 0xffff_ffff, 32));
 }
 
 fn static_table(t: &Tables, group: usize, ctx: usize) -> &Static {
@@ -620,17 +675,13 @@ struct Writer {
 impl Writer {
     fn put_bits(&mut self, value: u64, count: u32) {
         if count > 0 {
-            self.items.push(Item::Bits(value & mask(count), count));
+            push_bits(&mut self.items, value & mask(count), count);
         }
     }
 
     #[allow(clippy::cast_possible_truncation)]
     fn symbol(&mut self, group: usize, ctx: usize, symbol: usize) {
-        self.items.push(Item::Symbol {
-            group: group as u8,
-            ctx: ctx as u16,
-            symbol: symbol as u16,
-        });
+        self.items.push(Item::symbol(group as u8, ctx as u16, symbol as u16));
     }
 
     fn length(&mut self, group: usize, ctx: usize, value: u64) {
@@ -686,7 +737,7 @@ pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
 pub(crate) fn put_number(items: &mut Vec<Item>, mut value: u64) {
     loop {
         let more = value >= 0x80;
-        items.push(Item::Bits((value & 0x7f) | (u64::from(more) << 7), 8));
+        items.push(Item::bits((value & 0x7f) | (u64::from(more) << 7), 8));
         value >>= 7;
         if !more {
             break;
@@ -855,7 +906,7 @@ fn count_symbols(items: &[Item], set: usize, fits: [bool; GROUPS], words: bool, 
     let static_prices = &all_prices()[set];
     let word_prices = (words && fits[LITERALS_GROUP]).then(|| word_prices_of(set));
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item
+        if let Kind::Symbol { group, ctx, symbol } = item.get()
             && usize::from(group) < GROUPS
         {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
@@ -899,7 +950,7 @@ fn set_costs(items: &[Item], words: bool) -> ([u64; SETS.len()], [u64; GROUPS]) 
     let mut cost = [0u64; SETS.len()];
     let mut used = [0u64; GROUPS];
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item
+        if let Kind::Symbol { group, ctx, symbol } = item.get()
             && usize::from(group) < GROUPS
         {
             let (g, c, s) = (usize::from(group), usize::from(ctx), usize::from(symbol));
@@ -1033,7 +1084,7 @@ fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxPart
             fitted.per_context[g] = per
                 .iter()
                 .map(|f| {
-                    descriptions.push(Item::Bits(u64::from(f.is_some()), 1));
+                    descriptions.push(Item::bits(u64::from(f.is_some()), 1));
                     f.as_ref().map(|(freq, _)| {
                         describe(freq, &mut descriptions);
                         table_from(freq, alphabet(g, words))
@@ -1045,9 +1096,9 @@ fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxPart
     let mut header = Vec::with_capacity(2 + GROUPS);
     let approx_layout = approx.is_some();
     if approx_layout {
-        header.push(Item::Bits(APPROX_SET as u64, SET_BITS));
+        header.push(Item::bits(APPROX_SET as u64, SET_BITS));
     }
-    header.push(Item::Bits(set as u64, SET_BITS));
+    header.push(Item::bits(set as u64, SET_BITS));
     put_modes(&mut header, modes, descriptions, words);
     let mut field_tables = Vec::new();
     if let Some(parts) = approx {
@@ -1066,17 +1117,17 @@ fn finish_with(items: &[Vec<Item>], out: &mut Vec<u8>, approx: Option<ApproxPart
 /// if `words`.
 fn put_modes(header: &mut Vec<Item>, modes: [u64; GROUPS], descriptions: Vec<Item>, words: bool) {
     let any = words || modes.iter().any(|&m| m != GROUP_STATIC);
-    header.push(Item::Bits(u64::from(any), 1));
+    header.push(Item::bits(u64::from(any), 1));
     if words && modes.iter().all(|&m| m == GROUP_STATIC) {
         // Dictionary words with every table static: the runs' mode is `GROUP_WORDS`.
-        header.push(Item::Bits(GROUP_WORDS, 2));
+        header.push(Item::bits(GROUP_WORDS, 2));
     } else if any {
         // Dictionary words: the literal group's mode is `GROUP_WORDS`, and its own follows.
         header.extend(modes.iter().enumerate().map(|(g, &m)| {
-            Item::Bits(if words && g == LITERALS_GROUP { GROUP_WORDS } else { m }, 2)
+            Item::bits(if words && g == LITERALS_GROUP { GROUP_WORDS } else { m }, 2)
         }));
         if words {
-            header.push(Item::Bits(modes[LITERALS_GROUP], 2));
+            header.push(Item::bits(modes[LITERALS_GROUP], 2));
         }
         header.extend(descriptions);
     }
@@ -1143,12 +1194,12 @@ fn write(
         let mut bits = [0f64; 6];
         let mut n = [0u64; 6];
         for item in items.iter().flatten() {
-            match *item {
-                Item::Bits(_, count) => {
+            match item.get() {
+                Kind::Bits(_, count) => {
                     bits[5] += f64::from(count);
                     n[5] += 1;
                 }
-                Item::Symbol { group, ctx, symbol } => {
+                Kind::Symbol { group, ctx, symbol } => {
                     let g = usize::from(group);
                     if g >= FIELD_GROUP {
                         continue;
@@ -1160,7 +1211,7 @@ fn write(
                 }
             }
         }
-        let head: u32 = header.iter().map(|i| if let Item::Bits(_, c) = i { *c } else { 0 }).sum();
+        let head: u32 = header.iter().map(|i| if let Kind::Bits(_, c) = i.get() { c } else { 0 }).sum();
         eprintln!(
             "fast: runs {:.1} B/{} sources {:.1}/{} lengths {:.1}/{} literals {:.1}/{} raw {:.1}/{} tables {:.1}",
             bits[0] / 8.0, n[0], bits[1] / 8.0, n[1], bits[2] / 8.0, n[2], bits[3] / 8.0, n[3], bits[5] / 8.0, n[5], f64::from(head) / 8.0
@@ -1174,9 +1225,9 @@ fn write(
     for part in &parts {
         for item in part.iter().rev() {
             let last = core::mem::replace(&mut first, false);
-            match *item {
-                Item::Bits(value, count) => enc.bits(value, count),
-                Item::Symbol { group, ctx, symbol } => {
+            match item.get() {
+                Kind::Bits(value, count) => enc.bits(value, count),
+                Kind::Symbol { group, ctx, symbol } => {
                     let g = usize::from(group);
                     if g == RANKS_GROUP {
                         let table = rank_table().full();
@@ -1331,7 +1382,7 @@ fn dump_words(items: &[Item]) {
     let mut words = std::collections::BTreeMap::<u16, [u64; crate::dict::FORMS]>::new();
     let mut ranks = [0u64; RANK_CODES];
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item {
+        if let Kind::Symbol { group, ctx, symbol } = item.get() {
             match usize::from(group) {
                 LITERALS_GROUP if symbol < 256 => *lits.entry(ctx).or_default() += 1,
                 LITERALS_GROUP => words.entry(ctx).or_default()[usize::from(symbol) - 256] += 1,
@@ -1455,10 +1506,10 @@ fn code_decisions(
         .iter()
         .map(|&[zeros, ones]| {
             let used = zeros + ones > 0;
-            header.push(Item::Bits(u64::from(used), 1));
+            header.push(Item::bits(u64::from(used), 1));
             if used {
                 let code = crate::fast_approx::best_code(zeros, ones);
-                header.push(Item::Bits(u64::from(code), 9));
+                header.push(Item::bits(u64::from(code), 9));
                 crate::fast_approx::code_probability(code)
             } else {
                 1 << 15
@@ -1487,7 +1538,7 @@ fn field_tables(items: &[Item], header: &mut Vec<Item>, gaps: bool) -> Vec<Vec<O
         .map(|g| vec![vec![0; FIELD_ALPHABETS[g]]; FIELD_CONTEXTS[g]])
         .collect();
     for item in items {
-        if let Item::Symbol { group, ctx, symbol } = *item
+        if let Kind::Symbol { group, ctx, symbol } = item.get()
             && usize::from(group) >= FIELD_GROUP
             && let Some(rows) = counts.get_mut(usize::from(group) - FIELD_GROUP)
         {
@@ -1505,7 +1556,7 @@ fn field_tables(items: &[Item], header: &mut Vec<Item>, gaps: bool) -> Vec<Vec<O
                         return None;
                     }
                     let used = row.iter().any(|&c| c > 0);
-                    header.push(Item::Bits(u64::from(used), 1));
+                    header.push(Item::bits(u64::from(used), 1));
                     used.then(|| {
                         let mut freq = normalize(row);
                         describe_compact(&freq, header);
@@ -2768,9 +2819,9 @@ pub(crate) fn decode_output(
 pub(crate) fn put_gamma(items: &mut Vec<Item>, value: u64) {
     let n = value.ilog2();
     if n > 0 {
-        items.push(Item::Bits(0, n));
+        items.push(Item::bits(0, n));
     }
-    items.push(Item::Bits(value, n + 1));
+    push_bits(items, value, n + 1);
 }
 
 /// A value written by [`put_gamma`] (below `2^32`).
@@ -3036,7 +3087,7 @@ mod tests {
             let freq = normalize(row);
             let mut items = Vec::new();
             describe_compact(&freq, &mut items);
-            let bits: u64 = items.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+            let bits: u64 = items.iter().map(|i| if let Kind::Bits(_, n) = i.get() { u64::from(n) } else { 0 }).sum();
             assert_eq!(compact_bits(&freq), bits);
         }
     }

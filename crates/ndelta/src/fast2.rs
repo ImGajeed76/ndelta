@@ -9,7 +9,7 @@ use crate::prelude::*;
 use crate::Error;
 use crate::codec::{DIAGONAL, NEAR_MIN_DIST, REPS, Src, State};
 use crate::fast::{FastState, Ops};
-use crate::fast::{Item, Start, Table};
+use crate::fast::{Item, Kind, Start, Table};
 
 /// Lengths below `EXACT` have codes of their own; each power of two above is split into
 /// `1 << SUB_BITS` codes.
@@ -205,17 +205,13 @@ fn literal_context(k: usize, before: u8, matched: Option<u8>) -> usize {
 
 #[allow(clippy::cast_possible_truncation)]
 fn symbol(items: &mut Vec<Item>, group: usize, ctx: usize, symbol: usize) {
-    items.push(Item::Symbol {
-        group: group as u8,
-        ctx: ctx as u16,
-        symbol: symbol as u16,
-    });
+    items.push(Item::symbol(group as u8, ctx as u16, symbol as u16));
 }
 
 fn bits(items: &mut Vec<Item>, value: u64, count: u32) {
     if count > 0 {
         let mask = if count >= 64 { u64::MAX } else { (1 << count) - 1 };
-        items.push(Item::Bits(value & mask, count));
+        crate::fast::push_bits(items, value & mask, count);
     }
 }
 
@@ -340,7 +336,7 @@ struct Fit {
 impl Fit {
     /// Header and coded bits (in 1/65536 bits).
     fn bits(&self, rows: &[Vec<u32>]) -> u64 {
-        let head: u64 = self.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+        let head: u64 = self.header.iter().map(|i| if let Kind::Bits(_, n) = i.get() { u64::from(n) } else { 0 }).sum();
         (head << 16) + self.coded(rows)
     }
 
@@ -399,7 +395,7 @@ fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, boo
     for ((g, rows), sums) in counts.iter().enumerate().zip(&sums) {
         let mut best = fit_plain(rows, sums, alphabets[g]);
         if g == LITERALS && words {
-            header.push(Item::Bits(1, 1));
+            header.push(Item::bits(1, 1));
             crate::fast::put_gamma(header, WORDS_MARK as u64);
         }
         if g == LITERALS && cluster && crate::tune::get("CLUSTER", 1) == 1
@@ -408,7 +404,7 @@ fn fit(items: &[Vec<Item>], header: &mut Vec<Item>, (cluster, words): (bool, boo
             #[cfg(feature = "research")]
             #[allow(clippy::cast_precision_loss)]
             if crate::tune::get("CLUSTERSTATS", 0) == 1 {
-                let head = |f: &Fit| f.header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum::<u64>();
+                let head = |f: &Fit| f.header.iter().map(|i| if let Kind::Bits(_, n) = i.get() { u64::from(n) } else { 0 }).sum::<u64>();
                 eprintln!(
                     "literals: plain tables {} header {:.0} B coded {:.0} B; clustered tables {} header {:.0} B coded {:.0} B",
                     best.freqs.len(), head(&best) as f64 / 8.0, ((best.bits(rows) >> 16) - head(&best)) as f64 / 8.0,
@@ -438,8 +434,8 @@ fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
     let mut sums: Vec<Vec<u32>> = (0..groups(words)).map(|g| vec![0; CONTEXTS[g]]).collect();
     let mut raw = 0u64;
     for item in items {
-        match *item {
-            Item::Symbol { group, ctx, symbol } => {
+        match item.get() {
+            Kind::Symbol { group, ctx, symbol } => {
                 let (g, c) = (usize::from(group), usize::from(ctx));
                 let row = &mut counts[g][c];
                 if row.is_empty() {
@@ -448,7 +444,7 @@ fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
                 row[usize::from(symbol)] += 1;
                 sums[g][c] += 1;
             }
-            Item::Bits(_, n) => raw += u64::from(n),
+            Kind::Bits(_, n) => raw += u64::from(n),
         }
     }
     (counts, sums, raw)
@@ -485,13 +481,13 @@ fn fit_plain(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Fit {
     let rest = merged(&own);
     let shared = rest.iter().any(|&c| c > 0).then(|| crate::fast::normalize(&rest));
     let mut fit = Fit { header: Vec::new(), freqs: Vec::new(), of: Vec::with_capacity(rows.len()) };
-    fit.header.push(Item::Bits(u64::from(shared.is_some()), 1));
+    fit.header.push(Item::bits(u64::from(shared.is_some()), 1));
     if let Some(freq) = shared {
         crate::fast::describe_compact(&freq, &mut fit.header);
         fit.freqs.push(freq);
     }
     for (o, &n) in own.iter_mut().zip(sums) {
-        fit.header.push(Item::Bits(u64::from(o.is_some()), 1));
+        fit.header.push(Item::bits(u64::from(o.is_some()), 1));
         if let Some(freq) = o.take() {
             crate::fast::describe_compact(&freq, &mut fit.header);
             fit.of.push(Some(fit.freqs.len() as u16));
@@ -555,7 +551,7 @@ fn fit_clustered(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Option<Fit
         members = moved;
     }
     let mut fit = Fit { header: Vec::new(), freqs: Vec::new(), of: vec![None; rows.len()] };
-    fit.header.push(Item::Bits(1, 1));
+    fit.header.push(Item::bits(1, 1));
     crate::fast::put_gamma(&mut fit.header, alphabet as u64 + 1);
     crate::fast::put_gamma(&mut fit.header, members.len() as u64);
     for m in &members {
@@ -754,12 +750,12 @@ fn encode_in(
     let words = written.iter().any(|w| w.1);
     let items: Vec<Vec<Item>> = written.into_iter().map(|w| w.0).collect();
     let mut header = vec![
-        Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
-        Item::Bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
+        Item::bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
+        Item::bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS),
     ];
     let (fits, size) = fit(&items, &mut header, (cluster, words), threads);
     // In bytes, with the header and the streams flag.
-    let head: u64 = header.iter().map(|i| if let Item::Bits(_, n) = *i { u64::from(n) } else { 0 }).sum();
+    let head: u64 = header.iter().map(|i| if let Kind::Bits(_, n) = i.get() { u64::from(n) } else { 0 }).sum();
     #[allow(clippy::cast_possible_truncation)]
     let estimate = (((size >> 16) + head + 1) / 8) as usize;
     // Research: `NDT_F2SKIP=0` codes it anyway.
@@ -779,7 +775,7 @@ fn encode_in(
     let streams = streams.unwrap_or(
         crate::tune::get("STREAMS", usize::from(len >= STREAMS_MIN_ITEMS)) == 1,
     );
-    header.push(Item::Bits(u64::from(streams), 1));
+    header.push(Item::bits(u64::from(streams), 1));
     let mut out = Vec::with_capacity(16 + len);
     if streams {
         code_streams(&items, &tables, header, &mut out, threads);
@@ -801,7 +797,7 @@ fn encode_in(
 fn table_work(items: &[Vec<Item>], tables: &Tables, len: usize) -> crate::fast::TableWork {
     let mut counts: Vec<Vec<u64>> = tables.iter().map(|g| vec![0; g.of.len()]).collect();
     for item in items.iter().flat_map(|c| c.iter()) {
-        if let Item::Symbol { group, ctx, .. } = *item
+        if let Kind::Symbol { group, ctx, .. } = item.get()
             && let Some(n) = counts.get_mut(usize::from(group)).and_then(|row| row.get_mut(usize::from(ctx)))
         {
             *n += 1;
@@ -836,7 +832,7 @@ fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out
         let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
         let mut last = RUNS;
         for &item in &items[k] {
-            if let Item::Symbol { group, .. } = item {
+            if let Kind::Symbol { group, .. } = item.get() {
                 // Ranks go with the words' literal symbols.
                 last = usize::from(group).min(LITERALS);
             }
@@ -886,9 +882,9 @@ fn code_into<'i>(
     tables: &Tables,
 ) {
     for item in items.rev() {
-        match *item {
-            Item::Bits(value, count) => enc.bits(value, count),
-            Item::Symbol { group, ctx, symbol } => {
+        match item.get() {
+            Kind::Bits(value, count) => enc.bits(value, count),
+            Kind::Symbol { group, ctx, symbol } => {
                 let table = tables[usize::from(group)]
                     .table(usize::from(ctx))
                     .expect("every context in use has a table");
@@ -903,9 +899,9 @@ fn stats(items: &[Vec<Item>], tables: &Tables, header: &[Item]) {
     let log2 = crate::fast::log2_of();
     let (mut bits, mut n, mut raw) = ([0f64; GROUPS], [0u64; GROUPS], 0f64);
     for item in items.iter().flatten() {
-        match *item {
-            Item::Bits(_, c) => raw += f64::from(c),
-            Item::Symbol { group, ctx, symbol } => {
+        match item.get() {
+            Kind::Bits(_, c) => raw += f64::from(c),
+            Kind::Symbol { group, ctx, symbol } => {
                 let t = tables[usize::from(group)].table(usize::from(ctx)).expect("table");
                 let f = t.fse.freq(usize::from(symbol)).max(1);
                 bits[usize::from(group)] += f64::from(crate::fast::SCALE_BITS) - log2[usize::from(f)];
@@ -913,7 +909,7 @@ fn stats(items: &[Vec<Item>], tables: &Tables, header: &[Item]) {
             }
         }
     }
-    let head: u32 = header.iter().map(|i| if let Item::Bits(_, c) = i { *c } else { 0 }).sum();
+    let head: u32 = header.iter().map(|i| if let Kind::Bits(_, c) = i.get() { c } else { 0 }).sum();
     eprintln!(
         "fast2: runs {:.1} B/{} sources {:.1}/{} lengths {:.1}/{} literals {:.1}/{} raw {:.1} tables {:.1}",
         bits[0] / 8.0, n[0], bits[1] / 8.0, n[1], bits[2] / 8.0, n[2], bits[3] / 8.0, n[3], raw / 8.0, f64::from(head) / 8.0
@@ -1379,7 +1375,7 @@ mod tests {
             for symbol in 0..256usize {
                 let weight = (symbol * (family + 3)) % 17 + usize::from(symbol % (family + 2) == 0) * 20;
                 for _ in 0..weight * (1 + ctx % 3) {
-                    items.push(Item::Symbol { group: LITERALS as u8, ctx: ctx as u16, symbol: symbol as u16 });
+                    items.push(Item::symbol(LITERALS as u8, ctx as u16, symbol as u16));
                 }
             }
         }
@@ -1387,7 +1383,7 @@ mod tests {
             .map(|ctx| {
                 let mut row = vec![0u32; 256];
                 for item in &items {
-                    if let Item::Symbol { ctx: c, symbol, .. } = *item
+                    if let Kind::Symbol { ctx: c, symbol, .. } = item.get()
                         && usize::from(c) == ctx
                     {
                         row[usize::from(symbol)] += 1;
