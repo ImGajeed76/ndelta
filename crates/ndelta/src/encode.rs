@@ -171,7 +171,11 @@ const MAX_SLOTS_LOG2: u32 = 26;
 const PARALLEL_INDEX_MIN: usize = 1 << 25;
 
 /// Positions an index takes in one round of [`Index::fill`] (8 bytes each while buffered).
-const FILL_ROUND: usize = 1 << 26;
+const FILL_ROUND: usize = 1 << 24;
+
+/// The positions one thread of [`Index::fill`] hashed in a round, by the range of buckets they
+/// go to: (bucket within the range, value).
+type Sorted = Vec<Vec<Vec<(u32, u32)>>>;
 
 /// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
 const HUGE_SHIFT: u32 = 27;
@@ -774,8 +778,12 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
 
     /// Inserts every position of `runs` in order, as repeated `insert` calls would, at most
     /// `FILL_ROUND` positions at a time: the positions handed between threads are buffered,
-    /// and over a 20 GB base the long index's took 20 GB.
+    /// and over a 20 GB base the long index's took 20 GB. The buffers are kept from one round
+    /// to the next.
     fn fill(&mut self, data: &[u8], runs: &[Run], threads: usize) {
+        let total: usize = runs.iter().map(|r| r.2).sum();
+        let threads = if total >= PARALLEL_INDEX_MIN { threads } else { 1 };
+        let mut buffers = Vec::new();
         let mut round: Vec<Run> = Vec::new();
         let mut room = FILL_ROUND;
         for &(mut start, step, mut count) in runs {
@@ -786,36 +794,31 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
                 count -= take;
                 room -= take;
                 if room == 0 {
-                    self.fill_round(data, &round, threads);
+                    self.fill_round(data, &round, threads, &mut buffers);
                     round.clear();
                     room = FILL_ROUND;
                 }
             }
         }
         if !round.is_empty() {
-            self.fill_round(data, &round, threads);
+            self.fill_round(data, &round, threads, &mut buffers);
         }
     }
 
     /// [`Index::fill`] in one go. With several threads, each hashes a share of the
-    /// positions, sorted out by the range of buckets they fall in, and each range is then
-    /// filled by one thread.
-    fn fill_round(&mut self, data: &[u8], runs: &[Run], threads: usize) {
+    /// positions, sorted out by the range of buckets they fall in (into `buffers`, one set a
+    /// thread), and each range is then filled by one thread.
+    fn fill_round(&mut self, data: &[u8], runs: &[Run], threads: usize, buffers: &mut Sorted) {
         if self.tagged() {
-            self.fill_round_with::<true>(data, runs, threads);
+            self.fill_round_with::<true>(data, runs, threads, buffers);
         } else {
-            self.fill_round_with::<false>(data, runs, threads);
+            self.fill_round_with::<false>(data, runs, threads, buffers);
         }
     }
 
     /// [`Index::fill_round`], with tags or without.
-    fn fill_round_with<const TAGGED: bool>(&mut self, data: &[u8], runs: &[Run], threads: usize) {
+    fn fill_round_with<const TAGGED: bool>(&mut self, data: &[u8], runs: &[Run], threads: usize, buffers: &mut Sorted) {
         let total: usize = runs.iter().map(|r| r.2).sum();
-        let threads = if total >= PARALLEL_INDEX_MIN {
-            threads
-        } else {
-            1
-        };
         let parts = threads.next_power_of_two().min(1 << self.bits);
         let (ways, bits, floor, shift) = (self.ways, self.bits, self.floor, self.shift);
         let tag_mask = self.tag_mask;
@@ -844,9 +847,15 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
         }
         let shift = bits - parts.ilog2();
         let share = total.div_ceil(threads);
+        let held: Vec<_> = core::mem::take(buffers).into_iter().map(crate::sync::Lock::new).collect();
         #[allow(clippy::cast_possible_truncation)]
-        let sorted: Vec<Vec<Vec<(u32, u32)>>> = crate::parallel(threads, threads, |t| {
-            let mut out = vec![Vec::with_capacity(share / parts + 64); parts];
+        let sorted: Sorted = crate::parallel(threads, threads, |t| {
+            let mut out = held.get(t).map(|h| core::mem::take(&mut *h.lock())).unwrap_or_default();
+            out.resize_with(parts, Vec::new);
+            for part in &mut out {
+                part.clear();
+                part.reserve(share / parts + 64);
+            }
             let (mut skip, mut left) = (t * share, share);
             for &(start, step, count) in runs {
                 let from = skip.min(count);
@@ -859,13 +868,13 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             }
             out
         });
-        let sorted = &sorted;
+        let by_thread = &sorted;
         let jobs: Vec<_> = self
             .slots
             .chunks_mut(ways << shift)
             .enumerate()
             .map(|(part, slots)| {
-                let mine = sorted
+                let mine = by_thread
                     .iter()
                     .flat_map(move |by_part| by_part[part].iter())
                     .map(|&(h, value)| (h as usize, value));
@@ -873,6 +882,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             })
             .collect();
         crate::sync::run_all(jobs);
+        *buffers = sorted;
     }
 
     /// How many of the first positions of `run` have all their hashed bytes inside `data`
