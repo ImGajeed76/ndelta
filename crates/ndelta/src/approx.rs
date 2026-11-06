@@ -1230,23 +1230,38 @@ impl Approx {
                 let contexts = &*contexts;
                 if !self.predicting {
                     enc.fine_zeros(&mut self.changed, (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j)));
-                } else if let (Some(window), Some(absolute), false) = (
+                } else if let (Some(window), Some(absolute)) = (
                     base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>),
                     <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok(),
-                    maps.2,
                 ) {
-                    // x86-64 code and data: the words from the block's bytes, the table's size
-                    // fixed ([`Approx::run_predicted`]).
-                    enc.fine_zeros(
-                        &mut self.changed,
-                        (lo..hi).map(|j| {
-                            let v = window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
-                            let page = (v >> PAGE_BITS) + 1;
-                            let (tag, diff) = absolute[absolute_slot(page)];
-                            let predicted = relative_predicts(maps.0, from + j, v, shift) | ((tag == page) & (diff != 0));
-                            usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
-                        }),
-                    );
+                    // The words from the block's bytes, the table's size fixed
+                    // ([`Approx::run_predicted`]).
+                    let word = |j: usize| window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
+                    let absolute = |v: u32| {
+                        let page = (v >> PAGE_BITS) + 1;
+                        let (tag, diff) = absolute[absolute_slot(page)];
+                        (tag == page) & (diff != 0)
+                    };
+                    if maps.2 {
+                        // ARM64: only whole instructions are references.
+                        enc.fine_zeros(
+                            &mut self.changed,
+                            (lo..hi).map(|j| {
+                                let v = word(j);
+                                let predicted = absolute(v) || arm_predicts(maps.0, base, from + j, v, shift);
+                                usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
+                            }),
+                        );
+                    } else {
+                        enc.fine_zeros(
+                            &mut self.changed,
+                            (lo..hi).map(|j| {
+                                let v = word(j);
+                                let predicted = relative_predicts(maps.0, from + j, v, shift) | absolute(v);
+                                usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
+                            }),
+                        );
+                    }
                 } else {
                     enc.fine_zeros(
                         &mut self.changed,
@@ -1659,9 +1674,15 @@ fn predicts(
     let absolute = (tag == page) & (diff != 0);
     if arm {
         // Only whole instructions are references.
-        return absolute || (q.is_multiple_of(WORD) && arm_predict(relative, base, q, v, shift).is_some());
+        return absolute || arm_predicts(relative, base, q, v, shift);
     }
     relative_predicts(relative, q, v, shift) | absolute
+}
+
+/// The relative part of [`predicts`] for ARM64 code: only whole instructions are references.
+#[inline(always)]
+fn arm_predicts(relative: &[u64], base: &[u8], q: usize, v: u32, shift: u32) -> bool {
+    q.is_multiple_of(WORD) && arm_reads(v) && arm_predict(relative, base, q, v, shift).is_some()
 }
 
 /// The relative part of [`predicts`] for x86-64 code, for the word `v` at `q`.
@@ -2185,6 +2206,18 @@ fn arm_slot(map_len: usize, q: usize, v: u32) -> Option<(ArmRef, usize)> {
     Some((kind, if kind == ArmRef::Adrp { pages + page } else { page }))
 }
 
+/// Whether the instruction word `v` is one [`arm_predict`] can predict a change of: a
+/// reference ([`arm_ref`]) or a page offset ([`arm_lo12`]).
+#[allow(clippy::needless_bitwise_bool)]
+fn arm_reads(v: u32) -> bool {
+    (v & 0x7c00_0000 == 0x1400_0000)
+        | (v & 0xff00_0010 == 0x5400_0000)
+        | (v & 0x7c00_0000 == 0x3400_0000)
+        | (v & 0x9f00_0000 == 0x9000_0000)
+        | (v & 0xffc0_0000 == 0x9100_0000)
+        | (v & 0x3f00_0000 == 0x3900_0000)
+}
+
 /// Words an ADRP's page offset may follow it by.
 const ADRP_REACH: usize = 4;
 
@@ -2531,7 +2564,10 @@ fn decode_tree<const N: usize>(dec: &mut Decoder<'_>, tree: &mut [FineProb; N], 
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
     use crate::prelude::*;
-    use super::{Approx, BLOCK, Classes, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, can_lead, field_class, lead_mask, lead_mask_swar};
+    use super::{
+        Approx, BLOCK, Classes, FLAG_CONTEXTS, KEY_SIDE, PERIODS, RECORD_SCAN, RECORD_SEARCH, arm_lo12, arm_reads, arm_ref, can_lead,
+        field_class, lead_mask, lead_mask_swar,
+    };
     use crate::rc::{Decoder, Encoder};
 
     /// Bytes rich in x86-64 reference leads (E8, E9, 0F 8x, RIP-relative `ModRM` bytes after
@@ -2567,6 +2603,19 @@ mod tests {
                 (u32::from(top) << 24 | low).to_le_bytes()
             })
             .collect()
+    }
+
+    #[test]
+    fn arm_reads_what_arm_predict_reads() {
+        let mut v = 0x9e37_79b9u32;
+        for _ in 0..1 << 20 {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+            for w in [v, v & 0xff00_001f | 0x5400_0000, v & 0x9fff_ffff | 0x9000_0000, v & 0x3fff_ffff | 0x3900_0000] {
+                assert_eq!(arm_reads(w), arm_ref(0, w).is_some() || arm_lo12(0, w).is_some(), "{w:#x}");
+            }
+        }
     }
 
     #[test]
