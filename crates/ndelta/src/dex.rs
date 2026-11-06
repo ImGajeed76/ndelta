@@ -248,6 +248,30 @@ impl Offsets {
             out[at..at + 4].copy_from_slice(&self.get(off).to_le_bytes());
         }
     }
+
+    /// Moves the offsets of the base's ID and class definition tables, of the code items at
+    /// `codes` (debug info) and the class data's code offsets at `ulebs` into `out`.
+    fn move_tables(&self, base: &[u8], out: &mut [u8], t: &Tables, codes: &[usize], ulebs: &[(usize, usize)]) {
+        for i in 0..t.counts[STRING] {
+            self.put(base, out, t.entry(STRING, i));
+        }
+        for i in 0..t.counts[PROTO] {
+            self.put(base, out, t.entry(PROTO, i) + 8);
+        }
+        for f in [12, 20, 24, 28] {
+            for i in 0..t.classes {
+                self.put(base, out, t.classes_off + 32 * i + f);
+            }
+        }
+        for &code in codes {
+            self.put(base, out, code + 8);
+        }
+        for &(pos, end) in ulebs {
+            if let Some((code, _)) = uleb(base, pos) {
+                uleb_into(&mut out[pos..end], self.get(code));
+            }
+        }
+    }
 }
 
 /// Offsets of matched items in a base and a new file, as [`maps`] finds them.
@@ -461,16 +485,20 @@ pub(crate) fn write_maps(maps: &Maps, out: &mut Vec<u8>) {
     }
 }
 
+/// The varint at `pos` in `data`, moving `pos` past it.
+#[inline(never)]
+fn next_varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    let (v, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
+    *pos += used;
+    Ok(v)
+}
+
 /// Reads maps for `base`'s tables from `data`, with an offset map after them if `offsets`; their
 /// lengths must match the base's tables.
 pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps, Error> {
     let t = Tables::read(base).ok_or(Error::Corrupt)?;
     let mut pos = 0;
-    let next = |pos: &mut usize| -> Result<u64, Error> {
-        let (v, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
-        *pos += used;
-        Ok(v)
-    };
+    let next = |pos: &mut usize| next_varint(data, pos);
     let mut maps: [Vec<Option<u32>>; SPACES] = Default::default();
     for (space, map) in maps.iter_mut().enumerate() {
         let runs = next(&mut pos)?;
@@ -625,7 +653,9 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
         put(STRING, e + 4, true);
     }
     let mut codes = Vec::new();
-    let mut datas = Vec::new();
+    // The class data's code offsets for the offset map: where each ULEB128 starts and ends.
+    let mut ulebs = Vec::new();
+    let offsets = &maps.1;
     for i in 0..t.classes {
         let e = t.classes_off + 32 * i;
         put(TYPE, e, true);
@@ -637,12 +667,14 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
             put(STRING, e + 16, true);
         }
         if let Some(data) = at(base, e + 24).filter(|&d| d != 0) {
-            class_methods(base, data, |_, code, _, _| {
+            class_methods(base, data, |_, code, pos, end| {
                 if let Ok(code) = usize::try_from(code) && code != 0 {
                     codes.push(code);
+                    if !offsets.0.is_empty() {
+                        ulebs.push((pos, end));
+                    }
                 }
             });
-            datas.push(data);
         }
     }
     lists.sort_unstable();
@@ -664,23 +696,8 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
             }
         });
     }
-    let offsets = &maps.1;
     if !offsets.0.is_empty() {
-        let fields = (0..t.counts[STRING])
-            .map(|i| t.entry(STRING, i))
-            .chain((0..t.counts[PROTO]).map(|i| t.entry(PROTO, i) + 8))
-            .chain((0..4 * t.classes).map(|k| t.classes_off + 32 * (k % t.classes) + [12, 20, 24, 28][k / t.classes]))
-            .chain(codes.iter().map(|&code| code + 8));
-        for at in fields {
-            offsets.put(base, &mut out, at);
-        }
-        for data in datas {
-            class_methods(base, data, |_, code, pos, end| {
-                if code != 0 {
-                    uleb_into(&mut out[pos..end], offsets.get(code));
-                }
-            });
-        }
+        offsets.move_tables(base, &mut out, &t, &codes, &ulebs);
     }
     if values {
         Values { base, maps, out: &mut out }.walk();
@@ -836,20 +853,20 @@ fn class_methods(data: &[u8], off: usize, mut f: impl FnMut(u32, u32, usize, usi
     for c in &mut counts {
         (*c, i) = uleb(data, i)?;
     }
-    for _ in 0..u64::from(counts[0]) + u64::from(counts[1]) {
-        (_, i) = uleb(data, i)?;
-        (_, i) = uleb(data, i)?;
-    }
-    for list in [counts[2], counts[3]] {
-        let mut method = 0u32;
-        for _ in 0..list {
+    // Static and instance fields (index step, flags), then direct and virtual methods (index
+    // step, flags, code offset).
+    for (list, n) in counts.into_iter().enumerate() {
+        let mut index = 0u32;
+        for _ in 0..n {
             let step;
             (step, i) = uleb(data, i)?;
-            method = method.wrapping_add(step);
+            index = index.wrapping_add(step);
             (_, i) = uleb(data, i)?;
-            let (code, end) = uleb(data, i)?;
-            f(method, code, i, end);
-            i = end;
+            if list >= 2 {
+                let (code, end) = uleb(data, i)?;
+                f(index, code, i, end);
+                i = end;
+            }
         }
     }
     Some(())
