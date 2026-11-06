@@ -1849,8 +1849,8 @@ impl Config {
                 // decoded that much slower for -0.02..-0.07% in total; at the default level the
                 // decode time counts more (user, 2026-11-02).
                 fast_slack: 3,
-                // Only on adaptive codings chosen without them (see `Shared::code_ops_with`).
-                soft_sources: crate::tune::get("SOFT3", 1) == 1,
+                // Its decoding is slower (the adaptive layout at the fast levels decodes for speed).
+                soft_sources: false,
                 slowdown_price: SLOWDOWN_PRICE,
                 price_joins: crate::tune::get("PRICEJOIN", 1) == 1,
                 older_targets: false,
@@ -4261,8 +4261,6 @@ impl<'a> Shared<'a> {
             mixed: self.parses_mixed(cfg, new),
             order2: self.parses_mixed(cfg, new) && self.inline_models(cfg, new).order2,
             cm: self.parses_mixed(cfg, new) && self.inline_models(cfg, new).cm,
-            // The fast levels' adaptive codings take soft sources only once chosen.
-            soft: self.inline_models(cfg, new).soft && !cfg.fast,
             ..self.inline_models(cfg, new)
         }
     }
@@ -5156,12 +5154,7 @@ impl<'a> Shared<'a> {
         // was before there was a dictionary, so the parser's coding with one is not it.
         let (word_ops, plain) = (ops, without_words(ops));
         let ops = plain.as_deref().unwrap_or(ops);
-        let weighed = if models.soft { crate::codec::soft_distances(word_ops, cursor, !models.exact_targets) } else { 0 };
-        let soft = weighed >= FEW_SOFT;
-        // The fast levels choose between the layouts without soft sources (they make the adaptive
-        // codings slower to decode, see below).
-        let late = soft && cfg.fast;
-        let soft = soft && !late;
+        let soft = models.soft && crate::codec::soft_distances(word_ops, cursor, !models.exact_targets) >= FEW_SOFT;
         let models = InlineModels { soft, ..models };
         let with_words = InlineModels { words: models.words && word_count(word_ops) >= FEW_WORDS, ..models };
         let coder_models = self.parse_models(cfg, new);
@@ -5287,23 +5280,6 @@ impl<'a> Shared<'a> {
             }
             // Without approximate copies, the fast layout may have won.
             let passed = passed.map(|(other, work)| if wins(other.0.len()) { ((fast, Layout::Fast), fast_work) } else { (other, work) });
-            // An inline coding chosen so takes soft sources where they pay for their decoding
-            // time at the level's price.
-            let adaptive = if late && is_inline_coding(&adaptive) {
-                let (o, m) = if with_words.words { (word_ops, with_words) } else { (ops, models) };
-                let soft = encode_inline(base, new, o, cursor, InlineModels { soft: true, ..m });
-                let time = adaptive_work.cost(adaptive.0.len());
-                let slower = time + weighed as u64 * SOFT_CYCLES;
-                let pays = pays_for_time(cfg.slowdown_price, (soft.len(), slower), (adaptive.0.len(), time));
-                let fastest = if crate::tune::get("CAPREF", 0) == 1 { fast_work.cost(fast_len).min(time) } else { time };
-                if capped_from(cfg, start).is_none_or(|start| capped(4, pays, slower - start, fastest - start)) && pays {
-                    (soft, Layout::Separated)
-                } else {
-                    adaptive
-                }
-            } else {
-                adaptive
-            };
             return timed((adaptive, adaptive_work, passed));
         }
         if cfg.greedy && literals >= SEPARATE_ONLY_LITERALS {
@@ -6328,11 +6304,10 @@ fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): 
 /// and time as before. The price alone is linear in the slowdown: level 3's `1 + (s - 1) / 20`
 /// took a 3.5 MB script 15% smaller at 4-4.85x the decode cycles. At levels 0-3 decoding speed
 /// comes first (user, 2026-11-06). Encoder only. The other is the coding the choice replaces
-/// (approximate copies, difference literals, soft sources: the adaptive coding; a joined stream:
-/// the segments, and the other way round; a layer or filter: the delta without it), not the
-/// fast layout where the level took the adaptive one by its slack: capped against that
-/// (research `NDT_CAPREF=1`), level 3 refused soft sources in a third of the text tuning pairs
-/// (+1.9% in total) for decodes 0.83x as long, still slower than the fast layout.
+/// (approximate copies, difference literals: the adaptive coding; a joined stream: the
+/// segments, and the other way round; a layer or filter: the delta without it), not the fast
+/// layout where the level took the adaptive one by its slack (research `NDT_CAPREF=1`: that
+/// refused what the price took and left the adaptive coding, still slower than the fast one).
 const SLOWDOWN_CAP: (u64, u64) = (5, 4);
 
 /// Whether `time` is within [`SLOWDOWN_CAP`] of `fastest` (modelled cycles).
@@ -6343,7 +6318,7 @@ pub(crate) fn within_cap(time: u64, fastest: u64) -> bool {
 /// `pays` (a choice of a coding decoding in `time` the level would make) where `time` is
 /// within [`SLOWDOWN_CAP`] of `fastest`. Research: `NDT_CAP=0` turns the cap off;
 /// `NDT_CAPPRINT=1` prints every choice it refuses with its `site` (1 approximate copies, 2
-/// difference literals, 3 the adaptive layout, 4 soft sources, 5 a joined stream, 6 segments
+/// difference literals, 3 the adaptive layout, 5 a joined stream, 6 segments
 /// for a joined stream, 7 signature hashing, 8 the font layer).
 pub(crate) fn capped(site: u8, pays: bool, time: u64, fastest: u64) -> bool {
     let within = within_cap(time, fastest) || crate::tune::get("CAP", 1) == 0;
@@ -6355,10 +6330,6 @@ pub(crate) fn capped(site: u8, pays: bool, time: u64, fastest: u64) -> bool {
     let _ = site;
     pays && within
 }
-
-/// Decoding cycles a distance weighed by soft sources ([`crate::soft`]) adds: 9.46M more for
-/// 25,719 in a level 5 decode of a 0->4 tuning source pair (106 KB delta; perf stat, min of 5).
-const SOFT_CYCLES: u64 = 368;
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
@@ -6785,17 +6756,6 @@ pub(crate) const FEW_WORDS: usize = 8;
 /// from no knowledge and save about that after 48-64 weighed distances (median of 435
 /// tuning text deltas at level 5: 0.2 bits after 8, 6.8 after 48, 12 after 64).
 pub(crate) const FEW_SOFT: usize = 64;
-
-/// Whether `coded` is an inline coding (the inline layout, or the separated layout's inline
-/// mode without approximate copies).
-fn is_inline_coding(coded: &(Vec<u8>, Layout)) -> bool {
-    match coded.1 {
-        Layout::Inline => true,
-        Layout::Separated => crate::read_varint(&coded.0)
-            .is_ok_and(|(h, _)| LiteralMode::from_bits(h & ((1 << crate::codec::MODE_BITS) - 1)) == Ok(LiteralMode::Inline)),
-        Layout::Fast => false,
-    }
-}
 
 /// `ops` as the layouts without dictionary words take them.
 fn plain_ops(ops: Ops) -> Ops {
