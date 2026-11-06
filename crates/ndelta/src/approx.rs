@@ -1376,7 +1376,12 @@ impl Approx {
         classes: &mut Classes<'_>,
     ) -> Option<usize> {
         if self.predicting {
-            return self.run_predicted(dec, base, (src, at), k, len, classes);
+            // Two instances: the ARM64 code in the other one's loop slows it down.
+            return if self.arm {
+                self.run_predicted::<true>(dec, base, (src, at), k, len, classes)
+            } else {
+                self.run_predicted::<false>(dec, base, (src, at), k, len, classes)
+            };
         }
         let [c0, c1, c2] = self.changes;
         // The base positions where the gap since the last change repeats one of the last two.
@@ -1443,7 +1448,7 @@ impl Approx {
     /// prediction at each position.
     #[inline(never)]
     #[allow(clippy::needless_bitwise_bool)]
-    fn run_predicted(
+    fn run_predicted<const ARM: bool>(
         &mut self,
         dec: &mut Decoder<'_>,
         base: &[u8],
@@ -1457,7 +1462,7 @@ impl Approx {
         // The same as base positions.
         let marks = [repeat1, repeat2].map(|p| p.wrapping_sub(at).wrapping_add(src));
         let shift = diagonal_shift(src, at);
-        let maps = (&self.relative_map[..], &self.absolute_map[..], self.arm);
+        let maps = (&self.relative_map[..], &self.absolute_map[..], ARM);
         let ahead = self.ahead;
         let (high, low) = if ahead { (0xf0, 0x0f) } else { (0xff, 0) };
         let mut k = k;
@@ -1479,15 +1484,20 @@ impl Approx {
                 let window = base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>);
                 let absolute = <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok();
                 one = match (window, absolute) {
-                    // x86-64 code and data: the words from the block's bytes, the table's size fixed.
-                    (Some(window), Some(absolute)) if !maps.2 => {
+                    // The words from the block's bytes, the table's size fixed.
+                    (Some(window), Some(absolute)) => {
                         dec.fine_until_one(&mut self.changed, (lo, hi), |j| {
                             let j = j % BLOCK;
                             let v = window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
                             let page = (v >> PAGE_BITS) + 1;
                             let (tag, diff) = absolute[absolute_slot(page)];
-                            let predicted =
-                                relative_predicts(maps.0, from + j, v, shift) | ((tag == page) & (diff != 0));
+                            let absolute = (tag == page) & (diff != 0);
+                            // ARM64: only whole instructions are references.
+                            let predicted = if ARM {
+                                absolute || arm_predicts(maps.0, base, from + j, v, shift)
+                            } else {
+                                relative_predicts(maps.0, from + j, v, shift) | absolute
+                            };
                             usize::from(contexts[j]) + usize::from(predicted) * PLAIN_CONTEXTS
                         })
                     }
