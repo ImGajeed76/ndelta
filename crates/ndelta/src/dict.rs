@@ -145,6 +145,7 @@ static LOOKUP: Lookup = {
 
 /// Calls `found(rank, form, len)` for each form of a word that `text[i..]` starts with, `len`
 /// its length.
+#[inline]
 pub(crate) fn find(text: &[u8], i: usize, mut found: impl FnMut(u32, u8, usize)) {
     find_at(text, i, false, &mut found);
     if text[i] == b' ' {
@@ -152,14 +153,26 @@ pub(crate) fn find(text: &[u8], i: usize, mut found: impl FnMut(u32, u8, usize))
     }
 }
 
+/// [`find`] of the words at `s`; the test for an empty bucket inline (most are: a call
+/// cost more than the test).
+#[inline(always)]
 fn find_at(text: &[u8], s: usize, space_before: bool, found: &mut impl FnMut(u32, u8, usize)) {
     let Some(head) = text.get(s..s + 4) else {
         return;
     };
     let key = folded(head);
-    let lookup = &LOOKUP;
     let b = bucket(key);
-    for &rank in &lookup.ranks[usize::from(lookup.first[b])..usize::from(lookup.first[b + 1])] {
+    let (first, end) = (LOOKUP.first[b], LOOKUP.first[b + 1]);
+    if first < end {
+        find_in(text, s, space_before, (key, first, end), found);
+    }
+}
+
+/// [`find_at`] in the non-empty bucket of the words with the folded first bytes `key`, at
+/// `first..end` of the ranks.
+#[inline(never)]
+fn find_in(text: &[u8], s: usize, space_before: bool, (key, first, end): (u32, u16, u16), found: &mut impl FnMut(u32, u8, usize)) {
+    for &rank in &LOOKUP.ranks[usize::from(first)..usize::from(end)] {
         let w = word(usize::from(rank)).unwrap_or_default();
         let Some(t) = text.get(s..s + w.len()) else {
             continue;
