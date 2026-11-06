@@ -150,9 +150,9 @@ impl Table {
 struct Static {
     trained: Packed<'static>,
     alphabet: usize,
-    /// Computed on first use, as few tables decode without states (a decode of the set builds
-    /// all its `Static`s).
-    index: OnceLock<crate::fse::Index>,
+    /// Filled as lookups need it, as few tables decode without states (a decode of the set
+    /// builds all its `Static`s).
+    index: crate::fse::LazyIndex,
     // Boxed: a decode builds the `Static`s of its set (67), and their size is memory new to
     // the process.
     full: OnceLock<Box<Table>>,
@@ -166,7 +166,7 @@ impl Static {
         Self {
             trained,
             alphabet,
-            index: OnceLock::new(),
+            index: crate::fse::LazyIndex::new(),
             full: OnceLock::new(),
             decoding: OnceLock::new(),
             lazily: core::sync::atomic::AtomicU32::new(0),
@@ -192,13 +192,7 @@ impl Static {
 
     /// The decoding entry of `state`, without building the table.
     fn entry(&self, state: usize) -> u32 {
-        let escape = self.escape();
-        let index = self.index.get_or_init(|| {
-            #[cfg(feature = "knobs")]
-            crate::tune::work::add("tables", &[("indexed", 1)]);
-            crate::fse::index(&self.trained, escape)
-        });
-        crate::fse::entry_without_table(&self.trained, escape, index, state)
+        self.index.entry(&self.trained, self.escape(), state)
     }
 
     /// The decoding states, built when first asked for.

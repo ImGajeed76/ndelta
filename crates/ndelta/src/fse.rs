@@ -409,11 +409,25 @@ impl Pairs for [(u16, u16)] {
 
 /// The [`Index`] of a table's frequencies: `pairs` as for [`decoding_states`],
 /// then `last`.
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn index<P: Pairs + ?Sized>(pairs: &P, last: (u16, u16)) -> Index {
     let mut index = [(0u16, 0u16); BUCKETS];
-    let (mut i, mut start) = (0, 0usize);
-    for (b, slot) in index.iter_mut().enumerate() {
+    index_buckets(pairs, last, (0, 0), 0..BUCKETS, |b, at| index[b] = at);
+    index
+}
+
+/// Hands `put` the [`Index`] entries of buckets `buckets` (to the last, or until the
+/// frequencies end) of `pairs` then `last`, searching from pair `i`, which starts at place
+/// `start`, at or before the first bucket's first place.
+#[allow(clippy::cast_possible_truncation)]
+#[inline(always)]
+fn index_buckets<P: Pairs + ?Sized>(
+    pairs: &P,
+    last: (u16, u16),
+    (mut i, mut start): (usize, usize),
+    buckets: core::ops::Range<usize>,
+    mut put: impl FnMut(usize, (u16, u16)),
+) {
+    for b in buckets {
         // The symbol whose places cover the bucket's first place.
         while let Some(f) = pairs.freq(i) {
             if start + usize::from(f) > b * BUCKET {
@@ -426,9 +440,60 @@ pub(crate) fn index<P: Pairs + ?Sized>(pairs: &P, last: (u16, u16)) -> Index {
             // Frequencies that do not cover the place (never for valid tables).
             break;
         }
-        *slot = (i as u16, start as u16);
+        put(b, (i as u16, start as u16));
     }
-    index
+}
+
+/// An [`Index`] of a table that decodes without its states, filled from the first bucket up
+/// as far as lookups have needed: a table that decodes a symbol or two (most static tables
+/// in a small delta) searches only the frequencies below its places, one that decodes more
+/// never searches more than the whole [`index`] would. Threads that race to fill it store the
+/// same values.
+#[derive(Debug, Default)]
+pub(crate) struct LazyIndex {
+    /// Per bucket, its entry: pair index, then its first place above 16 bits.
+    buckets: [AtomicU32; BUCKETS],
+    /// The buckets below this are filled.
+    filled: AtomicU32,
+}
+
+impl LazyIndex {
+    pub(crate) const fn new() -> Self {
+        Self { buckets: [const { AtomicU32::new(0) }; BUCKETS], filled: AtomicU32::new(0) }
+    }
+
+    /// The decoding entry of state `u` of the table whose frequencies are `pairs` then
+    /// `last`, as [`entry_without_table`] finds it.
+    #[inline]
+    pub(crate) fn entry<P: Pairs + ?Sized>(&self, pairs: &P, last: (u16, u16), u: usize) -> u32 {
+        let u = u & (SIZE - 1);
+        let place = (u * STEP_INVERSE) & (SIZE - 1);
+        let b = place / BUCKET;
+        let at = if b < self.filled.load(Ordering::Acquire) as usize {
+            self.buckets[b].load(Ordering::Relaxed)
+        } else {
+            self.fill(pairs, last, b)
+        };
+        entry_from(pairs, last, (at as usize & 0xFFFF, at as usize >> 16), u, place)
+    }
+
+    /// Fills the buckets up to `b` and returns its entry.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn fill<P: Pairs + ?Sized>(&self, pairs: &P, last: (u16, u16), b: usize) -> u32 {
+        let filled = self.filled.load(Ordering::Acquire) as usize;
+        let from = match filled.checked_sub(1) {
+            Some(k) => self.buckets[k].load(Ordering::Relaxed),
+            None => 0,
+        };
+        let from = (from as usize & 0xFFFF, from as usize >> 16);
+        index_buckets(pairs, last, from, filled..b + 1, |k, (i, start)| {
+            self.buckets[k].store(u32::from(i) | u32::from(start) << 16, Ordering::Relaxed);
+        });
+        self.filled.fetch_max(b as u32 + 1, Ordering::Release);
+        self.buckets[b].load(Ordering::Relaxed)
+    }
 }
 
 /// The decoding entry of state `u` (as in [`decode_states`]) of the table whose symbols'
@@ -443,12 +508,24 @@ pub(crate) fn entry_without_table<P: Pairs + ?Sized>(
     index: &Index,
     u: usize,
 ) -> u32 {
-    #[cfg(feature = "knobs")]
-    crate::tune::work::SLOW.fetch_add(1, Ordering::Relaxed);
     let u = u & (SIZE - 1);
     let place = (u * STEP_INVERSE) & (SIZE - 1);
     let (i, start) = index[place / BUCKET];
-    let (mut i, mut start) = (usize::from(i), usize::from(start));
+    entry_from(pairs, last, (usize::from(i), usize::from(start)), u, place)
+}
+
+/// [`entry_without_table`] of state `u` at place `place`, searching from pair `i`, which
+/// starts at place `start` (the entry of the place's bucket).
+#[inline(always)]
+fn entry_from<P: Pairs + ?Sized>(
+    pairs: &P,
+    last: (u16, u16),
+    (mut i, mut start): (usize, usize),
+    u: usize,
+    place: usize,
+) -> u32 {
+    #[cfg(feature = "knobs")]
+    crate::tune::work::SLOW.fetch_add(1, Ordering::Relaxed);
     loop {
         let f = match pairs.freq(i) {
             Some(f) => f,
