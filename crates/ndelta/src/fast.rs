@@ -1901,14 +1901,18 @@ fn fitted_table(fitted: &Fitted, group: usize, ctx: usize) -> Option<&Table> {
         .or_else(|| fitted.per_context[group].get(ctx).and_then(Option::as_ref))
 }
 
-impl<'t> Slot<'t> {
-    #[allow(clippy::unnecessary_wraps)]
-    fn new(fitted: &'t Fitted, t: &'t Tables, group: usize, ctx: usize, left: u32) -> Result<Self, Error> {
-        if let Some(table) = fitted_table(fitted, group, ctx) {
-            return Ok(Self::fitted(&table.fse, left));
-        }
-        Ok(Self::of_static(static_table(t, group, ctx), left))
+/// The slots of `group`'s contexts: their fitted tables, else the static ones of `t`.
+#[inline(never)]
+fn fill_slots<'t>(slots: &mut [Slot<'t>], fitted: &'t Fitted, t: &'t Tables, group: usize, left: u32) {
+    for (ctx, slot) in slots.iter_mut().enumerate() {
+        *slot = match fitted_table(fitted, group, ctx) {
+            Some(table) => Slot::fitted(&table.fse, left),
+            None => Slot::of_static(static_table(t, group, ctx), left),
+        };
     }
+}
+
+impl<'t> Slot<'t> {
 
     fn of_static(lazy: &'t Static, left: u32) -> Self {
         // Built by an earlier delta of this process.
@@ -1923,6 +1927,12 @@ impl<'t> Slot<'t> {
         } else {
             Self { states: table.states(), lazy: Lazy::None, left: 0 }
         }
+    }
+
+    /// [`Slot::fitted`] of `table`'s, or [`Slot::none`].
+    #[inline(never)]
+    pub(crate) fn fitted_or_none(table: Option<&'t Table>, left: u32) -> Self {
+        table.map_or_else(Self::none, |t| Self::fitted(&t.fse, left))
     }
 
     /// A slot that decodes only symbols out of range.
@@ -2262,16 +2272,6 @@ impl FastState {
     }
 }
 
-/// `f` of every index of an array, or its first error.
-fn try_array<T: Copy, const N: usize>(
-    f: impl Fn(usize) -> Result<T, Error>,
-) -> Result<[T; N], Error> {
-    let mut out = [f(0)?; N];
-    for (k, slot) in out.iter_mut().enumerate().skip(1) {
-        *slot = f(k)?;
-    }
-    Ok(out)
-}
 
 
 /// The literal contexts of a delta: per byte pair, its context; per context, its decoding.
@@ -2408,16 +2408,14 @@ pub(crate) fn decode_into(
         .unwrap_or_default();
     let mut field_slots = field_slots(&field_tables, build_after(data.len()));
     let (t, left) = (set_tables(set), build_after(data.len()));
-    let group = |g: usize, ctx: usize| Slot::new(&fitted, t, g, ctx, left);
-    let mut runs: [Slot<'_>; CONTEXTS[RUNS_GROUP]] = try_array(|ctx| group(RUNS_GROUP, ctx))?;
-    let mut sources: [Slot<'_>; CONTEXTS[SOURCES_GROUP]] =
-        try_array(|ctx| group(SOURCES_GROUP, ctx))?;
-    let mut lengths: [Slot<'_>; CONTEXTS[LENGTHS_GROUP]] =
-        try_array(|ctx| group(LENGTHS_GROUP, ctx))?;
-    let mut literals = Literals {
-        context: t.literal_context,
-        slots: try_array(|ctx| group(LITERALS_GROUP, ctx))?,
-    };
+    let mut runs = [Slot::none(); CONTEXTS[RUNS_GROUP]];
+    fill_slots(&mut runs, &fitted, t, RUNS_GROUP, left);
+    let mut sources = [Slot::none(); CONTEXTS[SOURCES_GROUP]];
+    fill_slots(&mut sources, &fitted, t, SOURCES_GROUP, left);
+    let mut lengths = [Slot::none(); CONTEXTS[LENGTHS_GROUP]];
+    fill_slots(&mut lengths, &fitted, t, LENGTHS_GROUP, left);
+    let mut literals = Literals { context: t.literal_context, slots: [Slot::none(); CONTEXTS[LITERALS_GROUP]] };
+    fill_slots(&mut literals.slots, &fitted, t, LITERALS_GROUP, left);
     let mut word_slots = words.then(|| WordLiterals::new(set, &fitted, left));
     crate::codec::reserve_output(
         &mut out,
@@ -2654,7 +2652,7 @@ fn field_slots(tables: &[Vec<Option<Table>>], left: u32) -> Vec<Slot<'_>> {
     tables
         .iter()
         .flatten()
-        .map(|t| t.as_ref().map_or_else(Slot::none, |t| Slot::fitted(&t.fse, left)))
+        .map(|t| Slot::fitted_or_none(t.as_ref(), left))
         .collect()
 }
 

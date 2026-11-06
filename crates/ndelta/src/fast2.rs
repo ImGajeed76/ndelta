@@ -936,13 +936,7 @@ fn states(tables: &Tables, left: u32) -> States<'_> {
     tables
         .iter()
         .map(|group| {
-            (0..group.of.len())
-                .map(|ctx| {
-                    group.table(ctx).map_or_else(crate::fast::Slot::none, |t| {
-                        crate::fast::Slot::fitted(&t.fse, left)
-                    })
-                })
-                .collect()
+            (0..group.of.len()).map(|ctx| crate::fast::Slot::fitted_or_none(group.table(ctx), left)).collect()
         })
         .collect()
 }
