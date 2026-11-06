@@ -408,11 +408,21 @@ impl Known<'_> {
         // Cuts before this were tried for realigning.
         let mut tried = 0;
         let mut cuts = Vec::new();
+        let mut lists: [Vec<(usize, u64)>; LANES] = Default::default();
         while at < data.len() {
             let end = (at + piece).min(skip.map_or(data.len(), |(from, _, _)| from));
+            // Each lane's cuts come in order: the lanes one after the other are.
+            let (lanes, len) = lanes(end - at);
             cuts.clear();
-            prints_in(data, at, end, |q, f| cuts.push((q, f)));
-            cuts.sort_unstable_by_key(|&(q, _)| q);
+            if lanes == 1 {
+                prints_in(data, at, end, |q, f| cuts.push((q, f)));
+            } else {
+                lists.iter_mut().for_each(Vec::clear);
+                prints_in(data, at, end, |q, f| lists[((q - at) / len).min(lanes - 1)].push((q, f)));
+                for list in &lists {
+                    cuts.extend_from_slice(list);
+                }
+            }
             if skip.is_none() {
                 for &(q, f) in &cuts {
                     if q < tried {
