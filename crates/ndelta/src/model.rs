@@ -300,7 +300,25 @@ pub(crate) struct LitCoder {
     seeded: bool,
     /// The second model of binary literals, if this coder mixes one in.
     mix: Option<Box<Mix>>,
+    /// A second model an earlier delta used, whose memory a later one reuses
+    /// ([`LitCoder::renew`]).
+    spare_mix: Option<Box<Mix>>,
 }
+
+/// `len` zeros: in `buf`'s memory if it holds as many, else as `vec![0; len]` makes them, in
+/// memory the allocator hands out zeroed (fresh pages need no writing, and growing an emptied
+/// buffer would copy what it held).
+fn zeroed<T: Copy + Default>(mut buf: Vec<T>, len: usize) -> Vec<T> {
+    if buf.capacity() < len {
+        return vec![T::default(); len];
+    }
+    buf.clear();
+    buf.resize(len, T::default());
+    buf
+}
+
+/// Table slots of a [`LitCoder`].
+const LIT_SLOTS: usize = 256 * if X86_SLOTS > 5 { X86_SLOTS } else { 5 };
 
 /// Classes of the byte before for [`Mix`]: zero, `FF`, below `10`, other ASCII, other high.
 const MIX_CLASSES: usize = 5;
@@ -401,39 +419,89 @@ struct Mix {
     cm: Option<Box<crate::cm::Cm>>,
 }
 
+/// The buffers of a [`Mix`], for a new one to reuse.
+#[derive(Default)]
+struct MixBuffers {
+    slot: Vec<u32>,
+    probs: Vec<Prob>,
+    table: Vec<u16>,
+    thirds: Vec<u8>,
+    sorted: Vec<u8>,
+    runs: Vec<[u16; 257]>,
+    sample: Vec<u32>,
+    sample3: Vec<u32>,
+    bucket3_start: Vec<u32>,
+    bucket_start: Vec<u32>,
+    seeds: Vec<[u16; 257]>,
+}
+
 impl Mix {
     fn new(order2: bool, cm: bool, len: usize) -> Self {
+        Self::in_buffers(MixBuffers::default(), order2, cm, len)
+    }
+
+    /// Makes this model as [`Mix::new`] makes it, keeping the memory of its tables.
+    fn renew(&mut self, order2: bool, cm: bool, len: usize) {
+        use core::mem::take;
+        let buffers = MixBuffers {
+            slot: take(&mut self.slot),
+            probs: take(&mut self.probs),
+            table: take(&mut self.table),
+            thirds: take(&mut self.thirds),
+            sorted: take(&mut self.sorted),
+            runs: take(&mut self.runs),
+            sample: take(&mut self.sample),
+            sample3: take(&mut self.sample3),
+            bucket3_start: take(&mut self.bucket3_start),
+            bucket_start: take(&mut self.bucket_start),
+            seeds: take(&mut self.seeds),
+        };
+        *self = Self::in_buffers(buffers, order2, cm, len);
+    }
+
+    /// [`Mix::new`] in `b` (emptied: their contents are not looked at).
+    fn in_buffers(mut b: MixBuffers, order2: bool, cm: bool, len: usize) -> Self {
         let q = 1usize << (crate::rc::PROB_BITS - MIX_SHIFT);
         let half = 1u32 << (MIX_SHIFT - 1);
+        b.table.clear();
         #[allow(clippy::cast_possible_truncation)]
-        let table = (0..MIX_CELLS)
-            .map(|cell| {
-                let (a, b) = ((cell / q) % q, cell % q);
-                let a = ((a as u32) << MIX_SHIFT) + half;
-                let b = ((b as u32) << MIX_SHIFT) + half;
-                (u32::midpoint(a, b) << (16 - crate::rc::PROB_BITS)) as u16
-            })
-            .collect();
+        b.table.extend((0..MIX_CELLS).map(|cell| {
+            let (a, b) = ((cell / q) % q, cell % q);
+            let a = ((a as u32) << MIX_SHIFT) + half;
+            let b = ((b as u32) << MIX_SHIFT) + half;
+            (u32::midpoint(a, b) << (16 - crate::rc::PROB_BITS)) as u16
+        }));
+        b.slot = zeroed(b.slot, if order2 { 1 << 16 } else { 256 * MIX_CLASSES });
         // All tables there can be, as for the order-1 model.
+        b.probs.clear();
+        b.probs.reserve(LIT_TABLE * 256 * MIX_CLASSES);
+        for v in [&mut b.thirds, &mut b.sorted] {
+            v.clear();
+        }
+        for v in [&mut b.sample, &mut b.sample3, &mut b.bucket3_start, &mut b.bucket_start] {
+            v.clear();
+        }
+        b.runs.clear();
+        b.seeds.clear();
         Self {
-            slot: vec![0; if order2 { 1 << 16 } else { 256 * MIX_CLASSES }],
+            slot: b.slot,
             order2,
             width: if order2 { 0x100 } else { LIT_TABLE },
             mask: if order2 { 0xff } else { 0x3ff },
-            probs: Vec::with_capacity(LIT_TABLE * 256 * MIX_CLASSES),
-            table,
+            probs: b.probs,
+            table: b.table,
             seeded: false,
-            thirds: Vec::new(),
-            sorted: Vec::new(),
+            thirds: b.thirds,
+            sorted: b.sorted,
             group_start: [0; 257],
             group_end: [0; 256],
             run_slot: [0; 256],
-            runs: Vec::new(),
-            sample: Vec::new(),
-            sample3: Vec::new(),
-            bucket3_start: Vec::new(),
-            bucket_start: Vec::new(),
-            seeds: Vec::new(),
+            runs: b.runs,
+            sample: b.sample,
+            sample3: b.sample3,
+            bucket3_start: b.bucket3_start,
+            bucket_start: b.bucket_start,
+            seeds: b.seeds,
             #[cfg(feature = "cm")]
             cm: cm.then(|| Box::new(crate::cm::Cm::new(len))),
             // Never asked for without the feature (`InlineModels`).
@@ -472,6 +540,7 @@ impl Mix {
             .collect();
         let cm = self.cm.is_some();
         let pair_at = |c: &[u8], i: usize| u32::from(c[i + 1]) << 8 | u32::from(c[i]);
+        // Fresh, not reused: of a length the loops below know, their bounds checks go.
         let mut start = vec![0u32; (1 << O2_BUCKET_BITS) + 1];
         let mut start3 = vec![0u32; if cm { (1 << O3_BUCKET_BITS) + 1 } else { 0 }];
         for &(c, n) in &pieces {
@@ -568,7 +637,7 @@ impl Mix {
             // Counting sort of the group by second byte (no more than `O1_WIDE_SAMPLE`).
             let group = &followers[from..usize::from(self.group_end[e])];
             if self.sorted.is_empty() {
-                self.sorted = vec![0u8; self.thirds.len()];
+                self.sorted = zeroed(core::mem::take(&mut self.sorted), self.thirds.len());
             }
             let (thirds, sorted) = (&self.thirds[from..], &mut self.sorted[from..]);
             let runs = if group.len() >= LANES_FROM {
@@ -757,8 +826,30 @@ fn count_lanes(counts: &mut [[u32; 256]; 4], bytes: &[u8], at: usize) {
 
 impl LitCoder {
     pub(crate) fn new() -> Self {
+        Self::with_buffers(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), None)
+    }
+
+    /// A new coder in the given buffers (emptied: their contents are not looked at).
+    fn with_buffers(
+        slot: Vec<u16>,
+        mut probs: Vec<Prob>,
+        mut contexts: Vec<u16>,
+        mut o1_next: Vec<u8>,
+        mut own: Vec<[u16; 257]>,
+        spare_mix: Option<Box<Mix>>,
+    ) -> Self {
+        let slot = zeroed(slot, LIT_SLOTS);
+        probs.clear();
+        contexts.clear();
+        o1_next.clear();
+        own.clear();
+        Self { slot, probs, contexts, o1_next, own, spare_mix, ..Self::unallocated() }
+    }
+
+    /// A coder without memory, only to be replaced.
+    pub(crate) fn unallocated() -> Self {
         Self {
-            slot: vec![0; 256 * X86_SLOTS.max(5)],
+            slot: Vec::new(),
             probs: Vec::new(),
             contexts: Vec::new(),
             o0: [0; 257],
@@ -771,12 +862,26 @@ impl LitCoder {
             prior_shift: PRIOR_SHIFT,
             seeded: false,
             mix: None,
+            spare_mix: None,
         }
+    }
+
+    /// This coder as [`LitCoder::new`] makes it, keeping the memory of its tables for the next
+    /// delta: its context tables (reserved for all contexts there can be) are a decode's largest
+    /// allocation.
+    pub(crate) fn renewed(self) -> Self {
+        Self::with_buffers(self.slot, self.probs, self.contexts, self.o1_next, self.own, self.mix.or(self.spare_mix))
     }
 
     /// Mixes in the second model of binary literals ([`Mix`]).
     pub(crate) fn mix_binary(&mut self, order2: bool, cm: bool, len: usize) {
-        self.mix = Some(Box::new(Mix::new(order2, cm, len)));
+        self.mix = Some(match self.spare_mix.take() {
+            Some(mut mix) => {
+                mix.renew(order2, cm, len);
+                mix
+            }
+            None => Box::new(Mix::new(order2, cm, len)),
+        });
     }
 
     /// Whether the second model has order-2 contexts (text).
@@ -894,8 +999,9 @@ impl LitCoder {
         let order2 = wide && pair_chunks.len() > 1 && self.mix.as_ref().is_some_and(|m| m.order2 && m.cm.is_none());
         let mut fill = *start;
         let mut end: [u16; 256] = core::array::from_fn(|b| start[b + 1]);
-        let mut next = vec![0u8; usize::from(start[256])];
-        let mut thirds = vec![0u8; if order2 { next.len() } else { 0 }];
+        let mut next = zeroed(core::mem::take(&mut self.o1_next), usize::from(start[256]));
+        let thirds = self.mix.as_deref_mut().map(|m| core::mem::take(&mut m.thirds)).unwrap_or_default();
+        let mut thirds = zeroed(thirds, if order2 { next.len() } else { 0 });
         let mut budget = O1_WIDE_SAMPLE;
         for (chunk, piece) in pair_chunks.iter().zip(chunks.clone()) {
             let triples = if order2 { piece.len().saturating_sub(2).min(budget) } else { 0 };
@@ -928,12 +1034,14 @@ impl LitCoder {
             // Room for the seeds of as many tables as `probs` has (only those in use are touched).
             mix.seeds.reserve(mix.probs.capacity() / mix.width);
             if order2 {
-                mix.thirds = thirds;
                 mix.group_start = *start;
                 mix.group_end = core::array::from_fn(|b| fill[b]);
             } else {
                 mix.index_sample(chunks);
             }
+        }
+        if let Some(mix) = self.mix.as_deref_mut() {
+            mix.thirds = thirds;
         }
         next
     }

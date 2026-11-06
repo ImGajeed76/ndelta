@@ -60,6 +60,21 @@ let mut reader = ndelta::Chain::new(ndelta::Options::default());
 for d in &deltas { let version = reader.read(d)?; }
 ```
 
+A program that decodes many deltas one after another (a store reading files and their
+histories) can keep a `Decoder` per thread: what a decode sets up (the models of level 4-6
+deltas, whose tables are reserved for megabytes) stays with it for the next, and the output goes
+into a buffer it reuses. Same results as `decode`; 562 text pairs decoded in a loop took 0.68x
+the cycles at level 5 (page faults 0.07x), 0.73x at level 1, 0.97x at level 3 (0.84x for those
+under 40 KB):
+
+```rust
+let mut decoder = ndelta::Decoder::new();
+let mut out = Vec::new();
+for (base, delta) in &pairs {
+    decoder.decode_into(base, delta, usize::MAX, &mut out)?;   // or a history, as `decode`
+}
+```
+
 Per-file git histories (every commit touching the file, oldest first, level 3): 0.86x the bytes
 of deltas against the version before (lix), 0.92x (rust-analyzer), 0.98x (rails), 0.99x (tokio),
 never larger; merge commits against both parents 0.21x (median per file 0.38x) of a delta against

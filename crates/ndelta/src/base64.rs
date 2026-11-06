@@ -553,13 +553,13 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
 }
 
 /// Decodes a delta of this layer against `base`.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     let h = header(delta)?;
     if h.new_len > limit {
         return Err(Error::TooLarge);
     }
     let expanded_base = expand(base, &runs(base));
-    let expanded = crate::decode_one(&expanded_base, &delta[h.inner..], h.new_len)?;
+    let expanded = crate::decode_one_with(&expanded_base, &delta[h.inner..], h.new_len, spare)?;
     let mut out = Vec::with_capacity(h.new_len);
     let mut at = 0usize;
     for &(gap, plain, line, separator, padded) in &h.runs {
@@ -753,7 +753,7 @@ mod tests {
         let layered = encode_planned(&base, &new, &plan(&base, &new).unwrap(), options.base64(false));
         assert_eq!(layered[0], BASE64_BYTE);
         assert_eq!(decoded_len(&layered), Ok(new.len()));
-        assert_eq!(decode(&base, &layered, usize::MAX).unwrap(), new);
+        assert_eq!(decode(&base, &layered, usize::MAX, &mut crate::codec::Spare::default()).unwrap(), new);
         let plain = crate::encode_one(&base, &new, options.base64(false));
         assert!(layered.len() < plain.len(), "{} vs {}", layered.len(), plain.len());
         // Through the public functions.
@@ -762,7 +762,7 @@ mod tests {
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         // Truncated or damaged deltas fail cleanly.
         for cut in [1, 5, layered.len() / 2] {
-            assert!(decode(&base, &layered[..cut], usize::MAX).is_err());
+            assert!(decode(&base, &layered[..cut], usize::MAX, &mut crate::codec::Spare::default()).is_err());
         }
     }
 }

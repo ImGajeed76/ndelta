@@ -791,7 +791,7 @@ pub(crate) fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error>
 }
 
 /// Decodes a delta of this layer against `base`.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     let len = decoded_len(base.len(), delta)?;
     if len > limit {
         return Err(Error::TooLarge);
@@ -804,7 +804,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     }
     let (dict, rewritten_base) = Dict::new(base).ok_or(Error::Corrupt)?;
     // Each byte of the new data takes at most two of the rewritten text.
-    let rewritten = crate::decode_one(&rewritten_base, inner, len.saturating_mul(2))?;
+    let rewritten = crate::decode_one_with(&rewritten_base, inner, len.saturating_mul(2), spare)?;
     dict.restore(&rewritten, len)
 }
 

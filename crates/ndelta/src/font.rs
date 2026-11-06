@@ -1040,7 +1040,7 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
 }
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     let (len, base_run, inner) = header(delta)?;
     if len > limit {
         return Err(Error::TooLarge);
@@ -1052,7 +1052,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
         &t_base[..]
     };
-    let t = crate::decode_one(base, inner, transformed_limit(len))?;
+    let t = crate::decode_one_with(base, inner, transformed_limit(len), spare)?;
     untransform(&t, len)
 }
 

@@ -810,9 +810,19 @@ impl Model {
     /// A model starting from the trained priors. Literal statistics are learned from the base
     /// separately, by [`Model::seed_literals`].
     pub(crate) fn new() -> Self {
+        Self::with_lit(LitCoder::new())
+    }
+
+    /// Makes this model as [`Model::new`] makes it, keeping the memory of its literal tables.
+    fn renew(&mut self) {
+        let lit = core::mem::replace(&mut self.lit, LitCoder::unallocated());
+        *self = Self::with_lit(lit.renewed());
+    }
+
+    fn with_lit(lit: LitCoder) -> Self {
         Self {
             p: *OpProbs::trained(),
-            lit: LitCoder::new(),
+            lit,
             epoch: 0,
             copies: 0,
             searches: [None; 2],
@@ -2320,7 +2330,7 @@ pub(crate) fn decode(
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let mut out = Output::plain(out);
-    decode_output(base, stream, new_len, cursor, &mut out)?;
+    decode_output(base, stream, new_len, cursor, &mut out, &mut Spare::default())?;
     Ok(out.buf)
 }
 
@@ -2331,8 +2341,36 @@ pub(crate) fn decode_output(
     new_len: usize,
     cursor: usize,
     out: &mut Output,
+    spare: &mut Spare,
 ) -> Result<(), Error> {
-    decode_inline(base, stream, (new_len, cursor), None, InlineModels::PLAIN, out)
+    decode_inline(base, stream, (new_len, cursor), None, InlineModels::PLAIN, (out, spare))
+}
+
+/// What a [`crate::Decoder`] keeps from one decode for the next: the model of inline and
+/// separated deltas, whose literal tables are a decode's largest allocation. (Not the buffers
+/// of the versions a history rebuilds: reused, chains of 50 versions took up to twice the page
+/// faults of fresh allocations.)
+#[derive(Debug, Default)]
+pub(crate) struct Spare {
+    model: Option<Model>,
+}
+
+/// A copy holds nothing: what it holds is only memory to reuse.
+impl Clone for Spare {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Spare {
+    /// A model as [`Model::new`] makes it, in the memory of the last one. The decoding loops
+    /// take it as an argument: moved into a local and back, it cost 2-4K instructions a decode.
+    fn model(&mut self) -> &mut Model {
+        if let Some(model) = self.model.as_mut() {
+            model.renew();
+        }
+        self.model.get_or_insert_with(Model::new)
+    }
 }
 
 /// Decodes inline-coded operations whose base copies are approximate if `approx` is given,
@@ -2343,27 +2381,28 @@ fn decode_inline(
     (new_len, cursor): (usize, usize),
     approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    out: &mut Output,
+    (out, spare): (&mut Output, &mut Spare),
 ) -> Result<(), Error> {
+    let model = spare.model();
     // Binary contexts get a loop of their own: the plain one stays as lean as before.
     if models.binary {
-        decode_inline_with::<true>(base, stream, (new_len, cursor), approx, models, out)
+        decode_inline_with::<true>(base, stream, (new_len, cursor), approx, models, (out, model))
     } else {
-        decode_inline_with::<false>(base, stream, (new_len, cursor), approx, models, out)
+        decode_inline_with::<false>(base, stream, (new_len, cursor), approx, models, (out, model))
     }
 }
 
-/// [`decode_inline`] with binary contexts if `BINARY`.
+/// [`decode_inline`] with binary contexts if `BINARY`, in `model` (an argument, as for
+/// [`decode_separated_ops`]).
 fn decode_inline_with<const BINARY: bool>(
     base: &[u8],
     stream: &[u8],
     (new_len, cursor): (usize, usize),
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    out: &mut Output,
+    (out, model): (&mut Output, &mut Model),
 ) -> Result<(), Error> {
     let mut dec = Decoder::new(stream);
-    let mut model = Model::new();
     model.set_up(models, base, new_len);
     // Soft distances and binary contexts read the output far back.
     out.start(base, stream.len(), new_len, approx.is_none() && !BINARY && model.soft.is_none());
@@ -2390,7 +2429,7 @@ fn decode_inline_with<const BINARY: bool>(
         };
         if dec.bit(model.p.copy_flag(&st, ctx)) {
             let at = out.buf.len();
-            let offset = decode_copy(&mut dec, &mut model, &mut st, base, out, new_len)?;
+            let offset = decode_copy(&mut dec, model, &mut st, base, out, new_len)?;
             end = out.in_buf_at(new_len);
             tally.copy();
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
@@ -2605,7 +2644,7 @@ pub(crate) fn decode_separated(
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
     let mut out = Output::plain(out);
-    decode_separated_output(base, data, new_len, cursor, &mut out)?;
+    decode_separated_output(base, data, new_len, cursor, &mut out, &mut Spare::default())?;
     Ok(out.buf)
 }
 
@@ -2616,6 +2655,7 @@ pub(crate) fn decode_separated_output(
     new_len: usize,
     cursor: usize,
     out: &mut Output,
+    spare: &mut Spare,
 ) -> Result<(), Error> {
     let (header, used) = crate::read_varint(data)?;
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
@@ -2626,7 +2666,7 @@ pub(crate) fn decode_separated_output(
         if models.cm && !cfg!(feature = "cm") {
             return Err(Error::MissingFeature("cm"));
         }
-        return decode_inline(base, &data[used..], (new_len, cursor), mode.approximate(), models, out);
+        return decode_inline(base, &data[used..], (new_len, cursor), mode.approximate(), models, (out, spare));
     }
     if count > new_len {
         return Err(Error::Corrupt);
@@ -2634,10 +2674,22 @@ pub(crate) fn decode_separated_output(
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;
     let stream = &data[pos..];
+    decode_separated_ops(base, (stream, &literals), (new_len, cursor), mode, (out, spare.model()))
+}
+
+/// The operations of a separated delta (`stream`, its literals `literals`), coded in `mode`. The
+/// model is an argument, not a reference fetched from the spare: through one (whose stores the
+/// compiler cannot tell from the output's), the inline loop took 0.4% more instructions.
+fn decode_separated_ops(
+    base: &[u8],
+    (stream, literals): (&[u8], &[u8]),
+    (new_len, cursor): (usize, usize),
+    mode: LiteralMode,
+    (out, model): (&mut Output, &mut Model),
+) -> Result<(), Error> {
     let mut approx = mode.approximate();
     out.start(base, stream.len(), new_len, approx.is_none());
     let mut dec = Decoder::new(stream);
-    let mut model = Model::new();
     model.p.near = mode == LiteralMode::Raw;
     let mut st = State::at(cursor);
     model.predict_lengths(approx.is_none());
@@ -2670,7 +2722,7 @@ pub(crate) fn decode_separated_output(
             break;
         }
         let at = out.buf.len();
-        let offset = decode_copy(&mut dec, &mut model, &mut st, base, out, new_len)?;
+        let offset = decode_copy(&mut dec, model, &mut st, base, out, new_len)?;
         tally.copy();
         if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
             approx.decode(&mut dec, base, offset, &mut out.buf, at)?;

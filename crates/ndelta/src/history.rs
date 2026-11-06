@@ -14,6 +14,7 @@
 use crate::prelude::*;
 use crate::{encode_one, parallel, read_varint, write_varint, Error, Options};
 use alloc::borrow::Cow;
+use crate::codec::{Output, Spare};
 
 /// First byte of a delta against several earlier versions (or one other than the last).
 pub(crate) const HISTORY_BYTE: u8 = 0x08;
@@ -103,7 +104,12 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
 /// The versions at `wanted` (indices into `history`), rebuilt where given as deltas; those
 /// not wanted are `None`. Only the deltas the wanted ones need are decoded, each once, and
 /// rebuilt versions are dropped once nothing later needs them.
-fn rebuild<'a>(history: &[Version<'a>], wanted: &[usize], limit: usize) -> Result<Vec<Option<Cow<'a, [u8]>>>, Error> {
+fn rebuild<'a>(
+    history: &[Version<'a>],
+    wanted: &[usize],
+    limit: usize,
+    spare: &mut Spare,
+) -> Result<Vec<Option<Cow<'a, [u8]>>>, Error> {
     let n = history.len();
     // Which versions are needed (the wanted ones, and the bases of needed deltas), and the
     // last version that needs each.
@@ -137,7 +143,9 @@ fn rebuild<'a>(history: &[Version<'a>], wanted: &[usize], limit: usize) -> Resul
             Version::Data(data) => Cow::Borrowed(data),
             Version::Delta(delta) => {
                 let parts: Vec<&[u8]> = bases[k].iter().map(|&j| out[j].as_deref().expect("rebuilt before")).collect();
-                Cow::Owned(decode_against(&parts, delta, limit)?)
+                let mut version = Output::plain(Vec::new());
+                decode_against(&parts, delta, limit, &mut version, spare)?;
+                Cow::Owned(version.buf)
             }
         });
         for &j in &bases[k] {
@@ -149,8 +157,8 @@ fn rebuild<'a>(history: &[Version<'a>], wanted: &[usize], limit: usize) -> Resul
     Ok(out)
 }
 
-/// The delta decoded against `parts` (its versions, nearest first).
-fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+/// The delta decoded against `parts` (its versions, nearest first) into `out`.
+fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let (_, inner) = refs(delta)?;
     if let ([one], [first]) = (parts, delta)
         && is_ref(*first)
@@ -158,30 +166,39 @@ fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize) -> Result<Vec<u8>
         if one.len() > limit {
             return Err(Error::TooLarge);
         }
-        return Ok(one.to_vec());
+        out.buf.clear();
+        out.buf.extend_from_slice(one);
+        return Ok(());
     }
 
     if let [one] = parts {
-        return crate::decode_one(one, inner, limit);
+        return crate::decode_one_into(one, inner, limit, out, spare);
     }
-    crate::decode_one(&parts.concat(), inner, limit)
+    crate::decode_one_into(&parts.concat(), inner, limit, out, spare)
 }
 
 /// The data `delta` rebuilds after `history`.
 pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Output::plain(Vec::new());
+    decode_into(history, delta, limit, &mut out, &mut Spare::default())?;
+    Ok(out.buf)
+}
+
+/// [`decode`] into `out`, with the memory `spare` kept from earlier decodes.
+pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let n = history.len();
     // A first version: its delta is against nothing (as `encode` writes it).
     if n == 0 && !is_layer(delta) {
-        return crate::decode_one(&[], delta, limit);
+        return crate::decode_one_into(&[], delta, limit, out, spare);
     }
     let (back, _) = refs(delta)?;
     let wanted = back
         .iter()
         .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(b)))
         .collect::<Result<Vec<_>, _>>()?;
-    let versions = rebuild(history, &wanted, limit)?;
+    let versions = rebuild(history, &wanted, limit, spare)?;
     let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
-    decode_against(&parts, delta, limit)
+    decode_against(&parts, delta, limit, out, spare)
 }
 
 /// Content-defined fingerprints of a version, distinct (in no particular order), and a table
@@ -672,7 +689,7 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     // The version before, and earlier ones nearest first within the look-back.
     let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
     let wanted: Vec<usize> = (start..n).rev().collect();
-    let versions = rebuild(history, &wanted, usize::MAX)?;
+    let versions = rebuild(history, &wanted, usize::MAX, &mut Spare::default())?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
     // The earlier versions are looked at once: the version before beside the new one, the
     // others each beside the next newer one.
@@ -813,13 +830,15 @@ pub struct Chain {
     /// The fingerprints of the versions kept, if counted ([`Chain::read`] and [`Chain::after`]
     /// leave them to the next push).
     prints: Option<Window>,
+    /// What one read keeps for the next ([`crate::Decoder`]).
+    spare: Spare,
 }
 
 impl Chain {
     /// An empty history.
     #[must_use]
     pub fn new(options: Options) -> Self {
-        Self { options, versions: alloc::collections::VecDeque::new(), prints: None }
+        Self { options, versions: alloc::collections::VecDeque::new(), prints: None, spare: Spare::default() }
     }
 
     /// The history `history` continued: its last versions are rebuilt once.
@@ -835,7 +854,7 @@ impl Chain {
         let n = history.len();
         let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
         let wanted: Vec<usize> = (start..n).collect();
-        let versions = rebuild(history, &wanted, usize::MAX)?;
+        let versions = rebuild(history, &wanted, usize::MAX, &mut Spare::default())?;
         let mut chain = Self::new(options);
         for k in wanted {
             chain.remember(versions[k].as_deref().expect("rebuilt").to_vec());
@@ -890,7 +909,9 @@ impl Chain {
     /// As [`Chain::read`], and [`Error::TooLarge`].
     pub fn read_with_limit(&mut self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
         let history: Vec<Version> = self.versions.iter().map(|v| Version::Data(v)).collect();
-        let data = decode(&history, delta, limit)?;
+        let mut out = Output::plain(Vec::new());
+        decode_into(&history, delta, limit, &mut out, &mut self.spare)?;
+        let data = out.buf;
         self.prints = None;
         self.remember(data.clone());
         Ok(data)
