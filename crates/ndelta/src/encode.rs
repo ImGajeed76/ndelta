@@ -7744,6 +7744,10 @@ fn encode_approximate(
     limit: usize,
     models: InlineModels,
 ) -> Option<Approximate> {
+    // Research (`NDT_APXMODE=m`, for fitting [`APPROX_COSTS`]): only literal mode `m - 1`.
+    if crate::tune::get("APXMODE", 0).checked_sub(1).is_some_and(|m| m != mode as usize) {
+        return None;
+    }
     let mut bytes = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {

@@ -2738,6 +2738,9 @@ fn decode_inline_with<const BINARY: bool>(
         };
         tally.report(layout, out.len(), stream.len());
         crate::tune::work::add(layout, &[("seeded", u64::from(model.lit.is_seeded()))]);
+        if model.lit.mixes_cm() {
+            crate::tune::work::add(layout, &[("cm_segs", 1), ("cm_out", out.len() as u64)]);
+        }
         if let Some(approx) = &approx {
             approx.report_work(BINARY);
         }

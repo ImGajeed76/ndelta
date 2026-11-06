@@ -123,8 +123,19 @@ pub(crate) mod work {
     /// Symbols decoded without their table (counted in the hot loop, so apart).
     pub(crate) static SLOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+    /// Change flags decoded in runs of zeros with an unsettled and a settled probability
+    /// (research: what approximate copies' decoding time follows).
+    pub(crate) static FLAGS_UNSETTLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub(crate) static FLAGS_SETTLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
     /// The counters so far as `name=value` pairs.
     pub(crate) fn report() -> String {
+        for (name, c) in [("unsettled", &FLAGS_UNSETTLED), ("settled", &FLAGS_SETTLED)] {
+            let n = c.swap(0, core::sync::atomic::Ordering::Relaxed);
+            if n > 0 {
+                add("flags", &[(name, n)]);
+            }
+        }
         let slow = SLOW.load(core::sync::atomic::Ordering::Relaxed);
         if slow > 0 {
             add("tables", &[("slow", slow)]);

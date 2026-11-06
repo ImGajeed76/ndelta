@@ -889,6 +889,12 @@ impl LitCoder {
         self.mix.as_ref().is_some_and(|m| m.order2)
     }
 
+    /// Whether the second model is the context-mixing one (research counters).
+    #[cfg(feature = "knobs")]
+    pub(crate) fn mixes_cm(&self) -> bool {
+        self.mix.as_ref().is_some_and(|m| m.cm.is_some())
+    }
+
     /// Whether literals are coded with the second model of binary literals.
     #[inline]
     pub(crate) fn mixes(&self) -> bool {

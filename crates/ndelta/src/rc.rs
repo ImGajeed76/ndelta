@@ -580,6 +580,11 @@ impl<'a> Decoder<'a> {
                 return Some(k);
             }
             range = bound;
+            #[cfg(feature = "knobs")]
+            if crate::tune::get("DSTAT", 0) == 1 {
+                let c = if settled { &crate::tune::work::FLAGS_SETTLED } else { &crate::tune::work::FLAGS_UNSETTLED };
+                c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
             if !settled {
                 fine_update_zero(prob);
             }

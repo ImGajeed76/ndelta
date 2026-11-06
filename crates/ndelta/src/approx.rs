@@ -306,15 +306,17 @@ impl Approx {
     }
 
     /// Adds the counted decode work to [`crate::tune::work`] (`binary`: in the loop with binary
-    /// contexts, counted apart).
+    /// contexts, counted apart; the others by flag kind: predicted from the maps, look-ahead).
     #[cfg(feature = "knobs")]
     pub(crate) fn report_work(&self, binary: bool) {
         let w = self.work;
         crate::tune::work::add(
-            match (self.clusters, binary) {
-                (true, _) => "apxc",
-                (false, true) => "apxb",
-                (false, false) => "apx",
+            match (self.clusters, binary, self.predicting, self.ahead) {
+                (true, ..) => "apxc",
+                (false, true, ..) => "apxb",
+                (false, false, true, _) => "apxp",
+                (false, false, false, true) => "apxa",
+                (false, false, false, false) => "apx",
             },
             &[
                 ("inexact", w.inexact),
