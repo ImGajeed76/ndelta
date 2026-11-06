@@ -908,7 +908,7 @@ impl TableWork {
     /// shares with other contexts (the decoder builds a table once): whether this one needs it
     /// built.
     pub(crate) fn add_shared(&mut self, n: u64, len: usize) -> bool {
-        let after = u64::from(build_after(len));
+        let after = u64::from(after_at_most(len, MODELED_BUILD_AFTER));
         self.slow += n.min(after);
         n > after
     }
