@@ -61,6 +61,13 @@ const SRC_REPEAT_DELTA: usize = 5;
 const SRC_REPEAT_TARGET: usize = 6;
 const SRC_DISTANCES: usize = 7;
 const SRC_CODES: usize = SRC_DISTANCES + 3 * LEN_CODES;
+/// The source code after the others: the copy is the base's end, to the end of the output (its
+/// length implied, none follows). Most small deltas end with such a copy, whose source took a
+/// code and raw distance bits. Outside the approximate layout it is the last symbol decoded and
+/// reads no state bits: it costs nothing (frequency 1 of 1024 in every trained source table).
+const SRC_SUFFIX: usize = SRC_CODES;
+/// Copy sources' alphabet: the source codes and [`SRC_SUFFIX`].
+const SRC_SYMBOLS: usize = SRC_CODES + 1;
 const LEN_ESC_BITS: u32 = 8;
 const SRC_ESC_BITS: u32 = 9;
 const LIT_ESC_BITS: u32 = 8;
@@ -405,7 +412,7 @@ const RUNS_GROUP: usize = 0;
 const SOURCES_GROUP: usize = 1;
 const LENGTHS_GROUP: usize = 2;
 const LITERALS_GROUP: usize = 3;
-const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_CODES, COPY_LEN_CODES, 256];
+const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_SYMBOLS, COPY_LEN_CODES, 256];
 const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
 
 /// A symbol or raw bits, before tables are chosen.
@@ -1090,8 +1097,12 @@ fn write(
                     enc.bits(u64::from(symbol), ESCAPE_BITS[g]);
                     #[allow(clippy::cast_possible_truncation)]
                     enc.symbol(&table.fse, table.escape as u16);
-                } else if k == 0 && !approx && g == LENGTHS_GROUP && usize::from(symbol) == LEN_REST {
-                    // A copy to the end, the last symbol decoded (see `LEN_REST`).
+                } else if k == 0
+                    && !approx
+                    && (g == LENGTHS_GROUP && usize::from(symbol) == LEN_REST
+                        || g == SOURCES_GROUP && usize::from(symbol) == SRC_SUFFIX)
+                {
+                    // A copy to the end, the last symbol decoded (see `LEN_REST`, `SRC_SUFFIX`).
                     enc.last_symbol(&table.fse, symbol);
                 } else {
                     enc.symbol(&table.fse, symbol);
@@ -1125,12 +1136,12 @@ pub(crate) fn encode_smaller(
 ) -> (Vec<u8>, TableWork) {
     let plain = crate::encode::without_words(ops);
     // Each coding's items go into the memory of the one before (fresh memory is paged in).
-    let (mut first, mut room) = encode_with(new, ops, cursor, Vec::new());
+    let (mut first, mut room) = encode_with((base.len(), new), ops, cursor, Vec::new());
     if let Some(plain) = plain.as_deref()
         && crate::encode::word_count(ops) < crate::encode::FEW_WORDS
     {
         let without;
-        (without, room) = encode_with(new, plain, cursor, room);
+        (without, room) = encode_with((base.len(), new), plain, cursor, room);
         if without.0.len() <= first.0.len() {
             first = without;
         }
@@ -1148,13 +1159,18 @@ pub(crate) fn encode_smaller(
 /// [`encode_with`] in fresh memory.
 #[cfg(test)]
 pub(crate) fn encode(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize) -> (Vec<u8>, TableWork) {
-    encode_with(new, ops, cursor, Vec::new()).0
+    encode_with((0, new), ops, cursor, Vec::new()).0
 }
 
 /// Codes recorded operations (literal runs as `None`, dictionary words among them) in the fast
 /// layout, with their items in `room` (emptied first), which it gives back.
-fn encode_with(new: &[u8], ops: &[(Option<Src>, usize)], cursor: usize, room: Vec<Item>) -> ((Vec<u8>, TableWork), Vec<Item>) {
-    let w = write_ops(new, ops, cursor, None, room);
+fn encode_with(
+    (base_len, new): (usize, &[u8]),
+    ops: &[(Option<Src>, usize)],
+    cursor: usize,
+    room: Vec<Item>,
+) -> ((Vec<u8>, TableWork), Vec<Item>) {
+    let w = write_ops((base_len, new), ops, cursor, None, room);
     #[cfg(feature = "research")]
     if w.words && crate::tune::get("WORDDUMP", 0) == 1 {
         dump_words(&w.items);
@@ -1235,7 +1251,7 @@ fn encode_approx_in(
         .gaps(gaps)
         .with_filter();
     let mut decisions = Vec::new();
-    let w = write_ops(new, ops, cursor, Some((base, &mut model, &mut decisions)), Vec::new());
+    let w = write_ops((base.len(), new), ops, cursor, Some((base, &mut model, &mut decisions)), Vec::new());
     let mut header = Vec::new();
     // The repeats, then the hot bytes: their count, then the gaps between them.
     // A value beyond the repeats marks fields placed by gaps.
@@ -1395,7 +1411,7 @@ type ApproxWriter<'w> = (
 /// The items of `ops` in `room` (emptied first), with each base copy's differences if
 /// `approx` is given.
 fn write_ops(
-    new: &[u8],
+    (base_len, new): (usize, &[u8]),
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     mut approx: Option<ApproxWriter<'_>>,
@@ -1450,6 +1466,13 @@ fn write_ops(
         };
         k += 1;
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
+        if approx.is_none()
+            && i + len == new.len()
+            && base_len.checked_sub(len).is_some_and(|end| st.base_offset(src) == Some(end))
+        {
+            w.symbol(SOURCES_GROUP, ctx, SRC_SUFFIX);
+            break;
+        }
         let (code, value) = source_code(&st, src);
         w.symbol(SOURCES_GROUP, ctx, code);
         if code >= SRC_DISTANCES {
@@ -1508,7 +1531,7 @@ fn source_code(st: &State, src: Src) -> (usize, u64) {
 pub(crate) struct Prices {
     literal_context: [u8; LIT_CONTEXT_VALUES],
     runs: [[u16; LEN_CODES]; CONTEXTS[RUNS_GROUP]],
-    sources: [[u16; SRC_CODES]; CONTEXTS[SOURCES_GROUP]],
+    sources: [[u16; SRC_SYMBOLS]; CONTEXTS[SOURCES_GROUP]],
     lengths: [[u16; COPY_LEN_CODES]; CONTEXTS[LENGTHS_GROUP]],
     literals: [[u16; 256]; LITERAL_CONTEXTS],
 }
@@ -2029,15 +2052,23 @@ fn read_copy_length(
     }
 }
 
-/// A copy's source, from its code and raw bits.
+/// A copy's source, from its code and raw bits; `None` for [`SRC_SUFFIX`] (where `last`, the
+/// last symbol: its state bits are not read).
 #[inline(always)]
 fn read_source(
     r: &mut crate::fse::Reader<'_>,
     slot: &mut Slot<'_>,
     st: &FastState,
-) -> Result<Src, Error> {
-    let code = escaped(r, slot, SRC_CODES, SRC_ESC_BITS);
-    Ok(match code {
+    last: bool,
+) -> Result<Option<Src>, Error> {
+    let entry = slot.entry_at(r);
+    if last && (entry & 0xffff) as usize == SRC_SUFFIX {
+        return Ok(None);
+    }
+    let s = r.take(entry);
+    #[allow(clippy::cast_possible_truncation)]
+    let code = if s == SRC_SYMBOLS { r.bits(SRC_ESC_BITS) as usize } else { s };
+    Ok(Some(match code {
         0..REPS => Src::Rep(code),
         4 => {
             if st.diagonal().is_none() {
@@ -2065,8 +2096,9 @@ fn read_source(
                 _ => Src::Target(value),
             }
         }
+        SRC_SUFFIX if last => return Ok(None),
         _ => return Err(Error::Corrupt),
-    })
+    }))
 }
 
 /// The part of [`State`] the fast layout's codes depend on, for decoding: it moves exactly as
@@ -2380,6 +2412,7 @@ pub(crate) fn decode(
 
 /// [`decode`] into `out`'s memory (its contents are dropped): a buffer the caller reuses is
 /// memory the process has touched already, where a new one takes a page fault every 4 KB.
+#[allow(clippy::too_many_lines)] // one loop over the operations, with its slots in locals
 pub(crate) fn decode_into(
     base: &[u8],
     data: &[u8],
@@ -2455,7 +2488,12 @@ pub(crate) fn decode_into(
         }
         tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
-        let src = read_source(&mut r, &mut sources[ctx], &st)?;
+        let Some(src) = read_source(&mut r, &mut sources[ctx], &st, !approx_layout)? else {
+            // The base's end, to the end of the output.
+            let from = base.len().checked_sub(new_len - out.len()).ok_or(Error::Corrupt)?;
+            out.extend_from_slice(&base[from..]);
+            break;
+        };
         let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len(), !approx_layout)?;
         if len > new_len - out.len() {
             return Err(Error::Corrupt);

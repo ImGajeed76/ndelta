@@ -169,18 +169,22 @@ def smooth(groups):
         out[ctx] = collections.Counter(mixed)
     return out
 
-# The copy-length code "to the end of the output" (fast.rs LEN_REST): frequency REST_FREQ in
-# every non-empty length table, taken from its most frequent code.
+# Codes the dumps do not count, in every non-empty table of their group with a frequency taken
+# from its most frequent code: the copy length "to the end of the output" (fast.rs LEN_REST)
+# and the source "the base's end" (fast.rs SRC_SUFFIX; it ends a delta and costs nothing, so its
+# frequency is the least).
 LEN_REST, REST_FREQ = LEN_CODES, 8
+SRC_SUFFIX, SUFFIX_FREQ = 7 + 3 * LEN_CODES, 1
 
-def emit_tables(groups, count, rest=False):
+def emit_tables(groups, count, extra=None):
     out = ["&["]
     for ctx in range(count):
         freqs = normalize(groups.get(ctx, collections.Counter()))
-        if rest and freqs:
+        if extra and freqs:
+            symbol, freq = extra
             top = max(range(len(freqs)), key=lambda k: freqs[k][1])
-            freqs[top] = (freqs[top][0], freqs[top][1] - REST_FREQ)
-            freqs.append((LEN_REST, REST_FREQ))
+            freqs[top] = (freqs[top][0], freqs[top][1] - freq)
+            freqs.append((symbol, freq))
         body = ", ".join(f"({s}, {f})" for s, f in freqs)
         out.append(f"        &[{body}],")
     out.append("    ]")
@@ -224,8 +228,8 @@ with open(sys.argv[1], "w") as fh:
             fh.write("            " + ", ".join(str(c) for c in lit_ctx[r:r + 16]) + ",\n")
         fh.write("        ],\n")
         fh.write("        runs: " + emit_tables(runs, 6) + ",\n")
-        fh.write("        sources: " + emit_tables(srcs, 7) + ",\n")
-        fh.write("        lengths: " + emit_tables(lens, 6, rest=True) + ",\n")
+        fh.write("        sources: " + emit_tables(srcs, 7, (SRC_SUFFIX, SUFFIX_FREQ)) + ",\n")
+        fh.write("        lengths: " + emit_tables(lens, 6, (LEN_REST, REST_FREQ)) + ",\n")
         fh.write("        literals: " + emit_tables(smooth(lits), LITERAL_CONTEXTS) + ",\n")
         fh.write("    },\n")
     fh.write("];\n")

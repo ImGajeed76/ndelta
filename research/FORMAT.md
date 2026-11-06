@@ -399,7 +399,9 @@ Then per sequence:
   `1 + kind`; then a length code in context of the copy's kind. Source codes: 0–3 the
   repeats, 4 the diagonal, 5 a base copy at the repeat delta position (valid when
   `delta != 0`), 6 a target copy at the previous target distance (valid when it is not 0),
-  then base forward, base backward and target distance codes.
+  then base forward, base backward and target distance codes, and last 415: the copy is the
+  base's end to the end of the output (`base[base_len - rest..]`, `rest` the output still to
+  come; corrupt if `rest > base_len`), with no length code after it.
 
 **Dictionary words.** A group mode of 3 says the delta has words: as the runs group's, every
 table is static and no further modes or descriptions follow; as the literal group's, the
@@ -422,6 +424,12 @@ approximate layout (table set 3) it is the last symbol of the delta, and its dec
 reads no state bits: the decoder takes its entry and stops (an escaped 136 reads its raw bits as
 any escape). Encoders use it for every copy to the end there; in the approximate layout, where
 the copy's fields follow it, for a copy to the end whose length code has at least 3 raw bits.
+Source code 415 (the base's end) is the same outside the approximate layout: every trained
+source table gives it frequency 1, taken from its most frequent code (the escape is 416); it is
+the last symbol of the delta and its entry reads no state bits (an escaped 415 reads its raw
+bits as any escape). In the approximate layout it is corrupt. Encoders use it for every final
+copy that ends at the base's end (most small edits end with one: their final copy's source had
+taken a code and raw distance bits).
 
 ### Second form (table set 3, twice)
 
