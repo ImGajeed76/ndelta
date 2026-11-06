@@ -1317,9 +1317,14 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps());
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice.is_some_and(|c| c.filter == filter::DEX)
-        && let Some(maps) = dex::maps(base, new).filter(|maps| !maps.is_identity())
+        && let Some((maps, remapped)) = dex::maps(base, new)
+            .filter(|maps| !maps.is_identity())
+            .map(|maps| {
+                let remapped = dex::remap(base, &maps, true);
+                (maps, remapped)
+            })
+            .filter(|(_, remapped)| remapped != base)
     {
-        let remapped = dex::remap(base, &maps, true);
         let mut table = Vec::new();
         dex::write_maps(&maps, &mut table);
         let mut delta = vec![filter::FILTER_BYTE];
@@ -1328,14 +1333,10 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         delta.extend_from_slice(&table);
         // Each place the maps change costs the delta without them a literal and a copy to set
         // right, about a byte, so that one can be the smaller only where they change fewer
-        // places than they take bytes; where they change none (entries nothing refers to), it
-        // is their body without them. Coding it wherever the delta came out under 4 KB took
+        // places than they take bytes. Coding it wherever the delta came out under 4 KB took
         // 6-9x the encode of light updates (9-11 MB DEX: L3 1.8-2.9G instructions, 13.5-16.9G
         // with it; 72-240 KB against 0.6-3.9 KB).
         let places = changed_places(base, &remapped, delta.len());
-        if places == 0 {
-            return Unfiltered::Done(encode_at_least_as_small(base, new, options.tuned()));
-        }
         let maps_len = delta.len();
         delta.extend_from_slice(&encode_at_least_as_small(&remapped, new, options.tuned()));
         if places < maps_len {

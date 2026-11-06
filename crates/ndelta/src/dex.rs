@@ -169,14 +169,15 @@ impl<'a> Keys<'a> {
 pub(crate) struct Maps([Vec<Option<u32>>; SPACES], Offsets);
 
 impl Maps {
-    /// Whether every base entry kept its index and every item its offset: remapping would
-    /// change nothing.
+    /// Whether every base entry kept its index or is gone (references to it stay as they
+    /// are) and every item its offset: remapping would change nothing. A changed string of a
+    /// light update (a version name) is gone from the new file without moving the others.
     pub(crate) fn is_identity(&self) -> bool {
         self.1.0.is_empty()
             && self.0.iter().all(|map| {
                 map.iter()
                     .enumerate()
-                    .all(|(i, &m)| m.and_then(|m| usize::try_from(m).ok()) == Some(i))
+                    .all(|(i, &m)| m.is_none_or(|m| usize::try_from(m).ok() == Some(i)))
             })
     }
 
