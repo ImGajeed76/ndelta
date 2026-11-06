@@ -298,7 +298,8 @@ literal run before it. Modes:
 In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 127; bit 2 and
 bit 4 only with bit 0):
 
-- bit 6, **soft sources** (encoders set it at levels 4-6): a fresh base distance (after its
+- bit 6, **soft sources** (encoders set it at levels 4-6, and at level 3 on adaptive codings where it
+  pays for its decoding time): a fresh base distance (after its
   sign) and a fresh target distance (the number coder's case, not repeat, again, older or
   near) code the slot, the modeled mantissa bits and all raw bits but the lowest
   `m = min(raw, 4)` as before; the lowest `m` pick candidate `k` of the `2^m` distances
