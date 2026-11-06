@@ -253,6 +253,7 @@ dependencies = [
  "ndelta-deflate",
  "ndelta-memmem",
  "ndelta-sais",
+ "ndelta-sha256",
  "ndelta-xz",
  "ndelta-zstd",
 ]
@@ -287,10 +288,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndelta-sha256"
+version = "0.1.0"
+
+[[package]]
 name = "ndelta-xz"
 version = "0.1.0"
 dependencies = [
  "liblzma",
+ "ndelta-sha256",
 ]
 
 [[package]]

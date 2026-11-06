@@ -738,9 +738,11 @@ at least 64 entries in them. Filter 7: filter 2 and then the base relocations of
 images (below), at every level when both base and new have an exception table or a base
 relocation directory; encoders no longer write filter 2. Filter 16: Go's function table
 (below), at levels 1 to 3 when both base and new are executables (ELF, PE or Mach-O) with
-one; alone, or plus filter 1, 6 or 7 (17, 22, 23), which then comes after it.
+one; alone, or plus filter 1, 6 or 7 (17, 22, 23), which then comes after it. Filter 8: the
+page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
+delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 16, 17, 22 or 23), for filter 3 the maps
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 16, 17, 22 or 23), for filter 3 the maps
 (below), for filters 16 to 23 two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
@@ -792,6 +794,27 @@ the `nfunc + 1` become their difference from the entry before's (the first's fro
 in the reverse order: the entries by summing, then the records through them. The header stays,
 so the result finds the same table. With filter 1, 6 or 7 (filter 16 plus its number): forward
 this filter first, then the other; undone the other first.
+
+**Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table
+four varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), then the inner delta:
+any delta of this format against the same base except another filter 8 one (its first bytes
+`0x20` and varint 8 are refused). Decoding: decode the inner delta; in its result, table `k`
+has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots = start + limit + gap`, and
+slot `i` becomes the SHA-256 of the bytes from `start + i * 2^page_log` to the next page or to
+`start + limit`, whichever comes first. The data hashed and the slots of all tables must lie
+within the result and apart from each other (no two of the `2 * count` ranges overlap), so
+no slot depends on another and the work is bounded by the result's size; else the delta is
+corrupt. The pages are independent: a decoder may hash them on several threads. The encoder
+writes it for the code directories of a thin or universal Mach-O image's `LC_CODE_SIGNATURE`
+(load command 0x1d: u32 data offset and size; the embedded signature, big-endian: magic
+`FA DE 0C C0`, length, count, then `count` (type, offset) pairs; a code directory: magic
+`FA DE 0C 02`, at +16 the hash offset, +28 the number of code slots, +32 the code limit (+56 a
+u64 one from version 0x20300, if not 0), +36 hash size 32, +37 hash type 2 (SHA-256), +39 the
+page size's log; no scatter vector) whose slots all hold the hashes of their pages, with those
+slots zeroed in the new data it codes: `start` is the slice's offset (0 for a thin image),
+`slots` the directory's offset in the file plus its hash offset. Levels 0-2 do not write it;
+level 3 where `size * (1 + (s - 1) / 20)` is smaller than the delta with the hashes, `s` the
+modelled slowdown of hashing (about 12 cycles a byte on one core); levels 4-6 always.
 
 **Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;

@@ -1,0 +1,441 @@
+//! Code signatures: the page hashes of signed Mach-O images left to the decoder (filter 8).
+//!
+//! Every Mach-O image for ARM64 is signed (the linker signs it ad hoc), many for x86-64 too.
+//! The signature's code directory holds the SHA-256 of each page of the image up to the
+//! signature. An update moves code, so nearly every page changes and with it its hash: 32
+//! bytes no delta can predict (Mach-O ARM64 tuning pairs at level 3: a median 8.7% of the
+//! delta). The encoder zeroes the hashes it has verified in the new data and codes that; the
+//! decoder computes them again from the data it rebuilt, which lies before them.
+
+use crate::prelude::*;
+
+use crate::Error;
+
+/// A table of SHA-256 page hashes: slot `k`, the 32 bytes at `slots + 32 k`, is the hash of the
+/// data from `start + k page` to the next page or to `start + limit`, all before the slots.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Table {
+    start: usize,
+    limit: usize,
+    slots: usize,
+    page_log: u32,
+}
+
+/// Page sizes from 4 KiB (x86-64, most ARM64 images) to 64 KiB (16 KiB: some ARM64 ones).
+const PAGE_LOGS: core::ops::RangeInclusive<u32> = 12..=16;
+/// At most this many tables in a delta (a universal image has one per slice).
+const MAX_TABLES: usize = 64;
+/// Pages hashed per job of the threads that verify or compute them (256 KiB of 4 KiB pages).
+const CHUNK_PAGES: usize = 64;
+/// SHA-256 as `ndelta-sha256` computes it, in thousandths of a nanosecond per byte of one core
+/// (about 12 cycles a byte at the 4.5 a nanosecond [`crate::segment_work`] is fitted at).
+pub(crate) const HASH_WORK: u64 = 2_700;
+
+impl Table {
+    fn page(self) -> usize {
+        1 << self.page_log
+    }
+
+    fn count(self) -> usize {
+        self.limit.div_ceil(self.page())
+    }
+
+    /// Whether the table is as [`read`] accepts it, inside data of `len` bytes.
+    fn fits(self, len: usize) -> bool {
+        PAGE_LOGS.contains(&self.page_log)
+            && self.limit > 0
+            && self.start.checked_add(self.limit).is_some_and(|e| e <= self.slots)
+            && self.count().checked_mul(32).and_then(|n| self.slots.checked_add(n)).is_some_and(|e| e <= len)
+    }
+
+    /// The data slot `k` hashes.
+    fn hashed(self, data: &[u8], k: usize) -> &[u8] {
+        let from = k * self.page();
+        &data[self.start + from..self.start + self.limit.min(from + self.page())]
+    }
+
+    /// Where the slots are.
+    fn slot_bytes(self) -> core::ops::Range<usize> {
+        self.slots..self.slots + 32 * self.count()
+    }
+
+    /// The hashes of the pages, one after the other, on up to `threads` threads
+    /// ([`CHUNK_PAGES`] a job).
+    fn hashes(self, data: &[u8], threads: usize) -> Vec<u8> {
+        let page = |k| ndelta_sha256::sha256(self.hashed(data, k));
+        crate::parallel(self.count().div_ceil(CHUNK_PAGES), threads, |c| {
+            (c * CHUNK_PAGES..self.count().min((c + 1) * CHUNK_PAGES)).flat_map(page).collect::<Vec<u8>>()
+        })
+        .concat()
+    }
+}
+
+fn be32(data: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
+}
+
+fn be64(data: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u64::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
+}
+
+fn le32(data: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32::from_le_bytes(*data.get(at..)?.first_chunk()?)).ok()
+}
+
+/// The page hash tables of the code signatures of `data`, a thin Mach-O image or a universal
+/// one (each slice signed on its own), that are SHA-256 with 32-byte slots, one per page up to
+/// the code limit, after the pages they hash: as the code directories say, not yet verified.
+pub(crate) fn tables(data: &[u8]) -> Vec<Table> {
+    let mut tables = Vec::new();
+    let fat = match data.get(..4) {
+        Some([0xca, 0xfe, 0xba, 0xbe]) => Some(20),
+        Some([0xca, 0xfe, 0xba, 0xbf]) => Some(32),
+        _ => None,
+    };
+    match fat {
+        // At most a few architectures (Java class files share the magic, with a version >= 45
+        // where the count would be).
+        Some(entry) if be32(data, 4).is_some_and(|n| n <= 16) => {
+            for k in 0..be32(data, 4).unwrap_or(0) {
+                let at = 8 + entry * k;
+                let slice = if entry == 20 {
+                    be32(data, at + 8).zip(be32(data, at + 12))
+                } else {
+                    be64(data, at + 8).zip(be64(data, at + 16))
+                };
+                if let Some((offset, size)) = slice {
+                    macho(data, offset, offset.saturating_add(size).min(data.len()), &mut tables);
+                }
+            }
+        }
+        _ => {
+            macho(data, 0, data.len(), &mut tables);
+        }
+    }
+    tables.retain(|t| t.fits(data.len()));
+    tables.truncate(MAX_TABLES);
+    tables
+}
+
+/// [`tables`] of the thin Mach-O image at `data[start..end]`.
+fn macho(data: &[u8], start: usize, end: usize, tables: &mut Vec<Table>) -> Option<()> {
+    let image = data.get(start..end)?;
+    let header = match image.get(..4)? {
+        [0xcf, 0xfa, 0xed, 0xfe] => 32,
+        [0xce, 0xfa, 0xed, 0xfe] => 28,
+        _ => return None,
+    };
+    let mut at = header;
+    let mut signature = None;
+    for _ in 0..le32(image, 16)?.min(4096) {
+        let len = le32(image, at + 4)?;
+        // LC_CODE_SIGNATURE: the signature's offset and size.
+        if le32(image, at)? == 0x1d {
+            signature = Some((le32(image, at + 8)?, le32(image, at + 12)?));
+        }
+        if len < 8 {
+            break;
+        }
+        at = at.checked_add(len)?;
+    }
+    let (offset, size) = signature?;
+    let blob = image.get(offset..offset.checked_add(size)?)?;
+    // The embedded signature: a super blob indexing the code directories among other blobs.
+    if be32(blob, 0)? != 0xfade_0cc0 {
+        return None;
+    }
+    for k in 0..be32(blob, 8)?.min(64) {
+        let at = be32(blob, 16 + 8 * k)?;
+        let Some(directory) = blob.get(at..) else { continue };
+        if be32(directory, 0) != Some(0xfade_0c02) {
+            continue;
+        }
+        let version = be32(directory, 8)?;
+        let mut limit = be32(directory, 32)?;
+        // Scattered pages (an old form) are not hashed in file order.
+        if version >= 0x2_0100 && be32(directory, 44)? != 0 {
+            continue;
+        }
+        if version >= 0x2_0300 && be64(directory, 56)? != 0 {
+            limit = be64(directory, 56)?;
+        }
+        let slots = [offset, at, be32(directory, 16)?].into_iter().try_fold(start, usize::checked_add)?;
+        let table = Table { start, limit, slots, page_log: u32::from(*directory.get(39)?) };
+        // SHA-256 (hash type 2) in 32 bytes, a slot per page.
+        if directory.get(36..38)? == [32, 2]
+            && PAGE_LOGS.contains(&table.page_log)
+            && be32(directory, 28)? == table.limit.div_ceil(table.page())
+            && table.slots.saturating_add(32 * be32(directory, 28)?) <= end
+        {
+            tables.push(table);
+        }
+    }
+    Some(())
+}
+
+/// The tables of `tables` all of whose slots hold the hashes of their pages in `data`, apart
+/// from each other ([`apart`]); hashed on up to `threads` threads.
+pub(crate) fn verified(data: &[u8], tables: Vec<Table>, threads: usize) -> Vec<Table> {
+    let mut tables: Vec<Table> = tables.into_iter().filter(|&t| t.hashes(data, threads) == data[t.slot_bytes()]).collect();
+    // Of tables that overlap, the first.
+    let mut kept: Vec<Table> = Vec::new();
+    tables.retain(|&t| {
+        let keep = apart(&kept.iter().copied().chain([t]).collect::<Vec<_>>());
+        if keep {
+            kept.push(t);
+        }
+        keep
+    });
+    tables
+}
+
+/// Whether no table's hashed data or slots overlap another's or its own: then the decoder's
+/// work is bounded by the output's size, and no slot depends on another.
+fn apart(tables: &[Table]) -> bool {
+    let ranges: Vec<(usize, usize)> = tables
+        .iter()
+        .flat_map(|t| [(t.start, t.start + t.limit), (t.slots, t.slots + 32 * t.count())])
+        .collect();
+    // At most 2 * MAX_TABLES ranges: each against those before it.
+    ranges.iter().enumerate().all(|(i, a)| ranges[..i].iter().all(|b| a.1 <= b.0 || b.1 <= a.0))
+}
+
+/// The slot bytes of `tables` in `new` whose hashes are not among the base's (theirs as
+/// [`tables`] reads them): about what the hashes would cost a delta.
+pub(crate) fn new_slot_bytes(base: &[u8], new: &[u8], tables: &[Table]) -> usize {
+    let mut known: Vec<&[u8]> = self::tables(base)
+        .into_iter()
+        .flat_map(|t| base[t.slot_bytes()].chunks(32))
+        .collect();
+    known.sort_unstable();
+    tables
+        .iter()
+        .flat_map(|t| new[t.slot_bytes()].chunks(32))
+        .filter(|h| known.binary_search(h).is_err())
+        .count()
+        * 32
+}
+
+/// Zeroes the slots of `tables` in `data`; returns what they held.
+pub(crate) fn zero(data: &mut [u8], tables: &[Table]) -> Vec<u8> {
+    let mut kept = Vec::new();
+    for t in tables {
+        let slots = &mut data[t.slot_bytes()];
+        kept.extend_from_slice(slots);
+        slots.fill(0);
+    }
+    kept
+}
+
+/// Puts back the slots [`zero`] took.
+pub(crate) fn restore(data: &mut [u8], tables: &[Table], kept: &[u8]) {
+    let mut at = 0;
+    for t in tables {
+        let n = 32 * t.count();
+        data[t.slot_bytes()].copy_from_slice(&kept[at..at + n]);
+        at += n;
+    }
+}
+
+/// The bytes the decoder hashes for `tables`.
+pub(crate) fn hashed_bytes(tables: &[Table]) -> usize {
+    tables.iter().map(|t| t.limit).sum()
+}
+
+/// Writes `tables` as [`read`] reads them: their count, then per table its start, its code
+/// limit, the gap from the end of the hashed data to the slots, and the page size's log.
+pub(crate) fn write(tables: &[Table], out: &mut Vec<u8>) {
+    crate::write_varint(out, tables.len() as u64);
+    for t in tables {
+        for v in [t.start, t.limit, t.slots - t.start - t.limit, t.page_log as usize] {
+            crate::write_varint(out, v as u64);
+        }
+    }
+}
+
+/// The tables of a delta of filter 8 and the inner delta after them.
+pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
+    let mut used = 0;
+    let mut next = || -> Result<usize, Error> {
+        let (v, n) = crate::read_varint(delta.get(used..).ok_or(Error::Truncated)?)?;
+        used += n;
+        usize::try_from(v).map_err(|_| Error::Corrupt)
+    };
+    let count = next()?;
+    if count > MAX_TABLES {
+        return Err(Error::Corrupt);
+    }
+    let mut tables = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (start, limit, gap, page_log) = (next()?, next()?, next()?, next()?);
+        let slots = start.checked_add(limit).and_then(|e| e.checked_add(gap)).ok_or(Error::Corrupt)?;
+        let page_log = u32::try_from(page_log).map_err(|_| Error::Corrupt)?;
+        tables.push(Table { start, limit, slots, page_log });
+    }
+    Ok((tables, &delta[used..]))
+}
+
+/// Writes the hashes of `tables` into their slots in `data`, the decoded data, on as many
+/// threads as the work is worth.
+pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
+    if !tables.iter().all(|t| t.fits(data.len())) || !apart(tables) {
+        return Err(Error::Corrupt);
+    }
+    // Apart, so in any order.
+    for &t in tables {
+        let jobs = t.count().div_ceil(CHUNK_PAGES);
+        let threads = crate::decode_threads(jobs, (jobs, HASH_WORK * t.limit as u64 / 1000));
+        let hashes = t.hashes(data, threads);
+        data[t.slot_bytes()].copy_from_slice(&hashes);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
+pub(crate) mod tests {
+    use crate::prelude::*;
+
+    /// A thin ARM64 Mach-O image of `pages` 4 KiB pages of code from `seed`, `shift` bytes of
+    /// new code at its start (which changes every page after), signed ad hoc as the linker signs.
+    pub(crate) fn signed(seed: u64, pages: usize, shift: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = vec![0u8; 48];
+        out[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        out[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        out[12] = 2;
+        out[16] = 1;
+        out[20] = 16;
+        out.extend((0..shift).map(|i| (i * 7) as u8));
+        out.extend((0..pages * 4096 - 48 - shift).map(|i| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            if i % 16 < 12 { (i / 64) as u8 } else { (state >> 56) as u8 }
+        }));
+        sign(&mut out);
+        out
+    }
+
+    /// Appends an ad hoc signature of all of `image` (one `LC_CODE_SIGNATURE` at 32, as
+    /// [`signed`] leaves room for).
+    pub(crate) fn sign(image: &mut Vec<u8>) {
+        let limit = image.len();
+        let n = limit.div_ceil(4096);
+        let mut directory = vec![0u8; 96];
+        for (at, v) in [(0, 0xfade_0c02), (4, 96 + 32 * n), (8, 0x2_0400), (16, 96), (20, 88), (28, n), (32, limit)] {
+            directory[at..at + 4].copy_from_slice(&(v as u32).to_be_bytes());
+        }
+        directory[36..40].copy_from_slice(&[32, 2, 0, 12]);
+        directory[88..92].copy_from_slice(b"test");
+        image[32..36].copy_from_slice(&0x1du32.to_le_bytes());
+        image[36..40].copy_from_slice(&16u32.to_le_bytes());
+        image[40..44].copy_from_slice(&(limit as u32).to_le_bytes());
+        image[44..48].copy_from_slice(&((116 + 32 * n) as u32).to_le_bytes());
+        for page in image.chunks(4096) {
+            directory.extend_from_slice(&ndelta_sha256::sha256(page));
+        }
+        let mut blob = Vec::new();
+        for v in [0xfade_0cc0, 20 + directory.len(), 1, 0, 20] {
+            blob.extend_from_slice(&(v as u32).to_be_bytes());
+        }
+        blob.extend_from_slice(&directory);
+        image.extend_from_slice(&blob);
+    }
+
+    #[test]
+    fn verified_tables_only() {
+        let image = signed(1, 12, 0);
+        let tables = super::tables(&image);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(super::verified(&image, tables.clone(), 2), tables);
+        let mut wrong = image.clone();
+        wrong[9000] ^= 1;
+        assert_eq!(super::verified(&wrong, super::tables(&wrong), 1), []);
+        // A universal image: two slices, each signed on its own.
+        let slices = [signed(2, 3, 0), signed(3, 5, 0)];
+        let mut fat = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2];
+        let mut at = 0x4000;
+        for s in &slices {
+            for v in [0x0100_000c, 0, at, s.len(), 14] {
+                fat.extend_from_slice(&(v as u32).to_be_bytes());
+            }
+            at = (at + s.len()).next_multiple_of(0x4000);
+        }
+        for s in &slices {
+            fat.resize(fat.len().next_multiple_of(0x4000), 0);
+            fat.extend_from_slice(s);
+        }
+        let tables = super::tables(&fat);
+        assert_eq!(super::verified(&fat, tables.clone(), 2).len(), 2);
+        let base = signed(4, 8, 0);
+        // Level 3 weighs the hashing against an unrelated base's delta; level 5 takes it.
+        for level in [3, 5] {
+            let delta = crate::encode_one(&base, &fat, crate::Options::level(level));
+            if level == 5 {
+                assert_eq!(delta[..2], [crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8]);
+            }
+            assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), fat);
+        }
+    }
+
+    #[test]
+    fn hashes_left_to_the_decoder() {
+        let (base, new) = (signed(5, 40, 0), signed(5, 40, 24));
+        for level in 1..=6 {
+            let options = crate::Options::level(level).threads(2);
+            let delta = crate::encode_one(&base, &new, options);
+            assert_eq!(delta[0] == crate::filter::FILTER_BYTE, level >= 3, "level {level}");
+            assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
+            let (mut b, mut n) = (base.clone(), new.clone());
+            assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
+            assert!(b == base && n == new);
+            assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
+            assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
+            if level >= 3 {
+                let plain = crate::encode_inner(&base, &new, options);
+                assert!(delta.len() + 40 * 32 - 64 < plain.len(), "level {level}: {} {}", delta.len(), plain.len());
+            }
+        }
+    }
+
+    #[test]
+    fn bad_tables_refused() {
+        let base = vec![7u8; 9000];
+        let new: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let inner = crate::encode_inner(&base, &new, crate::Options::level(3));
+        // Start, limit, gap to the slots, page log.
+        let table = |t: &[&[u64]]| {
+            let mut d = vec![crate::filter::FILTER_BYTE, 8];
+            crate::write_varint(&mut d, t.len() as u64);
+            for v in t.iter().flat_map(|t| t.iter()) {
+                crate::write_varint(&mut d, *v);
+            }
+            d.extend_from_slice(&inner);
+            d
+        };
+        let good = table(&[&[0, 16_384, 100, 12]]);
+        let out = crate::decode_one(&base, &good, usize::MAX).unwrap();
+        assert_eq!(out[..16_484], new[..16_484]);
+        assert_eq!(out[16_484..16_484 + 32], ndelta_sha256::sha256(&new[..4096]));
+        for bad in [
+            table(&[&[0, 16_384, 3900, 12]]),
+            table(&[&[0, 16_384, 100, 11]]),
+            table(&[&[0, 16_384, 100, 17]]),
+            table(&[&[0, 16_384, 100, 200]]),
+            table(&[&[0, 0, 100, 12]]),
+            table(&[&[0, 8192, 0, 12], &[4096, 4096, 100, 12]]),
+            table(&[&[0, 4096, 0, 12], &[0, 4096, 1000, 12]]),
+            table(&[&[u64::MAX, 1, 1, 12]]),
+            table(&[&[0, 1 << 62, 1 << 62, 12]]),
+            table(&[&[1 << 40, 4096, 0, 12]]),
+        ] {
+            assert!(crate::decode_one(&base, &bad, usize::MAX).is_err());
+        }
+        let mut many = vec![crate::filter::FILTER_BYTE, 8, 65];
+        many.extend_from_slice(&[0; 300]);
+        assert!(crate::decode_one(&base, &many, usize::MAX).is_err());
+        // Filter 8 around filter 8 is not a delta.
+        let mut nested = good[..good.len() - inner.len()].to_vec();
+        nested.extend_from_slice(&good);
+        assert!(crate::decode_one(&base, &nested, usize::MAX).is_err());
+    }
+}

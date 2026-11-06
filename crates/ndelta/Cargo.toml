@@ -13,6 +13,8 @@ rust-version.workspace = true
 
 [dependencies]
 ndelta-sais = { path = "../ndelta-sais", version = "0.1.0" }
+# Code signatures' page hashes, recomputed by the decoder (`codesign.rs`).
+ndelta-sha256 = { path = "../ndelta-sha256", version = "0.1.0" }
 ndelta-memmem = { path = "../ndelta-memmem", version = "0.1.0", default-features = false }
 ndelta-deflate = { path = "../ndelta-deflate", version = "0.1", optional = true, default-features = false }
 # Rebuilt xz streams must come out as liblzma 5.8 writes them: ndelta-xz does.

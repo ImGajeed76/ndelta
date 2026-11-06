@@ -1,0 +1,14 @@
+[package]
+name = "ndelta-sha256"
+version = "0.1.0"
+description = "SHA-256 in safe Rust, no_std (ndelta's own)"
+repository = "https://github.com/ImGajeed76/ndelta"
+keywords = ["sha256", "hash", "digest"]
+categories = ["cryptography", "no-std"]
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

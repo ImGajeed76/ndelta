@@ -10,6 +10,9 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+ndelta-sha256 = { path = "../ndelta-sha256", version = "0.1.0" }
+
 [features]
 default = ["std"]
 # Blocks of multithreaded streams coded in parallel; without it the crate is `no_std`.

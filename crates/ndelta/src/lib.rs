@@ -36,6 +36,7 @@ mod cm;
 #[path = "cm_stub.rs"]
 mod cm;
 mod codec;
+mod codesign;
 #[cfg(feature = "jvm")]
 mod dex;
 #[cfg(all(feature = "containers", feature = "jvm"))]
@@ -393,6 +394,7 @@ const fn parse_header(head: u64) -> (u64, u64) {
 /// for, else one per [`THREAD_WORK`] of the work all are likely to take, at most one per segment
 /// and per core (`NDT_DTHREADS` sets the count, research). Each thread costs CPU time: its own
 /// output buffers and maps (page faults) and cold caches.
+#[inline(never)]
 pub(crate) fn decode_threads(segments: usize, (read, work): (usize, u64)) -> usize {
     let threads = match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => {
@@ -457,6 +459,33 @@ const SEPARATED_WORK: u64 = 204;
 const SEPARATED_CODED_WORK: u64 = 3_860;
 const APPROX_WORK: u64 = 3_305;
 const APPROX_CODED_WORK: u64 = 75_400;
+
+/// About how long one core takes to decode `delta`, a delta of `new_len` bytes against a
+/// `base_len`-byte base without its version byte, in nanoseconds ([`segment_work`] of its
+/// segments, through a table filter); a layer it does not model (containers, transforms) is
+/// taken to decode as fast as the fast layout, so that a slower decode is not taken for one
+/// whose time is not known (a Go program's container delta at level 3 decoded at 3.2 cycles a
+/// byte: prometheus 3.13.4 -> 3.15.0, Mach-O ARM64).
+pub(crate) fn delta_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
+    let unknown = FAST_WORK * new_len as u64 / 1000;
+    let delta = match delta.split_first() {
+        Some((&filter::FILTER_BYTE, rest)) => match filter::split(rest) {
+            Ok((choice, inner)) if filter::in_place(choice.filter) => inner,
+            _ => return unknown,
+        },
+        _ => delta,
+    };
+    let Some((head, used)) = delta.first().filter(|&&b| b & 3 == 2).and_then(|_| read_varint(delta).ok()) else {
+        return unknown;
+    };
+    let (layout, body) = (parse_header(head).0, &delta[used..]);
+    if layout != LAYOUT_SEGMENTED {
+        return segment_work(layout, body, new_len);
+    }
+    segment_parts(base_len, body, new_len).map_or(unknown, |(segment, parts)| {
+        parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units * segment)).sum()
+    })
+}
 
 /// Threads a decoding step that splits its work by core may use: as many as
 /// [`set_decode_threads`] asked for, else one per core.
@@ -853,6 +882,8 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
             let (len, used) = read_varint(inner)?;
             let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
             inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
+        } else if choice == filter::MACHO_SIGNATURE {
+            codesign::read(inner)?.1
         } else {
             inner
         };
@@ -1101,6 +1132,16 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
     }
+    if let Some(signed) = Signed::of(base, new, options)
+        && let Some(delta) = signed.encode(&mut new.to_vec(), options, |new| encode_inner(base, new, options))
+    {
+        return delta;
+    }
+    encode_inner(base, new, options)
+}
+
+/// [`encode_one`] after the code signature filter.
+fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;
@@ -1131,6 +1172,16 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
     }
+    if let Some(signed) = Signed::of(base, new, options)
+        && let Some(delta) = signed.encode(new, options, |new| encode_inner_mut(base, new, options))
+    {
+        return delta;
+    }
+    encode_inner_mut(base, new, options)
+}
+
+/// [`encode_with_mut`] after the code signature filter.
+fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;
@@ -1159,6 +1210,70 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
         }
     }
 }
+
+/// The code signatures of a new version whose page hashes the decoder may compute
+/// ([`codesign`]): their tables, verified, and the slot bytes not among the base's hashes.
+struct Signed {
+    tables: Vec<codesign::Table>,
+    saved: usize,
+    base_len: usize,
+}
+
+impl Signed {
+    /// `new`'s signatures, where the level recomputes them ([`Signed::price`]) and they would
+    /// save more than they take to describe.
+    fn of(base: &[u8], new: &[u8], options: Options) -> Option<Self> {
+        Self::price(options.tuned().level)?;
+        let tables = codesign::tables(new);
+        if tables.is_empty() {
+            return None;
+        }
+        let tables = codesign::verified(new, tables, options.thread_count());
+        let saved = codesign::new_slot_bytes(base, new, &tables);
+        (saved > SIGNED_MIN_SAVED).then_some(Self { tables, saved, base_len: base.len() })
+    }
+
+    /// How a level weighs the decoder's hashing time (about 12 cycles a byte of the image, as
+    /// much as decoding a level 3 delta of an executable takes, 5-10x levels 1-2's): not at
+    /// all at levels 4-6 (`Some(0)`: size first), at level 3 as its other choices
+    /// ([`encode::SLOWDOWN_PRICE`]); levels 0-2 leave the hashes in the delta (`None`):
+    /// under level 2's size times decode time rule they would have to be most of the delta.
+    /// `NDT_CODESIGN` (research): 0 never, 2 at every level by size alone.
+    fn price(level: u8) -> Option<u64> {
+        match tune::get("CODESIGN", 1) {
+            0 => None,
+            2 => Some(0),
+            _ => match level {
+                0..=2 => None,
+                DEFAULT_LEVEL => Some(encode::SLOWDOWN_PRICE as u64),
+                _ => Some(0),
+            },
+        }
+    }
+
+    /// The delta of `new` with the slots zeroed, coded by `encode` (`new` is as it was when
+    /// this returns) and wrapped in filter 8, where its size with the hashing time priced as
+    /// the level does beats that of the delta with the hashes (`saved` bytes larger, decoding
+    /// as fast as the inner delta); else `None`.
+    fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Vec<u8>) -> Option<Vec<u8>> {
+        let price = Self::price(options.tuned().level)?;
+        let kept = codesign::zero(new, &self.tables);
+        let inner = encode(new);
+        codesign::restore(new, &self.tables, &kept);
+        let mut delta = vec![filter::FILTER_BYTE];
+        write_varint(&mut delta, filter::MACHO_SIGNATURE);
+        codesign::write(&self.tables, &mut delta);
+        delta.extend_from_slice(&inner);
+        // `size (1 + (s - 1) / price) < size + saved` for the slowdown `s` hashing adds.
+        let hashing = u128::from(codesign::HASH_WORK) * codesign::hashed_bytes(&self.tables) as u128 / 1000;
+        let time = u128::from(delta_work(&inner, self.base_len, new.len()));
+        let pays = price == 0 || delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time;
+        pays.then_some(delta)
+    }
+}
+
+/// Signatures whose new hashes come to fewer bytes than this stay in the delta.
+const SIGNED_MIN_SAVED: usize = 64;
 
 /// What [`unfiltered`] leaves: the delta, or the filter to try and the delta so far (empty
 /// if there is none to compare with).
@@ -1845,8 +1960,13 @@ impl Buffers {
     }
 }
 
-/// Decodes the independent segments of a large delta in parallel.
-fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+/// A segment of a segmented delta: where its base cursor starts, its layout, its body and how
+/// many segments it covers.
+type Part<'a> = (usize, u64, &'a [u8], usize);
+
+/// The segment size and the segments of a segmented delta's body `data` (after its header) for
+/// `new_len` bytes from a `base_len`-byte base.
+fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize, Vec<Part<'_>>), Error> {
     let mut pos = 0;
     let next = |pos: &mut usize| -> Result<u64, Error> {
         let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
@@ -1864,7 +1984,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
     while covered < count {
         let cursor = usize::try_from(next(&mut pos)?)
             .ok()
-            .filter(|&c| c <= base.len())
+            .filter(|&c| c <= base_len)
             .ok_or(Error::Corrupt)?;
         let word = next(&mut pos)?;
         let (units, layout) = if word & 3 == LAYOUT_SEGMENTED {
@@ -1888,6 +2008,12 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>,
         parts.push((cursor, layout, body, units));
         covered += units;
     }
+    Ok((segment, parts))
+}
+
+/// Decodes the independent segments of a large delta in parallel.
+fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+    let (segment, parts) = segment_parts(base.len(), data, new_len)?;
     // Each segment is copied into place by the thread that decoded it: copying them all
     // afterwards, on one thread, took as long as decoding on several. A zeroed allocation this
     // large comes from fresh pages, so zeroing it costs about nothing.
@@ -1948,6 +2074,12 @@ pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize)
 pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
+        if choice.filter == filter::MACHO_SIGNATURE {
+            let (tables, inner) = signed_inner(inner)?;
+            let mut out = decode_one_mut(base, inner, limit)?;
+            codesign::fill(&mut out, &tables)?;
+            return Ok(out);
+        }
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             choice.apply(base, 0, true);
             let out = decode_one(base, inner, limit);
@@ -1960,6 +2092,16 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
         }
     }
     decode_one(base, delta, limit)
+}
+
+/// The page hash tables of a delta of [`filter::MACHO_SIGNATURE`] and its inner delta, which
+/// may be any other.
+fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8]), Error> {
+    let (tables, inner) = codesign::read(delta)?;
+    if inner.first() == Some(&filter::FILTER_BYTE) && read_varint(&inner[1..])?.0 == filter::MACHO_SIGNATURE {
+        return Err(Error::Corrupt);
+    }
+    Ok((tables, inner))
 }
 
 /// The data a delta rebuilds from one earlier version.
@@ -1982,6 +2124,12 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             }
             #[cfg(not(feature = "containers"))]
             return Err(Error::MissingFeature("containers"));
+        }
+        if choice == filter::MACHO_SIGNATURE {
+            let (tables, inner) = signed_inner(inner)?;
+            let mut out = decode_one(base, inner, limit)?;
+            codesign::fill(&mut out, &tables)?;
+            return Ok(out);
         }
         if choice == filter::DEX {
             let (len, used) = read_varint(inner)?;

@@ -5935,7 +5935,7 @@ fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): 
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
-const SLOWDOWN_PRICE: usize = 20;
+pub(crate) const SLOWDOWN_PRICE: usize = 20;
 
 /// Level 1's [`Config::slowdown_price`], from its fast-layout slack as level 3's: 25% for 1.6x
 /// (`0.6 / 25% = 2.4`, rounded toward speed; level 2 codes text in the fast layout only).

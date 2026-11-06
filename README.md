@@ -716,9 +716,9 @@ for byte, so a change to the format cannot slip in unnoticed.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, deflate, xz and zstd streams are
-ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-deflate`,
-`ndelta-xz`, `ndelta-zstd`); there are no third-party dependencies and no C code. The compiled
+MIT. See [LICENSE](LICENSE). Suffix arrays, substring search, SHA-256, deflate, xz and zstd streams
+are ndelta's own crates in this workspace (`ndelta-sais`, `ndelta-memmem`, `ndelta-sha256`,
+`ndelta-deflate`, `ndelta-xz`, `ndelta-zstd`); there are no third-party dependencies and no C code. The compiled
 library is about 1.5 MB (encoder and decoder with the default features; the decoder alone
 1.04 MB). The format is described in [research/FORMAT.md](research/FORMAT.md). Ideas this work builds on are credited in
 [research/CREDITS.md](research/CREDITS.md). The static dictionary's words are brotli's (MIT; its notice is in

@@ -461,6 +461,37 @@ fn dex(strings: &[String], seed: u64) -> Vec<u8> {
     d
 }
 
+/// A thin ARM64 Mach-O image of `pages` 4 KiB pages from `seed` (`shift` new bytes at the
+/// start, which change every page after), signed ad hoc: one `LC_CODE_SIGNATURE` whose code
+/// directory hashes every page with SHA-256.
+fn macho_signed(seed: u64, pages: usize, shift: usize) -> Vec<u8> {
+    let mut out = vec![0u8; 48];
+    out[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    out[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+    out[12] = 2;
+    out[16] = 1;
+    out[20] = 16;
+    out.extend((0..shift).map(|i| (i * 7) as u8));
+    let noise = binary(seed, pages * 4096);
+    out.extend(noise[..pages * 4096 - 48 - shift].iter().enumerate().map(|(i, &b)| if i % 16 < 12 { (i / 64) as u8 } else { b }));
+    let (limit, n) = (out.len(), pages);
+    for (at, v) in [(32, 0x1d), (36, 16), (40, limit), (44, 116 + 32 * n)] {
+        out[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+    let mut blob = Vec::new();
+    for v in [0xfade_0cc0, 116 + 32 * n, 1, 0, 20, 0xfade_0c02, 96 + 32 * n, 0x2_0400, 0, 96, 88, 0, n, limit] {
+        blob.extend_from_slice(&(v as u32).to_be_bytes());
+    }
+    blob.extend_from_slice(&[32, 2, 0, 12]);
+    blob.resize(20 + 88, 0);
+    blob.extend_from_slice(b"test\0\0\0\0");
+    for page in out.chunks(4096) {
+        blob.extend_from_slice(&ndelta_sha256::sha256(page));
+    }
+    out.extend_from_slice(&blob);
+    out
+}
+
 /// The cases with layers: name, base, new.
 fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let (a, b) = (text(11, 300), text(12, 300));
@@ -500,6 +531,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     cases.push(("macho-x64", macho_x64(52, 0, &table), macho_x64(52, 40, &table)));
     cases.push(("elf-arm64", elf_arm64(53, 0, &table), elf_arm64(53, 40, &table)));
     cases.push(("go-functab", go_elf(54, 0, &table), go_elf(54, 3, &table)));
+    cases.push(("macho-signed", macho_signed(55, 24, 0), macho_signed(55, 24, 24)));
     let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
     let mut rows2 = rows.clone();
     for r in &mut rows2[20..28] {
