@@ -939,7 +939,7 @@ impl<'a> Deflater<'a> {
             };
             self.ins_h = h as usize & self.hash_mask;
         } else {
-            self.update_hash(self.window[at + MIN_MATCH - 1]);
+            self.update_hash(self.window[(at & (POS - 1)) + MIN_MATCH - 1]);
         }
         let head = self.head[self.ins_h];
         self.prev[at & (POS - 1)] = [head, self.prev[usize::from(head)][0]];
@@ -1201,7 +1201,7 @@ impl<'a> Deflater<'a> {
                     self.update_hash(self.window[self.strstart + 1]);
                 }
             } else {
-                full = self.literal(self.window[self.strstart]);
+                full = self.literal(self.window[self.strstart & (POS - 1)]);
                 self.roll(self.strstart, 1);
                 self.lookahead -= 1;
                 self.strstart += 1;
@@ -1299,7 +1299,7 @@ impl<'a> Deflater<'a> {
                     self.end_block(synced);
                 }
             } else if self.match_available {
-                let full = self.literal(self.window[self.strstart - 1]);
+                let full = self.literal(self.window[(self.strstart - 1) & (POS - 1)]);
                 let synced = self.synced();
                 if full || synced {
                     self.end_block(synced);
