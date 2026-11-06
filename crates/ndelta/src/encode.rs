@@ -2541,6 +2541,13 @@ impl Parser<'_> {
             if p >= self.base.len() || st.reps.contains(&p) {
                 return;
             }
+            // Fewer matching bytes make no candidate, and no run in which `i` lies this far
+            // from the end (a run's bytes all match): on executables, half the lookups.
+            if let (Some(a), Some(b)) = (self.base.get(p..p + MIN_BASE_COPY), rest.get(..MIN_BASE_COPY))
+                && a != b
+            {
+                return;
+            }
             if let Some((from, end)) = runs.get(floor, p, i) {
                 if end - i >= MIN_BASE_COPY {
                     known.set(known.get().max(end - from));
