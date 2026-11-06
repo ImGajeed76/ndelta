@@ -2848,6 +2848,15 @@ pub(crate) enum LiteralMode {
 /// Bits of the separated layout's header that hold the literal mode.
 pub(crate) const MODE_BITS: u32 = 3;
 
+/// Whether a separated layout's `body` codes its literals inline by context mixing (tests).
+#[cfg(all(test, feature = "cm"))]
+pub(crate) fn mixes_contexts(body: &[u8]) -> bool {
+    crate::read_varint(body).is_ok_and(|(head, _)| {
+        LiteralMode::from_bits(head & ((1 << MODE_BITS) - 1)).is_ok_and(LiteralMode::inline)
+            && usize::try_from(head >> MODE_BITS).ok().and_then(InlineModels::from_bits).is_some_and(|m| m.cm)
+    })
+}
+
 impl LiteralMode {
     pub(crate) fn from_bits(bits: u64) -> Result<Self, Error> {
         match bits {

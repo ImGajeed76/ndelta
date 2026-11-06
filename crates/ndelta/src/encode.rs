@@ -2301,6 +2301,7 @@ impl Config {
                 sa_side: 8,
                 sa_steps: 128,
                 nice: 256,
+                slowdown_cap: SMALLEST_SLOWDOWN_CAP,
                 ..Self::level(5)
             },
         };
@@ -7132,10 +7133,16 @@ pub(crate) fn capped_at(site: u8, cap: u16, pays: bool, time: u64, fastest: u64)
 /// may decode half again as slowly as the fastest candidate for a smaller delta.
 const LEVEL4_SLOWDOWN_CAP: u16 = 150;
 
-/// The [`Config::slowdown_cap`] of levels 5 and 6, which put size first: four times the fastest
+/// The [`Config::slowdown_cap`] of level 5, which puts size first: four times the fastest
 /// candidate's decoding time. Before, nothing bounded it: 24 of 5,650 tuning text deltas at
 /// level 5 decoded 4-19x as slowly as the fastest candidate (LOG 2026-11-06 core round 15).
 const SIZE_SLOWDOWN_CAP: u16 = 400;
+
+/// Level 6's [`Config::slowdown_cap`]: the smallest deltas, slower to decode, ten times the
+/// fastest candidate's time. Context mixing, which makes them the smallest, decodes about 2.4 K
+/// cycles a literal: under level 5's 4x cap it was refused on two thirds of the tuning text
+/// pairs and level 6 came within 1.1% of level 5 (LOG 2026-11-06 core round 17).
+const SMALLEST_SLOWDOWN_CAP: u16 = 1000;
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).

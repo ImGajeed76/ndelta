@@ -2509,6 +2509,50 @@ mod tests {
         assert!(decode_one(&base, &delta, new.len() - 1).is_err());
     }
 
+    /// Whether a segment of `layout` coded as `body` codes its literals by context mixing.
+    #[cfg(feature = "cm")]
+    fn context_mixed(layout: u64, body: &[u8]) -> bool {
+        layout == LAYOUT_SEPARATED && codec::mixes_contexts(body)
+    }
+
+    /// Level 6 codes the literals of a moved and extended text by context mixing (within its
+    /// cap, ten times the fastest candidate's decoding time), level 5 never: the decoder's
+    /// context-mixing path stays covered by a delta the encoder writes.
+    #[cfg(feature = "cm")]
+    #[test]
+    fn level_6_mixes_contexts() {
+        let text = |seed: u64, lines: usize| -> Vec<u8> {
+            let words = ["let", "value", "count", "fn", "return", "if", "else", "result", "name", "index", "{", "}", "=", ";"];
+            let mut state = seed;
+            let mut out = Vec::new();
+            for _ in 0..lines {
+                for _ in 0..6 {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    out.extend_from_slice(words[(state >> 40) as usize % words.len()].as_bytes());
+                    out.push(b' ');
+                }
+                out.push(b'\n');
+            }
+            out
+        };
+        let base = text(1, 700);
+        let mut new = base[6000..].to_vec();
+        new.extend_from_slice(&base[..6000]);
+        new.extend_from_slice(&text(2, 40));
+        for level in [5, 6] {
+            let delta = encode_one(&base, &new, Options::level(level).threads(1));
+            let (head, used) = read_varint(&delta).unwrap();
+            let (layout, body) = (parse_header(head).0, &delta[used..]);
+            let mixed = if layout == LAYOUT_SEGMENTED {
+                segment_parts(base.len(), body, new.len()).unwrap().1.iter().any(|&(_, layout, body, _)| context_mixed(layout, body))
+            } else {
+                context_mixed(layout, body)
+            };
+            assert_eq!(mixed, level == 6, "level {level}");
+            assert_eq!(decode(&base, &delta).unwrap(), new);
+        }
+    }
+
     /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first
     /// `joined` segments coded as one entry, the others alone.
     fn grouped(base: &[u8], new: &[u8], log: u32, joined: usize) -> Vec<u8> {

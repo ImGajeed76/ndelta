@@ -518,20 +518,18 @@ pub(crate) mod tests {
     #[test]
     fn hashes_left_to_the_decoder() {
         let base = signed(5, 40, 0);
-        // A small delta of 40 signed pages keeps them at every level: hashing would slow its
-        // decoding more than the level's cap allows (`Config::capped`). Pages of new code (a
-        // larger delta, slower to decode) take the filter from level 5 (cap 4x), never at
-        // levels 1-2.
-        for (seed, from) in [(5, None), (6, Some(5))] {
+        // A small delta of 40 signed pages keeps them up to level 5: hashing would slow its
+        // decoding more than the level's cap allows (`Config::capped`); level 6 (10x) takes the
+        // filter. Pages of new code (a larger delta, slower to decode) take it from level 5
+        // (4x), never at levels 1-2 (levels 3-4: as the price and the model decide).
+        for (seed, from, sure) in [(5, 6, 1..=6), (6, 5, 1..=2)] {
             let new = signed(seed, 40, 24);
             for level in 1..=6 {
                 let options = crate::Options::level(level).threads(2);
                 let delta = crate::encode_one(&base, &new, options);
                 let filtered = delta[0] == crate::filter::FILTER_BYTE;
-                match from {
-                    None => assert!(!filtered, "level {level}"),
-                    Some(from) if level <= 2 || level >= from => assert_eq!(filtered, level >= from, "level {level}"),
-                    Some(_) => {}
+                if sure.contains(&level) || level >= from {
+                    assert_eq!(filtered, level >= from, "level {level}");
                 }
                 assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
                 let (mut b, mut n) = (base.clone(), new.clone());
