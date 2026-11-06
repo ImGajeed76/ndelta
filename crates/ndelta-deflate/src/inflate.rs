@@ -389,23 +389,38 @@ impl Table {
                 *o += 1;
             }
         }
-        self.fast.fill(0);
-        let mut next = first;
-        for (sym, &l) in lengths.iter().enumerate() {
-            let l = u32::from(l);
-            if l == 0 || l > FAST_BITS {
+        // Codes go out most significant bit first, so the table is indexed by them reversed.
+        // Each code is written once, in canonical order, into a table as wide as the code; the
+        // table is doubled whenever the codes get longer (libdeflate's way).
+        let fast = &mut self.fast;
+        fast[..2].fill(0);
+        let mut width = 2;
+        // The next code, bit-reversed.
+        let mut rev = 0usize;
+        'fill: for len in 1..=FAST_BITS {
+            let n = usize::from(count[len as usize]);
+            if n == 0 {
                 continue;
             }
-            let c = next[l as usize];
-            next[l as usize] += 1;
-            // Codes go out most significant bit first: the table is indexed by them reversed.
-            let rev = c.reverse_bits() >> (32 - l);
-            let entry = self.entries[sym] | l;
-            let mut i = rev as usize;
-            while i < self.fast.len() {
-                self.fast[i] = entry;
-                i += 1 << l;
+            while width < 1 << len {
+                fast.copy_within(..width, width);
+                width *= 2;
             }
+            let at = usize::from(index[len as usize]);
+            for &sym in &self.symbols[at..at + n] {
+                fast[rev] = self.entries[usize::from(sym)] | len;
+                let zeros = rev ^ ((1 << len) - 1);
+                if zeros == 0 {
+                    // The code is complete.
+                    break 'fill;
+                }
+                let bit = 1 << zeros.ilog2();
+                rev = rev & (bit - 1) | bit;
+            }
+        }
+        while width < fast.len() {
+            fast.copy_within(..width, width);
+            width *= 2;
         }
         (self.first, self.index, self.count, self.empty) = (first, index, count, total == 0);
         Ok(())
@@ -438,14 +453,16 @@ impl Table {
     }
 
     /// The entry and length of the code longer than `FAST_BITS` that `buf` starts with:
-    /// canonical decoding.
+    /// canonical decoding from `FAST_BITS + 1` bits on (no shorter code starts with these bits,
+    /// or their entry would be there).
     #[inline(always)]
     fn decode_long_here(&self, buf: u64) -> Result<(u32, u32), Error> {
         if self.empty {
             return Err(Error::Corrupt);
         }
-        let mut code = 0u32;
-        for len in 1..16 {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut code = (buf as u32 & ((1 << FAST_BITS) - 1)).reverse_bits() >> (32 - FAST_BITS);
+        for len in FAST_BITS + 1..16 {
             #[allow(clippy::cast_possible_truncation)]
             {
                 code = code << 1 | (buf >> (len - 1)) as u32 & 1;
