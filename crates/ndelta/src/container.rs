@@ -1673,6 +1673,8 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
         return None;
     }
     let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
+    #[cfg(feature = "knobs")]
+    count_deflate("zf", settings.level, plain.len());
     let threads = crate::decode_cores();
     ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, crate::tune::get("FOLLOW_WIDTH", 2) * threads, |n, f| crate::parallel(n, threads, f))
 }
@@ -1680,6 +1682,8 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
 /// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]).
 fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
+    #[cfg(feature = "knobs")]
+    count_deflate("zl", recipe.settings.level, plain.len());
     if recipe.chunks.is_some() && threads > 1 {
         return ndelta_deflate::zlib::deflate_recipe_with(plain, recipe, |n, f| crate::parallel(n, threads, f));
     }
@@ -1890,6 +1894,8 @@ pub(crate) fn decode(
         corrections_at = these.end;
         pieces.push((raw, kind, plain, these));
     }
+    #[cfg(feature = "knobs")]
+    count_decode(base.len(), new_len, &places, &ranges, &pieces);
     let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
@@ -1915,6 +1921,40 @@ pub(crate) fn decode(
         return Err(Error::Corrupt);
     }
     Ok(assemble(body, &pieces, &streams, at..split, new_len))
+}
+
+/// Research (`NDT_DSTAT`): plain bytes deflated again by zlib's method at `level`, as `how`
+/// (`zl` from the settings alone, `zf` following a base stream's tokens).
+#[cfg(feature = "knobs")]
+fn count_deflate(how: &str, level: u8, plain: usize) {
+    const LEVELS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    crate::tune::work::add(how, &[(LEVELS[usize::from(level.min(9))], plain as u64)]);
+}
+
+/// Research (`NDT_DSTAT`): a container decode's own work: the base's streams inflated (where
+/// they are and their plain text) and the new data's rebuilt, by kind.
+#[cfg(feature = "knobs")]
+fn count_decode(base: usize, new_len: usize, places: &[(usize, usize, bool, usize)], ranges: &[core::ops::Range<usize>], pieces: &[Piece]) {
+    let png: usize = places.iter().zip(ranges).filter(|(p, _)| p.2).map(|(_, r)| r.len()).sum();
+    let mut counts = vec![
+        ("decodes", 1),
+        ("base", base as u64),
+        ("out", new_len as u64),
+        ("bstreams", places.len() as u64),
+        ("bpacked", places.iter().map(|p| p.1).sum::<usize>() as u64),
+        ("bplain", ranges.iter().map(core::ops::Range::len).sum::<usize>() as u64),
+        ("bpng", png as u64),
+    ];
+    for (_, kind, plain, these) in pieces {
+        let name = match kind {
+            _ if kind.png() => "png",
+            Kind::Xz => "xz",
+            Kind::Zstd => "zstd",
+            _ => "doc",
+        };
+        counts.extend([("pieces", 1), ("fixes", these.len() as u64), (name, plain.len() as u64)]);
+    }
+    crate::tune::work::add("cont", &counts);
 }
 
 /// Where a stream's raw bytes before it, plain text and rebuilding bytes are in a container

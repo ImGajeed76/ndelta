@@ -1045,6 +1045,8 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     if len > limit {
         return Err(Error::TooLarge);
     }
+    #[cfg(feature = "knobs")]
+    let base_original = base;
     let t_base;
     let base = if base_run == 0 {
         base
@@ -1053,7 +1055,28 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
         &t_base[..]
     };
     let t = crate::decode_one_with(base, inner, transformed_limit(len), spare)?;
-    untransform(&t, len)
+    let font = untransform(&t, len);
+    #[cfg(feature = "knobs")]
+    {
+        let glyf = |d: &[u8]| sfnt(d).map_or((0, 0), |s| (s.glyf.1 as u64, s.glyphs as u64));
+        let (bglyf, bglyphs) = if base_run == 0 { (0, 0) } else { glyf(base_original) };
+        let (nglyf, nglyphs) = font.as_deref().map_or((0, 0), glyf);
+        crate::tune::work::add(
+            "font",
+            &[
+                ("decodes", 1),
+                ("base", if base_run == 0 { 0 } else { base_original.len() as u64 }),
+                ("bglyf", bglyf),
+                ("bglyphs", bglyphs),
+                ("tbase", base.len() as u64),
+                ("tnew", t.len() as u64),
+                ("out", len as u64),
+                ("nglyf", nglyf),
+                ("nglyphs", nglyphs),
+            ],
+        );
+    }
+    font
 }
 
 /// The most a font of `len` bytes may take transformed: a little more than the font for real
