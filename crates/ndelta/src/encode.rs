@@ -2295,9 +2295,14 @@ const GREEDY_PREFIX: usize = 256 << 10;
 const GREEDY_FAR_STRIDE: usize = 4;
 /// ...at most this many positions of it (the stride grows on large data).
 const GREEDY_FAR_POSITIONS: usize = 1 << 20;
-/// Nanoseconds a position of a window's prefill takes ([`Shared::prefix_pays`]): 50-70
-/// instructions (the profile pack's disassembly of the prefill loop and `slot_hash`).
-const PREFILL_WORK: u64 = 5;
+/// Nanoseconds a position of a window's prefill takes ([`Shared::prefix_pays`]) at the optimal
+/// and the greedy levels: the instructions prefixed windows took beyond one stream's parse,
+/// fitted to their prefill, unmatched and all bytes (69 parses of 2-22 MB text at levels 1-3
+/// on two threads), were 95 a position at levels 2 and 3 and 40 at level 1 (the disassembly's
+/// loop alone: 50-70). The new data's repeats, which the windows find in the data before them,
+/// added nothing to it (0-4 instructions a repeated byte).
+const PREFILL_WORK: u64 = 8;
+const GREEDY_PREFILL_WORK: u64 = 3;
 /// New data before a text window that its parse indexes ([`Shared::parse_after`]).
 const WINDOW_PREFIX: usize = 4 << 20;
 /// Of the new data before that, every this many positions go to the long-string index...
@@ -4715,12 +4720,12 @@ impl<'a> Shared<'a> {
     pub(crate) fn prefix_pays(&self, len: usize, window: usize, share: usize) -> bool {
         let (fixed, missing) = self.cfg.parse_work;
         let parse = window as u64 * (fixed + missing * share as u64) / 1000;
-        let positions = if self.cfg.greedy {
-            GREEDY_PREFIX + (len / 2 / GREEDY_FAR_STRIDE).min(GREEDY_FAR_POSITIONS)
+        let (positions, per) = if self.cfg.greedy {
+            (GREEDY_PREFIX + (len / 2 / GREEDY_FAR_STRIDE).min(GREEDY_FAR_POSITIONS), GREEDY_PREFILL_WORK)
         } else {
-            (len / 2).min(WINDOW_PREFIX)
+            ((len / 2).min(WINDOW_PREFIX), PREFILL_WORK)
         };
-        let pays = parse >= 2 * PREFILL_WORK * positions as u64;
+        let pays = parse >= 2 * per * positions as u64;
         #[cfg(feature = "knobs")]
         if crate::tune::get("SHAREPRINT", 0) == 3 {
             std::eprintln!("NDTPREFIX {len} {window} {share} {parse} {positions} {pays}");
