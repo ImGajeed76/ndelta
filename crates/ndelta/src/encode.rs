@@ -2625,6 +2625,7 @@ impl Parser<'_> {
             let mut found = core::mem::take(&mut *self.sa_buf.borrow_mut());
             found.clear();
             sa.matches(
+                self.new,
                 i + self.offset,
                 self.offset,
                 if self.cfg.suffix_array { MIN_TARGET_COPY } else { TEXT_SA_MIN },
@@ -4030,11 +4031,16 @@ impl Sa<'_> {
     }
 }
 
-/// The suffix array of `base` and `new`, from `cell` if given.
-fn suffix_array<'a>(base: &[u8], new: &[u8], cell: Option<&'a SaCell>) -> Option<Sa<'a>> {
+/// The suffix array of `base` and `new`, from `cell` if given, without the new data's long
+/// unchanged stretches ([`crate::sa::unchanged`], from the common prefix and suffix `edges`).
+fn suffix_array<'a>(base: &[u8], new: &[u8], edges: (usize, usize), cell: Option<&'a SaCell>) -> Option<Sa<'a>> {
+    let build = || {
+        let left = if crate::tune::get("SAHELD", 1) == 1 { crate::sa::unchanged(base, new, edges) } else { Vec::new() };
+        crate::sa::SaIndex::build(base, new, &left)
+    };
     match cell {
-        Some(cell) => cell.get_or_init(|| crate::sa::SaIndex::build(base, new)).as_ref().map(Sa::Lent),
-        None => crate::sa::SaIndex::build(base, new).map(Sa::Own),
+        Some(cell) => cell.get_or_init(build).as_ref().map(Sa::Lent),
+        None => build().map(Sa::Own),
     }
 }
 
@@ -4248,7 +4254,7 @@ impl<'a> Shared<'a> {
         let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
             .filter(|_| cfg.suffix_array)
-            .and_then(|new| suffix_array(base, new, sa_cell));
+            .and_then(|new| suffix_array(base, new, edges.unwrap_or((0, 0)), sa_cell));
         let shared = Self {
             base,
             new_len,
@@ -4323,7 +4329,7 @@ impl<'a> Shared<'a> {
             && self.missing_reaches(new, TEXT_SA_UNMATCHED)
             && structured_share(new) < TEXT_SA_STRUCTURED
         {
-            self.sa = suffix_array(self.base, new, cell);
+            self.sa = suffix_array(self.base, new, (self.prefix, self.suffix), cell);
         }
         self
     }
