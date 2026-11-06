@@ -331,7 +331,14 @@ struct Cuts {
 /// earlier version is compared with the next newer one (they differ least).
 struct Known<'a> {
     data: &'a [u8],
+    /// Its cuts; of anchors, those hashed here only unless they are kept for good
+    /// ([`Keep::All`]): the others are the version's it was compared with, where `shared` says.
     cuts: Cuts,
+    /// Where `data` matches the version it was compared with: `data[from..to]` is that one's
+    /// from `there`, as `(there, from, to)` by `there`; and for each, the one of it and those
+    /// before it reaching furthest in that version (they may overlap there).
+    shared: Vec<(usize, usize, usize)>,
+    reach: Vec<u32>,
 }
 
 /// Which cuts [`Known::beside`] keeps of the version it looks at.
@@ -356,37 +363,76 @@ fn known_new(new: &[u8]) -> (Prints, Known<'_>) {
     let wanted = cuts.iter().copied().zip(place).collect();
     let (anchored, anchors): (Vec<usize>, Vec<u64>) = cuts.into_iter().zip(list).filter(|&(_, f)| is_anchor(f)).unzip();
     let cuts = Cuts { wanted, table: Table::new(&anchors), anchored, anchors };
-    (Prints { distinct, table }, Known { data: new, cuts })
+    (Prints { distinct, table }, Known { data: new, cuts, shared: Vec::new(), reach: Vec::new() })
+}
+
+/// The cut of the anchor `f` in the last of `chain` (each version known by comparing it with
+/// the one before it in `chain`), if it is one: hashed there, or in a version before it and
+/// in what each later one shares with the one before.
+fn anchor(chain: &[Known], f: u64) -> Option<usize> {
+    if !is_anchor(f) {
+        return None;
+    }
+    'versions: for (k, known) in chain.iter().enumerate().rev() {
+        let Some(i) = known.cuts.table.find(&known.cuts.anchors, f) else {
+            continue;
+        };
+        let mut cut = known.cuts.anchored[i];
+        for later in &chain[k + 1..] {
+            let at = later.shared.partition_point(|&(there, _, _)| there <= cut);
+            match at.checked_sub(1).map(|i| later.shared[later.reach[i] as usize]) {
+                Some((there, from, to)) if cut < there + (to - from) => cut = cut - there + from,
+                _ => continue 'versions,
+            }
+        }
+        return Some(cut);
+    }
+    None
+}
+
+/// `shared` (see [`Known::shared`]) sorted, and for each the one of it and those before reaching
+/// furthest.
+fn furthest(shared: &mut [(usize, usize, usize)]) -> Vec<u32> {
+    shared.sort_unstable();
+    let end = |(there, from, to): (usize, usize, usize)| there + (to - from);
+    let mut furthest = 0;
+    (0..shared.len())
+        .map(|i| {
+            if end(shared[i]) > end(shared[furthest]) {
+                furthest = i;
+            }
+            u32::try_from(furthest).expect("fewer")
+        })
+        .collect()
 }
 
 impl Known<'_> {
-    /// The cut of the anchor `f`, if it is one.
-    fn anchor(&self, f: u64) -> Option<usize> {
-        if !is_anchor(f) {
-            return None;
-        }
-        self.cuts.table.find(&self.cuts.anchors, f).map(|i| self.cuts.anchored[i])
-    }
-
     /// Which of `wanted` (`table` of them, the places this version's wanted cuts name) `data`
-    /// holds, and `data` known as `keep` says; with [`Keep::All`] also its other cuts.
-    fn beside<'d>(&self, data: &'d [u8], wanted: &[u64], table: &Table, keep: Keep) -> (Vec<bool>, Known<'d>, Vec<(usize, u64)>) {
-        let base = self.data;
+    /// holds, and `data` known as `keep` says; with [`Keep::All`] also its other cuts. This
+    /// version is the last of `chain` ([`anchor`]).
+    fn beside<'d>(chain: &[Self], data: &'d [u8], wanted: &[u64], table: &Table, keep: Keep) -> (Vec<bool>, Known<'d>, Vec<(usize, u64)>) {
+        let this = chain.last().expect("a version to compare with");
+        let base = this.data;
         let mut hit = vec![false; wanted.len()];
         let mut known = (Vec::new(), Vec::new(), Vec::new());
         let mut others = Vec::new();
-        // The cuts of `data` at `from..to`: this version's from `there` on.
-        let take = |from: usize, to: usize, there: usize, hit: &mut [bool], known: &mut (Vec<(usize, u32)>, Vec<usize>, Vec<u64>)| {
-            let at = |cuts: &[usize]| cuts.partition_point(|&cut| cut < there);
-            let start = self.cuts.wanted.partition_point(|&(cut, _)| cut < there);
-            for &(cut, j) in self.cuts.wanted[start..].iter().take_while(|&&(cut, _)| cut < there + (to - from)) {
+        let mut shared = Vec::new();
+        // The cuts of `data` at `from..to`: this version's from `there` on (its anchors copied
+        // only to be kept for good).
+        let take = |from: usize, to: usize, there: usize, hit: &mut [bool], known: &mut (Vec<(usize, u32)>, Vec<usize>, Vec<u64>), shared: &mut Vec<(usize, usize, usize)>| {
+            let start = this.cuts.wanted.partition_point(|&(cut, _)| cut < there);
+            for &(cut, j) in this.cuts.wanted[start..].iter().take_while(|&&(cut, _)| cut < there + (to - from)) {
                 hit[j as usize] = true;
                 if keep != Keep::Anchors {
                     known.0.push((cut - there + from, j));
                 }
             }
-            let start = at(&self.cuts.anchored);
-            for (&cut, &f) in self.cuts.anchored[start..].iter().zip(&self.cuts.anchors[start..]).take_while(|&(&cut, _)| cut < there + (to - from)) {
+            if keep != Keep::All {
+                shared.push((there, from, to));
+                return;
+            }
+            let start = this.cuts.anchored.partition_point(|&cut| cut < there);
+            for (&cut, &f) in this.cuts.anchored[start..].iter().zip(&this.cuts.anchors[start..]).take_while(|&(&cut, _)| cut < there + (to - from)) {
                 known.1.push(cut - there + from);
                 known.2.push(f);
             }
@@ -397,7 +443,7 @@ impl Known<'_> {
         // first that matches this version for long enough (at the same distance as before, or
         // as an anchor) is taken.
         let mut at = common(data, base);
-        take(0, at, 0, &mut hit, &mut known);
+        take(0, at, 0, &mut hit, &mut known, &mut shared);
         let mut piece = FIRST_PIECE;
         // After a realigning cut: where the bytes whose cuts are this version's start and end,
         // and where they start in this version.
@@ -429,7 +475,7 @@ impl Known<'_> {
                         continue;
                     }
                     let x = q.wrapping_add_signed(ahead);
-                    let Some(x) = (if (16..=base.len()).contains(&x) && data[q - 16..q] == base[x - 16..x] { Some(x) } else { self.anchor(f) }) else {
+                    let Some(x) = (if (16..=base.len()).contains(&x) && data[q - 16..q] == base[x - 16..x] { Some(x) } else { anchor(chain, f) }) else {
                         continue;
                     };
                     let run = if data[q - 16..q] == base[x - 16..x] { common(&data[q..], &base[x..]) } else { 0 };
@@ -460,7 +506,7 @@ impl Known<'_> {
             }
             match skip {
                 Some((from, to, there)) if from <= end => {
-                    take(from, to, there, &mut hit, &mut known);
+                    take(from, to, there, &mut hit, &mut known, &mut shared);
                     ahead = there.wrapping_sub(from).cast_signed();
                     at = to;
                     skip = None;
@@ -474,7 +520,8 @@ impl Known<'_> {
         }
         let (wanted, anchored, anchors) = known;
         let table = Table::new(&anchors);
-        (hit, Known { data, cuts: Cuts { wanted, anchored, anchors, table } }, others)
+        let reach = furthest(&mut shared);
+        (hit, Known { data, cuts: Cuts { wanted, anchored, anchors, table }, shared, reach }, others)
     }
 }
 
@@ -639,17 +686,18 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
 /// `new` that `before` lacks, as [`pick`] chooses them.
 fn picks(window: &[&[u8]], before: &[u8], new: &[u8]) -> Picks {
     let (prints, known) = known_new(new);
-    let (hit, mut last, _) = known.beside(before, &prints.distinct, &prints.table, Keep::Anchors);
+    let (hit, last, _) = Known::beside(core::slice::from_ref(&known), before, &prints.distinct, &prints.table, Keep::Anchors);
     let missing: Vec<u64> = prints.distinct.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
     let table = Table::new(&missing);
+    let mut chain = vec![known, last];
     let candidates = window[..window.len() - 1]
         .iter()
         .enumerate()
         .rev()
         .filter(|&(_, &v)| v != before)
         .map(|(k, &v)| {
-            let (hit, next, _) = last.beside(v, &missing, &table, Keep::Wanted);
-            last = next;
+            let (hit, next, _) = Known::beside(&chain, v, &missing, &table, Keep::Wanted);
+            chain.push(next);
             (k, (0..).zip(hit).filter_map(|(j, hit)| hit.then_some(j)).collect())
         });
     pick(&missing, candidates)
@@ -816,7 +864,7 @@ impl Chain {
                 let (p, known) = known_new(before);
                 (p, known.cuts)
             };
-            let (hit, known, others) = Known { data: before, cuts }.beside(new, &held.distinct, &held.table, Keep::All);
+            let (hit, known, others) = Known::beside(&[Known { data: before, cuts, shared: Vec::new(), reach: Vec::new() }], new, &held.distinct, &held.table, Keep::All);
             let fresh: Vec<u64> = others.iter().map(|&(_, f)| f).collect();
             let (missing, _, fresh_place) = Table::distinct(&fresh);
             made = Some(Self::made(&held, &hit, known.cuts, &others, &missing, &fresh_place));
@@ -1160,10 +1208,10 @@ mod tests {
         }
         let held = |wanted: &[u64], data: &[u8]| -> Vec<bool> { wanted.iter().map(|f| reference(data).binary_search(f).is_ok()).collect() };
         for (i, data) in earlier.iter().enumerate() {
-            assert_eq!(known.beside(data, &prints, &table, Keep::Anchors).0, held(&prints, data), "version {i}");
+            assert_eq!(Known::beside(core::slice::from_ref(&known), data, &prints, &table, Keep::Anchors).0, held(&prints, data), "version {i}");
             // All its cuts: those of the new version's fingerprints (as their places), and the
             // others.
-            let (_, all, others) = known.beside(data, &prints, &table, Keep::All);
+            let (_, all, others) = Known::beside(core::slice::from_ref(&known), data, &prints, &table, Keep::All);
             let mut cuts: Vec<(usize, u64)> = all.cuts.wanted.iter().map(|&(cut, j)| (cut, prints[j as usize])).chain(others).collect();
             cuts.sort_unstable();
             assert_eq!(cuts, reference_cuts(data), "version {i}");
@@ -1171,14 +1219,15 @@ mod tests {
         // As the encoder looks: the fingerprints the version before lacks, wanted from the
         // others, each beside the one looked at before it.
         let before = &earlier[earlier.len() - 4];
-        let (hit, mut last, _) = known.beside(before, &prints, &table, Keep::Anchors);
+        let (hit, last, _) = Known::beside(core::slice::from_ref(&known), before, &prints, &table, Keep::Anchors);
         let missing: Vec<u64> = prints.iter().zip(hit).filter_map(|(&f, hit)| (!hit).then_some(f)).collect();
         assert!(missing.len() > 100);
         let missing_table = Table::new(&missing);
+        let mut chain = vec![known, last];
         for (i, data) in earlier.iter().enumerate() {
-            let (hit, next, _) = last.beside(data, &missing, &missing_table, Keep::Wanted);
+            let (hit, next, _) = Known::beside(&chain, data, &missing, &missing_table, Keep::Wanted);
             assert_eq!(hit, held(&missing, data), "version {i}");
-            last = next;
+            chain.push(next);
         }
     }
 
