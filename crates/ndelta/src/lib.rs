@@ -2078,36 +2078,60 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
     Ok((segment, parts))
 }
 
-/// Decodes the independent segments of a large delta in parallel.
-fn decode_segmented(base: &[u8], data: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+/// Decodes one segment of `len` bytes coded in `layout` into `out`, which must take all of it.
+fn decode_segment_into(base: &[u8], body: &[u8], layout: u64, len: usize, cursor: usize, out: &mut codec::Out<'_>) -> Result<(), Error> {
+    match layout {
+        LAYOUT_INLINE => codec::decode_output(base, body, len, cursor, out, &mut codec::Spare::default()),
+        LAYOUT_SEPARATED => codec::decode_separated_output(base, body, len, cursor, out, &mut codec::Spare::default()),
+        LAYOUT_FAST => fast::decode_output(base, body, len, cursor, out),
+        LAYOUT_SEGMENTED => {
+            out.buf.extend_from_slice(&archive_entry(base, body, len, cursor)?);
+            Ok(())
+        }
+        _ => Err(Error::Corrupt),
+    }?;
+    if out.buf.written()? == len { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+/// Decodes the independent segments of a large delta in parallel, each straight into its place
+/// in the output, in `out`'s memory (its contents are dropped).
+fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
     let (segment, parts) = segment_parts(base.len(), data, new_len)?;
-    // Each segment is copied into place by the thread that decoded it: copying them all
-    // afterwards, on one thread, took as long as decoding on several. A zeroed allocation this
-    // large comes from fresh pages, so zeroing it costs about nothing.
-    let mut out = vec![0u8; new_len];
+    out.clear();
+    out.try_reserve_exact(new_len).map_err(|_| Error::TooLarge)?;
     let mut places = Vec::with_capacity(parts.len());
-    let mut rest = out.as_mut_slice();
+    // Each place is prepared by the thread that decodes it (`codec::Out::start`).
+    let mut rest = &mut out.spare_capacity_mut()[..new_len];
     for &(_, _, _, units) in &parts {
-        let (place, after) = rest.split_at_mut((units * segment).min(rest.len()));
-        places.push(sync::Lock::new(place));
+        let len = (units * segment).min(rest.len());
+        let (place, after) = core::mem::take(&mut rest).split_at_mut(len);
+        places.push(sync::Lock::new(Some(place)));
         rest = after;
     }
-    let buffers = Buffers::default();
     let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units * segment)).sum();
     let done = parallel(parts.len(), decode_threads(parts.len(), (parts.len(), work)), |k| {
         let (cursor, layout, body, _) = parts[k];
-        let mut place = places[k].lock();
-        let part = decode_segment(base, body, layout, place.len(), cursor, buffers.take())?;
-        if part.len() != place.len() {
-            return Err(Error::Corrupt);
-        }
-        place.copy_from_slice(&part);
-        buffers.give(part);
+        let place = places[k].lock().take().ok_or(Error::Corrupt)?;
+        let (at, len) = (place.as_ptr(), place.len());
+        let mut out = codec::Out::plain(codec::Buf::new(place));
+        decode_segment_into(base, body, layout, len, cursor, &mut out)?;
+        assert!(out.buf.is_at(at), "decoded into the place given");
         Ok(())
     });
     drop(places);
     done.into_iter().collect::<Result<(), Error>>()?;
-    Ok(out)
+    // The places cover `new_len` bytes (`segment_parts`) and each was decoded whole.
+    if rest.is_empty() {
+        #[allow(unsafe_code)]
+        // SAFETY: every byte of the spare capacity below `new_len` is in one place, and each
+        // place was written whole through its `Buf` (`decode_segment_into`).
+        unsafe {
+            out.set_len(new_len);
+        }
+        Ok(out)
+    } else {
+        Err(Error::Corrupt)
+    }
 }
 
 /// Rebuilds the data a delta was made from, given the same `base`: the earlier version, or a
@@ -2330,12 +2354,17 @@ pub(crate) fn decode_one_into(
     }
     #[cfg(feature = "knobs")]
     let t0 = std::time::Instant::now();
+    let body = &delta[used..];
     let done = match layout {
-        LAYOUT_INLINE => codec::decode_output(base, &delta[used..], new_len, 0, out, spare),
-        LAYOUT_SEPARATED => codec::decode_separated_output(base, &delta[used..], new_len, 0, out, spare),
-        LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len).map(|data| *out = codec::Output::plain(data)),
-        LAYOUT_FAST => fast::decode_output(base, &delta[used..], new_len, 0, out),
-        _ => Err(Error::Corrupt),
+        LAYOUT_SEGMENTED => {
+            decode_segmented(base, body, new_len, core::mem::take(&mut out.buf)).map(|data| *out = codec::Output::plain(data))
+        }
+        _ => codec::decode_in(out, new_len, |o| match layout {
+            LAYOUT_INLINE => codec::decode_output(base, body, new_len, 0, o, spare),
+            LAYOUT_SEPARATED => codec::decode_separated_output(base, body, new_len, 0, o, spare),
+            LAYOUT_FAST => fast::decode_output(base, body, new_len, 0, o),
+            _ => Err(Error::Corrupt),
+        }),
     };
     // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment` prints its
     // segments (`SEGTIME1`).
@@ -2345,7 +2374,7 @@ pub(crate) fn decode_one_into(
         let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
         std::eprintln!("SEGTIME1 {layout} {} {new_len} {} {mode}", body.len(), t0.elapsed().as_nanos());
     }
-    done
+    done.and_then(|()| if out.len() == new_len { Ok(()) } else { Err(Error::Corrupt) })
 }
 
 /// The data a splice delta (after its version byte) rebuilds, in `out` (emptied).

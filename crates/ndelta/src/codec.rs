@@ -12,6 +12,7 @@ use crate::model::{BitTree, LitCoder, NumCoder, NumPrices};
 use crate::rc::{Decoder, Encoder, Prob, price};
 use crate::soft::{Candidates, Soft};
 use core::cell::Cell;
+use core::mem::MaybeUninit;
 use crate::sync::Once as OnceLock;
 
 /// Update count the trained priors start with, so they still adapt quickly.
@@ -1823,41 +1824,263 @@ pub(crate) const fn before_byte(ctx: u16) -> u8 {
     ctx as u8
 }
 
-/// An empty buffer for `capacity` bytes of decoded output. A large one reserves 2 MB more of
-/// address space (what is never written is never mapped), so that a 2 MB huge page fits
-/// inside it where the system gives anonymous memory huge pages (transparent huge pages
-/// "always"): a segment of exactly 2 MB otherwise never contains an aligned one, and its 512
-/// pages were faulted in one by one (a 14.6 MB catalog in 2 MB segments: page faults 5,000 →
-/// 2,500, decode 55 → 48 ms).
-pub(crate) fn output_buffer(capacity: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    reserve_output(&mut out, capacity);
-    out
-}
-
-/// Reserves room in `out` for `capacity` more bytes of decoded output, as [`output_buffer`].
-pub(crate) fn reserve_output(out: &mut Vec<u8>, capacity: usize) {
-    out.reserve(if capacity >= HUGE_OUTPUT { capacity + HUGE_PAGE } else { capacity });
-    crate::prepare_output(&mut out.spare_capacity_mut()[..capacity]);
-}
-
-/// Output sizes from which [`output_buffer`] makes room for a huge page, and its size.
+/// Output sizes from which [`decode_in`] makes room for a huge page, and its size.
 const HUGE_OUTPUT: usize = 1 << 20;
 const HUGE_PAGE: usize = 2 << 20;
+
+/// Room that decoded output is written into: a vector's spare capacity ([`decode_in`]), or a
+/// segment's place in the whole output (decoded there directly: decoded into buffers of their
+/// own and copied into place, segments took a buffer, its memory and its page faults, per
+/// thread). The bytes written so far come first, then room not yet written. Writes beyond the
+/// room (only a corrupt delta writes more than its output's length) are dropped and mark it
+/// over: decoders then fail on the length, as [`Buf::written`] does.
+pub(crate) struct Buf<'a> {
+    room: &'a mut [MaybeUninit<u8>],
+    len: usize,
+    over: bool,
+}
+
+impl<'a> Buf<'a> {
+    pub(crate) fn new(room: &'a mut [MaybeUninit<u8>]) -> Self {
+        Self { room, len: 0, over: false }
+    }
+
+    /// Room left.
+    #[inline(always)]
+    fn spare(&self) -> usize {
+        self.room.len() - self.len
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, byte: u8) {
+        if let Some(slot) = self.room.get_mut(self.len) {
+            slot.write(byte);
+            self.len += 1;
+        } else {
+            self.over = true;
+        }
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let Some(to) = self.room.get_mut(self.len..self.len + bytes.len()) else {
+            self.over = true;
+            return;
+        };
+        // SAFETY: `to` holds `bytes.len()` bytes, and no shared slice overlaps it: it is
+        // borrowed mutably.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), to.as_mut_ptr().cast::<u8>(), bytes.len());
+        }
+        self.len += bytes.len();
+    }
+
+    /// Appends the written bytes `range` again.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) fn extend_from_within(&mut self, range: core::ops::Range<usize>) {
+        let n = range.len();
+        let (done, room) = self.room.split_at_mut(self.len);
+        let (Some(from), Some(to)) = (done.get(range), room.get_mut(..n)) else {
+            self.over = true;
+            return;
+        };
+        // SAFETY: `from` and `to` hold `n` bytes each, in two disjoint parts of the room.
+        unsafe {
+            core::ptr::copy_nonoverlapping(from.as_ptr(), to.as_mut_ptr(), n);
+        }
+        self.len += n;
+    }
+
+    /// Appends the first `len` bytes of `chunk` (at most [`SHORT_COPY`]), as one fixed-size move
+    /// where the room has it.
+    #[inline]
+    #[allow(unsafe_code)]
+    fn extend_short(&mut self, chunk: &[u8; SHORT_COPY], len: usize) {
+        if let Some(to) = self.room.get_mut(self.len..self.len + SHORT_COPY) {
+            // SAFETY: `to` holds `SHORT_COPY` bytes, and no shared slice overlaps it: it is
+            // borrowed mutably.
+            unsafe {
+                core::ptr::copy_nonoverlapping(chunk.as_ptr(), to.as_mut_ptr().cast::<u8>(), SHORT_COPY);
+            }
+            self.len += len;
+        } else {
+            self.extend_from_slice(&chunk[..len]);
+        }
+    }
+
+    /// Appends `n` bytes, the `k`th `byte(k)`.
+    #[inline]
+    pub(crate) fn extend_with(&mut self, n: usize, mut byte: impl FnMut(usize) -> u8) {
+        let Some(to) = self.room.get_mut(self.len..self.len + n) else {
+            self.over = true;
+            return;
+        };
+        for (k, to) in to.iter_mut().enumerate() {
+            to.write(byte(k));
+        }
+        self.len += n;
+    }
+
+    /// Appends `n` zeros, returned to be written over.
+    #[inline]
+    pub(crate) fn zeroed(&mut self, n: usize) -> &mut [u8] {
+        let at = self.len;
+        let n = n.min(self.spare());
+        self.room[at..at + n].fill(MaybeUninit::new(0));
+        self.len += n;
+        &mut self[at..]
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.over = false;
+    }
+
+    /// Has the system back the next `n` bytes of room with memory now ([`crate::prepare_output`]).
+    pub(crate) fn prepare(&mut self, n: usize) {
+        let room = self.room.len();
+        crate::prepare_output(&mut self.room[self.len.min(room)..(self.len + n).min(room)]);
+    }
+
+    /// Whether the room starts at `at`.
+    pub(crate) fn is_at(&self, at: *const MaybeUninit<u8>) -> bool {
+        core::ptr::eq(self.room.as_ptr(), at)
+    }
+
+    /// The bytes written: all of them, or an error where writes went beyond the room.
+    pub(crate) fn written(&self) -> Result<usize, Error> {
+        if self.over { Err(Error::Corrupt) } else { Ok(self.len) }
+    }
+}
+
+impl core::ops::Deref for Buf<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the first `len` bytes of the room have been written.
+        unsafe { core::slice::from_raw_parts(self.room.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl core::ops::DerefMut for Buf<'_> {
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as `deref`, borrowed mutably.
+        unsafe { core::slice::from_raw_parts_mut(self.room.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+/// Where decoders append bytes: a vector, or a [`Buf`].
+pub(crate) trait Sink: core::ops::DerefMut<Target = [u8]> {
+    fn push(&mut self, byte: u8);
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    fn push(&mut self, byte: u8) {
+        Vec::push(self, byte);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+}
+
+impl Sink for Buf<'_> {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        Buf::push(self, byte);
+    }
+
+    #[inline]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Buf::extend_from_slice(self, bytes);
+    }
+}
+
+/// Room after the output's end for [`Buf::extend_short`]'s fixed-size moves.
+const SLACK: usize = SHORT_COPY;
+
+/// Decodes `new_len` bytes with `decode` into `out`, in its buffer's memory (its contents are
+/// dropped). Large output reserves 2 MB more of address space (what is never written is never
+/// mapped), so that a 2 MB huge page fits inside it where the system gives anonymous memory huge
+/// pages (transparent huge pages "always"): a segment of exactly 2 MB otherwise never contains an
+/// aligned one, and its 512 pages were faulted in one by one (a 14.6 MB catalog in 2 MB segments:
+/// page faults 5,000 → 2,500, decode 55 → 48 ms).
+pub(crate) fn decode_in(
+    out: &mut Output,
+    new_len: usize,
+    decode: impl FnOnce(&mut Out<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut buf = core::mem::take(&mut out.buf);
+    buf.clear();
+    out.holes.clear();
+    out.skipped = 0;
+    let done = decode_into_room(&mut buf, new_len, out.holing, decode);
+    out.buf = buf;
+    let (holes, skipped) = done?;
+    (out.holes, out.skipped) = (holes, skipped);
+    Ok(())
+}
+
+/// [`decode_in`] into the spare capacity of `buf` (empty), giving its holes.
+fn decode_into_room(
+    buf: &mut Vec<u8>,
+    new_len: usize,
+    holing: bool,
+    decode: impl FnOnce(&mut Out<'_>) -> Result<(), Error>,
+) -> Result<(Vec<Hole>, usize), Error> {
+    let room = new_len.checked_add(SLACK).ok_or(Error::TooLarge)?;
+    buf.try_reserve(if room >= HUGE_OUTPUT { room.saturating_add(HUGE_PAGE) } else { room })
+        .map_err(|_| Error::TooLarge)?;
+    let spare = &mut buf.spare_capacity_mut()[..room];
+    let at = spare.as_ptr();
+    let mut output = Out::new(Buf::new(spare), holing);
+    decode(&mut output)?;
+    let len = output.buf.written()?;
+    assert!(output.buf.is_at(at) && len <= room, "decoded into the room given");
+    let Out { holes, skipped, .. } = output;
+    #[allow(unsafe_code)]
+    // SAFETY: the first `len` bytes of the spare capacity were written through the `Buf` over
+    // it (the same room, checked above).
+    unsafe {
+        buf.set_len(len);
+    }
+    Ok((holes, skipped))
+}
+
+/// [`decode_in`] into plain output (no holes) of exactly `new_len` bytes in `buf`'s memory.
+pub(crate) fn decode_plain(
+    buf: Vec<u8>,
+    new_len: usize,
+    decode: impl FnOnce(&mut Out<'_>) -> Result<(), Error>,
+) -> Result<Vec<u8>, Error> {
+    let mut out = Output::plain(buf);
+    decode_in(&mut out, new_len, decode)?;
+    if out.buf.len() == new_len { Ok(out.buf) } else { Err(Error::Corrupt) }
+}
 
 /// Appends `len` bytes copied from `dist` (at least 1, at most `out.len()`) back in `out`. A
 /// copy longer than its distance repeats its first `dist` bytes: copied in growing pieces of
 /// whole periods (4 MB of zeros and 3 MB of `abc` inserted: levels 2 and 3 decode in 7 ms
 /// instead of 14 a byte at a time).
 #[inline]
-pub(crate) fn copy_back(out: &mut Vec<u8>, dist: usize, len: usize) {
+pub(crate) fn copy_back(out: &mut Buf<'_>, dist: usize, len: usize) {
     let start = out.len() - dist;
     if dist >= len {
         out.extend_from_within(start..start + len);
         return;
     }
     let end = out.len() + len;
-    out.reserve(len);
+    if len > out.spare() {
+        out.over = true;
+        return;
+    }
     while out.len() < end {
         let piece = (out.len() - start).min(end - out.len());
         out.extend_from_within(start..start + piece);
@@ -1868,7 +2091,7 @@ pub(crate) fn copy_back(out: &mut Vec<u8>, dist: usize, len: usize) {
 /// target copy), checking every bound.
 #[inline]
 pub(crate) fn copy_from(
-    out: &mut Vec<u8>,
+    out: &mut Buf<'_>,
     base: &[u8],
     offset: Option<usize>,
     src: Src,
@@ -1883,9 +2106,7 @@ pub(crate) fn copy_from(
             // As below, from the output.
             let mut chunk = [0u8; SHORT_COPY];
             chunk.copy_from_slice(&out[start..start + SHORT_COPY]);
-            let at = out.len();
-            out.extend_from_slice(&chunk);
-            out.truncate(at + len);
+            out.extend_short(&chunk, len);
         } else {
             copy_back(out, dist, len);
         }
@@ -1902,9 +2123,7 @@ pub(crate) fn copy_from(
             .get(offset..offset + SHORT_COPY)
             .and_then(|c| c.first_chunk::<SHORT_COPY>())
     {
-        let at = out.len();
-        out.extend_from_slice(chunk);
-        out.truncate(at + len);
+        out.extend_short(chunk, len);
     } else {
         out.extend_from_slice(source);
     }
@@ -1934,9 +2153,49 @@ impl Hole {
 /// Decoded output. For a writer, long base copies may be left out of it as holes that the
 /// writer fills from the base: a light edit of a large file is then not built in memory (copying
 /// the base into fresh pages, and the write reading them back, were most of such a decode).
-/// Without holes it is the plain output buffer.
+/// Without holes it is the plain output buffer. Decoders write it through an [`Out`]
+/// ([`decode_in`]); its buffer's memory is reused by the next decode into it.
 pub(crate) struct Output {
     pub(crate) buf: Vec<u8>,
+    holes: Vec<Hole>,
+    /// Bytes the holes stand for.
+    skipped: usize,
+    holing: bool,
+}
+
+impl Output {
+    /// The output `buf`, without holes.
+    pub(crate) const fn plain(buf: Vec<u8>) -> Self {
+        Self { buf, holes: Vec::new(), skipped: 0, holing: false }
+    }
+
+    /// Output that leaves long base copies out if `holing`.
+    pub(crate) const fn new(holing: bool) -> Self {
+        Self { buf: Vec::new(), holes: Vec::new(), skipped: 0, holing }
+    }
+
+    /// The output's length, holes included.
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len() + self.skipped
+    }
+
+    /// The output in order: pieces of `buf` and the base bytes of the holes.
+    pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
+        let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
+        let mut done = 0;
+        for h in &self.holes {
+            pieces.push(&self.buf[done..h.at]);
+            pieces.push(&base[h.from..h.from + h.len]);
+            done = h.at;
+        }
+        pieces.push(&self.buf[done..]);
+        pieces
+    }
+}
+
+/// An [`Output`] being decoded: its bytes in a [`Buf`], and its holes.
+pub(crate) struct Out<'a> {
+    pub(crate) buf: Buf<'a>,
     holes: Vec<Hole>,
     /// Bytes the holes stand for.
     skipped: usize,
@@ -1949,19 +2208,19 @@ pub(crate) struct Output {
 const HOLE_MIN: usize = 4 << 10;
 const HOLE_TAIL: usize = 64;
 
-impl Output {
+impl<'a> Out<'a> {
     /// The output `buf`, without holes.
-    pub(crate) fn plain(buf: Vec<u8>) -> Self {
-        Self { buf, holes: Vec::new(), skipped: 0, holing: false }
+    pub(crate) const fn plain(buf: Buf<'a>) -> Self {
+        Self::new(buf, false)
     }
 
-    /// Output that leaves long base copies out if `holing`.
-    pub(crate) fn new(holing: bool) -> Self {
-        Self { holing, ..Self::plain(Vec::new()) }
+    /// Output into `buf` that leaves long base copies out if `holing`.
+    pub(crate) const fn new(buf: Buf<'a>, holing: bool) -> Self {
+        Self { buf, holes: Vec::new(), skipped: 0, holing }
     }
 
     /// Starts the output (with `buf` cleared) for `new_len` bytes from `base` and a stream of
-    /// `stream_len` bytes, making room for what it may hold; without holes if not `holes`
+    /// `stream_len` bytes, preparing room for what it may hold; without holes if not `holes`
     /// (copies that change what they copy, contexts that read far back).
     pub(crate) fn start(&mut self, base: &[u8], stream_len: usize, new_len: usize, holes: bool) {
         // As level 0's pieces: only where the stream averages long stretches of output (light
@@ -1970,7 +2229,7 @@ impl Output {
         self.buf.clear();
         // With holes, room for what the stream can write but its long base copies.
         let base_len = if self.holing { 0 } else { base.len() };
-        reserve_output(&mut self.buf, new_len.min(base_len.saturating_add(stream_len << 6).saturating_add(1 << 16)));
+        self.buf.prepare(new_len.min(base_len.saturating_add(stream_len << 6).saturating_add(1 << 16)));
     }
 
     /// The output's length, holes included.
@@ -2010,7 +2269,7 @@ impl Output {
         !self.holing || dist <= self.buf.len() - self.holes.last().map_or(0, |h| h.at)
     }
 
-    /// Appends `len` bytes copied from `dist` back (1 to [`Output::len`]), as [`copy_back`].
+    /// Appends `len` bytes copied from `dist` back (1 to [`Out::len`]), as [`copy_back`].
     #[inline]
     pub(crate) fn copy_back(&mut self, base: &[u8], dist: usize, len: usize) {
         if self.in_buf(dist) {
@@ -2029,7 +2288,7 @@ impl Output {
         copy_from(&mut self.buf, base, offset, src, len)
     }
 
-    /// [`Output::copy_from`] where there may be holes.
+    /// [`Out::copy_from`] where there may be holes.
     fn copy_from_holing(&mut self, base: &[u8], offset: Option<usize>, src: Src, len: usize) -> Result<(), Error> {
         match (src, offset) {
             (Src::Target(dist), _) if dist <= self.len() && !self.in_buf(dist) => {
@@ -2054,7 +2313,7 @@ impl Output {
         self.byte_at(base, self.len().checked_sub(dist)?)
     }
 
-    /// The byte at output position `at` (below [`Output::len`]).
+    /// The byte at output position `at` (below [`Out::len`]).
     #[cold]
     #[inline(never)]
     fn byte_at(&self, base: &[u8], at: usize) -> Option<u8> {
@@ -2065,7 +2324,7 @@ impl Output {
         }
     }
 
-    /// [`Output::copy_back`] from where holes are: a piece at a time, each from the base or `buf`.
+    /// [`Out::copy_back`] from where holes are: a piece at a time, each from the base or `buf`.
     #[cold]
     #[inline(never)]
     fn copy_over_holes(&mut self, base: &[u8], dist: usize, len: usize) {
@@ -2094,19 +2353,6 @@ impl Output {
             }
             left -= n;
         }
-    }
-
-    /// The output in order: pieces of `buf` and the base bytes of the holes.
-    pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
-        let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
-        let mut done = 0;
-        for h in &self.holes {
-            pieces.push(&self.buf[done..h.at]);
-            pieces.push(&base[h.from..h.from + h.len]);
-            done = h.at;
-        }
-        pieces.push(&self.buf[done..]);
-        pieces
     }
 }
 
@@ -2219,7 +2465,7 @@ fn decode_copy(
     model: &mut Model,
     st: &mut State,
     base: &[u8],
-    out: &mut Output,
+    out: &mut Out<'_>,
     new_len: usize,
 ) -> Result<Option<usize>, Error> {
     let s = st.ctx();
@@ -2329,9 +2575,7 @@ pub(crate) fn decode(
     cursor: usize,
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let mut out = Output::plain(out);
-    decode_output(base, stream, new_len, cursor, &mut out, &mut Spare::default())?;
-    Ok(out.buf)
+    decode_plain(out, new_len, |out| decode_output(base, stream, new_len, cursor, out, &mut Spare::default()))
 }
 
 /// [`decode`] into an [`Output`].
@@ -2340,7 +2584,7 @@ pub(crate) fn decode_output(
     stream: &[u8],
     new_len: usize,
     cursor: usize,
-    out: &mut Output,
+    out: &mut Out<'_>,
     spare: &mut Spare,
 ) -> Result<(), Error> {
     decode_inline(base, stream, (new_len, cursor), None, InlineModels::PLAIN, (out, spare))
@@ -2381,7 +2625,7 @@ fn decode_inline(
     (new_len, cursor): (usize, usize),
     approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    (out, spare): (&mut Output, &mut Spare),
+    (out, spare): (&mut Out<'_>, &mut Spare),
 ) -> Result<(), Error> {
     let model = spare.model();
     // Binary contexts get a loop of their own: the plain one stays as lean as before.
@@ -2400,7 +2644,7 @@ fn decode_inline_with<const BINARY: bool>(
     (new_len, cursor): (usize, usize),
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    (out, model): (&mut Output, &mut Model),
+    (out, model): (&mut Out<'_>, &mut Model),
 ) -> Result<(), Error> {
     let mut dec = Decoder::new(stream);
     model.set_up(models, base, new_len);
@@ -2643,9 +2887,7 @@ pub(crate) fn decode_separated(
     cursor: usize,
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let mut out = Output::plain(out);
-    decode_separated_output(base, data, new_len, cursor, &mut out, &mut Spare::default())?;
-    Ok(out.buf)
+    decode_plain(out, new_len, |out| decode_separated_output(base, data, new_len, cursor, out, &mut Spare::default()))
 }
 
 /// [`decode_separated`] into an [`Output`].
@@ -2654,7 +2896,7 @@ pub(crate) fn decode_separated_output(
     data: &[u8],
     new_len: usize,
     cursor: usize,
-    out: &mut Output,
+    out: &mut Out<'_>,
     spare: &mut Spare,
 ) -> Result<(), Error> {
     let (header, used) = crate::read_varint(data)?;
@@ -2685,7 +2927,7 @@ fn decode_separated_ops(
     (stream, literals): (&[u8], &[u8]),
     (new_len, cursor): (usize, usize),
     mode: LiteralMode,
-    (out, model): (&mut Output, &mut Model),
+    (out, model): (&mut Out<'_>, &mut Model),
 ) -> Result<(), Error> {
     let mut approx = mode.approximate();
     out.start(base, stream.len(), new_len, approx.is_none());
@@ -2708,9 +2950,9 @@ fn decode_separated_ops(
         }
         if mode == LiteralMode::Diffs {
             let from = st.diagonal_start();
-            out.buf.extend(lits.iter().enumerate().map(|(k, &d)| {
-                d.wrapping_add(base.get(from.wrapping_add(k)).copied().unwrap_or(0))
-            }));
+            out.buf.extend_with(lits.len(), |k| {
+                lits[k].wrapping_add(base.get(from.wrapping_add(k)).copied().unwrap_or(0))
+            });
         } else {
             out.buf.extend_from_slice(lits);
         }

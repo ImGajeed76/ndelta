@@ -5,7 +5,6 @@
 //! the word as it is, with its first letter in upper case or all in upper case, and an
 //! optional space after.
 
-use crate::prelude::*;
 
 /// Each word as a length byte and its bytes (4 to 24), in rank order: for building the tables
 /// below at compile time, and once in the binary as [`LIST`].
@@ -52,7 +51,7 @@ pub(crate) fn word(rank: usize) -> Option<&'static [u8]> {
 
 /// Appends form `form` of `word` to `out`; false (nothing appended) where the form does not
 /// exist: case forms only of words that start with, or hold, a lower-case letter.
-pub(crate) fn put_form(word: &[u8], form: usize, out: &mut Vec<u8>) -> bool {
+pub(crate) fn put_form(word: &[u8], form: usize, out: &mut impl crate::codec::Sink) -> bool {
     let (space_before, case, space_after) = (form / 6 == 1, form / 2 % 3, form % 2 == 1);
     if form >= FORMS
         || match case {
@@ -204,6 +203,7 @@ fn find_in(text: &[u8], s: usize, space_before: bool, (key, first, end): (u32, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prelude::*;
 
     #[test]
     fn list_and_forms() {

@@ -1098,8 +1098,8 @@ pub(crate) fn decode(
     mut r: crate::fse::Reader<'_>,
     new_len: usize,
     cursor: usize,
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
+    out: &mut crate::codec::Buf<'_>,
+) -> Result<(), Error> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add("fast2", &[("bytes", r.remaining_bytes() as u64)]);
     let (tables, words) = read_tables(&mut r)?;
@@ -1162,7 +1162,7 @@ impl<'a> Streams<'a> for Many<'a> {
 fn decode_word_literals(
     lr: &mut crate::fse::Reader<'_>,
     s: &mut States<'_>,
-    out: &mut Vec<u8>,
+    out: &mut crate::codec::Buf<'_>,
     (run, mut before, m): (usize, u8, Option<u8>),
 ) -> Result<(), Error> {
     let (start, end) = (out.len(), out.len() + run);
@@ -1194,11 +1194,10 @@ fn decode_ops<'a>(
     mut r: impl Streams<'a>,
     mut s: States<'_>,
     (new_len, cursor, words): (usize, usize, bool),
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    let mut out = out;
+    out: &mut crate::codec::Buf<'_>,
+) -> Result<(), Error> {
     out.clear();
-    crate::codec::reserve_output(&mut out, new_len);
+    out.prepare(new_len);
     let mut st = FastState::at(cursor);
     let mut after = None;
     let mut tally = crate::tune::Tally::default();
@@ -1215,12 +1214,12 @@ fn decode_ops<'a>(
             return Err(Error::Corrupt);
         }
         if run > 0 && words {
-            let m = matched(after, base, &out);
-            decode_word_literals(r.get(LITERALS), &mut s, &mut out, (run, before, m))?;
+            let m = matched(after, base, out);
+            decode_word_literals(r.get(LITERALS), &mut s, out, (run, before, m))?;
             st.push_literals(run);
             tally.literals(run);
         } else if run > 0 {
-            let m = matched(after, base, &out);
+            let m = matched(after, base, out);
             let mut before = before;
             let lr = r.get(LITERALS);
             for k in 0..run {
@@ -1251,7 +1250,7 @@ fn decode_ops<'a>(
             return Err(Error::Corrupt);
         }
         let at = out.len();
-        crate::codec::copy_from(&mut out, base, st.base_offset(src), src, len)?;
+        crate::codec::copy_from(out, base, st.base_offset(src), src, len)?;
         after = after_copy(&st, src, at, len);
         st.apply(src, len);
     }
@@ -1261,7 +1260,7 @@ fn decode_ops<'a>(
     tally.report("fast2", out.len(), 0);
     #[cfg(feature = "research")]
     dump::flush();
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

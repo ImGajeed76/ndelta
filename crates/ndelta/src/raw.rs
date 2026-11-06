@@ -274,8 +274,14 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
     if threads > 1 {
         return decode_parallel(base, delta, pos, new_len, threads);
     }
-    let mut out =
-        crate::codec::output_buffer(new_len.min(base.len().saturating_add(delta.len() << 8)));
+    crate::codec::decode_plain(Vec::new(), new_len, |out| {
+        out.buf.prepare(new_len.min(base.len().saturating_add(delta.len() << 8)));
+        decode_one(base, delta, pos, new_len, &mut out.buf)
+    })
+}
+
+/// [`decode`] on one thread, the operations from `pos`, into `out`.
+fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &mut crate::codec::Buf<'_>) -> Result<(), Error> {
     let (mut cursor, mut last) = (0usize, usize::MAX);
     while out.len() < new_len {
         let at = pos;
@@ -284,8 +290,8 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
             Err(error) => {
                 let rest = new_len - out.len();
                 match going_on(delta, pos, last, cursor).ok_or(error)? {
-                    From::Base(from) => append(&mut out, base.get(from..).and_then(|b| b.get(..rest)).ok_or(Error::Corrupt)?),
-                    From::Back(dist) if dist > 0 && dist <= out.len() => crate::codec::copy_back(&mut out, dist, rest),
+                    From::Base(from) => append(out, base.get(from..).and_then(|b| b.get(..rest)).ok_or(Error::Corrupt)?),
+                    From::Back(dist) if dist > 0 && dist <= out.len() => crate::codec::copy_back(out, dist, rest),
                     _ => return Err(Error::Corrupt),
                 }
                 break;
@@ -300,7 +306,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
         match tag & 3 {
             LITERALS => {
                 let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
-                append(&mut out, delta.get(pos..end).ok_or(Error::Truncated)?);
+                append(out, delta.get(pos..end).ok_or(Error::Truncated)?);
                 pos = end;
             }
             AT_CURSOR | BASE => {
@@ -311,7 +317,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
                 }
                 let end = cursor.checked_add(len).ok_or(Error::Corrupt)?;
-                append(&mut out, base.get(cursor..end).ok_or(Error::Corrupt)?);
+                append(out, base.get(cursor..end).ok_or(Error::Corrupt)?);
                 cursor = end;
             }
             _ => {
@@ -319,11 +325,11 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
                 if dist == 0 || dist > out.len() {
                     return Err(Error::Corrupt);
                 }
-                crate::codec::copy_back(&mut out, dist, len);
+                crate::codec::copy_back(out, dist, len);
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
@@ -617,9 +623,9 @@ fn varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
 
 /// Appends `bytes`: short ones inline, where calling memcpy costs more than the copy.
 #[inline(always)]
-fn append(out: &mut Vec<u8>, bytes: &[u8]) {
+fn append(out: &mut crate::codec::Buf<'_>, bytes: &[u8]) {
     if bytes.len() <= SHORT {
-        out.extend(bytes.iter().copied());
+        out.extend_with(bytes.len(), |k| bytes[k]);
     } else {
         out.extend_from_slice(bytes);
     }

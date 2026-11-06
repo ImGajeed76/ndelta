@@ -2532,7 +2532,7 @@ impl<'t> WordLiterals<'t> {
 fn decode_word_literals(
     r: &mut crate::fse::Reader<'_>,
     literals: &mut WordLiterals<'_>,
-    out: &mut Vec<u8>,
+    out: &mut crate::codec::Buf<'_>,
     run: usize,
 ) -> Result<(), Error> {
     let end = out.len() + run;
@@ -2582,19 +2582,17 @@ pub(crate) fn decode_into(
     cursor: usize,
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    let mut out = crate::codec::Output::plain(out);
-    decode_output(base, data, new_len, cursor, &mut out)?;
-    Ok(out.buf)
+    crate::codec::decode_plain(out, new_len, |out| decode_output(base, data, new_len, cursor, out))
 }
 
-/// [`decode_into`] an [`crate::codec::Output`].
+/// [`decode_into`] an [`crate::codec::Out`].
 #[allow(clippy::too_many_lines)] // one loop over the operations, with its slots in locals
 pub(crate) fn decode_output(
     base: &[u8],
     data: &[u8],
     new_len: usize,
     cursor: usize,
-    out: &mut crate::codec::Output,
+    out: &mut crate::codec::Out<'_>,
 ) -> Result<(), Error> {
     out.buf.clear();
     if new_len == 0 {
@@ -2606,8 +2604,7 @@ pub(crate) fn decode_output(
     if approx_layout {
         set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
         if set == APPROX_SET {
-            *out = crate::codec::Output::plain(crate::fast2::decode(base, r, new_len, cursor, core::mem::take(&mut out.buf))?);
-            return Ok(());
+            return crate::fast2::decode(base, r, new_len, cursor, &mut out.buf);
         }
     }
     let mut tally = crate::tune::Tally::default();
@@ -2650,8 +2647,7 @@ pub(crate) fn decode_output(
                 let at = buf.len();
                 let before = if at == 0 { 0 } else { buf[at - 1] };
                 let earlier = if at < 2 { 0 } else { buf[at - 2] };
-                buf.resize(at + run, 0);
-                decode_literals(&mut r, &mut literals, &mut buf[at..], before, earlier);
+                decode_literals(&mut r, &mut literals, buf.zeroed(run), before, earlier);
             }
             st.push_literals(run);
             tally.literals(run);
@@ -2848,7 +2844,7 @@ fn read_header<'a>(
 
 impl ApproxDecoder<'_> {
     /// Appends the next `run` literals to `out`.
-    fn place_literals(&mut self, out: &mut Vec<u8>, run: usize) -> Result<(), Error> {
+    fn place_literals(&mut self, out: &mut crate::codec::Buf<'_>, run: usize) -> Result<(), Error> {
         let from = self.next_literal;
         let literals = self
             .literals
