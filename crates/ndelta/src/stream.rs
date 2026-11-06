@@ -9,6 +9,7 @@
 
 use crate::prelude::*;
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
@@ -177,16 +178,18 @@ impl<'a> Locator<'a> {
 
 
 /// The new data as read so far: where reading has got to, and the segments read but not yet
-/// coded (where each starts, its bytes).
+/// coded (where each starts, its bytes). New data already in memory (`whole`) is read from
+/// there, not from `new`.
 struct Reader<'r, R: Read> {
     new: &'r mut R,
+    whole: Option<&'r [u8]>,
     start: usize,
     total: usize,
     segment: usize,
     pending: VecDeque<(usize, Vec<u8>)>,
 }
 
-impl<R: Read> Reader<'_, R> {
+impl<'r, R: Read> Reader<'r, R> {
     /// Reads segments until new position `at` has been read or the stream has ended.
     fn fill_past(&mut self, at: usize) -> io::Result<()> {
         while self.start <= at && self.start < self.total {
@@ -200,7 +203,10 @@ impl<R: Read> Reader<'_, R> {
     fn fill(&mut self, count: usize) -> io::Result<()> {
         while self.pending.len() < count && self.start < self.total {
             let want = self.segment.min(self.total - self.start);
-            let window = read_window(self.new, want)?;
+            let window = match self.whole {
+                Some(whole) => whole[self.start..self.start + want].to_vec(),
+                None => read_window(self.new, want)?,
+            };
             if window.len() != want {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -211,9 +217,22 @@ impl<R: Read> Reader<'_, R> {
     }
 
     /// The pending segments up to the one that covers new position `end - 1`, joined (reading
-    /// as many as that takes).
-    fn take_until(&mut self, end: usize) -> io::Result<Vec<u8>> {
-        let mut out = Vec::new();
+    /// as many as that takes): of new data in memory, the bytes there rather than a copy (a
+    /// changed entry of a 5 GB zip encoded in memory was copied whole, in a buffer grown to
+    /// twice its size).
+    fn take_until(&mut self, end: usize) -> io::Result<Cow<'r, [u8]>> {
+        let from = self.pending.front().map_or(self.start, |p| p.0);
+        // Segments start at multiples of `segment`: at least one is taken, the last ending at
+        // the first multiple from `end` on, or at the end of the data.
+        let to = end.next_multiple_of(self.segment).max(from + self.segment).min(self.total);
+        if let Some(whole) = self.whole {
+            while self.pending.front().is_some_and(|p| p.0 < to) {
+                self.pending.pop_front();
+            }
+            self.start = self.start.max(to);
+            return Ok(Cow::Borrowed(&whole[from..to]));
+        }
+        let mut out = Vec::with_capacity(to - from);
         loop {
             if self.pending.is_empty() {
                 self.fill(1)?;
@@ -224,7 +243,7 @@ impl<R: Read> Reader<'_, R> {
                 break;
             }
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
     }
 }
 
@@ -612,9 +631,20 @@ fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 ///
 /// Returns reading or writing errors, and `UnexpectedEof` if `new` holds fewer than
 /// `new_len` bytes.
-pub fn encode_stream(
+pub fn encode_stream(base: &[u8], new: impl Read, new_len: u64, out: impl Write, options: Options) -> io::Result<u64> {
+    encode_stream_from(base, new, None, new_len, out, options)
+}
+
+/// [`encode_stream`] of new data already in memory, not copied where it can be read in place.
+pub(crate) fn encode_stream_in_memory(base: &[u8], new: &[u8], out: impl Write, options: Options) -> io::Result<u64> {
+    encode_stream_from(base, io::empty(), Some(new), new.len() as u64, out, options)
+}
+
+/// [`encode_stream`] reading the new data from `whole` if given, else from `new`.
+fn encode_stream_from(
     base: &[u8],
     mut new: impl Read,
+    whole: Option<&[u8]>,
     new_len: u64,
     mut out: impl Write,
     options: Options,
@@ -623,7 +653,10 @@ pub fn encode_stream(
     let total =
         usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     if total < MIN_STREAMED {
-        let data = read_window(&mut new, total)?;
+        let data = match whole {
+            Some(whole) => whole.to_vec(),
+            None => read_window(&mut new, total)?,
+        };
         if data.len() != total {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -655,7 +688,7 @@ pub fn encode_stream(
             scope.spawn(move || work(job_queue, &done));
         }
         drop(done);
-        let mut reader = Reader { new: &mut new, start: 0, total, segment, pending: VecDeque::new() };
+        let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
         let mut walker = Walker::new(base, options);
         loop {
             reader.fill(threads.max(1))?;

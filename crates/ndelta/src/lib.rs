@@ -1128,7 +1128,7 @@ fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    encode_stream(base, new, new.len() as u64, &mut out, options).ok()?;
+    stream::encode_stream_in_memory(base, new, &mut out, options).ok()?;
     Some(out)
 }
 
