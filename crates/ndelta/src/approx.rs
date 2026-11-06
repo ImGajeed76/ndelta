@@ -1123,7 +1123,12 @@ impl Approx {
         (k, end): (usize, usize),
         classes: &mut Classes<'_>,
     ) {
-        if classes.code.is_some() {
+        #[cfg(feature = "research")]
+        let counting = stats::enabled();
+        #[cfg(not(feature = "research"))]
+        let counting = false;
+        // Predicted flags go block by block as the decoder's do, also outside code.
+        if classes.code.is_some() || (self.predicting && !counting) {
             self.encode_code_run(enc, base, (src, at), (k, end), classes);
             return;
         }
@@ -1131,13 +1136,8 @@ impl Approx {
             core::mem::take(&mut self.relative_map),
             core::mem::take(&mut self.absolute_map),
         );
-        let predicting = self.predicting;
         {
             let context = self.run_context(&maps, base, src, at);
-            #[cfg(feature = "research")]
-            let counting = stats::enabled();
-            #[cfg(not(feature = "research"))]
-            let counting = false;
             if counting {
                 #[cfg(feature = "research")]
                 for k in k..end {
@@ -1145,8 +1145,6 @@ impl Approx {
                     stats::add(0, || crate::rc::fine_cost(self.changed[c], false));
                     enc.fine_bit(&mut self.changed[c], false);
                 }
-            } else if predicting {
-                enc.fine_zeros(&mut self.changed, (k..end).map(context));
             } else {
                 self.encode_unpredicted(enc, base, (src, at), (k, end), context);
             }
@@ -1201,9 +1199,11 @@ impl Approx {
         }
     }
 
-    /// [`Approx::encode_unchanged`] in a base with code: block by block with the classes the
-    /// decoder works out ([`Approx::unchanged_run`], [`Approx::run_predicted`]).
+    /// [`Approx::encode_unchanged`] in a base with code or with predicted flags: block by block
+    /// with the classes the decoder works out ([`Approx::unchanged_run`],
+    /// [`Approx::run_predicted`]).
     #[inline(never)]
+    #[allow(clippy::needless_bitwise_bool)]
     fn encode_code_run(
         &mut self,
         enc: &mut Encoder,
@@ -1228,10 +1228,26 @@ impl Approx {
                 let from = q / BLOCK * BLOCK;
                 let (lo, hi) = (q - from, (from + BLOCK).min(src + end) - from);
                 let contexts = &*contexts;
-                enc.fine_zeros(
-                    &mut self.changed,
-                    (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j) + predicted(from + j)),
-                );
+                let window = base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>);
+                let absolute = <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok();
+                match (window, absolute) {
+                    // x86-64 code and data: the words from the block's bytes, the table's size
+                    // fixed ([`Approx::run_predicted`]).
+                    (Some(window), Some(absolute)) if self.predicting && !maps.2 => enc.fine_zeros(
+                        &mut self.changed,
+                        (lo..hi).map(|j| {
+                            let v = window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
+                            let page = (v >> PAGE_BITS) + 1;
+                            let (tag, diff) = absolute[absolute_slot(page)];
+                            let predicted = relative_predicts(maps.0, from + j, v, shift) | ((tag == page) & (diff != 0));
+                            usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
+                        }),
+                    ),
+                    _ => enc.fine_zeros(
+                        &mut self.changed,
+                        (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j) + predicted(from + j)),
+                    ),
+                }
                 k = from + hi - src;
             } else if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
                 let stop = (zone_end.min(base.len() - 1) - src).min(end);
