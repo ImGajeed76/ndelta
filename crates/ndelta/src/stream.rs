@@ -717,6 +717,16 @@ pub fn encode_stream(
 
 }
 
+/// Decodes `delta` (one that is not segmented) and writes what it rebuilds, its long base copies
+/// straight from `base` (see [`crate::codec::Output`]).
+fn write_holed(base: &[u8], delta: &[u8], limit: usize, mut out: impl Write) -> io::Result<u64> {
+    let data = crate::decode_one_output(base, delta, limit, true).map_err(invalid)?;
+    for piece in data.pieces(base) {
+        out.write_all(piece)?;
+    }
+    Ok(data.len() as u64)
+}
+
 fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
@@ -987,9 +997,7 @@ pub fn decode_stream_with_limit(
         // Layers, the history and splices (bit-packed headers) are decoded whole.
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
-        let data = crate::decode_one(base, &whole, limit).map_err(invalid)?;
-        out.write_all(&data)?;
-        return Ok(data.len() as u64);
+        return write_holed(base, &whole, limit, out);
     }
     let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut delta))?;
     let mut head_bytes = Vec::new();
@@ -1002,9 +1010,7 @@ pub fn decode_stream_with_limit(
     if !segmented {
         let mut rest = head_bytes;
         delta.read_to_end(&mut rest)?;
-        let data = crate::decode_one(base, &rest, limit).map_err(invalid)?;
-        out.write_all(&data)?;
-        return Ok(data.len() as u64);
+        return write_holed(base, &rest, limit, out);
     }
     let log = read_varint_io(&mut delta)?;
     if !(16..=40).contains(&log) {
@@ -1249,6 +1255,27 @@ mod tests {
 
     /// A zip stream whose deflated text entry changed: the entry is expanded against its
     /// counterpart (an archive group), and the delta is far smaller than without it.
+    /// Light edits of a large text, written with long base copies as holes, give what decoding
+    /// in memory gives, also where copies from the new data reach back over holes.
+    #[test]
+    #[allow(clippy::manual_assert_eq)] // the data is megabytes
+    fn holed_decodes_write_what_memory_decodes_rebuild() {
+        let base = text(20_000, 7);
+        let fresh = text(300, 8).to_ascii_uppercase();
+        let mut new = base.clone();
+        new.splice(700_000..700_000, fresh.iter().copied());
+        new[500_000] = b'#';
+        new.splice(100_000..100_000, fresh.iter().copied());
+        new.drain(300_000..300_200);
+        for level in [1, 2, 3, 5, 6] {
+            let delta = crate::encode_one(&base, &new, Options::level(level));
+            let mut back = Vec::new();
+            decode_stream(&base, &delta[..], &mut back).unwrap();
+            assert!(back == new, "level {level}");
+            assert!(crate::decode(&base[..], &delta).unwrap() == new, "level {level}");
+        }
+    }
+
     #[test]
     #[cfg(feature = "containers")]
     #[allow(clippy::manual_assert_eq)] // the data is megabytes

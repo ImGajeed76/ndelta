@@ -601,7 +601,7 @@ pub(crate) fn pieces<'a>(
 
 /// Pieces shorter than this on average are written from memory instead (iptv-org CSVs: 400-commit
 /// jumps of about 40 bytes per operation decoded 2.3× slower as pieces).
-const MIN_PIECE: usize = 64;
+pub(crate) const MIN_PIECE: usize = 64;
 
 /// A varint at `pos`; most are one byte.
 #[inline(always)]

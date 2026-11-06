@@ -2089,11 +2089,18 @@ fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8]), Error> {
 
 /// The data a delta rebuilds from one earlier version.
 pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    decode_one_output(base, delta, limit, false).map(|out| out.buf)
+}
+
+/// [`decode_one`] as an [`codec::Output`], with holes for its long base copies if `holes` (for
+/// a writer, which fills them from `base`).
+pub(crate) fn decode_one_output(base: &[u8], delta: &[u8], limit: usize, holes: bool) -> Result<codec::Output, Error> {
+    let whole = codec::Output::plain;
     if history::is_layer(delta) {
-        return history::decode(&[Version::Data(base)], delta, limit);
+        return history::decode(&[Version::Data(base)], delta, limit).map(whole);
     }
     if let Some(out) = decode_transform_layer(base, delta, limit) {
-        return out;
+        return out.map(whole);
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (filtering, inner) = filter::split(rest)?;
@@ -2103,7 +2110,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             {
                 let (remaps, inner) =
                     container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?;
-                return container::decode(base, inner, limit, &remaps);
+                return container::decode(base, inner, limit, &remaps).map(whole);
             }
             #[cfg(not(feature = "containers"))]
             return Err(Error::MissingFeature("containers"));
@@ -2112,7 +2119,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             let (tables, inner) = signed_inner(inner)?;
             let mut out = decode_one(base, inner, limit)?;
             codesign::fill(&mut out, &tables)?;
-            return Ok(out);
+            return Ok(whole(out));
         }
         if choice == filter::DEX || choice == filter::DEX_VALUES {
             let (len, used) = read_varint(inner)?;
@@ -2125,7 +2132,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
             if !inner.first().is_some_and(|&b| is_core(b)) {
                 return Err(Error::Corrupt);
             }
-            return decode_one(&dex::remap(base, &maps, choice == filter::DEX_VALUES), inner, limit);
+            return decode_one(&dex::remap(base, &maps, choice == filter::DEX_VALUES), inner, limit).map(whole);
         }
         if !inner.first().is_some_and(|&b| is_core(b)) {
             return Err(Error::Corrupt);
@@ -2134,17 +2141,17 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         filtering.apply(&mut out, 1, false);
         #[cfg(feature = "knobs")]
         tune::work::add("filter", &[("bytes", (base.len() + out.len()) as u64)]);
-        return Ok(out);
+        return Ok(whole(out));
     }
     if delta.first() == Some(&raw::RAW_BYTE) {
-        return raw::decode(base, delta, limit);
+        return raw::decode(base, delta, limit).map(whole);
     }
     if delta.first() == Some(&raw::SEGMENTED_BYTE) {
-        return raw::decode_segmented(base, delta, limit);
+        return raw::decode_segmented(base, delta, limit).map(whole);
     }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
-        return container::decode(base, delta, limit, &[]);
+        return container::decode(base, delta, limit, &[]).map(whole);
     }
     #[cfg(not(feature = "containers"))]
     if container_layer(delta) {
@@ -2152,7 +2159,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     }
     let delta = versioned(delta)?;
     if delta.first().is_some_and(|&b| b & 1 == 1) {
-        return decode_splice(base, delta, limit);
+        return decode_splice(base, delta, limit).map(whole);
     }
     let (head, used) = read_varint(delta)?;
     let (layout, zigzag) = parse_header(head);
@@ -2162,11 +2169,12 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
     }
     #[cfg(feature = "knobs")]
     let t0 = std::time::Instant::now();
-    let out = match layout {
-        LAYOUT_INLINE => codec::decode(base, &delta[used..], new_len, 0, Vec::new()),
-        LAYOUT_SEPARATED => codec::decode_separated(base, &delta[used..], new_len, 0, Vec::new()),
-        LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len),
-        LAYOUT_FAST => fast::decode(base, &delta[used..], new_len, 0),
+    let mut out = codec::Output::new(holes);
+    let done = match layout {
+        LAYOUT_INLINE => codec::decode_output(base, &delta[used..], new_len, 0, &mut out),
+        LAYOUT_SEPARATED => codec::decode_separated_output(base, &delta[used..], new_len, 0, &mut out),
+        LAYOUT_SEGMENTED => decode_segmented(base, &delta[used..], new_len).map(|data| out = whole(data)),
+        LAYOUT_FAST => fast::decode_output(base, &delta[used..], new_len, 0, &mut out),
         _ => Err(Error::Corrupt),
     };
     // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment` prints its
@@ -2177,7 +2185,7 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
         std::eprintln!("SEGTIME1 {layout} {} {new_len} {} {mode}", body.len(), t0.elapsed().as_nanos());
     }
-    out
+    done.map(|()| out)
 }
 
 /// The data a splice delta (after its version byte) rebuilds.

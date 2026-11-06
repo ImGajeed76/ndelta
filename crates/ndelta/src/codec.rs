@@ -259,15 +259,18 @@ impl State {
     /// would have continued with. `history` is the output so far.
     #[inline]
     pub(crate) fn match_byte(&self, base: &[u8], history: &[u8]) -> Option<u8> {
+        self.match_byte_by(base, |dist| history.len().checked_sub(dist).map(|p| history[p]))
+    }
+
+    /// [`State::match_byte`] with the history's byte `dist` back from `back`.
+    #[inline(always)]
+    pub(crate) fn match_byte_by(&self, base: &[u8], back: impl FnOnce(usize) -> Option<u8>) -> Option<u8> {
         if self.after_word {
             return None;
         }
         match self.last() {
             l if l == Class::Lit as usize => None,
-            l if l == Class::Target as usize => history
-                .len()
-                .checked_sub(self.target_dist)
-                .map(|p| history[p]),
+            l if l == Class::Target as usize => back(self.target_dist),
             _ => base.get(self.last_end).copied(),
         }
     }
@@ -1736,14 +1739,6 @@ pub(crate) fn reserve_output(out: &mut Vec<u8>, capacity: usize) {
 const HUGE_OUTPUT: usize = 1 << 20;
 const HUGE_PAGE: usize = 2 << 20;
 
-fn output_capacity(base: &[u8], stream: &[u8], new_len: usize) -> usize {
-    new_len.min(
-        base.len()
-            .saturating_add(stream.len() << 6)
-            .saturating_add(1 << 16),
-    )
-}
-
 /// Appends `len` bytes copied from `dist` (at least 1, at most `out.len()`) back in `out`. A
 /// copy longer than its distance repeats its first `dist` bytes: copied in growing pieces of
 /// whole periods (4 MB of zeros and 3 MB of `abc` inserted: levels 2 and 3 decode in 7 ms
@@ -1810,8 +1805,202 @@ pub(crate) fn copy_from(
     Ok(())
 }
 
+/// Where a stretch of an [`Output`] is: `(start, length)` in the base (a hole) or in its `buf`.
+#[derive(Clone, Copy)]
+enum Piece {
+    Base(usize, usize),
+    Buf(usize, usize),
+}
+
 /// Copies up to this long are made as one fixed-size move.
 const SHORT_COPY: usize = 64;
+
+/// Decoded output. For a writer, long base copies may be left out of it as holes that the
+/// writer fills from the base: a light edit of a large file is then not built in memory (copying
+/// the base into fresh pages, and the write reading them back, were most of such a decode).
+/// Without holes it is the plain output buffer.
+pub(crate) struct Output {
+    pub(crate) buf: Vec<u8>,
+    /// Per hole: where in `buf` it goes and the base bytes it stands for.
+    holes: Vec<(usize, core::ops::Range<usize>)>,
+    /// Bytes the holes stand for.
+    skipped: usize,
+    holing: bool,
+}
+
+/// Base copies from this long become holes but for their last [`HOLE_TAIL`] bytes, kept for
+/// what reads the output just before a position. A page: the least whose fresh memory and copy
+/// a hole saves, and below the writer's buffer, where a short piece is copied anyway.
+const HOLE_MIN: usize = 4 << 10;
+const HOLE_TAIL: usize = 64;
+
+impl Output {
+    /// The output `buf`, without holes.
+    pub(crate) fn plain(buf: Vec<u8>) -> Self {
+        Self { buf, holes: Vec::new(), skipped: 0, holing: false }
+    }
+
+    /// Output that leaves long base copies out if `holing`.
+    pub(crate) fn new(holing: bool) -> Self {
+        Self { holing, ..Self::plain(Vec::new()) }
+    }
+
+    /// Starts the output (with `buf` cleared) for `new_len` bytes from `base` and a stream of
+    /// `stream_len` bytes, making room for what it may hold; without holes if not `holes`
+    /// (copies that change what they copy, contexts that read far back).
+    pub(crate) fn start(&mut self, base: &[u8], stream_len: usize, new_len: usize, holes: bool) {
+        // As level 0's pieces: only where the stream averages long stretches of output (light
+        // edits); heavily changed data has few long copies and pays the checks of each.
+        self.holing &= holes && new_len / crate::raw::MIN_PIECE >= stream_len;
+        self.buf.clear();
+        // With holes, room for what the stream can write but its long base copies.
+        let base_len = if self.holing { 0 } else { base.len() };
+        reserve_output(&mut self.buf, new_len.min(base_len.saturating_add(stream_len << 6).saturating_add(1 << 16)));
+    }
+
+    /// The output's length, holes included.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len() + self.skipped
+    }
+
+    /// The length `buf` reaches when the output is `len` bytes long (with the holes so far).
+    #[inline(always)]
+    pub(crate) fn in_buf_at(&self, len: usize) -> usize {
+        len - self.skipped
+    }
+
+    /// Appends the base bytes `source`, which start at `offset` in the base.
+    #[inline]
+    pub(crate) fn extend_from_base(&mut self, source: &[u8], offset: usize) {
+        if self.holing && source.len() >= HOLE_MIN {
+            self.hole(source, offset);
+        } else {
+            self.buf.extend_from_slice(source);
+        }
+    }
+
+    #[cold]
+    fn hole(&mut self, source: &[u8], offset: usize) {
+        let left_out = source.len() - HOLE_TAIL;
+        self.holes.push((self.buf.len(), offset..offset + left_out));
+        self.skipped += left_out;
+        self.buf.extend_from_slice(&source[left_out..]);
+    }
+
+    /// Whether the last `dist` bytes are all in `buf`: no hole is that close.
+    #[inline(always)]
+    fn in_buf(&self, dist: usize) -> bool {
+        !self.holing || dist <= self.buf.len() - self.holes.last().map_or(0, |h| h.0)
+    }
+
+    /// Appends `len` bytes copied from `dist` back (1 to [`Output::len`]), as [`copy_back`].
+    #[inline]
+    pub(crate) fn copy_back(&mut self, base: &[u8], dist: usize, len: usize) {
+        if self.in_buf(dist) {
+            copy_back(&mut self.buf, dist, len);
+        } else {
+            self.copy_over_holes(base, dist, len);
+        }
+    }
+
+    /// [`copy_from`] into this output.
+    #[inline]
+    pub(crate) fn copy_from(&mut self, base: &[u8], offset: Option<usize>, src: Src, len: usize) -> Result<(), Error> {
+        if self.holing {
+            return self.copy_from_holing(base, offset, src, len);
+        }
+        copy_from(&mut self.buf, base, offset, src, len)
+    }
+
+    /// [`Output::copy_from`] where there may be holes.
+    fn copy_from_holing(&mut self, base: &[u8], offset: Option<usize>, src: Src, len: usize) -> Result<(), Error> {
+        match (src, offset) {
+            (Src::Target(dist), _) if dist <= self.len() && !self.in_buf(dist) => {
+                self.copy_over_holes(base, dist, len);
+                Ok(())
+            }
+            (_, Some(offset)) if len >= HOLE_MIN => {
+                let source = offset.checked_add(len).and_then(|end| base.get(offset..end)).ok_or(Error::Corrupt)?;
+                self.hole(source, offset);
+                Ok(())
+            }
+            _ => copy_from(&mut self.buf, base, offset, src, len),
+        }
+    }
+
+    /// The byte `dist` back (none before the start).
+    #[inline]
+    pub(crate) fn byte_back(&self, base: &[u8], dist: usize) -> Option<u8> {
+        if self.in_buf(dist) {
+            return self.buf.len().checked_sub(dist).map(|p| self.buf[p]);
+        }
+        let mut byte = None;
+        self.visit(self.len().checked_sub(dist)?, 1, |piece| {
+            byte = match piece {
+                Piece::Base(at, _) => base.get(at).copied(),
+                Piece::Buf(at, _) => self.buf.get(at).copied(),
+            };
+        });
+        byte
+    }
+
+    /// [`Output::copy_back`] from where holes are: a piece at a time, each from the base or `buf`.
+    #[cold]
+    fn copy_over_holes(&mut self, base: &[u8], dist: usize, len: usize) {
+        let mut left = len;
+        while left > 0 {
+            // A copy longer than its distance repeats what it has just written.
+            let n = left.min(dist);
+            let mut pieces = Vec::new();
+            self.visit(self.len() - dist, n, |piece| pieces.push(piece));
+            for piece in pieces {
+                match piece {
+                    Piece::Base(at, n) => self.extend_from_base(&base[at..at + n], at),
+                    Piece::Buf(at, n) => self.buf.extend_from_within(at..at + n),
+                }
+            }
+            left -= n;
+        }
+    }
+
+    /// Calls `f` with the pieces of the `n` bytes at output position `from`, in order.
+    fn visit(&self, from: usize, n: usize, mut f: impl FnMut(Piece)) {
+        let (mut at, end, mut skipped) = (from, from + n, 0);
+        for (hole_at, range) in &self.holes {
+            // `buf` up to the hole, then the hole.
+            let hole_start = hole_at + skipped;
+            if at < end && at < hole_start {
+                let take = (hole_start - at).min(end - at);
+                f(Piece::Buf(at - skipped, take));
+                at += take;
+            }
+            let hole_end = hole_start + range.len();
+            if at < end && at < hole_end {
+                let take = (hole_end - at).min(end - at);
+                f(Piece::Base(range.start + at - hole_start, take));
+                at += take;
+            }
+            skipped += range.len();
+        }
+        if at < end {
+            f(Piece::Buf(at - skipped, end - at));
+        }
+    }
+
+    /// The output in order: pieces of `buf` and the base bytes of the holes.
+    pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
+        let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
+        let mut done = 0;
+        for (at, range) in &self.holes {
+            pieces.push(&self.buf[done..*at]);
+            pieces.push(&base[range.clone()]);
+            done = *at;
+        }
+        pieces.push(&self.buf[done..]);
+        pieces
+    }
+}
 
 /// Decodes the distance of a target copy in operation context `s`, after the output `out`
 /// (weighing fresh distances' lowest raw bits by `soft` where given).
@@ -1922,7 +2111,7 @@ fn decode_copy(
     model: &mut Model,
     st: &mut State,
     base: &[u8],
-    out: &mut Vec<u8>,
+    out: &mut Output,
     new_len: usize,
 ) -> Result<Option<usize>, Error> {
     let s = st.ctx();
@@ -1951,15 +2140,15 @@ fn decode_copy(
             let rank = model.word_p.rank.decode(dec);
             let form = model.word_p.form.decode(dec);
             let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
-            let at = out.len();
-            if !crate::dict::put_form(word, form, out) || (out.len() - at) as u64 > remaining {
+            let at = out.buf.len();
+            if !crate::dict::put_form(word, form, &mut out.buf) || (out.buf.len() - at) as u64 > remaining {
                 return Err(Error::Corrupt);
             }
-            st.apply_word(out.len() - at);
+            st.apply_word(out.buf.len() - at);
             model.after_copy();
             return Ok(None);
         }
-        let dist = decode_target_dist(dec, (&mut model.p, model.soft.as_deref_mut().map(|s| &mut s[0])), st, s, out)?;
+        let dist = decode_target_dist(dec, (&mut model.p, model.soft.as_deref_mut().map(|s| &mut s[0])), st, s, &out.buf)?;
         let p = &mut model.p;
         #[allow(clippy::cast_possible_truncation)]
         let len = if st.repeats_target(dist as usize) {
@@ -1972,7 +2161,7 @@ fn decode_copy(
         }
         #[allow(clippy::cast_possible_truncation)]
         let (dist, len) = (dist as usize, len as usize);
-        copy_back(out, dist, len);
+        out.copy_back(base, dist, len);
         st.apply(Src::Target(dist), len);
         model.after_copy();
         return Ok(None);
@@ -1988,7 +2177,7 @@ fn decode_copy(
         let back = dec.bit(&mut p.sign[usize::from(last == Class::Lit as usize)]);
         let dist = match model.soft.as_deref_mut() {
             Some([_, soft]) => {
-                let at = Candidates { src: base, from: st.reps[0], back, before: before(out) };
+                let at = Candidates { src: base, from: st.reps[0], back, before: before(&out.buf) };
                 decode_soft(dec, (&mut p.base_dist, soft), at)? as u64
             }
             None => p.base_dist.decode(dec).saturating_add(1),
@@ -2017,7 +2206,7 @@ fn decode_copy(
         .checked_add(len)
         .and_then(|end| base.get(offset..end))
         .ok_or(Error::Corrupt)?;
-    out.extend_from_slice(source);
+    out.extend_from_base(source, offset);
     st.apply(copy, len);
     model.after_copy();
     Ok(Some(offset))
@@ -2032,6 +2221,19 @@ pub(crate) fn decode(
     cursor: usize,
     out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    let mut out = Output::plain(out);
+    decode_output(base, stream, new_len, cursor, &mut out)?;
+    Ok(out.buf)
+}
+
+/// [`decode`] into an [`Output`].
+pub(crate) fn decode_output(
+    base: &[u8],
+    stream: &[u8],
+    new_len: usize,
+    cursor: usize,
+    out: &mut Output,
+) -> Result<(), Error> {
     decode_inline(base, stream, (new_len, cursor), None, InlineModels::PLAIN, out)
 }
 
@@ -2043,8 +2245,8 @@ fn decode_inline(
     (new_len, cursor): (usize, usize),
     approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
+    out: &mut Output,
+) -> Result<(), Error> {
     // Binary contexts get a loop of their own: the plain one stays as lean as before.
     if models.binary {
         decode_inline_with::<true>(base, stream, (new_len, cursor), approx, models, out)
@@ -2060,13 +2262,13 @@ fn decode_inline_with<const BINARY: bool>(
     (new_len, cursor): (usize, usize),
     mut approx: Option<crate::approx::Approx>,
     models: InlineModels,
-    mut out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    out.clear();
-    reserve_output(&mut out, output_capacity(base, stream, new_len));
+    out: &mut Output,
+) -> Result<(), Error> {
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.set_up(models, base, new_len);
+    // Soft distances and binary contexts read the output far back.
+    out.start(base, stream.len(), new_len, approx.is_none() && !BINARY && model.soft.is_none());
     model.predict_lengths(approx.is_none());
     let arm64 = model.p.arm64;
     let mut st = State::at(cursor);
@@ -2076,35 +2278,38 @@ fn decode_inline_with<const BINARY: bool>(
     let mut x86_current = true;
     let mut earlier = 0u8;
     let mut tally = crate::tune::Tally::default();
-    while out.len() < new_len {
+    // Where `buf` ends, holes left out: it changes only with copies.
+    let mut end = new_len;
+    while out.buf.len() < end {
         if dec.overrun() {
             return Err(Error::Truncated);
         }
-        let before = out.last().copied().unwrap_or(0);
+        let before = out.buf.last().copied().unwrap_or(0);
         let ctx = if BINARY {
             u16::from(earlier) << 8 | u16::from(before)
         } else {
             u16::from(before)
         };
         if dec.bit(model.p.copy_flag(&st, ctx)) {
-            let at = out.len();
-            let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+            let at = out.buf.len();
+            let offset = decode_copy(&mut dec, &mut model, &mut st, base, out, new_len)?;
+            end = out.in_buf_at(new_len);
             tally.copy();
             if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
-                approx.decode(&mut dec, base, offset, &mut out, at)?;
+                approx.decode(&mut dec, base, offset, &mut out.buf, at)?;
             }
             if BINARY {
                 x86_current = false;
-                earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
+                earlier = out.buf.len().checked_sub(2).map_or(0, |i| out.buf[i]);
             }
         } else {
             model.seed_literals(base);
-            let matched = st.match_byte(base, &out);
+            let matched = st.match_byte_by(base, |dist| out.byte_back(base, dist));
             let key = if BINARY && arm64 {
                 literal_key(u16::from(before), arm64_slot(out.len()))
             } else if BINARY {
                 if !x86_current {
-                    x86 = X86State::of(&out);
+                    x86 = X86State::of(&out.buf);
                     x86_current = true;
                 }
                 literal_key(u16::from(before), x86.slot())
@@ -2112,14 +2317,13 @@ fn decode_inline_with<const BINARY: bool>(
                 u16::from(before)
             };
             let byte = if model.lit.mixes() {
-                let earlier = out.len().checked_sub(2).map_or(0, |i| out[i]);
-                model
-                    .lit
-                    .decode_mixed(&mut dec, key, (before, earlier, older_bytes(&out, out.len())), matched)
+                let buf = &out.buf;
+                let earlier = buf.len().checked_sub(2).map_or(0, |i| buf[i]);
+                model.lit.decode_mixed(&mut dec, key, (before, earlier, older_bytes(buf, buf.len())), matched)
             } else {
                 model.lit.decode(&mut dec, key, matched)
             };
-            out.push(byte);
+            out.buf.push(byte);
             if BINARY {
                 x86 = x86.step(byte);
                 earlier = before;
@@ -2144,7 +2348,7 @@ fn decode_inline_with<const BINARY: bool>(
         }
     }
     let _ = tally;
-    Ok(out)
+    Ok(())
 }
 
 /// Models of an inline-coded stream beyond the plain ones, named by the literal count of the
@@ -2300,8 +2504,21 @@ pub(crate) fn decode_separated(
     data: &[u8],
     new_len: usize,
     cursor: usize,
-    mut out: Vec<u8>,
+    out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
+    let mut out = Output::plain(out);
+    decode_separated_output(base, data, new_len, cursor, &mut out)?;
+    Ok(out.buf)
+}
+
+/// [`decode_separated`] into an [`Output`].
+pub(crate) fn decode_separated_output(
+    base: &[u8],
+    data: &[u8],
+    new_len: usize,
+    cursor: usize,
+    out: &mut Output,
+) -> Result<(), Error> {
     let (header, used) = crate::read_varint(data)?;
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
     let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
@@ -2319,13 +2536,12 @@ pub(crate) fn decode_separated(
     let mut pos = used;
     let literals = crate::rans::decode(data, &mut pos, count)?;
     let stream = &data[pos..];
-    out.clear();
-    reserve_output(&mut out, output_capacity(base, stream, new_len));
+    let mut approx = mode.approximate();
+    out.start(base, stream.len(), new_len, approx.is_none());
     let mut dec = Decoder::new(stream);
     let mut model = Model::new();
     model.p.near = mode == LiteralMode::Raw;
     let mut st = State::at(cursor);
-    let mut approx = mode.approximate();
     model.predict_lengths(approx.is_none());
     let mut next = 0usize;
     let mut tally = crate::tune::Tally::default();
@@ -2342,11 +2558,11 @@ pub(crate) fn decode_separated(
         }
         if mode == LiteralMode::Diffs {
             let from = st.diagonal_start();
-            out.extend(lits.iter().enumerate().map(|(k, &d)| {
+            out.buf.extend(lits.iter().enumerate().map(|(k, &d)| {
                 d.wrapping_add(base.get(from.wrapping_add(k)).copied().unwrap_or(0))
             }));
         } else {
-            out.extend_from_slice(lits);
+            out.buf.extend_from_slice(lits);
         }
         next = run_end;
         if run > 0 {
@@ -2355,11 +2571,11 @@ pub(crate) fn decode_separated(
         if out.len() == new_len {
             break;
         }
-        let at = out.len();
-        let offset = decode_copy(&mut dec, &mut model, &mut st, base, &mut out, new_len)?;
+        let at = out.buf.len();
+        let offset = decode_copy(&mut dec, &mut model, &mut st, base, out, new_len)?;
         tally.copy();
         if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
-            approx.decode(&mut dec, base, offset, &mut out, at)?;
+            approx.decode(&mut dec, base, offset, &mut out.buf, at)?;
         }
     }
     if next != literals.len() {
@@ -2379,5 +2595,5 @@ pub(crate) fn decode_separated(
         }
     }
     let _ = tally;
-    Ok(out)
+    Ok(())
 }

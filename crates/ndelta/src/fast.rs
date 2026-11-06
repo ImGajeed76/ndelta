@@ -2406,6 +2406,7 @@ fn decode_word_literals(
 }
 
 /// Decodes a delta written by [`encode`].
+#[cfg(test)]
 pub(crate) fn decode(
     base: &[u8],
     data: &[u8],
@@ -2417,17 +2418,30 @@ pub(crate) fn decode(
 
 /// [`decode`] into `out`'s memory (its contents are dropped): a buffer the caller reuses is
 /// memory the process has touched already, where a new one takes a page fault every 4 KB.
-#[allow(clippy::too_many_lines)] // one loop over the operations, with its slots in locals
 pub(crate) fn decode_into(
     base: &[u8],
     data: &[u8],
     new_len: usize,
     cursor: usize,
-    mut out: Vec<u8>,
+    out: Vec<u8>,
 ) -> Result<Vec<u8>, Error> {
-    out.clear();
+    let mut out = crate::codec::Output::plain(out);
+    decode_output(base, data, new_len, cursor, &mut out)?;
+    Ok(out.buf)
+}
+
+/// [`decode_into`] an [`crate::codec::Output`].
+#[allow(clippy::too_many_lines)] // one loop over the operations, with its slots in locals
+pub(crate) fn decode_output(
+    base: &[u8],
+    data: &[u8],
+    new_len: usize,
+    cursor: usize,
+    out: &mut crate::codec::Output,
+) -> Result<(), Error> {
+    out.buf.clear();
     if new_len == 0 {
-        return Ok(out);
+        return Ok(());
     }
     let mut r = crate::fse::Reader::new(data)?;
     let mut set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
@@ -2435,7 +2449,8 @@ pub(crate) fn decode_into(
     if approx_layout {
         set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
         if set == APPROX_SET {
-            return crate::fast2::decode(base, r, new_len, cursor, out);
+            *out = crate::codec::Output::plain(crate::fast2::decode(base, r, new_len, cursor, core::mem::take(&mut out.buf))?);
+            return Ok(());
         }
     }
     let mut tally = crate::tune::Tally::default();
@@ -2455,56 +2470,54 @@ pub(crate) fn decode_into(
     let mut literals = Literals { context: t.literal_context, slots: [Slot::none(); CONTEXTS[LITERALS_GROUP]] };
     fill_slots(&mut literals.slots, &fitted, t, LITERALS_GROUP, left);
     let mut word_slots = words.then(|| WordLiterals::new(set, &fitted, left));
-    crate::codec::reserve_output(
-        &mut out,
-        new_len.min(
-            base.len()
-                .saturating_add(data.len() << 6)
-                .saturating_add(1 << 16),
-        ),
-    );
+    out.start(base, data.len(), new_len, approx.is_none());
     let mut st = FastState::at(cursor);
-    while out.len() < new_len {
+    // Bytes still to decode (the output's length may count holes).
+    let mut left = new_len;
+    while left > 0 {
         if r.overrun() {
             return Err(Error::Truncated);
         }
         let run =
             usize::try_from(read_length(&mut r, &mut runs[st.kind()])?).map_err(|_| Error::Corrupt)?;
-        if run > new_len - out.len() {
+        if run > left {
             return Err(Error::Corrupt);
         }
         if run > 0 {
+            let buf = &mut out.buf;
             if let Some(a) = approx.as_mut() {
-                a.place_literals(&mut out, run)?;
+                a.place_literals(buf, run)?;
             } else if let Some(words) = word_slots.as_mut() {
-                decode_word_literals(&mut r, words, &mut out, run)?;
+                decode_word_literals(&mut r, words, buf, run)?;
             } else {
-                let at = out.len();
-                let before = if at == 0 { 0 } else { out[at - 1] };
-                let earlier = if at < 2 { 0 } else { out[at - 2] };
-                out.resize(at + run, 0);
-                decode_literals(&mut r, &mut literals, &mut out[at..], before, earlier);
+                let at = buf.len();
+                let before = if at == 0 { 0 } else { buf[at - 1] };
+                let earlier = if at < 2 { 0 } else { buf[at - 2] };
+                buf.resize(at + run, 0);
+                decode_literals(&mut r, &mut literals, &mut buf[at..], before, earlier);
             }
             st.push_literals(run);
             tally.literals(run);
+            left -= run;
         }
-        if out.len() == new_len {
+        if left == 0 {
             break;
         }
         tally.copy();
         let ctx = if run > 0 { 0 } else { 1 + st.kind() };
         let Some(src) = read_source(&mut r, &mut sources[ctx], &st, !approx_layout)? else {
             // The base's end, to the end of the output.
-            let from = base.len().checked_sub(new_len - out.len()).ok_or(Error::Corrupt)?;
-            out.extend_from_slice(&base[from..]);
+            let from = base.len().checked_sub(left).ok_or(Error::Corrupt)?;
+            out.extend_from_base(&base[from..], from);
             break;
         };
-        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], new_len - out.len(), !approx_layout)?;
-        if len > new_len - out.len() {
+        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], left, !approx_layout)?;
+        if len > left {
             return Err(Error::Corrupt);
         }
-        let at = out.len();
-        crate::codec::copy_from(&mut out, base, st.base_offset(src), src, len)?;
+        // Approximate copies make no holes: `buf` is all of the output.
+        let at = out.buf.len();
+        out.copy_from(base, st.base_offset(src), src, len)?;
         if let Some(a) = approx.as_mut()
             && let Some(offset) = st.base_offset(src)
         {
@@ -2515,13 +2528,14 @@ pub(crate) fn decode_into(
             a.model.decode(
                 base,
                 offset,
-                &mut out[at..],
+                &mut out.buf[at..],
                 at,
                 (&a.probs, &mut a.rc),
                 &mut fields,
             )?;
         }
         st.apply(src, len);
+        left -= len;
     }
     // The range-coded stream's end is not checked: its length is given, and reading past
     // it yields zeros (the encoder drops the zero bytes it ends with).
@@ -2529,7 +2543,7 @@ pub(crate) fn decode_into(
         return Err(Error::Truncated);
     }
     tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
-    Ok(out)
+    Ok(())
 }
 
 /// Writes `value` (at least 1) as an Elias gamma code: as many zero bits as it has bits
