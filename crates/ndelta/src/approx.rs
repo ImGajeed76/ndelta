@@ -244,12 +244,17 @@ impl Approx {
         }
     }
 
-    /// Adds the counted decode work to [`crate::tune::work`].
+    /// Adds the counted decode work to [`crate::tune::work`] (`binary`: in the loop with binary
+    /// contexts, counted apart).
     #[cfg(feature = "knobs")]
-    pub(crate) fn report_work(&self) {
+    pub(crate) fn report_work(&self, binary: bool) {
         let w = self.work;
         crate::tune::work::add(
-            if self.clusters { "apxc" } else { "apx" },
+            match (self.clusters, binary) {
+                (true, _) => "apxc",
+                (false, true) => "apxb",
+                (false, false) => "apx",
+            },
             &[
                 ("inexact", w.inexact),
                 ("inexact_bytes", w.inexact_bytes),

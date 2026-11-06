@@ -2739,7 +2739,7 @@ fn decode_inline_with<const BINARY: bool>(
         tally.report(layout, out.len(), stream.len());
         crate::tune::work::add(layout, &[("seeded", u64::from(model.lit.is_seeded()))]);
         if let Some(approx) = &approx {
-            approx.report_work();
+            approx.report_work(BINARY);
         }
     }
     let _ = tally;
@@ -2999,7 +2999,7 @@ fn decode_separated_ops(
         tally.literal_bytes(literals.len());
         tally.report(layout, out.len(), stream.len());
         if let Some(approx) = &approx {
-            approx.report_work();
+            approx.report_work(false);
         }
     }
     let _ = tally;
