@@ -3,7 +3,6 @@
 //! Rebuilding a stream exactly needs those, not only the plain text.
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::Error;
@@ -112,7 +111,7 @@ pub struct Stream {
 /// [`Error::Truncated`] if the data ends inside the stream, [`Error::Corrupt`] if it is not
 /// deflate data, [`Error::Limit`] if the plain text would exceed `limit`.
 pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
-    Inflater::<false, false>::new(data, limit).run().map(|r| r.0)
+    Inflater::<false, false>::new(data, limit, None).run().map(|r| r.0)
 }
 
 /// As [`inflate`], for a stream whose plain text is said to be `size` bytes (a zip entry's
@@ -122,9 +121,7 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
 /// # Errors
 /// As [`inflate`].
 pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream, Error> {
-    let mut i = Inflater::<false, false>::new(data, limit);
-    i.out.reserve(size.min(limit).saturating_sub(i.out.capacity()));
-    i.run().map(|r| r.0)
+    Inflater::<false, false>::new(data, limit, Some(size)).run().map(|r| r.0)
 }
 
 /// As [`inflate`], recording blocks and tokens.
@@ -132,7 +129,7 @@ pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream, E
 /// # Errors
 /// As [`inflate`].
 pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream, Error> {
-    Inflater::<true, false>::new(data, limit).run().map(|r| r.0)
+    Inflater::<true, false>::new(data, limit, None).run().map(|r| r.0)
 }
 
 /// The tokens of the raw deflate stream at the start of `data` (of at most `limit` bytes of
@@ -142,7 +139,7 @@ pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream, Error> {
 /// # Errors
 /// As [`inflate`].
 pub fn inflate_packed(data: &[u8], limit: usize) -> Result<Vec<u32>, Error> {
-    Inflater::<false, true>::new(data, limit).run().map(|r| r.1)
+    Inflater::<false, true>::new(data, limit, None).run().map(|r| r.1)
 }
 
 /// A token packed into 32 bits: a literal's byte, or `COPY | len << 16 | dist`.
@@ -160,6 +157,7 @@ pub const COPY: u32 = 1 << 31;
 pub const STORED: u32 = 1 << 30;
 
 /// Bits of the input, least significant first.
+#[derive(Clone, Copy)]
 struct Bits<'a> {
     data: &'a [u8],
     /// Next byte to load.
@@ -185,12 +183,27 @@ impl<'a> Bits<'a> {
             self.pos += k as usize;
             self.n += k * 8;
         } else {
-            self.refill_slow();
+            *self = self.refill_slow();
         }
     }
 
+    /// As `refill`; `AHEAD`: 8 bytes are left (no slow path, nothing called).
+    #[inline(always)]
+    fn refill_if<const AHEAD: bool>(&mut self) {
+        if AHEAD {
+            let word: [u8; 8] = self.data[self.pos..self.pos + 8].try_into().unwrap_or_default();
+            self.buf |= u64::from_le_bytes(word) << self.n;
+            let k = (63 - self.n) >> 3;
+            self.pos += k as usize;
+            self.n += k * 8;
+        } else {
+            self.refill();
+        }
+    }
+
+    /// Near the end of the data. By value: a decoding loop keeps its bits in registers.
     #[inline(never)]
-    fn refill_slow(&mut self) {
+    fn refill_slow(mut self) -> Self {
         while self.n <= 55 {
             if let Some(&b) = self.data.get(self.pos) {
                 self.buf |= u64::from(b) << self.n;
@@ -200,6 +213,7 @@ impl<'a> Bits<'a> {
             }
             self.n += 8;
         }
+        self
     }
 
     /// The next `count` (at most 32) bits, without taking them; `refill` first.
@@ -249,24 +263,93 @@ impl<'a> Bits<'a> {
 /// Codes of up to this many bits decode with one table lookup.
 const FAST_BITS: u32 = 10;
 
-/// A Huffman decoding table: `fast` by the next `FAST_BITS` bits (symbol << 4 | length; length
-/// 0 for longer codes), and canonical decoding for those.
+/// Bytes the output keeps writable past the text: a copy is written in whole words, up to 15
+/// bytes past its end.
+const SLACK: usize = 258 + 16;
+
+// A table entry: the code's length in the low 6 bits (0 for codes longer than `FAST_BITS`),
+// the extra bits that follow it at bits 8-11, the kind, and the value from bit 16 on: the
+// literal's byte, the length's or distance's base, or the symbol (code-length codes).
+const LITERAL: u32 = 1 << 12;
+const END: u32 = 1 << 13;
+/// Length symbols 286-287 and distance symbols 30-31: corrupt.
+const INVALID: u32 = 1 << 14;
+
+/// Entries of the literal/length symbols, their lengths left out.
+#[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+static LITLEN: [u32; 288] = {
+    let mut e = [INVALID; 288];
+    let mut s = 0;
+    while s < 286 {
+        e[s] = if s < 256 {
+            (s as u32) << 16 | LITERAL
+        } else if s == 256 {
+            END
+        } else {
+            (LEN_BASE[s - 257] as u32) << 16 | (LEN_EXTRA[s - 257] as u32) << 8
+        };
+        s += 1;
+    }
+    e
+};
+
+/// Entries of the distance symbols.
+#[allow(clippy::cast_lossless)]
+static DISTANCES: [u32; 32] = {
+    let mut e = [INVALID; 32];
+    let mut s = 0;
+    while s < 30 {
+        e[s] = (DIST_BASE[s] as u32) << 16 | (DIST_EXTRA[s] as u32) << 8;
+        s += 1;
+    }
+    e
+};
+
+/// Entries of the code-length symbols.
+#[allow(clippy::cast_possible_truncation)]
+static CODE_LENGTHS: [u32; 19] = {
+    let mut e = [0; 19];
+    let mut s = 0;
+    while s < 19 {
+        e[s] = (s as u32) << 16;
+        s += 1;
+    }
+    e
+};
+
+/// A Huffman decoding table: entries by the next `FAST_BITS` bits, and canonical decoding for
+/// longer codes.
 struct Table {
-    fast: Vec<u16>,
+    fast: [u32; 1 << FAST_BITS],
     /// Per length: the first code, the index of its first symbol in `symbols`, the count.
     first: [u32; 16],
     index: [u16; 16],
     count: [u16; 16],
-    symbols: Vec<u16>,
+    /// The symbols in canonical order.
+    symbols: [u16; 288],
+    /// Entries by symbol.
+    entries: &'static [u32],
     /// Whether any symbol has a code (a distance table may have none).
     empty: bool,
 }
 
 impl Table {
-    /// The table of `lengths` (0: no code). Over-subscribed lengths are corrupt, and so are
-    /// incomplete ones but for a single code of one bit (`allow_single`) or none at all
-    /// (`allow_empty`).
-    fn new(lengths: &[u8], allow_single: bool, allow_empty: bool) -> Result<Self, Error> {
+    const fn new(entries: &'static [u32]) -> Self {
+        Self {
+            fast: [0; 1 << FAST_BITS],
+            first: [0; 16],
+            index: [0; 16],
+            count: [0; 16],
+            symbols: [0; 288],
+            entries,
+            empty: true,
+        }
+    }
+
+    /// Builds the table of `lengths` (0: no code; at most as many as `entries`).
+    /// Over-subscribed lengths are corrupt, and so are incomplete ones but for a single code of
+    /// one bit (`allow_single`) or none at all (`allow_empty`).
+    fn build(&mut self, lengths: &[u8], allow_single: bool, allow_empty: bool) -> Result<(), Error> {
         let mut count = [0u16; 16];
         for &l in lengths {
             count[usize::from(l)] += 1;
@@ -296,18 +379,17 @@ impl Table {
         }
         // `first` above starts at 2 * (code + count[0]) for length 1: count[0] is zero.
         let mut offsets = index;
-        let mut symbols = vec![0u16; usize::from(total)];
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
                 let o = &mut offsets[usize::from(l)];
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    symbols[usize::from(*o)] = sym as u16;
+                    self.symbols[usize::from(*o)] = sym as u16;
                 }
                 *o += 1;
             }
         }
-        let mut fast = vec![0u16; 1 << FAST_BITS];
+        self.fast.fill(0);
         let mut next = first;
         for (sym, &l) in lengths.iter().enumerate() {
             let l = u32::from(l);
@@ -318,32 +400,47 @@ impl Table {
             next[l as usize] += 1;
             // Codes go out most significant bit first: the table is indexed by them reversed.
             let rev = c.reverse_bits() >> (32 - l);
-            #[allow(clippy::cast_possible_truncation)]
-            let entry = (sym as u16) << 4 | l as u16;
+            let entry = self.entries[sym] | l;
             let mut i = rev as usize;
-            while i < fast.len() {
-                fast[i] = entry;
+            while i < self.fast.len() {
+                self.fast[i] = entry;
                 i += 1 << l;
             }
         }
-        Ok(Self { fast, first, index, count, symbols, empty: total == 0 })
+        (self.first, self.index, self.count, self.empty) = (first, index, count, total == 0);
+        Ok(())
+    }
+
+    /// The next code's entry (its length in the low bits), the code taken; `bits` refilled.
+    /// `INLINE`: longer codes too are decoded here (nothing called).
+    #[inline(always)]
+    fn entry<const INLINE: bool>(&self, bits: &mut Bits<'_>) -> Result<u32, Error> {
+        #[allow(clippy::cast_possible_truncation)]
+        let e = self.fast[bits.peek(FAST_BITS) as usize];
+        if e & 63 != 0 {
+            bits.skip(e & 63);
+            return Ok(e);
+        }
+        let (e, len) = if INLINE { self.decode_long_here(bits.buf) } else { self.decode_long(bits.buf) }?;
+        bits.skip(len);
+        Ok(e)
     }
 
     /// The next symbol; `bits` refilled.
     #[inline(always)]
     fn decode(&self, bits: &mut Bits<'_>) -> Result<usize, Error> {
-        #[allow(clippy::cast_possible_truncation)]
-        let e = self.fast[bits.peek(FAST_BITS) as usize];
-        let l = u32::from(e & 15);
-        if l != 0 {
-            bits.skip(l);
-            return Ok(usize::from(e >> 4));
-        }
-        self.decode_long(bits)
+        self.entry::<false>(bits).map(|e| (e >> 16) as usize)
     }
 
     #[inline(never)]
-    fn decode_long(&self, bits: &mut Bits<'_>) -> Result<usize, Error> {
+    fn decode_long(&self, buf: u64) -> Result<(u32, u32), Error> {
+        self.decode_long_here(buf)
+    }
+
+    /// The entry and length of the code longer than `FAST_BITS` that `buf` starts with:
+    /// canonical decoding.
+    #[inline(always)]
+    fn decode_long_here(&self, buf: u64) -> Result<(u32, u32), Error> {
         if self.empty {
             return Err(Error::Corrupt);
         }
@@ -351,16 +448,23 @@ impl Table {
         for len in 1..16 {
             #[allow(clippy::cast_possible_truncation)]
             {
-                code = code << 1 | (bits.buf >> (len - 1)) as u32 & 1;
+                code = code << 1 | (buf >> (len - 1)) as u32 & 1;
             }
             let k = code.wrapping_sub(self.first[len as usize]);
             if k < u32::from(self.count[len as usize]) {
-                bits.skip(len);
-                return Ok(usize::from(self.symbols[usize::from(self.index[len as usize]) + k as usize]));
+                let sym = self.symbols[usize::from(self.index[len as usize]) + k as usize];
+                return Ok((self.entries[usize::from(sym)], len));
             }
         }
         Err(Error::Corrupt)
     }
+}
+
+/// The tables of dynamic blocks, built again for each.
+struct Tables {
+    cl: Table,
+    lit: Table,
+    dist: Table,
 }
 
 /// The fixed code tables, built once. Threads that race to build them first each build a
@@ -374,12 +478,13 @@ fn fixed_tables() -> &'static (Table, Table) {
         #[allow(unsafe_code)]
         return unsafe { &*ptr };
     }
-    let mut lit = [8u8; 288];
-    lit[144..256].fill(9);
-    lit[256..280].fill(7);
-    let lit = Table::new(&lit, false, false).unwrap_or_else(|_| unreachable!());
-    let dist = Table::new(&[5u8; 32], false, false).unwrap_or_else(|_| unreachable!());
-    let built = Box::into_raw(Box::new((lit, dist)));
+    let mut lengths = [8u8; 288];
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    let mut tables = Box::new((Table::new(&LITLEN), Table::new(&DISTANCES)));
+    tables.0.build(&lengths, false, false).unwrap_or_else(|_| unreachable!());
+    tables.1.build(&[5u8; 32], false, false).unwrap_or_else(|_| unreachable!());
+    let built = Box::into_raw(tables);
     let kept = match FIXED.compare_exchange(core::ptr::null_mut(), built, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => built,
         Err(other) => {
@@ -400,8 +505,9 @@ fn fixed_tables() -> &'static (Table, Table) {
 /// text).
 struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
     bits: Bits<'a>,
+    /// The plain text, then zeros: at least `SLACK` bytes past it (unless `PACKED`).
     out: Vec<u8>,
-    /// The plain text's length (`PACKED`).
+    /// The plain text's length.
     len: usize,
     limit: usize,
     blocks: Vec<Block>,
@@ -411,11 +517,17 @@ struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
 }
 
 impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
-    fn new(data: &'a [u8], limit: usize) -> Self {
-        let guess = data.len().saturating_mul(3).min(limit).min(1 << 26);
+    /// Room is made for `size` bytes of plain text, or a guess.
+    fn new(data: &'a [u8], limit: usize, size: Option<usize>) -> Self {
+        let guess = size.unwrap_or_else(|| data.len().saturating_mul(3).min(1 << 26)).min(limit);
+        let mut out = Vec::new();
+        if !PACKED {
+            out.reserve_exact(guess.saturating_add(SLACK));
+            out = grow(out, SLACK, limit);
+        }
         Self {
             bits: Bits::new(data),
-            out: Vec::with_capacity(if PACKED { 0 } else { guess }),
+            out,
             len: 0,
             limit,
             blocks: Vec::new(),
@@ -425,18 +537,13 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         }
     }
 
-    /// The plain text's length so far.
-    #[inline(always)]
-    fn plain_len(&self) -> usize {
-        if PACKED { self.len } else { self.out.len() }
-    }
-
     fn run(mut self) -> Result<(Stream, Vec<u32>), Error> {
+        let mut tables: Option<Box<Tables>> = None;
         loop {
             self.bits.refill();
             let last = self.bits.take(1) == 1;
             let kind = self.bits.take(2);
-            let (start, first_token) = (self.plain_len(), self.tokens.len());
+            let (start, first_token) = (self.len, self.tokens.len());
             let coding = match kind {
                 0 => self.stored()?,
                 1 => {
@@ -445,8 +552,11 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                     Coding::Fixed
                 }
                 2 => {
-                    let (header, lit, dist) = self.header()?;
-                    self.codes(&lit, &dist)?;
+                    let t = tables.get_or_insert_with(|| {
+                        Box::new(Tables { cl: Table::new(&CODE_LENGTHS), lit: Table::new(&LITLEN), dist: Table::new(&DISTANCES) })
+                    });
+                    let header = self.header(t)?;
+                    self.codes(&t.lit, &t.dist)?;
                     Coding::Dynamic(header)
                 }
                 _ => return Err(Error::Corrupt),
@@ -455,12 +565,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 return Err(Error::Truncated);
             }
             if RECORD {
-                self.blocks.push(Block {
-                    last,
-                    coding,
-                    tokens: first_token..self.tokens.len(),
-                    plain: start..self.plain_len(),
-                });
+                self.blocks.push(Block { last, coding, tokens: first_token..self.tokens.len(), plain: start..self.len });
             }
             if last {
                 break;
@@ -470,6 +575,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         let tail = (8 - used % 8) % 8;
         #[allow(clippy::cast_possible_truncation)]
         let tail_bits = if tail == 0 { 0 } else { self.bits.take(tail as u32) as u8 };
+        self.out.truncate(self.len);
         Ok((
             Stream {
                 plain: self.out,
@@ -496,7 +602,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             return Err(Error::Corrupt);
         }
         let len = len as usize;
-        if len > self.limit - self.plain_len() {
+        if len > self.limit - self.len {
             return Err(Error::Limit);
         }
         // The bytes left in the bit buffer come first, then the data itself.
@@ -505,16 +611,19 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         if PACKED {
             #[allow(clippy::cast_possible_truncation)]
             self.packed.push(STORED | len as u32);
-            self.len += len;
         } else {
-            self.out.extend_from_slice(bytes);
+            if self.len + len + SLACK > self.out.len() {
+                self.out = grow(core::mem::take(&mut self.out), self.len + len + SLACK, self.limit);
+            }
+            self.out[self.len..self.len + len].copy_from_slice(bytes);
         }
+        self.len += len;
         self.bits = Bits { data: self.bits.data, pos: at + len, buf: 0, n: 0, over: 0 };
         #[allow(clippy::cast_possible_truncation)]
         Ok(Coding::Stored { padding, len: len as u16 })
     }
 
-    fn header(&mut self) -> Result<(Header, Table, Table), Error> {
+    fn header(&mut self, t: &mut Tables) -> Result<Header, Error> {
         self.bits.refill();
         let lit_codes = self.bits.take(5) as usize + 257;
         let dist_codes = self.bits.take(5) as usize + 1;
@@ -530,16 +639,18 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 cl_lengths[k] = self.bits.take(3) as u8;
             }
         }
-        let cl = Table::new(&cl_lengths, false, false)?;
-        let mut lengths = Vec::with_capacity(lit_codes + dist_codes);
+        t.cl.build(&cl_lengths, false, false)?;
+        let total = lit_codes + dist_codes;
+        let mut lengths = [0u8; 286 + 30];
+        let mut have = 0;
         let mut cl_symbols = Vec::new();
-        while lengths.len() < lit_codes + dist_codes {
+        while have < total {
             self.bits.refill();
-            let sym = cl.decode(&mut self.bits)?;
+            let sym = t.cl.decode(&mut self.bits)?;
             let (value, count, extra) = match sym {
                 0..=15 => (sym, 1, 0),
                 16 => {
-                    let prev = *lengths.last().ok_or(Error::Corrupt)?;
+                    let prev = *lengths[..have].last().ok_or(Error::Corrupt)?;
                     let e = self.bits.take(2);
                     (usize::from(prev), 3 + e as usize, e)
                 }
@@ -552,7 +663,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                     (0, 11 + e as usize, e)
                 }
             };
-            if lengths.len() + count > lit_codes + dist_codes {
+            if have + count > total {
                 return Err(Error::Corrupt);
             }
             if RECORD {
@@ -560,106 +671,196 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
                 cl_symbols.push((sym as u8, extra as u8));
             }
             #[allow(clippy::cast_possible_truncation)]
-            lengths.resize(lengths.len() + count, value as u8);
+            lengths[have..have + count].fill(value as u8);
+            have += count;
         }
         if lengths[256] == 0 {
             return Err(Error::Corrupt);
         }
-        let lit = Table::new(&lengths[..lit_codes], true, false)?;
-        let dist = Table::new(&lengths[lit_codes..], true, true)?;
+        t.lit.build(&lengths[..lit_codes], true, false)?;
+        t.dist.build(&lengths[lit_codes..total], true, true)?;
         #[allow(clippy::cast_possible_truncation)]
-        let header = Header {
+        Ok(Header {
             lit_codes: lit_codes as u16,
             dist_codes: dist_codes as u8,
             cl_codes: cl_codes as u8,
             cl_lengths,
             cl_symbols,
-            lengths: if RECORD { lengths } else { Vec::new() },
-        };
-        Ok((header, lit, dist))
+            lengths: if RECORD { lengths[..total].to_vec() } else { Vec::new() },
+        })
     }
 
     /// Decodes a compressed block's symbols up to its end.
     fn codes(&mut self, lit: &Table, dist: &Table) -> Result<(), Error> {
+        // Bits, output and position in locals, which stay in registers: the fast loop calls
+        // nothing, and the slow paths take and give them by value.
+        let mut bits = self.bits;
+        let mut out = core::mem::take(&mut self.out);
+        let mut pos = self.len;
+        // Before this the input has 16 bytes left, for the two refills a symbol may need.
+        let input_end = bits.data.len().saturating_sub(16);
         loop {
-            // A symbol takes at most 15 bits; a length's extra bits, the distance and its
-            // extra bits at most 5 + 15 + 13 more.
-            if self.bits.n < 15 {
-                self.bits.refill();
+            // Below this any symbol has room and is within the limit.
+            let fast_end = if PACKED { self.limit } else { out.len() - SLACK }.min(self.limit.saturating_sub(258));
+            // Inflaters that record take one symbol at a time (a fast loop for each would add
+            // its code twice more).
+            while !RECORD && !PACKED && pos < fast_end && bits.pos <= input_end {
+                if self.symbol::<true>(lit, dist, &mut bits, &mut out, &mut pos)? {
+                    (self.bits, self.out, self.len) = (bits, out, pos);
+                    return Ok(());
+                }
             }
-            let sym = lit.decode(&mut self.bits)?;
-            if sym < 256 {
-                if self.plain_len() == self.limit {
-                    return Err(Error::Limit);
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let byte = sym as u8;
-                if PACKED {
-                    self.packed.push(u32::from(byte));
-                    self.len += 1;
-                    continue;
-                }
-                self.out.push(byte);
+            if self.symbol::<false>(lit, dist, &mut bits, &mut out, &mut pos)? {
+                (self.bits, self.out, self.len) = (bits, out, pos);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Decodes a symbol into `out` at `pos`: whether it ends the block. `SAFE`: the input has
+    /// 16 bytes left, and `out` room for any symbol within the limit.
+    #[inline(always)]
+    fn symbol<const SAFE: bool>(&mut self, lit: &Table, dist: &Table, bits: &mut Bits<'a>, out: &mut Vec<u8>, pos: &mut usize) -> Result<bool, Error> {
+        // A symbol takes at most 15 bits; a length's extra bits, the distance and its extra
+        // bits at most 5 + 15 + 13 more.
+        if bits.n < 15 {
+            bits.refill_if::<SAFE>();
+        }
+        let e = lit.entry::<SAFE>(bits)?;
+        if e & LITERAL != 0 {
+            if !SAFE && *pos == self.limit {
+                return Err(Error::Limit);
+            }
+            if !SAFE && !PACKED && *pos + SLACK > out.len() {
+                *out = grow(core::mem::take(out), *pos + SLACK, self.limit);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let byte = (e >> 16) as u8;
+            if PACKED {
+                self.packed.push(u32::from(byte));
+            } else {
+                out[*pos] = byte;
                 if RECORD {
                     self.tokens.push(Token::Literal(byte));
                 }
-                continue;
             }
-            if sym == 256 {
-                return Ok(());
-            }
-            if self.bits.n < 33 {
-                self.bits.refill();
-            }
-            let k = sym - 257;
-            let (&base, &extra) = LEN_BASE.get(k).zip(LEN_EXTRA.get(k)).ok_or(Error::Corrupt)?;
-            let len = usize::from(base) + self.bits.bits(u32::from(extra));
-            if RECORD && len == 258 && k == 27 {
-                self.long_258 = true;
-            }
-            let d = dist.decode(&mut self.bits)?;
-            let (&base, &extra) = DIST_BASE.get(d).zip(DIST_EXTRA.get(d)).ok_or(Error::Corrupt)?;
-            let d = usize::from(base) + self.bits.bits(u32::from(extra));
-            if d > self.plain_len() {
+            *pos += 1;
+            return Ok(false);
+        }
+        if e & (END | INVALID) != 0 {
+            if e & INVALID != 0 {
                 return Err(Error::Corrupt);
             }
-            if len > self.limit - self.plain_len() {
-                return Err(Error::Limit);
-            }
-            if PACKED {
-                #[allow(clippy::cast_possible_truncation)]
-                self.packed.push(COPY | (len as u32) << 16 | d as u32);
-                self.len += len;
-                continue;
-            }
-            if RECORD {
-                #[allow(clippy::cast_possible_truncation)]
-                self.tokens.push(Token::Copy { len: len as u16, dist: d as u16 });
-            }
-            copy_back(&mut self.out, d, len);
+            return Ok(true);
         }
+        if bits.n < 33 {
+            bits.refill_if::<SAFE>();
+        }
+        let len = (e >> 16) as usize + bits.bits((e >> 8) & 15);
+        if RECORD && len == 258 && e >> 16 == 227 {
+            self.long_258 = true;
+        }
+        let e = dist.entry::<SAFE>(bits)?;
+        if e & INVALID != 0 {
+            return Err(Error::Corrupt);
+        }
+        let d = (e >> 16) as usize + bits.bits((e >> 8) & 15);
+        if d > *pos {
+            return Err(Error::Corrupt);
+        }
+        if !SAFE && len > self.limit - *pos {
+            return Err(Error::Limit);
+        }
+        if PACKED {
+            #[allow(clippy::cast_possible_truncation)]
+            self.packed.push(COPY | (len as u32) << 16 | d as u32);
+            *pos += len;
+            return Ok(false);
+        }
+        if RECORD {
+            #[allow(clippy::cast_possible_truncation)]
+            self.tokens.push(Token::Copy { len: len as u16, dist: d as u16 });
+        }
+        if SAFE {
+            copy_back(out, *pos, d, len);
+        } else {
+            if *pos + SLACK > out.len() {
+                *out = grow(core::mem::take(out), *pos + SLACK, self.limit);
+            }
+            copy_back_call(out, *pos, d, len);
+        }
+        *pos += len;
+        Ok(false)
     }
 }
 
-/// Appends `len` bytes from `dist` back (at most `out.len()`), repeating when they overlap.
+/// `out` made at least `need` bytes long (at most `limit + SLACK`): zeros written ahead of the
+/// text in steps of at most 1 MiB, into room reserved by doubling.
+#[cold]
+#[inline(never)]
+fn grow(mut out: Vec<u8>, need: usize, limit: usize) -> Vec<u8> {
+    let ahead = out.len().clamp(1 << 12, 1 << 20);
+    let to = (out.len() + ahead).min(out.capacity()).min(limit.saturating_add(SLACK)).max(need);
+    out.resize(to, 0);
+    out
+}
+
+/// `copy_back` for the one-symbol path: out of line, its code once.
+#[inline(never)]
+fn copy_back_call(out: &mut [u8], pos: usize, dist: usize, len: usize) {
+    copy_back(out, pos, dist, len);
+}
+
+/// By period (at most 16): the largest multiple of it up to 16, how far `copy_back` goes on
+/// after each store of the repeated period.
+const PATTERN_STEP: [usize; 17] = [0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15, 16];
+
+/// Repeats at `pos` the `len` (at most 258) bytes from `dist` back (at most `pos`; `SLACK`
+/// bytes from `pos` writable), overlapping or not. Short copies and short periods are written
+/// in 16-byte stores, up to 15 bytes past the copy's end.
 #[inline(always)]
-fn copy_back(out: &mut Vec<u8>, dist: usize, len: usize) {
-    let start = out.len() - dist;
-    if len <= 16 && dist >= 16 {
-        // One fixed-size move, the excess dropped.
-        let at = out.len();
-        out.extend_from_within(start..start + 16);
-        out.truncate(at + len);
-        return;
-    }
+fn copy_back(out: &mut [u8], pos: usize, dist: usize, len: usize) {
+    let from = pos - dist;
     if dist >= len {
-        out.extend_from_within(start..start + len);
+        if len <= 32 {
+            out.copy_within(from..from + 16, pos);
+            if len > 16 {
+                out.copy_within(from + 16..from + 32, pos + 16);
+            }
+        } else {
+            out.copy_within(from..from + len, pos);
+        }
         return;
     }
-    let end = out.len() + len;
-    while out.len() < end {
-        let piece = (out.len() - start).min(end - out.len());
-        out.extend_from_within(start..start + piece);
+    let end = pos + len;
+    if dist == 1 && len >= 64 {
+        let b = out[from];
+        out[pos..end].fill(b);
+        return;
+    }
+    if dist <= 16 {
+        // The period, repeated over a word: stored again and again, nothing loaded (loads of
+        // what was just stored would wait for the stores).
+        let word: [u8; 16] = out[from..from + 16].try_into().unwrap_or_default();
+        let mut pattern = u128::from_le_bytes(word) & u128::MAX >> (128 - 8 * dist);
+        let mut have = 8 * dist;
+        while have < 128 {
+            pattern |= pattern << have;
+            have *= 2;
+        }
+        let mut to = pos;
+        while to < end {
+            out[to..to + 16].copy_from_slice(&pattern.to_le_bytes());
+            to += PATTERN_STEP[dist];
+        }
+        return;
+    }
+    // A longer period: each move from what is already there, doubling.
+    let mut to = pos;
+    while to < end {
+        let piece = (to - from).min(end - to);
+        out.copy_within(from..from + piece, to);
+        to += piece;
     }
 }
 
@@ -680,6 +881,23 @@ mod tests {
         assert_eq!(s.plain, b"a");
         assert_eq!(s.tokens, [Token::Literal(b'a')]);
         assert!(matches!(s.blocks[0].coding, Coding::Fixed));
+    }
+
+    #[test]
+    fn copies_match_a_byte_loop() {
+        let start: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) % 251).collect();
+        for dist in 1..=40 {
+            for len in 3..=258 {
+                let mut out = start.clone();
+                out.resize(start.len() + SLACK, 0);
+                copy_back(&mut out, start.len(), dist, len);
+                let mut want = start.clone();
+                for _ in 0..len {
+                    want.push(want[want.len() - dist]);
+                }
+                assert_eq!(out[..want.len()], want[..], "dist {dist} len {len}");
+            }
+        }
     }
 
     #[test]
