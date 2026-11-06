@@ -34,32 +34,54 @@ pub(crate) fn row(ctx: usize) -> &'static [u8; 514] {
     static ROWS: crate::sync::Once<Vec<crate::sync::Once<Box<[u8; 514]>>>> = crate::sync::Once::new();
     let rows = ROWS.get_or_init(|| (0..256).map(|_| crate::sync::Once::new()).collect());
     match rows.get(ctx) {
-        Some(row) => row.get_or_init(|| Box::new(expand(ctx))),
+        Some(row) => row.get_or_init(|| {
+            let mut row = Box::new([0; 514]);
+            expand(ctx, &mut row);
+            row
+        }),
         None => &[0; 514],
     }
 }
 
-/// Row `ctx` of the table: 257 cumulative counts as little-endian `u16`.
+/// Row `ctx` of the table into `row`: 257 cumulative counts as little-endian `u16`. Runs of
+/// 16 counts without an escape (98.6% of the counts) are summed in one unrolled pass.
 #[cold]
-fn expand(ctx: usize) -> [u8; 514] {
-    let mut row = [0u8; 514];
+fn expand(ctx: usize, row: &mut [u8; 514]) {
+    let slots = row[2..].as_chunks_mut::<2>().0;
     let mut at = STARTS[ctx] as usize;
-    let mut sum = 0u16;
-    for slot in row[2..].as_chunks_mut::<2>().0 {
-        let count = match PACKED.get(at) {
-            Some(&255) => {
-                at += 3;
-                PACKED.get(at - 2..at).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]))
+    let (mut sum, mut n) = (0u16, 0);
+    while n < slots.len() {
+        // Counts summed one by one: up to an escape in the next 16, or 1 near the end.
+        let mut one_by_one = 1;
+        let next = PACKED.get(at..).and_then(<[u8]>::first_chunk::<16>);
+        if let (Some(c), Some(out)) = (next, slots.get_mut(n..).and_then(<[_]>::first_chunk_mut::<16>)) {
+            if let Some(escape) = c.iter().position(|&c| c == 255) {
+                one_by_one = escape + 1;
+            } else {
+                for (slot, &c) in out.iter_mut().zip(c) {
+                    sum = sum.wrapping_add(u16::from(c));
+                    *slot = sum.to_le_bytes();
+                }
+                (at, n) = (at + 16, n + 16);
+                continue;
             }
-            c => {
-                at += 1;
-                c.map_or(0, |&c| u16::from(c))
-            }
-        };
-        sum = sum.wrapping_add(count);
-        *slot = sum.to_le_bytes();
+        }
+        for slot in slots.iter_mut().skip(n).take(one_by_one) {
+            let count = match PACKED.get(at) {
+                Some(&255) => {
+                    at += 3;
+                    PACKED.get(at - 2..at).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]))
+                }
+                c => {
+                    at += 1;
+                    c.map_or(0, |&c| u16::from(c))
+                }
+            };
+            sum = sum.wrapping_add(count);
+            *slot = sum.to_le_bytes();
+        }
+        n += one_by_one;
     }
-    row
 }
 
 /// How many of the 4096 observations in `row` were bytes below `x`.
