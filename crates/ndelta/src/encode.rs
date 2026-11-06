@@ -2043,6 +2043,13 @@ impl Config {
         Self { fast_trial: true, ..self }
     }
 
+    /// Level 4's settings from level 5's (`Options::level`): without mixed literals, small text
+    /// codings also tried in the fast layout, decoding time capped at [`LEVEL4_SLOWDOWN_CAP`].
+    pub(crate) fn single(self) -> Self {
+        let cap = u16::try_from(crate::tune::get("SLOWCAP", LEVEL4_SLOWDOWN_CAP.into())).unwrap_or(u16::MAX);
+        Self { slowdown_cap: cap, ..self.without_mixed_literals().with_fast_trial() }
+    }
+
     /// The same without context mixing.
     pub(crate) const fn without_cm(self) -> Self {
         Self { cm: false, ..self }
@@ -2180,6 +2187,7 @@ impl Config {
                 soft_sources: false,
                 slowdown_price: SLOWDOWN_PRICE,
                 slowdown_cap: SLOWDOWN_CAP,
+                approx_priced: false,
                 price_joins: crate::tune::get("PRICEJOIN", 1) == 1,
                 older_targets: false,
                 approx_search: false,
@@ -2221,9 +2229,13 @@ impl Config {
                 fast: false,
                 adaptive_prices: false,
                 fast_slack: 0,
-                slowdown_price: 0,
-                slowdown_cap: 0,
-                approx_priced: false,
+                // From here on approximate copies and difference literals pay for their decoding
+                // time as at level 3, within the level's cap (level 4: `Config::single`); without
+                // the price only an accident of pruning kept the slowest out (LOG 2026-11-06 core
+                // round 15).
+                slowdown_price: SLOWDOWN_PRICE,
+                slowdown_cap: LEVEL4_SLOWDOWN_CAP,
+                approx_priced: true,
                 mixed_priced: false,
                 price_joins: false,
                 lazy: false,
@@ -2268,6 +2280,7 @@ impl Config {
                 parse_work: (0, 0),
             },
             5 => Self {
+                slowdown_cap: SIZE_SLOWDOWN_CAP,
                 suffix_array: true,
                 far_stride: 1,
                 base_copy_edge: usize::MAX / 4,
@@ -7064,6 +7077,15 @@ pub(crate) fn capped_at(site: u8, cap: u16, pays: bool, time: u64, fastest: u64)
     let _ = site;
     pays && within
 }
+
+/// Level 4's [`Config::slowdown_cap`]: the level between the default and the size-first ones
+/// may decode half again as slowly as the fastest candidate for a smaller delta.
+const LEVEL4_SLOWDOWN_CAP: u16 = 150;
+
+/// The [`Config::slowdown_cap`] of levels 5 and 6, which put size first: four times the fastest
+/// candidate's decoding time. Before, nothing bounded it: 24 of 5,650 tuning text deltas at
+/// level 5 decoded 4-19x as slowly as the fastest candidate (LOG 2026-11-06 core round 15).
+const SIZE_SLOWDOWN_CAP: u16 = 400;
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
