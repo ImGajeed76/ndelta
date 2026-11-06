@@ -1485,7 +1485,8 @@ pub(crate) struct Config {
     /// 3-41% smaller for 1.4x to 37x the decode instructions, LOG 2026-11-06).
     approx_priced: bool,
     /// Whether text coded with the mixed literal models must also pay for decoding more slowly
-    /// than without them, as `slowdown_price` and `slowdown_cap` weigh it ([`Shared::code_ops_mixed`]).
+    /// than without them, as `slowdown_price` weighs it ([`Shared::code_ops_mixed`]); the
+    /// level's cap holds either way.
     mixed_priced: bool,
     /// Whether the choices between a joined stream and the segments it replaces also weigh
     /// their modelled decoding times as `slowdown_price` does ([`Shared::join_weights`]): up to
@@ -5723,7 +5724,7 @@ impl<'a> Shared<'a> {
     ) -> Coded {
         // A parse priced with the mixed model codes smaller with it (L5: same sizes, 3–5% less
         // encode time without the race). Text is also coded without it: mixing decodes more
-        // slowly, and keeps only where clearly smaller.
+        // slowly, and keeps only where smaller and within the level's cap.
         let textual = self.looks_textual(new);
         if self.parses_mixed(cfg, new) && !textual {
             return self.code_ops_with(new, ops, cursor, cfg, inline, (try_approximate, threads), models);
@@ -5742,20 +5743,25 @@ impl<'a> Shared<'a> {
         let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, (try_approximate, threads), models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, (try_approximate, threads), unmixed);
         let (size, plain_size) = (first.0.0.len(), plain.0.0.len());
+        if plain_size <= size || crate::tune::get("NOMIX", 0) == 1 {
+            return plain;
+        }
+        // Where the level caps decoding time, the mixed coding only within the cap of the
+        // fastest candidate: the plain coding or either one without its approximate copies (a
+        // segment: its own time, as `approximate` caps it).
+        let whole = new.len() == self.new_len;
+        let start = if whole { (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE } else { 0 };
         let pays = match (&first.1, &plain.1) {
-            (Some(timed), Some(plain_timed)) if cfg.mixed_priced && new.len() == self.new_len => {
-                let start = (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE;
+            (Some(timed), Some(plain_timed)) => {
                 let (time, plain_time) = (timed.time + start, plain_timed.time + start);
-                let pays = pays_for_time(cfg.slowdown_price, (size, time), (plain_size, plain_time));
-                capped_at(9, cfg.slowdown_cap, pays, time, time.min(plain_time))
+                let pays = !(cfg.mixed_priced && whole) || pays_for_time(cfg.slowdown_price, (size, time), (plain_size, plain_time));
+                let without = |t: &Timed| t.without.as_ref().map_or(t.time, |w| w.1.min(t.time));
+                let fastest = without(timed).min(without(plain_timed)) + start;
+                cfg.capped(9, pays, time, fastest)
             }
             _ => true,
         };
-        if plain_size <= size || !pays {
-            plain
-        } else {
-            first
-        }
+        if pays { first } else { plain }
     }
 
     /// [`Shared::code_ops`] with the inline models `models`, the fast layout's on up to
@@ -6995,6 +7001,14 @@ struct Price {
     /// time of the fastest coding it started from, against which the price and the cap weigh
     /// every candidate; else each is capped against the coding it would replace.
     fastest: Option<u64>,
+}
+
+impl Config {
+    /// `pays` within the level's cap of `fastest` ([`capped_at`]) where the level caps decoding
+    /// time ([`capped_from`]).
+    pub(crate) fn capped(self, site: u8, pays: bool, time: u64, fastest: u64) -> bool {
+        capped_from(self, 0).map_or(pays, |(cap, _)| capped_at(site, cap, pays, time, fastest))
+    }
 }
 
 /// [`Price::cap`] for a coding at `cfg`'s level: decoding time is capped where the level
