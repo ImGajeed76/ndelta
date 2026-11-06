@@ -2994,7 +2994,7 @@ fn decode_separated_ops(
             _ => "sep",
         };
         tally.literal_bytes(literals.len());
-        tally.report(layout, out.len(), data.len());
+        tally.report(layout, out.len(), stream.len());
         if let Some(approx) = &approx {
             approx.report_work();
         }
