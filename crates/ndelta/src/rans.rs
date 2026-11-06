@@ -178,7 +178,11 @@ fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> 
             out.resize(out.len() + len, b);
             Ok(())
         }
-        MODE_RANS => decode_rans(data, pos, len, out),
+        MODE_RANS => {
+            #[cfg(feature = "knobs")]
+            crate::tune::work::add("rans", &[("coded", len as u64)]);
+            decode_rans(data, pos, len, out)
+        }
         _ => Err(Error::Corrupt),
     }
 }

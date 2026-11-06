@@ -25,12 +25,17 @@ pub(crate) fn get(name: &str, default: usize) -> usize {
     }
 }
 
-/// A decoded segment's copies and literal bytes for [`work`] (nothing without `knobs`).
+/// A decoded segment's copies and literal bytes for [`work`] (nothing without `knobs`), and
+/// its runs of literals: how many, and their bytes beyond each of `RUN_TAILS`.
 #[derive(Default)]
 pub(crate) struct Tally {
     #[cfg(feature = "knobs")]
-    counts: [u64; 2],
+    counts: [u64; 3 + RUN_TAILS.len()],
 }
+
+/// Run lengths beyond which [`Tally`] counts literals.
+#[cfg(feature = "knobs")]
+const RUN_TAILS: [usize; 6] = [4, 8, 16, 32, 64, 128];
 
 #[cfg_attr(not(feature = "knobs"), allow(clippy::unused_self))]
 impl Tally {
@@ -42,8 +47,16 @@ impl Tally {
         }
     }
 
+    /// A run of `n` literals.
     #[inline(always)]
     pub(crate) fn literals(&mut self, n: usize) {
+        self.literal_bytes(n);
+        self.run(n);
+    }
+
+    /// `n` literals, not as a run of them.
+    #[inline(always)]
+    pub(crate) fn literal_bytes(&mut self, n: usize) {
         #[cfg(feature = "knobs")]
         {
             self.counts[1] += n as u64;
@@ -51,19 +64,37 @@ impl Tally {
         let _ = n;
     }
 
+    /// A run of `n` literals counted apart ([`Tally::literal_bytes`]).
+    #[inline(always)]
+    pub(crate) fn run(&mut self, n: usize) {
+        #[cfg(feature = "knobs")]
+        if n > 0 {
+            self.counts[2] += 1;
+            for (k, &t) in RUN_TAILS.iter().enumerate() {
+                self.counts[3 + k] += n.saturating_sub(t) as u64;
+            }
+        }
+        let _ = n;
+    }
+
     /// Reports a segment of `layout` that decoded `out` bytes from `bytes`.
     pub(crate) fn report(&self, layout: &str, out: usize, bytes: usize) {
         #[cfg(feature = "knobs")]
-        work::add(
-            layout,
-            &[
+        {
+            let mut values = alloc::vec![
                 ("segs", 1),
                 ("ops", self.counts[0]),
                 ("lits", self.counts[1]),
                 ("out", out as u64),
                 ("bytes", bytes as u64),
-            ],
-        );
+            ];
+            if self.counts[2] > 0 {
+                const NAMES: [&str; 6] = ["tail4", "tail8", "tail16", "tail32", "tail64", "tail128"];
+                values.push(("runs", self.counts[2]));
+                values.extend(NAMES.iter().zip(&self.counts[3..]).map(|(&name, &n)| (name, n)));
+            }
+            work::add(layout, &values);
+        }
         let _ = (layout, out, bytes);
     }
 }

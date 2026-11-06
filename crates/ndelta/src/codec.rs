@@ -2722,7 +2722,7 @@ fn decode_inline_with<const BINARY: bool>(
                 earlier = before;
             }
             st.push_literal();
-            tally.literals(1);
+            tally.literal_bytes(1);
         }
     }
     #[cfg(feature = "knobs")]
@@ -2972,6 +2972,7 @@ fn decode_separated_ops(
         if run > 0 {
             st.push_literals(run);
         }
+        tally.run(run);
         if out.len() == new_len {
             break;
         }
@@ -2992,7 +2993,7 @@ fn decode_separated_ops(
             (None, LiteralMode::Diffs) => "sdif",
             _ => "sep",
         };
-        tally.literals(literals.len());
+        tally.literal_bytes(literals.len());
         tally.report(layout, out.len(), data.len());
         if let Some(approx) = &approx {
             approx.report_work();
