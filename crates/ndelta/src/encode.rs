@@ -2300,7 +2300,12 @@ const GREEDY_FAR_POSITIONS: usize = 1 << 20;
 /// fitted to their prefill, unmatched and all bytes (69 parses of 2-22 MB text at levels 1-3
 /// on two threads), were 95 a position at levels 2 and 3 and 40 at level 1 (the disassembly's
 /// loop alone: 50-70). The new data's repeats, which the windows find in the data before them,
-/// added nothing to it (0-4 instructions a repeated byte).
+/// added nothing to it (0-4 instructions a repeated byte). Kept after the long index's prefill
+/// went to every `LONG_STRIDE`th position: at levels 2-3 the threshold also stands for where
+/// the windows parsed apart come out heavy enough for [`Shared::encode_windows`] to parse them
+/// prefixed after all, which the sampled share cannot tell better (LOG 2026-11-06 "prefixed
+/// windows' fallback"); priced at the cheaper prefill, more light edits took the prefixed
+/// parse (62 pairs near the threshold, time over the faster choice 1.033 -> 1.045-1.135).
 const PREFILL_WORK: u64 = 8;
 const GREEDY_PREFILL_WORK: u64 = 3;
 /// New data before a text window that its parse indexes ([`Shared::parse_after`]).
@@ -5097,9 +5102,17 @@ impl<'a> Shared<'a> {
                 t.insert(upto, p);
             }
         }
+        // The new data just before: every position in the target index, every `LONG_STRIDE`th
+        // in the long-string one, as the base's long index has them. That index only has to
+        // find long repeats the short one loses among common strings, and indexing all of them
+        // was most of the prefill (fair12-14 text of 2-22 MB, prefixed windows forced at levels
+        // 2-3 on two threads, 197 parses: 22% fewer instructions where under a tenth of the
+        // samples are unmatched, 3.5% above; sizes median 1.0000, p10-p90 0.997-1.002).
         for p in near..begin {
             parser.target_index.insert(upto, p);
-            if let Some(t) = parser.long_target.as_mut() {
+        }
+        if let Some(t) = parser.long_target.as_mut() {
+            for p in (near..begin).step_by(LONG_STRIDE) {
                 t.insert(upto, p);
             }
         }
