@@ -4,6 +4,7 @@ use crate::codec::{
     DIAGONAL, InlineModels, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, PricedModel, REPS, Src,
     State,
 };
+use crate::model::LitCoder;
 use crate::rc::Encoder;
 
 const BASE_HASH_LEN: usize = 6;
@@ -231,6 +232,94 @@ fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
 /// allocated and zeroed afresh, a third of the time of a 20 GB streamed encode.
 const SPARE_MAX_SLOTS: usize = 32 << 20;
 const SPARE_TABLES: usize = 4;
+
+/// What a [`crate::Encoder`] keeps from one encode for the next: the models its codings and
+/// parses dropped (their literal tables are reserved for all contexts, 2.6 MB, and at level 5
+/// the second model's 2 MB: an encode's largest allocations) and its spare index tables.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    models: Vec<LitCoder>,
+    slots: Spare,
+}
+
+/// Models kept at most (their literal coders): as many as one encode holds at once.
+const KEPT_MODELS: usize = 4;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Whether a [`Kept`] is lent to this thread's encode: apart from `LENT`, so that threads
+    /// that never lend do not register its destructor (~1,500 instructions a process).
+    static LENDING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The models of the [`Kept`] lent to this thread's encode, if one is.
+    static LENT: core::cell::RefCell<Option<Vec<LitCoder>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the lent models: this thread's with `std`, else the program's.
+fn with_lent<R>(f: impl FnOnce(&mut Option<Vec<LitCoder>>) -> R) -> R {
+    #[cfg(feature = "std")]
+    return LENT.with_borrow_mut(f);
+    #[cfg(not(feature = "std"))]
+    {
+        static LENT: crate::sync::Lock<Option<Vec<LitCoder>>> = crate::sync::Lock::new(None);
+        f(&mut LENT.lock())
+    }
+}
+
+/// Runs `encode` with what `kept` holds lent to this thread: the codings and parses on it take
+/// their models from it ([`model`]) and give them back, and index tables come from and go to
+/// its spare tables instead of the thread's. Encodes on other threads (`Options::threads`)
+/// set up their own, as without it.
+pub(crate) fn lending<R>(kept: &mut Kept, encode: impl FnOnce() -> R) -> R {
+    /// Takes everything back into `kept` also if `encode` panics.
+    struct Back<'k>(&'k mut Kept);
+    impl Drop for Back<'_> {
+        fn drop(&mut self) {
+            #[cfg(feature = "std")]
+            LENDING.set(false);
+            self.0.models = with_lent(Option::take).unwrap_or_default();
+            with_spare(|spare| core::mem::swap(spare, &mut self.0.slots));
+        }
+    }
+    with_lent(|lent| *lent = Some(core::mem::take(&mut kept.models)));
+    with_spare(|spare| core::mem::swap(spare, &mut kept.slots));
+    #[cfg(feature = "std")]
+    LENDING.set(true);
+    let _back = Back(kept);
+    encode()
+}
+
+/// A model as [`Model::new`] makes it: in the memory of a lent one if there is one.
+pub(crate) fn model() -> Model {
+    Model::reusing(if lent() { with_lent(|lent| lent.as_mut().and_then(Vec::pop)) } else { None })
+}
+
+/// Whether models are lent to this thread's encode ([`lending`]).
+fn lent() -> bool {
+    #[cfg(feature = "std")]
+    return LENDING.get();
+    #[cfg(not(feature = "std"))]
+    with_lent(|lent| lent.is_some())
+}
+
+/// Gives the literal tables of `model`, which is done, back to the lent models if they are
+/// lent ([`give_lit`]).
+fn give(model: &mut Model) {
+    if lent() {
+        give_lit(model.take_lit());
+    }
+}
+
+/// [`give`] for a model's literal tables.
+fn give_lit(lit: LitCoder) {
+    let left = with_lent(|lent| match lent {
+        Some(models) if models.len() < KEPT_MODELS => {
+            models.push(lit);
+            None
+        }
+        _ => Some(lit),
+    });
+    drop(left);
+}
 
 /// The greedy parser's choice among the candidates offered at one position `i`.
 /// `RAW`: copies are priced in level 0's raw operations.
@@ -3965,6 +4054,15 @@ impl Parser<'_> {
         }
     }
 
+    /// Gives the model of the parse, which is done, back to the lent models ([`lending`]).
+    fn give_model(&mut self) {
+        if let Some(c) = self.coder.as_deref_mut()
+            && lent()
+        {
+            give_lit(c.model.take_lit());
+        }
+    }
+
     fn run(&mut self) {
         if self.cfg.scan {
             self.scan();
@@ -4822,6 +4920,7 @@ impl<'a> Shared<'a> {
                 parser.target_index.insert(upto, p);
             }
             parser.run();
+            parser.give_model();
             return (core::mem::take(&mut parser.ops), cfg);
         }
         // As the window's own parse: without them the prefixed windows of heavily changed
@@ -4845,6 +4944,7 @@ impl<'a> Shared<'a> {
             }
         }
         parser.run();
+        parser.give_model();
         let mut cfg = cfg;
         cfg.approx_parse = parser.inexact;
         cfg.approx_copies = parser.followed;
@@ -4897,11 +4997,12 @@ impl<'a> Shared<'a> {
         }
         // The greedy parser and those priced with the static tables do not code as they go.
         let header = inline_header(self.parse_models(cfg, new), 0).len();
-        let inline = parser
-            .coder
-            .take()
-            .filter(|_| !cfg.greedy && !cfg.approx_parse)
-            .map(|c| c.enc.finish(header));
+        let inline = parser.coder.take().and_then(|mut c| {
+            if lent() {
+                give_lit(c.model.take_lit());
+            }
+            (!cfg.greedy && !cfg.approx_parse).then(|| c.enc.finish(header))
+        });
         #[cfg(feature = "research")]
         if crate::sync::env("NDSPLIT") && !cfg.approx_parse {
             let (a, b) = split_sizes(self.base, new, &ops, cursor, self.parse_models(cfg, new));
@@ -7031,7 +7132,7 @@ fn write_inline(
     models: InlineModels,
 ) -> Option<(Vec<u8>, crate::approx::Work)> {
     let start = enc.len();
-    let mut model = Model::new();
+    let mut model = model();
     model.set_up(models, base, new.len());
     model.seed_literals(base);
     model.predict_lengths(approx.is_none());
@@ -7075,10 +7176,12 @@ fn write_inline(
             }
         }
         if enc.len() > limit {
+            give(&mut model);
             return None;
         }
         i += len;
     }
+    give(&mut model);
     Some((enc.finish(start), approx.map(|a| a.work).unwrap_or_default()))
 }
 
@@ -7267,7 +7370,7 @@ fn write_separated(
             models,
         );
     }
-    let mut model = Model::new();
+    let mut model = model();
     model.exact_targets(mode != LiteralMode::Raw);
     let mut approx = mode.approximate().map(|a| a.predicting(models.predicted));
     model.predict_lengths(approx.is_none());
@@ -7286,6 +7389,7 @@ fn write_separated(
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
                 if enc.len() > limit {
+                    give(&mut model);
                     return None;
                 }
             }
@@ -7295,6 +7399,7 @@ fn write_separated(
     if run > 0 {
         model.encode_literal_run(&mut enc, &mut st, run);
     }
+    give(&mut model);
     Some((enc.finish(start), approx.map(|a| a.work).unwrap_or_default()))
 }
 

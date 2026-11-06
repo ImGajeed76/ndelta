@@ -75,6 +75,21 @@ for (base, delta) in &pairs {
 }
 ```
 
+An `Encoder` does the same for encodes (a repacker, archiver or backup): the models its codings
+and parses set up and its hash tables stay with it, and are dropped with it (plain encodes keep
+spare hash tables per thread). Same deltas as `encode_with`. What it saves depends on the
+allocator: on musl a loop of small text encodes takes 0.58-0.94x the page faults at level 3 and
+0.71-0.80x at level 5; glibc, which already serves freed blocks again, about the same at level 3
+and 0.89-0.98x at level 5:
+
+```rust
+let mut encoder = ndelta::Encoder::new();
+let mut delta = Vec::new();
+for (base, new) in &pairs {
+    encoder.encode_into(base, new, ndelta::Options::level(3), &mut delta)?;   // or a history
+}
+```
+
 Per-file git histories (every commit touching the file, oldest first, level 3): 0.86x the bytes
 of deltas against the version before (lix), 0.92x (rust-analyzer), 0.98x (rails), 0.99x (tokio),
 never larger; merge commits against both parents 0.21x (median per file 0.38x) of a delta against

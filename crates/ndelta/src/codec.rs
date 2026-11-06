@@ -820,6 +820,18 @@ impl Model {
         *self = Self::with_lit(lit.renewed());
     }
 
+    /// A model as [`Model::new`] makes it, in the memory of the literal tables `lit` if given
+    /// (an encoder's kept ones, [`crate::encode::model`]).
+    pub(crate) fn reusing(lit: Option<LitCoder>) -> Self {
+        Self::with_lit(lit.map_or_else(LitCoder::new, LitCoder::renewed))
+    }
+
+    /// The literal coder, whose tables an encoder keeps ([`crate::encode::give`]), an
+    /// unallocated one left in its place.
+    pub(crate) fn take_lit(&mut self) -> LitCoder {
+        core::mem::replace(&mut self.lit, LitCoder::unallocated())
+    }
+
     fn with_lit(lit: LitCoder) -> Self {
         Self {
             p: *OpProbs::trained(),
@@ -1301,7 +1313,7 @@ impl core::ops::DerefMut for PricedModel {
 impl PricedModel {
     pub(crate) fn new() -> Self {
         Self {
-            model: Model::new(),
+            model: crate::encode::model(),
             len_cache: [const { [crate::model::STALE; LEN_CACHE] }; 5],
             len_rows: [[0; LEN_CACHE]; 5],
             len_rows_valid: [(u32::MAX, 0); 5],

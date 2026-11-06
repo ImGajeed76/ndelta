@@ -939,6 +939,8 @@ pub trait Base: history::Sealed {
     #[doc(hidden)]
     #[allow(private_interfaces)]
     fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error>;
+    #[doc(hidden)]
+    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error>;
 }
 
 impl Base for [u8] {
@@ -953,6 +955,9 @@ impl Base for [u8] {
     fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
         decode_one_into(self, delta, limit, out, spare)
     }
+    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+        Ok(encode_one(self, new, options))
+    }
 }
 
 impl Base for [Version<'_>] {
@@ -966,6 +971,9 @@ impl Base for [Version<'_>] {
     #[allow(private_interfaces)]
     fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
         history::decode_into(self, delta, limit, out, spare)
+    }
+    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+        history::encode(self, new, options)
     }
 }
 
@@ -983,6 +991,9 @@ macro_rules! base_as_slice {
             #[allow(private_interfaces)]
             fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
                 self[..].decode_reusing(delta, limit, out, spare)
+            }
+            fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+                self[..].encode_reusing(new, options)
             }
         }
         impl<$($generics)*> history::Sealed for $owner {}
@@ -1027,6 +1038,61 @@ pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> 
     base.encode_after(new, options)
 }
 
+
+/// An encoder for many deltas, one after another: what an encode sets up (the models its
+/// codings and parses price and code with, whose literal tables are reserved for all contexts,
+/// 2.6 MB each, and the hash tables that index the base and the new data) stays with it for the
+/// next, so a repacker, archiver or backup that encodes many small deltas does not allocate,
+/// map and clear that memory each time. Deltas are those of [`encode_with`].
+///
+/// Keep one per thread (encodes take `&mut self`); with [`Options::threads`] above 1 the work
+/// on other threads sets up its own memory, as plain encodes do. It holds on to the memory of
+/// the largest encodes it did until it is dropped.
+///
+/// ```
+/// let versions: [&[u8]; 3] = [b"one\n", b"one\ntwo\n", b"one\ntwo\nthree\n"];
+/// let mut encoder = ndelta::Encoder::new();
+/// let options = ndelta::Options::level(3);
+/// let mut delta = Vec::new();
+/// for w in versions.windows(2) {
+///     encoder.encode_into(w[0], w[1], options, &mut delta).unwrap();
+///     assert_eq!(delta, ndelta::encode_with(w[0], w[1], options));
+/// }
+/// // After a history, as `encode_with` (here the versions before the last one, whole).
+/// let history = [ndelta::Version::Data(versions[0]), ndelta::Version::Data(versions[1])];
+/// encoder.encode_into(&history, versions[2], options, &mut delta).unwrap();
+/// assert_eq!(ndelta::decode(&history, &delta).unwrap(), versions[2]);
+/// ```
+#[derive(Debug, Default)]
+pub struct Encoder {
+    kept: encode::Kept,
+}
+
+impl Encoder {
+    /// An encoder that has set up nothing yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// [`encode_with`] into `out`: what it held is replaced by the delta.
+    ///
+    /// # Errors
+    ///
+    /// For a history, as [`encode_with`] (never for one base); `out` is then empty.
+    pub fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error> {
+        match encode::lending(&mut self.kept, || base.encode_reusing(new, options)) {
+            Ok(delta) => {
+                *out = delta;
+                Ok(())
+            }
+            Err(e) => {
+                out.clear();
+                Err(e)
+            }
+        }
+    }
+}
 
 /// First byte of a delta of the base64 layer (decoders without the `base64` feature refuse it).
 const BASE64_BYTE: u8 = 0x70;
@@ -2561,5 +2627,46 @@ mod tests {
         }
         assert!(decoder.decode_into(&versions[0][..], &deltas[2], 10, &mut out).is_err());
         assert_eq!(out, b"");
+    }
+
+    /// One `Encoder` encoding every level, one base and histories in turn (and a history that
+    /// fails in between) makes the deltas the plain functions make.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn encoder_reuses_exactly() {
+        let mut state = 5u64;
+        let mut rand = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize
+        };
+        let words = ["alpha ", "beta ", "gamma\n", "{\"key\": 1}, ", "delta ", "fn main() {}\n", "0x7f "];
+        let mut text: Vec<u8> = (0..20_000).flat_map(|_| words[rand() % words.len()].bytes()).collect();
+        let binary: Vec<u8> = (0..30_000).map(|_| (rand() % 7) as u8 * 37).collect();
+        let mut versions = vec![text.clone()];
+        for _ in 0..4 {
+            for _ in 0..4 {
+                let at = rand() % (text.len() - 100);
+                text.splice(at..at + rand() % 50, words[rand() % words.len()].bytes());
+            }
+            versions.push(text.clone());
+        }
+        // A history whose last version does not rebuild: its delta cut short.
+        let cut = encode_one(&versions[0], &versions[1], Options::level(3));
+        let broken = [Version::Data(&versions[0]), Version::Delta(&cut[..cut.len() / 2])];
+        assert!(encode_with(&broken[..], &versions[2], Options::default()).is_err());
+        let mut encoder = Encoder::new();
+        let mut out = Vec::new();
+        for level in (0..=6).chain((0..=6).rev()) {
+            let options = Options::level(level).threads(1);
+            for (base, new) in [(&versions[0], &versions[4]), (&versions[2], &versions[3]), (&binary, &versions[1])] {
+                encoder.encode_into(&base[..], new, options, &mut out).unwrap();
+                assert_eq!(out, encode_with(&base[..], new, options), "level {level}");
+            }
+            let history: Vec<Version> = versions[..3].iter().map(|v| Version::Data(v)).collect();
+            encoder.encode_into(&history, &versions[3], options, &mut out).unwrap();
+            assert_eq!(out, encode_with(&history, &versions[3], options).unwrap(), "level {level}");
+            assert!(encoder.encode_into(&broken[..], &versions[2], options, &mut out).is_err());
+            assert_eq!(out, b"");
+        }
     }
 }
