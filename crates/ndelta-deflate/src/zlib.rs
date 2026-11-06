@@ -693,8 +693,10 @@ struct Deflater<'a> {
     /// The chain link of each window position. zlib's has one per position modulo the window
     /// size; the links read are the same: a candidate reachable from `strstart` is less than
     /// a window back, so the position a window after it, which shares its entry in zlib, has not
-    /// been inserted yet (strings are inserted up to `strstart`).
-    prev: Box<[u16; POS]>,
+    /// been inserted yet (strings are inserted up to `strstart`). Each entry also holds the
+    /// link after it (written when the position is inserted, as that one's no longer changes),
+    /// so that the chain walk loads once per two candidates.
+    prev: Box<[[u16; 2]; POS]>,
     head: Vec<u16>,
     ins_h: usize,
     hash_mask: usize,
@@ -940,7 +942,7 @@ impl<'a> Deflater<'a> {
             self.update_hash(self.window[at + MIN_MATCH - 1]);
         }
         let head = self.head[self.ins_h];
-        self.prev[at & (POS - 1)] = head;
+        self.prev[at & (POS - 1)] = [head, self.prev[usize::from(head)][0]];
         #[allow(clippy::cast_possible_truncation)]
         {
             self.head[self.ins_h] = at as u16;
@@ -960,11 +962,11 @@ impl<'a> Deflater<'a> {
         }
         let (shift, hash_mask) = (self.hash_shift, self.hash_mask);
         let head = &mut self.head[..=hash_mask];
-        let prev: &mut [u16; POS] = &mut self.prev;
+        let prev: &mut [[u16; 2]; POS] = &mut self.prev;
         let mut h = self.ins_h;
         for (at, &c) in (from..to).zip(&self.window[from + MIN_MATCH - 1..to + MIN_MATCH - 1]) {
             h = ((h << shift) ^ usize::from(c)) & hash_mask;
-            prev[at & (POS - 1)] = head[h];
+            prev[at & (POS - 1)] = [head[h], prev[usize::from(head[h])][0]];
             #[allow(clippy::cast_possible_truncation)]
             {
                 head[h] = at as u16;
@@ -982,8 +984,8 @@ impl<'a> Deflater<'a> {
             *p = p.saturating_sub(w);
         }
         // The upper half's links move down (those left above are written before they are read).
-        let (low, high) = self.prev.split_at_mut(self.w_size);
-        for (p, &q) in low.iter_mut().zip(&high[..self.w_size]) {
+        let (low, high) = self.prev.as_flattened_mut().split_at_mut(2 * self.w_size);
+        for (p, &q) in low.iter_mut().zip(&high[..2 * self.w_size]) {
             *p = q.saturating_sub(w);
         }
     }
@@ -1037,7 +1039,8 @@ impl<'a> Deflater<'a> {
                 self.update_hash(self.window[s + 1]);
                 while self.insert > 0 {
                     self.update_hash(self.window[s + MIN_MATCH - 1]);
-                    self.prev[s & (POS - 1)] = self.head[self.ins_h];
+                    let head = self.head[self.ins_h];
+                    self.prev[s & (POS - 1)] = [head, self.prev[usize::from(head)][0]];
                     #[allow(clippy::cast_possible_truncation)]
                     {
                         self.head[self.ins_h] = s as u16;
@@ -1070,7 +1073,7 @@ impl<'a> Deflater<'a> {
         }
         let nice = self.nice_match.min(self.lookahead);
         let w: &[u8; WINDOW] = &self.window;
-        let prev: &[u16; POS] = &self.prev;
+        let prev: &[[u16; 2]; POS] = &self.prev;
         let pair = |at: usize| u16::from_le_bytes([w[at], w[at + 1]]);
         let start = pair(scan);
         let here = &w[scan + 3..scan + MAX_MATCH];
@@ -1078,28 +1081,41 @@ impl<'a> Deflater<'a> {
         let mut end = (best - 1) & 0x1ff;
         let mut ends = pair(scan + end);
         let mut found = self.match_start;
+        // Tries the candidate at `$at`; leaves the walk once a match is as long as `nice`.
+        macro_rules! candidate {
+            ($at:expr) => {
+                let at = $at;
+                if pair(at + end) == ends && pair(at) == start {
+                    // zlib takes the third bytes as equal (same hash) and compares from the fourth.
+                    let len = 3 + common(here, &w[at + 3..at + MAX_MATCH]);
+                    if len > best {
+                        found = at;
+                        best = len;
+                        if len >= nice {
+                            break;
+                        }
+                        end = (best - 1) & 0x1ff;
+                        ends = pair(scan + end);
+                    }
+                }
+            };
+        }
         let mut at = usize::from(cur);
         loop {
-            // The next candidate's load overlaps this one's comparisons.
-            let next = usize::from(prev[at]);
-            if pair(at + end) == ends && pair(at) == start {
-                // zlib takes the third bytes as equal (same hash) and compares from the fourth.
-                let len = 3 + common(here, &w[at + 3..at + MAX_MATCH]);
-                if len > best {
-                    found = at;
-                    best = len;
-                    if len >= nice {
-                        break;
-                    }
-                    end = (best - 1) & 0x1ff;
-                    ends = pair(scan + end);
-                }
-            }
+            // Two candidates per load; it overlaps their comparisons.
+            let [next, after] = prev[at];
+            let (next, after) = (usize::from(next), usize::from(after));
+            candidate!(at);
             chain -= 1;
             if next <= limit || chain == 0 {
                 break;
             }
-            at = next;
+            candidate!(next);
+            chain -= 1;
+            if after <= limit || chain == 0 {
+                break;
+            }
+            at = after;
         }
         self.match_start = found;
         best.min(self.lookahead)
