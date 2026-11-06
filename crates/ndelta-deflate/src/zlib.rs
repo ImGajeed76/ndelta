@@ -948,6 +948,31 @@ impl<'a> Deflater<'a> {
         head
     }
 
+    /// Inserts the strings at `from..to` (as [`Deflater::insert_string`] at each), the hash and
+    /// the tables in registers.
+    #[inline(always)]
+    fn insert_strings(&mut self, from: usize, to: usize) {
+        if self.chromium || from >= to {
+            for at in from..to {
+                self.insert_string(at);
+            }
+            return;
+        }
+        let (shift, hash_mask) = (self.hash_shift, self.hash_mask);
+        let head = &mut self.head[..=hash_mask];
+        let prev: &mut [u16; POS] = &mut self.prev;
+        let mut h = self.ins_h;
+        for (at, &c) in (from..to).zip(&self.window[from + MIN_MATCH - 1..to + MIN_MATCH - 1]) {
+            h = ((h << shift) ^ usize::from(c)) & hash_mask;
+            prev[at & (POS - 1)] = head[h];
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                head[h] = at as u16;
+            }
+        }
+        self.ins_h = h;
+    }
+
     fn slide_hash(&mut self) {
         // Positions below the window become 0 (nil): a saturating subtraction, which
         // vectorizes (the window is at most 32 KiB, so its size fits a u16).
@@ -1150,13 +1175,9 @@ impl<'a> Deflater<'a> {
                 self.lookahead -= self.match_length;
                 self.roll(self.strstart, self.match_length);
                 if self.match_length <= self.max_lazy && self.lookahead >= MIN_MATCH {
-                    self.match_length -= 1;
-                    while self.match_length > 0 {
-                        self.strstart += 1;
-                        self.insert_string(self.strstart);
-                        self.match_length -= 1;
-                    }
-                    self.strstart += 1;
+                    self.insert_strings(self.strstart + 1, self.strstart + self.match_length);
+                    self.strstart += self.match_length;
+                    self.match_length = 0;
                 } else {
                     self.strstart += self.match_length;
                     self.match_length = 0;
@@ -1249,18 +1270,14 @@ impl<'a> Deflater<'a> {
                 let max_insert = self.strstart + self.lookahead - MIN_MATCH;
                 let full = self.copy(self.strstart - 1 - self.prev_match, self.prev_length);
                 self.lookahead -= self.prev_length - 1;
-                self.prev_length -= 2;
-                self.roll(self.strstart, self.prev_length + 1);
-                while self.prev_length > 0 {
-                    self.strstart += 1;
-                    if self.strstart <= max_insert {
-                        self.insert_string(self.strstart);
-                    }
-                    self.prev_length -= 1;
-                }
+                self.roll(self.strstart, self.prev_length - 1);
+                // The strings inside the copy, up to the last with three bytes of input.
+                let end = self.strstart + self.prev_length - 1;
+                self.insert_strings(self.strstart + 1, end.min(max_insert + 1));
+                self.prev_length = 0;
                 self.match_available = false;
                 self.match_length = MIN_MATCH - 1;
-                self.strstart += 1;
+                self.strstart = end;
                 let synced = self.synced();
                 if full || synced {
                     self.end_block(synced);
