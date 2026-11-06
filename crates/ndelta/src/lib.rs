@@ -2085,6 +2085,37 @@ fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<
     decode_one(&base[cursor..end], &body[used..], len)
 }
 
+/// The segments of an archive entry's group ([`archive_entry`]) whose delta is a plain
+/// segmented one, each as (cursor, layout, body, bytes it rebuilds) against `base[slice]`,
+/// with that slice: a streaming decoder decodes and writes them in order, rather than the
+/// entry whole first (a 1.7 GB tar in a zip took as much memory again, then waited to be
+/// written). `None` for other groups (such as container layers), which are decoded whole.
+#[cfg(feature = "std")]
+pub(crate) fn archive_segments(base_len: usize, body: &[u8], len: usize, cursor: usize) -> Option<(core::ops::Range<usize>, Vec<Part<'_>>)> {
+    let (slice, used) = read_varint(body).ok()?;
+    let end = usize::try_from(slice).ok().and_then(|s| cursor.checked_add(s)).filter(|&e| e <= base_len)?;
+    let delta = &body[used..];
+    if delta.first()? & 3 != 0b10 {
+        return None;
+    }
+    let (head, used) = read_varint(delta).ok()?;
+    let (layout, zigzag) = parse_header(head);
+    if layout != LAYOUT_SEGMENTED || len_after(end - cursor, zigzag).ok()? != len {
+        return None;
+    }
+    let (segment, parts) = segment_parts(end - cursor, &delta[used..], len).ok()?;
+    let mut at = 0;
+    let parts = parts
+        .into_iter()
+        .map(|(cursor, layout, body, units)| {
+            let bytes = (units * segment).min(len - at);
+            at += bytes;
+            (cursor, layout, body, bytes)
+        })
+        .collect();
+    Some((cursor..end, parts))
+}
+
 /// Whether a group of `units` segments with inner layout `layout` is valid: a group of one of
 /// the coding layouts covers at least two segments; an archive entry at least one.
 pub(crate) fn group_valid(units: usize, layout: u64) -> bool {

@@ -31,8 +31,9 @@ fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-/// A segment to decode: base cursor, layout, body and the length it rebuilds.
-type Segment = (usize, u64, Vec<u8>, usize);
+/// A segment to decode: base cursor, layout, body, the length it rebuilds and the part of the
+/// base it is decoded against.
+type Segment = (usize, u64, Vec<u8>, usize, core::ops::Range<usize>);
 
 /// Bases up to this size are indexed whole; larger ones a window this large at a time, and at
 /// least `ROUNDS_PER_WINDOW` rounds of new data (in tests 8 MiB, so small inputs take that path).
@@ -1149,8 +1150,13 @@ fn decode_stream_signed(
     let segment = 1usize << log;
     let max_body = (segment as u64) * 2 + (1 << 20);
     // The next segment's header and body, with the length it rebuilds, or `None` at the end.
+    // An archive entry's group is taken apart into its own segments where it can be.
     let mut at = 0;
+    let mut inner: VecDeque<Segment> = VecDeque::new();
     let next = || -> io::Result<Option<Segment>> {
+        if let Some(job) = inner.pop_front() {
+            return Ok(Some(job));
+        }
         if at >= new_len {
             return Ok(None);
         }
@@ -1185,7 +1191,13 @@ fn decode_stream_signed(
         }
         let len = (units * segment).min(new_len - at);
         at += len;
-        Ok(Some((cursor, layout, body, len)))
+        if layout == crate::LAYOUT_SEGMENTED
+            && let Some((slice, parts)) = crate::archive_segments(base.len(), &body, len, cursor)
+        {
+            inner.extend(parts.into_iter().map(|(c, layout, body, n)| (c, layout, body.to_vec(), n, slice.clone())));
+            return Ok(inner.pop_front());
+        }
+        Ok(Some((cursor, layout, body, len, 0..base.len())))
     };
     decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign)?;
     Ok(new_len as u64)
@@ -1236,8 +1248,8 @@ fn decode_in_order(
     };
     if threads == 1 {
         let mut buffer = Vec::new();
-        while let Some((cursor, layout, body, len)) = next()? {
-            buffer = decode_segment(base, &body, layout, len, cursor, buffer).map_err(invalid)?;
+        while let Some((cursor, layout, body, len, slice)) = next()? {
+            buffer = decode_segment(&base[slice], &body, layout, len, cursor, buffer).map_err(invalid)?;
             out.write_all(&buffer)?;
         }
         return Ok(());
@@ -1272,11 +1284,11 @@ fn decode_in_order(
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .recv();
-                                    let Ok((k, at, (cursor, layout, body, len))) = job else {
+                                    let Ok((k, at, (cursor, layout, body, len, slice))) = job else {
                                         break;
                                     };
                                     let part = decode_segment(
-                                        base,
+                                        &base[slice],
                                         &body,
                                         layout,
                                         len,
