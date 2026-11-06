@@ -1228,12 +1228,16 @@ impl Approx {
                 let from = q / BLOCK * BLOCK;
                 let (lo, hi) = (q - from, (from + BLOCK).min(src + end) - from);
                 let contexts = &*contexts;
-                let window = base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>);
-                let absolute = <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok();
-                match (window, absolute) {
+                if !self.predicting {
+                    enc.fine_zeros(&mut self.changed, (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j)));
+                } else if let (Some(window), Some(absolute), false) = (
+                    base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>),
+                    <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok(),
+                    maps.2,
+                ) {
                     // x86-64 code and data: the words from the block's bytes, the table's size
                     // fixed ([`Approx::run_predicted`]).
-                    (Some(window), Some(absolute)) if self.predicting && !maps.2 => enc.fine_zeros(
+                    enc.fine_zeros(
                         &mut self.changed,
                         (lo..hi).map(|j| {
                             let v = window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
@@ -1242,11 +1246,12 @@ impl Approx {
                             let predicted = relative_predicts(maps.0, from + j, v, shift) | ((tag == page) & (diff != 0));
                             usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
                         }),
-                    ),
-                    _ => enc.fine_zeros(
+                    );
+                } else {
+                    enc.fine_zeros(
                         &mut self.changed,
                         (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j) + predicted(from + j)),
-                    ),
+                    );
                 }
                 k = from + hi - src;
             } else if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
