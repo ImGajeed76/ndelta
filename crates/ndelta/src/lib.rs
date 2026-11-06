@@ -1223,6 +1223,8 @@ struct Signed {
     tables: Vec<codesign::Table>,
     saved: usize,
     base_len: usize,
+    /// The decoder's hashing as priced ([`codesign::hash_work`]).
+    hashing: u64,
 }
 
 impl Signed {
@@ -1236,11 +1238,13 @@ impl Signed {
         }
         let tables = codesign::verified(new, tables, options.thread_count());
         let saved = codesign::new_slot_bytes(base, new, &tables);
-        (saved > SIGNED_MIN_SAVED).then_some(Self { tables, saved, base_len: base.len() })
+        let hashing = codesign::hash_work(new, &tables);
+        (saved > SIGNED_MIN_SAVED).then_some(Self { tables, saved, base_len: base.len(), hashing })
     }
 
-    /// How a level weighs the decoder's hashing time (about 12 cycles a byte of the image, as
-    /// much as decoding a level 3 delta of an executable takes, 5-10x levels 1-2's): not at
+    /// How a level weighs the decoder's hashing time (about 12 cycles a byte of the image
+    /// without SHA instructions, as much as decoding a level 3 delta of an executable takes,
+    /// 5-10x levels 1-2's; 3.4 on ARM64 Macs, [`codesign::hash_work`]): not at
     /// all at levels 4-6 (`Some(0)`: size first), at level 3 as its other choices
     /// ([`encode::SLOWDOWN_PRICE`]); levels 0-2 leave the hashes in the delta (`None`):
     /// under level 2's size times decode time rule they would have to be most of the delta.
@@ -1271,7 +1275,9 @@ impl Signed {
         codesign::write(&self.tables, &mut delta);
         delta.extend_from_slice(&inner);
         // `size (1 + (s - 1) / price) < size + saved` for the slowdown `s` hashing adds.
-        let hashing = u128::from(codesign::HASH_WORK) * codesign::hashed_bytes(&self.tables) as u128 / 1000;
+        // The inner delta's time is known only once it is coded: a refused filter costs a
+        // second encode (no bound on that time decides it before).
+        let hashing = u128::from(self.hashing);
         let time = u128::from(delta_work(&inner, self.base_len, new.len()));
         let pays = price == 0
             || (delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time

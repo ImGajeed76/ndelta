@@ -32,6 +32,14 @@ const CHUNK_PAGES: usize = 64;
 /// pairs). The encoder does not know the decoder's processor, so it prices this rate although
 /// `ndelta-sha256` uses the SHA instructions where there are some (about 1.6 cycles a byte).
 pub(crate) const HASH_WORK: u64 = 2_700;
+/// SHA-256 with the SHA-2 instructions of ARM64, which every ARM64 Mac has (the platform's, not a
+/// file's property): about 3.4 cycles a byte, measured as the decoding time the filter adds to
+/// Mach-O ARM64 tuning pairs at level 3 (gh 2.101.0: 31 ms for 39.7 MB; over 29 Mach-O pairs a
+/// median 0.6 cycles a byte of the image, -2.7 to 8.2). Intel Macs often lack SHA-NI: x86-64
+/// slices keep [`HASH_WORK`].
+const HASH_SHA_WORK: u64 = 760;
+/// The Mach-O CPU type of ARM64 images.
+const CPU_ARM64: usize = 0x0100_000c;
 
 impl Table {
     fn page(self) -> usize {
@@ -239,9 +247,14 @@ pub(crate) fn restore(data: &mut [u8], tables: &[Table], kept: &[u8]) {
     }
 }
 
-/// The bytes the decoder hashes for `tables`.
-pub(crate) fn hashed_bytes(tables: &[Table]) -> usize {
-    tables.iter().map(|t| t.limit).sum()
+/// The nanoseconds an encoder prices the decoder's hashing for `tables` of `data` at: the bytes
+/// of ARM64 images at [`HASH_SHA_WORK`], those of others at [`HASH_WORK`].
+pub(crate) fn hash_work(data: &[u8], tables: &[Table]) -> u64 {
+    let work = |t: &Table| {
+        let rate = if le32(data, t.start + 4) == Some(CPU_ARM64) { HASH_SHA_WORK } else { HASH_WORK };
+        rate * t.limit as u64
+    };
+    tables.iter().map(work).sum::<u64>() / 1000
 }
 
 /// Writes `tables` as [`read`] reads them: their count, then per table its start, its code
