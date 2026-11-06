@@ -3147,6 +3147,8 @@ impl Parser<'_> {
         let mut model = self.coder.as_deref_mut().map(|c| &mut c.model);
         let fast = model.is_none().then(crate::fast::prices);
         let all = self.cfg.all_lengths;
+        // Most candidates start at node `j`: the prices they share are found once.
+        let mut kinds: Option<(usize, crate::codec::KindPrices)> = None;
         for &c in cands {
             let from = j - c.back;
             let len = c.len.min(limit - from);
@@ -3194,8 +3196,15 @@ impl Parser<'_> {
                 }
             } else if let Some(model) = model.as_deref_mut() {
                 let at = self.block_start + from;
-                let ctx = crate::codec::lit_pair(self.new, at);
-                let head = head + model.src_price(origin_st, src, ctx, (self.base, &self.new[..at]));
+                let shared = match kinds {
+                    Some((node, k)) if node == from => k,
+                    _ => {
+                        let k = model.kind_prices(origin_st, crate::codec::lit_pair(self.new, at));
+                        kinds = Some((from, k));
+                        k
+                    }
+                };
+                let head = head + model.src_price_after(&shared, origin_st, src, (self.base, &self.new[..at]));
                 let (coder, min) = Model::len_coder(origin_st, src);
                 let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {

@@ -1323,18 +1323,36 @@ impl Model {
     }
 
     /// Price of announcing a copy and its source, without the length.
-    pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16, (base, out): (&[u8], &[u8])) -> u32 {
+    #[cfg(feature = "research")]
+    pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16, data: (&[u8], &[u8])) -> u32 {
+        self.src_price_after(&self.kind_prices(st, ctx), st, copy, data)
+    }
+
+    /// The prices of the copy flag and the flags that tell a copy's kind, the same for every
+    /// copy from state `st` after context `ctx`.
+    pub(crate) fn kind_prices(&self, st: &State, ctx: u16) -> KindPrices {
+        let s = st.ctx();
+        let flag = price(*self.p.copy_flag_ref(st, ctx), true);
+        let not_rep = flag + price(self.p.is_rep0[s], false) + price(self.p.is_rep[s], false);
+        KindPrices {
+            rep0: flag + price(self.p.is_rep0[s], true),
+            rep: flag + price(self.p.is_rep0[s], false) + price(self.p.is_rep[s], true),
+            base: not_rep + price(self.p.is_target[s], false),
+            target: not_rep + price(self.p.is_target[s], true),
+        }
+    }
+
+    /// [`Model::src_price`], with the state's [`Model::kind_prices`] given.
+    pub(crate) fn src_price_after(&self, kinds: &KindPrices, st: &State, copy: Src, (base, out): (&[u8], &[u8])) -> u32 {
         let s = st.ctx();
         let last = st.last();
-        let mut total = price(*self.p.copy_flag_ref(st, ctx), true);
+        let mut total;
         match copy {
             Src::Rep(0) => {
-                total += price(self.p.is_rep0[s], true);
+                total = kinds.rep0;
             }
             Src::Rep(i) => {
-                total += price(self.p.is_rep0[s], false)
-                    + price(self.p.is_rep[s], true)
-                    + self.p.rep_index[last].price(i - 1);
+                total = kinds.rep + self.p.rep_index[last].price(i - 1);
             }
             Src::Base(offset) => {
                 let cursor = st.reps[0];
@@ -1344,9 +1362,7 @@ impl Model {
                 } else {
                     offset - cursor
                 };
-                total += price(self.p.is_rep0[s], false)
-                    + price(self.p.is_rep[s], false)
-                    + price(self.p.is_target[s], false);
+                total = kinds.base;
                 if let Some(repeat) = st.repeat_delta() {
                     if offset == repeat {
                         return total + price(self.p.is_delta_rep[s], true);
@@ -1362,9 +1378,7 @@ impl Model {
                 total = self.soft_adjust(1, total, dist, Candidates { src: base, from: cursor, back, before: before(out) });
             }
             Src::Target(dist) => {
-                total += price(self.p.is_rep0[s], false)
-                    + price(self.p.is_rep[s], false)
-                    + price(self.p.is_target[s], true)
+                total = kinds.target
                     + if !TARGET_REP {
                         self.p.target_dist.cached_price(
                             dist as u64 - 1,
@@ -1448,6 +1462,16 @@ impl Model {
         }
         &self.len_rows[coder][..count]
     }
+}
+
+/// The price of the copy flag plus the flags that announce each kind of copy, from one state
+/// in one context ([`Model::kind_prices`]).
+#[derive(Clone, Copy)]
+pub(crate) struct KindPrices {
+    rep0: u32,
+    rep: u32,
+    base: u32,
+    target: u32,
 }
 
 /// Length values whose prices are cached (see `encode::LEN_ROW`).
