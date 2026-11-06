@@ -964,6 +964,7 @@ fn undo_in_order(
         crate::segment_work(layout, body, units * segment) + hash_work(sign, units * segment)
     });
     let threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
+    let ahead = decode_ahead(threads, segment);
     let buffers = crate::Buffers::default();
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
@@ -991,10 +992,10 @@ fn undo_in_order(
                 let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
                 ready.insert(k, decode(k).map_err(invalid)?);
             } else {
-                // Segments are decoded at most `2 * threads` ahead of the writing (any number
-                // while the headers are read: the ones they are in are waited for; those decoded
-                // early wait in `ready`, so one is always decoding).
-                while decoding < 2 * threads && (plan.is_none() || decoding == 0 || decoding + ready.len() < 2 * threads) {
+                // Segments are decoded at most `ahead` ahead of the writing (any number while the
+                // headers are read: the ones they are in are waited for; those decoded early
+                // wait in `ready`, so one is always decoding).
+                while decoding < ahead && (plan.is_none() || decoding == 0 || decoding + ready.len() < ahead) {
                     let Some(k) = order.pop_front() else { break };
                     if workers < threads {
                         workers += 1;
@@ -1186,7 +1187,7 @@ fn decode_stream_signed(
         at += len;
         Ok(Some((cursor, layout, body, len)))
     };
-    decode_in_order(base, next, &mut out, new_len.div_ceil(segment), sign)?;
+    decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign)?;
     Ok(new_len as u64)
 }
 
@@ -1195,13 +1196,28 @@ fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
     sign.map_or(0, |_| crate::codesign::HASH_WORK * len as u64 / 1000)
 }
 
-/// Decodes the segments `next` reads, in parallel, writing them to `out` in order (the workers
-/// hashing the pages of `sign` in them).
+/// Decoded segments not written yet, beyond one a thread decoding, take up to about this many
+/// bytes, at least a segment: they let threads that finish early go on while an earlier
+/// segment is still decoding, but each holds its output until it is written. Two segments a
+/// thread (as before) held most of the output of large deltas, whose segments are large: a
+/// 600 MB tar (32 MiB segments, 8 threads) 550 MiB; a 19 GB pair about 16 GiB (32 threads).
+/// Where writing is the bottleneck (a copy into the file cache, on one thread) the extra
+/// segments gain nothing. `NDT_DSLACK` (research) sets the bytes.
+const DECODE_SLACK: usize = 64 << 20;
+
+/// How many segments of `segment` bytes `threads` threads decode ahead of the writing
+/// ([`DECODE_SLACK`]).
+fn decode_ahead(threads: usize, segment: usize) -> usize {
+    threads + threads.min(crate::tune::get("DSLACK", DECODE_SLACK) / segment.max(1)).max(1)
+}
+
+/// Decodes the segments `next` reads (`segments` of `segment` bytes), in parallel, writing them
+/// to `out` in order (the workers hashing the pages of `sign` in them).
 fn decode_in_order(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment>>,
     out: &mut dyn Write,
-    segments: usize,
+    (segments, segment): (usize, usize),
     sign: Option<&Signing>,
 ) -> io::Result<()> {
     // The first segments, read ahead, say how long a segment takes to decode.
@@ -1229,7 +1245,7 @@ fn decode_in_order(
     // Workers decode segments while this thread reads the delta and writes the decoded
     // segments in order: writing a 127 MB binary after each batch of segments, with the
     // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
-    let ahead = 2 * threads;
+    let ahead = decode_ahead(threads, segment);
     let buffers = crate::Buffers::default();
     let (jobs, queue) = mpsc::channel::<(usize, usize, Segment)>();
     let queue = Mutex::new(queue);
