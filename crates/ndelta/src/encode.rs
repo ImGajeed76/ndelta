@@ -6694,6 +6694,8 @@ pub(crate) struct Work {
     /// Approximate copies in the cluster variant, and with flags the maps predict.
     clusters: bool,
     predicted: bool,
+    /// Entries of the context-mixing model's tables (level 6 text, [`crate::cm`]); 0 without it.
+    cm_tables: u64,
     approx: crate::approx::Work,
     /// The fast layout's tables.
     tables: crate::fast::TableWork,
@@ -6718,6 +6720,7 @@ impl Work {
             out: new_len as u64,
             clusters: false,
             predicted: false,
+            cm_tables: 0,
             approx: crate::approx::Work::default(),
             tables: crate::fast::TableWork::default(),
         }
@@ -6730,7 +6733,13 @@ impl Work {
     /// The work of `coded`, a coding of `ops` for `new` against `base` without approximate
     /// copies.
     fn coded(ops: &[(Option<Src>, usize)], (base, new): (&[u8], &[u8]), coded: &(Vec<u8>, Layout), models: InlineModels) -> Self {
-        Self::of(ops, base.len(), new.len()).with_layout(cost_layout(&coded.0, coded.1, models))
+        let layout = cost_layout(&coded.0, coded.1, models);
+        // The decoder sizes the tables to the coding's output (`Cm::new`).
+        #[cfg(feature = "cm")]
+        let cm_tables = if models.cm && layout == CostLayout::InlineModels { 1 << crate::cm::table_bits(new.len()) } else { 0 };
+        #[cfg(not(feature = "cm"))]
+        let cm_tables = 0;
+        Self { cm_tables, ..Self::of(ops, base.len(), new.len()).with_layout(layout) }
     }
 
     /// [`Work::cost`] but for the start of the decoding and its base: a segment's share.
@@ -6768,6 +6777,7 @@ impl Work {
             + LARGE_OUT_COST * self.out.saturating_sub(LARGE_OUT)
             + byte * bytes as u64
             + if self.literals > 0 { seeded } else { 0 }
+            + if self.cm_tables > 0 { CM_COSTS[0] * self.literals + CM_COSTS[1] * self.cm_tables } else { 0 }
             + dot(&approx, &units)
             + dot(&TABLE_COSTS, &tables))
             / COST_SCALE
@@ -6794,10 +6804,14 @@ const BASE_COST: u64 = 1;
 /// measured 1.02x). The rows of binary contexts: fitted to the decoding time of every segment
 /// and stream (`NDT_SEGTIME`, at 4.5 cycles a nanosecond) of 204 level 3 deltas of
 /// executables, fonts, images and notebooks, joined and segmented codings of the same pairs
-/// among them (LOG 2026-11-05 "binary decode row").
+/// among them (LOG 2026-11-05 "binary decode row"). The mixed models' row, which levels 1-3
+/// never use: fitted with [`CM_COSTS`] to 537 level 5 and 6 text deltas of tuning pairs, with
+/// and without context mixing (out of fold by case, median measured time predicted 0.34x ->
+/// 0.87x; LOG 2026-11-06 core round 16), its output bytes a quarter of that fit's as the
+/// other text rows' were refitted to the decoder that writes in place.
 const UNIT_COSTS: [[u64; 6]; 8] = [
     [1_818_449, 2_614, 2_458, 1, 3_212, 1_855_549],
-    [1_818_449, 2_614, 4_873, 1, 3_212, 1_855_549],
+    [17_645_161, 0, 4_655, 2, 11_226, 0],
     [2_228_067, 10_307, 84, 2, 0, 0],
     [561_578, 2_745, 386, 1, 0, 0],
     [0, 3_134, 0, 1, 6_439, 8_920_122],
@@ -6828,6 +6842,10 @@ const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
 const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
 const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
 const BINARY_APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
+/// Context mixing's costs beyond the mixed models' row: per literal and per table entry (the
+/// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages).
+/// Context-mixing deltas predicted 0.15x -> 0.91x of their measured time.
+const CM_COSTS: [u64; 2] = [37_508, 8];
 /// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
 /// table.
