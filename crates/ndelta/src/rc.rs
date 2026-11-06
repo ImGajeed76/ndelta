@@ -154,6 +154,27 @@ const fn build_prices() -> [u32; PRICE_ENTRIES] {
     table
 }
 
+/// `log2(x)` (`x` at least 1) with `PRICE_FRAC` fractional bits, from the top bits below the
+/// leading one.
+#[inline]
+pub(crate) fn log2_fixed(x: u32) -> u32 {
+    let e = x.ilog2();
+    (e << PRICE_FRAC) + u32::from(LOG2_FRAC[((x << (31 - e)) >> (31 - LOG2_FRAC_BITS)) as usize & ((1 << LOG2_FRAC_BITS) - 1)])
+}
+
+const LOG2_FRAC_BITS: u32 = 6;
+/// `log2(1 + i / 64)` with `PRICE_FRAC` fractional bits.
+#[allow(clippy::cast_possible_truncation)]
+static LOG2_FRAC: [u8; 1 << LOG2_FRAC_BITS] = {
+    let mut t = [0u8; 1 << LOG2_FRAC_BITS];
+    let mut i = 0;
+    while i < t.len() {
+        t[i] = ((1 << PRICE_FRAC) - neg_log2_fixed((64 + i) as u64, 128)) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// `-log2(num / den)` with `PRICE_FRAC` fractional bits; `den` must be a power of two.
 const fn neg_log2_fixed(num: u64, den: u64) -> u32 {
     let exp = num.ilog2();
@@ -894,6 +915,14 @@ mod tests {
         assert!(PRICES.windows(2).all(|w| w[0] >= w[1]));
         assert_eq!(PRICES[PRICE_ENTRIES / 2], 1 << PRICE_FRAC);
         assert_eq!(PRICES[PRICE_ENTRIES / 4], 2 << PRICE_FRAC);
+    }
+
+    #[test]
+    fn log2_within_a_step() {
+        for x in [1u32, 2, 3, 5, 255, 256, 4095, 65_536, 1_000_001, u32::MAX] {
+            let exact = f64::from(x).log2() * f64::from(1 << PRICE_FRAC);
+            assert!((f64::from(log2_fixed(x)) - exact).abs() <= 1.0, "{x}");
+        }
     }
 
     #[test]

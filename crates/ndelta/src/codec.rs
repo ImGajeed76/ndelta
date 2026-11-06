@@ -1250,7 +1250,7 @@ impl Model {
 
     /// Price split into (flags, distance, length) for research statistics.
     #[cfg(feature = "research")]
-    pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize) -> [u32; 3] {
+    pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize, data: (&[u8], &[u8])) -> [u32; 3] {
         let (dist, length) = match copy {
             Src::Rep(0) => (0, self.p.len[0].price(len as u64 - 1)),
             Src::Rep(i) => (
@@ -1274,13 +1274,13 @@ impl Model {
         };
         // The source may be coded more cheaply than as a plain distance (a repeated delta, a
         // near target distance): the distance part is at most what the source costs.
-        let (source, length) = (self.src_price(st, copy, 0), length.min(self.len_price(st, copy, len)));
+        let (source, length) = (self.src_price(st, copy, 0, data), length.min(self.len_price(st, copy, len)));
         let dist = dist.min(source);
         [source - dist, dist, length]
     }
 
     /// Price of a target distance that is neither the last one nor an older one.
-    fn fresh_target_price(&self, st: &State, s: usize, dist: usize) -> u32 {
+    fn fresh_target_price(&self, st: &State, s: usize, dist: usize, out: &[u8]) -> u32 {
         let near = st.near_target(dist).filter(|_| self.p.near);
         let flag = if !self.p.near || st.target_dist == 0 {
             0
@@ -1293,16 +1293,37 @@ impl Model {
                     + price(self.p.target_near_below, below)
                     + self.p.target_near_gap.price(gap)
             }
-            None => self.p.target_dist.cached_price(
-                dist as u64 - 1,
-                &self.target_dist_prices,
-                self.epoch,
+            None => self.soft_adjust(
+                0,
+                self.p.target_dist.cached_price(dist as u64 - 1, &self.target_dist_prices, self.epoch),
+                dist,
+                Candidates { src: out, from: out.len(), back: true, before: before(out) },
             ),
         }
     }
 
+    /// `price`, which holds distance `dist`'s lowest raw bits as direct ones, with them priced
+    /// as soft weights `kind` code them at `at` once they have weighed enough distances to
+    /// be used ([`crate::encode::FEW_SOFT`]): before that, pricing by them made deltas of
+    /// 100-1,000 bytes larger as often as smaller.
+    #[inline]
+    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+    fn soft_adjust(&self, kind: usize, price: u32, dist: usize, at: Candidates<'_>) -> u32 {
+        let Some(soft) = self.soft.as_deref() else { return price };
+        if ((soft[0].coded + soft[1].coded) as usize) < crate::encode::FEW_SOFT {
+            return price;
+        }
+        let low = dist.ilog2().saturating_sub(crate::model::MODELED_BITS).min(crate::soft::LOW_BITS);
+        if low == 0 {
+            return price;
+        }
+        let lo = dist >> low << low;
+        let soft = soft[kind].price(at, (lo, 1 << low), dist - lo);
+        (price as i32 - ((low as i32) << crate::rc::PRICE_FRAC) + soft).max(0) as u32
+    }
+
     /// Price of announcing a copy and its source, without the length.
-    pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16) -> u32 {
+    pub(crate) fn src_price(&self, st: &State, copy: Src, ctx: u16, (base, out): (&[u8], &[u8])) -> u32 {
         let s = st.ctx();
         let last = st.last();
         let mut total = price(*self.p.copy_flag_ref(st, ctx), true);
@@ -1338,6 +1359,7 @@ impl Model {
                         &self.base_dist_prices,
                         self.epoch,
                     );
+                total = self.soft_adjust(1, total, dist, Candidates { src: base, from: cursor, back, before: before(out) });
             }
             Src::Target(dist) => {
                 total += price(self.p.is_rep0[s], false)
@@ -1360,9 +1382,9 @@ impl Model {
                                 }
                                 None if st.older_targets[0] != 0 => {
                                     price(self.p.is_target_old[s], false)
-                                        + self.fresh_target_price(st, s, dist)
+                                        + self.fresh_target_price(st, s, dist, out)
                                 }
-                                None => self.fresh_target_price(st, s, dist),
+                                None => self.fresh_target_price(st, s, dist, out),
                             }
                     };
             }

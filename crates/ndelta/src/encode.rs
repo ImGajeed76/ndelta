@@ -3186,8 +3186,9 @@ impl Parser<'_> {
                     offer(costs, links, len, head + price, link);
                 }
             } else if let Some(model) = model.as_deref_mut() {
-                let ctx = crate::codec::lit_pair(self.new, self.block_start + from);
-                let head = head + model.src_price(origin_st, src, ctx);
+                let at = self.block_start + from;
+                let ctx = crate::codec::lit_pair(self.new, at);
+                let head = head + model.src_price(origin_st, src, ctx, (self.base, &self.new[..at]));
                 let (coder, min) = Model::len_coder(origin_st, src);
                 let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {
@@ -3312,7 +3313,7 @@ impl Parser<'_> {
                     }
                     #[cfg(feature = "research")]
                     if let Some(c) = self.coder.as_deref() {
-                        let parts = c.model.copy_price_parts(&self.st, src, len);
+                        let parts = c.model.copy_price_parts(&self.st, src, len, (self.base, &self.new[..i]));
                         let kind = match src {
                             Src::Rep(0) => 1,
                             Src::Rep(_) => 2,

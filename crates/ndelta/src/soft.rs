@@ -127,7 +127,7 @@ pub(crate) struct Soft {
     sources: [u32; 256],
     seen: [u32; 256],
     weight: [u16; 256],
-    coded: u32,
+    pub(crate) coded: u32,
 }
 
 impl Soft {
@@ -175,6 +175,21 @@ impl Soft {
         dec.take(r, cum[low], cum[low + 1] - cum[low]);
         self.learn(&cells, live, low);
         Some(low)
+    }
+
+    /// Price of coding the distance `lo + low` of the `n` from `lo` at `at` (in
+    /// [`crate::rc::PRICE_FRAC`] units), as if the other live candidates weighed [`ONE`] (on
+    /// average they do: a cell's weight is its sources over its candidates). Over the live
+    /// candidates' own weights the deltas came out 0.15% smaller at level 4 and 0.02% larger
+    /// at level 6 (tuning text), for four times the encoding time this adds.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)] // at most 16 live
+    pub(crate) fn price(&self, at: Candidates<'_>, (lo, n): (usize, usize), low: usize) -> i32 {
+        let (a, b) = at.live(lo, n);
+        let p = if at.back { at.from - lo - low } else { at.from + lo + low };
+        let b1 = if p == 0 { b'\n' } else { at.src[p - 1] };
+        let cell = usize::from(b1 == at.before) * CLASSES * CLASSES + usize::from(CLASS7[usize::from(b1)] + CLASS[usize::from(at.src[p])]);
+        let own = u32::from(self.weight[cell]);
+        crate::rc::log2_fixed(((b - a) as u32 * u32::from(ONE)).max(own)) as i32 - crate::rc::log2_fixed(own) as i32
     }
 
     /// Learns that the source was candidate `low` of `cells`, whose live ones are `a..b`.

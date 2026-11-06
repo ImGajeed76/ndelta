@@ -69,7 +69,7 @@ fn decode_tree<const SIZE: usize>(dec: &mut Decoder<'_>, probs: &mut [Prob; SIZE
 }
 
 const SLOTS: usize = 64;
-const MODELED_BITS: u32 = 4;
+pub(crate) const MODELED_BITS: u32 = 4;
 
 /// Codes an unsigned integer as a modeled bit length followed by its mantissa,
 /// whose top `MODELED_BITS` bits are modeled per bit length and the rest sent raw.
