@@ -139,7 +139,13 @@ fn product(word: u64, len: usize) -> u64 {
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation)]
 fn slot_hash_tag<const LEN: usize, const MIN: usize>(data: &[u8], pos: usize, bits: u32) -> (usize, u32) {
-    split_product::<LEN, MIN>(product(read_u64(data, pos), LEN), bits)
+    if LEN <= 8 {
+        split_product::<LEN, MIN>(product(read_u64(data, pos), LEN), bits)
+    } else {
+        // Longer keys are folded from two words: their tag is the product of the first `MIN`
+        // bytes alone.
+        (slot_hash::<LEN>(data, pos, bits), (product(read_u64(data, pos), MIN) >> 32) as u32)
+    }
 }
 
 /// The bucket and the tag bits ([`slot_hash_tag`]) of a key's hash product (keys of up to
@@ -474,7 +480,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
 
     /// [`Index::new`], with tags if `tags` and the type keeps them.
     fn with_tags(span: usize, ways: usize, len: usize, tags: bool) -> Self {
-        const { assert!(TAG_MIN <= LEN && (TAG_MIN == 0 || LEN <= 8)) };
+        const { assert!(TAG_MIN <= LEN && TAG_MIN <= 8) };
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         let size = ways << bits;
@@ -977,8 +983,11 @@ fn push_front(bucket: &mut [u32], value: u32) {
 
 type BaseIndex = Index<BASE_HASH_LEN, MIN_BASE_COPY>;
 /// Long strings of the base at every `LONG_STRIDE`th position: matches that the short index
-/// loses among many repeats of common strings.
-type LongIndex = Index<LONG_HASH_LEN>;
+/// loses among many repeats of common strings. Tagged as the short index (binary data): the
+/// strings searched for are mostly not in the base, and without tags 93-95% of the long index's
+/// candidates in heavily changed executables were other strings in the same bucket, each read
+/// a cache miss.
+type LongIndex = Index<LONG_HASH_LEN, MIN_BASE_COPY>;
 const LONG_HASH_LEN: usize = 16;
 const LONG_STRIDE: usize = 8;
 
@@ -2378,7 +2387,7 @@ impl Parser<'_> {
         if let Some(long) = self.long_index
             && rest.len() >= LONG_HASH_LEN
         {
-            for p in long.bucket(self.new, i) {
+            for p in long.bucket_tagged(self.new, i) {
                 base_cand(p, cands);
             }
         }
@@ -3910,7 +3919,7 @@ impl<'a> Shared<'a> {
                     (first, last)
                 };
                 let stride = long_stride(hi - lo);
-                let mut index = LongIndex::new((hi - lo) / stride, 2, base.len());
+                let mut index = LongIndex::with_tags((hi - lo) / stride, 2, base.len(), tags);
                 let end = hi.min(base.len() - LONG_HASH_LEN);
                 let count = if end < lo {
                     0
