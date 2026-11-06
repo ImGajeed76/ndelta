@@ -6596,7 +6596,10 @@ fn machine_copies(
     models: InlineModels,
 ) -> Option<Approximate> {
     let mut smallest: Option<Approximate> = None;
-    for ops in [chained.to_vec(), extend_forward(base, new, chained)] {
+    let extended = extend_forward(base, new, chained);
+    // Where nothing extends, the second coding would be the first again.
+    let tried = if extended == chained { 1 } else { 2 };
+    for ops in [chained.to_vec(), extended].into_iter().take(tried) {
         let limit = smallest.as_ref().map_or(limit, |a| a.coded.len());
         let mode = inline_flags(base, new, &ops);
         if let Some(coded) = encode_approximate(
