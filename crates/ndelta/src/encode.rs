@@ -743,19 +743,14 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
         if parts <= 1 && shift == 0 {
             // Positions whose hashed bytes lie inside the data first, read without the
             // checks for the end; then the rest.
-            let inside = data.len().saturating_sub(LEN.max(8)).min(MAX_INDEXED - 1);
             for &(start, step, count) in runs {
-                let body = if start > inside {
-                    0
-                } else {
-                    ((inside - start) / step + 1).min(count)
-                };
-                let body_run = (0..body).map(|k| {
-                    let pos = start + k * step;
-                    let (h, tag) = Self::hash_tag::<TAGGED>(data, pos, bits, tag_mask);
-                    (h, Self::value(floor, 0, pos) | tag)
-                });
-                fill_slots(&mut self.slots, ways, body_run);
+                let body = Self::inside(data, (start, step, count));
+                let ahead = self.slots.len() >= PREFETCH_MIN_SLOTS;
+                let keys = (bits, tag_mask, floor);
+                if !Self::fill_inside_with::<TAGGED>(&mut self.slots, ways, data, (start, step, body), keys, ahead) {
+                    let body_run = (0..body).map(|k| start + k * step);
+                    fill_slots(&mut self.slots, ways, body_run.filter_map(hashed));
+                }
                 let run = (body..count).map(|k| start + k * step);
                 fill_slots(&mut self.slots, ways, run.filter_map(hashed));
             }
@@ -792,6 +787,96 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             })
             .collect();
         crate::sync::run_all(jobs);
+    }
+
+    /// How many of the first positions of `run` have all their hashed bytes inside `data`
+    /// (and are below `MAX_INDEXED`).
+    fn inside(data: &[u8], (start, step, count): Run) -> usize {
+        match data.len().checked_sub(LEN.max(8)) {
+            Some(last) if start <= last.min(MAX_INDEXED - 1) => ((last.min(MAX_INDEXED - 1) - start) / step + 1).min(count),
+            _ => 0,
+        }
+    }
+
+    /// [`Index::fill_inside`] for buckets of `ways` slots, `false` for widths it lacks.
+    fn fill_inside_with<const TAGGED: bool>(
+        slots: &mut [u32],
+        ways: usize,
+        data: &[u8],
+        run: Run,
+        keys: (u32, u32, u32),
+        ahead: bool,
+    ) -> bool {
+        match (ways, ahead) {
+            (1, false) => Self::fill_inside::<TAGGED, 1, false>(slots, data, run, keys),
+            (1, true) => Self::fill_inside::<TAGGED, 1, true>(slots, data, run, keys),
+            (2, false) => Self::fill_inside::<TAGGED, 2, false>(slots, data, run, keys),
+            (2, true) => Self::fill_inside::<TAGGED, 2, true>(slots, data, run, keys),
+            (4, false) => Self::fill_inside::<TAGGED, 4, false>(slots, data, run, keys),
+            (4, true) => Self::fill_inside::<TAGGED, 4, true>(slots, data, run, keys),
+            (8, false) => Self::fill_inside::<TAGGED, 8, false>(slots, data, run, keys),
+            (8, true) => Self::fill_inside::<TAGGED, 8, true>(slots, data, run, keys),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Puts each position of `run` first in its bucket of `WAYS` slots, in order, as
+    /// [`fill_slots`] does, in a table of `1 << bits` buckets (`keys`: bits, tag mask, floor)
+    /// without a shift, where every position's hashed bytes lie inside `data`
+    /// ([`Index::inside`]): one loop that reads each key without checking for the end. With
+    /// `AHEAD`, the buckets of `FILL_AHEAD` positions are asked for before any of them is
+    /// written (tables larger than the cache).
+    #[inline(never)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn fill_inside<const TAGGED: bool, const WAYS: usize, const AHEAD: bool>(
+        slots: &mut [u32],
+        data: &[u8],
+        (start, step, count): Run,
+        (bits, tag_mask, floor): (u32, u32, u32),
+    ) {
+        if count == 0 {
+            return;
+        }
+        let key = LEN.max(8);
+        let window = &data[start..start + (count - 1) * step + key];
+        let (buckets, _) = slots.as_chunks_mut::<WAYS>();
+        // `1 << bits` buckets, so masking the hash only drops the bounds check.
+        let mask = buckets.len() - 1;
+        let push = |bucket: &mut [u32; WAYS], value: u32| {
+            bucket.copy_within(..WAYS - 1, 1);
+            bucket[0] = value;
+        };
+        // Positions are below `MAX_INDEXED`: `at` fits.
+        let first = Self::value(floor, 0, start);
+        let mut at = 0;
+        if !AHEAD {
+            while let Some(bytes) = window.get(at..at + key) {
+                let (h, tag) = Self::hash_tag::<TAGGED>(bytes, 0, bits, tag_mask);
+                push(&mut buckets[h & mask], (first + at as u32) | tag);
+                at += step;
+            }
+            return;
+        }
+        let mut batch = [(0, 0); FILL_AHEAD];
+        loop {
+            let mut n = 0;
+            while n < FILL_AHEAD
+                && let Some(bytes) = window.get(at..at + key)
+            {
+                let (h, tag) = Self::hash_tag::<TAGGED>(bytes, 0, bits, tag_mask);
+                prefetch(buckets, h & mask);
+                batch[n] = (h & mask, (first + at as u32) | tag);
+                n += 1;
+                at += step;
+            }
+            for &(h, value) in &batch[..n] {
+                push(&mut buckets[h & mask], value);
+            }
+            if n < FILL_AHEAD {
+                return;
+            }
+        }
     }
 
     /// Starts loading the bucket of `pos` into the cache.
@@ -944,6 +1029,48 @@ fn insert_range<const LEN: usize, const TAG_MIN: usize>(
         for p in start..end {
             index.insert(data, p);
         }
+    }
+}
+
+/// [`insert_range`] for the optimal parser's path, whose ranges include long copies: into a
+/// table larger than the cache without a shift, the positions whose hashed bytes lie inside the
+/// data in one loop ([`Index::fill_inside`]; level 5 took 6-11% fewer instructions on light
+/// edits of medium-size text), the rest one at a time. The greedy parser keeps
+/// [`insert_range`]: with this in it, heavily edited text took up to 1.2% more instructions at
+/// level 0, also where the loop never ran.
+#[inline(always)]
+fn insert_path_range<const LEN: usize, const TAG_MIN: usize>(
+    index: &mut Index<LEN, TAG_MIN>,
+    data: &[u8],
+    range: (usize, usize),
+) {
+    if index.slots.len() >= PREFETCH_MIN_SLOTS && index.shift == 0 {
+        insert_range_large(index, data, range);
+    } else {
+        insert_range(index, data, range);
+    }
+}
+
+/// [`insert_path_range`] into a large table.
+#[inline(never)]
+fn insert_range_large<const LEN: usize, const TAG_MIN: usize>(
+    index: &mut Index<LEN, TAG_MIN>,
+    data: &[u8],
+    (start, end): (usize, usize),
+) {
+    if start >= end {
+        return;
+    }
+    let body = Index::<LEN, TAG_MIN>::inside(data, (start, 1, end - start));
+    let keys = (index.bits, index.tag_mask, index.floor);
+    let done = if index.tagged() {
+        Index::<LEN, TAG_MIN>::fill_inside_with::<true>(&mut index.slots, index.ways, data, (start, 1, body), keys, false)
+    } else {
+        Index::<LEN, TAG_MIN>::fill_inside_with::<false>(&mut index.slots, index.ways, data, (start, 1, body), keys, false)
+    };
+    let from = if done { start + body } else { start };
+    for p in from..end {
+        index.insert(data, p);
     }
 }
 
@@ -3085,9 +3212,9 @@ impl Parser<'_> {
                         .max((i + len).saturating_sub(edge))
                         .max(i + 1 + edge)..i + len;
                     for range in [(head.start, head.end), (tail.start, tail.end)] {
-                        insert_range(&mut self.target_index, self.new, range);
+                        insert_path_range(&mut self.target_index, self.new, range);
                         if let Some(t) = self.long_target.as_mut() {
-                            insert_range(t, self.new, range);
+                            insert_path_range(t, self.new, range);
                         }
                     }
                     #[cfg(feature = "research")]
@@ -6928,16 +7055,51 @@ mod tests {
                 }
             }
         }
-        for ways in [1, 2, 4, 8] {
-            let mut direct = TargetIndex::new(2048, ways, data.len());
-            let mut single = TargetIndex::new(2048, ways, data.len());
+        for (ways, span) in [1, 2, 4, 8].into_iter().flat_map(|ways| [(ways, 2048), (ways, 1 << 17)]) {
+            let mut direct = TargetIndex::new(span, ways, data.len());
+            let mut single = TargetIndex::new(span, ways, data.len());
             for range in [(1, 300), (300, 301), (5000, 4000), (19_990, 20_000)] {
-                super::insert_range(&mut direct, &data, range);
+                super::insert_path_range(&mut direct, &data, range);
                 for p in range.0..range.1 {
                     single.insert(&data, p);
                 }
             }
-            assert!((0..data.len() - 8).all(|p| direct.bucket(&data, p).eq(single.bucket(&data, p))), "{ways}");
+            assert!(direct.slots == single.slots, "{ways} {span}");
+        }
+    }
+
+    /// Filling a table puts every position where inserting them one at a time does: tables in
+    /// cache and larger, all bucket widths, tags, runs that reach the end of the data, data
+    /// shorter than a key.
+    #[test]
+    fn fills_match_inserts() {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let data: Vec<u8> = (0..30_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                b"abcdefgh"[(state % 8) as usize]
+            })
+            .collect();
+        let n = data.len();
+        let runs = [(0, 3, 9000), (5, 1, 200), (n - 300, 1, 300), (n - 40, 7, 6)];
+        for len in [n, 7, 3] {
+            let data = &data[..len];
+            for (ways, span, tags) in [1, 2, 4, 8, 3]
+                .into_iter()
+                .flat_map(|ways| [(ways, 1 << 10, false), (ways, 1 << 10, true), (ways, 1 << 17, false), (ways, 1 << 17, true)])
+            {
+                let mut filled = BaseIndex::with_tags(span, ways, len, tags);
+                let mut single = BaseIndex::with_tags(span, ways, len, tags);
+                filled.fill(data, &runs, 1);
+                for &(start, step, count) in &runs {
+                    for k in 0..count {
+                        single.insert(data, start + k * step);
+                    }
+                }
+                assert!(filled.slots == single.slots, "{len} {ways} {span} {tags}");
+            }
         }
     }
 
