@@ -5261,7 +5261,7 @@ impl<'a> Shared<'a> {
             let faster = Some((fast.len(), fast_work.cost(fast.len())));
             let (adaptive, adaptive_work, passed) = approximate(adaptive, None, faster, cfg.greedy);
             let fast_len = fast.len();
-            let wins = |other: usize| fast_len <= other + other / 100 * cfg.fast_slack + FAST_SLACK_BYTES;
+            let wins = |other: usize| forced(3, fast_len <= other + other / 100 * cfg.fast_slack + FAST_SLACK_BYTES);
             if wins(adaptive.0.len()) {
                 let time = fast_work.segment_cost(fast_len);
                 return ((fast, Layout::Fast), Some(Timed { time, without: None }));
@@ -5886,8 +5886,7 @@ fn approximate(
     // or decode clearly faster; segments can return to what they replace ([`price_segments`]).
     let mut replaced = None;
     if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar)
-        && separated.len() < best.0.len()
-        && (!quick || clearly_pays_or_faster((separated.len(), &work), (best.0.len(), &best_work), price, margin))
+        && forced(1, separated.len() < best.0.len() && (!quick || clearly_pays_or_faster((separated.len(), &work), (best.0.len(), &best_work), price, margin)))
     {
         let before = (core::mem::replace(&mut best, (separated, Layout::Separated)), core::mem::replace(&mut best_work, work));
         replaced = quick.then_some(before);
@@ -5895,7 +5894,9 @@ fn approximate(
     // The other variants are tried only when the first comes close (at the fastest level,
     // only when it is as small as it must be).
     let first = canonical_ops(&chained, cursor);
-    let close = if quick {
+    let close = if crate::tune::get("FORCE", 0) == 2 {
+        usize::MAX
+    } else if quick {
         best.0.len() - best.0.len() / margin
     } else {
         best.0.len() + best.0.len() / 10
@@ -6119,10 +6120,21 @@ fn clearly_smaller(
         );
     }
     match candidate {
-        Some(c) if clearly_pays((c.coded.len(), &c.work), (best.0.len(), &best_work), price, margin) => {
+        Some(c) if forced(2, clearly_pays((c.coded.len(), &c.work), (best.0.len(), &best_work), price, margin)) => {
             ((c.coded, Layout::Separated), c.work, Some((best, best_work)))
         }
         _ => (best, best_work, None),
+    }
+}
+
+/// Research (`NDT_FORCE`, the codings [`Work::cost`] is fitted to): whether to take coding `n`
+/// (1 difference literals, 2 approximate copies, 3 the fast layout, 5 the separated layout; 4
+/// and 5 refuse the fast one), forced on or off, else `wins`. Always `wins` without `knobs`.
+fn forced(n: usize, wins: bool) -> bool {
+    match (crate::tune::get("FORCE", 0), n) {
+        (f, n) if f == n => true,
+        (1 | 2, 1 | 2) | (4 | 5, 3) => false,
+        _ => wins,
     }
 }
 
@@ -6643,7 +6655,7 @@ fn inline_or_separated(
         return inline;
     }
     let separated = encode_separated(base, new, ops, literals, cursor);
-    if separated.len() < inline.0.len() {
+    if forced(5, separated.len() < inline.0.len()) {
         (separated, Layout::Separated)
     } else {
         inline
