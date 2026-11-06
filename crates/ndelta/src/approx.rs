@@ -1228,46 +1228,52 @@ impl Approx {
                 let from = q / BLOCK * BLOCK;
                 let (lo, hi) = (q - from, (from + BLOCK).min(src + end) - from);
                 let contexts = &*contexts;
-                if !self.predicting {
-                    enc.fine_zeros(&mut self.changed, (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j)));
-                } else if let (Some(window), Some(absolute)) = (
-                    base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>),
-                    <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok(),
-                ) {
+                // The flags' contexts first, then their coding (two plain loops take fewer
+                // instructions than one doing both).
+                let mut all = [0; BLOCK];
+                let window = base.get(from..).and_then(<[u8]>::first_chunk::<{ BLOCK + WORD - 1 }>);
+                let absolute = <&[(u32, u32); 1 << ABS_BITS]>::try_from(maps.1).ok();
+                match (self.predicting, window, absolute) {
+                    (false, ..) => {
+                        for j in lo..hi {
+                            all[j] = usize::from(contexts[j]);
+                        }
+                    }
                     // The words from the block's bytes, the table's size fixed
                     // ([`Approx::run_predicted`]).
-                    let word = |j: usize| window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
-                    let absolute = |v: u32| {
-                        let page = (v >> PAGE_BITS) + 1;
-                        let (tag, diff) = absolute[absolute_slot(page)];
-                        (tag == page) & (diff != 0)
-                    };
-                    if maps.2 {
-                        // ARM64: only whole instructions are references.
-                        enc.fine_zeros(
-                            &mut self.changed,
-                            (lo..hi).map(|j| {
+                    (true, Some(window), Some(absolute)) => {
+                        let word = |j: usize| window[j..].first_chunk::<WORD>().map_or(0, |w| u32::from_le_bytes(*w));
+                        let absolute = |v: u32| {
+                            let page = (v >> PAGE_BITS) + 1;
+                            let (tag, diff) = absolute[absolute_slot(page)];
+                            (tag == page) & (diff != 0)
+                        };
+                        if maps.2 {
+                            for j in lo..hi {
                                 let v = word(j);
                                 let predicted = absolute(v) || arm_predicts(maps.0, base, from + j, v, shift);
-                                usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
-                            }),
-                        );
-                    } else {
-                        enc.fine_zeros(
-                            &mut self.changed,
-                            (lo..hi).map(|j| {
+                                all[j] = usize::from(contexts[j]) + usize::from(predicted) * PLAIN_CONTEXTS;
+                            }
+                        } else {
+                            for j in lo..hi {
                                 let v = word(j);
                                 let predicted = relative_predicts(maps.0, from + j, v, shift) | absolute(v);
-                                usize::from(contexts[j]) + period(from + j) + usize::from(predicted) * PLAIN_CONTEXTS
-                            }),
-                        );
+                                all[j] = usize::from(contexts[j]) + usize::from(predicted) * PLAIN_CONTEXTS;
+                            }
+                        }
                     }
-                } else {
-                    enc.fine_zeros(
-                        &mut self.changed,
-                        (lo..hi).map(|j| usize::from(contexts[j]) + period(from + j) + predicted(from + j)),
-                    );
+                    (true, ..) => {
+                        for j in lo..hi {
+                            all[j] = usize::from(contexts[j]) + predicted(from + j);
+                        }
+                    }
                 }
+                for (mark, term) in marks.into_iter().zip([2, 1]) {
+                    if let Some(c) = all[lo..hi].get_mut(mark.wrapping_sub(from + lo)) {
+                        *c += term;
+                    }
+                }
+                enc.fine_zeros(&mut self.changed, all[lo..hi].iter().copied());
                 k = from + hi - src;
             } else if zone == Zone::Plain && q > 0 && q + 1 < base.len() {
                 let stop = (zone_end.min(base.len() - 1) - src).min(end);
