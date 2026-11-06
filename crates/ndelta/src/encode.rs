@@ -1563,7 +1563,7 @@ impl Config {
                 greedy: true,
                 raw_prices: false,
                 fast: true,
-                slowdown_price: 0,
+                slowdown_price: FAST_SLOWDOWN_PRICE,
                 price_joins: false,
                 adaptive_prices: false,
                 fast_slack: 25,
@@ -4980,8 +4980,12 @@ impl<'a> Shared<'a> {
             // The fastest level codes text in the fast layout only: the adaptive one was never
             // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
             // container pairs: the same deltas without trying it, 3-6% less encode time).
+            // Separated codings (difference literals, approximate copies) must be 1/16 smaller
+            // and pay for decoding more slowly ([`FAST_SLOWDOWN_PRICE`]), or (difference
+            // literals) be smaller and decode 1/16 faster.
             if cfg.greedy {
-                return timed(approximate((fast, Layout::Fast), Some(fast_work), None, true));
+                let faster = Some((fast.len(), fast_work.cost(fast.len())));
+                return timed(approximate((fast, Layout::Fast), Some(fast_work), faster, true));
             }
             // Against the adaptive codings the other levels compare: the parser's inline one is
             // there already (a separated one alone came out 9% larger on a 3.5 MB script).
@@ -5554,24 +5558,24 @@ fn approximate(
     if (absolute.len() - chained.len()) * needed < absolute.len() {
         return (best, best_work, None);
     }
-    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar)
-        && separated.len() < best.0.len()
-    {
-        best = (separated, Layout::Separated);
-        best_work = work;
-    }
     // Approximate copies decode bytewise, so they must save clearly; at the fastest level,
     // where decode speed matters most, twice as clearly.
-    let margin = if quick {
-        QUICK_APPROXIMATE_MARGIN
-    } else {
-        APPROXIMATE_MARGIN
-    };
+    let margin = if quick { QUICK_APPROXIMATE_MARGIN } else { APPROXIMATE_MARGIN };
+    // At the fastest level difference literals too must save as clearly and pay for their time,
+    // or decode clearly faster; segments can return to what they replace ([`price_segments`]).
+    let mut replaced = None;
+    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar)
+        && separated.len() < best.0.len()
+        && (!quick || clearly_pays_or_faster((separated.len(), &work), (best.0.len(), &best_work), price, margin))
+    {
+        let before = (core::mem::replace(&mut best, (separated, Layout::Separated)), core::mem::replace(&mut best_work, work));
+        replaced = quick.then_some(before);
+    }
     // The other variants are tried only when the first comes close (at the fastest level,
-    // only when it is no larger).
+    // only when it is as small as it must be).
     let first = canonical_ops(&chained, cursor);
     let close = if quick {
-        best.0.len()
+        best.0.len() - best.0.len() / margin
     } else {
         best.0.len() + best.0.len() / 10
     };
@@ -5613,7 +5617,7 @@ fn approximate(
         }
     }
     let Some(mut smallest) = smallest else {
-        return (best, best_work, None);
+        return (best, best_work, replaced);
     };
     let variants = later_variants(
         base,
@@ -5638,7 +5642,8 @@ fn approximate(
             smallest = candidate;
         }
     }
-    clearly_smaller(best, (best_work, price), Some(smallest), margin)
+    let (coding, work, passed) = clearly_smaller(best, (best_work, price), Some(smallest), margin);
+    (coding, work, replaced.or(passed))
 }
 
 /// The decoder loop a coding runs through, for [`Work::cost`].
@@ -5793,17 +5798,28 @@ fn clearly_smaller(
         );
     }
     match candidate {
-        Some(c)
-            if c.coded.len() + best.0.len() / margin < best.0.len()
-                && [Some((best.0.len(), best_work.cost(best.0.len()))), price.faster]
-                    .into_iter()
-                    .flatten()
-                    .all(|other| pays_for_time(price.price, (c.coded.len(), c.work.cost(c.coded.len())), other)) =>
-        {
+        Some(c) if clearly_pays((c.coded.len(), &c.work), (best.0.len(), &best_work), price, margin) => {
             ((c.coded, Layout::Separated), c.work, Some((best, best_work)))
         }
         _ => (best, best_work, None),
     }
+}
+
+/// Whether a coding of `size` bytes decoding with `work` is smaller than `best` by `1/margin` of
+/// it and by enough to pay for decoding more slowly, also than `price.faster`.
+fn clearly_pays((size, work): (usize, &Work), (best, best_work): (usize, &Work), price: Price, margin: usize) -> bool {
+    size + best / margin < best
+        && [Some((best, best_work.cost(best))), price.faster]
+            .into_iter()
+            .flatten()
+            .all(|other| pays_for_time(price.price, (size, work.cost(size)), other))
+}
+
+/// [`clearly_pays`], or decoding faster than `best` by `1/margin` of its modelled time (a smaller
+/// coding).
+fn clearly_pays_or_faster(coding: (usize, &Work), (best, best_work): (usize, &Work), price: Price, margin: usize) -> bool {
+    let time = best_work.cost(best);
+    clearly_pays(coding, (best, best_work), price, margin) || coding.1.cost(coding.0) + time / (margin as u64) < time
 }
 
 /// A coding, its decoding work, and the coding (with its work) that approximate copies were
@@ -5920,6 +5936,15 @@ fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
 const SLOWDOWN_PRICE: usize = 20;
+
+/// Level 1's [`Config::slowdown_price`], from its fast-layout slack as level 3's: 25% for 1.6x
+/// (`0.6 / 25% = 2.4`, rounded toward speed; level 2 codes text in the fast layout only).
+/// Before, level 1 took difference literals by size alone, approximate copies 1/16 smaller: 22
+/// of 2,330 tuning pairs of fair12-14 at 2.97x the decode instructions in the median (up to
+/// 5.9x) for 9% smaller deltas, also 0.5% smaller ones at 1.3-1.5x the cycles; a history of a
+/// 270 KB table 2.3x smaller deltas at 5x the cycles. So, the 29 changed tuning pairs decode
+/// in 0.60x the cycles at the median for 4% larger deltas; 2 decode more slowly (LOG 2026-11-06).
+const FAST_SLOWDOWN_PRICE: usize = 2;
 
 /// The cost class of a coding in `layout`: a separated layout's header says whether its
 /// literals are inline (with other models) or apart.
