@@ -2221,6 +2221,13 @@ fn offer(costs: &mut [u32], links: &mut [Link], l: usize, cost: u32, link: Link)
     }
 }
 
+/// Whether any of the lengths from `first` on, one per price in `row`, each for `head` plus
+/// its price, would cost less than `costs` has.
+#[inline(always)]
+fn lowers_row(costs: &[u32], first: usize, head: u32, row: &[u32]) -> bool {
+    row.iter().zip(&costs[first..]).any(|(&price, &cost)| head + price < cost)
+}
+
 /// Offers `link` at the lengths from `first` on, one per price in `row`, each for `head`
 /// plus its price.
 #[inline(always)]
@@ -3204,11 +3211,30 @@ impl Parser<'_> {
                         k
                     }
                 };
-                let head = head + model.src_price_after(&shared, origin_st, src, (self.base, &self.new[..at]));
                 let (coder, min) = Model::len_coder(origin_st, src);
                 let rowed = last.min(min + LEN_ROW - 1);
                 if first <= rowed {
-                    let row = &model.len_prices(coder, rowed + 1 - min)[first - min..];
+                    model.len_prices(coder, rowed + 1 - min);
+                }
+                let model = &*model;
+                let row = if first <= rowed { &model.len_prices_made(coder, rowed + 1 - min)[first - min..] } else { &[] };
+                // Where the flags of the copy's kind alone, with each length's price, cost no
+                // less than every node it reaches has, the source's own price changes nothing:
+                // on executables about half the candidates (99% of the first repeat's).
+                let lowers = |head: u32| {
+                    lowers_row(costs, first, head, row)
+                        || (first.max(rowed + 1)..=last).any(|l| head + model.coded_len_price(coder, l - min) < costs[l])
+                        || (len > last && head + model.coded_len_price(coder, len - min) < costs[len])
+                };
+                if !lowers(head + shared.floor(src)) {
+                    debug_assert!(
+                        !lowers(head + model.src_price_after(&shared, origin_st, src, (self.base, &self.new[..at]))),
+                        "copy floor above its price at {from}"
+                    );
+                    continue;
+                }
+                let head = head + model.src_price_after(&shared, origin_st, src, (self.base, &self.new[..at]));
+                if first <= rowed {
                     offer_row(costs, links, first, head, row, link);
                 }
                 for l in first.max(rowed + 1)..=last {

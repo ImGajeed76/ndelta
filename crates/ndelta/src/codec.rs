@@ -1462,6 +1462,13 @@ impl Model {
         }
         &self.len_rows[coder][..count]
     }
+
+    /// [`Model::len_prices`] made before, unchanged since.
+    #[inline]
+    pub(crate) fn len_prices_made(&self, coder: usize, count: usize) -> &[u32] {
+        debug_assert!(self.len_rows_valid[coder] >= (self.epoch, count), "length row {coder} not made");
+        &self.len_rows[coder][..count]
+    }
 }
 
 /// The price of the copy flag plus the flags that announce each kind of copy, from one state
@@ -1472,6 +1479,19 @@ pub(crate) struct KindPrices {
     rep: u32,
     base: u32,
     target: u32,
+}
+
+impl KindPrices {
+    /// A price no copy from `copy`'s kind goes below in [`Model::src_price_after`]: its flags,
+    /// less the raw distance bits soft weights may price for nothing in a base copy.
+    pub(crate) fn floor(&self, copy: Src) -> u32 {
+        match copy {
+            Src::Rep(0) => self.rep0,
+            Src::Rep(_) => self.rep,
+            Src::Base(_) => self.base.saturating_sub(crate::soft::LOW_BITS << crate::rc::PRICE_FRAC),
+            Src::Target(_) => self.target,
+        }
+    }
 }
 
 /// Length values whose prices are cached (see `encode::LEN_ROW`).
