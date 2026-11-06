@@ -1309,11 +1309,11 @@ pub(crate) struct Config {
     /// Whether approximate copies' change flags also know whether the maps of reference
     /// targets predict a change there (smaller, slower to decode).
     predicted_flags: bool,
-    /// Whether large binary data is coded in segments of `1 << MIN_BINARY_SEGMENT_LOG`
-    /// bytes rather than about two per thread: the optimal parse spends most of its time where
-    /// the data changed most, and with large segments the threads waited for the slowest;
-    /// each segment also picks its own coding of approximate copies (fresh3 binaries at level
-    /// 3, 2 threads: -4.3% size, 1.16x faster).
+    /// Whether large binary data is coded in segments of the level's smallest size
+    /// (`min_binary_segment_log`) on any thread count rather than about two per thread: the
+    /// optimal parse spends most of its time where the data changed most, and with large
+    /// segments the threads waited for the slowest; each segment also picks its own coding of
+    /// approximate copies (fresh3 binaries at level 3, 2 threads: -4.3% size, 1.16x faster).
     small_binary_segments: bool,
     /// Text segments cover at least `1 << text_segment_log` bytes: smaller ones decode (and
     /// encode) on more threads, larger ones are smaller. Level 3 at 20 rather than 21: data
@@ -1805,7 +1805,7 @@ impl Config {
                 predicted_flags: false,
                 follow: FOLLOW,
                 race: false,
-                small_binary_segments: false,
+                small_binary_segments: true,
                 text_segment_log: TEXT_SEGMENT_LOG,
                 text_one_stream: false,
                 binary_one_stream: false,
@@ -2008,20 +2008,26 @@ impl Config {
         c
     }
 
-    /// Segments of binary data cover at least `1 << log` bytes: at the fastest level, a
-    /// quarter of the usual, which balances the threads better and lets each segment choose
-    /// its coding.
+    /// Segments of binary data cover at least `1 << log` bytes: at the fastest level, twice
+    /// that (see `SCAN_SEGMENT_GROWTH`).
     const fn min_binary_segment_log(self, log: u32) -> u32 {
         if self.scan {
-            log - SCAN_SEGMENT_SHRINK
+            log + SCAN_SEGMENT_GROWTH
         } else {
             log
         }
     }
 }
 
-/// Binary segments at the fastest level are this many powers of two smaller.
-const SCAN_SEGMENT_SHRINK: u32 = 2;
+/// Binary segments at the fastest level are this many powers of two larger: 2 MiB, on any
+/// thread count, which decodes in about 2 ms (several per decoding thread). Before, they
+/// were cut by thread count: one stream on one thread, which also decoded on one thread
+/// (gh ARM64, 39 MB: 53 ms on 1-32 threads of a Zen 5) and was larger. Against that, 106
+/// executable tuning pairs (latest updates, 3-235 MB, 5 platforms): median -3.9% (p90 +0.1%,
+/// worst +1.6%), encode +4% instructions; against 8 threads' cut (256 KiB-2 MiB) median
+/// -0.1%, total -0.2%. 1 MiB was no smaller and encoded in 1.3x the instructions; 4 MiB was
+/// larger (median +0.9%).
+const SCAN_SEGMENT_GROWTH: u32 = 1;
 
 /// A match on a cheap candidate this long is taken by [`Parser::scan`] without a search.
 const SCAN_EARLY: usize = 4;
