@@ -92,11 +92,19 @@ fn fine_get(prob: FineProb) -> u32 {
     (((prob & FINE_MASK) ^ FINE_HALF) >> (FINE_BITS - 16)).clamp(1, 0xffff)
 }
 
-/// [`fine_update`] for a zero bit, in unsigned arithmetic (the step is never negative).
+/// [`fine_update`] for a zero bit, in unsigned arithmetic (the step is never negative). At
+/// the count's limit (96% of the unsettled change flags of executables) the rate is a
+/// constant: no table load on the probability's dependency chain.
 #[inline(always)]
 fn fine_update_zero(prob: &mut FineProb) {
-    let count = (*prob >> FINE_BITS).min(FINE_LIMIT);
     let p = (*prob & FINE_MASK) ^ FINE_HALF;
+    if *prob >> FINE_BITS >= FINE_LIMIT {
+        #[allow(clippy::cast_possible_truncation)]
+        let step = ((u64::from(FINE_MASK - p) * u64::from(FINE_RATES[FINE_LIMIT as usize])) >> 16) as u32;
+        *prob = ((p + step) ^ FINE_HALF) | (FINE_LIMIT << FINE_BITS);
+        return;
+    }
+    let count = *prob >> FINE_BITS;
     #[allow(clippy::cast_possible_truncation)]
     let step = ((u64::from(FINE_MASK - p) * u64::from(FINE_RATES[count as usize])) >> 16) as u32;
     *prob = ((p + step) ^ FINE_HALF) | ((count + 1).min(FINE_LIMIT) << FINE_BITS);
@@ -281,7 +289,7 @@ impl Encoder {
         for c in contexts {
             let prob = &mut probs[c];
             range = (range >> 16) * fine_get(*prob);
-            fine_update(prob, false);
+            fine_update_zero(prob);
             if range < TOP {
                 self.range = range;
                 while self.range < TOP {
