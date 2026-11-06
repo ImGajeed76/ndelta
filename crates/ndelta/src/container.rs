@@ -477,105 +477,130 @@ const fn limits(scan: Scan) -> (usize, usize) {
 /// The compressed streams of `data`, found by the same scan on both sides: deflate streams of
 /// gzip members and zip entries, and as `scan` says xz streams, the zlib streams of PDFs and
 /// those of PNG images.
-fn streams(data: &[u8], scan: Scan) -> Vec<Stream> {
-    let xz = scan.xz;
+///
+/// On `threads`, the stream at every signature is first found ahead, as if all the plain text
+/// allowed were left: with less left, a scan finds the same stream or none (that it is too
+/// large), so the scan below takes those results in order exactly as if it had found them
+/// itself, and passes over those inside a stream it took.
+fn streams(data: &[u8], scan: Scan, threads: usize) -> Vec<Stream> {
+    let (stream_max, max_plain) = limits(scan);
+    let mut ahead = found_ahead(data, scan, threads);
     let mut found = Vec::new();
     let mut total = 0;
-    let (stream_max, max_plain) = limits(scan);
     let mut signatures = Signatures::new(data, scan);
     let mut i = 0;
+    let mut k = 0;
     while i < data.len() && total < max_plain {
         let Some(next) = signatures.at_or_after(i) else {
             break;
         };
         i = next;
-        if xz && data[i..].starts_with(XZ_MAGIC) {
-            if let Some((len, plain)) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(max_plain - total))
-            {
-                total += plain.len();
-                found.push(Stream {
-                    start: i,
-                    len,
-                    plain,
-                    kind: Kind::Xz,
-                    name: None,
-                    pdf: false,
-                });
-                i += len;
-                continue;
-            }
-            i += 1;
-            continue;
+        let left = max_plain - total;
+        while ahead.get(k).is_some_and(|a| a.0 < i) {
+            ahead[k].1 = None;
+            k += 1;
         }
-        if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
-            if let Some((len, plain)) = zstd_inflate(&data[i..], MAX_XZ_PLAIN.min(max_plain - total)) {
-                total += plain.len();
-                found.push(Stream {
-                    start: i,
-                    len,
-                    plain,
-                    kind: Kind::Zstd,
-                    name: None,
-                    pdf: false,
-                });
-                i += len;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if scan.png && data[i..].starts_with(b"IDAT") {
-            if let Some((end, _, zlib)) = idat_chunks(data, i)
-                && zlib.len() >= 6 + MIN_STREAM
-                && zlib_header(zlib[0], zlib[1])
-                && let Some((len, plain)) =
-                    inflate(&zlib[2..], stream_max.min(max_plain - total), false)
-                && len + 6 == zlib.len()
-            {
-                total += plain.len();
-                found.push(Stream {
-                    start: i - 4,
-                    len: end - (i - 4),
-                    plain,
-                    kind: Kind::Png,
-                    name: None,
-                    pdf: false,
-                });
-                i = end;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        let pdf = scan.pdf && data[i..].starts_with(b"stream");
-        let start = if pdf {
-            pdf_zlib_start(data, i)
-        } else {
-            deflate_start(data, i)
+        let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
+            Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
+            None => stream_at(data, i, scan, stream_max, left),
         };
-        let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
-        if let Some(start) = start
-            && let Some((len, plain)) =
-                inflate(&data[start..], limit.min(max_plain - total), stated)
-            && len >= MIN_STREAM
-        {
-            total += plain.len();
-            found.push(Stream {
-                start,
-                len,
-                plain,
-                kind: Kind::Deflate,
-                name: data[i..]
-                    .starts_with(b"PK\x03\x04")
-                    .then(|| i + 30..i + 30 + u16_at(data, i + 26)),
-                pdf,
-            });
-            i = start + len;
+        let Some((stream, end)) = stream else {
+            i += 1;
             continue;
-        }
-        i += 1;
+        };
+        total += stream.plain.len();
+        found.push(stream);
+        i = end;
     }
     found
+}
+
+/// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
+/// plain text allowed left; `None`: not tried).
+type Ahead = Vec<(usize, Option<Option<(Stream, usize)>>)>;
+
+/// Data at least this long is scanned on more than one thread: a thread costs about as much to
+/// start as inflating a few KiB.
+const PARALLEL_SCAN: usize = 1 << 16;
+
+/// The streams at every signature of `data` (see [`streams`]), found on `threads` (none on
+/// one). Large streams' (`Scan::big`) are not: on several threads at once they would take
+/// gigabytes each. Once those found hold as much plain text as a scan takes, the rest are not
+/// tried (a scan stops there).
+fn found_ahead(data: &[u8], scan: Scan, threads: usize) -> Ahead {
+    if threads < 2 || scan.big || data.len() < PARALLEL_SCAN {
+        return Vec::new();
+    }
+    let mut at = Vec::new();
+    let mut signatures = Signatures::new(data, scan);
+    let mut from = 0;
+    while let Some(next) = signatures.at_or_after(from) {
+        if may_start(data, next, scan) {
+            at.push(next);
+        }
+        from = next + 1;
+    }
+    if at.len() < 2 {
+        return Vec::new();
+    }
+    let (stream_max, max_plain) = limits(scan);
+    let held = core::sync::atomic::AtomicUsize::new(0);
+    let found = crate::parallel(at.len(), threads, |k| {
+        if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
+            return None;
+        }
+        let stream = stream_at(data, at[k], scan, stream_max, max_plain);
+        if let Some((s, _)) = &stream {
+            held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
+        }
+        Some(stream)
+    });
+    at.into_iter().zip(found).collect()
+}
+
+/// Whether a stream may start at the signature at `i`: [`stream_at`]'s tests before it
+/// inflates (a PNG's first IDAT chunk starts with the zlib header).
+fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
+    let rest = &data[i..];
+    if (scan.xz && rest.starts_with(XZ_MAGIC)) || (scan.zstd && rest.starts_with(ZSTD_MAGIC)) {
+        return true;
+    }
+    if scan.png && rest.starts_with(b"IDAT") {
+        return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
+    }
+    if scan.pdf && rest.starts_with(b"stream") {
+        return pdf_zlib_start(data, i).is_some();
+    }
+    deflate_start(data, i).is_some()
+}
+
+/// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
+/// and where the scan goes on after it. Any larger `left` finds the same stream.
+fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize) -> Option<(Stream, usize)> {
+    let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false }, i + len);
+    if scan.xz && data[i..].starts_with(XZ_MAGIC) {
+        let (len, plain) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
+        return Some(other(len, plain, Kind::Xz));
+    }
+    if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
+        let (len, plain) = zstd_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
+        return Some(other(len, plain, Kind::Zstd));
+    }
+    if scan.png && data[i..].starts_with(b"IDAT") {
+        let (end, _, zlib) = idat_chunks(data, i)?;
+        if zlib.len() < 6 + MIN_STREAM || !zlib_header(zlib[0], zlib[1]) {
+            return None;
+        }
+        let (len, plain) = inflate(&zlib[2..], stream_max.min(left), false)?;
+        let stream = Stream { start: i - 4, len: end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false };
+        return (len + 6 == zlib.len()).then_some((stream, end));
+    }
+    let pdf = scan.pdf && data[i..].starts_with(b"stream");
+    let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
+    let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
+    let (len, plain) = inflate(&data[start..], limit.min(left), stated)?;
+    let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
+    (len >= MIN_STREAM).then_some((Stream { start, len, plain, kind: Kind::Deflate, name, pdf }, start + len))
 }
 
 /// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
@@ -936,9 +961,9 @@ fn hash(bytes: &[u8]) -> u64 {
 
 /// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
 /// either side holds (a scan without a kind finds the same streams of the other kinds).
-fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>, Scan) {
-    let found = streams(new, wanted);
-    let base_streams = streams(base, wanted);
+fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stream>, Vec<Stream>, Scan) {
+    let found = streams(new, wanted, threads);
+    let base_streams = streams(base, wanted, threads);
     let all = || found.iter().chain(&base_streams);
     let used = Scan {
         xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
@@ -953,7 +978,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan) -> (Vec<Stream>, Vec<Stream>
     let total: usize = all().map(|s| s.plain.len()).sum();
     if !wanted.big && (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
         // Without xz streams or zstd frames the scan stops at less plain text.
-        return (streams(new, used), streams(base, used), used);
+        return (streams(new, used, threads), streams(base, used, threads), used);
     }
     (found, base_streams, used)
 }
@@ -1032,7 +1057,8 @@ pub(crate) fn encode(
     // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big });
+    let threads = options.thread_count();
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big }, threads);
     if found.is_empty() {
         return Err(false);
     }
@@ -1046,7 +1072,6 @@ pub(crate) fn encode(
             !verbatim.contains(&(s.len, hash(&new[s.start..s.start + s.len])))
         })
         .collect();
-    let threads = options.thread_count();
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -1723,7 +1748,8 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
     }
-    let mut base_streams = streams(base, scan);
+    let threads = crate::decode_cores();
+    let mut base_streams = streams(base, scan, threads);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
@@ -1767,7 +1793,6 @@ pub(crate) fn decode(
         .iter()
         .any(|p| matches!(p.1, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed));
     let base_places = if follows { own_places(&places, &ranges, &base_plain, remaps) } else { Vec::new() };
-    let threads = crate::decode_cores();
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
         let (plain, these) = (&body[plain.clone()], &body[these.clone()]);
         if *kind == Kind::Xz {
@@ -1954,6 +1979,28 @@ mod tests {
 
     // Streams made by miniz_oxide: rebuilt from corrections.
     #[cfg(feature = "corrections")]
+    #[test]
+    fn streams_found_ahead_are_those_found_in_order() {
+        use super::{Scan, Stream, streams};
+        // Zip entries, gzip members between some, and a signature with no stream after it.
+        let parts: Vec<Vec<u8>> = (0..12).map(|k| text(k, 9_000 + 700 * k as usize)).collect();
+        let mut data = Vec::new();
+        for (k, p) in parts.iter().enumerate() {
+            data.extend_from_slice(&zip_entry(format!("{k}.txt").as_bytes(), p));
+            if k % 4 == 1 {
+                data.extend_from_slice(b"PK\x03\x04 not an entry");
+                data.extend_from_slice(&gzip(p, 1 + k as u8 % 9));
+            }
+        }
+        let scan = Scan { pdf: true, ..Scan::default() };
+        let key = |s: &Stream| (s.start, s.len, s.plain.clone(), s.kind as u8, s.name.clone(), s.pdf);
+        let serial: Vec<_> = streams(&data, scan, 1).iter().map(key).collect();
+        assert_eq!(serial.len(), 15);
+        for threads in [2, 5] {
+            assert_eq!(streams(&data, scan, threads).iter().map(key).collect::<Vec<_>>(), serial);
+        }
+    }
+
     #[test]
     fn zip_entries_changed_and_unchanged() {
         let a = text(2, 50_000);
