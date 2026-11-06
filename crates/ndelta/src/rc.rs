@@ -561,34 +561,36 @@ impl<'a> Decoder<'a> {
         mut context: impl FnMut(usize) -> usize,
     ) -> Option<usize> {
         let (data, mut pos, mut range, mut code) = (self.data, self.pos, self.range, self.code);
-        let mut one = None;
         for k in from..to {
             let prob = &mut probs[context(k)];
             let p = *prob;
             let settled = p.wrapping_sub(FINE_SETTLED) < FINE_SETTLED_SPAN;
             let bound = (range >> 16) * if settled { 0xffff } else { fine_get(p) };
             if code >= bound {
+                // The one bit: the loop is left here (a flag tested every step cost more).
                 code -= bound;
                 range -= bound;
                 fine_update(prob, true);
-                one = Some(k);
-            } else {
-                range = bound;
-                if !settled {
-                    fine_update_zero(prob);
+                while range < TOP {
+                    range <<= 8;
+                    code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
+                    pos += 1;
                 }
+                (self.pos, self.range, self.code) = (pos, range, code);
+                return Some(k);
+            }
+            range = bound;
+            if !settled {
+                fine_update_zero(prob);
             }
             while range < TOP {
                 range <<= 8;
                 code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
                 pos += 1;
             }
-            if one.is_some() {
-                break;
-            }
         }
         (self.pos, self.range, self.code) = (pos, range, code);
-        one
+        None
     }
 
     /// [`Decoder::bit`] on a probability already loaded: the bit and the updated probability.
