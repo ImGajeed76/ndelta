@@ -205,6 +205,45 @@ fn elf_arm64(seed: u64, gap: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A Go 1.20+ ELF image's function table: 400 functions (`extra` more inserted at the
+/// middle, which moves the code, names and pc-tables of those after them), each with a
+/// record of the fixed fields, two pcdata and two funcdata offsets, after `filler`.
+fn go_elf(seed: u64, extra: usize, filler: &[u8]) -> Vec<u8> {
+    let mut rng = Rng(seed);
+    // Code, name and pc-table sizes and first lines of the functions.
+    let mut funcs: Vec<[u32; 4]> = (0..400).map(|_| [32 * (1 + rng.below(40)) as u32, 8 + rng.below(40) as u32, 6 + rng.below(30) as u32, rng.below(900) as u32]).collect();
+    let mut more = Rng(seed + 1);
+    funcs.splice(200..200, (0..extra).map(|_| [64, 12 + more.below(20) as u32, 9, more.below(900) as u32]));
+    let mut out = vec![0u8; 64];
+    out[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    out[16] = 2;
+    out.extend_from_slice(filler);
+    out.resize(out.len().next_multiple_of(8), 0);
+    let n = funcs.len();
+    let (table, records) = (72, 72 + 8 * (n + 1));
+    let mut header = vec![0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8];
+    for v in [n, 1, 0x40_1000, 72, 72, 72, 72, table] {
+        header.extend_from_slice(&(v as u64).to_le_bytes());
+    }
+    let mut pcln = vec![0u8; records - 72 + 60 * n];
+    let (mut code, mut name, mut pc) = (0u32, 0u32, 0u32);
+    for (k, f) in funcs.iter().enumerate() {
+        let record = records + 60 * k;
+        let fields = [code, name, 8, 0, pc, pc + f[2] / 3, pc + 2 * f[2] / 3, 2, 0, f[3], 0, pc + f[2], 0, 40 * k as u32, u32::MAX];
+        for (i, v) in fields.iter().enumerate() {
+            pcln[record - 72 + 4 * i..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+        // Two funcdata: the last is nil.
+        pcln[record - 72 + 43] = 2;
+        pcln[table - 72 + 8 * k..][..8].copy_from_slice(&[code.to_le_bytes(), ((record - table) as u32).to_le_bytes()].concat());
+        (code, name, pc) = (code + f[0], name + f[1], pc + f[2] + 4);
+    }
+    pcln[table - 72 + 8 * n..][..4].copy_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&pcln);
+    out
+}
+
 /// A thin x86-64 Mach-O image: one `__TEXT` segment with a `__text` section of code (calls
 /// and RIP-relative loads among other bytes, `gap` bytes of new code inserted at its middle,
 /// which moves the targets after it) and a `__const` section of `data`.
@@ -460,6 +499,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let table = binary(51, 2048);
     cases.push(("macho-x64", macho_x64(52, 0, &table), macho_x64(52, 40, &table)));
     cases.push(("elf-arm64", elf_arm64(53, 0, &table), elf_arm64(53, 40, &table)));
+    cases.push(("go-functab", go_elf(54, 0, &table), go_elf(54, 3, &table)));
     let rows: Vec<Vec<u8>> = (0..64u32).map(|y| (0..64u32).map(|x| ((x * x + y * 3) % 251) as u8).collect()).collect();
     let mut rows2 = rows.clone();
     for r in &mut rows2[20..28] {

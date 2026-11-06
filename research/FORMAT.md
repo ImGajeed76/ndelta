@@ -728,9 +728,13 @@ smaller than the delta without it). Filter 4: DEX files inside compressed contai
 relocation tables of ELF64 files (below), at every level from 1 when both base and new have
 at least 64 entries in them. Filter 7: filter 2 and then the base relocations of PE32+
 images (below), at every level when both base and new have an exception table or a base
-relocation directory; encoders no longer write filter 2.
+relocation directory; encoders no longer write filter 2. Filter 16: Go's function table
+(below), at levels 1 to 3 when both base and new are executables (ELF, PE or Mach-O) with
+one; alone, or plus filter 1, 6 or 7 (17, 22, 23), which then comes after it.
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6 or 7), for filter 3 the maps (below), then an
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 16, 17, 22 or 23), for filter 3 the maps
+(below), for filters 16 to 23 two varints (the offsets of Go's header in the base and in the
+new data, see filter 16), then an
 ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
@@ -759,6 +763,27 @@ its difference from the previous block's (wrapping, the first from 0); in each e
 12 bits (the offset in the page) become their difference from the previous entry's offset in
 the block, modulo 4096 (the first from 0), and the top 4 bits (the type) stay. Undone in the
 reverse order: relocations, then the exception table.
+
+**Filter 16 (Go function table)**, Go 1.20 and later: the table is found through the
+`pcHeader` at the offset the delta gives for that side (the encoder writes the first one in
+the file at an offset that is a multiple of 8): the bytes `F1 FF FF FF 00 00`, a byte 1, 2 or
+4 (the instruction size quantum) and a byte 8 (pointer size), then u64 fields: function count
+`nfunc` (at +8, not 0) and, at +32 to +64, the offsets of the function name, compile unit,
+file, pc and function tables, rising (each at least the one before), the first at least 72;
+the function table (at header + the last of them) of `nfunc + 1` entries of 8 bytes must end
+within the file. If the header there fails any of these, the filter leaves that side as it is.
+Entries: u32 code offset, u32 record offset (from the table's start). Forward, the records
+first, through the entries as they are: for each of the first `nfunc` entries in order, the
+record at the table's start + its record offset, if it starts at or after the end of the last
+record rewritten (the first: of the table) and 40 bytes from there lie in the file (else it
+stays, and is skipped), has six u32 fields, at +0 (code offset), +4 (name offset), +16, +20,
++24 (pc-table offsets: pcsp, pcfile, pcln) and +36 (first line), each replaced by its
+difference from the same field of the last record rewritten (wrapping; the first one's from
+0); the record ends 40 bytes on. Then the entries: the code and the record offset of each of
+the `nfunc + 1` become their difference from the entry before's (the first's from 0). Undone
+in the reverse order: the entries by summing, then the records through them. The header stays,
+so the result finds the same table. With filter 1, 6 or 7 (filter 16 plus its number): forward
+this filter first, then the other; undone the other first.
 
 **Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;

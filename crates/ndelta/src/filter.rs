@@ -32,6 +32,9 @@ pub(crate) const CONTAINER_REMAPS: u64 = 5;
 pub(crate) const ELF_RELA: u64 = 6;
 /// The exception table and base relocations of PE32+ images.
 pub(crate) const PE_TABLES: u64 = 7;
+/// Go's function table ([`go_funcs`]): alone, or added to the ARM64, ELF relocation or PE
+/// table filter, which then follows it.
+pub(crate) const GO_FUNCS: u64 = 16;
 
 /// RELA entries both files need for the relocation filter.
 const RELA_MIN_ENTRIES: usize = 64;
@@ -521,14 +524,139 @@ fn has_rela(data: &[u8]) -> bool {
     rela_ranges(data).iter().map(|r| (r.1 - r.0) / 24).sum::<usize>() >= RELA_MIN_ENTRIES
 }
 
+/// Where Go's function table starts and its number of functions, after a Go 1.20+ header at
+/// `at` (magic F1 FF FF FF, two zero bytes, an instruction size of 1, 2 or 4 and 8-byte
+/// pointers) whose table offsets rise from its end and whose function table fits in `data`.
+/// Read from the header alone, which [`go_funcs`] leaves as it is.
+fn go_functab(data: &[u8], at: usize) -> Option<(usize, usize)> {
+    let header = data.get(at..)?.first_chunk::<72>()?;
+    let field = |k: usize| u64_at(header, 8 + 8 * k).unwrap_or(usize::MAX);
+    // Function count; name, compile unit, file, pc and function table offsets.
+    let (count, offsets) = (field(0), [3, 4, 5, 6, 7].map(field));
+    let end = count.checked_add(1)?.checked_mul(8)?.checked_add(offsets[4])?;
+    (header[..6] == [0xf1, 0xff, 0xff, 0xff, 0, 0]
+        && matches!(header[6], 1 | 2 | 4)
+        && header[7] == 8
+        && count > 0
+        && offsets[0] >= 72
+        && offsets.is_sorted()
+        && end <= data.len() - at)
+        .then_some((at + offsets[4], count))
+}
+
+/// The first 8-aligned [`go_functab`] header in `data`.
+fn go_header(data: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        let at = from + ndelta_memmem::find(data.get(from..)?, &[0xf1, 0xff, 0xff, 0xff, 0, 0])?;
+        if at % 8 == 0 && go_functab(data, at).is_some() {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+}
+
+/// The fields of a Go function record that [`go_funcs`] codes as steps: the code, name and
+/// pc-table (pcsp, pcfile, pcln) offsets and the first line, as u32 indices.
+const GO_STEPPED: [usize; 6] = [0, 1, 4, 5, 6, 9];
+
+/// Rewrites Go's function table (Go 1.20 on): each entry's code and record offsets, and in
+/// each function's record the [`GO_STEPPED`] fields, as the steps from the previous entry's
+/// or record's (`forward`), or back. Each kind of offset moves by its own amount after a
+/// change, so nearly every record differed; the steps of functions that did not change
+/// read the same. A record is rewritten only after the table and the record rewritten
+/// before, so any data comes back exactly.
+pub(crate) fn go_funcs(data: &mut [u8], header: usize, forward: bool) {
+    let Some((table, count)) = go_functab(data, header) else {
+        return;
+    };
+    // The records are found through the entries: before those are coded, after they are restored.
+    if !forward {
+        go_entries(data, table, count, false);
+    }
+    let mut last = [0u32; GO_STEPPED.len()];
+    let mut free = table + 8 * (count + 1);
+    for k in 0..count {
+        let at = table.saturating_add(u32_at(data, table + 8 * k + 4).unwrap_or(0) as usize);
+        if at < free || data.len().saturating_sub(at) < 40 {
+            continue;
+        }
+        free = at + 40;
+        for (last, f) in last.iter_mut().zip(GO_STEPPED) {
+            step_u32(data, at + 4 * f, last, forward);
+        }
+    }
+    if forward {
+        go_entries(data, table, count, true);
+    }
+}
+
+/// [`go_funcs`] on the entries of the function table at `table`: code and record offsets.
+fn go_entries(data: &mut [u8], table: usize, count: usize, forward: bool) {
+    let mut last = [0u32; 2];
+    for at in (table..table + 8 * (count + 1)).step_by(4) {
+        step_u32(data, at, &mut last[(at - table) / 4 % 2], forward);
+    }
+}
+
+/// Codes the u32 at `at` as its step from `last` (`forward`), or back; `last` becomes its value.
+#[inline(never)]
+fn step_u32(data: &mut [u8], at: usize, last: &mut u32, forward: bool) {
+    if let Some(word) = data.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<4>) {
+        let v = u32::from_le_bytes(*word);
+        let plain = if forward { v } else { v.wrapping_add(*last) };
+        *word = (if forward { v.wrapping_sub(*last) } else { plain }).to_le_bytes();
+        *last = plain;
+    }
+}
+
+/// A filter, and where Go's function table header is in the base and in the new data (for
+/// [`GO_FUNCS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Choice {
+    pub(crate) filter: u64,
+    pub(crate) go: [usize; 2],
+}
+
+impl Choice {
+    /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone.
+    pub(crate) fn apply(self, data: &mut [u8], side: usize, forward: bool) {
+        apply(self.filter, self.go[side], data, forward);
+    }
+
+    /// `data` (`side` as for [`Choice::apply`]) with the filter applied.
+    pub(crate) fn filtered(self, data: &[u8], side: usize) -> Vec<u8> {
+        let mut out = data.to_vec();
+        self.apply(&mut out, side, true);
+        out
+    }
+}
+
 /// The filter that may help `base` and `new` at `level`, if any: the DEX one for DEX files
-/// (if `jvm`)
-/// and the PE one for x86-64 Windows images (at every level: they never lost), the ARM64 one
-/// above the default level.
-pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<u64> {
+/// (if `jvm`), else a table filter, with Go's function table if both are Go binaries, up to
+/// the default level (above it the approximate copies predict moved offsets better: 3 of 15
+/// Go pairs larger at level 5, up to 4.8%, against the table filter alone).
+pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Choice> {
     if jvm && crate::dex::is_dex(base) && crate::dex::is_dex(new) {
-        Some(DEX)
-    } else if [base, new]
+        return Some(Choice { filter: DEX, go: [0; 2] });
+    }
+    let tables = table_choice(base, new, level);
+    let go = (level <= crate::DEFAULT_LEVEL
+        && crate::tune::get("GOFUNCS", 1) == 1
+        && executable(base)
+        && executable(new))
+        .then(|| Some([go_header(base)?, go_header(new)?]))
+        .flatten();
+    match go {
+        Some(go) => Some(Choice { filter: tables.unwrap_or(0) | GO_FUNCS, go }),
+        None => tables.map(|filter| Choice { filter, go: [0; 2] }),
+    }
+}
+
+/// The table filter of [`choice`]: the PE one for x86-64 Windows images (at every level: they
+/// never lost), the ELF relocation one, the ARM64 one above the default level.
+fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
+    if [base, new]
         .iter()
         .all(|d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
     {
@@ -547,32 +675,58 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<u6
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(filter, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES)
+    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES) || filter == GO_FUNCS
 }
 
-/// `data` with filter `filter` applied (`forward`) or undone.
-pub(crate) fn apply(filter: u64, data: &mut [u8], forward: bool) {
-    match filter {
+/// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
+pub(crate) const fn never_lost(filter: u64) -> bool {
+    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES) || filter == GO_FUNCS
+}
+
+/// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
+/// header at `go`.
+fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
+    let with_go = filter & GO_FUNCS != 0;
+    if with_go && forward {
+        go_funcs(data, go, true);
+    }
+    match filter & !GO_FUNCS {
         ARM64 => arm64(data, forward),
         PE_PDATA => pdata(data, forward),
         ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
         _ => {}
     }
+    if with_go && !forward {
+        go_funcs(data, go, false);
+    }
 }
 
-/// `data` with filter `filter` applied.
-pub(crate) fn filtered(filter: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = data.to_vec();
-    apply(filter, &mut out, true);
-    out
-}
-
-/// The filter of a filtered delta and the inner delta after it.
-pub(crate) fn split(delta: &[u8]) -> Result<(u64, &[u8]), Error> {
-    let (filter, used) = crate::read_varint(delta)?;
-    if !(ARM64..=PE_TABLES).contains(&filter) {
+/// The filter of a filtered delta (with Go's function table: the header offsets in the base
+/// and the new data after it) and the inner delta after them.
+pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
+    let (filter, mut used) = crate::read_varint(delta)?;
+    let with_go = filter & GO_FUNCS != 0 && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES);
+    if !(ARM64..=PE_TABLES).contains(&filter) && !with_go {
         return Err(Error::Corrupt);
     }
-    Ok((filter, &delta[used..]))
+    let mut go = [0; 2];
+    if with_go {
+        for at in &mut go {
+            let (v, n) = crate::read_varint(&delta[used..])?;
+            *at = usize::try_from(v).map_err(|_| Error::Corrupt)?;
+            used += n;
+        }
+    }
+    Ok((Choice { filter, go }, &delta[used..]))
+}
+
+/// Writes `choice`'s filter and Go header offsets as [`split`] reads them.
+pub(crate) fn write(choice: Choice, out: &mut Vec<u8>) {
+    crate::write_varint(out, choice.filter);
+    if choice.filter & GO_FUNCS != 0 {
+        for at in choice.go {
+            crate::write_varint(out, at as u64);
+        }
+    }
 }

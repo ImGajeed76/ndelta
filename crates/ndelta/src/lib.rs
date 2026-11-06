@@ -840,6 +840,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
+        let choice = choice.filter;
         if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
             return container::decoded_len(
@@ -1110,7 +1111,7 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta) => {
-            let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
+            let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
             with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
         }
     }
@@ -1139,16 +1140,16 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        Unfiltered::Filter(choice, delta) if filter::in_place(choice) => {
-            filter::apply(choice, base, true);
-            filter::apply(choice, new, true);
+        Unfiltered::Filter(choice, delta) if filter::in_place(choice.filter) => {
+            choice.apply(base, 0, true);
+            choice.apply(new, 1, true);
             let inner = encode_at_least_as_small(base, new, options.tuned());
-            filter::apply(choice, base, false);
-            filter::apply(choice, new, false);
+            choice.apply(base, 0, false);
+            choice.apply(new, 1, false);
             with_filtered(delta, choice, &inner)
         }
         Unfiltered::Filter(choice, delta) => {
-            let (base, new) = (filter::filtered(choice, base), filter::filtered(choice, new));
+            let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
             with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
         }
     }
@@ -1158,15 +1159,15 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
 /// if there is none to compare with).
 enum Unfiltered {
     Done(Vec<u8>),
-    Filter(u64, Vec<u8>),
+    Filter(filter::Choice, Vec<u8>),
 }
 
 /// The filtered delta (`inner`, coded by `choice`) if smaller than `delta` or if that is
 /// empty, else `delta`.
-fn with_filtered(delta: Vec<u8>, choice: u64, inner: &[u8]) -> Vec<u8> {
+fn with_filtered(delta: Vec<u8>, choice: filter::Choice, inner: &[u8]) -> Vec<u8> {
     if delta.is_empty() || inner.len() + 3 < delta.len() {
         let mut filtered = vec![filter::FILTER_BYTE];
-        write_varint(&mut filtered, choice);
+        filter::write(choice, &mut filtered);
         filtered.extend_from_slice(inner);
         filtered
     } else {
@@ -1181,7 +1182,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     }
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps());
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
-    if choice == Some(filter::DEX)
+    if choice.is_some_and(|c| c.filter == filter::DEX)
         && let Some(maps) = dex::maps(base, new).filter(|maps| !maps.is_identity())
     {
         let inner = encode_at_least_as_small(&dex::remap(base, &maps), new, options.tuned());
@@ -1201,7 +1202,8 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         }
         return Unfiltered::Done(delta);
     }
-    let choice = choice.filter(|&c| c != filter::DEX);
+    let choice = choice.filter(|c| c.filter != filter::DEX);
+    let never_lost = choice.is_some_and(|c| filter::never_lost(c.filter));
     let delta = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
@@ -1258,8 +1260,11 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             Some((expanded, weight)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => {
                 expanded
             }
-            // The table filters lost only where the container layer found streams.
-            None if matches!(choice, Some(filter::ELF_RELA | filter::PE_TABLES)) => Vec::new(),
+            // The table filters lost only where the container layer found streams; there the
+            // filtered delta stands in for the plain one against the container delta (Go
+            // programs with compressed assets: coding all three took about 1.5x two).
+            None if never_lost => Vec::new(),
+            Some((expanded, 0)) if never_lost => expanded,
             expanded => {
                 let delta = plain.unwrap_or_else(|| plain_delta(base, new, options));
                 match expanded {
@@ -1938,12 +1943,12 @@ pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize)
 pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
-        if filter::in_place(choice) && inner.first().is_some_and(|&b| is_core(b)) {
-            filter::apply(choice, base, true);
+        if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
+            choice.apply(base, 0, true);
             let out = decode_one(base, inner, limit);
-            filter::apply(choice, base, false);
+            choice.apply(base, 0, false);
             let mut out = out?;
-            filter::apply(choice, &mut out, false);
+            choice.apply(&mut out, 1, false);
             #[cfg(feature = "knobs")]
             tune::work::add("filter", &[("bytes", (2 * base.len() + out.len()) as u64)]);
             return Ok(out);
@@ -1961,7 +1966,8 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         return out;
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
-        let (choice, inner) = filter::split(rest)?;
+        let (filtering, inner) = filter::split(rest)?;
+        let choice = filtering.filter;
         if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
             {
@@ -1988,8 +1994,8 @@ pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<
         if !inner.first().is_some_and(|&b| is_core(b)) {
             return Err(Error::Corrupt);
         }
-        let mut out = decode_one(&filter::filtered(choice, base), inner, limit)?;
-        filter::apply(choice, &mut out, false);
+        let mut out = decode_one(&filtering.filtered(base, 0), inner, limit)?;
+        filtering.apply(&mut out, 1, false);
         #[cfg(feature = "knobs")]
         tune::work::add("filter", &[("bytes", (base.len() + out.len()) as u64)]);
         return Ok(out);

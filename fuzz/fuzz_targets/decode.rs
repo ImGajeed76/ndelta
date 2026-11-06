@@ -251,6 +251,31 @@ fn pe_reloc_base() -> &'static [u8] {
     })
 }
 
+/// A Go 1.20+ ELF image's function table of 200 functions, for filter 16.
+fn go_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let n = 200u32;
+        let mut d = vec![0u8; 64];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        d[16] = 2;
+        d.extend_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+        for v in [u64::from(n), 1, 0x40_1000, 72, 72, 72, 72, 72] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut body = Vec::new();
+        for k in 0..n {
+            let (code, pc) = (96 * k + 32 * (k * k % 7), 30 * k);
+            d.extend([code, 8 * (n + 1) + 44 * k].iter().flat_map(|v| v.to_le_bytes()));
+            let fields = [code, 20 * k, 8, 0, pc, pc + 10, pc + 20, 0, 0, k * 7 % 500, 0];
+            body.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        d.extend([96 * n, 0].iter().flat_map(|v| v.to_le_bytes()));
+        d.extend_from_slice(&body);
+        d
+    })
+}
+
 /// Prose of a few hundred words, each used many times: a dictionary with one- and two-byte
 /// codes for the word layer (`0xA0` deltas).
 fn prose_base() -> &'static [u8] {
@@ -309,6 +334,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(pe_base(), data);
     check_in_place(rela_base(), data);
     check_in_place(pe_reloc_base(), data);
+    check_in_place(go_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(prose_base(), data, 1 << 24);
