@@ -5044,11 +5044,15 @@ impl<'a> Shared<'a> {
                 times: (None, None),
             };
         }
-        let absolute: Ops = parsed
-            .iter()
-            .zip(cursors)
-            .flat_map(|((ops, _, _), &cursor)| absolute_ops(ops, cursor))
-            .collect();
+        // Taken by the joined coding and dropped once canonical: one op list of all the new
+        // data less at the peak, while the windows are coded too.
+        let absolute: crate::sync::Lock<Option<Ops>> = crate::sync::Lock::new(Some(
+            parsed
+                .iter()
+                .zip(cursors)
+                .flat_map(|((ops, _, _), &cursor)| absolute_ops(ops, cursor))
+                .collect(),
+        ));
         // Approximate copies in any window can only be coded as such.
         let mut joined_cfg = self.config_for(new);
         joined_cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
@@ -5060,7 +5064,7 @@ impl<'a> Shared<'a> {
         // The joined coding takes longest, so it goes first.
         let codings = crate::parallel(starts.len() + 1, threads, |k| {
             if k == 0 {
-                let ops = canonical_ops(&absolute, 0);
+                let ops = canonical_ops(&absolute.lock().take().unwrap_or_default(), 0);
                 return self.code_ops_priced(new, &ops, 0, joined_cfg, None, false, joined_cfg.price_joins);
             }
             let taken = parsed[k - 1]
