@@ -5128,6 +5128,10 @@ impl<'a> Shared<'a> {
         cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
         cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
         let ops = joined_ops(&windows, 0);
+        // The windows' op lists dropped once joined: one op list of all the new data less while
+        // it is coded.
+        drop(windows);
+        drop(parsed);
         let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, (false, cfg.price_joins), threads);
         Some((coding, timed.map(|t| t.time)))
     }
