@@ -278,7 +278,10 @@ impl Encoder {
     /// Codes a zero bit with each of `contexts`' probabilities in `probs`, in order, as
     /// [`Encoder::fine_bit`] would: the range stays in a register, and a probability used
     /// again right away is not stored and loaded back in between (unchanged runs of
-    /// approximate copies repeat the same context for long stretches).
+    /// approximate copies repeat the same context for long stretches). A settled
+    /// probability's zero leaves it as it is and takes `range >> 16` (256 to 65535) down by
+    /// exactly one, the range becoming `(range >> 16) * 0xffff`: such zeros are counted and
+    /// the range set once for them, while no renormalization is due.
     #[inline]
     pub(crate) fn fine_zeros(
         &mut self,
@@ -286,8 +289,19 @@ impl Encoder {
         contexts: impl Iterator<Item = usize>,
     ) {
         let mut range = self.range;
+        // Settled zeros not yet taken off the range, and how many it can take.
+        let (mut zeros, mut room) = (0, (range >> 16) - 256);
         for c in contexts {
             let prob = &mut probs[c];
+            let settled = prob.wrapping_sub(FINE_SETTLED) < FINE_SETTLED_SPAN;
+            if settled && zeros < room {
+                zeros += 1;
+                continue;
+            }
+            if zeros > 0 {
+                range = ((range >> 16) + 1 - zeros) * 0xffff;
+                zeros = 0;
+            }
             range = (range >> 16) * fine_get(*prob);
             fine_update_zero(prob);
             if range < TOP {
@@ -298,6 +312,10 @@ impl Encoder {
                 }
                 range = self.range;
             }
+            room = (range >> 16) - 256;
+        }
+        if zeros > 0 {
+            range = ((range >> 16) + 1 - zeros) * 0xffff;
         }
         self.range = range;
     }
@@ -903,6 +921,32 @@ mod tests {
             assert_eq!((tree, small), (serial, serial_small));
             assert_eq!((dec.pos, dec.range, dec.code), (check.pos, check.range, check.code));
         }
+    }
+
+    #[test]
+    fn fine_zeros_code_as_bit_by_bit() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut probs, mut serial) = ([0; 5], [0; 5]);
+        let (mut enc, mut check) = (Encoder::new(Vec::new()), Encoder::new(Vec::new()));
+        for i in 0..3000 {
+            let n = (next() % 2000) as usize;
+            let contexts: Vec<usize> = (0..n).map(|j| (i + j / 9 + (next() & 1) as usize) % 5).collect();
+            enc.fine_zeros(&mut probs, contexts.iter().copied());
+            for &c in &contexts {
+                check.fine_bit(&mut serial[c], false);
+            }
+            let (c, bit) = ((next() % 5) as usize, next() % 4 == 0);
+            enc.fine_bit(&mut probs[c], bit);
+            check.fine_bit(&mut serial[c], bit);
+            assert_eq!((probs, enc.range), (serial, check.range));
+        }
+        assert_eq!(enc.finish(0), check.finish(0));
     }
 
     #[test]
