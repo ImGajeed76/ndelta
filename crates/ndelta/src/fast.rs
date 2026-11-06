@@ -893,7 +893,7 @@ impl TableWork {
         if n == 0 {
             return;
         }
-        let after = u64::from(build_after(len));
+        let after = u64::from(after_at_most(len, MODELED_BUILD_AFTER));
         self.slow += n.min(after);
         let built = u64::from(n > after);
         if fitted {
@@ -2042,8 +2042,15 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
 /// at most, in one delta and in all of a process's deltas together. Building costs about 1 µs (as much as 25 symbols without it) and its 4 KB, new
 /// to the process, a page fault (1–2 µs here); a small delta used 40–50 static tables, many
 /// for a few symbols. Source and document tuning pairs (fair3, 260): 64–256 alike, 32 and
-/// 512 slower.
-const BUILD_AFTER: u32 = 128;
+/// 512 slower. Of those, the low end, for a process that reads a history (a fresh process per
+/// read of the last of 21 records, 119 chains; 128 -> 64): level 1 -8% instructions (p10
+/// -12%, page faults +12 of 324), level 3 -0.4% (p10 -11%); single decodes of 583 text pairs
+/// at levels 1-3 alike (median 1.000, p90 +0.1..+2.7%, total -0.4..-2.3%).
+const BUILD_AFTER: u32 = 64;
+
+/// The [`BUILD_AFTER`] the encoder's model of decoding work assumes ([`TableWork`]): the one
+/// its costs were measured with (decoders build sooner, which the model leaves out).
+const MODELED_BUILD_AFTER: u32 = 128;
 
 /// A larger delta builds its tables sooner: after [`BUILD_AFTER`] symbols, but at most this
 /// over its length (most of its contexts decode many symbols; 59 KB of a 365 KB long jump
@@ -2053,7 +2060,12 @@ const BUILD_AFTER_BYTES: usize = 4 << 20;
 
 /// Symbols a static context of a `len`-byte delta decodes before its table is built.
 pub(crate) fn build_after(len: usize) -> u32 {
-    u32::try_from(BUILD_AFTER_BYTES / len.max(1)).map_or(BUILD_AFTER, |b| b.min(BUILD_AFTER))
+    after_at_most(len, BUILD_AFTER)
+}
+
+/// [`build_after`] with `after` symbols at most.
+fn after_at_most(len: usize, after: u32) -> u32 {
+    u32::try_from(BUILD_AFTER_BYTES / len.max(1)).map_or(after, |b| b.min(after))
 }
 
 /// A context's decoding: its table, or, until it has decoded [`build_after`] symbols, a
