@@ -116,7 +116,8 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
 
 /// As [`inflate`], for a stream whose plain text is said to be `size` bytes (a zip entry's
 /// header): room for that much is made at once, not grown by doubling (a 1.7 GB entry moved
-/// about 2 GB on its way).
+/// about 2 GB on its way). The size is a hint only: room for more than the data can inflate to
+/// is never made, and the plain text may be longer or shorter.
 ///
 /// # Errors
 /// As [`inflate`].
@@ -259,6 +260,12 @@ impl<'a> Bits<'a> {
         self.used() > self.data.len() * 8
     }
 }
+
+/// Plain bytes a byte of deflate data gives at most: four 258-byte copies of two bits each.
+const MAX_RATIO: usize = 4 * 258;
+
+/// Room made at first for plain text of unknown size.
+const FIRST_ROOM: usize = 1 << 20;
 
 /// Codes of up to this many bits decode with one table lookup.
 const FAST_BITS: u32 = 10;
@@ -534,9 +541,13 @@ struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
 }
 
 impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
-    /// Room is made for `size` bytes of plain text, or a guess.
+    /// Room is made for `size` bytes of plain text, or a guess: never for more than the data
+    /// can inflate to, and without a size never for more than `FIRST_ROOM` (`data` may run on
+    /// far past the stream: a zip entry's is the rest of the archive). More is made by doubling.
+    /// Packed tokens are only taken from whole streams: room for those as before.
     fn new(data: &'a [u8], limit: usize, size: Option<usize>) -> Self {
-        let guess = size.unwrap_or_else(|| data.len().saturating_mul(3).min(1 << 26)).min(limit);
+        let most = data.len().saturating_mul(MAX_RATIO);
+        let guess = size.unwrap_or_else(|| data.len().saturating_mul(3).min(FIRST_ROOM)).min(most).min(limit);
         let mut out = Vec::new();
         if !PACKED {
             out.reserve_exact(guess.saturating_add(SLACK));
@@ -549,7 +560,7 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             limit,
             blocks: Vec::new(),
             tokens: Vec::new(),
-            packed: Vec::with_capacity(if PACKED { guess / 4 } else { 0 }),
+            packed: Vec::with_capacity(if PACKED { data.len().saturating_mul(3).min(1 << 26).min(limit) / 4 } else { 0 }),
             long_258: false,
         }
     }
@@ -923,5 +934,35 @@ mod tests {
         assert_eq!(inflate(&[0x07], 10), Err(Error::Corrupt));
         assert_eq!(inflate(&[0x01, 3, 0, 0xfc, 0xff, b'a', b'b', b'c'], 2), Err(Error::Limit));
         assert_eq!(inflate(&[0x01, 3, 0, 0xfc, 0xff, b'a'], 10), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn room_follows_the_stream() {
+        // 3 MB of plain text deflated, then data the stream does not take (the rest of an archive).
+        let mut state = 1u32;
+        let plain: Vec<u8> = (0..3_000_000u32)
+            .map(|i| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if i % 4096 < 3000 { b'a' + (i % 7) as u8 } else { (state >> 24) as u8 }
+            })
+            .collect();
+        let stream = crate::zlib::deflate(&plain, crate::zlib::Settings::default());
+        let mut data = stream.clone();
+        data.resize(stream.len() + (8 << 20), 0x55);
+        for size in [None, Some(10), Some(plain.len()), Some(plain.len() * 2), Some(usize::MAX)] {
+            let s = match size {
+                Some(size) => inflate_sized(&data, 1 << 30, size),
+                None => inflate(&data, 1 << 30),
+            }
+            .expect("inflates");
+            assert!(s.plain == plain && s.consumed == stream.len(), "{size:?}");
+            assert!(s.plain.capacity() <= data.len() * MAX_RATIO + SLACK, "{size:?}");
+        }
+        // A short stream in long data: room for it, not for what the data could inflate to.
+        let small = crate::zlib::deflate(&plain[..1000], crate::zlib::Settings::default());
+        let mut data = small.clone();
+        data.resize(small.len() + (8 << 20), 0x55);
+        let s = inflate(&data, 1 << 30).expect("inflates");
+        assert!(s.plain == plain[..1000] && s.plain.capacity() <= FIRST_ROOM + SLACK);
     }
 }
