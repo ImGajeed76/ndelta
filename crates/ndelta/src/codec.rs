@@ -789,12 +789,7 @@ impl Search {
 pub(crate) struct Model {
     p: OpProbs,
     lit: LitCoder,
-    len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 5],
-    /// The same prices as plain rows, each valid for a prefix of values in one epoch.
-    len_rows: [[u32; LEN_CACHE]; 5],
-    len_rows_valid: [(u32, usize); 5],
-    base_dist_prices: NumPrices,
-    target_dist_prices: NumPrices,
+    /// Epoch of the prices a [`PricedModel`] caches.
     epoch: u32,
     copies: u32,
     /// The last search for each kind of prediction ([`Model::predicted_len`]).
@@ -818,11 +813,6 @@ impl Model {
         Self {
             p: *OpProbs::trained(),
             lit: LitCoder::new(),
-            len_cache: [const { [crate::model::STALE; LEN_CACHE] }; 5],
-            len_rows: [[0; LEN_CACHE]; 5],
-            len_rows_valid: [(u32::MAX, 0); 5],
-            base_dist_prices: NumPrices::new(),
-            target_dist_prices: NumPrices::new(),
             epoch: 0,
             copies: 0,
             searches: [None; 2],
@@ -1248,6 +1238,67 @@ impl Model {
         }
     }
 
+    /// The length coder a copy from `copy` uses, and the shortest length it codes (as 0).
+    #[inline]
+    pub(crate) fn len_coder(st: &State, copy: Src) -> (usize, usize) {
+        match copy {
+            Src::Rep(0) => (0, 1),
+            Src::Rep(_) => (1, 1),
+            Src::Base(_) => (2, MIN_BASE_COPY),
+            Src::Target(dist) if st.repeats_target(dist) => (4, 1),
+            Src::Target(_) => (3, MIN_TARGET_COPY),
+        }
+    }
+
+    fn len_coder_ref(&self, coder: usize) -> &NumCoder {
+        if coder == 4 {
+            &self.p.len_target_rep
+        } else {
+            &self.p.len[coder]
+        }
+    }
+}
+
+/// A [`Model`] that prices: the parser's, with caches of the prices it asks for again and
+/// again, each valid in one of the model's epochs. Models that only code (decoders) have none:
+/// they set up 25 KB less per stream.
+#[derive(Debug)]
+pub(crate) struct PricedModel {
+    model: Model,
+    len_cache: [[Cell<(u32, u32)>; LEN_CACHE]; 5],
+    /// The same prices as plain rows, each valid for a prefix of values in one epoch.
+    len_rows: [[u32; LEN_CACHE]; 5],
+    len_rows_valid: [(u32, usize); 5],
+    base_dist_prices: NumPrices,
+    target_dist_prices: NumPrices,
+}
+
+impl core::ops::Deref for PricedModel {
+    type Target = Model;
+
+    fn deref(&self) -> &Model {
+        &self.model
+    }
+}
+
+impl core::ops::DerefMut for PricedModel {
+    fn deref_mut(&mut self) -> &mut Model {
+        &mut self.model
+    }
+}
+
+impl PricedModel {
+    pub(crate) fn new() -> Self {
+        Self {
+            model: Model::new(),
+            len_cache: [const { [crate::model::STALE; LEN_CACHE] }; 5],
+            len_rows: [[0; LEN_CACHE]; 5],
+            len_rows_valid: [(u32::MAX, 0); 5],
+            base_dist_prices: NumPrices::new(),
+            target_dist_prices: NumPrices::new(),
+        }
+    }
+
     /// Price split into (flags, distance, length) for research statistics.
     #[cfg(feature = "research")]
     pub(crate) fn copy_price_parts(&self, st: &State, copy: Src, len: usize, data: (&[u8], &[u8])) -> [u32; 3] {
@@ -1405,31 +1456,10 @@ impl Model {
         }
         total
     }
-
-    /// The length coder a copy from `copy` uses, and the shortest length it codes (as 0).
-    #[inline]
-    pub(crate) fn len_coder(st: &State, copy: Src) -> (usize, usize) {
-        match copy {
-            Src::Rep(0) => (0, 1),
-            Src::Rep(_) => (1, 1),
-            Src::Base(_) => (2, MIN_BASE_COPY),
-            Src::Target(dist) if st.repeats_target(dist) => (4, 1),
-            Src::Target(_) => (3, MIN_TARGET_COPY),
-        }
-    }
-
-    fn len_coder_ref(&self, coder: usize) -> &NumCoder {
-        if coder == 4 {
-            &self.p.len_target_rep
-        } else {
-            &self.p.len[coder]
-        }
-    }
-
     /// Price of a copy length.
     #[cfg(feature = "research")]
     pub(crate) fn len_price(&self, st: &State, copy: Src, len: usize) -> u32 {
-        let (coder, min) = Self::len_coder(st, copy);
+        let (coder, min) = Model::len_coder(st, copy);
         self.coded_len_price(coder, len - min)
     }
 

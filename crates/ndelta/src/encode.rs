@@ -1,7 +1,8 @@
 
 use crate::prelude::*;
 use crate::codec::{
-    DIAGONAL, InlineModels, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, REPS, Src, State,
+    DIAGONAL, InlineModels, LiteralMode, MIN_BASE_COPY, MIN_TARGET_COPY, Model, OLDER_TARGETS, PricedModel, REPS, Src,
+    State,
 };
 use crate::rc::Encoder;
 
@@ -2360,7 +2361,7 @@ struct Parser<'a> {
 /// A parse's adaptive model and the coder of its operations ([`Parser::coder`]). Boxed: the
 /// parser is moved around, and the model is larger than the rest of it.
 struct Coder {
-    model: Model,
+    model: PricedModel,
     enc: Encoder,
 }
 
@@ -4585,7 +4586,7 @@ impl<'a> Shared<'a> {
         let coder = (!cfg.fast_prices()).then(|| {
             let models = self.parse_models(cfg, new);
             let mut c = Box::new(Coder {
-                model: Model::new(),
+                model: PricedModel::new(),
                 enc: Encoder::new(inline_header(models, 16 + new.len() / 8)),
             });
             c.model.set_up(models, base, new.len());
