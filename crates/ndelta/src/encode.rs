@@ -6685,8 +6685,9 @@ pub(crate) struct Work {
     copies: u64,
     literals: u64,
     out: u64,
-    /// Approximate copies in the cluster variant.
+    /// Approximate copies in the cluster variant, and with flags the maps predict.
     clusters: bool,
+    predicted: bool,
     approx: crate::approx::Work,
     /// The fast layout's tables.
     tables: crate::fast::TableWork,
@@ -6710,6 +6711,7 @@ impl Work {
             literals,
             out: new_len as u64,
             clusters: false,
+            predicted: false,
             approx: crate::approx::Work::default(),
             tables: crate::fast::TableWork::default(),
         }
@@ -6744,6 +6746,7 @@ impl Work {
         let approx = match (self.clusters, self.layout) {
             (true, _) => CLUSTER_COSTS,
             (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) => BINARY_APPROX_COSTS,
+            (false, _) if self.predicted => PREDICTED_APPROX_COSTS,
             (false, _) => APPROX_COSTS,
         };
         let units = [a.inexact, a.inexact_bytes, a.changed, a.cluster_bytes, a.linked, a.searched];
@@ -6809,9 +6812,15 @@ const LARGE_OUT_COST: u64 = 2;
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
 /// variants, and plain ones in binary contexts (fitted to executables' segments with and
-/// without them, LOG 2026-11-05).
+/// without them, LOG 2026-11-05). Plain copies whose flags the maps predict (levels 4-6) look a
+/// word up in them per byte: 2.4x the plain cost per inexact byte. Those and the cluster
+/// variant fitted to one-thread decoding cycles of 403 text deltas of tuning pairs, every
+/// approximate mode forced; on 589 deltas of 329 other tuning pairs, measured time predicted
+/// 0.64x -> 0.97x (median) with predicted flags, 0.68-1.17x -> 0.72-1.03x (p10-p90) with
+/// clusters (LOG 2026-11-06 core round 16).
 const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
-const CLUSTER_COSTS: [u64; 6] = [56_185, 3, 5_665, 83, 613, 2];
+const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
+const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
 const BINARY_APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
 /// The fast layout's tables ([`crate::fast::TableWork`]): per context with a static table,
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
@@ -7764,6 +7773,8 @@ fn encode_approximate(
             (false, _) => CostLayout::SeparatedApprox,
         },
         clusters: mode == LiteralMode::ApproximateClusters,
+        // As `Approx::predicting` sets it.
+        predicted: models.predicted && mode != LiteralMode::ApproximateClusters,
         approx,
         ..Work::of(ops, base.len(), new.len())
     };
