@@ -1319,16 +1319,26 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if choice.is_some_and(|c| c.filter == filter::DEX)
         && let Some(maps) = dex::maps(base, new).filter(|maps| !maps.is_identity())
     {
-        let inner = encode_at_least_as_small(&dex::remap(base, &maps, true), new, options.tuned());
+        let remapped = dex::remap(base, &maps, true);
         let mut table = Vec::new();
         dex::write_maps(&maps, &mut table);
         let mut delta = vec![filter::FILTER_BYTE];
         write_varint(&mut delta, filter::DEX_OFFSETS);
         write_varint(&mut delta, table.len() as u64);
         delta.extend_from_slice(&table);
-        delta.extend_from_slice(&inner);
-        // Where little changed, the maps may cost more than they save.
-        if delta.len() < DEX_PLAIN_BELOW {
+        // Each place the maps change costs the delta without them a literal and a copy to set
+        // right, about a byte, so that one can be the smaller only where they change fewer
+        // places than they take bytes; where they change none (entries nothing refers to), it
+        // is their body without them. Coding it wherever the delta came out under 4 KB took
+        // 6-9x the encode of light updates (9-11 MB DEX: L3 1.8-2.9G instructions, 13.5-16.9G
+        // with it; 72-240 KB against 0.6-3.9 KB).
+        let places = changed_places(base, &remapped, delta.len());
+        if places == 0 {
+            return Unfiltered::Done(encode_at_least_as_small(base, new, options.tuned()));
+        }
+        let maps_len = delta.len();
+        delta.extend_from_slice(&encode_at_least_as_small(&remapped, new, options.tuned()));
+        if places < maps_len {
             let body = encode_at_least_as_small(base, new, options.tuned());
             if body.len() < delta.len() {
                 return Unfiltered::Done(body);
@@ -1516,8 +1526,23 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
 const RAW_PIECES_MIN: usize = 256 << 10;
 const RAW_SHARE: usize = 64;
 
-/// DEX deltas smaller than this are also coded without the maps, to keep the smaller.
-const DEX_PLAIN_BELOW: usize = 4096;
+/// The places where `a` and `b` differ (runs of differing bytes, and their lengths), counted
+/// up to `limit`.
+fn changed_places(a: &[u8], b: &[u8], limit: usize) -> usize {
+    let n = a.len().min(b.len());
+    let (mut places, mut k) = (usize::from(a.len() != b.len()), 0);
+    while places < limit {
+        k += encode::match_len(&a[k..n], &b[k..n]);
+        if k == n {
+            break;
+        }
+        places += 1;
+        while k < n && a[k] != b[k] {
+            k += 1;
+        }
+    }
+    places
+}
 
 /// A delta without its version byte, no larger than the next lower level's: the levels above
 /// the default parse differently, not strictly better, so each also tries the one below, but
