@@ -251,7 +251,7 @@ impl Offsets {
 
     /// Moves the offsets of the base's ID and class definition tables, of the code items at
     /// `codes` (debug info) and the class data's code offsets at `ulebs` into `out`.
-    fn move_tables(&self, base: &[u8], out: &mut [u8], t: &Tables, codes: &[usize], ulebs: &[(usize, usize)]) {
+    fn move_tables(&self, base: &[u8], out: &mut [u8], t: &Tables, codes: &[usize], ulebs: &[u32]) {
         for i in 0..t.counts[STRING] {
             self.put(base, out, t.entry(STRING, i));
         }
@@ -266,8 +266,8 @@ impl Offsets {
         for &code in codes {
             self.put(base, out, code + 8);
         }
-        for &(pos, end) in ulebs {
-            if let Some((code, _)) = uleb(base, pos) {
+        for pos in ulebs.iter().filter_map(|&p| usize::try_from(p).ok()) {
+            if let Some((code, end)) = uleb(base, pos) {
                 uleb_into(&mut out[pos..end], self.get(code));
             }
         }
@@ -653,8 +653,8 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
         put(STRING, e + 4, true);
     }
     let mut codes = Vec::new();
-    // The class data's code offsets for the offset map: where each ULEB128 starts and ends.
-    let mut ulebs = Vec::new();
+    // The class data's code offsets for the offset map: where each ULEB128 starts.
+    let mut ulebs: Vec<u32> = Vec::new();
     let offsets = &maps.1;
     for i in 0..t.classes {
         let e = t.classes_off + 32 * i;
@@ -667,11 +667,11 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
             put(STRING, e + 16, true);
         }
         if let Some(data) = at(base, e + 24).filter(|&d| d != 0) {
-            class_methods(base, data, |_, code, pos, end| {
+            class_methods(base, data, |_, code, pos, _| {
                 if let Ok(code) = usize::try_from(code) && code != 0 {
                     codes.push(code);
                     if !offsets.0.is_empty() {
-                        ulebs.push((pos, end));
+                        ulebs.extend(u32::try_from(pos).ok());
                     }
                 }
             });
