@@ -49,37 +49,98 @@ static CLASS: [u8; 256] = {
     c
 };
 
-/// The learned weights of one kind of distance (target or base).
+/// Where a distance's candidates are: in `src`, `from - d` for distance `d` (target copies,
+/// `back`) or `from + d`, none outside `src`.
+#[derive(Clone, Copy)]
+pub(crate) struct Candidates<'a> {
+    pub(crate) src: &'a [u8],
+    pub(crate) from: usize,
+    pub(crate) back: bool,
+    /// The byte before the copy.
+    pub(crate) before: u8,
+}
+
+impl Candidates<'_> {
+    /// The live ones among distances `lo + k` for `k` below `n`: a range of `k`.
+    fn live(self, lo: usize, n: usize) -> (usize, usize) {
+        let len = self.src.len();
+        if self.back {
+            // `from - lo - k` in `0..len`.
+            let Some(top) = self.from.checked_sub(lo) else { return (0, 0) };
+            let end = n.min(top + 1);
+            ((top + 1).saturating_sub(len).min(end), end)
+        } else {
+            (0, n.min(len.saturating_sub(self.from.saturating_add(lo))))
+        }
+    }
+
+    /// The cells of distances `lo + k` for `k` below `n`, and the range of the live ones.
+    #[allow(clippy::cast_possible_truncation)] // below `CELLS`
+    fn cells(self, lo: usize, n: usize) -> ([u8; CANDIDATES], (usize, usize)) {
+        let mut cells = [NONE; CANDIDATES];
+        let (a, b) = self.live(lo, n);
+        let (a, b) = (a.min(CANDIDATES), b.min(CANDIDATES));
+        if a >= b {
+            return (cells, (a, b));
+        }
+        let cell = |b1: u8, b0: u8| u8::from(b1 == self.before) * (CLASSES * CLASSES) as u8 + CLASS7[usize::from(b1)] + CLASS[usize::from(b0)];
+        // The candidates' positions are `first..=last`; each with the byte before it.
+        let (first, last) = if self.back { (self.from - lo - (b - 1), self.from - lo - a) } else { (self.from + lo + a, self.from + lo + (b - 1)) };
+        let (pairs, start) = if first == 0 {
+            (&self.src[..=last], Some(cell(b'\n', self.src[0])))
+        } else {
+            (&self.src[first - 1..=last], None)
+        };
+        let out = &mut cells[a..b];
+        let mut cut = |i: usize, c: u8| out[if self.back { out.len() - 1 - i } else { i }] = c;
+        let mut i = 0;
+        if let Some(c) = start {
+            cut(0, c);
+            i = 1;
+        }
+        for w in pairs.windows(2) {
+            cut(i, cell(w[0], w[1]));
+            i += 1;
+        }
+        (cells, (a, b))
+    }
+}
+
+/// [`CLASS`] times the classes.
+#[allow(clippy::cast_possible_truncation)]
+static CLASS7: [u8; 256] = {
+    let mut c = [0u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        c[b] = CLASS[b] * CLASSES as u8;
+        b += 1;
+    }
+    c
+};
+
+/// The learned weights of one kind of distance (target or base). Arrays have a slot for
+/// every cell value, [`NONE`]'s weight 0.
 #[derive(Clone, Debug)]
 pub(crate) struct Soft {
     /// Per cell, sources found in it, and candidates seen in it times the candidates of
     /// their distance (both in units of one candidate).
-    sources: [u32; CELLS],
-    seen: [u32; CELLS],
-    weight: [u16; CELLS],
+    sources: [u32; 256],
+    seen: [u32; 256],
+    weight: [u16; 256],
     coded: u32,
 }
 
 impl Soft {
     #[inline(never)]
     pub(crate) fn new() -> Self {
+        let mut weight = [0; 256];
+        weight[..CELLS].fill(ONE);
         Self {
-            sources: [START; CELLS],
-            seen: [START; CELLS],
-            weight: [ONE; CELLS],
+            sources: [START; 256],
+            seen: [START; 256],
+            weight,
             coded: 0,
         }
-    }
-
-    /// The cell of the candidate source `p` of `src`, for a copy whose byte before is
-    /// `before` (data starts after a newline).
-    #[inline]
-    #[allow(clippy::cast_possible_truncation)] // below `CELLS`
-    pub(crate) fn cell(src: &[u8], p: usize, before: u8) -> u8 {
-        let b1 = if p > 0 { src[p - 1] } else { b'\n' };
-        u8::from(b1 == before) * (CLASSES * CLASSES) as u8
-            + CLASS[usize::from(b1)] * CLASSES as u8
-            + CLASS[usize::from(src[p])]
     }
 
     /// Cumulative weights of the first `n` of `cells`.
@@ -87,48 +148,49 @@ impl Soft {
     fn cumulative(&self, cells: &[u8; CANDIDATES], n: usize) -> [u32; CANDIDATES + 1] {
         let mut cum = [0; CANDIDATES + 1];
         for k in 0..n {
-            let c = cells[k];
-            cum[k + 1] = cum[k] + if c == NONE { 0 } else { u32::from(self.weight[usize::from(c)]) };
+            cum[k + 1] = cum[k] + u32::from(self.weight[usize::from(cells[k])]);
         }
         cum
     }
 
-    /// Codes candidate `low` of the first `n` of `cells` (a live one).
-    pub(crate) fn encode(&mut self, enc: &mut crate::rc::Encoder, cells: &[u8; CANDIDATES], n: usize, low: usize) {
-        let cum = self.cumulative(cells, n);
+    /// Codes the distance `lo + low` of the `n` from `lo` at `at` (a live one).
+    pub(crate) fn encode(&mut self, enc: &mut crate::rc::Encoder, at: Candidates<'_>, (lo, n): (usize, usize), low: usize) {
+        let (cells, live) = at.cells(lo, n);
+        let cum = self.cumulative(&cells, n);
         enc.frequency(cum[low], cum[low + 1] - cum[low], cum[n]);
-        self.learn(cells, n, low);
+        self.learn(&cells, live, low);
     }
 
-    /// Decodes a candidate of the first `n` of `cells`; none if no candidate is live.
-    pub(crate) fn decode(&mut self, dec: &mut crate::rc::Decoder<'_>, cells: &[u8; CANDIDATES], n: usize) -> Option<usize> {
-        let cum = self.cumulative(cells, n);
+    /// Decodes which of the `n` distances from `lo` at `at` it is; none if no candidate is
+    /// live.
+    pub(crate) fn decode(&mut self, dec: &mut crate::rc::Decoder<'_>, at: Candidates<'_>, (lo, n): (usize, usize)) -> Option<usize> {
+        let (cells, live) = at.cells(lo, n);
+        let cum = self.cumulative(&cells, n);
         if cum[n] == 0 {
             return None;
         }
-        let (r, at) = dec.frequency(cum[n]);
-        // The candidate whose share holds `at` (the first that ends after it: a live one).
-        let low = (0..n).find(|&k| at < cum[k + 1]).unwrap_or(0);
+        let (r, point) = dec.frequency(cum[n]);
+        // The candidate whose share holds `point` (the first that ends after it: a live one).
+        let low = (0..n).find(|&k| point < cum[k + 1]).unwrap_or(0);
         dec.take(r, cum[low], cum[low + 1] - cum[low]);
-        self.learn(cells, n, low);
+        self.learn(&cells, live, low);
         Some(low)
     }
 
-    /// Learns that the source was candidate `low` of the first `n` of `cells`.
-    fn learn(&mut self, cells: &[u8; CANDIDATES], n: usize, low: usize) {
-        let mut live = 0;
-        for &c in &cells[..n] {
-            if c != NONE {
-                live += 1;
-                let c = usize::from(c);
-                self.seen[c] += 1;
-                if self.seen[c] >= HALVE_AT {
-                    self.seen[c] /= 2;
-                    self.sources[c] = self.sources[c].div_ceil(2);
-                }
+    /// Learns that the source was candidate `low` of `cells`, whose live ones are `a..b`.
+    fn learn(&mut self, cells: &[u8; CANDIDATES], (a, b): (usize, usize), low: usize) {
+        for &c in &cells[a..b] {
+            let c = usize::from(c);
+            self.seen[c] += 1;
+            if self.seen[c] >= HALVE_AT {
+                self.seen[c] /= 2;
+                self.sources[c] = self.sources[c].div_ceil(2);
             }
         }
         let q = usize::from(cells[low]);
+        // `b - a` is at most `CANDIDATES`.
+        #[allow(clippy::cast_possible_truncation)]
+        let live = (b - a) as u32;
         self.sources[q] += live;
         self.coded += 1;
         if self.coded.is_multiple_of(REFRESH) {
@@ -146,8 +208,6 @@ impl Soft {
         }
     }
 
-
-
     #[allow(clippy::cast_possible_truncation)]
     fn weight_of(&self, c: usize) -> u16 {
         // At most `MAX_WEIGHT`.
@@ -161,33 +221,35 @@ mod tests {
     use crate::prelude::*;
 
     #[test]
-    fn candidates_decode_as_coded_and_sources_gain_weight() {
+    fn distances_decode_as_coded_and_sources_gain_weight() {
         let mut x = 5u32;
         let mut next = || {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (x >> 16) as usize
         };
+        let src: Vec<u8> = (0..4096).map(|_| b"ab \nZ9."[next() % 7]).collect();
         let mut picks = Vec::new();
         let (mut enc, mut soft) = (crate::rc::Encoder::new(Vec::new()), Soft::new());
-        for _ in 0..2000 {
-            let n = 1 << (1 + next() % 4);
-            let mut cells = [NONE; CANDIDATES];
-            for c in &mut cells[..n] {
-                *c = if next() % 5 == 0 { NONE } else { u8::try_from(next() % CELLS).unwrap_or(0) };
+        for _ in 0..3000 {
+            let (n, from, back) = (1 << (1 + next() % 4), next() % 4200, next() % 2 == 0);
+            let at = Candidates { src: &src, from, back, before: b' ' };
+            let lo = (32 + next() % 64) & !(n - 1);
+            let (cells, (a, b)) = at.cells(lo, n);
+            if a == b {
+                assert_eq!(soft.decode(&mut crate::rc::Decoder::new(&[0; 8]), at, (lo, n)), None);
+                continue;
             }
-            // Sources mostly in cell 3 where there is one, else anywhere live.
-            let live: Vec<usize> = (0..n).filter(|&k| cells[k] != NONE).collect();
-            let Some(&any) = live.first() else { continue };
-            let low = live.iter().copied().find(|&k| cells[k] == 3).unwrap_or(any);
-            soft.encode(&mut enc, &cells, n, low);
-            picks.push((cells, n, low));
+            // Sources after a space where there is one.
+            let low = (a..b).find(|&k| cells[k] >= 49).unwrap_or(a);
+            soft.encode(&mut enc, at, (lo, n), low);
+            picks.push((from, back, lo, n, low));
         }
-        assert!(soft.weight[3] > 4 * ONE, "the sources' cell learns its weight");
+        assert!(soft.weight[49..].iter().any(|&w| w > 2 * ONE), "the sources' cells gain weight");
         let data = enc.finish(0);
         let (mut dec, mut soft) = (crate::rc::Decoder::new(&data), Soft::new());
-        for (cells, n, low) in picks {
-            assert_eq!(soft.decode(&mut dec, &cells, n), Some(low));
+        for (from, back, lo, n, low) in picks {
+            let at = Candidates { src: &src, from, back, before: b' ' };
+            assert_eq!(soft.decode(&mut dec, at, (lo, n)), Some(low));
         }
-        assert_eq!(Soft::new().decode(&mut crate::rc::Decoder::new(&data), &[NONE; CANDIDATES], 4), None);
     }
 }

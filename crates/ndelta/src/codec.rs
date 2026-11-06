@@ -10,7 +10,7 @@ use crate::prelude::*;
 use crate::Error;
 use crate::model::{BitTree, LitCoder, NumCoder, NumPrices};
 use crate::rc::{Decoder, Encoder, Prob, price};
-use crate::soft::Soft;
+use crate::soft::{Candidates, Soft};
 use core::cell::Cell;
 use crate::sync::Once as OnceLock;
 
@@ -1892,30 +1892,6 @@ fn before(out: &[u8]) -> u8 {
     out.last().copied().unwrap_or(b'\n')
 }
 
-/// Where a distance's candidates are: in `src`, before `from` (target copies) or around it.
-#[derive(Clone, Copy)]
-struct Candidates<'a> {
-    src: &'a [u8],
-    from: usize,
-    back: bool,
-    /// The byte before the copy.
-    before: u8,
-}
-
-impl Candidates<'_> {
-    /// The source cells of distances `lo + k` for `k` below `n`.
-    fn cells(self, lo: usize, n: usize) -> [u8; crate::soft::CANDIDATES] {
-        let mut cells = [crate::soft::NONE; crate::soft::CANDIDATES];
-        for (k, c) in cells.iter_mut().enumerate().take(n) {
-            let p = if self.back { self.from.checked_sub(lo + k) } else { self.from.checked_add(lo + k) };
-            if let Some(p) = p.filter(|&p| p < self.src.len()) {
-                *c = Soft::cell(self.src, p, self.before);
-            }
-        }
-        cells
-    }
-}
-
 /// Codes distance `dist` (at least 1) with `coder`, its lowest raw bits by `soft` over the
 /// candidates `at` (see [`crate::soft`]).
 #[inline(never)]
@@ -1925,7 +1901,7 @@ fn encode_soft(enc: &mut Encoder, (coder, soft): (&mut NumCoder, &mut Soft), dis
         return;
     }
     let (n, lo) = (1 << low, dist >> low << low);
-    soft.encode(enc, &at.cells(lo, n), n, dist - lo);
+    soft.encode(enc, at, (lo, n), dist - lo);
 }
 
 /// Decodes a distance coded by [`encode_soft`].
@@ -1936,8 +1912,7 @@ fn decode_soft(dec: &mut Decoder<'_>, (coder, soft): (&mut NumCoder, &mut Soft),
     if low == 0 {
         return Ok(lo);
     }
-    let n = 1 << low;
-    let k = soft.decode(dec, &at.cells(lo, n), n).ok_or(Error::Corrupt)?;
+    let k = soft.decode(dec, at, (lo, 1 << low)).ok_or(Error::Corrupt)?;
     Ok(lo + k)
 }
 
