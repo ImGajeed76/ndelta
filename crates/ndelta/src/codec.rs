@@ -1805,15 +1805,25 @@ pub(crate) fn copy_from(
     Ok(())
 }
 
-/// Where a stretch of an [`Output`] is: `(start, length)` in the base (a hole) or in its `buf`.
-#[derive(Clone, Copy)]
-enum Piece {
-    Base(usize, usize),
-    Buf(usize, usize),
-}
-
 /// Copies up to this long are made as one fixed-size move.
 const SHORT_COPY: usize = 64;
+
+/// A stretch of base bytes an [`Output`] leaves out: where in its `buf` it goes, how much the
+/// holes before it leave out, and where in the base it is.
+#[derive(Clone, Copy)]
+struct Hole {
+    at: usize,
+    skipped: usize,
+    from: usize,
+    len: usize,
+}
+
+impl Hole {
+    /// Where it starts and ends in the output.
+    fn span(&self) -> (usize, usize) {
+        (self.at + self.skipped, self.at + self.skipped + self.len)
+    }
+}
 
 /// Decoded output. For a writer, long base copies may be left out of it as holes that the
 /// writer fills from the base: a light edit of a large file is then not built in memory (copying
@@ -1821,8 +1831,7 @@ const SHORT_COPY: usize = 64;
 /// Without holes it is the plain output buffer.
 pub(crate) struct Output {
     pub(crate) buf: Vec<u8>,
-    /// Per hole: where in `buf` it goes and the base bytes it stands for.
-    holes: Vec<(usize, core::ops::Range<usize>)>,
+    holes: Vec<Hole>,
     /// Bytes the holes stand for.
     skipped: usize,
     holing: bool,
@@ -1881,9 +1890,10 @@ impl Output {
     }
 
     #[cold]
+    #[inline(never)]
     fn hole(&mut self, source: &[u8], offset: usize) {
         let left_out = source.len() - HOLE_TAIL;
-        self.holes.push((self.buf.len(), offset..offset + left_out));
+        self.holes.push(Hole { at: self.buf.len(), skipped: self.skipped, from: offset, len: left_out });
         self.skipped += left_out;
         self.buf.extend_from_slice(&source[left_out..]);
     }
@@ -1891,7 +1901,7 @@ impl Output {
     /// Whether the last `dist` bytes are all in `buf`: no hole is that close.
     #[inline(always)]
     fn in_buf(&self, dist: usize) -> bool {
-        !self.holing || dist <= self.buf.len() - self.holes.last().map_or(0, |h| h.0)
+        !self.holing || dist <= self.buf.len() - self.holes.last().map_or(0, |h| h.at)
     }
 
     /// Appends `len` bytes copied from `dist` back (1 to [`Output::len`]), as [`copy_back`].
@@ -1935,56 +1945,48 @@ impl Output {
         if self.in_buf(dist) {
             return self.buf.len().checked_sub(dist).map(|p| self.buf[p]);
         }
-        let mut byte = None;
-        self.visit(self.len().checked_sub(dist)?, 1, |piece| {
-            byte = match piece {
-                Piece::Base(at, _) => base.get(at).copied(),
-                Piece::Buf(at, _) => self.buf.get(at).copied(),
-            };
-        });
-        byte
+        self.byte_at(base, self.len().checked_sub(dist)?)
+    }
+
+    /// The byte at output position `at` (below [`Output::len`]).
+    #[cold]
+    #[inline(never)]
+    fn byte_at(&self, base: &[u8], at: usize) -> Option<u8> {
+        let k = self.holes.partition_point(|h| h.span().1 <= at);
+        match self.holes.get(k) {
+            Some(h) if at >= h.span().0 => base.get(h.from + at - h.span().0).copied(),
+            h => self.buf.get(at - h.map_or(self.skipped, |h| h.skipped)).copied(),
+        }
     }
 
     /// [`Output::copy_back`] from where holes are: a piece at a time, each from the base or `buf`.
     #[cold]
+    #[inline(never)]
     fn copy_over_holes(&mut self, base: &[u8], dist: usize, len: usize) {
         let mut left = len;
         while left > 0 {
             // A copy longer than its distance repeats what it has just written.
             let n = left.min(dist);
-            let mut pieces = Vec::new();
-            self.visit(self.len() - dist, n, |piece| pieces.push(piece));
-            for piece in pieces {
-                match piece {
-                    Piece::Base(at, n) => self.extend_from_base(&base[at..at + n], at),
-                    Piece::Buf(at, n) => self.buf.extend_from_within(at..at + n),
+            let (mut at, end) = (self.len() - dist, self.len() - dist + n);
+            // The holes there are (copying base bytes may add more, after them).
+            let (holes, skipped) = (self.holes.len(), self.skipped);
+            let mut k = self.holes.partition_point(|h| h.span().1 <= at);
+            while at < end {
+                let next = self.holes.get(k).filter(|_| k < holes).copied();
+                let (hole_start, before) = next.map_or((usize::MAX, skipped), |h| (h.span().0, h.skipped));
+                if at < hole_start {
+                    let p = at - before;
+                    let take = hole_start.min(end) - at;
+                    self.buf.extend_from_within(p..p + take);
+                    at += take;
+                } else if let Some(h) = next {
+                    let (from, take) = (h.from + at - hole_start, (h.span().1 - at).min(end - at));
+                    self.extend_from_base(&base[from..from + take], from);
+                    at += take;
+                    k += 1;
                 }
             }
             left -= n;
-        }
-    }
-
-    /// Calls `f` with the pieces of the `n` bytes at output position `from`, in order.
-    fn visit(&self, from: usize, n: usize, mut f: impl FnMut(Piece)) {
-        let (mut at, end, mut skipped) = (from, from + n, 0);
-        for (hole_at, range) in &self.holes {
-            // `buf` up to the hole, then the hole.
-            let hole_start = hole_at + skipped;
-            if at < end && at < hole_start {
-                let take = (hole_start - at).min(end - at);
-                f(Piece::Buf(at - skipped, take));
-                at += take;
-            }
-            let hole_end = hole_start + range.len();
-            if at < end && at < hole_end {
-                let take = (hole_end - at).min(end - at);
-                f(Piece::Base(range.start + at - hole_start, take));
-                at += take;
-            }
-            skipped += range.len();
-        }
-        if at < end {
-            f(Piece::Buf(at - skipped, end - at));
         }
     }
 
@@ -1992,10 +1994,10 @@ impl Output {
     pub(crate) fn pieces<'a>(&'a self, base: &'a [u8]) -> Vec<&'a [u8]> {
         let mut pieces = Vec::with_capacity(2 * self.holes.len() + 1);
         let mut done = 0;
-        for (at, range) in &self.holes {
-            pieces.push(&self.buf[done..*at]);
-            pieces.push(&base[range.clone()]);
-            done = *at;
+        for h in &self.holes {
+            pieces.push(&self.buf[done..h.at]);
+            pieces.push(&base[h.from..h.from + h.len]);
+            done = h.at;
         }
         pieces.push(&self.buf[done..]);
         pieces

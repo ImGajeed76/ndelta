@@ -719,12 +719,31 @@ pub fn encode_stream(
 
 /// Decodes `delta` (one that is not segmented) and writes what it rebuilds, its long base copies
 /// straight from `base` (see [`crate::codec::Output`]).
-fn write_holed(base: &[u8], delta: &[u8], limit: usize, mut out: impl Write) -> io::Result<u64> {
+fn write_holed(base: &[u8], delta: &[u8], limit: usize, out: impl Write) -> io::Result<u64> {
     let data = crate::decode_one_output(base, delta, limit, true).map_err(invalid)?;
-    for piece in data.pieces(base) {
-        out.write_all(piece)?;
+    write_pieces(out, &data.pieces(base))
+}
+
+/// Writes `pieces` in order, many in one call where `out` takes them so (`writev`): written one
+/// by one, each hole of a few KB was a system call of its own. Returns how many bytes that was.
+fn write_pieces(mut out: impl Write, pieces: &[&[u8]]) -> io::Result<u64> {
+    if let [whole] = pieces {
+        out.write_all(whole)?;
+        return Ok(whole.len() as u64);
     }
-    Ok(data.len() as u64)
+    let mut slices: Vec<io::IoSlice<'_>> = pieces.iter().filter(|p| !p.is_empty()).map(|p| io::IoSlice::new(p)).collect();
+    let mut rest = &mut slices[..];
+    while !rest.is_empty() {
+        // At most what the system takes in one call (IOV_MAX is 1024 on Linux and macOS).
+        let n = rest.len().min(1024);
+        match out.write_vectored(&rest[..n]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => io::IoSlice::advance_slices(&mut rest, written),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(pieces.iter().map(|p| p.len() as u64).sum())
 }
 
 fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
@@ -982,6 +1001,8 @@ pub fn decode_stream_with_limit(
         let mut whole = version.to_vec();
         delta.read_to_end(&mut whole)?;
         if let Some(pieces) = crate::raw::pieces(base, &whole, limit).map_err(invalid)? {
+            // One by one: pieces of 64 bytes and more on average, which the writer's buffer
+            // gathers more cheaply than the system takes them as many (vectored).
             let mut written = 0;
             for piece in pieces {
                 out.write_all(piece)?;
