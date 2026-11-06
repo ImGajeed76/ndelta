@@ -399,6 +399,50 @@ fn may_have_enough(data: &[u8]) -> bool {
     inside * 2 * MIN_SHARE >= sampled
 }
 
+/// The bytes a run can hold: characters, padding and the separators'.
+static IN_RUN: [bool; 256] = {
+    let (values, mut table) = (values(), [false; 256]);
+    let mut b = 0;
+    while b < 256 {
+        #[allow(clippy::cast_possible_truncation)]
+        let c = b as u8;
+        table[b] = values[b] != INVALID || matches!(c, b'=' | b'\r' | b'\n' | b'\\');
+        b += 1;
+    }
+    table
+};
+
+/// The blocks [`may_reach`] tests.
+const REACH_BLOCK: usize = 64;
+
+/// Whether the runs of `data` may hold `total` bytes: false when the stretches of bytes a run
+/// can hold ([`IN_RUN`]) of at least `MIN_RUN` bytes are shorter in all, as each run lies in
+/// one. Such a stretch covers three whole aligned blocks of `REACH_BLOCK` bytes, so one of
+/// every three blocks is tested, a test that ends at the first other byte (on text mostly
+/// within a word): finding no runs read every byte of every text file below `SAMPLE_FROM`, at
+/// 2.5-4.6 instructions a byte.
+fn may_reach(data: &[u8], total: usize) -> bool {
+    const _: () = assert!(MIN_RUN >= 4 * REACH_BLOCK - 1);
+    let in_run = |b: &&u8| IN_RUN[usize::from(**b)];
+    // Bytes before `free` are in a stretch counted already.
+    let (mut sum, mut free) = (0, 0);
+    for at in (0..data.len().saturating_sub(REACH_BLOCK - 1)).step_by(3 * REACH_BLOCK) {
+        if at < free || !data[at..at + REACH_BLOCK].iter().all(|b| in_run(&b)) {
+            continue;
+        }
+        let start = at - data[..at].iter().rev().take_while(in_run).count();
+        let end = at + REACH_BLOCK + data[at + REACH_BLOCK..].iter().take_while(in_run).count();
+        if end - start >= MIN_RUN {
+            sum += end - start;
+            if sum >= total {
+                return true;
+            }
+        }
+        free = end;
+    }
+    false
+}
+
 /// Whether the base64 characters of `text` carry at least `MIN_BITS` each (order 0).
 fn looks_encoded(text: &[u8]) -> bool {
     let mut count = [0u32; 64];
@@ -431,7 +475,7 @@ pub(crate) struct Plan {
 /// The runs of `base` and `new` if `new` has enough encoded runs the base does not hold.
 pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
     // The runs are part of `new`.
-    if new.len() < MIN_TOTAL || !may_have_enough(new) {
+    if new.len() < MIN_TOTAL || !may_have_enough(new) || !may_reach(new, MIN_TOTAL.max(new.len() / MIN_SHARE)) {
         return None;
     }
     let enough = |chars: usize| chars >= MIN_TOTAL && chars >= new.len() / MIN_SHARE;
@@ -642,6 +686,46 @@ mod tests {
                 assert_eq!(found[0].plain, &plain[..2999]);
             }
         }
+    }
+
+    /// The prefilter passes wherever the runs reach a total: runs of all layouts and lengths
+    /// around `MIN_RUN`, at every alignment to its blocks, among words and stretches of
+    /// characters, padding and separators that are no runs.
+    #[test]
+    fn prefilter_passes_every_run() {
+        let plain = sample(4000, 3);
+        let mut x = 11u32;
+        let mut rand = |n: usize| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (x >> 8) as usize % n
+        };
+        let layouts = [(0, Separator::None), (76, Separator::CrLf), (64, Separator::Lf), (76, Separator::Escaped)];
+        let mut tested = 0;
+        for _ in 0..300 {
+            let mut data = Vec::new();
+            for _ in 0..=rand(6) {
+                match rand(4) {
+                    0 => data.extend_from_slice(&b"words and more words, ".repeat(rand(40))),
+                    1 => data.extend((0..rand(400)).map(|k| b"Ab9+/=\n\r\\"[(k * 5 + rand(3)) % 9])),
+                    _ => {
+                        let (line, separator) = layouts[rand(4)];
+                        let len = [150, 189, 190, 191, 192, 250, 3000][rand(7)];
+                        write_run(&plain[..len], line, separator, rand(2) == 0, &mut data);
+                        data.extend_from_slice(&b" \"\n"[rand(3)..][..1]);
+                    }
+                }
+            }
+            let found = runs(&data);
+            assert!(found.iter().all(|r| data[r.start..r.end].iter().all(|&b| IN_RUN[usize::from(b)])));
+            let total: usize = found.iter().map(|r| r.end - r.start).sum();
+            if total > 0 {
+                assert!(may_reach(&data, total), "{total}");
+                tested += 1;
+            }
+        }
+        assert!(tested > 100, "{tested}");
+        assert!(!may_reach(&b"the quick brown fox ".repeat(100), 1));
+        assert!(!may_reach(&[b'A'; 255], 1) && may_reach(&[b'A'; 256], 256) && !may_reach(&[b'A'; 256], 257));
     }
 
     #[test]
