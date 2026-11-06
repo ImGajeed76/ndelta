@@ -236,6 +236,10 @@ struct Pick<'s, const RAW: bool> {
     anchor: Option<usize>,
     /// [`Parser::returns`].
     returns: (u32, u32),
+    /// What covering each of the `skipped` positions before `i` adds to a score, for the lazy
+    /// step's look-ahead: a copy there extended back over them leaves none of them a literal.
+    ease: i64,
+    skipped: usize,
     /// The best score so far (before the first, the least that counts) and its candidate
     /// (length 0: none).
     score: i64,
@@ -263,7 +267,7 @@ impl<const RAW: bool> Pick<'_, RAW> {
         }
         let len_bits = 2 * i64::from(usize::BITS - len.leading_zeros());
         #[allow(clippy::cast_possible_wrap)]
-        let gain = len as i64 * 8;
+        let gain = len as i64 * 8 + self.covered(back);
         // No source costs less than the cursor's three bits.
         if gain - len_bits - 3 < self.score {
             return;
@@ -293,7 +297,7 @@ impl<const RAW: bool> Pick<'_, RAW> {
     #[inline(always)]
     fn offer_raw(&mut self, src: Src, len: usize, back: usize) {
         #[allow(clippy::cast_possible_wrap)]
-        let gain = len as i64 * 8;
+        let gain = len as i64 * 8 + self.covered(back);
         #[allow(clippy::cast_possible_wrap)]
         let head = 8 * (crate::raw::op_len(len) + 1) as i64;
         if gain - head < self.score {
@@ -316,6 +320,13 @@ impl<const RAW: bool> Pick<'_, RAW> {
             self.score = score;
             self.best = Cand { src, len, back };
         }
+    }
+
+    /// What covering `back` positions before `i` adds to a score ([`Pick::ease`]).
+    #[inline(always)]
+    #[allow(clippy::cast_possible_wrap)]
+    fn covered(&self, back: usize) -> i64 {
+        self.ease * back.min(self.skipped) as i64
     }
 
     /// Offers the base at `p`, if it is no repeat, extended back over the literals before.
@@ -3151,22 +3162,27 @@ impl Parser<'_> {
     }
 
     /// [`Parser::best_greedy`] with this level's prices.
-    fn best_greedy_priced(&self, i: usize, pending: usize, search: bool, anchor: Option<usize>, bar: i64) -> Option<(i64, Cand)> {
+    fn best_greedy_priced(&self, i: usize, pending: usize, search: bool, anchor: Option<usize>, bar: i64, skipped: usize) -> Option<(i64, Cand)> {
         if self.cfg.raw_prices {
-            self.best_greedy::<true>(i, pending, search, anchor, bar)
+            self.best_greedy::<true>(i, pending, search, anchor, bar, skipped)
         } else {
-            self.best_greedy::<false>(i, pending, search, anchor, bar)
+            self.best_greedy::<false>(i, pending, search, anchor, bar, skipped)
         }
     }
 
     /// The best-scoring copy at `i` by the greedy parser's estimate if it scores at least
-    /// `bar`, with the literals from `pending` on: score and candidate. The indexes are looked
+    /// `bar`, with the literals from `pending` on: score and candidate. For the lazy step,
+    /// `skipped` positions before `i` were passed over: a copy extended back over them scores
+    /// [`LAZY_MARGIN`] more for each it covers, the literal it saves. The indexes are looked
     /// into only with `search`, and not when a repeat already matches `REP_ENOUGH` bytes.
     ///
     /// Candidates below `bar` are dropped before they are extended back or scored in full:
     /// the pick is the same whenever it reaches `bar` (the last of the highest scores either
     /// way), and the caller asks only whether it does. The early drops are upper bounds of the
-    /// score at both prices (raw: for matches under 1 KiB; `nice` is 64 at the greedy levels).
+    /// score at both prices (raw: for matches under 1 KiB; `nice` is 64 at the greedy levels)
+    /// without what covering skipped positions adds: a look-ahead candidate reaches the bar by
+    /// its bytes first (counting that too extended many more back, +5% of level 1's encode on
+    /// heavy text for a tenth of the gain).
     #[inline(never)]
     fn best_greedy<const RAW: bool>(
         &self,
@@ -3175,6 +3191,7 @@ impl Parser<'_> {
         search: bool,
         anchor: Option<usize>,
         bar: i64,
+        skipped: usize,
     ) -> Option<(i64, Cand)> {
         let (base, new) = (self.base, self.new);
         let mut st = self.st;
@@ -3193,6 +3210,8 @@ impl Parser<'_> {
             st: &st,
             anchor,
             returns: self.returns,
+            ease: if skipped > 0 { LAZY_MARGIN } else { 0 },
+            skipped,
             score: bar,
             best: Cand {
                 src: Src::Rep(0),
@@ -3331,8 +3350,12 @@ impl Parser<'_> {
                 .find(|a| a.0 == j)
             {
                 Some(&(_, found)) if search => found,
-                _ => parser.best_greedy_priced(j, pending, search, aligned.map(|p| p + (j - i)), bar),
+                _ => parser.best_greedy_priced(j, pending, search, aligned.map(|p| p + (j - i)), bar, j - i),
             };
+            // A looked-ahead pick is kept scored as at its own position, where the parse may
+            // move.
+            #[allow(clippy::cast_possible_wrap)]
+            let own = |found: Option<(i64, Cand)>, k: usize| found.map(|(s, c)| (s - LAZY_MARGIN * c.back.min(k) as i64, c));
             let found = at(self, &ahead, i, least);
             if indexed <= i {
                 self.target_index.insert(self.new, i);
@@ -3346,7 +3369,7 @@ impl Parser<'_> {
             if self.cfg.lazy && c.len < self.cfg.nice && i + 1 < n {
                 let next = at(self, &ahead, i + 1, score + LAZY_MARGIN + 1);
                 let kept = if search { i + 1 } else { usize::MAX };
-                ahead = [(kept, next), (usize::MAX, None)];
+                ahead = [(kept, own(next, 1)), (usize::MAX, None)];
                 if next.is_some_and(|(next_score, _)| next_score > score + LAZY_MARGIN) {
                     self.misses = 0;
                     i += 1;
@@ -3360,7 +3383,7 @@ impl Parser<'_> {
                     }
                     let after = at(self, &ahead, i + 2, score + 2 * LAZY_MARGIN + 1);
                     if search {
-                        ahead[1] = (i + 2, after);
+                        ahead[1] = (i + 2, own(after, 2));
                     }
                     if after.is_some_and(|(s2, _)| s2 > score + 2 * LAZY_MARGIN) {
                         self.misses = 0;
