@@ -5016,15 +5016,11 @@ impl<'a> Shared<'a> {
         if self.abandoned() {
             return None;
         }
-        let absolute: Ops = parsed
-            .iter()
-            .zip(cursors)
-            .flat_map(|((ops, _), &cursor)| absolute_ops(ops, cursor))
-            .collect();
+        let windows: Vec<_> = parsed.iter().zip(cursors).map(|((ops, _), &cursor)| (&ops[..], cursor)).collect();
         let mut cfg = self.config_for(new);
         cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
         cfg.approx_copies = parsed.iter().any(|p| p.1.approx_copies);
-        let ops = canonical_ops(&absolute, 0);
+        let ops = joined_ops(&windows, 0);
         let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, None, (false, cfg.price_joins), threads);
         Some((coding, timed.map(|t| t.time)))
     }
@@ -5048,15 +5044,11 @@ impl<'a> Shared<'a> {
                 times: (None, None),
             };
         }
-        // Taken by the joined coding and dropped once canonical: one op list of all the new
-        // data less at the peak, while the windows are coded too.
-        let absolute: crate::sync::Lock<Option<Ops>> = crate::sync::Lock::new(Some(
-            parsed
-                .iter()
-                .zip(cursors)
-                .flat_map(|((ops, _, _), &cursor)| absolute_ops(ops, cursor))
-                .collect(),
-        ));
+        // Taken by the joined coding: one op list of all the new data less at the peak, while
+        // the windows are coded too.
+        let windows: Vec<_> = parsed.iter().zip(cursors).map(|((ops, _, _), &cursor)| (&ops[..], cursor)).collect();
+        let joined: crate::sync::Lock<Option<Ops>> = crate::sync::Lock::new(Some(joined_ops(&windows, 0)));
+        drop(windows);
         // Approximate copies in any window can only be coded as such.
         let mut joined_cfg = self.config_for(new);
         joined_cfg.approx_parse = parsed.iter().any(|p| p.1.approx_parse);
@@ -5069,7 +5061,7 @@ impl<'a> Shared<'a> {
         // take the others).
         let codings = crate::parallel(starts.len() + 1, threads, |k| {
             if k == 0 {
-                let ops = canonical_ops(&absolute.lock().take().unwrap_or_default(), 0);
+                let ops = joined.lock().take().unwrap_or_default();
                 return self.code_ops_priced(new, &ops, 0, joined_cfg, None, (false, joined_cfg.price_joins), 1);
             }
             let taken = parsed[k - 1]
@@ -5168,15 +5160,12 @@ impl<'a> Shared<'a> {
         let groups = count.div_ceil(g);
         let (joined, joined_timed): (Vec<_>, Vec<_>) = crate::parallel(groups, threads, |k| {
             let range = k * g..((k + 1) * g).min(count);
-            let absolute: Ops = range
-                .clone()
-                .flat_map(|j| absolute_ops(&parsed[j].0, cursors[j]))
-                .collect();
+            let windows: Vec<_> = range.clone().map(|j| (&parsed[j].0[..], cursors[j])).collect();
             let mut cfg = self.config_for(window(k, g));
             cfg.approx_parse = range.clone().any(|j| parsed[j].1.approx_parse);
             cfg.approx_copies = range.clone().any(|j| parsed[j].1.approx_copies);
             let cursor = cursors[range.start];
-            let ops = canonical_ops(&absolute, cursor);
+            let ops = joined_ops(&windows, cursor);
             self.code_ops_timed(window(k, g), &ops, cursor, cfg, None, true)
         })
         .into_iter()
@@ -5614,24 +5603,56 @@ fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
     let mut st = State::at(cursor);
     let mut out: Ops = Vec::with_capacity(absolute.len());
     for &(src, len) in absolute {
-        let src = src.map(|src| st.canonical(src));
-        // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
-        let src = src.filter(|&src| len >= st.min_len(src));
-        match src {
-            None => {
-                st.push_literals(len);
-                match out.last_mut() {
-                    Some((None, run)) => *run += len,
-                    _ => out.push((None, len)),
-                }
-            }
-            Some(src) => {
-                st.apply(src, len);
-                out.push((Some(src), len));
-            }
+        push_canonical(&mut st, &mut out, src, len);
+    }
+    out
+}
+
+/// [`canonical_ops`] of the absolute operations of consecutive windows, without that list of
+/// absolute operations between, as large as this one (a quarter of a joined group's memory in
+/// heavily changed executables at level 1).
+fn joined_ops(windows: &[Window<'_>], cursor: usize) -> Ops {
+    let mut st = State::at(cursor);
+    let mut out: Ops = Vec::with_capacity(windows.iter().map(|w| w.0.len()).sum());
+    for &(ops, at) in windows {
+        let mut from = State::at(at);
+        for &(src, len) in ops {
+            let Some(src) = src else {
+                from.push_literals(len);
+                push_canonical(&mut st, &mut out, None, len);
+                continue;
+            };
+            let abs = from.base_offset(src).map_or(src, Src::Base);
+            from.apply(src, len);
+            push_canonical(&mut st, &mut out, Some(abs), len);
         }
     }
     out
+}
+
+/// A window's operations and the cursor they start from.
+type Window<'o> = (&'o [(Option<Src>, usize)], usize);
+
+/// Appends the absolute operation `(src, len)` to `out` in its cheapest form after the state
+/// `st`.
+#[inline]
+fn push_canonical(st: &mut State, out: &mut Ops, src: Option<Src>, len: usize) {
+    let src = src.map(|src| st.canonical(src));
+    // A short repeat may have lost its repeat slot; it cannot be coded as a distance.
+    let src = src.filter(|&src| len >= st.min_len(src));
+    match src {
+        None => {
+            st.push_literals(len);
+            match out.last_mut() {
+                Some((None, run)) => *run += len,
+                _ => out.push((None, len)),
+            }
+        }
+        Some(src) => {
+            st.apply(src, len);
+            out.push((Some(src), len));
+        }
+    }
 }
 
 /// bsdiff's approximate copies in this format: where two base copies lie on one diagonal
