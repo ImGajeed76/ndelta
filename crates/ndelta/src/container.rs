@@ -1317,14 +1317,15 @@ fn base_tokens(data: &[u8], start: usize, len: usize, png: bool) -> Option<Vec<u
 }
 
 /// A base stream's plain text and packed tokens to guess from: its plain text from `plain`
-/// where given (as the expanded base holds it), else inflated again.
-fn follow_source<'p>(data: &[u8], (start, len, png): (usize, usize, bool), plain: Option<&'p [u8]>) -> Option<(alloc::borrow::Cow<'p, [u8]>, Vec<u32>)> {
+/// where given (as the expanded base holds it), else inflated again (into room for the `size`
+/// bytes it had, not grown by doubling).
+fn follow_source<'p>(data: &[u8], (start, len, png, size): (usize, usize, bool, usize), plain: Option<&'p [u8]>) -> Option<(alloc::borrow::Cow<'p, [u8]>, Vec<u32>)> {
     let tokens = base_tokens(data, start, len, png)?;
     let plain = if let Some(p) = plain {
         p.into()
     } else {
         let raw = raw_deflate(data, start, len, png)?;
-        ndelta_deflate::inflate::inflate(&raw, MAX_STREAM_PLAIN).ok()?.plain.into()
+        ndelta_deflate::inflate::inflate_sized(&raw, MAX_STREAM_PLAIN, size).ok()?.plain.into()
     };
     Some((plain, tokens))
 }
@@ -1553,13 +1554,13 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     idat_frame(&zlib, &sizes)
 }
 
-/// Where one of the base's streams is (start, length, whether a PNG's), and its plain text
-/// in the expanded base if that is the stream's own (not remapped).
-type Place<'a> = ((usize, usize, bool), Option<&'a [u8]>);
+/// Where one of the base's streams is (start, length, whether a PNG's, length of its plain
+/// text), and its plain text in the expanded base if that is the stream's own (not remapped).
+type Place<'a> = ((usize, usize, bool, usize), Option<&'a [u8]>);
 
 /// The [`Place`]s of the base's streams at `places`, their plain texts at `ranges` of
 /// `base_plain` (where it still holds them), the streams `remaps` names remapped.
-fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
+fn own_places<'p>(places: &[(usize, usize, bool, usize)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
     let mut remapped: Vec<usize> = remaps.iter().map(|r| r.0).collect();
     remapped.sort_unstable();
     places
@@ -1852,7 +1853,7 @@ pub(crate) fn decode(
     let threads = crate::decode_cores();
     let mut base_streams = streams(base, scan, threads, None);
     // Where the base's streams are, for those the corrections guess from.
-    let places: Vec<(usize, usize, bool)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png())).collect();
+    let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     for &(k, kind, table) in remaps {
