@@ -881,7 +881,7 @@ fn rela_ranges(data: &(impl Bytes + ?Sized)) -> Vec<(usize, usize)> {
             ranges.push((offset, end));
         }
     }
-    ranges.sort_unstable();
+    crate::sort_ranges(&mut ranges);
     let mut last = 0;
     ranges.retain(|&(start, end)| {
         let apart = start >= last;
@@ -1334,7 +1334,7 @@ fn info_layout(info: &[u8], index: (usize, usize)) -> Option<InfoLayout> {
     let lsda = (first, first + last.saturating_sub(first) / 8 * 8);
     ranges.push(lsda);
     ranges.retain(|r| r.0 < r.1);
-    ranges.sort_unstable();
+    crate::sort_ranges(&mut ranges);
     let apart = ranges.windows(2).all(|w| w[0].1 <= w[1].0) && ranges.last().is_none_or(|r| r.1 <= info.len());
     apart.then_some(InfoLayout { commons, pages, lsda })
 }

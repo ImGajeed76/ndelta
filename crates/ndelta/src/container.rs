@@ -1634,7 +1634,7 @@ type Place<'a> = ((usize, usize, bool, usize), Option<&'a [u8]>);
 /// `base_plain` (where it still holds them), the streams `remaps` names remapped.
 fn own_places<'p>(places: &[(usize, usize, bool, usize)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
     let mut remapped: Vec<usize> = remaps.iter().map(|r| r.0).collect();
-    remapped.sort_unstable();
+    crate::sort_indices(&mut remapped);
     places
         .iter()
         .zip(ranges)
@@ -1654,7 +1654,7 @@ fn followed_plains(
     remaps: &[RemapTable<'_>],
 ) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
     let mut kept: Vec<usize> = followed.iter().copied().filter(|&k| k < ranges.len() && remaps.iter().all(|r| r.0 != k)).collect();
-    kept.sort_unstable();
+    crate::sort_indices(&mut kept);
     kept.dedup();
     if kept.iter().map(|&k| ranges[k].len()).sum::<usize>() > base_plain.len() / 2 {
         return (base_plain, ranges);

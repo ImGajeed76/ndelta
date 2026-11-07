@@ -173,6 +173,38 @@ pub(crate) const fn is_core(first: u8) -> bool {
     first & 1 == 1 || first & 3 == 2
 }
 
+/// Sorts `v` through the `u64` sort the crate's other sorts share: each element type a sort is
+/// instantiated for costs the decoder about 3 KB.
+#[cfg(feature = "containers")]
+pub(crate) fn sort_indices(v: &mut [usize]) {
+    let mut keys: Vec<u64> = v.iter().map(|&k| k as u64).collect();
+    keys.sort_unstable();
+    for (k, key) in v.iter_mut().zip(keys) {
+        *k = usize::try_from(key).unwrap_or(usize::MAX);
+    }
+}
+
+/// Sorts the pairs `v` as [`sort_indices`] sorts indices (pairs of values below 2^32 as one
+/// key; others, which no file below 4 GiB has, by insertion).
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn sort_ranges(v: &mut [(usize, usize)]) {
+    if v.iter().all(|&(a, b)| (a as u64) >> 32 == 0 && (b as u64) >> 32 == 0) {
+        let mut keys: Vec<u64> = v.iter().map(|&(a, b)| (a as u64) << 32 | b as u64).collect();
+        keys.sort_unstable();
+        for (r, key) in v.iter_mut().zip(keys) {
+            *r = ((key >> 32) as usize, key as u32 as usize);
+        }
+    } else {
+        for k in 1..v.len() {
+            let mut j = k;
+            while j > 0 && v[j - 1] > v[j] {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
+}
+
 /// The delta, if it is a core one.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
     let &first = delta.first().ok_or(Error::Truncated)?;
