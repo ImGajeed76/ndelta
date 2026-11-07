@@ -1,6 +1,7 @@
 //! Many small decodes in one process, as a version store reads them: every delta of a list
 //! decoded in turn, `ROUNDS` times, by the plain functions or by one reused `Decoder`;
-//! allocations counted over the decodes, every output checked.
+//! allocations counted over the decodes, and the most bytes held at once (inputs included), every
+//! output checked.
 //!
 //! Usage: decloop pairs <list: lines "base delta new"> plain|reuse|load
 //!        decloop history <list: lines "dir n"> plain|reuse|load (dir/d0.. dir/d<n-1> written by
@@ -14,6 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes allocated and not yet freed, and the most there were.
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Allocations of at least this many bytes are printed with a backtrace (env `BIG`), once counting starts.
 static BIG: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -24,6 +28,7 @@ thread_local! {
 fn note(size: usize) {
     ALLOCS.fetch_add(1, Relaxed);
     BYTES.fetch_add(size, Relaxed);
+    PEAK.fetch_max(LIVE.fetch_add(size, Relaxed) + size, Relaxed);
     if size >= BIG.load(Relaxed) && !INSIDE.with(|i| i.replace(true)) {
         eprintln!("ALLOC {size}\n{}", std::backtrace::Backtrace::force_capture());
         INSIDE.with(|i| i.set(false));
@@ -44,11 +49,13 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        LIVE.fetch_sub(layout.size(), Relaxed);
         note(size);
         // SAFETY: as the caller's contract.
         unsafe { System.realloc(ptr, layout, size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Relaxed);
         // SAFETY: as the caller's contract.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -130,9 +137,10 @@ fn report(n: usize, bytes: usize, a0: usize, b0: usize) {
     BIG.store(usize::MAX, Relaxed);
     let (a, b) = (ALLOCS.load(Relaxed) - a0, BYTES.load(Relaxed) - b0);
     println!(
-        "{n} decodes, {bytes} B out; {a} allocations ({:.1} per decode), {b} B allocated ({:.0} per decode)",
+        "{n} decodes, {bytes} B out; {a} allocations ({:.1} per decode), {b} B allocated ({:.0} per decode), at most {} B held",
         a as f64 / n.max(1) as f64,
-        b as f64 / n.max(1) as f64
+        b as f64 / n.max(1) as f64,
+        PEAK.load(Relaxed)
     );
 }
 
