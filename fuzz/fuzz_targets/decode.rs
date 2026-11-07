@@ -394,6 +394,63 @@ fn macho_unwind_base() -> &'static [u8] {
     BASE.get_or_init(|| macho_unwind(0))
 }
 
+/// An x86-64 PE32+ image with unwind data for 200 functions, those from the 50th on `shift`
+/// bytes later: one section (its addresses its file offsets) holding, per function, an unwind
+/// record, every other one with a handler and a C++ `FuncInfo` (unwind and IP-to-state maps),
+/// then the exception table.
+#[allow(clippy::cast_possible_truncation)]
+fn pe_unwind(shift: u32) -> Vec<u8> {
+    let n = 200u32;
+    let mut d = vec![0u8; 0x400];
+    d[..2].copy_from_slice(b"MZ");
+    d[0x3c] = 0x40;
+    d[0x40..0x44].copy_from_slice(b"PE\0\0");
+    d[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes());
+    d[0x46] = 1;
+    d[0x54] = 0xf0;
+    d[0x58..0x5a].copy_from_slice(&0x20bu16.to_le_bytes());
+    d[0x58 + 108] = 16;
+    let mut functions = Vec::new();
+    for k in 0..n {
+        let begin = 0x1_0000 + 96 * k + 8 * (k * k % 5) + if k >= 50 { shift } else { 0 };
+        let record = d.len() as u32;
+        if k % 2 == 0 {
+            let info = record + 16;
+            d.extend_from_slice(&[0x09, 4, 2, 0, 0x04, 0x02, 0x00, 0x03]);
+            d.extend_from_slice(&0x2000u32.to_le_bytes());
+            d.extend_from_slice(&info.to_le_bytes());
+            let (states, ips) = (2 + k % 3, 3 + k % 4);
+            let fields = [0x1993_0522, states, info + 40, 0, 0, ips, info + 40 + 8 * states, 0, 0, 0];
+            d.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
+            for j in 0..states {
+                d.extend([j.wrapping_sub(1), begin + 0x40 + 8 * j].iter().flat_map(|v| v.to_le_bytes()));
+            }
+            for j in 0..ips {
+                d.extend([begin + 6 * j * j, j.wrapping_sub(1)].iter().flat_map(|v| v.to_le_bytes()));
+            }
+        } else {
+            d.extend_from_slice(&[0x01, 4, 1, 0, 0x04, 0x02, 0, 0]);
+        }
+        functions.push((begin, begin + 80, record));
+    }
+    let pdata = d.len();
+    d.extend(functions.iter().flat_map(|&(b, e, r)| [b, e, r]).flat_map(u32::to_le_bytes));
+    let size = (d.len() - 0x400) as u32;
+    d[0x58 + 136..0x58 + 140].copy_from_slice(&(pdata as u32).to_le_bytes());
+    d[0x58 + 140..0x58 + 144].copy_from_slice(&(12 * n).to_le_bytes());
+    let section = 0x58 + 0xf0;
+    for (k, v) in [size, 0x400, size, 0x400].iter().enumerate() {
+        d[section + 8 + 4 * k..section + 12 + 4 * k].copy_from_slice(&v.to_le_bytes());
+    }
+    d
+}
+
+/// [`pe_unwind`] unshifted, for filter 13.
+fn pe_unwind_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| pe_unwind(0))
+}
+
 /// Prose of a few hundred words, each used many times: a dictionary with one- and two-byte
 /// codes for the word layer (`0xA0` deltas).
 fn prose_base() -> &'static [u8] {
@@ -455,6 +512,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(go_base(), data);
     check_in_place(unwind_base(), data);
     check_in_place(macho_unwind_base(), data);
+    check_in_place(pe_unwind_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(prose_base(), data, 1 << 24);

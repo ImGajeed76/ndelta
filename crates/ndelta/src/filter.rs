@@ -45,6 +45,8 @@ pub(crate) const DEX_OFFSETS: u64 = 10;
 pub(crate) const ELF_TABLES: u64 = 11;
 /// The unwind tables of Mach-O images ([`macho_tables`]).
 pub(crate) const MACHO_TABLES: u64 = 12;
+/// The PE tables of [`PE_TABLES`] and the unwind data of x86-64 PE images ([`pe_unwind`]).
+pub(crate) const PE_UNWIND: u64 = 13;
 /// Go's function table ([`go_funcs`]): alone, or added to the ARM64, ELF or PE table filter,
 /// which then follows it.
 pub(crate) const GO_FUNCS: u64 = 16;
@@ -430,6 +432,332 @@ pub(crate) fn pe_image(data: &[u8]) -> Option<(u64, u64)> {
     let base = u64::from_le_bytes(*data.get(header + 24..)?.first_chunk()?);
     let size = u64::from(u32_at(data, header + 56)?);
     Some((base, base.checked_add(size)?))
+}
+
+/// A section of a PE image ([`PeLayout`]): its address and the size of its file data, where
+/// that is, and whether it holds code.
+#[derive(Clone, Copy, Debug)]
+struct PeSection {
+    address: u32,
+    raw: usize,
+    raw_size: usize,
+    code: bool,
+}
+
+/// What [`pe_unwind`] reads of an x86-64 PE image's headers: its sections, the file ranges of its
+/// exception table and of the ranges it must leave as they are (the headers, the exception
+/// table, the base relocations), and the file range its rewriting lies in: from the first
+/// section without code that starts before the exception table's end to that end.
+#[derive(Debug)]
+pub(crate) struct PeLayout {
+    sections: Vec<PeSection>,
+    pdata: (usize, usize),
+    fixed: Vec<(usize, usize)>,
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streamed undoing (std) only
+    span: (usize, usize),
+}
+
+impl PeLayout {
+    /// The file offset of `len` bytes at `rva`, if they lie in the file data of a section
+    /// without code, ending no later than the exception table.
+    fn at(&self, rva: u32, len: usize) -> Option<usize> {
+        let s = self.sections.iter().find(|s| !s.code && rva >= s.address && ((rva - s.address) as usize) < s.raw_size)?;
+        let at = s.raw + (rva - s.address) as usize;
+        let end = at.checked_add(len)?;
+        (end <= s.raw + s.raw_size && end <= self.pdata.1).then_some(at)
+    }
+}
+
+/// [`PeLayout`] of an x86-64 PE32+ image with an exception table.
+fn pe_layout(data: &(impl Bytes + ?Sized)) -> Option<PeLayout> {
+    let pdata = pdata_range(data)?;
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    let (count, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
+    let table = pe + 24 + optional;
+    let mut sections = Vec::new();
+    for k in 0..count {
+        let at = table + 40 * k;
+        let size = |k: usize| u32_at(data, at + k).and_then(|v| usize::try_from(v).ok());
+        let (raw_size, raw) = (size(16)?, size(20)?);
+        let raw_size = raw_size.min(data.size().saturating_sub(raw));
+        sections.push(PeSection { address: u32_at(data, at + 12)?, raw, raw_size, code: u32_at(data, at + 36)? & 0x2000_0000 != 0 });
+    }
+    let mut fixed = vec![(0, table + 40 * count), pdata];
+    fixed.extend(pe_directory(data, 5));
+    let start = sections.iter().filter(|s| !s.code && s.raw_size > 0 && s.raw < pdata.1).map(|s| s.raw).min()?;
+    Some(PeLayout { sections, pdata, fixed, span: (start.min(pdata.0), pdata.1) })
+}
+
+/// Sorts `keys` by their top 32 bits, keys with the same top bits in the order they came: a
+/// radix sort, 3 passes of 11 bits (a comparison sort of the unwind data's keys was most of
+/// [`pe_unwind`]'s time, at 8% of a level 1 decode).
+#[allow(clippy::cast_possible_truncation)]
+fn sort_by_high(keys: &mut Vec<u64>) {
+    let mut other = vec![0u64; keys.len()];
+    for shift in [32, 43, 54] {
+        let mut counts = [0usize; 2048];
+        for &k in keys.iter() {
+            counts[(k >> shift) as usize & 2047] += 1;
+        }
+        if counts.contains(&keys.len()) {
+            continue;
+        }
+        let mut at = 0;
+        for c in &mut counts {
+            (*c, at) = (at, at + *c);
+        }
+        for &k in keys.iter() {
+            let slot = &mut counts[(k >> shift) as usize & 2047];
+            other[*slot] = k;
+            *slot += 1;
+        }
+        core::mem::swap(keys, &mut other);
+    }
+}
+
+/// Whether the ranges `ranges` (few) lie apart from each other and from `fixed`, empty ones
+/// aside.
+fn apart(ranges: &[(usize, usize)], fixed: &[(usize, usize)]) -> bool {
+    let overlap = |a: &(usize, usize), b: &(usize, usize)| a.0 < a.1 && b.0 < b.1 && a.0 < b.1 && b.0 < a.1;
+    ranges.iter().enumerate().all(|(k, a)| ranges[k + 1..].iter().chain(fixed).all(|b| !overlap(a, b)))
+}
+
+/// Codes `word`, a reference that is 0 or an address, as its difference from `base` (`forward`),
+/// or back, 0 staying 0 (the address `base` takes the code `0 - base` that no address has).
+fn relative_nonzero(word: &mut [u8; 4], base: u32, forward: bool) {
+    let v = u32::from_le_bytes(*word);
+    let swapped = 0u32.wrapping_sub(base);
+    let out = match (forward, v) {
+        (_, 0) => 0,
+        (true, v) if v == base => swapped,
+        (true, v) => v.wrapping_sub(base),
+        (false, v) if v == swapped => base,
+        (false, v) => v.wrapping_add(base),
+    };
+    *word = out.to_le_bytes();
+}
+
+/// Rewrites the unwind data of an x86-64 PE image that the exception table names ([`pe_layout`])
+/// so that functions that only moved read the same. Its unwind records, each once, by address,
+/// for the first function naming it: per record whose handler data names a C++
+/// (`__CxxFrameHandler3`) `FuncInfo` not named before, the `FuncInfo`'s unwind, try-block and
+/// IP-to-state map offsets relative to its address, and in those maps the IPs, the unwind
+/// actions and the catch handlers' addresses relative to the function's start; then each
+/// record's handler and handler data words and a chained entry's words as steps from the
+/// previous such record's (`forward`), or back: the records first, then the `FuncInfo`s in the
+/// opposite order. Nothing is rewritten that overlaps another record, a `FuncInfo` header other
+/// than its own (for the `FuncInfo`s and maps), the headers, the exception table or the base
+/// relocations, so every record and `FuncInfo` is found again as it was. The exception table
+/// must be as it is unfiltered.
+pub(crate) fn pe_unwind(data: &mut [u8], forward: bool) {
+    if let Some(layout) = pe_layout(data) {
+        pe_unwind_in(data, 0, &layout, forward);
+    }
+}
+
+/// A `FuncInfo` [`pe_unwind`] rewrites: its file offset, its address and its function's start.
+type PeInfo = (usize, u32, u32);
+
+/// File ranges below 4 GiB by start, and the longest's length, for overlap queries; ranges
+/// starting past 4 GiB make every query overlap.
+struct Pieces(Vec<u64>, usize);
+
+impl Pieces {
+    /// The ranges of `keys` ([`Pieces::key`]), each once if `once`.
+    #[inline(never)]
+    fn new(mut keys: Vec<u64>, once: bool) -> Self {
+        sort_by_high(&mut keys);
+        if once {
+            keys.dedup();
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let longest = keys.iter().map(|&k| k as u32 as usize).max().unwrap_or(0);
+        Self(keys, longest)
+    }
+
+    /// The key of the range `(start, end)`: start and length.
+    #[allow(clippy::cast_possible_truncation)]
+    fn key((start, end): (usize, usize)) -> u64 {
+        u32::try_from(start).map_or(u64::MAX, |v| u64::from(v) << 32 | (end - start) as u64)
+    }
+
+    /// Whether `(start, end)` overlaps a range held, apart from one equal to `own`.
+    #[allow(clippy::cast_possible_truncation)]
+    #[inline(never)]
+    fn overlap(&self, (start, end): (usize, usize), own: Option<(usize, usize)>) -> bool {
+        if self.0.last() == Some(&u64::MAX) {
+            return true;
+        }
+        let k = self.0.partition_point(|&p| ((p >> 32) as usize) < end);
+        let mut own = own;
+        self.0[..k]
+            .iter()
+            .rev()
+            .map(|&p| ((p >> 32) as usize, (p >> 32) as usize + (p as u32 as usize)))
+            .take_while(|r| r.0 + self.1 > start)
+            .filter(|r| r.0 < r.1 && start < end && r.1 > start)
+            .any(|r| own.take_if(|o| *o == r).is_none())
+    }
+}
+
+/// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`.
+#[allow(clippy::cast_possible_truncation)]
+fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
+    let word = |data: &[u8], k: usize| k.checked_sub(at).and_then(|k| u32_at(data, k)).unwrap_or(0);
+    // The unwind records by address, each for the first function naming it: file offset, end
+    // of the unwind codes, 0 / 8 / 12 bytes of handler or chained entry, the function's start.
+    let mut keys: Vec<u64> = (layout.pdata.0..layout.pdata.1)
+        .step_by(12)
+        .enumerate()
+        .map(|(k, e)| u64::from(word(data, e + 8)) << 32 | k as u64)
+        .collect();
+    sort_by_high(&mut keys);
+    keys.dedup_by_key(|k| *k >> 32);
+    let mut records = Vec::with_capacity(keys.len());
+    for key in keys {
+        let (rva, first) = ((key >> 32) as u32, layout.pdata.0 + 12 * (key as u32 as usize));
+        let Some(o) = layout.at(rva, 4) else { continue };
+        let (flags, codes) = (data[o - at] >> 3, usize::from(data[o - at + 2]));
+        let q = o + 4 + 2 * ((codes + 1) & !1);
+        let extra = if flags & 3 != 0 { 8 } else if flags & 4 != 0 { 12 } else { 0 };
+        if layout.at(rva, q - o + extra).is_some() {
+            records.push((o, q, extra, word(data, first)));
+        }
+    }
+    let pieces = Pieces::new(records.iter().map(|r| Pieces::key((r.0, r.1 + r.2))).collect(), false);
+    if !forward {
+        record_steps(data, at, layout, (&records, &pieces), false);
+    }
+    // The FuncInfos the records name (all that could be, protected), each rewritten for the
+    // first record naming it (FuncInfos follow their records in address order).
+    let named: Vec<(u32, usize, u32)> =
+        records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }).collect();
+    let headers = Pieces::new(named.iter().map(|n| Pieces::key((n.1, n.1 + 40))).collect(), true);
+    let mut last = 0;
+    let infos: Vec<PeInfo> = named
+        .iter()
+        .filter_map(|&(rva, fo, begin)| {
+            let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
+            last = last.max(rva);
+            first.then_some((fo, rva, begin))
+        })
+        .collect();
+    if forward {
+        for &i in &infos {
+            pe_info(data, at, (layout, &pieces, &headers), i, true);
+        }
+        record_steps(data, at, layout, (&records, &pieces), true);
+    } else {
+        for &i in infos.iter().rev() {
+            pe_info(data, at, (layout, &pieces, &headers), i, false);
+        }
+    }
+}
+
+/// The `FuncInfo` `info` of [`pe_unwind`] rewritten (`forward`), or back: its map offsets if its
+/// header overlaps no record, no other `FuncInfo` header the records name, nor the fixed ranges;
+/// then, if they lie apart from each other and from all of these, the maps' fields.
+#[allow(clippy::cast_possible_truncation)]
+fn pe_info(data: &mut [u8], at: usize, (layout, records, headers): (&PeLayout, &Pieces, &Pieces), (fo, rva, begin): PeInfo, forward: bool) {
+    let word = |data: &[u8], k: usize| k.checked_sub(at).and_then(|k| u32_at(data, k)).unwrap_or(0);
+    let fields = |data: &mut [u8], range: (usize, usize), stride: usize, field: usize, base: u32| {
+        relative_fields(&mut data[range.0 - at..range.1 - at], (stride, field), base, forward);
+    };
+    let header = (fo, fo + 40);
+    if records.overlap(header, None) || headers.overlap(header, Some(header)) || !apart(&[header], &layout.fixed) {
+        return;
+    }
+    if !forward {
+        fields(data, (fo + 8, fo + 32), 8, 0, rva);
+    }
+    // The maps (file range, entry size, field rewritten), and the try-block map's handler arrays.
+    let count = |data: &[u8], k: usize| usize::try_from(word(data, fo + k)).unwrap_or(0).min(1 << 16);
+    let mut maps = Vec::new();
+    for (offset, n, size, field) in [(8, count(data, 4), 8, 4), (24, count(data, 20), 8, 0), (16, count(data, 12), 20, usize::MAX)] {
+        if let Some(m) = layout.at(word(data, fo + offset), n * size) {
+            maps.push((m, m + n * size, size, field));
+        }
+    }
+    if let Some(&(m, end, _, _)) = maps.iter().find(|m| m.3 == usize::MAX) {
+        for t in (m..end).step_by(20).take(16) {
+            let handlers = usize::try_from(word(data, t + 12)).unwrap_or(0).min(1 << 16);
+            if let Some(h) = layout.at(word(data, t + 16), 20 * handlers) {
+                maps.push((h, h + 20 * handlers, 20, 12));
+            }
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = maps.iter().map(|m| (m.0, m.1)).collect();
+    ranges.push(header);
+    if apart(&ranges, &layout.fixed) && !maps.iter().any(|m| records.overlap((m.0, m.1), None) || headers.overlap((m.0, m.1), None)) {
+        for &(start, end, size, field) in maps.iter().filter(|m| m.3 != usize::MAX) {
+            fields(data, (start, end), size, field, begin);
+        }
+    }
+    if forward {
+        fields(data, (fo + 8, fo + 32), 8, 0, rva);
+    }
+}
+
+/// The u32 at `field` of each `stride`-byte entry of `entries` coded relative to `base`
+/// ([`relative_nonzero`], `forward`), or back.
+#[inline(never)]
+fn relative_fields(entries: &mut [u8], (stride, field): (usize, usize), base: u32, forward: bool) {
+    for entry in entries.chunks_mut(stride) {
+        if let Some(w) = entry.get_mut(field..).and_then(<[u8]>::first_chunk_mut::<4>) {
+            relative_nonzero(w, base, forward);
+        }
+    }
+}
+
+/// The record words of [`pe_unwind`] as steps (`forward`), or back: those of each record (file
+/// offset, end of the codes, words after them) apart from every other record and the fixed
+/// ranges.
+fn record_steps(data: &mut [u8], at: usize, layout: &PeLayout, (records, pieces): (&[(usize, usize, usize, u32)], &Pieces), forward: bool) {
+    let mut last = [0u32; 5];
+    for &(o, q, extra, _) in records {
+        let piece = (o, q + extra);
+        if extra == 0 || pieces.overlap(piece, Some(piece)) || !apart(&[piece], &layout.fixed) {
+            continue;
+        }
+        let (first, n) = if extra == 8 { (0, 2) } else { (2, 3) };
+        for k in 0..extra / 4 {
+            if let Some(w) = data.get_mut(q + 4 * k - at..).and_then(<[u8]>::first_chunk_mut::<4>) {
+                step_u32(w, &mut last[first + k % n], forward);
+            }
+        }
+    }
+}
+
+/// Whether `data` is an x86-64 PE image with enough unwind records with handlers for
+/// [`pe_unwind`].
+fn has_pe_unwind(data: &[u8]) -> bool {
+    let Some(layout) = pe_layout(data) else { return false };
+    let mut handlers = 0;
+    let mut last = None;
+    for e in (layout.pdata.0..layout.pdata.1).step_by(12) {
+        let rva = u32_at(data, e + 8).unwrap_or(0);
+        if last == Some(rva) {
+            continue;
+        }
+        last = Some(rva);
+        handlers += usize::from(layout.at(rva, 4).is_some_and(|o| data[o] >> 3 & 3 != 0));
+        if handlers >= UNWIND_MIN_ENTRIES {
+            return true;
+        }
+    }
+    false
+}
+
+/// The PE tables and unwind data of an x86-64 PE image ([`pe_tables`], [`pe_unwind`]): the
+/// unwind data first, while the exception table is as it is.
+fn pe_all(data: &mut [u8], forward: bool) {
+    if forward {
+        pe_unwind(data, true);
+        pe_tables(data, true);
+    } else {
+        pe_tables(data, false);
+        pe_unwind(data, false);
+    }
 }
 
 /// Rewrites the base relocations of a PE32+ image: each block's page as the step from the
@@ -1298,6 +1626,8 @@ enum Table {
     Relocations,
     Unwind(Unwind),
     Macho(MachoUnwind),
+    /// The exception table and the unwind data of [`PE_UNWIND`] ([`Undo::pe`]).
+    PeUnwind,
 }
 
 /// A filter undone on the new data while it is decoded, front to back: each table the filter
@@ -1320,6 +1650,8 @@ pub(crate) struct Undo {
     last: [u32; GO_STEPPED.len()],
     /// What the last [`Undo::advance`] rewrote, about.
     pub(crate) changed: core::ops::Range<usize>,
+    /// The headers [`PE_UNWIND`] reads.
+    pe: Option<PeLayout>,
 }
 
 #[cfg(feature = "std")]
@@ -1329,6 +1661,7 @@ impl Undo {
     /// and Go's function table, or tables that overlap.
     pub(crate) fn plan(choice: Choice, data: &(impl Bytes + ?Sized)) -> Option<Self> {
         let mut tables = Vec::new();
+        let mut pe = None;
         match choice.filter & !GO_FUNCS {
             0 => {}
             ELF_RELA => tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela))),
@@ -1352,6 +1685,23 @@ impl Undo {
                 tables.extend(pdata.map(|(s, e)| (s, e, Table::Pdata)));
                 tables.sort_unstable_by_key(|t| t.0);
             }
+            PE_UNWIND => {
+                // As for the PE tables, and the unwind data's headers too; the exception table
+                // is restored with the unwind data, which reads it.
+                let reads = Reads { data, ranges: core::cell::RefCell::new(Vec::new()) };
+                let layout = pe_layout(&reads);
+                if let Some((s, e)) = pe_directory(data, 5) {
+                    if reads.ranges.borrow().iter().any(|r| r.0 < e && s < r.1) {
+                        return None;
+                    }
+                    tables.push((s, e, Table::Relocations));
+                }
+                if let Some(layout) = layout {
+                    tables.push((layout.span.0, layout.span.1, Table::PeUnwind));
+                    pe = Some(layout);
+                }
+                tables.sort_unstable_by_key(|t| t.0);
+            }
             _ => return None,
         }
         if tables.windows(2).any(|w| w[0].1 > w[1].0) {
@@ -1366,7 +1716,7 @@ impl Undo {
             }
             go_functab(data, at)
         };
-        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()], changed: 0..0 })
+        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()], changed: 0..0, pe })
     }
 
     /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
@@ -1388,6 +1738,12 @@ impl Undo {
                 Table::Relocations => relocation_blocks(range, false),
                 Table::Unwind(u) => unwind_in(range, s, u, false),
                 Table::Macho(m) => macho_in(range, s, m, false),
+                Table::PeUnwind => {
+                    if let Some(layout) = &self.pe {
+                        pdata_entries(&mut range[layout.pdata.0 - s..layout.pdata.1 - s], false);
+                        pe_unwind_in(range, s, layout, false);
+                    }
+                }
             }
             self.restored += 1;
         }
@@ -1479,7 +1835,10 @@ fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
         .iter()
         .all(|&d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
     {
-        Some(PE_TABLES)
+        // The unwind data from the default level on: below it its passes over every function's
+        // maps cost 12-15% of the decode (yazi 26.9.1 PE at level 1: 65M instructions a pass).
+        let unwind = level >= crate::DEFAULT_LEVEL && crate::tune::get("UNWIND", 1) == 1;
+        Some(if unwind && has_pe_unwind(base) && has_pe_unwind(new) { PE_UNWIND } else { PE_TABLES })
     } else if crate::tune::get("UNWIND", 1) == 1 && !arm64 && has_macho_unwind(base) && has_macho_unwind(new) {
         Some(MACHO_TABLES)
     } else if crate::tune::get("UNWIND", 1) == 1 && has_unwind(base) && has_unwind(new) && (rela || !arm64) {
@@ -1511,12 +1870,12 @@ pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES) || filter == GO_FUNCS
+    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
 }
 
 /// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
 pub(crate) const fn never_lost(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES) || filter == GO_FUNCS
+    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
 }
 
 /// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
@@ -1531,6 +1890,7 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
         PE_PDATA => pdata(data, forward),
         ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
+        PE_UNWIND => pe_all(data, forward),
         ELF_TABLES => elf_tables(data, forward),
         MACHO_TABLES => macho_tables(data, forward),
         _ => {}
@@ -1545,8 +1905,9 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
 pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
     let with_go =
-        filter & GO_FUNCS != 0 && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES);
-    if !(ARM64..=MACHO_TABLES).contains(&filter) && !with_go {
+        filter & GO_FUNCS != 0
+            && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND);
+    if !(ARM64..=PE_UNWIND).contains(&filter) && !with_go {
         return Err(Error::Corrupt);
     }
     let mut go = [0; 2];
@@ -1740,7 +2101,82 @@ mod tests {
 
     /// A PE32+ image, one section from 0x400 on its file offsets: Go's function table if `go`,
     /// the exception table, then the base relocations.
-    fn pe(rng: &mut Rng, go: bool) -> (Vec<u8>, Choice) {
+    /// Unwind data at the end of `out` (its file offsets taken as addresses) for functions
+    /// starting at `begins`, returning each one's unwind record: records with and without
+    /// handlers, some shared and some chained, C++ `FuncInfo`s (some shared by the next
+    /// function, as funclets share them) with unwind, IP-to-state and try-block maps and
+    /// handler arrays, and records whose handler has no data before the next record.
+    fn pe_unwind_data(out: &mut Vec<u8>, begins: &[u32], rng: &mut Rng) -> Vec<u32> {
+        let mut records = Vec::new();
+        let mut info = 0u32;
+        for (k, &begin) in begins.iter().enumerate() {
+            if k > 0 && rng.below(6) == 0 {
+                records.push(records[k - 1]);
+                continue;
+            }
+            out.resize(out.len().next_multiple_of(4), 0);
+            let at = out.len() as u32;
+            records.push(at);
+            let codes = rng.below(5);
+            let kind = rng.below(8);
+            let flags: u8 = match kind {
+                0 if k > 0 => 4,
+                1..=5 => 1,
+                _ => 0,
+            };
+            out.extend_from_slice(&[1 | flags << 3, rng.below(20) as u8, codes as u8, 0]);
+            out.extend((0..2 * ((codes + 1) & !1)).map(|_| rng.below(256) as u8));
+            match flags {
+                4 => {
+                    for v in [begins[k - 1], begins[k - 1] + 16, records[k - 1]] {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                1 => {
+                    out.extend_from_slice(&(0x2000 + 0x10 * rng.below(3) as u32).to_le_bytes());
+                    if kind == 5 {
+                        continue;
+                    }
+                    if info != 0 && rng.below(3) == 0 {
+                        out.extend_from_slice(&info.to_le_bytes());
+                        continue;
+                    }
+                    info = (out.len() + 4) as u32;
+                    out.extend_from_slice(&info.to_le_bytes());
+                    let (states, ips, tries) = (1 + rng.below(6) as u32, 1 + rng.below(10) as u32, rng.below(3) as u32);
+                    let maps = info + 40;
+                    let fields = [0x1993_0522, states, maps, tries, maps + 8 * states, ips, maps + 8 * states + 20 * tries, 0, 0, 0];
+                    for v in fields {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    for j in 0..states {
+                        let action = if rng.below(3) == 0 { 0 } else { begin + 0x40 + 16 * j };
+                        out.extend_from_slice(&j.wrapping_sub(1).to_le_bytes());
+                        out.extend_from_slice(&action.to_le_bytes());
+                    }
+                    let handlers = maps + 8 * (states + ips) + 20 * tries;
+                    for j in 0..tries {
+                        for v in [j, j, j + 1, 1, handlers + 20 * j] {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    for j in 0..ips {
+                        out.extend_from_slice(&(begin + 4 * j * j).to_le_bytes());
+                        out.extend_from_slice(&j.wrapping_sub(1).to_le_bytes());
+                    }
+                    for j in 0..tries {
+                        for v in [0, 0x5000, 0, begin + 0x80 + j, 0x28] {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        records
+    }
+
+    fn pe(rng: &mut Rng, go: bool, unwind: bool) -> (Vec<u8>, Choice) {
         let mut out = vec![0u8; 0x400];
         put(&mut out, 0, b"MZ");
         out[0x3c] = 0x40;
@@ -1754,14 +2190,24 @@ mod tests {
         out.extend(rng.filler(4000));
         let go_at = if go { go_table(&mut out, 50 + rng.below(200), rng) } else { 0 };
         out.extend(rng.filler(4000));
-        let pdata = out.len();
+        let mut functions = Vec::new();
         let mut begin = 0x1000u32;
-        for _ in 0..rng.below(500) {
+        for _ in 0..if unwind { 200 + rng.below(300) } else { rng.below(500) } {
             let end = begin + 1 + rng.below(300) as u32;
-            for v in [begin, end, 0x9000 + begin / 4] {
+            functions.push((begin, end, 0x9000 + begin / 4));
+            begin = end + rng.below(16) as u32;
+        }
+        if unwind {
+            let begins: Vec<u32> = functions.iter().map(|f| f.0).collect();
+            for (f, record) in functions.iter_mut().zip(pe_unwind_data(&mut out, &begins, rng)) {
+                f.2 = record;
+            }
+        }
+        let pdata = out.len();
+        for (begin, end, record) in functions {
+            for v in [begin, end, record] {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            begin = end + rng.below(16) as u32;
         }
         let pdata_end = out.len();
         out.extend(rng.filler(4000));
@@ -1785,7 +2231,8 @@ mod tests {
         for (k, v) in [size, 0x400, size, 0x400].iter().enumerate() {
             put(&mut out, section + 8 + 4 * k, &v.to_le_bytes());
         }
-        let filter = if go { PE_TABLES | GO_FUNCS } else { PE_TABLES };
+        let tables = if unwind { PE_UNWIND } else { PE_TABLES };
+        let filter = if go { tables | GO_FUNCS } else { tables };
         (out, Choice { filter, go: [0, go_at] })
     }
 
@@ -1937,6 +2384,24 @@ mod tests {
         (out, Choice { filter: MACHO_TABLES, go: [0; 2] })
     }
 
+    /// The PE unwind filter rewrites the unwind data and comes back, alone and with the PE tables.
+    #[test]
+    fn pe_unwind_data_comes_back() {
+        let mut rng = Rng(0xbb67_ae85_84ca_a73b);
+        for _ in 0..20 {
+            let (plain, choice) = pe(&mut rng, false, true);
+            assert!(has_pe_unwind(&plain));
+            let mut data = plain.clone();
+            pe_unwind(&mut data, true);
+            assert_ne!(data, plain);
+            pe_unwind(&mut data, false);
+            assert_eq!(data, plain);
+            choice.apply(&mut data, 1, true);
+            choice.apply(&mut data, 1, false);
+            assert_eq!(data, plain);
+        }
+    }
+
     /// The Mach-O filter finds the tables, makes the FDEs of functions that only moved read
     /// the same (code addresses 0), and comes back.
     #[test]
@@ -2019,7 +2484,7 @@ mod tests {
         for case in 0..400 {
             let (plain, choice) = match case % 3 {
                 0 => elf(&mut rng, case % 4 == 0, case % 6 < 3),
-                1 => pe(&mut rng, case % 4 == 1),
+                1 => pe(&mut rng, case % 4 == 1, case % 6 < 3),
                 _ => {
                     let n = 64 + rng.below(300);
                     macho(&mut rng, case % 4 == 2, n)

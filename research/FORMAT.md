@@ -776,15 +776,17 @@ unwind table index of at least 64 entries (above the default level ARM64 images 
 relocation tables get filter 1 instead where smaller); encoders write filter 6 only where they
 do not. Filter 12: the unwind tables of Mach-O images (below), at every level from 1 when
 both base and new have more than 64 functions in `__unwind_info` (above the default level
-ARM64 images get filter 1 instead where smaller).
+ARM64 images get filter 1 instead where smaller). Filter 13: the unwind data of x86-64 PE
+images and then filter 7 (below), from the default level on when both base and new have at
+least 64 unwind records with handlers; encoders write filter 7 where they do not.
 Filter 16: Go's function table (below), at levels 1 to 3 when both base and new are
-executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11 or 12 (17, 22,
-23, 27, 28), which then comes after it. Filter 8: the
+executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11, 12 or 13 (17,
+22, 23, 27, 28, 29), which then comes after it. Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 16, 17, 22, 23, 27 or 28), for filters 3 and 9 the maps
-(below), for filters 16 to 28 two varints (the offsets of Go's header in the base and in the
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28 or 29), for filters 3 and 9 the maps
+(below), for filters 16 to 29 two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
@@ -908,6 +910,54 @@ differences from the previous entry's (the first's from 0), with or without the 
 Back: the index first, then the rest of `__unwind_info` with the layout read from it, then
 `__eh_frame` with the functions read from the restored section. The load commands and
 `__unwind_info`'s header stay.
+
+**Filter 13 (PE unwind data)**: forward, the unwind data (below), then filter 7; back,
+filter 7, then the unwind data. In an image filter 2 applies to (its exception table as
+there), with the section table as for filter 2, an address range of `len` bytes at RVA `r`
+lies in the file at `PointerToRawData + r - VirtualAddress` of the first section without
+`IMAGE_SCN_MEM_EXECUTE` whose `VirtualAddress <= r < VirtualAddress + SizeOfRawData` (the raw
+size cut to the file), if all of it lies in that section's raw data and ends no later than
+the exception table; else it is *not found*. The *fixed ranges* are the headers (offset 0 to
+the end of the section table), the exception table and the base relocation directory (as
+for filter 7, if any). Two ranges *overlap* if both are non-empty and they share a byte.
+
+*Records*: the exception table's entries' unwind RVAs (u32 at +8), distinct, in increasing
+order, each with the start (u32 at +0) of the first entry naming it; at its 4 bytes found at
+offset `o`: flags `b[o] >> 3`, code count `n = b[o + 2]`, `q = o + 4 + 2 * ((n + 1) & ~1)`, and
+`x` = 8 bytes (handler RVA, handler data word) if `flags & 3`, else 12 (a chained entry) if
+`flags & 4`, else 0; the record is kept if its `q - o + x` bytes from its RVA are found. Its
+*piece* is `o .. q + x`. *FuncInfo candidates*: for each kept record with `x = 8`, in order,
+the data word `w` (u32 at `q + 4`) if its 40 bytes are found (at `f`); the *headers* are their
+ranges `f .. f + 40`, each distinct once. A candidate is *rewritten* if `w` is greater than
+every earlier candidate's word and the u32 at `f` is `0x19930520`, `0x19930521` or
+`0x19930522` (a `__CxxFrameHandler3` FuncInfo), with the record's start `s`.
+
+*Relative coding* of a u32 `v` against `t` (a reference that is 0 or an address): 0 stays 0,
+`v = t` becomes `0 - t`, any other `v` becomes `v - t`; back: 0 stays 0, `0 - t` becomes
+`t`, any other `c` becomes `c + t` (32-bit wrapping).
+
+*A rewritten FuncInfo* at `f` with word `w` and start `s`, if its header overlaps no record
+piece, no header but itself and no fixed range: its three map offsets at `f + 8`, `f + 16`,
+`f + 24` are coded relative to `w`; with them as they are unfiltered, its *maps* are the
+unwind map (`u32 at f + 4` entries of 8 bytes at the offset at `f + 8`, the field at +4: the
+action), the IP-to-state map (`u32 at f + 20` entries of 8 bytes at `f + 24`, the field at
++0: the IP) and the try-block map (`u32 at f + 12` entries of 20 bytes at `f + 16`, no field);
+each count above 65536 counts as 65536, and a map not found is left out. For the first 16
+entries of the try-block map (if found), the handler array of `u32 at +12` entries of 20
+bytes at the offset at +16 (the field at +12: the handler's address), if found. If the
+maps, the handler arrays and the header lie apart from each other and from the fixed
+ranges, and none overlaps a record piece or a header, every field of every entry of the
+unwind map, the IP-to-state map and the handler arrays is coded relative to `s`.
+
+*Record words*: for each kept record with `x > 0` whose piece overlaps no other record piece
+(one equal to it counts as overlapping) and no fixed range, in order, its `x / 4` words after
+`q` become their difference from the same word of the last such record with the same `x`
+(the handler RVA and the data word, or the chained entry's three words; the first's from 0).
+
+Forward: the rewritten FuncInfos in order (each: the maps' fields from the offsets as they
+are, then the offsets), then the record words. Back: the record words first (by summing),
+then the FuncInfos found with the restored words, in the opposite order (each: the offsets,
+then the maps' fields through them).
 
 **Filter 16 (Go function table)**, Go 1.20 and later: the table is found through the
 `pcHeader` at the offset the delta gives for that side (the encoder writes the first one in
