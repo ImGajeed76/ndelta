@@ -5947,7 +5947,7 @@ impl<'a> Shared<'a> {
             // The runs become exact copies and literals, coded as exact parses are (zstd
             // packages at level 3: 152 of 152 segments 2.3-2.9% smaller so; 30 pairs -0.85%,
             // decoded 5x faster). Executables' segments are 0.1-23% literals.
-            let exact = canonical_ops(&exact_runs(base, new, &absolute_ops(ops, cursor)), cursor);
+            let exact = canonical_owned(exact_runs(base, new, &absolute_ops(ops, cursor)), cursor);
             let exact_cfg = Config { approx_parse: false, ..cfg };
             return self.code_ops_with(new, &exact, cursor, exact_cfg, None, (try_approximate, threads), models);
         }
@@ -6181,6 +6181,37 @@ fn canonical_ops(absolute: &[(Option<Src>, usize)], cursor: usize) -> Ops {
         push_canonical(&mut st, &mut out, src, len);
     }
     out
+}
+
+/// [`canonical_ops`] of absolute operations it is given, in their own memory: each makes at
+/// most one, so the list is rewritten from its front (a stored zip's level 3 encode held the
+/// absolute and the canonical list of its 160 MB of operations at once).
+fn canonical_owned(mut ops: Ops, cursor: usize) -> Ops {
+    #[cfg(debug_assertions)]
+    let want = canonical_ops(&ops, cursor);
+    let mut st = State::at(cursor);
+    let mut kept = 0;
+    for k in 0..ops.len() {
+        let (src, len) = ops[k];
+        // As `push_canonical`, into the list's front.
+        let src = src.map(|src| st.canonical(src)).filter(|&src| len >= st.min_len(src));
+        match src {
+            None => {
+                st.push_literals(len);
+                if kept > 0 && ops[kept - 1].0.is_none() {
+                    ops[kept - 1].1 += len;
+                    continue;
+                }
+            }
+            Some(src) => st.apply(src, len),
+        }
+        ops[kept] = (src, len);
+        kept += 1;
+    }
+    ops.truncate(kept);
+    #[cfg(debug_assertions)]
+    debug_assert!(ops == want, "canonical_owned differs from canonical_ops");
+    ops
 }
 
 /// [`canonical_ops`] of the absolute operations of consecutive windows, without that list of
@@ -6691,6 +6722,7 @@ fn approximate(
     };
     let machine = !records_family && !quick;
     if machine && !search {
+        drop(absolute);
         return clearly_smaller(
             best,
             (best_work, price),
@@ -6718,7 +6750,7 @@ fn approximate(
             MERGE_RECENT,
             MERGE_SIMILAR,
         )
-        .map(|merged| canonical_ops(&extend_forward(base, new, &merged), cursor))
+        .map(|merged| canonical_owned(extend_forward(base, new, &merged), cursor))
     {
         let limit = approximate_limit(smallest.as_ref(), price, close);
         let candidate = encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models);
@@ -6730,8 +6762,8 @@ fn approximate(
     let (lists, variants) = later_variants(
         base,
         new,
-        &absolute,
-        &chained,
+        absolute,
+        chained,
         cursor,
         similar,
         (quick, search),
@@ -7314,29 +7346,22 @@ fn machine_copies(
     models: InlineModels,
 ) -> Option<Approximate> {
     let mut smallest: Option<Approximate> = None;
-    let mut code = |ops: &[(Option<Src>, usize)]| {
+    // Each coding of canonical operations with the change flags of their absolute ones.
+    let mut code = |mode: LiteralMode, ops: &[(Option<Src>, usize)]| {
         let limit = smallest.as_ref().map_or(limit, |a| a.coded.len());
-        let mode = inline_flags(base, new, ops);
-        if let Some(coded) = encode_approximate(
-            base,
-            new,
-            &canonical_ops(ops, cursor),
-            cursor,
-            mode,
-            limit,
-            models,
-        ) && coded.coded.len() < limit
+        if let Some(coded) = encode_approximate(base, new, ops, cursor, mode, limit, models)
+            && coded.coded.len() < limit
         {
             smallest = Some(coded);
         }
     };
-    code(chained);
+    code(inline_flags(base, new, chained), &canonical_ops(chained, cursor));
     // Extended after the first coding, which does not read it (and without a copy of
     // `chained`): two operation lists fewer at its peak. Where nothing extends, the second
     // coding would be the first again.
     let extended = extend_forward(base, new, chained);
     if extended != chained {
-        code(&extended);
+        code(inline_flags(base, new, &extended), &canonical_owned(extended, cursor));
     }
     smallest
 }
@@ -7360,7 +7385,7 @@ fn difference_literals(
     cursor: usize,
     similar: usize,
 ) -> Option<(Vec<u8>, Work)> {
-    let merged = canonical_ops(&merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?, cursor);
+    let merged = canonical_owned(merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?, cursor);
     let literals = merged
         .iter()
         .filter(|op| op.0.is_none())
@@ -7386,7 +7411,7 @@ fn scan_coding(
     weigh_gaps: bool,
 ) -> (Vec<u8>, Layout) {
     let chained =
-        machine_ops(base, new, ops, cursor).map(|(chained, _)| canonical_ops(&chained, cursor));
+        machine_ops(base, new, ops, cursor).map(|(chained, _)| canonical_owned(chained, cursor));
     let ops = chained.as_deref().unwrap_or(ops);
     let coded = crate::fast::encode_approx(base, new, ops, cursor, weigh_gaps);
     if race && !random_literals(new, ops) {
@@ -7550,8 +7575,8 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
 }
 
 /// The approximate candidates tried after the first (`first`, from `chained`: `None` in
-/// the variants), each operation list made once: the
-/// look-ahead variant of it, and the rest of its family (records when `similar` is the text
+/// the variants), each operation list made once, from `absolute` and `chained` (taken, each
+/// freed once no list needs it): the look-ahead variant of it, and the rest of its family (records when `similar` is the text
 /// threshold), plus on machine code the variants [`machine_copies`] picks from. Only the
 /// levels that `search` every variant try the extended records, which never won over the
 /// others on the text sets, and the inline variants of machine code; the fastest level
@@ -7561,8 +7586,8 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
 fn later_variants(
     base: &[u8],
     new: &[u8],
-    absolute: &[(Option<Src>, usize)],
-    chained: &[(Option<Src>, usize)],
+    absolute: Ops,
+    chained: Ops,
     cursor: usize,
     similar: usize,
     (quick, search): (bool, bool),
@@ -7577,9 +7602,12 @@ fn later_variants(
     if !archive && !large {
         variants.push((None, LiteralMode::ApproximateAhead));
     }
+    // Each list is made from what it needs, which is freed as soon as no other list needs it:
+    // the variants are coded with only their own lists held.
     if similar != TEXT_MERGE_SIMILAR {
-        let absolute_extended = extend_forward(base, new, chained);
-        let extended = canonical_ops(&absolute_extended, cursor);
+        drop(absolute);
+        let absolute_extended = extend_forward(base, new, &chained);
+        drop(chained);
         variants.push((None, LiteralMode::Approximate));
         variants.push((Some(0), LiteralMode::Approximate));
         variants.push((Some(0), LiteralMode::ApproximateAhead));
@@ -7587,25 +7615,26 @@ fn later_variants(
             variants.push((None, LiteralMode::InlineApproximate));
             variants.push((Some(0), inline_flags(base, new, &absolute_extended)));
         }
-        return (vec![extended], variants);
+        return (vec![canonical_owned(absolute_extended, cursor)], variants);
     }
+    // Forward extension saved nothing on the archive slices it was tuned on, but halves large
+    // source tarballs (llvm, linux) for about 7% of the encode time.
+    let mut lists = vec![canonical_owned(extend_forward(base, new, &chained), cursor)];
     let records = merge_diagonals(
         base,
         new,
-        absolute,
+        &absolute,
         true,
         MIN_JOINS,
         MERGE_RECENT_RECORDS,
         similar,
     )
-    .unwrap_or_else(|| chained.to_vec());
-    // Forward extension saved nothing on the archive slices it was tuned on, but halves large
-    // source tarballs (llvm, linux) for about 7% of the encode time.
-    let mut lists = vec![canonical_ops(&extend_forward(base, new, chained), cursor)];
+    .unwrap_or(chained);
+    drop(absolute);
     if search {
-        lists.push(canonical_ops(&extend_forward(base, new, &records), cursor));
+        lists.push(canonical_owned(extend_forward(base, new, &records), cursor));
     }
-    lists.push(canonical_ops(&records, cursor));
+    lists.push(canonical_owned(records, cursor));
     variants.extend((0..lists.len()).map(|k| (Some(k), LiteralMode::ApproximateClusters)));
     (lists, variants)
 }
