@@ -191,6 +191,18 @@ pub fn deflate(plain: &[u8], settings: Settings) -> Vec<u8> {
     d.blocks.bits.out
 }
 
+/// The match candidates zlib's deflate of `plain` with `settings` tries (its hash chain steps):
+/// what its time mostly follows on data with long chains.
+#[must_use]
+pub fn chain_steps(plain: &[u8], settings: Settings) -> u64 {
+    if !settings.valid() {
+        return 0;
+    }
+    let mut d = Deflater::new(plain, settings, None);
+    d.run_counting::<true>();
+    d.steps
+}
+
 /// Whether deflating `plain` with `settings` gives exactly `stream`: stops at the first
 /// block whose bytes differ.
 #[must_use]
@@ -225,13 +237,23 @@ pub fn find_inflated_with<'a, M>(inflated: &'a Stream, stream: &[u8], piece: usi
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
+    find_inflated_counted(inflated, stream, piece, map).map(|(s, _)| s)
+}
+
+/// [`find_inflated_with`] and about the match candidates ([`chain_steps`]) deflating the stream
+/// with the settings tries: those of the check, of a stream checked in pieces those of the
+/// first, scaled to the whole.
+pub fn find_inflated_counted<'a, M>(inflated: &'a Stream, stream: &[u8], piece: usize, map: M) -> Option<(Settings, u64)>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
     let blocks = &inflated.blocks;
     // Stored blocks only: level 0, or incompressible data at any level.
     let stored = Settings { level: 0, ..Settings::default() };
     if blocks.iter().all(|b| matches!(b.coding, crate::inflate::Coding::Stored { .. }))
         && reproduces(&inflated.plain, stored, stream)
     {
-        return Some(stored);
+        return Some((stored, 0));
     }
     let (any_stored, plausible) = plausible(inflated)?;
     // Tries that agree for long cost a deflate each: a bound on the bytes read over all of
@@ -248,21 +270,21 @@ where
         }
         if par::splits(s, inflated.plain.len(), piece) {
             d.stop = piece;
-            d.slow_until();
+            d.slow_until_counting::<true>();
             budget = budget.saturating_sub(d.read.max(1 << 12));
             if d.differs {
                 continue;
             }
             budget = budget.saturating_sub(inflated.plain.len());
             if deflate_parallel(&inflated.plain, s, piece, &map) == stream {
-                return Some(s);
+                return Some((s, scaled(d.steps, inflated.plain.len(), d.read)));
             }
             continue;
         }
-        d.run();
+        d.run_counting::<true>();
         budget = budget.saturating_sub(d.read.max(1 << 12));
         if !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len() {
-            return Some(s);
+            return Some((s, d.steps));
         }
     }
     None
@@ -501,8 +523,17 @@ pub fn find_recipe_with<'a, M>(inflated: &'a Stream, stream: &[u8], piece_size: 
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    if let Some(settings) = find_inflated_with(inflated, stream, piece_size, map) {
-        return Some(Recipe { settings, chunks: None });
+    find_recipe_counted(inflated, stream, piece_size, map).map(|(r, _)| r)
+}
+
+/// [`find_recipe_with`] and about the match candidates the rebuild tries ([`find_inflated_counted`]:
+/// of a stream in pieces, those of the first scaled to the whole).
+pub fn find_recipe_counted<'a, M>(inflated: &'a Stream, stream: &[u8], piece_size: usize, map: M) -> Option<(Recipe, u64)>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    if let Some((settings, steps)) = find_inflated_counted(inflated, stream, piece_size, map) {
+        return Some((Recipe { settings, chunks: None }, steps));
     }
     let markers: Vec<usize> = inflated
         .blocks
@@ -535,7 +566,7 @@ where
         if !first.blocks.iter().any(|b| matches!(b.coding, crate::inflate::Coding::Stored { len: 1.., .. })) {
             d.tokens = Some(&first.tokens);
         }
-        d.run();
+        d.run_counting::<true>();
         budget = budget.saturating_sub(d.read.max(1 << 12));
         if d.differs {
             continue;
@@ -544,11 +575,16 @@ where
             let recipe = Recipe { settings, chunks: Some(Chunks { size, dictionary }) };
             budget = budget.saturating_sub(inflated.plain.len());
             if reproduces_recipe(&inflated.plain, recipe, stream) {
-                return Some(recipe);
+                return Some((recipe, scaled(d.steps, inflated.plain.len(), d.read)));
             }
         }
     }
     None
+}
+
+/// `steps` over `read` input bytes scaled to `len`.
+fn scaled(steps: u64, len: usize, read: usize) -> u64 {
+    u64::try_from(u128::from(steps) * len as u128 / read.max(1) as u128).unwrap_or(u64::MAX)
 }
 
 /// The levels in the order tried.
@@ -737,6 +773,9 @@ struct Deflater<'a> {
     rsync: Option<Rsync>,
     /// Chromium's hash of four bytes ([`Tool::Chromium`]) rather than zlib's rolling one.
     chromium: bool,
+    /// Match candidates tried (hash chain steps): most of deflate's time on data with long
+    /// chains (the encoder's model of the decoder's rebuilds, [`find_recipe_counted`]).
+    steps: u64,
     /// Its earlier CRC-32C hash ([`Tool::ChromiumCrc`]), with the mask of the bytes hashed.
     crc: Option<u32>,
 }
@@ -791,6 +830,7 @@ impl<'a> Deflater<'a> {
             gzip_ends: matches!(s.tool, Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K) && s.level > 2,
             rsync: Rsync::of(s.tool),
             chromium: matches!(s.tool, Tool::Chromium | Tool::ChromiumCrc),
+            steps: 0,
             crc: (s.tool == Tool::ChromiumCrc).then_some(if s.level >= 6 { 0xff_ffff } else { u32::MAX }),
         }
     }
@@ -908,6 +948,12 @@ impl<'a> Deflater<'a> {
     }
 
     fn run(&mut self) {
+        self.run_counting::<false>();
+    }
+
+    /// [`Deflater::run`], counting the match candidates tried in [`Deflater::steps`] if `COUNT`
+    /// (the encoder's checks: the decoder's deflate does not count).
+    fn run_counting<const COUNT: bool>(&mut self) {
         if self.level == 0 {
             self.stored();
             return;
@@ -915,8 +961,8 @@ impl<'a> Deflater<'a> {
         match self.strategy {
             Strategy::HuffmanOnly => self.huff(),
             Strategy::Rle => self.rle(),
-            _ if self.level <= 3 => self.fast(),
-            _ => self.slow(),
+            _ if self.level <= 3 => self.fast::<COUNT>(),
+            _ => self.slow::<COUNT>(),
         }
     }
 
@@ -1067,7 +1113,7 @@ impl<'a> Deflater<'a> {
     /// Candidates are earlier than `strstart`, which is at most `2 * w_size - MIN_LOOKAHEAD`:
     /// a candidate's reads (up to `MAX_MATCH` bytes on) stay within the two windows, so the
     /// masks below change no index and only let the compiler drop the bounds checks.
-    fn longest_match(&mut self, cur: u16) -> usize {
+    fn longest_match<const COUNT: bool>(&mut self, cur: u16) -> usize {
         let mut chain = self.max_chain;
         let scan = self.strstart & (POS - 1);
         let mut best = self.prev_length;
@@ -1075,6 +1121,7 @@ impl<'a> Deflater<'a> {
         if self.prev_length >= self.good_match {
             chain >>= 2;
         }
+        let chain_start = chain;
         let nice = self.nice_match.min(self.lookahead);
         let w: &[u8; WINDOW] = &self.window;
         let prev: &[[u16; 2]; POS] = &self.prev;
@@ -1120,6 +1167,9 @@ impl<'a> Deflater<'a> {
                 break;
             }
             at = after;
+        }
+        if COUNT {
+            self.steps += (chain_start - chain) as u64;
         }
         self.match_start = found;
         best.min(self.lookahead)
@@ -1177,7 +1227,8 @@ impl<'a> Deflater<'a> {
     }
 
     /// Levels 1–3: no lazy matching; strings inside long matches are not inserted.
-    fn fast(&mut self) {
+    #[inline(never)]
+    fn fast<const COUNT: bool>(&mut self) {
         while !self.differs {
             if !self.ensure_lookahead(MIN_LOOKAHEAD) {
                 break;
@@ -1187,7 +1238,7 @@ impl<'a> Deflater<'a> {
                 hash_head = self.insert_string(self.strstart);
             }
             if hash_head != 0 && self.strstart - usize::from(hash_head) <= self.max_dist() {
-                self.match_length = self.longest_match(hash_head);
+                self.match_length = self.longest_match::<COUNT>(hash_head);
             }
             let full;
             if self.match_length >= MIN_MATCH {
@@ -1222,8 +1273,8 @@ impl<'a> Deflater<'a> {
     }
 
     /// Levels 4–9: lazy matching.
-    fn slow(&mut self) {
-        if self.slow_until() {
+    fn slow<const COUNT: bool>(&mut self) {
+        if self.slow_until_counting::<COUNT>() {
             self.slow_end();
         }
     }
@@ -1257,6 +1308,12 @@ impl<'a> Deflater<'a> {
     /// The steps of [`Deflater::slow`] up to the first at or after `stop`; whether the input
     /// ended (and nothing differed).
     fn slow_until(&mut self) -> bool {
+        self.slow_until_counting::<false>()
+    }
+
+    /// [`Deflater::slow_until`], counting the match candidates if `COUNT` ([`Deflater::run_counting`]).
+    #[inline(never)]
+    fn slow_until_counting<const COUNT: bool>(&mut self) -> bool {
         while !self.differs {
             let at = self.origin + self.strstart;
             if at >= self.stop {
@@ -1279,7 +1336,7 @@ impl<'a> Deflater<'a> {
             self.prev_match = self.match_start;
             self.match_length = MIN_MATCH - 1;
             if hash_head != 0 && self.prev_length < self.max_lazy && self.strstart - usize::from(hash_head) <= self.max_dist() {
-                self.match_length = self.longest_match(hash_head);
+                self.match_length = self.longest_match::<COUNT>(hash_head);
                 if self.match_length <= 5
                     && (self.strategy == Strategy::Filtered
                         || (self.match_length == MIN_MATCH && self.strstart.wrapping_sub(self.match_start) > TOO_FAR))
