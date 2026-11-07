@@ -1558,7 +1558,7 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
 type Place<'a> = ((usize, usize, bool), Option<&'a [u8]>);
 
 /// The [`Place`]s of the base's streams at `places`, their plain texts at `ranges` of
-/// `base_plain`, the streams `remaps` names remapped.
+/// `base_plain` (where it still holds them), the streams `remaps` names remapped.
 fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<usize>], base_plain: &'p [u8], remaps: &[RemapTable<'_>]) -> Vec<Place<'p>> {
     let mut remapped: Vec<usize> = remaps.iter().map(|r| r.0).collect();
     remapped.sort_unstable();
@@ -1566,8 +1566,44 @@ fn own_places<'p>(places: &[(usize, usize, bool)], ranges: &[core::ops::Range<us
         .iter()
         .zip(ranges)
         .enumerate()
-        .map(|(k, (&place, range))| (place, remapped.binary_search(&k).is_err().then(|| &base_plain[range.clone()])))
+        .map(|(k, (&place, range))| (place, base_plain.get(range.clone()).filter(|_| remapped.binary_search(&k).is_err())))
         .collect()
+}
+
+/// The expanded base as the streams' rebuilds need it: of it only the plain texts of the base
+/// streams `followed` (not those remapped: they are inflated again). Where they are at most
+/// half of it, they are moved to its front (their ranges with them) and the rest is freed
+/// before the streams are rebuilt; in place: copied out they made a peak of their own.
+fn followed_plains(
+    mut base_plain: Vec<u8>,
+    ranges: Vec<core::ops::Range<usize>>,
+    followed: &[usize],
+    remaps: &[RemapTable<'_>],
+) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
+    let mut kept: Vec<usize> = followed.iter().copied().filter(|&k| k < ranges.len() && remaps.iter().all(|r| r.0 != k)).collect();
+    kept.sort_unstable();
+    kept.dedup();
+    if kept.iter().map(|&k| ranges[k].len()).sum::<usize>() > base_plain.len() / 2 {
+        return (base_plain, ranges);
+    }
+    let mut moved = vec![0..0; ranges.len()];
+    let mut to = 0;
+    for &k in &kept {
+        base_plain.copy_within(ranges[k].clone(), to);
+        moved[k] = to..to + ranges[k].len();
+        to = moved[k].end;
+    }
+    base_plain.truncate(to);
+    base_plain.shrink_to_fit();
+    (base_plain, moved)
+}
+
+/// The base stream a stream of kind `kind` follows, by its rebuilding bytes `these`.
+fn followed_stream(kind: Kind, these: &[u8]) -> Option<usize> {
+    if !matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) {
+        return None;
+    }
+    usize::try_from(read_varint_at(these, &mut 0).ok()?).ok()
 }
 
 /// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
@@ -1853,11 +1889,9 @@ pub(crate) fn decode(
         corrections_at = these.end;
         pieces.push((raw, kind, plain, these));
     }
-    // Only streams that follow a base stream's tokens need the expanded base again.
-    let follows = pieces
-        .iter()
-        .any(|p| matches!(p.1, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed));
-    let base_places = if follows { own_places(&places, &ranges, &base_plain, remaps) } else { Vec::new() };
+    let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
+    let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
+    let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
         let (plain, these) = (&body[plain.clone()], &body[these.clone()]);
         if *kind == Kind::Xz {
