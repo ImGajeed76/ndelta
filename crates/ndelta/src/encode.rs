@@ -6903,13 +6903,15 @@ const BASE_COST: u64 = 1;
 /// everyday sets, every layout levels 1 and 3 choose between made for each pair), the start
 /// measured apart (LOG 2026-11-06 "decode-time model on cycles"); before, separated codings
 /// paid nothing per output byte (an 11 MB pair modelled at 0.40x the fast layout's time,
-/// measured 1.02x). The rows of binary contexts: fitted to the decoding time of every segment
-/// and stream (`NDT_SEGTIME`, at 4.5 cycles a nanosecond) of 204 level 3 deltas of
-/// executables, fonts, images and notebooks, joined and segmented codings of the same pairs
-/// among them (LOG 2026-11-05 "binary decode row"). The mixed models' row, which levels 1-3
-/// never use, fitted with [`CM_COSTS`] and [`SEED_SAMPLE_COST`] to 937 level 5 and 6 text
-/// deltas of 300 tuning pairs, with and without context mixing, to the decoder that writes in
-/// place (LOG 2026-11-06 core rounds 16 and 19): its seeding is most of a small delta's time.
+/// measured 1.02x). The rows of binary contexts (but the segment and coded byte, LOG 2026-11-05
+/// "binary decode row"): refitted to one-thread decoding cycles of 805 deltas of executables,
+/// fonts, images, office documents, PDFs and archives of the tuning sets, each kind weighted alike,
+/// with terms for the font and container layers' own work (LOG 2026-11-07 "layers in the decode
+/// model"): executables' mean |log| error 0.103 -> 0.078, fonts' 0.276 -> 0.231. The mixed models'
+/// row, which levels 1-3 never use, fitted with [`CM_COSTS`] and [`SEED_SAMPLE_COST`] to 937 level
+/// 5 and 6 text deltas of 300 tuning pairs, with and without context mixing, to the decoder that
+/// writes in place (LOG 2026-11-06 core rounds 16 and 19): its seeding is most of a small delta's
+/// time.
 const UNIT_COSTS: [[u64; 6]; 8] = [
     [1_818_449, 2_614, 2_458, 1, 3_212, 1_855_549],
     [0, 0, 7_646, 0, 9_803, 5_024_111],
@@ -6917,8 +6919,8 @@ const UNIT_COSTS: [[u64; 6]; 8] = [
     [561_578, 2_745, 386, 1, 0, 0],
     [0, 3_134, 0, 1, 6_439, 8_920_122],
     [8_497_849, 9_642, 0, 2, 253, 0],
-    [0, 6_072, 1_965, 12, 1_191, 0],
-    [0, 6_072, 1_965, 12, 1_191, 0],
+    [0, 5_697, 2_955, 4, 1_191, 0],
+    [0, 5_697, 2_955, 4, 1_191, 0],
 ];
 /// [`UNIT_COSTS`] of the fast layout's second form (its tables fitted, literals in contexts of
 /// their own): fitted with the other rows kept (LOG 2026-11-06 "second form's row"). The first
@@ -6932,17 +6934,16 @@ const LARGE_OUT: u64 = 8 << 20;
 const LARGE_OUT_COST: u64 = 2;
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
-/// variants, and plain ones in binary contexts (fitted to executables' segments with and
-/// without them, LOG 2026-11-05). Plain copies whose flags the maps predict (levels 4-6) look a
-/// word up in them per byte: 2.4x the plain cost per inexact byte. Those and the cluster
-/// variant fitted to one-thread decoding cycles of 403 text deltas of tuning pairs, every
-/// approximate mode forced; on 589 deltas of 329 other tuning pairs, measured time predicted
-/// 0.64x -> 0.97x (median) with predicted flags, 0.68-1.17x -> 0.72-1.03x (p10-p90) with
-/// clusters (LOG 2026-11-06 core round 16).
+/// variants, and plain ones in binary contexts (refitted with the binary rows above). Plain copies
+/// whose flags the maps predict (levels 4-6) look a word up in them per byte: 2.4x the plain cost
+/// per inexact byte. Those and the cluster variant fitted to one-thread decoding cycles of 403 text
+/// deltas of tuning pairs, every approximate mode forced; on 589 deltas of 329 other tuning pairs,
+/// measured time predicted 0.64x -> 0.97x (median) with predicted flags, 0.68-1.17x -> 0.72-1.03x
+/// (p10-p90) with clusters (LOG 2026-11-06 core round 16).
 const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
 const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
 const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
-const BINARY_APPROX_COSTS: [u64; 6] = [40_523, 205, 1_780, 0, 0, 0];
+const BINARY_APPROX_COSTS: [u64; 6] = [70_126, 167, 1_602, 0, 0, 0];
 /// Context mixing's costs beyond the mixed models' row: per literal, per table entry (the
 /// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages)
 /// and per segment. Context-mixing deltas predicted 0.15x -> 0.91x of their measured time
