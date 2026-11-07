@@ -646,7 +646,9 @@ fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
 }
 
 /// Zip archives (an APK) of two DEX files that swapped places, with names inserted into
-/// both: the container layer pairs them by size and remaps the base's (filter 4).
+/// both: the container layer pairs them by size and remaps the base's (filter 4). Levels 4 and
+/// 5 keep the smaller delta; level 3 weighs the container's slower decoding, which these few
+/// kilobytes do not pay for.
 #[cfg(all(feature = "corrections", feature = "jvm"))]
 #[test]
 fn dex_files_in_zip_archives_are_remapped() {
@@ -673,7 +675,9 @@ fn dex_files_in_zip_archives_are_remapped() {
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
     assert!(quick[0] & 3 != 0, "a core delta");
     assert_eq!(ndelta::decode(&base, &quick).unwrap(), new);
-    for level in [3, 5] {
+    let default = ndelta::encode(&base, &new);
+    assert_eq!(ndelta::decode(&base, &default).unwrap(), new);
+    for level in [4, 5] {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert_eq!(&delta[..2], &[0x20, 5], "level {level}: DEX maps in a container");
         assert_eq!(ndelta::decode(&base, &delta).unwrap(), new, "level {level}");
@@ -685,7 +689,7 @@ fn dex_files_in_zip_archives_are_remapped() {
         );
         assert!(delta.len() < unmapped.len(), "level {level}");
     }
-    let delta = ndelta::encode(&base, &new);
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
     let mut rng = Rng(6);
     for _ in 0..300 {
         let mut bad = delta.clone();

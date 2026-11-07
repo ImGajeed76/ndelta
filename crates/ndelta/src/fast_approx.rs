@@ -190,6 +190,11 @@ impl Drop for Model {
     }
 }
 
+/// [`Model::decisions`] of a model with `hot_count` hot bytes.
+pub(crate) const fn decision_count(hot_count: usize) -> usize {
+    HERE + (hot_count + 1) * HERE_STATES
+}
+
 impl Model {
     pub(crate) fn new(targets: usize, hot: [bool; 256], repeats: usize) -> Self {
         let mut hot_index = [0u16; 256];
@@ -317,7 +322,7 @@ impl Model {
 
     /// Decision contexts in use: those of the hot bytes and of the other candidates.
     pub(crate) fn decisions(&self) -> usize {
-        HERE + (self.hot_count + 1) * HERE_STATES
+        decision_count(self.hot_count)
     }
 
     /// The next candidate at or after copy offset `from` of the copy of `base[src..src +

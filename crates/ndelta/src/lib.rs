@@ -434,7 +434,16 @@ pub(crate) const THREAD_WORK: usize = 8_000_000;
 /// the body is coded.
 pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
     let (per_byte, per_coded) = match layout {
-        LAYOUT_FAST => (FAST_WORK, FAST_CODED_WORK),
+        // The approximate form codes its literals apart (rANS, decoded before the operations):
+        // they cost little next to the operations' bytes and the bytes they copy. Research:
+        // `NDT_LITWORK=0` charges them as before.
+        LAYOUT_FAST => match fast::approx_literals(body).filter(|_| tune::get("LITWORK", 1) == 1) {
+            Some((literals, coded)) if literals <= len && coded <= body.len() => {
+                let copied = (len - literals) as u64;
+                return (FAST_WORK * copied + FAST_CODED_WORK * (body.len() - coded) as u64 + FAST_LITERAL_WORK * literals as u64) / 1000;
+            }
+            _ => (FAST_WORK, FAST_CODED_WORK),
+        },
         LAYOUT_SEPARATED => match read_varint(body)
             .ok()
             .and_then(|(head, _)| codec::LiteralMode::from_bits(head & ((1 << codec::MODE_BITS) - 1)).ok())
@@ -460,6 +469,13 @@ const SEPARATED_WORK: u64 = 204;
 const SEPARATED_CODED_WORK: u64 = 3_860;
 const APPROX_WORK: u64 = 3_305;
 const APPROX_CODED_WORK: u64 = 75_400;
+/// A literal of the fast layout's approximate form (binary data), whose literals are coded
+/// apart: fitted with the other costs kept to one-thread decoding cycles of 519 such deltas of
+/// every binary kind (round 19's tuning decodes, each kind weighted alike; LOG 2026-11-07
+/// "literals apart"): about 2 cycles. Charged as copies and coded bytes before, mostly-literal
+/// deltas (PNG images, PDFs and office files without the container layer) were predicted at
+/// 14-23x their decoding time (mean |log| error 2.4-3.1), now 0.1-0.6; executables 0.21 -> 0.22.
+const FAST_LITERAL_WORK: u64 = 444;
 
 /// About how long one core takes to decode `delta`, a delta of `new_len` bytes against a
 /// `base_len`-byte base without its version byte, in nanoseconds ([`segment_work`] of its

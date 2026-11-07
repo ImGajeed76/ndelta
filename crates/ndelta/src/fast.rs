@@ -2981,12 +2981,22 @@ fn field_slots(tables: &[Vec<Option<Table>>], left: u32) -> Vec<Slot<'_>> {
         .collect()
 }
 
-/// Reads the approximate layout's header and splits its range-coded stream off the front.
-fn read_approx<'a>(
-    r: &mut crate::fse::Reader<'a>,
-    base: &[u8],
-    new_len: usize,
-) -> Result<ApproxDecoder<'a>, Error> {
+/// The approximate layout's header: the repeats, whether fields are placed by gaps, the hot
+/// bytes, each decision context's probability, the field tables, and the sizes of the
+/// range-coded decisions, of the literals and of their rANS coding.
+struct ApproxHeader {
+    repeats: usize,
+    gaps: bool,
+    hot: [bool; 256],
+    probs: Vec<u32>,
+    tables: Vec<Vec<Option<Table>>>,
+    decisions: usize,
+    literals: usize,
+    coded: usize,
+}
+
+/// Reads [`ApproxHeader`].
+fn read_approx_header(r: &mut crate::fse::Reader<'_>) -> Result<ApproxHeader, Error> {
     let repeats = read_gamma(r)?;
     let gaps = repeats == GAPS_MARK;
     if repeats > crate::fast_approx::REPEATS && !gaps {
@@ -3001,11 +3011,9 @@ fn read_approx<'a>(
         *hot.get_mut(b).ok_or(Error::Corrupt)? = true;
         next = b + 1;
     }
-    let model = crate::fast_approx::Model::new(crate::filter::x86_target_end(base), hot, repeats)
-        .arm64(crate::approx::is_arm64(base))
-        .gaps(gaps);
-    let mut probs = Vec::with_capacity(model.decisions());
-    for _ in 0..model.decisions() {
+    let contexts = crate::fast_approx::decision_count(count);
+    let mut probs = Vec::with_capacity(contexts);
+    for _ in 0..contexts {
         probs.push(if r.bits_cold(1) == 1 {
             #[allow(clippy::cast_possible_truncation)]
             crate::fast_approx::code_probability(r.bits_cold(9) as u32)
@@ -3026,8 +3034,36 @@ fn read_approx<'a>(
         tables.push(group);
     }
     let decisions = read_number(r)?;
-    let count = read_number(r)?;
+    let literals = read_number(r)?;
     let coded = read_number(r)?;
+    Ok(ApproxHeader { repeats, gaps, hot, probs, tables, decisions, literals, coded })
+}
+
+/// The literals of `data`, a fast-layout body, and the bytes of their coding, where it is of
+/// the approximate layout (they are coded apart, [`read_approx`]).
+pub(crate) fn approx_literals(data: &[u8]) -> Option<(usize, usize)> {
+    let mut r = crate::fse::Reader::new(data).ok()?;
+    if r.bits_cold(SET_BITS) != APPROX_SET as u64 {
+        return None;
+    }
+    let set = usize::try_from(r.bits_cold(SET_BITS)).ok()?;
+    if set == APPROX_SET || set >= SETS.len() || read_tables(&mut r).ok()?.1 {
+        return None;
+    }
+    let h = read_approx_header(&mut r).ok()?;
+    Some((h.literals, h.coded))
+}
+
+/// Reads the approximate layout's header and splits its range-coded stream off the front.
+fn read_approx<'a>(
+    r: &mut crate::fse::Reader<'a>,
+    base: &[u8],
+    new_len: usize,
+) -> Result<ApproxDecoder<'a>, Error> {
+    let ApproxHeader { repeats, gaps, hot, probs, tables, decisions, literals: count, coded } = read_approx_header(r)?;
+    let model = crate::fast_approx::Model::new(crate::filter::x86_target_end(base), hot, repeats)
+        .arm64(crate::approx::is_arm64(base))
+        .gaps(gaps);
     let front = r.split_front(decisions.checked_add(coded).ok_or(Error::Corrupt)?)?;
     let (decisions, coded) = front.split_at(decisions);
     let mut pos = 0;
@@ -3249,6 +3285,7 @@ mod tests {
             assert!(delta.len() < 4000, "{gaps} {}", delta.len());
             let got = decode(&base, &delta, new.len(), 0);
             assert!(got.as_ref().is_ok_and(|g| *g == new), "{gaps} {:?}", got.err());
+            assert_eq!(approx_literals(&delta).map(|l| l.0), Some(100), "{gaps}");
             corrupt(&base, &delta, new.len());
         }
         let both = encode_approx(&base, &new, &ops, 0, true);
@@ -3268,6 +3305,7 @@ mod tests {
             (Some(Src::Rep(0)), base.len() - 30_000),
         ];
         let delta = encode_approx_in(&base, &new, &ops, 0, false);
+        assert!(approx_literals(&delta).is_some_and(|(n, coded)| n == 4000 && coded < 4000));
         assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new));
     }
 
