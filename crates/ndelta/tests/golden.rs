@@ -190,6 +190,74 @@ fn elf_unwind(seed: u64, shift: u32) -> Vec<u8> {
     data
 }
 
+/// A thin x86-64 Mach-O image with unwind tables for 200 functions, those from the 50th on
+/// `shift` bytes later: a `__TEXT` segment with `__unwind_info` (two compressed pages whose
+/// encodings point to FDEs) and `__eh_frame` (one CIE, an FDE per function, 64-bit pointers).
+#[allow(clippy::cast_possible_truncation)]
+fn macho_unwind(shift: u32) -> Vec<u8> {
+    let (n, base) = (200usize, 0x1_0000_0000u64);
+    let commands = 72 + 2 * 80u32;
+    let functions: Vec<(u32, u32)> =
+        (0..n as u32).map(|k| (0x4000 + 64 * k + 8 * (k * k % 5) + if k >= 50 { shift } else { 0 }, 40 + k * 37 % 23)).collect();
+    let end = functions[n - 1].0 + 128;
+    let (info_at, pages) = (0x400usize, 2usize);
+    let page_at = 32 + 12 * (pages + 1);
+    let page_len = 12 + 8 * (n / pages);
+    let frames_at = info_at + page_at + pages * page_len;
+    let mut d = vec![0u8; frames_at];
+    d[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    d[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    for (at, v) in [(16, 1), (20, commands), (32, 0x19), (36, commands)] {
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[40..46].copy_from_slice(b"__TEXT");
+    d[56..64].copy_from_slice(&base.to_le_bytes());
+    d[96] = 2;
+    let info = &mut d[info_at..];
+    for (k, v) in [1u32, 28, 1, 0, 0, 32, pages as u32 + 1, 0x0200_1000].iter().enumerate() {
+        info[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for p in 0..=pages {
+        let first = functions.get(p * n / pages).map_or(end, |f| f.0);
+        let page = if p < pages { (page_at + p * page_len) as u32 } else { 0 };
+        let entry = [first, page, page_at as u32];
+        info[32 + 12 * p..44 + 12 * p].copy_from_slice(&entry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    }
+    for p in 0..pages {
+        let (page, count) = (page_at + p * page_len, n / pages);
+        let header = [3u16, 0, 12, count as u16, 12 + 4 * count as u16, count as u16];
+        info[page..page + 12].copy_from_slice(&header.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        for j in 0..count {
+            let k = p * count + j;
+            let entry = ((1 + j as u32) << 24) | (functions[k].0 - functions[p * count].0);
+            info[page + 12 + 4 * j..page + 16 + 4 * j].copy_from_slice(&entry.to_le_bytes());
+            let encoding = 0x0400_0000 | (20 + 36 * k as u32);
+            info[page + 12 + 4 * (count + j)..page + 16 + 4 * (count + j)].copy_from_slice(&encoding.to_le_bytes());
+        }
+    }
+    d.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x10, 0, 0, 0]);
+    for (k, &(offset, length)) in functions.iter().enumerate() {
+        let at = d.len() - frames_at;
+        let address = base + d.len() as u64 + 8;
+        d.extend_from_slice(&32u32.to_le_bytes());
+        d.extend_from_slice(&((at + 4) as u32).to_le_bytes());
+        d.extend_from_slice(&(base + u64::from(offset)).wrapping_sub(address).to_le_bytes());
+        d.extend_from_slice(&u64::from(length + 4 * (k as u32 % 3)).to_le_bytes());
+        d.extend_from_slice(&[0, 0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06, 0, 0, 0]);
+    }
+    d.extend_from_slice(&[0; 4]);
+    let sections = [(&b"__unwind_info"[..], info_at, frames_at - info_at), (b"__eh_frame", frames_at, d.len() - frames_at)];
+    for (k, (name, at, len)) in sections.into_iter().enumerate() {
+        let section = 104 + 80 * k;
+        d[section..section + name.len()].copy_from_slice(name);
+        d[section + 16..section + 22].copy_from_slice(b"__TEXT");
+        d[section + 32..section + 40].copy_from_slice(&(base + at as u64).to_le_bytes());
+        d[section + 40..section + 48].copy_from_slice(&(len as u64).to_le_bytes());
+        d[section + 48..section + 52].copy_from_slice(&(at as u32).to_le_bytes());
+    }
+    d
+}
+
 /// A PE32+ image with one base-relocation table: `pages` blocks of `offsets` (DIR64 entries).
 fn pe(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
     let raw = 0x400;
@@ -575,6 +643,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         ("gzip", gzip(&a), gzip(&a2)),
         ("elf-relocations", elf(&entries, &filler), elf(&shifted, &filler)),
         ("elf-unwind", elf_unwind(22, 0), elf_unwind(22, 40)),
+        ("macho-unwind", macho_unwind(0), macho_unwind(24)),
         ("base64", base64_doc(&blob, 41), base64_doc(&blob2, 41)),
     ];
     #[cfg(feature = "xz")]

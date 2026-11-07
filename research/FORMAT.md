@@ -774,15 +774,17 @@ relocation directory; encoders no longer write filter 2. Filter 11: filter 6 and
 unwind tables of ELF64 files (below), at every level from 1 when both base and new have an
 unwind table index of at least 64 entries (above the default level ARM64 images without
 relocation tables get filter 1 instead where smaller); encoders write filter 6 only where they
-do not.
+do not. Filter 12: the unwind tables of Mach-O images (below), at every level from 1 when
+both base and new have more than 64 functions in `__unwind_info` (above the default level
+ARM64 images get filter 1 instead where smaller).
 Filter 16: Go's function table (below), at levels 1 to 3 when both base and new are
-executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7 or 11 (17, 22, 23,
-27), which then comes after it. Filter 8: the
+executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11 or 12 (17, 22,
+23, 27, 28), which then comes after it. Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 16, 17, 22, 23 or 27), for filters 3 and 9 the maps
-(below), for filters 16 to 27 two varints (the offsets of Go's header in the base and in the
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 16, 17, 22, 23, 27 or 28), for filters 3 and 9 the maps
+(below), for filters 16 to 28 two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
@@ -854,6 +856,58 @@ differences from the previous entry's (the first's from 0). Back: the table firs
 then the walk with it. The section headers, the names and `.eh_frame_hdr`'s first 12 bytes
 stay, so the result finds the same tables. Undone as a whole: the unwind tables, then the
 relocation tables.
+
+**Filter 12 (Mach-O unwind tables)**: in a thin 64-bit Mach-O image (`CF FA ED FE`, CPU type
+`0x01000007`, x86-64, or `0x0100000C`, ARM64), the load commands (`ncmds` u32 at 16, at most
+4096 read; from offset 32 to `32 + sizeofcmds`, u32 at 20, which must lie in the file; a
+command shorter than 8 bytes or ending past them ends the walk) give, through `LC_SEGMENT_64`
+commands (0x19, at least 72 bytes): the base address `B`, `vmaddr` (u64 at +24) of the first
+segment named `__TEXT` (16 bytes at +8, NUL-padded), and, among each command's sections
+(count u32 at +64, at most `(cmdsize - 72) / 80`, 80 bytes each from +72), the first of
+segment `__TEXT` (16 bytes at +16) named `__unwind_info` and the first named `__eh_frame` (16
+bytes at +0): `addr` u64 at +32, file range from `offset` (u32 at +48) over `size` (u64 at
++40). Each of the two found must lie within the file at or after the load commands (and every
+field read must lie in the file), a `__unwind_info` and `B` are needed, else the image stays
+as it is; an `__eh_frame` overlapping `__unwind_info` is left out.
+
+`__unwind_info` (offsets from its start, u32 fields): if its version (at 0) is 1 and its
+first-level index (offset at 20, count `c` at 24, 12-byte entries: function offset, page
+offset, LSDA index offset) starts at or after 28 and ends within the section, the index is
+rewritten; further, the *layout* is taken from the index as it is unfiltered: the common
+encodings (offset at 4, count at 8, u32 each); for each entry but the last with a nonzero page
+offset `g`, a page of kind `u32 at g`: kind 3 (compressed: u16 entry offset, count, encodings
+offset, count at `g + 4` to `g + 10`; header 12 bytes, u32 entries, u32 encodings from `g +` the
+offsets), kind 2 (regular: u16 entry offset and count at `g + 4`, `g + 6`; header 8 bytes,
+8-byte entries of function offset and encoding), any other kind its 4 bytes only; the LSDA
+index from the first entry's LSDA offset `a` to the last entry's `b`, `(b - a) / 8` (0 if
+`b < a`) entries of function and LSDA offset. These ranges, the 28-byte header and the index
+must all lie in the section without overlapping (empty ones aside), else the layout is
+unused. An encoding *names an FDE* if `(e & 0x0F000000)` is `0x04000000` (x86-64) or
+`0x03000000` (ARM64); the FDE's offset in `__eh_frame` is its low 24 bits. The *functions*,
+read from the unfiltered section with the layout, are each page's entries in index order
+(compressed: address `B +` the entry's function offset `+` its low 24 bits, encoding the
+common encoding of its top 8 bits if there are that many, else the page's encoding at that
+index minus the common count; regular: `B +` its function offset, its encoding), then the
+address `B +` the last index entry's function offset with encoding 0.
+
+Forward: first `__eh_frame`, as filter 11's walk with encoding `10` in place of `1B` (code and
+LSDA pointers 8 bytes; the code length 8 bytes at +16, the augmentation length at +24; FDEs of
+at least 24 bytes; an LSDA augmentation of at least 8 bytes), 64-bit wrapping arithmetic,
+addresses from the section's `addr`, and in place of the table's entries the functions whose
+encoding names an FDE: each FDE the first such function (in function order) naming it
+matches; its code address becomes the difference from that function's address, its code
+length the next function's address minus the code address minus the length. Then
+`__unwind_info`, with the layout: in the common encodings, then per page the page's
+encodings (compressed) or each entry's encoding (regular), each encoding naming an FDE gets
+its low 24 bits as their difference from the previous such encoding's (modulo 2^24, the
+first from 0; the top 8 bits stay); per page, the entries' function offsets (compressed:
+their low 24 bits, modulo 2^24) become their difference from the previous entry's in the
+page (the first from 0); the LSDA index's function and LSDA offsets become their differences
+from the previous entry's. Last, the first-level index's three offsets become their
+differences from the previous entry's (the first's from 0), with or without the layout.
+Back: the index first, then the rest of `__unwind_info` with the layout read from it, then
+`__eh_frame` with the functions read from the restored section. The load commands and
+`__unwind_info`'s header stay.
 
 **Filter 16 (Go function table)**, Go 1.20 and later: the table is found through the
 `pcHeader` at the offset the delta gives for that side (the encoder writes the first one in

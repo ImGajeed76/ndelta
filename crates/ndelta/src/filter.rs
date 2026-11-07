@@ -43,6 +43,8 @@ pub(crate) const DEX_VALUES: u64 = 9;
 pub(crate) const DEX_OFFSETS: u64 = 10;
 /// The relocation tables of ELF64 files as [`ELF_RELA`], and their unwind tables ([`unwind`]).
 pub(crate) const ELF_TABLES: u64 = 11;
+/// The unwind tables of Mach-O images ([`macho_tables`]).
+pub(crate) const MACHO_TABLES: u64 = 12;
 /// Go's function table ([`go_funcs`]): alone, or added to the ARM64, ELF or PE table filter,
 /// which then follows it.
 pub(crate) const GO_FUNCS: u64 = 16;
@@ -710,7 +712,15 @@ fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
     if !forward {
         table_steps(table, false);
     }
-    frame_entries(frames, u, table, forward);
+    let entry = |k: usize| u64::from(u.table_addr.wrapping_add(u32_at(&*table, 8 * k).unwrap_or(0)));
+    // The table's entries by the offset of the FDE they point to, the first one first.
+    let index: Vec<Indexed> = (0..u.entries)
+        .map(|k| {
+            let frame = u.table_addr.wrapping_add(u32_at(&*table, 8 * k + 4).unwrap_or(0)).wrapping_sub(u.frames_addr);
+            (frame, entry(k), (k + 1 < u.entries).then(|| entry(k + 1)))
+        })
+        .collect();
+    frame_entries(frames, (u64::from(u.frames_addr), 0x1b), &by_frame(&index), forward);
     if forward {
         table_steps(table, true);
     }
@@ -740,9 +750,9 @@ fn uleb(data: &[u8], at: usize) -> Option<(u32, usize)> {
 }
 
 /// Whether the FDEs of the CIE `cie` (its bytes after the CIE id: version 1 or 3 and a `z`
-/// augmentation) hold 32-bit PC-relative code addresses (`R` encoding 0x1b), and LSDA
-/// pointers of that encoding too (`L`).
-fn cie_pointers(cie: &[u8]) -> (bool, bool) {
+/// augmentation) hold code addresses of pointer encoding `encoding` (`R`), and LSDA pointers
+/// of that encoding too (`L`).
+fn cie_pointers(cie: &[u8], encoding: u8) -> (bool, bool) {
     let parse = || -> Option<(bool, bool)> {
         let version = *cie.first()?;
         let nul = 1 + cie.get(1..)?.iter().position(|&b| b == 0)?;
@@ -756,12 +766,12 @@ fn cie_pointers(cie: &[u8]) -> (bool, bool) {
         at = uleb(cie, at)?.1;
         let (mut code, mut lsda) = (false, false);
         for &c in &augmentation[1..] {
-            let encoding = *cie.get(at)?;
+            let byte = *cie.get(at)?;
             match c {
-                b'R' => code = encoding == 0x1b,
-                b'L' => lsda = encoding == 0x1b,
+                b'R' => code = byte == encoding,
+                b'L' => lsda = byte == encoding,
                 b'P' => {
-                    at = match encoding & 0xf {
+                    at = match byte & 0xf {
                         0 | 4 | 0xc => at + 8,
                         2 | 0xa => at + 2,
                         3 | 0xb => at + 4,
@@ -779,21 +789,37 @@ fn cie_pointers(cie: &[u8]) -> (bool, bool) {
     parse().unwrap_or((false, false))
 }
 
-/// The FDEs of `.eh_frame` `frames` rewritten ([`unwind`]), with `.eh_frame_hdr`'s `table` as
-/// it is unfiltered; records are walked from the start to a zero or 64-bit length or one that
-/// ends past the section.
+/// A function of an unwind index ([`frame_entries`]): its FDE's offset in `.eh_frame`, its
+/// address and the next function's, if any.
+type Indexed = (u32, u64, Option<u64>);
+
+/// `index` by FDE offset, functions that name the same FDE in their order (sorting the offsets
+/// with the positions, which the decoder's other sorts share, not the entries).
 #[allow(clippy::cast_possible_truncation)]
-fn frame_entries(frames: &mut [u8], u: Unwind, table: &[u8], forward: bool) {
-    let word = |data: &[u8], at: usize| u32_at(data, at).unwrap_or(0);
-    let entry = |k: usize| u.table_addr.wrapping_add(word(table, 8 * k));
-    // The table's entries by the section offset of the FDE they point to.
-    let mut by_frame: Vec<u64> = (0..u.entries)
-        .map(|k| u64::from(u.table_addr.wrapping_add(word(table, 8 * k + 4)).wrapping_sub(u.frames_addr)) << 32 | k as u64)
-        .collect();
-    by_frame.sort_unstable();
-    let mut by_frame = by_frame.into_iter().peekable();
+fn by_frame(index: &[Indexed]) -> Vec<Indexed> {
+    let mut keys: Vec<u64> = index.iter().enumerate().map(|(k, e)| u64::from(e.0) << 32 | k as u64).collect();
+    keys.sort_unstable();
+    keys.iter().map(|&key| index[key as u32 as usize]).collect()
+}
+
+/// The FDEs of `.eh_frame` `frames` (at address `addr`) rewritten ([`unwind`]): those whose
+/// CIE gives their pointers the encoding `encoding` (`1B`, 32-bit PC-relative, in ELF files;
+/// `10`, 64-bit, in Mach-O images), their code addresses and lengths through the functions
+/// of `index` (sorted by FDE offset) as they are unfiltered. Records are walked from the start
+/// to a zero or 64-bit length or one that ends past the section.
+#[allow(clippy::cast_possible_truncation)]
+fn frame_entries(frames: &mut [u8], (addr, encoding): (u64, u8), index: &[Indexed], forward: bool) {
+    let width = if encoding == 0x10 { 8 } else { 4 };
+    let mask = u64::MAX >> (64 - 8 * width);
+    let get = |data: &[u8], at: usize| {
+        let mut word = [0u8; 8];
+        word[..width].copy_from_slice(&data[at..at + width]);
+        u64::from_le_bytes(word)
+    };
+    let put = |data: &mut [u8], at: usize, v: u64| data[at..at + width].copy_from_slice(&v.to_le_bytes()[..width]);
+    let mut index = index.iter().peekable();
     let mut cies: Vec<(usize, (bool, bool))> = Vec::new();
-    let mut last_lsda = 0u32;
+    let mut last_lsda = 0u64;
     let mut at = 0;
     while let Some(length) = u32_at(frames, at) {
         let Some(end) = usize::try_from(length).ok().and_then(|l| (at + 4).checked_add(l)) else { break };
@@ -804,7 +830,7 @@ fn frame_entries(frames: &mut [u8], u: Unwind, table: &[u8], forward: bool) {
         at = end;
         let Some(id) = u32_at(frames, id_at).filter(|_| length >= 4) else { continue };
         if id == 0 {
-            cies.push((record, cie_pointers(&frames[id_at + 4..end])));
+            cies.push((record, cie_pointers(&frames[id_at + 4..end], encoding)));
             continue;
         }
         // The CIE pointer (the distance back from its field) as the CIE's offset plus 1: the
@@ -815,32 +841,30 @@ fn frame_entries(frames: &mut [u8], u: Unwind, table: &[u8], forward: bool) {
         frames[id_at..id_at + 4].copy_from_slice(&coded.to_le_bytes());
         let cie = id_at.checked_sub(pointer as usize).and_then(|c| cies.binary_search_by_key(&c, |c| c.0).ok());
         let Some((true, lsda)) = cie.map(|c| cies[c].1) else { continue };
-        if end - record < 16 {
+        if end - record < 8 + 2 * width {
             continue;
         }
         let field = record + 8;
-        let address = u.frames_addr.wrapping_add(field as u32);
-        while by_frame.next_if(|&e| ((e >> 32) as usize) < record).is_some() {}
-        if let Some(e) = by_frame.next_if(|&e| (e >> 32) as usize == record) {
-            let k = e as u32 as usize;
-            let (v, length) = (word(frames, field), word(frames, field + 4));
-            let begin = if forward { address.wrapping_add(v) } else { v.wrapping_add(entry(k)) };
-            let coded = if forward { begin.wrapping_sub(entry(k)) } else { begin.wrapping_sub(address) };
-            frames[field..field + 4].copy_from_slice(&coded.to_le_bytes());
-            if k + 1 < u.entries {
-                let gap = entry(k + 1).wrapping_sub(begin).wrapping_sub(length);
-                frames[field + 4..field + 8].copy_from_slice(&gap.to_le_bytes());
+        let address = addr.wrapping_add(field as u64);
+        while index.next_if(|e| (e.0 as usize) < record).is_some() {}
+        if let Some(&(_, entry, next)) = index.next_if(|e| e.0 as usize == record) {
+            let (v, length) = (get(frames, field), get(frames, field + width));
+            let begin = (if forward { address.wrapping_add(v) } else { v.wrapping_add(entry) }) & mask;
+            let coded = if forward { begin.wrapping_sub(entry) } else { begin.wrapping_sub(address) };
+            put(frames, field, coded & mask);
+            if let Some(next) = next {
+                put(frames, field + width, next.wrapping_sub(begin).wrapping_sub(length) & mask);
             }
         }
         // The LSDA pointer, in the augmentation data after the code range.
-        let Some((size, lsda_at)) = uleb(&frames[..end], field + 8).filter(|_| lsda) else { continue };
-        if size < 4 || lsda_at + 4 > end {
+        let Some((size, lsda_at)) = uleb(&frames[..end], field + 2 * width).filter(|_| lsda) else { continue };
+        if (size as usize) < width || lsda_at + width > end {
             continue;
         }
-        let (v, address) = (word(frames, lsda_at), u.frames_addr.wrapping_add(lsda_at as u32));
-        let plain = if forward { address.wrapping_add(v) } else { v.wrapping_add(last_lsda) };
+        let (v, address) = (get(frames, lsda_at), addr.wrapping_add(lsda_at as u64));
+        let plain = (if forward { address.wrapping_add(v) } else { v.wrapping_add(last_lsda) }) & mask;
         let coded = if forward { plain.wrapping_sub(last_lsda) } else { plain.wrapping_sub(address) };
-        frames[lsda_at..lsda_at + 4].copy_from_slice(&coded.to_le_bytes());
+        put(frames, lsda_at, coded & mask);
         last_lsda = plain;
     }
 }
@@ -854,6 +878,298 @@ fn elf_tables(data: &mut [u8], forward: bool) {
         unwind(data, false);
         rela(data, false);
     }
+}
+
+/// The unwind tables of a thin 64-bit Mach-O image ([`macho_tables`]): the file range of
+/// `__TEXT,__unwind_info`, that of `__TEXT,__eh_frame` and its address (if it has one), the
+/// image's base address (the `__TEXT` segment's) and whether it is ARM64 code.
+#[derive(Clone, Copy, Debug)]
+struct MachoUnwind {
+    info: (usize, usize),
+    frames: Option<(usize, usize, u64)>,
+    base: u64,
+    arm: bool,
+}
+
+#[cfg(feature = "std")]
+impl MachoUnwind {
+    /// The file range from the first byte [`macho_tables`] may rewrite to the last.
+    fn span(&self) -> (usize, usize) {
+        self.frames.map_or(self.info, |(s, e, _)| (self.info.0.min(s), self.info.1.max(e)))
+    }
+}
+
+/// The unwind tables of a thin 64-bit x86-64 or ARM64 Mach-O image, found through its
+/// `LC_SEGMENT_64` commands (at most 4096 from offset 32, within `sizeofcmds`; one shorter
+/// than 8 bytes ends the walk): the first `__TEXT` segment's address and the first sections
+/// `__TEXT,__unwind_info` and `__TEXT,__eh_frame`, within the file, after the load commands
+/// (which the filter must leave as they are) and apart from each other.
+fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
+    const TEXT: [u8; 16] = *b"__TEXT\0\0\0\0\0\0\0\0\0\0";
+    if data.read(0)? != [0xcf, 0xfa, 0xed, 0xfe] {
+        return None;
+    }
+    let arm = match u32_at(data, 4)? {
+        0x0100_000c => true,
+        0x0100_0007 => false,
+        _ => return None,
+    };
+    let count = usize::try_from(u32_at(data, 16)?).ok()?;
+    let commands_end = usize::try_from(u32_at(data, 20)?).ok()?.checked_add(32).filter(|&e| e <= data.size())?;
+    let (mut base, mut info, mut frames) = (None, None, None);
+    let mut at = 32;
+    for _ in 0..count.min(4096) {
+        let (Some(cmd), Some(len)) = (u32_at(data, at), u32_at(data, at + 4).and_then(|l| usize::try_from(l).ok())) else { break };
+        if len < 8 || at + len > commands_end {
+            break;
+        }
+        if cmd == 0x19 && len >= 72 {
+            if data.read::<16>(at + 8)? == TEXT && base.is_none() {
+                base = Some(u64::from_le_bytes(data.read(at + 24)?));
+            }
+            let sections = usize::try_from(u32_at(data, at + 64)?).ok()?;
+            for k in 0..sections.min((len - 72) / 80) {
+                let section = at + 72 + 80 * k;
+                let (name, segment) = (data.read::<16>(section)?, data.read::<16>(section + 16)?);
+                let slot = match &name {
+                    b"__unwind_info\0\0\0" if segment == TEXT => &mut info,
+                    b"__eh_frame\0\0\0\0\0\0" if segment == TEXT => &mut frames,
+                    _ => continue,
+                };
+                if slot.is_none() {
+                    let (address, size) = (u64::from_le_bytes(data.read(section + 32)?), u64_at(data, section + 40)?);
+                    let offset = usize::try_from(u32_at(data, section + 48)?).ok()?;
+                    let end = offset.checked_add(size).filter(|&e| e <= data.size() && offset >= commands_end)?;
+                    *slot = Some((offset, end, address));
+                }
+            }
+        }
+        at += len;
+    }
+    let (start, end, _) = info?;
+    let frames = frames.filter(|f| f.1 <= start || end <= f.0);
+    Some(MachoUnwind { info: (start, end), frames, base: base?, arm })
+}
+
+/// The file range of `__unwind_info`'s first-level index in `info` (12-byte entries: function
+/// offset, second-level page offset, LSDA index offset), if it is of version 1 and the index
+/// lies in it after the 28-byte header.
+fn info_index(info: &[u8]) -> Option<(usize, usize)> {
+    let field = |k: usize| u32_at(info, 4 * k).and_then(|v| usize::try_from(v).ok());
+    let (start, count) = (field(5)?, field(6)?);
+    let end = count.checked_mul(12)?.checked_add(start)?;
+    (field(0)? == 1 && start >= 28 && end <= info.len()).then_some((start, end))
+}
+
+/// What [`info_pages`] rewrites in `__unwind_info` `info`: its common encodings, its
+/// second-level pages (offset and kind), its LSDA index; none unless they and the headers that
+/// locate them lie in `info` apart from each other and from the first-level index.
+struct InfoLayout {
+    commons: (usize, usize),
+    pages: Vec<(usize, u32)>,
+    lsda: (usize, usize),
+}
+
+/// [`InfoLayout`] of `info`, its first-level index `index` as it is unfiltered.
+fn info_layout(info: &[u8], index: (usize, usize)) -> Option<InfoLayout> {
+    let field = |at: usize| u32_at(info, at).and_then(|v| usize::try_from(v).ok());
+    let short = |at: usize| u16_at(info, at);
+    let (commons_at, commons) = (field(4)?, field(8)?);
+    let commons = (commons_at, commons.checked_mul(4)?.checked_add(commons_at)?);
+    let mut ranges = vec![(0, 28), index, commons];
+    let entries: Vec<usize> = (index.0..index.1).step_by(12).collect();
+    let mut pages = Vec::new();
+    for &e in entries.iter().take(entries.len().saturating_sub(1)) {
+        let page = field(e + 4)?;
+        if page == 0 {
+            continue;
+        }
+        let kind = u32_at(info, page)?;
+        match kind {
+            2 => {
+                let (at, count) = (page + short(page + 4)?, short(page + 6)?);
+                ranges.extend([(page, page + 8), (at, at + 8 * count)]);
+            }
+            3 => {
+                let (at, count) = (page + short(page + 4)?, short(page + 6)?);
+                let (codes, codes_count) = (page + short(page + 8)?, short(page + 10)?);
+                ranges.extend([(page, page + 12), (at, at + 4 * count), (codes, codes + 4 * codes_count)]);
+            }
+            _ => ranges.push((page, page + 4)),
+        }
+        pages.push((page, kind));
+    }
+    let (first, last) = match (entries.first(), entries.last()) {
+        (Some(&a), Some(&b)) => (field(a + 8)?, field(b + 8)?),
+        _ => (0, 0),
+    };
+    let lsda = (first, first + last.saturating_sub(first) / 8 * 8);
+    ranges.push(lsda);
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let apart = ranges.windows(2).all(|w| w[0].1 <= w[1].0) && ranges.last().is_none_or(|r| r.1 <= info.len());
+    apart.then_some(InfoLayout { commons, pages, lsda })
+}
+
+/// The functions of `__unwind_info` `info` in index order, from `base`: address and compact
+/// encoding, then the end of the last one (the index's last entry) with encoding 0.
+fn info_functions(info: &[u8], base: u64) -> Vec<(u64, u32)> {
+    let mut functions = Vec::new();
+    let Some(index) = info_index(info) else { return functions };
+    let Some(layout) = info_layout(info, index) else { return functions };
+    let word = |at: usize| u32_at(info, at).unwrap_or(0);
+    let short = |at: usize| u16_at(info, at).unwrap_or(0);
+    let commons: Vec<u32> = (layout.commons.0..layout.commons.1).step_by(4).map(word).collect();
+    let mut pages = layout.pages.iter();
+    for e in (index.0..index.1).step_by(12) {
+        if word(e + 4) == 0 || e + 12 == index.1 {
+            continue;
+        }
+        let Some(&(page, kind)) = pages.next() else { break };
+        let start = u64::from(word(e));
+        let (at, count) = (page + short(page + 4), short(page + 6));
+        for k in 0..count {
+            if kind == 3 {
+                let v = word(at + 4 * k);
+                let (codes, slot) = (page + short(page + 8), (v >> 24) as usize);
+                let encoding = commons.get(slot).copied().unwrap_or_else(|| word(codes + 4 * (slot - commons.len())));
+                functions.push((base.wrapping_add(start + u64::from(v & 0xff_ffff)), encoding));
+            } else if kind == 2 {
+                functions.push((base.wrapping_add(u64::from(word(at + 8 * k))), word(at + 8 * k + 4)));
+            }
+        }
+    }
+    if let Some(e) = index.1.checked_sub(12).filter(|&e| e >= index.0) {
+        functions.push((base.wrapping_add(u64::from(word(e))), 0));
+    }
+    functions
+}
+
+/// The compact unwind encoding mode that points to an FDE (its offset in the low 24 bits).
+const fn dwarf_mode(arm: bool) -> u32 {
+    if arm { 0x0300_0000 } else { 0x0400_0000 }
+}
+
+/// Rewrites `__unwind_info` `info` ([`macho_tables`]): the first-level index's three offsets as
+/// steps from the previous entry's, and, where [`info_layout`] holds, in the common encodings,
+/// the pages' encodings and regular entries the FDE offsets of encodings that point to one as
+/// steps from the previous such, the pages' function offsets as steps from the previous entry's
+/// in the page (compressed entries: their low 24 bits), and the LSDA index's function and
+/// LSDA offsets as steps (`forward`), or back.
+fn info_pages(info: &mut [u8], arm: bool, forward: bool) {
+    let Some(index) = info_index(info) else { return };
+    let index_steps = |info: &mut [u8]| {
+        let mut last = [0u32; 3];
+        for entry in info[index.0..index.1].as_chunks_mut::<12>().0 {
+            for (word, last) in entry.as_chunks_mut::<4>().0.iter_mut().zip(&mut last) {
+                step_u32(word, last, forward);
+            }
+        }
+    };
+    if !forward {
+        index_steps(info);
+    }
+    if let Some(layout) = info_layout(info, index) {
+        let mode = dwarf_mode(arm);
+        let mut last = 0u32;
+        let mut encodings = |info: &mut [u8], (start, end): (usize, usize), stride: usize| {
+            for at in (start..end).step_by(stride) {
+                let Some(word) = info.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<4>) else { break };
+                let v = u32::from_le_bytes(*word);
+                if v & 0x0f00_0000 == mode {
+                    step_low24(word, &mut last, forward);
+                }
+            }
+        };
+        encodings(info, layout.commons, 4);
+        let short = |info: &[u8], at: usize| u16_at(info, at).unwrap_or(0);
+        for &(page, kind) in &layout.pages {
+            let (at, count) = (page + short(info, page + 4), short(info, page + 6));
+            let mut function = 0u32;
+            if kind == 3 {
+                let codes = page + short(info, page + 8);
+                encodings(info, (codes, codes + 4 * short(info, page + 10)), 4);
+                for entry in info[at..at + 4 * count].as_chunks_mut::<4>().0 {
+                    step_low24(entry, &mut function, forward);
+                }
+            } else if kind == 2 {
+                encodings(info, (at + 4, at + 8 * count), 8);
+                for entry in info[at..at + 8 * count].as_chunks_mut::<8>().0 {
+                    let [offset, _] = entry.as_chunks_mut::<4>().0 else { break };
+                    step_u32(offset, &mut function, forward);
+                }
+            }
+        }
+        let mut lasts = [0u32; 2];
+        for entry in info[layout.lsda.0..layout.lsda.1].as_chunks_mut::<8>().0 {
+            for (word, last) in entry.as_chunks_mut::<4>().0.iter_mut().zip(&mut lasts) {
+                step_u32(word, last, forward);
+            }
+        }
+    }
+    if forward {
+        index_steps(info);
+    }
+}
+
+/// Codes the low 24 bits of `word` as their step from `last` (`forward`, modulo 2^24), or
+/// back, as [`step_u32`] does; the top 8 bits stay.
+fn step_low24(word: &mut [u8; 4], last: &mut u32, forward: bool) {
+    let v = u32::from_le_bytes(*word);
+    let low = v & 0xff_ffff;
+    let plain = if forward { low } else { low.wrapping_add(*last) & 0xff_ffff };
+    let coded = if forward { low.wrapping_sub(*last) & 0xff_ffff } else { plain };
+    *word = ((v & 0xff00_0000) | coded).to_le_bytes();
+    *last = plain;
+}
+
+/// Rewrites the unwind tables of a Mach-O image ([`macho_unwind_tables`]) so that functions
+/// that only moved read the same: `__unwind_info` as [`info_pages`] does, and in `__eh_frame`
+/// the FDEs (64-bit PC-relative pointers) as [`unwind`] does, each through the function whose
+/// compact encoding points to it in `__unwind_info` and the one after it (`forward`), or back.
+/// Undone `__unwind_info` first.
+pub(crate) fn macho_tables(data: &mut [u8], forward: bool) {
+    if let Some(m) = macho_unwind_tables(data) {
+        macho_in(data, 0, m, forward);
+    }
+}
+
+/// [`macho_tables`] on `data`, the file from offset `at` on, holding [`MachoUnwind::span`] of `m`.
+fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) {
+    let info = m.info.0 - at..m.info.1 - at;
+    let Some((start, end, addr)) = m.frames else {
+        info_pages(&mut data[info], m.arm, forward);
+        return;
+    };
+    let frames = start - at..end - at;
+    let (info, frames) = if info.start < frames.start {
+        let (a, b) = data.split_at_mut(frames.start);
+        (&mut a[info], &mut b[..frames.len()])
+    } else {
+        let (a, b) = data.split_at_mut(info.start);
+        (&mut b[..info.len()], &mut a[frames])
+    };
+    if !forward {
+        info_pages(info, m.arm, false);
+    }
+    let mode = dwarf_mode(m.arm);
+    let functions = info_functions(info, m.base);
+    let index: Vec<Indexed> = functions
+        .windows(2)
+        .filter(|w| w[0].1 & 0x0f00_0000 == mode)
+        .map(|w| (w[0].1 & 0xff_ffff, w[0].0, Some(w[1].0)))
+        .collect();
+    frame_entries(frames, (addr, 0x10), &by_frame(&index), forward);
+    if forward {
+        info_pages(info, m.arm, true);
+    }
+}
+
+/// Whether `data` is a Mach-O image with enough functions in `__unwind_info` for its filter.
+fn has_macho_unwind(data: &[u8]) -> bool {
+    macho_unwind_tables(data)
+        .and_then(|m| Some(info_functions(data.get(m.info.0..m.info.1)?, m.base).len() > UNWIND_MIN_ENTRIES))
+        .unwrap_or(false)
 }
 
 /// Where Go's function table starts and its number of functions, after a Go 1.20+ header at
@@ -981,6 +1297,7 @@ enum Table {
     Pdata,
     Relocations,
     Unwind(Unwind),
+    Macho(MachoUnwind),
 }
 
 /// A filter undone on the new data while it is decoded, front to back: each table the filter
@@ -1008,8 +1325,8 @@ pub(crate) struct Undo {
 #[cfg(feature = "std")]
 impl Undo {
     /// How `choice` is undone on the new data `data` (read from its headers), or `None` if it
-    /// is only undone on the whole data: a filter other than the ELF and PE table ones and
-    /// Go's function table, or tables that overlap.
+    /// is only undone on the whole data: a filter other than the ELF, Mach-O and PE table ones
+    /// and Go's function table, or tables that overlap.
     pub(crate) fn plan(choice: Choice, data: &(impl Bytes + ?Sized)) -> Option<Self> {
         let mut tables = Vec::new();
         match choice.filter & !GO_FUNCS {
@@ -1020,6 +1337,7 @@ impl Undo {
                 tables.extend(unwind_tables(data).map(|u| (u.span().0, u.span().1, Table::Unwind(u))));
                 tables.sort_unstable_by_key(|t| t.0);
             }
+            MACHO_TABLES => tables.extend(macho_unwind_tables(data).map(|m| (m.span().0, m.span().1, Table::Macho(m)))),
             PE_TABLES => {
                 // The whole data's undoing reads the exception table's headers after restoring
                 // the base relocations: both are read here, if those are none of these headers.
@@ -1069,6 +1387,7 @@ impl Undo {
                 Table::Pdata => pdata_entries(range, false),
                 Table::Relocations => relocation_blocks(range, false),
                 Table::Unwind(u) => unwind_in(range, s, u, false),
+                Table::Macho(m) => macho_in(range, s, m, false),
             }
             self.restored += 1;
         }
@@ -1150,8 +1469,9 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Ch
 }
 
 /// The table filter of [`choice`]: the PE one for x86-64 Windows images (at every level: they
-/// never lost), the ELF one with the unwind tables or without, the ARM64 one above the default
-/// level where there are no relocation tables ([`fallback`] then has the unwind tables).
+/// never lost), the Mach-O one, the ELF one with the unwind tables or without, the ARM64 one
+/// above the default level where there are no relocation tables ([`fallback`] then has the
+/// unwind tables).
 fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     let rela = crate::tune::get("RELA", 1) == 1 && has_rela(base) && has_rela(new);
     let arm64 = level > crate::DEFAULT_LEVEL && crate::approx::is_arm64(base) && crate::approx::is_arm64(new);
@@ -1160,6 +1480,8 @@ fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
         .all(|&d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
     {
         Some(PE_TABLES)
+    } else if crate::tune::get("UNWIND", 1) == 1 && !arm64 && has_macho_unwind(base) && has_macho_unwind(new) {
+        Some(MACHO_TABLES)
     } else if crate::tune::get("UNWIND", 1) == 1 && has_unwind(base) && has_unwind(new) && (rela || !arm64) {
         Some(ELF_TABLES)
     } else if rela {
@@ -1176,18 +1498,25 @@ fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
 /// changes, the unwind tables after small ones (zellij 0.45.1 at level 5: heavy update +1.8%
 /// with the tables instead of it, light update -14%).
 pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice> {
-    (choice.filter == ARM64 && crate::tune::get("UNWIND", 1) == 1 && has_unwind(base) && has_unwind(new))
-        .then_some(Choice { filter: ELF_TABLES, go: [0; 2] })
+    if choice.filter != ARM64 || crate::tune::get("UNWIND", 1) != 1 {
+        None
+    } else if has_unwind(base) && has_unwind(new) {
+        Some(Choice { filter: ELF_TABLES, go: [0; 2] })
+    } else if has_macho_unwind(base) && has_macho_unwind(new) {
+        Some(Choice { filter: MACHO_TABLES, go: [0; 2] })
+    } else {
+        None
+    }
 }
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES) || filter == GO_FUNCS
+    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES) || filter == GO_FUNCS
 }
 
 /// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
 pub(crate) const fn never_lost(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES | ELF_TABLES) || filter == GO_FUNCS
+    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES) || filter == GO_FUNCS
 }
 
 /// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
@@ -1203,6 +1532,7 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
         ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
         ELF_TABLES => elf_tables(data, forward),
+        MACHO_TABLES => macho_tables(data, forward),
         _ => {}
     }
     if with_go && !forward {
@@ -1214,8 +1544,9 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
 /// and the new data after it) and the inner delta after them.
 pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
-    let with_go = filter & GO_FUNCS != 0 && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES);
-    if !(ARM64..=ELF_TABLES).contains(&filter) && !with_go {
+    let with_go =
+        filter & GO_FUNCS != 0 && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES);
+    if !(ARM64..=MACHO_TABLES).contains(&filter) && !with_go {
         return Err(Error::Corrupt);
     }
     let mut go = [0; 2];
@@ -1458,6 +1789,181 @@ mod tests {
         (out, Choice { filter, go: [0, go_at] })
     }
 
+    /// A thin Mach-O image (ARM64 if `arm`, else x86-64) of about `n` functions: one `__TEXT`
+    /// segment at `0x1_0000_0000` with `__unwind_info` (compressed and regular pages, common and
+    /// page encodings, some pointing to FDEs, an LSDA index) and `__eh_frame` (64-bit pointers,
+    /// FDEs mostly in code order) among filler; with the filter's choice.
+    #[allow(clippy::too_many_lines)]
+    fn macho(rng: &mut Rng, arm: bool, n: usize) -> (Vec<u8>, Choice) {
+        let base = 0x1_0000_0000u64;
+        let commands = 72 + 2 * 80;
+        let mut out = vec![0u8; 32 + commands];
+        put(&mut out, 0, &[0xcf, 0xfa, 0xed, 0xfe]);
+        put(&mut out, 4, &(if arm { 0x0100_000cu32 } else { 0x0100_0007 }).to_le_bytes());
+        put(&mut out, 16, &1u32.to_le_bytes());
+        put(&mut out, 20, &(commands as u32).to_le_bytes());
+        put(&mut out, 32, &0x19u32.to_le_bytes());
+        put(&mut out, 36, &(commands as u32).to_le_bytes());
+        put(&mut out, 40, b"__TEXT");
+        put(&mut out, 56, &base.to_le_bytes());
+        put(&mut out, 96, &2u32.to_le_bytes());
+        out.extend(rng.filler(3000));
+        let mode = dwarf_mode(arm);
+        // Functions: offset from the base, whether described by an FDE, whether with an LSDA.
+        let mut code = 0x4000u32;
+        let functions: Vec<(u32, bool, bool)> = (0..n)
+            .map(|_| {
+                code += 4 + 4 * rng.below(200) as u32;
+                (code, rng.below(3) != 0, rng.below(4) == 0)
+            })
+            .collect();
+        let end = code + 64;
+        // `__eh_frame`, laid out first (the encodings name its FDEs), placed after the index.
+        let mut order: Vec<usize> = (0..n).filter(|&k| functions[k].1).collect();
+        for _ in 0..order.len() / 8 {
+            let (a, b) = (rng.below(order.len()), rng.below(order.len()));
+            order.swap(a, b);
+        }
+        let mut frames = Vec::new();
+        let mut cies = [0usize; 2];
+        for (c, cie) in cies.iter_mut().enumerate() {
+            *cie = frames.len();
+            let mut body = vec![0, 0, 0, 0, 1];
+            if c == 1 {
+                body.extend_from_slice(b"zPLR\0\x01\x78\x1e\x07\x9b\x01\x02\x03\x04\x10\x10");
+            } else {
+                body.extend_from_slice(b"zR\0\x01\x78\x1e\x01\x10");
+            }
+            body.extend(rng.filler(8));
+            frames.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            frames.extend_from_slice(&body);
+        }
+        let mut fde_at = vec![0usize; n];
+        let mut fixups = Vec::new();
+        for &k in &order {
+            let (offset, _, lsda) = functions[k];
+            let at = frames.len();
+            fde_at[k] = at;
+            let length = functions.get(k + 1).map_or(end, |f| f.0) - offset - 4 * rng.below(2) as u32;
+            let mut body = ((at + 4 - cies[usize::from(lsda)]) as u32).to_le_bytes().to_vec();
+            fixups.push((at + 8, base + u64::from(offset)));
+            body.extend_from_slice(&[0; 8]);
+            body.extend_from_slice(&u64::from(length).to_le_bytes());
+            if lsda {
+                body.push(8);
+                fixups.push((at + 25, base + 0x80_0000 + u64::from(offset / 2)));
+                body.extend_from_slice(&[0; 8]);
+            } else {
+                body.push(0);
+            }
+            body.extend(rng.filler(12));
+            frames.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            frames.extend_from_slice(&body);
+        }
+        frames.extend_from_slice(&[0; 4]);
+        // `__unwind_info`: header, 3 common encodings, index, LSDA index, pages.
+        let pages: Vec<&[(u32, bool, bool)]> = functions.chunks(40 + rng.below(40)).collect();
+        let (commons, index) = (28, 40);
+        let lsda_at = index + 12 * (pages.len() + 1);
+        let lsdas: Vec<usize> = (0..n).filter(|&k| functions[k].2).collect();
+        let mut info = vec![0u8; lsda_at + 8 * lsdas.len()];
+        for (k, v) in [1, commons as u32, 3, 0, 0, index as u32, pages.len() as u32 + 1].iter().enumerate() {
+            put(&mut info, 4 * k, &v.to_le_bytes());
+        }
+        for k in 0..3u32 {
+            put(&mut info, commons + 4 * k as usize, &(0x0200_1000 + k).to_le_bytes());
+        }
+        for (j, &k) in lsdas.iter().enumerate() {
+            put(&mut info, lsda_at + 8 * j, &functions[k].0.to_le_bytes());
+            put(&mut info, lsda_at + 8 * j + 4, &(0x80_0000 + functions[k].0 / 2).to_le_bytes());
+        }
+        let mut first = 0;
+        let mut lsda_count = 0;
+        for (p, page) in pages.iter().enumerate() {
+            let at = info.len();
+            let entry = index + 12 * p;
+            put(&mut info, entry, &page[0].0.to_le_bytes());
+            put(&mut info, entry + 4, &(at as u32).to_le_bytes());
+            put(&mut info, entry + 8, &((lsda_at + 8 * lsda_count) as u32).to_le_bytes());
+            lsda_count += page.iter().filter(|f| f.2).count();
+            let encoding = |k: usize| if functions[k].1 { mode | fde_at[k] as u32 } else { 0x0200_1000 + (k % 3) as u32 };
+            if p % 3 == 2 {
+                info.extend_from_slice(&2u32.to_le_bytes());
+                info.extend_from_slice(&8u16.to_le_bytes());
+                info.extend_from_slice(&(page.len() as u16).to_le_bytes());
+                for (j, f) in page.iter().enumerate() {
+                    info.extend_from_slice(&f.0.to_le_bytes());
+                    info.extend_from_slice(&encoding(first + j).to_le_bytes());
+                }
+            } else {
+                let local: Vec<usize> = (0..page.len()).filter(|&j| page[j].1).collect();
+                let entries = 12;
+                let codes = entries + 4 * page.len();
+                info.extend_from_slice(&3u32.to_le_bytes());
+                for v in [entries, page.len(), codes, local.len()] {
+                    info.extend_from_slice(&(v as u16).to_le_bytes());
+                }
+                for (j, f) in page.iter().enumerate() {
+                    let slot = local.iter().position(|&l| l == j).map_or((first + j) % 3, |l| 3 + l) as u32;
+                    info.extend_from_slice(&((slot << 24) | (f.0 - page[0].0)).to_le_bytes());
+                }
+                for &j in &local {
+                    info.extend_from_slice(&encoding(first + j).to_le_bytes());
+                }
+            }
+            first += page.len();
+        }
+        let last = index + 12 * pages.len();
+        put(&mut info, last, &end.to_le_bytes());
+        put(&mut info, last + 8, &((lsda_at + 8 * lsdas.len()) as u32).to_le_bytes());
+        let info_at = out.len();
+        out.extend_from_slice(&info);
+        out.extend(rng.filler(64));
+        let frames_at = out.len();
+        let frames_addr = base + frames_at as u64;
+        for (at, target) in fixups {
+            put(&mut frames, at, &target.wrapping_sub(frames_addr + at as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&frames);
+        out.extend(rng.filler(3000));
+        for (k, (name, at, len)) in [(&b"__unwind_info"[..], info_at, info.len()), (b"__eh_frame", frames_at, frames.len())].into_iter().enumerate() {
+            let section = 32 + 72 + 80 * k;
+            put(&mut out, section, name);
+            put(&mut out, section + 16, b"__TEXT");
+            put(&mut out, section + 32, &(base + at as u64).to_le_bytes());
+            put(&mut out, section + 40, &(len as u64).to_le_bytes());
+            put(&mut out, section + 48, &(at as u32).to_le_bytes());
+        }
+        (out, Choice { filter: MACHO_TABLES, go: [0; 2] })
+    }
+
+    /// The Mach-O filter finds the tables, makes the FDEs of functions that only moved read
+    /// the same (code addresses 0), and comes back.
+    #[test]
+    fn macho_tables_come_back_and_moved_functions_read_the_same() {
+        let mut rng = Rng(0x6a09_e667_f3bc_c908);
+        for case in 0..20 {
+            let n = 64 + rng.below(400);
+            let (plain, choice) = macho(&mut rng, case % 2 == 0, n);
+            assert!(has_macho_unwind(&plain));
+            let mut data = plain.clone();
+            choice.apply(&mut data, 1, true);
+            assert_ne!(data, plain);
+            let (start, end, _) = macho_unwind_tables(&data[..]).unwrap().frames.unwrap();
+            let (mut at, mut fdes, mut zeros) = (start, 0, 0);
+            while let Some(length) = u32_at(&data[..], at).filter(|&l| l != 0 && at < end) {
+                if u32_at(&data[..], at + 4) != Some(0) {
+                    fdes += 1;
+                    zeros += usize::from(data[at + 8..at + 16] == [0; 8]);
+                }
+                at += 4 + length as usize;
+            }
+            assert!(fdes > 0 && zeros == fdes, "{zeros} of {fdes}");
+            choice.apply(&mut data, 1, false);
+            assert_eq!(data, plain);
+        }
+    }
+
     /// The unwind filter finds the tables and makes the FDEs of functions that only moved read
     /// the same: their code addresses 0, their lengths the gaps to the next function.
     #[test]
@@ -1511,10 +2017,13 @@ mod tests {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut planned = 0;
         for case in 0..400 {
-            let (plain, choice) = if case % 2 == 0 {
-                elf(&mut rng, case % 4 == 0, case % 6 < 3)
-            } else {
-                pe(&mut rng, case % 4 == 1)
+            let (plain, choice) = match case % 3 {
+                0 => elf(&mut rng, case % 4 == 0, case % 6 < 3),
+                1 => pe(&mut rng, case % 4 == 1),
+                _ => {
+                    let n = 64 + rng.below(300);
+                    macho(&mut rng, case % 4 == 2, n)
+                }
             };
             let mut data = plain.clone();
             choice.apply(&mut data, 1, true);
