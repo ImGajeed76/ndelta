@@ -6828,13 +6828,11 @@ fn approximate(
         source.note(keep_approximate(&mut smallest, candidate, price), variant, mode);
     }
     // Where the maps predict the change flags (levels 4-6), which costs a lookup per copied
-    // byte, the coding kept also with plain flags: price and cap choose (x86 executables at
-    // level 4: predicted flags 0.5% smaller per file for 1.2-2.6x the decoding cycles, LOG
-    // 2026-11-07 core round 21). Research (`NDT_PLAINFLAGS=2`): also where the cap refused
-    // every candidate, the smallest; that kept codings much smaller, measured over the cap
-    // (the codings without approximate copies, the cap's reference, are modelled up to 1.5x
-    // slow on executables); `NDT_PLAINFLAGS=0`: never.
-    let plain_flags = crate::tune::get("PLAINFLAGS", 1);
+    // byte, the coding kept also with plain flags, or where the cap refused every candidate,
+    // the smallest: price and cap choose (x86 executables at level 4: predicted flags 0.5%
+    // smaller per file for 1.2-2.6x the decoding cycles; LOG 2026-11-07 core rounds 21-22).
+    // Research: `NDT_PLAINFLAGS=1` only the kept one, `0` never.
+    let plain_flags = crate::tune::get("PLAINFLAGS", 2);
     if models.predicted
         && priced
         && ((plain_flags == 1 && source.refused.is_none()) || plain_flags == 2)
