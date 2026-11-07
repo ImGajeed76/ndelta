@@ -2652,7 +2652,9 @@ pub(crate) fn decode_output(
 /// history decode, the buffers of the versions it no longer needs, for the next ones.
 #[derive(Debug, Default)]
 pub(crate) struct Spare {
-    model: Option<Model>,
+    /// Boxed: inline, every decode's frame held it (eight stack pages first touched), also the
+    /// fast layout's, which never uses it.
+    model: Option<Box<Model>>,
     versions: Vec<Vec<u8>>,
 }
 
@@ -2699,8 +2701,16 @@ impl Spare {
         if let Some(model) = self.model.as_mut() {
             model.renew();
         }
-        self.model.get_or_insert_with(Model::new)
+        self.model.get_or_insert_with(new_model)
     }
+}
+
+/// A new model, out of line: its construction's frame stays out of the decodes that need none
+/// (and made where it lives, not on the stack first).
+#[cold]
+#[inline(never)]
+fn new_model() -> Box<Model> {
+    Box::write(Box::new_uninit(), Model::new())
 }
 
 /// Decodes inline-coded operations whose base copies are approximate if `approx` is given,
