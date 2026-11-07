@@ -125,6 +125,8 @@ pub(crate) struct Approx {
     last_miss: usize,
     missed: u64,
     keys: Option<Box<KeyIndex>>,
+    /// A done model's index, reset when this model first needs one.
+    spare_keys: Option<Box<KeyIndex>>,
     /// Recent differences, and recent target shifts of relative references.
     words: [[u32; WORDS]; 2],
     /// Whether a field's word difference is a recent one, after a field that was or not.
@@ -197,7 +199,7 @@ pub(crate) struct Work {
 struct Tables {
     changed: Vec<FineProb>,
     diff: Vec<[FineProb; 256]>,
-    keys: Option<Box<KeyIndex>>,
+    spare_keys: Option<Box<KeyIndex>>,
     word_relative: Vec<FineProb>,
     relative_map: Vec<u64>,
     absolute_map: Vec<(u32, u32)>,
@@ -219,12 +221,25 @@ fn refilled<T: Clone>(mut v: Vec<T>, n: usize, x: T) -> Vec<T> {
     v
 }
 
+/// The difference trees `diff` back to zeros: only those a coding wrote, which is each tree
+/// whose root is not zero (every write goes down from the root, and an update leaves a count
+/// in it).
+fn cleared(mut diff: Vec<[FineProb; 256]>) -> Vec<[FineProb; 256]> {
+    if diff.len() != DIFF_CONTEXTS {
+        return refilled(diff, DIFF_CONTEXTS, [0; 256]);
+    }
+    for tree in diff.iter_mut().filter(|tree| tree[1] != 0) {
+        *tree = [0; 256];
+    }
+    diff
+}
+
 impl Approx {
     pub(crate) fn new(ahead: bool, clusters: bool) -> Self {
         let tables = Tables {
             changed: vec![0; flag_contexts(clusters)],
             diff: vec![[0; 256]; DIFF_CONTEXTS],
-            keys: None,
+            spare_keys: None,
             word_relative: vec![0; 512],
             relative_map: Vec::new(),
             absolute_map: Vec::new(),
@@ -242,11 +257,8 @@ impl Approx {
         absolute_map.clear();
         let tables = Tables {
             changed: refilled(self.changed, flag_contexts(clusters), 0),
-            diff: refilled(self.diff, DIFF_CONTEXTS, [0; 256]),
-            keys: self.keys.map(|mut keys| {
-                keys.reset();
-                keys
-            }),
+            diff: cleared(self.diff),
+            spare_keys: self.keys.or(self.spare_keys),
             word_relative: refilled(self.word_relative, 512, 0),
             relative_map,
             absolute_map,
@@ -279,7 +291,8 @@ impl Approx {
             byte_counts: None,
             last_miss: usize::MAX,
             missed: 0,
-            keys: tables.keys,
+            keys: None,
+            spare_keys: tables.spare_keys,
             words: [[0; WORDS]; 2],
             word_hit: [0; 2],
             last_hit: false,
@@ -513,7 +526,14 @@ impl Approx {
                 None => dense && self.missed >= link(end - at),
             };
         let found = if use_index {
-            let keys = self.keys.get_or_insert_with(|| Box::new(KeyIndex::new()));
+            let spare = &mut self.spare_keys;
+            let keys = self.keys.get_or_insert_with(|| match spare.take() {
+                Some(mut keys) => {
+                    keys.reset();
+                    keys
+                }
+                None => Box::new(KeyIndex::new()),
+            });
             let (lo, hi) = (keys.lo, keys.hi);
             let found = keys.find(base, key, at, (near, end));
             self.work.linked += (keys.hi - if keys.lo == lo { hi } else { keys.lo }) as u64;
@@ -2854,7 +2874,8 @@ mod tests {
 
     /// The search for the next record finds what a scan of its whole window finds, also
     /// where the index slides, starts over or is left for a scan: on digits whose keys
-    /// rarely repeat, short and long records of a fixed layout and zeros.
+    /// rarely repeat, short and long records of a fixed layout and zeros; also in a renewed
+    /// model's memory.
     #[test]
     fn record_search_matches_a_scan() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -2875,6 +2896,16 @@ mod tests {
             base[i] = base[i - 2900];
         }
         let mut model = Approx::new(false, true);
+        for round in 0..2 {
+            if round == 1 {
+                model = model.renewed(false, true);
+                assert!(model.keys.is_none() && model.spare_keys.is_some());
+            }
+            searches_match_a_scan(&mut model, &base, &mut next);
+        }
+    }
+
+    fn searches_match_a_scan(model: &mut Approx, base: &[u8], next: &mut impl FnMut(usize) -> usize) {
         let (mut q, mut hits) = (0usize, 0);
         for _ in 0..3000 {
             q = match next(40) {
@@ -2887,17 +2918,43 @@ mod tests {
                 1 => q.saturating_sub(next(150_000)),
                 _ => q.saturating_sub(next(600)),
             };
-            model.set_key(&base, at.clamp(KEY_SIDE, base.len() - KEY_SIDE));
+            model.set_key(base, at.clamp(KEY_SIDE, base.len() - KEY_SIDE));
             let key = model.key.unwrap();
             let limit = next(100_000);
             let end = (q + limit.min(RECORD_SEARCH)).min(base.len() - KEY_SIDE);
             let want = (q.max(KEY_SIDE)..end)
                 .find(|&m| base[m - KEY_SIDE..m + KEY_SIDE] == key)
                 .map(|m| m - q);
-            assert_eq!(model.predicted_gap(&base, q, limit), want, "{q} {at} {limit}");
+            assert_eq!(model.predicted_gap(base, q, limit), want, "{q} {at} {limit}");
             hits += usize::from(want.is_some_and(|m| m > RECORD_SCAN));
         }
         assert!(hits > 100 && model.keys.is_some(), "{hits}");
+    }
+
+    /// A renewed model codes as a new one, with and without clusters, after codings of
+    /// either kind.
+    #[test]
+    fn renewed_models_code_as_new_ones() {
+        let base: Vec<u8> = (0..8192u32).map(|i| (i * 13 % 241) as u8).collect();
+        let changed = |step: usize, by: u8| {
+            let mut new = base.clone();
+            for at in (3..8192).step_by(step) {
+                new[at] = new[at].wrapping_add(by.wrapping_mul(at as u8 | 1));
+            }
+            new
+        };
+        let code = |model: &mut Approx, new: &[u8]| {
+            let mut enc = Encoder::new(Vec::new());
+            model.encode(&mut enc, &base, 0, new, 0);
+            enc.finish(0)
+        };
+        for (first, then) in [(false, true), (true, false), (true, true), (false, false)] {
+            let mut model = Approx::new(false, first);
+            code(&mut model, &changed(5, 3));
+            let mut model = model.renewed(false, then);
+            let new = changed(11, 7);
+            assert_eq!(code(&mut model, &new), code(&mut Approx::new(false, then), &new), "{first} {then}");
+        }
     }
 
     /// Words moved by a few recurring amounts, at every alignment, up to the copy's end.
