@@ -514,6 +514,17 @@ pub fn follow_tokens<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, 
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
+    follow_in_windows(plain, s, base, (check, exceptions), usize::MAX, map)
+}
+
+/// [`follow_tokens`] with at most `width` pieces followed at a time, each window joined before
+/// the next is followed: a piece holds about 0.5 MB besides its tokens (its parse's window,
+/// hash chains and records), and all of a large stream's [`PIECES`] at once took 35 MB of a
+/// 33 MB text's 185 MB at the peak, also on one thread. The tokens are the same for any width.
+fn follow_in_windows<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, (check, exceptions): (Option<&Stream>, &[u32]), width: usize, map: M) -> Option<Followed>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
     if !s.valid() || !lazy(s) || u32::try_from(plain.len()).is_err() {
         return None;
     }
@@ -527,13 +538,17 @@ where
         let to = exceptions.partition_point(|&e| (e as usize) < hi);
         &exceptions[from..to]
     };
-    let parts = map(count, &|k| Piece::follow(Box::new(follow_part(plain, s, base, range(k), check, own_exceptions(k)))));
-    let mut parts = parts.into_iter().map(Piece::part);
+    let part = |k: usize| Piece::follow(Box::new(follow_part(plain, s, base, range(k), check, own_exceptions(k))));
+    let width = width.clamp(1, count);
+    let mut parts = map(width, &part).into_iter().map(Piece::part);
     let mut first = *parts.next()?;
     let (mut tokens, mut found, mut deflated) = (core::mem::take(&mut first.tokens), core::mem::take(&mut first.exceptions), first.deflated);
     let (mut runner, mut ended) = (first.runner, first.ended);
-    for (k, next) in parts.enumerate() {
-        let mut next = *next;
+    for k in 1..count {
+        if k % width == 0 {
+            parts = map(width.min(count - k), &|j| part(k + j)).into_iter().map(Piece::part);
+        }
+        let mut next = *parts.next()?;
         found.append(&mut next.exceptions);
         // The parse so far, a step at a time from the cut, until it is at the end of a copy
         // where the piece's is.
@@ -562,7 +577,7 @@ where
         }
         // No join: the parse runs through the piece itself.
         if !ended {
-            runner.stop = range(k + 1).1;
+            runner.stop = range(k).1;
             ended = runner.slow_until();
             tokens.append(&mut take(&mut runner));
         }
@@ -584,12 +599,13 @@ where
     Some(Followed { tokens, exceptions: found, deflated })
 }
 
-/// [`follow_tokens`]' stream (decoder side: no `check`): blocks and their codings made by
-/// `map` as in [`deflate_parallel`](super::deflate_parallel).
-pub fn deflate_following<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, exceptions: &[u32], map: M) -> Option<Vec<u8>>
+/// [`follow_tokens`]' stream (decoder side: no `check`), its pieces followed at most `width` at
+/// a time (the same bytes for any; twice the threads `map` runs on keeps them busy): blocks and
+/// their codings made by `map` as in [`deflate_parallel`](super::deflate_parallel).
+pub fn deflate_following<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, exceptions: &[u32], width: usize, map: M) -> Option<Vec<u8>>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    let followed = follow_tokens(plain, s, base, None, exceptions, &map)?;
+    let followed = follow_in_windows(plain, s, base, (None, exceptions), width, &map)?;
     Some(write(plain, s, &followed.tokens, &map))
 }

@@ -1674,7 +1674,7 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
     }
     let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
     let threads = crate::decode_cores();
-    ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, |n, f| crate::parallel(n, threads, f))
+    ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, crate::tune::get("FOLLOW_WIDTH", 2) * threads, |n, f| crate::parallel(n, threads, f))
 }
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
