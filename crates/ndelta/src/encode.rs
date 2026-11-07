@@ -7664,6 +7664,17 @@ fn plain_ops(ops: Ops) -> Ops {
     without_words(&ops).unwrap_or(ops)
 }
 
+/// [`without_words`] where `ops` have fewer than [`FEW_WORDS`] dictionary words, else `None`
+/// without making it: with many words the fast layout held that copy through all its codings
+/// for nothing (a stored zip of text and programs at level 3: 172 MB).
+pub(crate) fn without_few_words(ops: &[(Option<Src>, usize)]) -> Option<Ops> {
+    let mut words = ops.iter().filter(|op| is_word(op));
+    if words.next().is_none() || words.nth(FEW_WORDS - 2).is_some() {
+        return None;
+    }
+    without_words(ops)
+}
+
 /// `ops` with their dictionary words as literals, if they have any.
 pub(crate) fn without_words(ops: &[(Option<Src>, usize)]) -> Option<Ops> {
     if !has_words(ops) {

@@ -1294,8 +1294,8 @@ pub(crate) fn encode_smaller(
     cluster: bool,
     threads: usize,
 ) -> (Vec<u8>, TableWork) {
-    let plain = crate::encode::without_words(ops);
-    let plain = plain.as_deref().filter(|_| crate::encode::word_count(ops) < crate::encode::FEW_WORDS);
+    let plain = crate::encode::without_few_words(ops);
+    let plain = plain.as_deref();
     let second = ops.len() >= SECOND_FORM_MIN_OPS;
     let literals: usize = ops.iter().filter(|op| op.0.is_none()).map(|op| op.1).sum();
     if threads > 1 && second && literals + 4 * ops.len() >= 2 * CHUNK_ITEMS {
