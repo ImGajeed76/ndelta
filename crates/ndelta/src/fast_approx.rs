@@ -125,6 +125,9 @@ pub(crate) struct Model {
     /// Per base page, the shift of the targets of relative references into it (plus one; 0:
     /// none).
     relative: Vec<u64>,
+    /// Where the targets of relative references may lie: the base length, or an x86-64 ELF
+    /// base's image end ([`crate::filter::x86_target_end`]).
+    targets: usize,
     /// Absolute pointer targets: (page + 1, difference); a page 0 entry is empty.
     absolute: Vec<(u32, u32)>,
     /// Whether the base is ARM64 code, whose relative references are instruction fields
@@ -188,7 +191,7 @@ impl Drop for Model {
 }
 
 impl Model {
-    pub(crate) fn new(base_len: usize, hot: [bool; 256], repeats: usize) -> Self {
+    pub(crate) fn new(targets: usize, hot: [bool; 256], repeats: usize) -> Self {
         let mut hot_index = [0u16; 256];
         let mut n = 0;
         for (b, &h) in hot.iter().enumerate() {
@@ -213,7 +216,8 @@ impl Model {
             words: [[0; WORDS]; 2],
             heads: [0; 2],
             filter: None,
-            relative: vec![0; (base_len >> PAGE_BITS) + 1],
+            relative: vec![0; (targets >> PAGE_BITS) + 1],
+            targets,
             // Made when first written: most data has no pointers to learn, and zeroing the
             // 32 KB took 8 of a small font decode's 105 page faults.
             absolute: Vec::new(),
@@ -383,15 +387,15 @@ impl Model {
         if q + WORD > base.len() {
             return None;
         }
-        self.relative_shift_of(base.len(), q, word_at(base, q))
+        self.relative_shift_of(q, word_at(base, q))
     }
 
-    /// [`Model::relative_shift`] of the word `v` read at `q` from a base of `base_len` bytes.
+    /// [`Model::relative_shift`] of the word `v` read at `q`.
     #[inline]
-    fn relative_shift_of(&self, base_len: usize, q: usize, v: u32) -> Option<u32> {
+    fn relative_shift_of(&self, q: usize, v: u32) -> Option<u32> {
         #[allow(clippy::cast_possible_wrap)]
         let target = (q + WORD).checked_add_signed(v as i32 as isize)?;
-        if target >= base_len {
+        if target >= self.targets {
             return None;
         }
         let entry = self.relative[target >> PAGE_BITS];
@@ -446,10 +450,9 @@ impl Model {
             self.set_absolute((v >> PAGE_BITS) + 1, d);
             return;
         }
-        let base_len = base.len();
         #[allow(clippy::cast_possible_wrap)]
         if let Some(target) = (q + WORD).checked_add_signed(v as i32 as isize)
-            && target < base_len
+            && target < self.targets
         {
             self.relative[target >> PAGE_BITS] = u64::from(d.wrapping_add(shift)) + 1;
         }
@@ -1042,7 +1045,7 @@ impl Model {
                     if self.arm {
                         self.arm_predicted(base, q, shift).ok_or(Error::Corrupt)?
                     } else {
-                        self.relative_shift_of(base.len(), q, v)
+                        self.relative_shift_of(q, v)
                             .ok_or(Error::Corrupt)?
                             .wrapping_sub(shift)
                     }

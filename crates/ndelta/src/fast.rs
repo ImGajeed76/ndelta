@@ -1440,7 +1440,7 @@ fn encode_approx_in(
         let (hot, repeats) = crate::fast_approx::candidates(base, base_copies(new, ops, cursor));
         (hot, if gaps { crate::fast_approx::REPEATS } else { repeats })
     };
-    let mut model = crate::fast_approx::Model::new(base.len(), hot, repeats)
+    let mut model = crate::fast_approx::Model::new(crate::filter::x86_target_end(base), hot, repeats)
         .arm64(crate::approx::is_arm64(base))
         .gaps(gaps)
         .with_filter();
@@ -3001,7 +3001,7 @@ fn read_approx<'a>(
         *hot.get_mut(b).ok_or(Error::Corrupt)? = true;
         next = b + 1;
     }
-    let model = crate::fast_approx::Model::new(base.len(), hot, repeats)
+    let model = crate::fast_approx::Model::new(crate::filter::x86_target_end(base), hot, repeats)
         .arm64(crate::approx::is_arm64(base))
         .gaps(gaps);
     let mut probs = Vec::with_capacity(model.decisions());

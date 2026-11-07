@@ -571,15 +571,16 @@ target copy), from base position `src` to output position `at`, `len` bytes, wit
     `d` is it, minus `shift` for list 1.
   - `9 + 2a + m`: a word at `s = f - a` whose difference the map predicts: relative (`m =
     0`) `d = rel[T >> 12] - shift`, `T = src + s + 4 + v` (`v` the base word at `src + s` as
-    a signed 32-bit number, `T` within the base); absolute (`m = 1`) the difference stored
+    a signed 32-bit number, `T` at least 0 and below `E`); absolute (`m = 1`) the difference stored
     for page `(v >> 12) + 1` (unsigned `v`).
   For a word, the output's bytes `s..f` must stay as they are and byte `f` must change;
   the word becomes the base word plus `d` (32-bit, little-endian), the maps learn it, and
   the walk goes on at `s + 4`. Every field's start `at + f` becomes `c0`.
 - Words are 4 bytes and must lie within the copy. The two lists hold 128 32-bit values
-  each, initially zeros, the newest first (a new value pushes the oldest out). *Learning*
-  the word at base position `q` with difference `d`: if `T = q + 4 + v` lies in the base,
-  `rel[T >> 12] = d + shift`; the absolute map, 4096 slots indexed by
+  each, initially zeros, the newest first (a new value pushes the oldest out). `E` is the
+  base length, or an x86-64 ELF base's target end (see "x86-64 bases"). *Learning*
+  the word at base position `q` with difference `d`: if `T = q + 4 + v` is at least 0 and
+  below `E`, `rel[T >> 12] = d + shift`; the absolute map, 4096 slots indexed by
   `(page * 0x9E3779B1 mod 2^32) >> 20` for `page = (v >> 12) + 1`, keeps `(page, d)` (a
   lookup needs the same page).
 
