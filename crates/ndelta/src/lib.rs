@@ -1901,8 +1901,16 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     };
     let sa = encode::SaCell::new();
     let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa));
+    // Research: where every body's decoding time is modelled, the level's cap between them
+    // ([`encode::Config::chosen_body`]); else the smallest.
+    let times: Option<Vec<(usize, u64)>> = bodies.iter().map(|(body, time)| time.map(|t| (body.len(), t))).collect();
+    let chosen = times.and_then(|times| options.tuned().config().chosen_body(&times, base.len()));
+    if let Some(k) = chosen {
+        return bodies.into_iter().nth(k).map(|(body, _)| body).unwrap_or_default();
+    }
     bodies
         .into_iter()
+        .map(|(body, _)| body)
         .rev()
         .reduce(|below, body| if below.len() <= body.len() { below } else { body })
         .unwrap_or_default()
@@ -1924,8 +1932,10 @@ const THREAD_START_NS: usize = 30_000;
 /// took 75 µs.
 const THREAD_WORTH: usize = 10;
 
-/// A delta without its version byte; a suffix array of `base` and `new` comes from `sa`.
-fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -> Vec<u8> {
+/// A delta without its version byte, with its modelled decoding time where known (cycles
+/// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
+/// `new` comes from `sa`.
+fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -> (Vec<u8>, Option<u64>) {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
@@ -1934,7 +1944,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
     if let Some(simple) = &simple
         && inserted <= SPLICE_ALWAYS
     {
-        return simple.clone();
+        return (simple.clone(), Some(0));
     }
     let threads = options.thread_count();
     let cfg = options.config().for_changed(inserted);
@@ -1957,7 +1967,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
             (prefix, suffix),
         );
         if !index.abandoned() {
-            if coded.len() <= LAZY_INDEX_ACCEPT {
+            if coded.0.len() <= LAZY_INDEX_ACCEPT {
                 return coded;
             }
             near = Some(coded);
@@ -1974,7 +1984,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
     );
     // Distant candidates can also mislead the parse: keep whichever came out smaller.
     match near {
-        Some(near) if near.len() < coded.len() => near,
+        Some(near) if near.0.len() < coded.0.len() => near,
         _ => coded,
     }
 }
@@ -2044,7 +2054,7 @@ fn code(
     threads: usize,
     simple: Option<&[u8]>,
     (prefix, suffix): (usize, usize),
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<u64>) {
     let inserted = new.len() - prefix - suffix;
     // About two segments per thread, each at least the level's smallest segment.
     let textual = shared.looks_textual(new);
@@ -2068,6 +2078,7 @@ fn code(
     let segment = 1usize << segment_log;
     let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual, segment);
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
+    let time;
     // Text whose segments would decode on one thread anyway: parsed in windows on the threads
     // its work pays for, each window copying also from the new data before it, as one stream,
     // where each window's parse pays for that (not light edits: 22 MB of JSON at level 3,
@@ -2075,9 +2086,10 @@ fn code(
     let prefixed = (textual && !one_stream && new.len().div_ceil(segment) <= SEGMENTS_PER_THREAD)
         .then(|| prefixed_text(new, shared, threads, missing))
         .flatten();
-    if let Some((body, layout)) = prefixed {
+    if let Some(((body, layout), prefixed_time)) = prefixed {
         coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
+        time = prefixed_time;
     } else if threads > 1 && new.len() >= 2 * segment && textual && !one_stream {
         // Text is parsed in windows on all threads, then coded both ways: as independent
         // segments (decoded in parallel) and as one stream, whose model keeps learning across
@@ -2111,30 +2123,34 @@ fn code(
         if windows.segments.is_empty() || (body.len() + margin) as u128 * wj < segmented.len() as u128 * ws {
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
+            time = windows.times.0;
         } else {
             coded = segmented;
+            time = windows.times.1;
         }
     } else if ((threads > 1 && (!one_stream || !textual))
         || (shared.small_binary_segments() && !textual))
         && new.len() >= 2 * segment
     {
-        coded = binary_segments(base, new, shared, threads, segment_log, one_stream);
+        (coded, time) = binary_segments(base, new, shared, threads, segment_log, one_stream);
     } else {
-        let (body, layout) = shared.encode_segment(new, 0, 0);
+        let ((body, layout), whole_time) = shared.encode_whole(new);
         coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
+        time = whole_time;
     }
+    // A splice decodes in two copies and its stored bytes: no more than the start.
     match simple {
-        Some(simple) if simple.len() <= coded.len() => simple.to_vec(),
+        Some(simple) if simple.len() <= coded.len() => (simple.to_vec(), Some(0)),
         _ if coded.len() > inserted + STORED_MARGIN => {
             let stored = splice(base, new, prefix, suffix);
             if stored.len() < coded.len() {
-                stored
+                (stored, Some(0))
             } else {
-                coded
+                (coded, time)
             }
         }
-        _ => coded,
+        _ => (coded, time),
     }
 }
 
@@ -2145,9 +2161,9 @@ fn code(
 /// size giving two. The windows are about two per thread, at least the level's `parse_window`
 /// bytes, larger where those do not pay: each indexes what is before it, and 1 MiB windows of
 /// 22 MB of JSON on two threads took twice as long as two per thread at level 3.
-fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<(Vec<u8>, encode::Layout)> {
+fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<encode::Coding> {
     let (starts, cursors) = prefixed_starts(new, shared, threads, missing)?;
-    shared.prefixed_windows(new, &starts, &cursors, threads, &[]).map(|(coding, _)| coding)
+    shared.prefixed_windows(new, &starts, &cursors, threads, &[])
 }
 
 /// The starts and base cursors of [`prefixed_text`]'s windows, if it has them.
@@ -2183,7 +2199,7 @@ fn binary_segments(
     threads: usize,
     segment_log: u32,
     one_stream: bool,
-) -> Vec<u8> {
+) -> (Vec<u8>, Option<u64>) {
     let segment = 1usize << segment_log;
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     // Binary data at the levels with small segments is coded alike on any number of
@@ -2197,6 +2213,7 @@ fn binary_segments(
         .collect();
     let parsed = shared.parse_segments(new, segment, &cursors, threads);
     let (parts, shift, segments_time) = shared.encode_segments(new, segment, &cursors, threads, &parsed);
+    let mut chosen_time = segments_time;
     if shift > 0 {
         coded.clear();
         coded_header(&mut coded, base, new, LAYOUT_SEGMENTED);
@@ -2243,6 +2260,7 @@ fn binary_segments(
             let (wj, ws) = shared.join_weights(new, time, segments_time, count > SEGMENTS_PER_THREAD);
             if joined.len() as u128 * wj < coded.len() as u128 * ws {
                 coded = joined;
+                chosen_time = time;
             }
         }
     }
@@ -2258,9 +2276,10 @@ fn binary_segments(
             coded.clear();
             coded_header(&mut coded, base, new, layout_code(layout));
             coded.extend_from_slice(&body);
+            chosen_time = time;
         }
     }
-    coded
+    (coded, chosen_time)
 }
 
 fn layout_code(layout: encode::Layout) -> u64 {

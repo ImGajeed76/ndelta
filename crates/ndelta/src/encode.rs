@@ -5208,6 +5208,7 @@ impl<'a> Shared<'a> {
 
     /// Encodes the segment `new`, which begins at `start` in the new data, on its own, with
     /// the base cursor starting at `cursor`.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn encode_segment(
         &self,
         new: &[u8],
@@ -5219,6 +5220,19 @@ impl<'a> Shared<'a> {
             return (Vec::new(), Layout::Fast);
         }
         self.code_ops(new, &ops, cursor, cfg, inline, true)
+    }
+
+    /// [`Shared::encode_segment`] of all of `new`, the same coding, with its modelled decoding
+    /// time (beyond the delta's start) where the bodies of the levels below are weighed by it
+    /// ([`Config::chosen_body`], research: `NDT_BODYCAP=1`; else no time, no extra work).
+    pub(crate) fn encode_whole(&self, new: &[u8]) -> Coding {
+        let (ops, cfg, inline) = self.parse(new, 0, 0);
+        if self.abandoned() {
+            return ((Vec::new(), Layout::Fast), None);
+        }
+        let priced = crate::tune::get("BODYCAP", 0) != 0;
+        let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, inline, (true, priced), self.threads);
+        (coding, timed.map(|t| t.time))
     }
 
     /// [`Shared::encode_segment`] and its modelled decoding time (beyond the delta's start)
@@ -5787,6 +5801,7 @@ impl<'a> Shared<'a> {
     /// (by the parser, whose model mixes binary literals if `cfg` lets it for `new`). Binary
     /// data at the levels that allow the mixed literal model is coded both with and without
     /// it.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     fn code_ops(
         &self,
         new: &[u8],
@@ -7272,6 +7287,35 @@ struct Price {
 }
 
 impl Config {
+    /// Of bodies coded at this level and each level below it (`(size, modelled decoding time
+    /// beyond the start)`, this level's first, then from a `base_len`-byte base), the one this
+    /// level keeps: within its cap of the fastest, the smallest (weighed by the level's price
+    /// where it prices its mixed models, [`Config::mixed_priced`], as the bodies differ mostly in
+    /// those), the lower level on ties; `None` where the level does not cap decoding time
+    /// (then the smallest is kept). Research only (`NDT_BODYCAP=1`; `NDT_BODYPRICE=1`: priced
+    /// at every level): on 5,650 tuning text pairs the cap alone made level 5 1.0% and level 6
+    /// 3.0% larger in total, and where a lower level's body was kept the words layer's delta,
+    /// chosen by size alone above the bodies (`words::with_words`), often won and decoded more
+    /// slowly still (LOG 2026-11-07 core round 20).
+    pub(crate) fn chosen_body(self, bodies: &[(usize, u64)], base_len: usize) -> Option<usize> {
+        if crate::tune::get("BODYCAP", 0) == 0 {
+            return None;
+        }
+        let (cap, _) = capped_from(self, 0)?;
+        let start = (START_COST + BASE_COST * base_len as u64) / COST_SCALE;
+        let fastest = bodies.iter().map(|b| b.1 + start).min()?;
+        let priced = self.mixed_priced || crate::tune::get("BODYPRICE", 0) == 1;
+        let rate = if priced { self.slowdown_price } else { 0 };
+        let price = Price { rate, faster: None, cap: Some((cap, 0)), outer: 0, fastest: Some(fastest) };
+        bodies
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(_, &(_, time))| price.capped(10, time + start, fastest))
+            .min_by_key(|&(_, &(size, time))| price.weighed(size, time + start))
+            .map(|(k, _)| k)
+    }
+
     /// `pays` within the level's cap of `fastest` ([`capped_at`]) where the level caps decoding
     /// time ([`capped_from`]).
     pub(crate) fn capped(self, site: u8, pays: bool, time: u64, fastest: u64) -> bool {
@@ -7354,7 +7398,8 @@ fn within_cap(time: u64, fastest: u64, cap: u16) -> bool {
 /// within `cap` percent of `fastest` ([`Config::slowdown_cap`]). Research: `NDT_CAP=0` turns
 /// the cap off; `NDT_CAPPRINT=1` prints every choice it refuses with its `site` (1 approximate
 /// copies, 2 difference literals, 3 the adaptive layout, 5 a joined stream, 6 segments for a
-/// joined stream, 7 signature hashing, 8 the font layer, 9 the mixed literal models).
+/// joined stream, 7 signature hashing, 8 the font layer, 9 the mixed literal models, 10 the body
+/// of another level).
 pub(crate) fn capped_at(site: u8, cap: u16, pays: bool, time: u64, fastest: u64) -> bool {
     let within = within_cap(time, fastest, cap) || crate::tune::get("CAP", 1) == 0;
     #[cfg(feature = "knobs")]
