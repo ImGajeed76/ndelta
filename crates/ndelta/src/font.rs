@@ -990,9 +990,21 @@ pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<V
     write_varint(&mut out, new.len() as u64);
     // The base's repeat threshold, so that the decoder need not probe for it.
     write_varint(&mut out, t_base.as_deref().map_or(Some(0), min_run_of)? as u64);
-    out.extend_from_slice(&crate::encode_one(t_base.as_deref().unwrap_or(base), &t_new, inner));
+    // The inner delta's codings are weighed on the whole decode, the transforms included.
+    let glyf = |d: &[u8]| sfnt(d).map_or(0, |s| s.glyf.1) as u64;
+    let base_glyf = if t_base.is_some() { glyf(base) } else { 0 };
+    let [per_base, per_new, per_byte] = TRANSFORM_WORK;
+    let transforms = (per_base * base_glyf + per_new * glyf(new) + per_byte * new.len() as u64) / 10;
+    out.extend_from_slice(&crate::encode_one(t_base.as_deref().unwrap_or(base), &t_new, inner.outer_work(transforms)));
     Some(out)
 }
+
+/// The transforms' decoding work in tenths of a cycle: per byte of the base's glyph data
+/// transformed again, per byte of the new font's rebuilt, and per byte of the font. Fitted with
+/// the binary contexts' decoding costs to one-thread decoding cycles of 130 font-layer deltas
+/// among 805 deltas of every binary kind (LOG 2026-11-07 "layers in the decode model"): font-layer
+/// deltas predicted/measured 0.51 -> 0.80 in the median, mean |log| error 1.40 -> 0.29 out of fold.
+const TRANSFORM_WORK: [u64; 3] = [211, 47, 12];
 
 /// Modelled decoding time (nanoseconds, as [`crate::delta_work`]) of `delta`, a font delta of
 /// `new` against `base`: its inner delta's, and the transforms' of both fonts' glyph data

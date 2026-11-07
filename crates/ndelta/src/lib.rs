@@ -756,10 +756,11 @@ impl Options {
         Self { containers, ..self }
     }
 
-    /// The options for a delta inside a layer whose own decoding takes `cycles` (modelled).
-    #[cfg_attr(not(feature = "containers"), allow(dead_code))]
+    /// The options for a delta inside a layer whose own decoding takes `cycles` (modelled), on
+    /// top of any around it already.
+    #[cfg_attr(not(any(feature = "containers", feature = "fonts")), allow(dead_code))]
     pub(crate) const fn outer_work(self, cycles: u64) -> Self {
-        Self { outer_work: cycles, ..self }
+        Self { outer_work: self.outer_work.saturating_add(cycles), ..self }
     }
 
     /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
