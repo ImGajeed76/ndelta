@@ -2112,10 +2112,13 @@ fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, threads: usize, miss
     if least == 0 || new.len() < 2 * least || threads < 2 {
         return None;
     }
-    // About two per thread, at least the floor; larger while a window's parse does not pay
-    // for its prefill, as long as there are two.
+    // About two per thread, at least the floor; at levels 2-3 larger while a window's parse
+    // does not pay for its prefill, as long as there are two.
     let mut window = 1usize << (new.len() / (2 * threads)).max(1).ilog2().max(least.ilog2());
     while !shared.prefix_pays(new.len(), window, missing) {
+        if !shared.windows_grow() {
+            return None;
+        }
         window *= 2;
         if 2 * window > new.len() {
             return None;

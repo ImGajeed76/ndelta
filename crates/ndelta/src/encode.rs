@@ -4978,17 +4978,26 @@ impl<'a> Shared<'a> {
     }
 
     /// The smallest windows text the level would parse as one stream is parsed in on all
-    /// threads instead (0: none): levels 0-3 (research `NDT_PARSEWIN`, log2; 0 off). Larger ones
-    /// where these do not pay for their prefill (`prefixed_starts`); the floor bounds a window
-    /// parser's set-up only. With 1 MiB, text under 2 MiB was parsed on one thread at any thread
-    /// count (an 826 KB heavily changed source file took 2.1 G instructions at level 3).
+    /// threads instead (0: none): levels 0-3 (research `NDT_PARSEWIN`, log2; 0 off). At levels
+    /// 2-3 larger ones where these do not pay for their prefill ([`Shared::windows_grow`]); the
+    /// floor bounds a window parser's set-up only. With 1 MiB, text under 2 MiB was parsed on
+    /// one thread at any thread count (an 826 KB heavily changed source file took 2.1 G
+    /// instructions at level 3). Levels 0-1 keep 1 MiB: their parse is cheap, and with 128 KiB
+    /// short encodes (7-30 ms) took up to 1.4x as long on two threads, at +25-40% CPU.
     pub(crate) fn parse_window(&self) -> usize {
         let fast = self.cfg.fast && (self.cfg.greedy || self.cfg.text_window_prefix);
-        match crate::tune::get("PARSEWIN", MIN_PARSE_WINDOW_LOG) {
+        let floor = if self.cfg.greedy { GREEDY_PARSE_WINDOW_LOG } else { MIN_PARSE_WINDOW_LOG };
+        match crate::tune::get("PARSEWIN", floor) {
             0 => 0,
             _ if !fast => 0,
             log => 1 << log,
         }
+    }
+
+    /// Whether prefixed windows that do not pay for their prefill are made larger (levels 2-3)
+    /// rather than given up (levels 0-1).
+    pub(crate) const fn windows_grow(&self) -> bool {
+        !self.cfg.greedy
     }
 
     /// Whether windows see the data before them (see `Config::text_window_prefix`).
@@ -7305,8 +7314,9 @@ const SIZE_SLOWDOWN_CAP: u16 = 400;
 /// pairs and level 6 came within 1.1% of level 5 (LOG 2026-11-06 core round 17).
 const SMALLEST_SLOWDOWN_CAP: u16 = 1000;
 
-/// [`Shared::parse_window`]'s floor, log2: 128 KiB.
+/// [`Shared::parse_window`]'s floor, log2: 128 KiB, and at levels 0-1 1 MiB.
 const MIN_PARSE_WINDOW_LOG: usize = 17;
+const GREEDY_PARSE_WINDOW_LOG: usize = 20;
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).
