@@ -6689,8 +6689,8 @@ fn approximate(
             MERGE_RECENT,
             MERGE_SIMILAR,
         )
+        .map(|merged| canonical_ops(&extend_forward(base, new, &merged), cursor))
     {
-        let machine = canonical_ops(&extend_forward(base, new, &machine), cursor);
         let limit = approximate_limit(smallest.as_ref(), price, close);
         let candidate = encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models);
         keep_approximate(&mut smallest, candidate, price);
@@ -6698,25 +6698,25 @@ fn approximate(
     if smallest.is_none() && !priced {
         return (best, best_work, replaced);
     }
-    let variants = later_variants(
+    let (lists, variants) = later_variants(
         base,
         new,
         &absolute,
         &chained,
-        &first,
         cursor,
         similar,
         (quick, search),
     );
-
-    for (k, (variant, mode)) in variants.iter().enumerate() {
+    let ops_of = |list: Option<usize>| list.map_or(&first[..], |k| &lists[k][..]);
+    for (k, &(list, mode)) in variants.iter().enumerate() {
+        let variant = ops_of(list);
         // Merges often find nothing more, leaving variants that were tried already.
-        let tried = |(ops, m): &(Ops, LiteralMode)| m == mode && ops == variant;
-        if (*mode == first_mode && *variant == first) || variants[..k].iter().any(tried) {
+        let tried = |&(l, m): &(Option<usize>, LiteralMode)| m == mode && ops_of(l) == variant;
+        if (mode == first_mode && variant == &first[..]) || variants[..k].iter().any(tried) {
             continue;
         }
         let limit = approximate_limit(smallest.as_ref(), price, close);
-        let candidate = encode_approximate(base, new, variant, cursor, *mode, limit, models);
+        let candidate = encode_approximate(base, new, variant, cursor, mode, limit, models);
         keep_approximate(&mut smallest, candidate, price);
     }
     let (coding, work, passed) = clearly_smaller(best, (best_work, price), smallest, margin);
@@ -7277,16 +7277,13 @@ fn machine_copies(
     models: InlineModels,
 ) -> Option<Approximate> {
     let mut smallest: Option<Approximate> = None;
-    let extended = extend_forward(base, new, chained);
-    // Where nothing extends, the second coding would be the first again.
-    let tried = if extended == chained { 1 } else { 2 };
-    for ops in [chained.to_vec(), extended].into_iter().take(tried) {
+    let mut code = |ops: &[(Option<Src>, usize)]| {
         let limit = smallest.as_ref().map_or(limit, |a| a.coded.len());
-        let mode = inline_flags(base, new, &ops);
+        let mode = inline_flags(base, new, ops);
         if let Some(coded) = encode_approximate(
             base,
             new,
-            &canonical_ops(&ops, cursor),
+            &canonical_ops(ops, cursor),
             cursor,
             mode,
             limit,
@@ -7295,6 +7292,14 @@ fn machine_copies(
         {
             smallest = Some(coded);
         }
+    };
+    code(chained);
+    // Extended after the first coding, which does not read it (and without a copy of
+    // `chained`): two operation lists fewer at its peak. Where nothing extends, the second
+    // coding would be the first again.
+    let extended = extend_forward(base, new, chained);
+    if extended != chained {
+        code(&extended);
     }
     smallest
 }
@@ -7318,8 +7323,7 @@ fn difference_literals(
     cursor: usize,
     similar: usize,
 ) -> Option<(Vec<u8>, Work)> {
-    let merged = merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?;
-    let merged = canonical_ops(&merged, cursor);
+    let merged = canonical_ops(&merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?, cursor);
     let literals = merged
         .iter()
         .filter(|op| op.0.is_none())
@@ -7508,7 +7512,8 @@ fn mismatches(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> (usize, 
     (changed, literals)
 }
 
-/// The approximate candidates tried after the first (`first`, from `chained`): the
+/// The approximate candidates tried after the first (`first`, from `chained`: `None` in
+/// the variants), each operation list made once: the
 /// look-ahead variant of it, and the rest of its family (records when `similar` is the text
 /// threshold), plus on machine code the variants [`machine_copies`] picks from. Only the
 /// levels that `search` every variant try the extended records, which never won over the
@@ -7521,12 +7526,11 @@ fn later_variants(
     new: &[u8],
     absolute: &[(Option<Src>, usize)],
     chained: &[(Option<Src>, usize)],
-    first: &[(Option<Src>, usize)],
     cursor: usize,
     similar: usize,
     (quick, search): (bool, bool),
-) -> Vec<(Ops, LiteralMode)> {
-    let mut variants = Vec::with_capacity(4);
+) -> Variants {
+    let mut variants = Vec::with_capacity(6);
     // The look-ahead flags pay off on plain text and tables, hardly on archives (zero
     // padding).
     let archive = quick && similar == TEXT_MERGE_SIMILAR && padded(new);
@@ -7534,20 +7538,19 @@ fn later_variants(
     // as the clusters, and never ended up the smallest on the text sets.
     let large = quick && similar == TEXT_MERGE_SIMILAR && new.len() >= QUICK_AHEAD_MAX;
     if !archive && !large {
-        variants.push((first.to_vec(), LiteralMode::ApproximateAhead));
+        variants.push((None, LiteralMode::ApproximateAhead));
     }
     if similar != TEXT_MERGE_SIMILAR {
         let absolute_extended = extend_forward(base, new, chained);
         let extended = canonical_ops(&absolute_extended, cursor);
-        variants.push((first.to_vec(), LiteralMode::Approximate));
-        variants.push((extended.clone(), LiteralMode::Approximate));
-        variants.push((extended.clone(), LiteralMode::ApproximateAhead));
+        variants.push((None, LiteralMode::Approximate));
+        variants.push((Some(0), LiteralMode::Approximate));
+        variants.push((Some(0), LiteralMode::ApproximateAhead));
         if search && !quick {
-            variants.push((first.to_vec(), LiteralMode::InlineApproximate));
-            let mode = inline_flags(base, new, &absolute_extended);
-            variants.push((extended, mode));
+            variants.push((None, LiteralMode::InlineApproximate));
+            variants.push((Some(0), inline_flags(base, new, &absolute_extended)));
         }
-        return variants;
+        return (vec![extended], variants);
     }
     let records = merge_diagonals(
         base,
@@ -7561,20 +7564,18 @@ fn later_variants(
     .unwrap_or_else(|| chained.to_vec());
     // Forward extension saved nothing on the archive slices it was tuned on, but halves large
     // source tarballs (llvm, linux) for about 7% of the encode time.
-    let extended = canonical_ops(&extend_forward(base, new, chained), cursor);
-    variants.push((extended, LiteralMode::ApproximateClusters));
+    let mut lists = vec![canonical_ops(&extend_forward(base, new, chained), cursor)];
     if search {
-        variants.push((
-            canonical_ops(&extend_forward(base, new, &records), cursor),
-            LiteralMode::ApproximateClusters,
-        ));
+        lists.push(canonical_ops(&extend_forward(base, new, &records), cursor));
     }
-    variants.push((
-        canonical_ops(&records, cursor),
-        LiteralMode::ApproximateClusters,
-    ));
-    variants
+    lists.push(canonical_ops(&records, cursor));
+    variants.extend((0..lists.len()).map(|k| (Some(k), LiteralMode::ApproximateClusters)));
+    (lists, variants)
 }
+
+/// [`later_variants`]' operation lists, each made once, and the variants: each one of the
+/// lists (`None`: the first variant's operations) and a literal mode.
+type Variants = (Vec<Ops>, Vec<(Option<usize>, LiteralMode)>);
 
 /// Text segments from this size on skip the look-ahead approximate variant at the fastest
 /// level.
