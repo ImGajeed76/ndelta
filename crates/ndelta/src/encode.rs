@@ -350,8 +350,11 @@ fn give_lit(lit: LitCoder) {
 }
 
 /// The model of approximate copies of `mode`, if it has them: in the memory of a lent one if
-/// there is one.
+/// there is one (taken only then: a coding without them dropped the kept one).
 fn approx_model(mode: LiteralMode) -> Option<crate::approx::Approx> {
+    if !mode.approximates() {
+        return None;
+    }
     mode.approximate_reusing(with_pool(|pool| pool.approx.pop()).flatten())
 }
 
