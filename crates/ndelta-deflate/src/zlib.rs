@@ -932,7 +932,9 @@ impl<'a> Deflater<'a> {
     #[inline(always)]
     fn insert_string(&mut self, at: usize) -> u16 {
         if self.chromium {
-            let four = u32::from_le_bytes([self.window[at], self.window[at + 1], self.window[at + 2], self.window[at + 3]]);
+            let mut four = [0; 4];
+            four.copy_from_slice(&self.window[at..at + 4]);
+            let four = u32::from_le_bytes(four);
             let h = match self.crc {
                 Some(mask) => crc32c(four & mask),
                 None => four.wrapping_mul(66521).wrapping_add(66521) >> 16,

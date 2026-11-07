@@ -295,7 +295,9 @@ pub(crate) struct MatchState {
 }
 
 pub(crate) fn read32(d: &[u8], p: usize) -> u32 {
-    u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]])
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&d[p..p + 4]);
+    u32::from_le_bytes(b)
 }
 
 pub(crate) fn read64(d: &[u8], p: usize) -> u64 {

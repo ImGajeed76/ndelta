@@ -406,7 +406,9 @@ impl<'a> Predictor<'a> {
     #[inline(always)]
     fn hash(&self, at: usize) -> usize {
         if self.p.four {
-            let b = u32::from_le_bytes([self.plain[at], self.plain[at + 1], self.plain[at + 2], self.plain[at + 3]]);
+            let mut b = [0; 4];
+            b.copy_from_slice(&self.plain[at..at + 4]);
+            let b = u32::from_le_bytes(b);
             return (b.wrapping_mul(0x9e37_79b1) >> (32 - self.p.hash_bits)) as usize;
         }
         let b = &self.plain[at..at + 3];
