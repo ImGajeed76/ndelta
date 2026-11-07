@@ -270,6 +270,24 @@ pub(crate) fn encode_fast(data: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Decodes `len` bytes written by [`encode`], advancing `pos`.
+/// About how many of the `len` symbols coded from `data[pos..]` are in rANS blocks, which cost
+/// their decoding per symbol (stored and single-symbol blocks next to nothing): those blocks are
+/// skipped over, and from the first rANS block on, whose coded length is not known without
+/// decoding it, all are taken to be.
+pub(crate) fn coded_symbols(data: &[u8], mut pos: usize, len: usize) -> usize {
+    let mut left = len;
+    while left > 0 {
+        let take = left.min(BLOCK);
+        match data.get(pos) {
+            Some(&MODE_STORED) => pos += 1 + take,
+            Some(&MODE_SINGLE) => pos += 2,
+            _ => return left,
+        }
+        left -= take;
+    }
+    0
+}
+
 pub(crate) fn decode(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(len.min(data.len().saturating_mul(64)));
     let mut left = len;

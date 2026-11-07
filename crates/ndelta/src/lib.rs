@@ -480,15 +480,23 @@ pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
             }
             _ => segment_work(layout, body, len),
         },
-        LAYOUT_SEPARATED => match read_varint(body).ok().and_then(|(head, _)| Some((codec::LiteralMode::from_bits(head & ((1 << codec::MODE_BITS) - 1)).ok()?, head >> codec::MODE_BITS))) {
-            // The literals (their count leads the body) are rANS coded apart: the rest of the
-            // body, the operations, costs the most a byte (taken as the body less a byte a
-            // literal: compressed data's literals take about that).
-            Some((mode, literals)) if !mode.approximates() && !mode.inline() => {
-                let [per_byte, per_op, per_literal, segment] = SEPARATED_TIME[usize::from(mode == codec::LiteralMode::Diffs)];
+        LAYOUT_SEPARATED => match read_varint(body).ok().and_then(|(head, used)| Some((codec::LiteralMode::from_bits(head & ((1 << codec::MODE_BITS) - 1)).ok()?, head >> codec::MODE_BITS, used))) {
+            // The literals (their count leads the body) are coded apart, in blocks stored or
+            // rANS coded: the rest of the body, the operations, costs the most a byte (taken as
+            // the body less a byte a literal: compressed data's literals take about that).
+            Some((codec::LiteralMode::Diffs, literals, _)) => {
+                let [per_byte, per_op, per_literal, segment] = DIFF_TIME;
                 let literals = usize::try_from(literals).unwrap_or(usize::MAX).min(len);
                 let ops = body.len().saturating_sub(literals) as u64;
                 (per_byte * len64 + per_op * ops + per_literal * literals as u64 + segment) / 1000
+            }
+            Some((mode, literals, used)) if !mode.approximates() && !mode.inline() => {
+                let [per_byte, per_op, per_coded, per_block, segment] = SEPARATED_TIME;
+                let literals = usize::try_from(literals).unwrap_or(usize::MAX).min(len);
+                let ops = body.len().saturating_sub(literals) as u64;
+                let coded = rans::coded_symbols(body, used, literals);
+                let blocks = coded.div_ceil(rans::BLOCK) as u64;
+                (per_byte * len64 + per_op * ops + per_coded * coded as u64 + per_block * blocks + segment) / 1000
             }
             _ => segment_work(layout, body, len),
         },
@@ -507,12 +515,16 @@ const FAST_TIME: [u64; 5] = [3, 14_328, 29_649_438, 11_447_636, 19_598_526];
 /// The fast layout's second form: per byte rebuilt, per byte coded, per segment (its tables'
 /// fitting): 227 deltas, mean |log| 0.36 -> 0.25.
 const FAST2_TIME: [u64; 3] = [114, 9_270, 198_010_151];
-/// The separated layout with plain and with difference literals: per byte rebuilt, per byte of
-/// operations (the body less a byte a literal), per literal, per segment: 488 deltas of text and
-/// of office documents, PDFs, jars and fonts without the container layer; mean |log| 0.80 ->
-/// 0.26 (plain; office documents and PDFs predicted 1.5-3.8x, text 0.31-0.36x) and 0.66 ->
-/// 0.20 (differences).
-const SEPARATED_TIME: [[u64; 4]; 2] = [[16, 74_501, 0, 20_476_750], [88, 84_733, 138, 14_273_316]];
+/// The separated layout with plain literals: per byte rebuilt, per byte of operations (the body
+/// less a byte a literal), per literal in rANS blocks ([`rans::coded_symbols`]), per such block
+/// (its table), per segment: 420 deltas of text and of office documents, PDFs and jars without
+/// the container layer; mean |log| 0.80 -> 0.19 (office documents and PDFs predicted 1.5-3.8x,
+/// text 0.31-0.36x; with all literals at one cost, 0.26, a PNG image's mostly rANS-coded
+/// literals 0.45x: LOG 2026-11-07 "rANS literals").
+const SEPARATED_TIME: [u64; 5] = [13, 67_721, 3_563, 46_689_838, 18_528_415];
+/// With difference literals: per byte rebuilt, per byte of operations, per literal, per segment:
+/// 68 deltas, mean |log| 0.66 -> 0.20.
+const DIFF_TIME: [u64; 4] = [88, 84_733, 138, 14_273_316];
 
 /// [`segment_work`]'s costs in thousandths of a nanosecond per byte rebuilt and per byte coded,
 /// fitted to 3,183 segments' decode times on one core (2026-11-05: executables at levels 1-3,
