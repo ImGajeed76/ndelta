@@ -255,7 +255,8 @@ literal run before it. Modes:
   - Page maps (after Zucchini's reference tables): for the base word `v` at base position
     `q` (none if `q + 4` exceeds the base), the relative map predicts `rel[T >> 12] - shift`
     where `T = q + 4 + v` (`v` as signed 32-bit) is at least 0, `T >> 12` at most
-    `base length >> 12`, and that entry is set; the
+    `E >> 12` (`E` the base length, or an x86-64 base's target end: see x86-64 bases), and
+    that entry is set; the
     absolute map predicts `d` from slot `(page * 0x9E3779B1 mod 2^32) >> 20` of 4096, for
     `page = (v >> 12) + 1` (unsigned), if the slot holds `(page, d)`. Learning `d` for the
     word at `q`: if `T` is in that range, `rel[T >> 12] = d + shift`; the slot of `page`
@@ -630,11 +631,18 @@ else, with `start` the first range holding `q`, `k + 1` for the smallest `k` in 
 `q > start + k` where `base[q − k − 1]` can lead a field (`E8`, `E9`, `80`–`8F`, or
 `(b & C7) = 05`) and a 32-bit reference field starts at `f = q − k`; else 0. A field starts
 at `f` if `f + 4` is at most the base length, the target `f + 4 + v` (`v` the signed
-little-endian word at `f`) lies in the base, and the bytes before `f` are `E8` or `E9`
+little-endian word at `f`) is at least 0 and below the base's *target end* `E`, and the
+bytes before `f` are `E8` or `E9`
 (call, jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with
 `(b & C7) = 05` (RIP-relative) after an opcode `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89
 8B 8D FF`, or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. Nothing in the delta says
-so. Bases without code ranges (other kinds, fat Mach-O) have class 0 everywhere; ARM64
+so. `E` is the base length, except for an ELF base (as above, with a base length of at least
+20): with `c = p_vaddr - p_offset` (u64 at 16 and 8, wrapping) of the first `PT_LOAD` header
+with `PF_X`, and `m` the largest `p_vaddr + p_memsz` (u64 at 40; saturating) over all
+`PT_LOAD` headers, `E = m - c` if there is such a header and `m >= c` (none if a header field
+read lies past the end), at most `2 × length + 2^26`, and at least the length: targets in
+data segments that lie further from the code in memory than in the file, and in `.bss`. The
+relative map then has `(E >> 12) + 2` entries. Bases without code ranges (other kinds, fat Mach-O) have class 0 everywhere; ARM64
 bases have classes of their own (next section).
 
 ### ARM64 bases (both approximate-copy codings)

@@ -291,12 +291,43 @@ const RIP_TABLE: [u8; 256] = {
     table
 };
 
+/// Where the targets of x86-64 references may lie, in the code's file positions: in x86-64 ELF
+/// images to the end of the address range of their loadable segments, seen from the first
+/// executable one (their data segments lie further from the code in memory than in the file,
+/// and `.bss` past it: 15-23% of the references of Rust programs, 3-5% of Go's), at most
+/// twice the data and 64 MiB on; else, and at least, the data's length. PE and Mach-O images
+/// keep their data as far from the code in the file as in memory.
+pub(crate) fn x86_target_end(data: &[u8]) -> usize {
+    let image = || -> Option<usize> {
+        if data.len() < 20 || data[..4] != *b"\x7fELF" || data[4] != 2 || u16_at(data, 18)? != 62 {
+            return None;
+        }
+        let (phoff, size, count) = (u64_at(data, 0x20)?, u16_at(data, 0x36)?, u16_at(data, 0x38)?);
+        let (mut code, mut end) = (None, 0u64);
+        for k in 0..count {
+            let at = phoff.checked_add(k * size)?;
+            if u32_at(data, at)? != 1 {
+                continue;
+            }
+            let field = |k: usize| data.read::<8>(at + 8 * k).map(u64::from_le_bytes);
+            let (offset, address, memory) = (field(1)?, field(2)?, field(5)?);
+            if code.is_none() && u32_at(data, at + 4)? & 1 != 0 {
+                code = Some(address.wrapping_sub(offset));
+            }
+            end = end.max(address.saturating_add(memory));
+        }
+        usize::try_from(end.checked_sub(code?)?).ok()
+    };
+    let cap = data.len().saturating_mul(2).saturating_add(1 << 26);
+    image().unwrap_or(0).min(cap).max(data.len())
+}
+
 /// Whether a 32-bit relative reference starts at `f` in x86-64 code: the field of a
 /// `call`/`jmp` (E8/E9), a conditional jump (0F 80–8F) or a RIP-relative operand, told by the
 /// opcode bytes before it alone (as Zucchini's rel32 finders scan, without decoding) and
-/// kept when its target lies in `data`.
+/// kept when its target lies before `end` ([`x86_target_end`]).
 #[inline(always)]
-pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
+pub(crate) fn x86_field_at(data: &[u8], f: usize, end: usize) -> bool {
     let Some(word) = data.get(f..f + 4) else {
         return false;
     };
@@ -314,7 +345,7 @@ pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
     #[allow(clippy::cast_possible_wrap)]
     let target = (f + 4) as i64 + rel;
     #[allow(clippy::cast_possible_wrap)]
-    let inside = (0..data.len() as i64).contains(&target);
+    let inside = (0..end as i64).contains(&target);
     inside
 }
 

@@ -169,6 +169,8 @@ pub(crate) struct Approx {
     /// byte of a 32-bit reference field ([`crate::filter::x86_field_at`]) or of a branch or
     /// ADRP word ([`arm_class`]) they are on.
     code: Option<Vec<(usize, usize)>>,
+    /// Where the targets of the base's x86-64 references may lie ([`crate::filter::x86_target_end`]).
+    target_end: usize,
     /// The decoding work of the copies coded so far (the encoder's estimate of decoding time).
     pub(crate) work: Work,
 }
@@ -301,6 +303,7 @@ impl Approx {
             started: false,
             predicting_bit: 0,
             code: None,
+            target_end: 0,
             work: Work::default(),
         }
     }
@@ -338,9 +341,11 @@ impl Approx {
     }
 
     fn size_maps(&mut self, base: &[u8]) {
-        let pages = (base.len() >> PAGE_BITS) + 2;
+        let end = if is_arm64(base) { base.len() } else { crate::filter::x86_target_end(base) };
+        let pages = (end >> PAGE_BITS) + 2;
         if self.relative_map.len() != pages * if self.arm { 2 } else { 1 } {
             self.arm = is_arm64(base);
+            self.target_end = end;
             self.relative_map = refilled(core::mem::take(&mut self.relative_map), pages * if self.arm { 2 } else { 1 }, 0);
             self.absolute_map = refilled(core::mem::take(&mut self.absolute_map), 1 << ABS_BITS, (0, 0));
             if !self.clusters {
@@ -644,7 +649,7 @@ impl Approx {
         self.size_maps(base);
         // The field classes of the copy's bytes, as the decoder works them out.
         let code = self.code.take();
-        let mut classes = Classes::new(code.as_deref(), self.arm);
+        let mut classes = Classes::new(code.as_deref(), self.arm, self.target_end);
         self.encode_inexact(enc, base, (src, at), new, &mut classes);
         self.code = code;
     }
@@ -1032,7 +1037,7 @@ impl Approx {
         self.size_maps(base);
         // The field classes of the copy's bytes, each base byte tested once.
         let code = self.code.take();
-        let mut classes = Classes::new(code.as_deref(), self.arm);
+        let mut classes = Classes::new(code.as_deref(), self.arm, self.target_end);
         let decoded = self.decode_inexact(dec, base, (src, at), out, &mut classes);
         self.code = code;
         decoded
@@ -1825,16 +1830,16 @@ pub(crate) fn field_class(base: &[u8], code: &[(usize, usize)], q: usize) -> usi
     let Some(&(start, _)) = code.iter().find(|r| (r.0..r.1).contains(&q)) else {
         return 0;
     };
-    class_in(base, start, q)
+    class_in(base, start, q, crate::filter::x86_target_end(base))
 }
 
-/// Where the 32-bit reference field of the x86-64 code ranges `code` of `base` that position
-/// `q` lies in ends, if it does, no further than its code range or the next one's start:
-/// every position from `q` up to there has a nonzero [`field_class`].
+/// Where the 32-bit reference field of the x86-64 code ranges `code` of `base` (targets before
+/// `targets`) that position `q` lies in ends, if it does, no further than its code range or the
+/// next one's start: every position from `q` up to there has a nonzero [`field_class`].
 #[inline]
-pub(crate) fn field_end(base: &[u8], code: &[(usize, usize)], q: usize) -> Option<usize> {
+pub(crate) fn field_end(base: &[u8], (code, targets): (&[(usize, usize)], usize), q: usize) -> Option<usize> {
     let &(start, end) = code.iter().find(|r| (r.0..r.1).contains(&q))?;
-    match class_in(base, start, q) {
+    match class_in(base, start, q, targets) {
         0 => None,
         class => Some(code.iter().map(|r| r.0).filter(|&s| s > q).fold((q + 5 - class).min(end), usize::min)),
     }
@@ -1877,10 +1882,10 @@ fn arm_kind(v: u32) -> u32 {
 
 /// [`field_class`] for `q` inside the code range that starts at `start`.
 #[inline(always)]
-fn class_in(base: &[u8], start: usize, q: usize) -> usize {
+fn class_in(base: &[u8], start: usize, q: usize, end: usize) -> usize {
     let mut k = 0;
     while k < 4 && q > start + k {
-        if FIELD_LEAD[usize::from(base[q - k - 1])] && crate::filter::x86_field_at(base, q - k) {
+        if FIELD_LEAD[usize::from(base[q - k - 1])] && crate::filter::x86_field_at(base, q - k, end) {
             return k + 1;
         }
         k += 1;
@@ -1921,6 +1926,8 @@ struct Classes<'c> {
     code: Option<&'c [(usize, usize)]>,
     /// Whether the code is ARM64 ([`arm_class`]), else x86-64.
     arm: bool,
+    /// Where x86-64 reference targets may lie ([`crate::filter::x86_target_end`]).
+    end: usize,
     /// The last zone found: its kind, the code range it is in, and the positions it was
     /// found for.
     zone: (Zone, (usize, usize), (usize, usize)),
@@ -1934,10 +1941,11 @@ struct Classes<'c> {
 }
 
 impl<'c> Classes<'c> {
-    fn new(code: Option<&'c [(usize, usize)]>, arm: bool) -> Self {
+    fn new(code: Option<&'c [(usize, usize)]>, arm: bool, end: usize) -> Self {
         Self {
             code,
             arm,
+            end,
             block: 0,
             contexts: [0; BLOCK],
             zone: (Zone::Plain, (0, 0), (0, 0)),
@@ -2034,7 +2042,7 @@ impl<'c> Classes<'c> {
     /// from a field's start on, one plus the distance to the nearest start before.
     #[allow(clippy::needless_bitwise_bool)]
     fn add_fields(&mut self, base: &[u8], from: usize) {
-        let len = base.len();
+        let len = self.end;
         // The bytes from - 6 to from + BLOCK + 3, which the block's fields and those of the three
         // positions before it are tested on (the caller checked that they are in the base).
         let Some(bytes) = base.get(from - 6..).and_then(<[u8]>::first_chunk::<{ BLOCK + 9 }>) else {
@@ -2083,10 +2091,10 @@ impl<'c> Classes<'c> {
 
     /// Whether a field starts at `f`, inside the code range that starts at `start`.
     #[inline(always)]
-    fn starts_at(base: &[u8], start: usize, f: usize) -> bool {
+    fn starts_at(base: &[u8], (start, end): (usize, usize), f: usize) -> bool {
         f > start
             && base.get(f - 1).is_some_and(|&lead| FIELD_LEAD[usize::from(lead)])
-            && crate::filter::x86_field_at(base, f)
+            && crate::filter::x86_field_at(base, f, end)
     }
 
     /// The field class of `q`: along increasing positions each is tested once as a field start.
@@ -2103,7 +2111,7 @@ impl<'c> Classes<'c> {
         if self.arm {
             return arm_class(base, q);
         }
-        let start = self.range.0;
+        let start = (self.range.0, self.end);
         if q.wrapping_sub(self.last).wrapping_sub(1) < 4 {
             // A few positions on: each one in between is tested once.
             for f in self.last + 1..=q {
@@ -2716,7 +2724,7 @@ mod tests {
         let base = arm_like(1 << 14);
         let code = [(1002, 9000), (12004, 16000)];
         for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
-            let mut classes = Classes::new(Some(&code), true);
+            let mut classes = Classes::new(Some(&code), true, base.len());
             let mut checked = 0;
             for q in 0..base.len() {
                 let (_, end) = classes.zone(q);
@@ -2743,7 +2751,7 @@ mod tests {
             let window = base[f - 3..f + 4].first_chunk::<7>().copied().unwrap_or_default();
             assert_eq!(
                 crate::filter::x86_field_in(&window, f, base.len()),
-                crate::filter::x86_field_at(&base, f),
+                crate::filter::x86_field_at(&base, f, base.len()),
                 "{f}"
             );
         }
@@ -2772,7 +2780,7 @@ mod tests {
         for code in [vec![(1000, 9000), (8990, 12000), (12003, 16000)], vec![(5000, 6000), (1000, 9000)]] {
             let mut fields = 0;
             for q in 0..base.len() {
-                let end = super::field_end(&base, &code, q);
+                let end = super::field_end(&base, (&code, base.len()), q);
                 assert_eq!(end.is_some(), field_class(&base, &code, q) != 0, "{q}");
                 if let Some(end) = end {
                     assert!(end > q && end <= q + 4, "{q}");
@@ -2790,7 +2798,7 @@ mod tests {
         let code = [(1000, 9000), (8990, 12000), (12003, 16000)];
         for (high, low) in [(0xff, 0), (0xf0, 0x0f)] {
             // Without code, every block but the first and last.
-            let mut classes = Classes::new(None, false);
+            let mut classes = Classes::new(None, false, base.len());
             let mut checked = 0;
             for q in 0..base.len() {
                 let (_, end) = classes.zone(q);
@@ -2802,7 +2810,7 @@ mod tests {
                 checked += 1;
             }
             assert_eq!(checked, base.len() - 2 * BLOCK);
-            let mut classes = Classes::new(Some(&code), false);
+            let mut classes = Classes::new(Some(&code), false, base.len());
             let mut checked = 0;
             for q in 0..base.len() {
                 let (_, end) = classes.zone(q);

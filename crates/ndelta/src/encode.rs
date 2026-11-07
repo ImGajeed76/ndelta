@@ -2716,6 +2716,8 @@ struct Parser<'a> {
     /// x86-64 code ranges of the base and the shortest run along a diagonal whose differing
     /// bytes all lie in reference fields that is taken as one approximate copy (0: never).
     code: &'a [(usize, usize)],
+    /// Where the targets of its references may lie ([`crate::filter::x86_target_end`]).
+    targets: usize,
     field_min: usize,
     /// The virtual address range of a PE image (absolute pointers into it; empty if none).
     image: (u64, u64),
@@ -3390,7 +3392,7 @@ impl Parser<'_> {
             if k == limit {
                 break;
             }
-            if let Some(end) = crate::approx::field_end(self.base, self.code, q + k) {
+            if let Some(end) = crate::approx::field_end(self.base, (self.code, self.targets), q + k) {
                 changed += 1;
                 k = (end - q).min(limit);
                 continue;
@@ -4452,6 +4454,8 @@ pub(crate) struct Shared<'a> {
     /// parsing, as approximate copies know its reference fields (Chrome L3 −3.3%, Arch binaries
     /// −0.35%).
     x86: Vec<(usize, usize)>,
+    /// Where the targets of its references may lie ([`crate::filter::x86_target_end`]).
+    x86_targets: usize,
     /// The widest step between positions the base index holds.
     index_step: usize,
     /// A stream's base window: what [`Shared::slide_to`] extends.
@@ -4653,6 +4657,7 @@ impl<'a> Shared<'a> {
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
+            x86_targets: crate::filter::x86_target_end(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
             slide: window.map(|window| Slide::new(window, dense)),
             threads,
@@ -5096,6 +5101,7 @@ impl<'a> Shared<'a> {
             op_cost: cfg.copy_price,
             rep_enough: cfg.rep_enough,
             code: &self.x86,
+            targets: self.x86_targets,
             image: if crate::tune::get("PTRRUN", 1) == 1 {
                 crate::filter::pe_image(self.base).unwrap_or((0, 0))
             } else {
