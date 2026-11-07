@@ -4977,11 +4977,14 @@ impl<'a> Shared<'a> {
         }
     }
 
-    /// The size of the windows text the level would parse as one stream is parsed in on all
-    /// threads instead (0: none): levels 0-3 (research `NDT_PARSEWIN`, log2; 0 off).
+    /// The smallest windows text the level would parse as one stream is parsed in on all
+    /// threads instead (0: none): levels 0-3 (research `NDT_PARSEWIN`, log2; 0 off). Larger ones
+    /// where these do not pay for their prefill (`prefixed_starts`); the floor bounds a window
+    /// parser's set-up only. With 1 MiB, text under 2 MiB was parsed on one thread at any thread
+    /// count (an 826 KB heavily changed source file took 2.1 G instructions at level 3).
     pub(crate) fn parse_window(&self) -> usize {
         let fast = self.cfg.fast && (self.cfg.greedy || self.cfg.text_window_prefix);
-        match crate::tune::get("PARSEWIN", 20) {
+        match crate::tune::get("PARSEWIN", MIN_PARSE_WINDOW_LOG) {
             0 => 0,
             _ if !fast => 0,
             log => 1 << log,
@@ -7301,6 +7304,9 @@ const SIZE_SLOWDOWN_CAP: u16 = 400;
 /// cycles a literal: under level 5's 4x cap it was refused on two thirds of the tuning text
 /// pairs and level 6 came within 1.1% of level 5 (LOG 2026-11-06 core round 17).
 const SMALLEST_SLOWDOWN_CAP: u16 = 1000;
+
+/// [`Shared::parse_window`]'s floor, log2: 128 KiB.
+const MIN_PARSE_WINDOW_LOG: usize = 17;
 
 /// Level 3's [`Config::slowdown_price`], from its fast-layout slack: the adaptive layout,
 /// decoding about 1.6x as slowly, must be 3% smaller (`3% / 0.6 = 1/20` per unit of slowdown).

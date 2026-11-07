@@ -2097,9 +2097,10 @@ fn code(
 /// Text parsed in windows on `threads` threads, each window copying also from the new data
 /// before it, and coded as one stream; `None` where the level has no such windows, `new` is
 /// less than two, there is one thread or the windows' parse does not pay for their prefill
-/// (`missing`: the share of unmatched samples, [`encode::Shared::missing_share`]). The windows are about two per thread, at least the
-/// level's `parse_window` bytes: each indexes what is before it, and 1 MiB windows of 22 MB
-/// of JSON on two threads took twice as long as two per thread at level 3.
+/// (`missing`: the share of unmatched samples, [`encode::Shared::missing_share`]) for any window
+/// size giving two. The windows are about two per thread, at least the level's `parse_window`
+/// bytes, larger where those do not pay: each indexes what is before it, and 1 MiB windows of
+/// 22 MB of JSON on two threads took twice as long as two per thread at level 3.
 fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<(Vec<u8>, encode::Layout)> {
     let (starts, cursors) = prefixed_starts(new, shared, threads, missing)?;
     shared.prefixed_windows(new, &starts, &cursors, threads, &[]).map(|(coding, _)| coding)
@@ -2111,9 +2112,14 @@ fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, threads: usize, miss
     if least == 0 || new.len() < 2 * least || threads < 2 {
         return None;
     }
-    let window = 1usize << (new.len() / (2 * threads)).max(1).ilog2().max(least.ilog2());
-    if !shared.prefix_pays(new.len(), window, missing) {
-        return None;
+    // About two per thread, at least the floor; larger while a window's parse does not pay
+    // for its prefill, as long as there are two.
+    let mut window = 1usize << (new.len() / (2 * threads)).max(1).ilog2().max(least.ilog2());
+    while !shared.prefix_pays(new.len(), window, missing) {
+        window *= 2;
+        if 2 * window > new.len() {
+            return None;
+        }
     }
     let count = new.len().div_ceil(window);
     let starts: Vec<usize> = (0..count).map(|k| k * window).collect();
