@@ -25,11 +25,11 @@ const SPACES: usize = 5;
 const NO_INDEX: u32 = 0xffff_ffff;
 
 fn u16_at(data: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from(u16::from_le_bytes(*data.get(i..)?.first_chunk()?)))
+    Some(u32::from(u16::from_le_bytes(data.get(i..i.wrapping_add(2))?.try_into().ok()?)))
 }
 
 fn u32_at(data: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(*data.get(i..)?.first_chunk()?))
+    Some(u32::from_le_bytes(data.get(i..i.wrapping_add(4))?.try_into().ok()?))
 }
 
 fn at(data: &[u8], i: usize) -> Option<usize> {
@@ -38,11 +38,15 @@ fn at(data: &[u8], i: usize) -> Option<usize> {
 
 /// An unsigned LEB128 value at `i` (at most 5 bytes), and where it ends.
 fn uleb(data: &[u8], mut i: usize) -> Option<(u32, usize)> {
+    let first = *data.get(i)?;
+    if first < 0x80 {
+        return Some((u32::from(first), i + 1));
+    }
     let mut value = 0u32;
     for shift in (0..35).step_by(7) {
         let b = *data.get(i)?;
         i += 1;
-        value |= u32::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
+        value |= u32::from(b & 0x7f) << shift;
         if b < 0x80 {
             return Some((value, i));
         }
@@ -199,18 +203,20 @@ struct Offsets(Vec<(u32, u32)>, Cell<usize>);
 impl Offsets {
     /// Where the item at base offset `off` went.
     fn get(&self, off: u32) -> u32 {
-        let runs = &self.0;
-        let mut k = self.1.get();
-        while runs.get(k).is_some_and(|r| r.0 <= off) && k < self.1.get() + 2 {
+        let runs = &self.0[..];
+        let mut k = self.1.get().min(runs.len());
+        if k > 0 && runs[k - 1].0 > off {
+            k = runs[..k].partition_point(|r| r.0 <= off);
+        } else if runs.get(k).is_some_and(|r| r.0 <= off) {
             k += 1;
-        }
-        if runs.get(k).is_some_and(|r| r.0 <= off) || k.checked_sub(1).is_some_and(|j| runs[j].0 > off) {
-            k = runs.partition_point(|r| r.0 <= off);
+            if runs.get(k).is_some_and(|r| r.0 <= off) {
+                k += 1 + runs[k + 1..].partition_point(|r| r.0 <= off);
+            }
         }
         self.1.set(k);
-        match k {
-            0 => off,
-            k => off.wrapping_add(runs[k - 1].1),
+        match k.checked_sub(1) {
+            None => off,
+            Some(j) => off.wrapping_add(runs[j].1),
         }
     }
 
@@ -252,7 +258,7 @@ impl Offsets {
 
     /// Moves the offsets of the base's ID and class definition tables, of the code items at
     /// `codes` (debug info) and the class data's code offsets at `ulebs` into `out`.
-    fn move_tables(&self, base: &[u8], out: &mut [u8], t: &Tables, codes: &[usize], ulebs: &[u32]) {
+    fn move_tables(&self, base: &[u8], out: &mut [u8], t: &Tables, codes: &[u32], ulebs: &[u32]) {
         for i in 0..t.counts[STRING] {
             self.put(base, out, t.entry(STRING, i));
         }
@@ -265,7 +271,7 @@ impl Offsets {
             }
         }
         for &code in codes {
-            self.put(base, out, code + 8);
+            self.put(base, out, code as usize + 8);
         }
         for pos in ulebs.iter().filter_map(|&p| usize::try_from(p).ok()) {
             if let Some((code, end)) = uleb(base, pos) {
@@ -502,6 +508,7 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps,
     let next = |pos: &mut usize| next_varint(data, pos);
     let mut maps: [Vec<Option<u32>>; SPACES] = Default::default();
     for (space, map) in maps.iter_mut().enumerate() {
+        map.reserve_exact(t.counts[space]);
         let runs = next(&mut pos)?;
         for _ in 0..runs {
             let len = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
@@ -509,17 +516,17 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps,
             if len > t.counts[space] - map.len() {
                 return Err(Error::Corrupt);
             }
-            for _ in 0..len {
-                let i = i64::try_from(map.len()).map_err(|_| Error::Corrupt)?;
-                map.push(match v {
-                    0 => None,
-                    v => {
-                        let z = v - 1;
-                        let shift = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
-                        Some(i.checked_add(shift).and_then(|j| u32::try_from(j).ok()).ok_or(Error::Corrupt)?)
-                    }
-                });
+            if v == 0 || len == 0 {
+                map.resize(map.len() + len, None);
+                continue;
             }
+            // The run's first and last new index bound the others.
+            let z = v - 1;
+            let shift = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
+            let i = i64::try_from(map.len()).map_err(|_| Error::Corrupt)?;
+            let new = |i: i64| i.checked_add(shift).and_then(|j| u32::try_from(j).ok()).ok_or(Error::Corrupt);
+            let (first, last) = (new(i)?, new(i + i64::try_from(len - 1).map_err(|_| Error::Corrupt)?)?);
+            map.extend((first..=last).map(Some));
         }
         if map.len() != t.counts[space] {
             return Err(Error::Corrupt);
@@ -594,8 +601,6 @@ const fn sizes() -> [u8; 256] {
     s
 }
 
-const SIZES: [u8; 256] = sizes();
-
 /// The table an instruction's index operand (at code unit 1) refers to, and whether it is
 /// 32 bits wide.
 const fn operand(op: u8) -> Option<(usize, bool)> {
@@ -610,6 +615,25 @@ const fn operand(op: u8) -> Option<(usize, bool)> {
     }
 }
 
+/// Each opcode's code units ([`sizes`], bits 0-2) and index operand ([`operand`]): its table
+/// plus one (bits 3-5, 0 for none) and whether it is 32 bits wide (bit 6); bit 7 for nop
+/// (payloads start with one). One load and one test per instruction.
+#[allow(clippy::cast_possible_truncation)]
+const OPCODES: [u8; 256] = {
+    let sizes = sizes();
+    let mut t = [0u8; 256];
+    let mut op = 0;
+    while op < 256 {
+        t[op] = sizes[op];
+        if let Some((space, wide)) = operand(op as u8) {
+            t[op] |= (space as u8 + 1) << 3 | if wide { 64 } else { 0 };
+        }
+        op += 1;
+    }
+    t[0] |= 0x80;
+    t
+};
+
 /// The base with its references rewritten into the new file's numbering, where the maps
 /// know them: instruction operands, the ID tables' own references, class definitions and
 /// type lists; with `values` also those of annotations, encoded arrays, annotation
@@ -620,56 +644,55 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
     let Some(t) = Tables::read(base) else {
         return out;
     };
-    let mut put = |space: usize, off: usize, wide: bool| {
-        let old = if wide { u32_at(base, off) } else { u16_at(base, off) };
-        let Some(new) = old.and_then(|old| maps.get(space, old)) else {
-            return;
-        };
+    let by_space: [&[Option<u32>]; SPACES] = maps.0.each_ref().map(Vec::as_slice);
+    let writes = &mut out[..base.len()];
+    let mut put = |map: &[Option<u32>], off: usize, wide: bool| {
         if wide {
-            out[off..off + 4].copy_from_slice(&new.to_le_bytes());
-        } else if let Ok(new) = u16::try_from(new) {
-            out[off..off + 2].copy_from_slice(&new.to_le_bytes());
+            put_index::<4>(base, writes, map, off);
+        } else {
+            put_index::<2>(base, writes, map, off);
         }
     };
+    let [strings, types, protos, ..] = by_space;
     let mut lists = Vec::new();
     for i in 0..t.counts[TYPE] {
-        put(STRING, t.entry(TYPE, i), true);
+        put(strings, t.entry(TYPE, i), true);
     }
     for i in 0..t.counts[PROTO] {
         let e = t.entry(PROTO, i);
-        put(STRING, e, true);
-        put(TYPE, e + 4, true);
-        lists.push(at(base, e + 8).unwrap_or(0));
+        put(strings, e, true);
+        put(types, e + 4, true);
+        lists.push(u32_at(base, e + 8).unwrap_or(0));
     }
     for i in 0..t.counts[FIELD] {
         let e = t.entry(FIELD, i);
-        put(TYPE, e, false);
-        put(TYPE, e + 2, false);
-        put(STRING, e + 4, true);
+        put(types, e, false);
+        put(types, e + 2, false);
+        put(strings, e + 4, true);
     }
     for i in 0..t.counts[METHOD] {
         let e = t.entry(METHOD, i);
-        put(TYPE, e, false);
-        put(PROTO, e + 2, false);
-        put(STRING, e + 4, true);
+        put(types, e, false);
+        put(protos, e + 2, false);
+        put(strings, e + 4, true);
     }
-    let mut codes = Vec::new();
+    let mut codes: Vec<u32> = Vec::new();
     // The class data's code offsets for the offset map: where each ULEB128 starts.
     let mut ulebs: Vec<u32> = Vec::new();
     let offsets = &maps.1;
     for i in 0..t.classes {
         let e = t.classes_off + 32 * i;
-        put(TYPE, e, true);
+        put(types, e, true);
         if u32_at(base, e + 8) != Some(NO_INDEX) {
-            put(TYPE, e + 8, true);
+            put(types, e + 8, true);
         }
-        lists.push(at(base, e + 12).unwrap_or(0));
+        lists.push(u32_at(base, e + 12).unwrap_or(0));
         if u32_at(base, e + 16) != Some(NO_INDEX) {
-            put(STRING, e + 16, true);
+            put(strings, e + 16, true);
         }
         if let Some(data) = at(base, e + 24).filter(|&d| d != 0) {
             class_methods(base, data, |_, code, pos, _| {
-                if let Ok(code) = usize::try_from(code) && code != 0 {
+                if code != 0 {
                     codes.push(code);
                     if !offsets.0.is_empty() {
                         ulebs.extend(u32::try_from(pos).ok());
@@ -678,23 +701,23 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
             });
         }
     }
-    lists.sort_unstable();
+    sort(&mut lists);
     lists.dedup();
-    for list in lists.into_iter().filter(|&l| l != 0) {
+    for list in lists.into_iter().filter_map(|l| usize::try_from(l).ok()).filter(|&l| l != 0) {
         let n = at(base, list).unwrap_or(0);
         if list.saturating_add(4).saturating_add(n.saturating_mul(2)) <= base.len() {
             for k in 0..n {
-                put(TYPE, list + 4 + 2 * k, false);
+                put(types, list + 4 + 2 * k, false);
             }
         }
     }
-    codes.sort_unstable();
+    sort(&mut codes);
     codes.dedup();
+    // The tables by an opcode's operand bits: none, then each table.
+    let by_operand: [&[Option<u32>]; 8] = [&[], strings, types, protos, by_space[FIELD], by_space[METHOD], &[], &[]];
     for &code in &codes {
-        instructions(base, code, |p, op| {
-            if let Some((space, wide)) = operand(op) {
-                put(space, p + 2, wide);
-            }
+        instructions(base, code as usize, |p, op| {
+            put(by_operand[usize::from(op >> 3 & 7)], p + 2, op >= 64);
         });
     }
     if !offsets.0.is_empty() {
@@ -704,6 +727,48 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
         Values { base, maps, out: &mut out }.walk();
     }
     out
+}
+
+/// Rewrites the `N`-byte index at `off` in `out`, as `base` holds it, by `map` where the new
+/// index fits in `N` bytes.
+fn put_index<const N: usize>(base: &[u8], out: &mut [u8], map: &[Option<u32>], off: usize) {
+    let (Some(old), Some(new_at)) = (base.get(off..off + N), out.get_mut(off..off + N)) else {
+        return;
+    };
+    let old = old.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b));
+    if let Some(&Some(new)) = map.get(old as usize)
+        && (N == 4 || new <= 0xffff)
+    {
+        new_at.copy_from_slice(&new.to_le_bytes()[..N]);
+    }
+}
+
+/// Sorts `keys` (a radix sort, at most 12 bits at a time from the lowest, in as few passes as the
+/// largest key needs: items' offsets come in no order the library's sorts gain from).
+fn sort(keys: &mut Vec<u32>) {
+    let bits = 32 - keys.iter().fold(0, |m, &k| m | k).leading_zeros();
+    if bits == 0 {
+        return;
+    }
+    let width = bits.div_ceil(bits.div_ceil(12));
+    let mut sorted = vec![0u32; keys.len()];
+    let mask = ((1 << width) - 1) & 0xfff;
+    for shift in (0..bits).step_by(width as usize) {
+        let mut starts = [0u32; 0x1000];
+        for &k in keys.iter() {
+            starts[(k >> shift & mask) as usize] += 1;
+        }
+        let mut sum = 0;
+        for start in &mut starts[..=mask as usize] {
+            (*start, sum) = (sum, sum + *start);
+        }
+        for &k in keys.iter() {
+            let digit = (k >> shift & mask) as usize;
+            sorted[starts[digit] as usize] = k;
+            starts[digit] += 1;
+        }
+        core::mem::swap(keys, &mut sorted);
+    }
 }
 
 /// Encoded values nest at most this deep (arrays and annotations in values).
@@ -884,8 +949,8 @@ fn uleb_into(out: &mut [u8], mut value: u32) {
     }
 }
 
-/// Calls `f` with the position and opcode of each instruction of the code item at `off`,
-/// skipping payloads.
+/// Calls `f` with the position and [`OPCODES`] entry of each instruction of the code item at
+/// `off` that has an index operand, skipping payloads.
 fn instructions(data: &[u8], off: usize, mut f: impl FnMut(usize, u8)) {
     let Some(units) = at(data, off + 12) else {
         return;
@@ -898,16 +963,19 @@ fn instructions(data: &[u8], off: usize, mut f: impl FnMut(usize, u8)) {
     else {
         return;
     };
+    let code = &data[..end];
     let mut p = start;
-    while p + 2 <= end {
-        let op = data[p];
-        let units = if op == 0 && (1..=3).contains(&data[p + 1]) {
-            payload_units(data, p).unwrap_or(usize::MAX / 4)
-        } else {
-            f(p, op);
-            usize::from(SIZES[usize::from(op)])
-        };
-        p = p.saturating_add(units.saturating_mul(2));
+    while p < code.len() - 1 {
+        let info = OPCODES[usize::from(code[p])];
+        if info >= 0x80 {
+            if (1..=3).contains(&code[p + 1]) {
+                p = p.saturating_add(payload_units(data, p).unwrap_or(usize::MAX / 4).saturating_mul(2));
+                continue;
+            }
+        } else if info >= 8 {
+            f(p, info);
+        }
+        p += 2 * usize::from(info & 7);
     }
 }
 
@@ -970,6 +1038,40 @@ mod tests {
         assert_eq!(out[0x170..0x174], 70_000u32.to_le_bytes());
         assert_eq!(out[0x178..0x17c], 0x12ffu32.to_le_bytes());
         assert_eq!(out[0x194], 10);
+    }
+
+    /// The radix sort sorts as the library does, at every key width; the offset map's cursor
+    /// finds the run a plain search finds, in any order of lookups, also past runs that start
+    /// together.
+    #[test]
+    fn sort_and_offsets_agree_with_plain_searches() {
+        let mut x = 0x2545_f491_u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for bits in [0, 1, 7, 12, 13, 23, 24, 25, 32] {
+            let mut keys: Vec<u32> = (0..3000).map(|_| next().checked_shr(32 - bits).unwrap_or(0)).collect();
+            let mut expected = keys.clone();
+            expected.sort_unstable();
+            sort(&mut keys);
+            assert_eq!(keys, expected, "{bits}");
+        }
+        let mut runs: Vec<(u32, u32)> = (0..200).map(|_| (next() % 100_000, next())).collect();
+        runs.sort_unstable_by_key(|r| r.0);
+        runs.push((runs[150].0, 7));
+        runs.sort_by_key(|r| r.0);
+        let offsets = Offsets(runs.clone(), Cell::new(0));
+        let mut queries: Vec<u32> = (0..2000).map(|_| next() % 110_000).collect();
+        queries.extend((0..2000).map(|k| k * 55));
+        queries.extend(runs.iter().map(|r| r.0));
+        for off in queries {
+            let k = runs.partition_point(|r| r.0 <= off);
+            let expected = if k == 0 { off } else { off.wrapping_add(runs[k - 1].1) };
+            assert_eq!(offsets.get(off), expected, "{off}");
+        }
     }
 
     /// The offset map moves string data, class definition, class data, code item and
