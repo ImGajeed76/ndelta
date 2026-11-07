@@ -353,11 +353,10 @@ struct Mapped {
 #[cfg(all(unix, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Mapped {
-    fn open(path: &str) -> Result<Self, String> {
+    /// Maps `file`, `len` bytes long, opened from `path`.
+    fn from_file(file: &fs::File, len: u64, path: &str) -> Result<Self, String> {
         use std::os::fd::AsRawFd;
-        let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let len = usize::try_from(file.metadata().map_err(|e| format!("{path}: {e}"))?.len())
-            .map_err(|_| format!("{path}: too large"))?;
+        let len = usize::try_from(len).map_err(|_| format!("{path}: too large"))?;
         if len == 0 {
             return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len });
         }
@@ -395,11 +394,10 @@ impl Mapped {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 impl Mapped {
-    fn open(path: &str) -> Result<Self, String> {
+    /// Maps `file`, `len` bytes long, opened from `path`.
+    fn from_file(file: &fs::File, len: u64, path: &str) -> Result<Self, String> {
         use std::os::windows::io::AsRawHandle;
-        let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-        let len = usize::try_from(file.metadata().map_err(|e| format!("{path}: {e}"))?.len())
-            .map_err(|_| format!("{path}: too large"))?;
+        let len = usize::try_from(len).map_err(|_| format!("{path}: too large"))?;
         if len == 0 {
             return Ok(Self { data: std::ptr::NonNull::dangling().as_ptr(), len, mapping: std::ptr::null_mut() });
         }
@@ -473,12 +471,34 @@ enum Input {
 #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
 const MAP_MIN: u64 = 64 << 10;
 
+/// `path` opened, and its length from the open file (one path lookup: a separate stat walked
+/// the path again, a twentieth of a fresh 21-record history read's cycles).
+fn open_input(path: &str) -> Result<(fs::File, u64), String> {
+    let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    Ok((file, len))
+}
+
 fn input(path: &str) -> Result<Input, String> {
+    let (file, len) = open_input(path)?;
+    input_from(&file, len, path)
+}
+
+/// The input `file` (`len` bytes, opened from `path`), mapped or read.
+fn input_from(file: &fs::File, len: u64, path: &str) -> Result<Input, String> {
     #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
-    if fs::metadata(path).is_ok_and(|m| m.len() >= MAP_MIN) {
-        return Mapped::open(path).map(Input::Mapped);
+    if len >= MAP_MIN {
+        return Mapped::from_file(file, len, path).map(Input::Mapped);
     }
-    read(path).map(Input::Read)
+    read_from(file, len, path).map(Input::Read)
+}
+
+/// The contents of `file` (`len` bytes, opened from `path`).
+fn read_from(mut file: &fs::File, len: u64, path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.read_to_end(&mut data).map_err(|e| format!("{path}: {e}"))?;
+    Ok(data)
 }
 
 fn bytes(input: &mut Input) -> &mut [u8] {
@@ -618,8 +638,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ("encode", [base, new]) => {
             let mut base_file = input(base)?;
             let base = bytes(&mut base_file);
-            let file = fs::File::open(new).map_err(|e| format!("{new}: {e}"))?;
-            let new_len = file.metadata().map_err(|e| format!("{new}: {e}"))?.len();
+            let (file, new_len) = open_input(new)?;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             malloc::tune(base.len() as u64 + new_len);
             let options = ndelta::Options::level(level.unwrap_or(3))
@@ -644,8 +663,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| e.to_string())?
             } else {
-                drop(file);
-                let mut new_file = input(new)?;
+                let mut new_file = input_from(&file, new_len, new)?;
                 let delta = ndelta::encode_with_mut(base, bytes(&mut new_file), options);
                 let mut sink = output(out)?;
                 sink.write_all(&delta)
@@ -722,11 +740,12 @@ fn after_history(
     };
     let earlier = &earlier[skipped..];
     let mut files = earlier.iter().map(|path| input(path)).collect::<Result<Vec<_>, _>>()?;
+    let (last_file, last_len) = open_input(last)?;
     // Rebuilt versions are allocated and freed one after another: the tuned allocator reuses
     // their memory instead of mapping and zeroing fresh pages for each (200 versions of 1 MB:
     // most of the time was page faults).
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    malloc::tune(files.iter_mut().map(|file| bytes(file).len() as u64).sum::<u64>() + fs::metadata(last).map_or(0, |m| m.len()));
+    malloc::tune(files.iter_mut().map(|file| bytes(file).len() as u64).sum::<u64>() + last_len);
     let history: Vec<ndelta::Version> = files
         .iter_mut()
         .enumerate()
@@ -737,7 +756,7 @@ fn after_history(
         .collect();
     match command {
         "encode" => {
-            let new = read(last)?;
+            let new = read_from(&last_file, last_len, last)?;
             let start = Instant::now();
             let delta = ndelta::encode_with(&history[..], &new, options).map_err(|e| e.to_string())?;
             let mut sink = output(out)?;
@@ -755,7 +774,7 @@ fn after_history(
         }
         "decode" | "info" => {
             ndelta::set_decode_threads(threads);
-            let delta = read(last)?;
+            let delta = read_from(&last_file, last_len, last)?;
             let data = ndelta::decode_with_limit(&history[..], &delta, max_output).map_err(|e| e.to_string())?;
             if command == "info" {
                 println!("delta {} bytes, rebuilds {} bytes", delta.len(), data.len());
