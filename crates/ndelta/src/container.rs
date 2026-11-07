@@ -223,24 +223,28 @@ const fn rebuild_work(plain: usize, png: bool) -> usize {
 /// inflated and a byte of new data. Fitted with the rebuild costs below to one-thread decoding
 /// cycles of 701 container deltas of the tuning sets (office documents, PDFs, PNG images,
 /// notebooks, jars, APKs, archives at levels 2 and 3) together with the other binary kinds, each
-/// kind weighted alike, out of fold by file (LOG 2026-11-07 "deflate chain steps"): mean |log|
-/// error over container deltas 0.296 -> 0.209 with the steps; archives' predicted/measured 0.43
-/// -> 0.73, APKs' 0.37 -> 0.61.
-const DECODE_WORK: u64 = 39_866_000;
-const PIECE_WORK: u64 = 35_392_000;
-const FIX_WORK: u64 = 2_648_000;
-const PACKED_WORK: u64 = 7_669;
-const OUT_WORK: u64 = 1_169;
+/// kind weighted alike, out of fold by file (LOG 2026-11-07 "deflate chain steps", "steps by
+/// level"): mean |log| error over container deltas 0.296 -> 0.209 with the steps, 0.161 with
+/// their costs by zlib's level and by settings or following; archives' predicted/measured 0.43
+/// -> 0.73 -> 0.99, APKs' 0.37 -> 0.61 -> 0.94, a 16 MB PNG symbol sheet's 1.27 -> 1.01.
+const DECODE_WORK: u64 = 60_720_705;
+const PIECE_WORK: u64 = 31_069_531;
+const FIX_WORK: u64 = 2_655_613;
+const PACKED_WORK: u64 = 7_563;
+const OUT_WORK: u64 = 357;
 /// Per plain byte deflated again by zlib's levels 1-6 and 7-9 (by the settings, and following a
 /// base stream's tokens), and per match candidate deflating tries (a hash chain step, which the
-/// encoder counts as it checks the rebuild: [`ndelta_deflate::zlib::find_recipe_counted`]):
-/// deflate's speed follows the data, DEX files took about 200 cycles a byte at level 6 where
-/// documents took 15, and the steps hold all of the slow levels' extra cost.
-const STEPPED_ZLIB_WORK: [u64; 2] = [2_140, 0];
-const STEPPED_FOLLOW_WORK: [u64; 2] = [2_689, 4_562];
-const STEP_WORK: u64 = 1_271;
+/// encoder counts as it checks the rebuild: [`ndelta_deflate::zlib::find_recipe_counted`]), by
+/// the same levels and the same two ways: deflate's speed follows the data, DEX files took about
+/// 200 cycles a byte at level 6 where documents took 15. A step costs 9.9 cycles at levels 1-6,
+/// 3.8 at 7-9 (their long chains spread a search's fixed work over more steps: with one cost, a
+/// PNG image deflated at level 9 was predicted at 1.27x its time), and 2.5x that following (its
+/// parse records its state at every position).
+const STEPPED_ZLIB_WORK: [u64; 2] = [1_729, 2_036];
+const STEPPED_FOLLOW_WORK: [u64; 2] = [1_975, 3_890];
+const STEP_WORK: [[u64; 2]; 2] = [[2_210, 841], [5_598, 1_980]];
 /// From corrections, per plain byte.
-const CORRECTED_WORK: u64 = 1_538;
+const CORRECTED_WORK: u64 = 1_553;
 /// Per plain byte deflated again where the steps are not counted (streams too large to check
 /// in memory, [`direct_recipe`]), as fitted without them (round 20); xz and zstd frames, not
 /// measured, as zlib's slow levels.
@@ -256,8 +260,8 @@ type Deflating = (u8, Option<u64>);
 fn rebuild_time(kind: Kind, (level, steps): Deflating, plain: usize, these: usize) -> u64 {
     let slow = usize::from(level > 6);
     let deflating = match (kind, steps) {
-        (Kind::Zlib | Kind::ZlibPng, Some(steps)) => STEPPED_ZLIB_WORK[slow] * plain as u64 + STEP_WORK * steps,
-        (Kind::ZlibFollowed, Some(steps)) => STEPPED_FOLLOW_WORK[slow] * plain as u64 + STEP_WORK * steps,
+        (Kind::Zlib | Kind::ZlibPng, Some(steps)) => STEPPED_ZLIB_WORK[slow] * plain as u64 + STEP_WORK[0][slow] * steps,
+        (Kind::ZlibFollowed, Some(steps)) => STEPPED_FOLLOW_WORK[slow] * plain as u64 + STEP_WORK[1][slow] * steps,
         (Kind::Zlib | Kind::ZlibPng, None) => ZLIB_WORK[slow] * plain as u64,
         (Kind::ZlibFollowed, None) => FOLLOW_WORK[slow] * plain as u64,
         _ if kind.corrected() => CORRECTED_WORK * plain as u64,
