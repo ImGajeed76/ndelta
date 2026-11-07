@@ -263,41 +263,109 @@ impl Packed<'_> {
     }
 }
 
-/// The trained tables of [`SETS`] as the binary holds them ([`Packed`]; 37 KB instead of
+/// The trained tables of [`SETS`] as the binary holds them ([`Packed`]; 35 KB instead of
 /// 73 KB, and no pointers to relocate). Table `t` (in set order, groups in order) has pairs
 /// `PACKED_STARTS[t]..PACKED_STARTS[t + 1]`.
-static PACKED_FREQS: [u8; pack(&mut [], &mut [], &mut [], &mut [])] = {
-    let mut freqs = [0; pack(&mut [], &mut [], &mut [], &mut [])];
-    pack(&mut freqs, &mut [], &mut [], &mut []);
+static PACKED_FREQS: [u8; pack(&mut [], &mut [], &mut [])] = {
+    let mut freqs = [0; pack(&mut [], &mut [], &mut [])];
+    pack(&mut freqs, &mut [], &mut []);
     freqs
 };
 
-static PACKED_SYMBOLS: [u8; pack(&mut [], &mut [], &mut [], &mut [])] = {
-    let mut symbols = [0; pack(&mut [], &mut [], &mut [], &mut [])];
-    pack(&mut [], &mut symbols, &mut [], &mut []);
+/// The tables' symbols (low bytes), each table's once where tables share them (2.4 KB of the
+/// 18.4 KB), table `t`'s from `SYMBOL_STARTS[t]` on.
+static PACKED_SYMBOLS: [u8; pack_symbols(&mut [], &mut [])] = {
+    let mut symbols = [0; pack_symbols(&mut [], &mut [])];
+    pack_symbols(&mut symbols, &mut []);
     symbols
 };
 
+static SYMBOL_STARTS: [u16; SETS.len() * SET_CONTEXTS] = {
+    let mut starts = [0; SETS.len() * SET_CONTEXTS];
+    pack_symbols(&mut [], &mut starts);
+    starts
+};
+
+/// Writes [`PACKED_SYMBOLS`] and [`SYMBOL_STARTS`] (each if long enough) and returns how many
+/// symbol bytes there are: a table whose symbols' low bytes are an earlier one's takes its.
+#[allow(clippy::cast_possible_truncation)]
+const fn pack_symbols(symbols: &mut [u8], starts: &mut [u16]) -> usize {
+    let mut tables: [&[(u16, u16)]; SETS.len() * SET_CONTEXTS] = [&[]; SETS.len() * SET_CONTEXTS];
+    let mut placed = [0usize; SETS.len() * SET_CONTEXTS];
+    let (mut n, mut t, mut set) = (0, 0, 0);
+    while set < SETS.len() {
+        let groups = [SETS[set].runs, SETS[set].sources, SETS[set].lengths, SETS[set].literals];
+        let mut group = 0;
+        while group < GROUPS {
+            let mut ctx = 0;
+            while ctx < groups[group].len() {
+                let table = groups[group][ctx];
+                tables[t] = table;
+                // An earlier table with the same symbols' low bytes.
+                let mut u = 0;
+                while u < t && !same_low_bytes(tables[u], table) {
+                    u += 1;
+                }
+                placed[t] = if u < t { placed[u] } else { n };
+                if u == t {
+                    let mut k = 0;
+                    while k < table.len() {
+                        if n + k < symbols.len() {
+                            symbols[n + k] = table[k].0 as u8;
+                        }
+                        k += 1;
+                    }
+                    n += table.len();
+                }
+                if t < starts.len() {
+                    starts[t] = placed[t] as u16;
+                }
+                t += 1;
+                ctx += 1;
+            }
+            group += 1;
+        }
+        set += 1;
+    }
+    assert!(n < 1 << 16);
+    n
+}
+
+/// Whether the symbols of `a` and `b` have the same low bytes.
+const fn same_low_bytes(a: &[(u16, u16)], b: &[(u16, u16)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k].0 & 0xff != b[k].0 & 0xff {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 static PACKED_STARTS: [u16; SETS.len() * SET_CONTEXTS + 1] = {
     let mut starts = [0; SETS.len() * SET_CONTEXTS + 1];
-    pack(&mut [], &mut [], &mut starts, &mut []);
+    pack(&mut [], &mut starts, &mut []);
     starts
 };
 
 /// Per table, [`Packed::high`] and [`Packed::wide`].
 static PACKED_HIGH: [(u16, [u16; 2]); SETS.len() * SET_CONTEXTS] = {
     let mut high = [(0, [0; 2]); SETS.len() * SET_CONTEXTS];
-    pack(&mut [], &mut [], &mut [], &mut high);
+    pack(&mut [], &mut [], &mut high);
     high
 };
 
 /// Contexts of a table set.
 const SET_CONTEXTS: usize = CONTEXTS[0] + CONTEXTS[1] + CONTEXTS[2] + CONTEXTS[3];
 
-/// Writes the trained tables' [`PACKED_FREQS`], [`PACKED_SYMBOLS`], [`PACKED_STARTS`] and
-/// [`PACKED_HIGH`] (each if long enough) and returns how many pairs there are.
+/// Writes the trained tables' [`PACKED_FREQS`], [`PACKED_STARTS`] and [`PACKED_HIGH`] (each if
+/// long enough) and returns how many pairs there are.
 #[allow(clippy::cast_possible_truncation)]
-const fn pack(freqs: &mut [u8], symbols: &mut [u8], starts: &mut [u16], high: &mut [(u16, [u16; 2])]) -> usize {
+const fn pack(freqs: &mut [u8], starts: &mut [u16], high: &mut [(u16, [u16; 2])]) -> usize {
     let (mut pairs, mut table) = (0, 0);
     let mut set = 0;
     while set < SETS.len() {
@@ -310,7 +378,7 @@ const fn pack(freqs: &mut [u8], symbols: &mut [u8], starts: &mut [u16], high: &m
                 if table < starts.len() {
                     starts[table] = pairs as u16;
                 }
-                let first_high = pack_table(groups[group][ctx], freqs, symbols, pairs);
+                let first_high = pack_table(groups[group][ctx], freqs, &mut [], pairs);
                 if table < high.len() {
                     high[table] = first_high;
                 }
@@ -371,7 +439,8 @@ const fn narrowed(f: u16, wide: &mut [u16; 2], wides: &mut usize) -> u8 {
 fn packed(t: usize) -> Packed<'static> {
     let (from, to) = (usize::from(PACKED_STARTS[t]), usize::from(PACKED_STARTS[t + 1]));
     let (high, wide) = PACKED_HIGH[t];
-    Packed { freqs: &PACKED_FREQS[from..to], symbols: &PACKED_SYMBOLS[from..to], high, wide }
+    let symbols = usize::from(SYMBOL_STARTS[t]);
+    Packed { freqs: &PACKED_FREQS[from..to], symbols: &PACKED_SYMBOLS[symbols..symbols + to - from], high, wide }
 }
 
 /// Each table set's [`TableSet::literal_context`].
