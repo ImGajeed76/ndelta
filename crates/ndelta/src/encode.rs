@@ -6746,7 +6746,7 @@ fn approximate(
     // or decode clearly faster; where `priced`, pay for their time. Segments can return to what
     // they replace ([`price_segments`]).
     let mut replaced = None;
-    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, (similar, price.cap.is_some_and(|(_, start)| start == 0)))
+    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, (similar, price.cap.is_some_and(|(_, start)| start == 0)), !records_family)
         && forced(
             1,
             separated.len() < best.0.len()
@@ -6881,6 +6881,8 @@ pub(crate) enum CostLayout {
     /// Inline with binary contexts, without and with approximate copies: one decoder loop.
     InlineBinary,
     InlineBinaryApprox,
+    /// Separated, its literals differences from the base, in binary data.
+    SeparatedDiffs,
 }
 
 /// What a coding of operations costs to decode, as its encoder counts it.
@@ -7041,7 +7043,13 @@ const BASE_COST: u64 = 1;
 /// 5 and 6 text deltas of 300 tuning pairs, with and without context mixing, to the decoder that
 /// writes in place (LOG 2026-11-06 core rounds 16 and 19): its seeding is most of a small delta's
 /// time.
-const UNIT_COSTS: [[u64; 6]; 8] = [
+/// Difference literals in binary data: the separated row with the copy, literal and coded-byte
+/// costs fitted, the rest of the model kept, to 59 deltas of executables (levels 1, 3 and 4),
+/// fonts and images with such segments, out of fold by program: modelled 1.49x -> 1.00x their
+/// cycles at level 4 on executables (median), fonts 1.45x -> 0.99x; a copy there costs 390
+/// cycles, a text one 640 at the same coded size per copy, so text keeps its row (one row for
+/// both left text's at 0.70x on some of level 1's; LOG 2026-11-07 core round 22).
+const UNIT_COSTS: [[u64; 6]; 9] = [
     [1_818_449, 2_614, 2_458, 1, 3_212, 1_855_549],
     [0, 0, 7_646, 0, 9_803, 5_024_111],
     [2_228_067, 10_307, 84, 2, 0, 0],
@@ -7050,6 +7058,7 @@ const UNIT_COSTS: [[u64; 6]; 8] = [
     [8_497_849, 9_642, 0, 2, 253, 0],
     [0, 5_697, 2_955, 4, 1_191, 0],
     [0, 5_697, 2_955, 4, 1_191, 0],
+    [2_228_067, 6_222, 31, 2, 836, 0],
 ];
 /// [`UNIT_COSTS`] of the fast layout's second form (its tables fitted, literals in contexts of
 /// their own): fitted with the other rows kept (LOG 2026-11-06 "second form's row"). The first
@@ -7459,6 +7468,7 @@ fn cost_layout(coded: &[u8], layout: Layout, models: InlineModels) -> CostLayout
                 Some(mode) if mode.inline() && models.binary => CostLayout::InlineBinary,
                 Some(mode) if mode.inline() && models.mixed => CostLayout::InlineModels,
                 Some(mode) if mode.inline() => CostLayout::Inline,
+                Some(LiteralMode::Diffs) if models.exact_targets => CostLayout::SeparatedDiffs,
                 _ => CostLayout::Separated,
             }
         }
@@ -7509,13 +7519,15 @@ fn inline_flags(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)]) -> Litera
 }
 
 /// Base copies on one diagonal with a few bytes between them merged, those bytes coded as
-/// literals (differences from the base when that is smaller): `None` if few merge.
+/// literals (differences from the base when that is smaller): `None` if few merge. `binary`:
+/// not text, whose difference literals decode at a cost of their own ([`CostLayout::SeparatedDiffs`]).
 fn difference_literals(
     base: &[u8],
     new: &[u8],
     absolute: &[(Option<Src>, usize)],
     cursor: usize,
     (similar, whole): (usize, bool),
+    binary: bool,
 ) -> Option<(Vec<u8>, Work)> {
     let merged = canonical_owned(merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?, cursor);
     let literals = merged
@@ -7523,8 +7535,10 @@ fn difference_literals(
         .filter(|op| op.0.is_none())
         .map(|op| op.1)
         .sum();
-    let work = Work::of(&merged, base.len(), new.len(), whole).with_layout(CostLayout::Separated);
-    Some((encode_separated(base, new, &merged, literals, cursor), work))
+    let coded = encode_separated(base, new, &merged, literals, cursor);
+    let models = InlineModels { exact_targets: binary, ..InlineModels::PLAIN };
+    let work = Work::of(&merged, base.len(), new.len(), whole).with_layout(cost_layout(&coded, Layout::Separated, models));
+    Some((coded, work))
 }
 
 /// The coding of the fastest level's binary parse: the fast layout with approximate copies,
