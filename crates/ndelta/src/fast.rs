@@ -804,6 +804,11 @@ struct Fitted {
 }
 
 impl Fitted {
+    /// How many tables it holds.
+    fn count(&self) -> usize {
+        self.single.iter().flatten().count() + self.per_context.iter().flatten().flatten().count()
+    }
+
     /// The tables' decoding work of a coding of `len` bytes whose contexts decode `counts`
     /// symbols each.
     fn work(&self, counts: &[Vec<u64>; GROUPS], len: usize) -> TableWork {
@@ -2811,6 +2816,8 @@ pub(crate) fn decode_output(
         return Err(Error::Truncated);
     }
     tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
+    #[cfg(feature = "knobs")]
+    crate::tune::work::add(if approx_layout { "fapx" } else { "fast" }, &[("words", u64::from(words)), ("fitted", fitted.count() as u64)]);
     Ok(())
 }
 
@@ -3042,16 +3049,46 @@ fn read_approx_header(r: &mut crate::fse::Reader<'_>) -> Result<ApproxHeader, Er
 /// The literals of `data`, a fast-layout body, and the bytes of their coding, where it is of
 /// the approximate layout (they are coded apart, [`read_approx`]).
 pub(crate) fn approx_literals(data: &[u8]) -> Option<(usize, usize)> {
+    match form(data)? {
+        Form::Approx { literals, coded } => Some((literals, coded)),
+        _ => None,
+    }
+}
+
+/// Which form a fast-layout body is in, from its header, with what its decoding time follows.
+pub(crate) enum Form {
+    /// Static or fitted tables: whether literals are coded with the base's words, and how many
+    /// tables the header fits.
+    Plain { words: bool, fitted: usize },
+    /// The approximate form: its literals and the bytes of their coding ([`read_approx`]).
+    Approx { literals: usize, coded: usize },
+    /// The second form ([`crate::fast2`]).
+    Second,
+}
+
+/// The [`Form`] of `data`, a fast-layout body.
+pub(crate) fn form(data: &[u8]) -> Option<Form> {
     let mut r = crate::fse::Reader::new(data).ok()?;
-    if r.bits_cold(SET_BITS) != APPROX_SET as u64 {
+    let mut set = usize::try_from(r.bits_cold(SET_BITS)).ok()?;
+    let approx = set == APPROX_SET;
+    if approx {
+        set = usize::try_from(r.bits_cold(SET_BITS)).ok()?;
+        if set == APPROX_SET {
+            return Some(Form::Second);
+        }
+    }
+    if set >= SETS.len() {
         return None;
     }
-    let set = usize::try_from(r.bits_cold(SET_BITS)).ok()?;
-    if set == APPROX_SET || set >= SETS.len() || read_tables(&mut r).ok()?.1 {
+    let (fitted, words) = read_tables(&mut r).ok()?;
+    if !approx {
+        return Some(Form::Plain { words, fitted: fitted.count() });
+    }
+    if words {
         return None;
     }
     let h = read_approx_header(&mut r).ok()?;
-    Some((h.literals, h.coded))
+    Some(Form::Approx { literals: h.literals, coded: h.coded })
 }
 
 /// Reads the approximate layout's header and splits its range-coded stream off the front.

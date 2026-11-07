@@ -457,6 +457,63 @@ pub(crate) fn segment_work(layout: u64, body: &[u8], len: usize) -> u64 {
     (per_byte * len as u64 + per_coded * body.len() as u64) / 1000
 }
 
+/// About how long one core takes to decode a segment of `len` bytes coded as `body` in `layout`
+/// (nanoseconds, the start of a decode apart: [`decode_time`]), for the encoder's choices
+/// ([`delta_work`]): fitted to whole decodes, with costs per segment and per table the header
+/// fits, the fast layout's literals coded with the base's words, and the separated layout's
+/// literals apart from its operations. [`segment_work`] stays what decoding threads are counted
+/// from. Research: `NDT_SEGTIME=0` takes [`segment_work`].
+pub(crate) fn segment_time(layout: u64, body: &[u8], len: usize) -> u64 {
+    if tune::get("SEGTIME", 1) == 0 {
+        return segment_work(layout, body, len);
+    }
+    let len64 = len as u64;
+    match layout {
+        LAYOUT_FAST => match fast::form(body) {
+            Some(fast::Form::Plain { words, fitted }) => {
+                let [per_byte, per_coded, word_tables, per_table, segment] = FAST_TIME;
+                (per_byte * len64 + per_coded * body.len() as u64 + word_tables * u64::from(words) + per_table * fitted as u64 + segment) / 1000
+            }
+            Some(fast::Form::Second) => {
+                let [per_byte, per_coded, segment] = FAST2_TIME;
+                (per_byte * len64 + per_coded * body.len() as u64 + segment) / 1000
+            }
+            _ => segment_work(layout, body, len),
+        },
+        LAYOUT_SEPARATED => match read_varint(body).ok().and_then(|(head, _)| Some((codec::LiteralMode::from_bits(head & ((1 << codec::MODE_BITS) - 1)).ok()?, head >> codec::MODE_BITS))) {
+            // The literals (their count leads the body) are rANS coded apart: the rest of the
+            // body, the operations, costs the most a byte (taken as the body less a byte a
+            // literal: compressed data's literals take about that).
+            Some((mode, literals)) if !mode.approximates() && !mode.inline() => {
+                let [per_byte, per_op, per_literal, segment] = SEPARATED_TIME[usize::from(mode == codec::LiteralMode::Diffs)];
+                let literals = usize::try_from(literals).unwrap_or(usize::MAX).min(len);
+                let ops = body.len().saturating_sub(literals) as u64;
+                (per_byte * len64 + per_op * ops + per_literal * literals as u64 + segment) / 1000
+            }
+            _ => segment_work(layout, body, len),
+        },
+        _ => segment_work(layout, body, len),
+    }
+}
+
+/// [`segment_time`]'s costs in thousandths of a nanosecond, fitted to one-thread decoding cycles
+/// of single-segment deltas (the start apart), each kind weighted alike, out of fold by file (LOG
+/// 2026-11-07 "segment time"): 1,319 fast-layout deltas of text (fair12-14 tuning sets), SVG
+/// images, notebooks and PDFs: per byte rebuilt, per byte coded, once where literals take the
+/// base's words (their tables' set-up), per fitted table, per segment; mean |log| error of the
+/// whole decode 0.72 -> 0.23 (SVG images predicted 2.7x, deltas of 1 MB or more 15.8x, notebooks
+/// 0.64x; now 0.76-1.02 per kind).
+const FAST_TIME: [u64; 5] = [3, 14_328, 29_649_438, 11_447_636, 19_598_526];
+/// The fast layout's second form: per byte rebuilt, per byte coded, per segment (its tables'
+/// fitting): 227 deltas, mean |log| 0.36 -> 0.25.
+const FAST2_TIME: [u64; 3] = [114, 9_270, 198_010_151];
+/// The separated layout with plain and with difference literals: per byte rebuilt, per byte of
+/// operations (the body less a byte a literal), per literal, per segment: 488 deltas of text and
+/// of office documents, PDFs, jars and fonts without the container layer; mean |log| 0.80 ->
+/// 0.26 (plain; office documents and PDFs predicted 1.5-3.8x, text 0.31-0.36x) and 0.66 ->
+/// 0.20 (differences).
+const SEPARATED_TIME: [[u64; 4]; 2] = [[16, 74_501, 0, 20_476_750], [88, 84_733, 138, 14_273_316]];
+
 /// [`segment_work`]'s costs in thousandths of a nanosecond per byte rebuilt and per byte coded,
 /// fitted to 3,183 segments' decode times on one core (2026-11-05: executables at levels 1-3,
 /// text and fonts of 1-22 MB at levels 1-3; median predicted/measured 0.98-1.01 per kind, p10
@@ -476,9 +533,8 @@ const APPROX_CODED_WORK: u64 = 75_400;
 /// deltas (PNG images, PDFs and office files without the container layer) were predicted at
 /// 14-23x their decoding time (mean |log| error 2.4-3.1), now 0.1-0.6; executables 0.21 -> 0.22.
 const FAST_LITERAL_WORK: u64 = 444;
-
 /// About how long one core takes to decode `delta`, a delta of `new_len` bytes against a
-/// `base_len`-byte base without its version byte, in nanoseconds ([`segment_work`] of its
+/// `base_len`-byte base without its version byte, in nanoseconds ([`segment_time`] of its
 /// segments, through a table filter); a layer it does not model (containers, transforms) is
 /// taken to decode as fast as the fast layout, so that a slower decode is not taken for one
 /// whose time is not known (a Go program's container delta at level 3 decoded at 3.2 cycles a
@@ -497,10 +553,10 @@ pub(crate) fn delta_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
     };
     let (layout, body) = (parse_header(head).0, &delta[used..]);
     if layout != LAYOUT_SEGMENTED {
-        return segment_work(layout, body, new_len);
+        return segment_time(layout, body, new_len);
     }
     segment_parts(base_len, body, new_len).map_or(unknown, |(segment, parts)| {
-        parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units * segment)).sum()
+        parts.iter().map(|&(_, layout, body, units)| segment_time(layout, body, units * segment)).sum()
     })
 }
 
