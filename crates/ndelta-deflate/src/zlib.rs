@@ -660,6 +660,7 @@ impl Rsync {
     /// Sums `bytes[from..to]` (positions in the input, or in gzip's window: they agree up to
     /// the first slide, after which the window holds the `win` bytes before).
     pub(crate) fn roll(&mut self, bytes: &[u8], from: usize, to: usize) {
+        let Some(bytes) = bytes.get(..to) else { return };
         for p in from..to {
             self.sum += u64::from(bytes[p]);
             if p >= self.win {
@@ -1036,7 +1037,8 @@ impl<'a> Deflater<'a> {
                     }
                 }
             } else if self.lookahead + self.insert >= MIN_MATCH {
-                let mut s = self.strstart - self.insert;
+                // Below `POS` (the mask a no-op, so that the reads need no checks).
+                let mut s = (self.strstart - self.insert) & (POS - 1);
                 self.ins_h = usize::from(self.window[s]);
                 self.update_hash(self.window[s + 1]);
                 while self.insert > 0 {
@@ -1067,7 +1069,7 @@ impl<'a> Deflater<'a> {
     /// masks below change no index and only let the compiler drop the bounds checks.
     fn longest_match(&mut self, cur: u16) -> usize {
         let mut chain = self.max_chain;
-        let scan = self.strstart;
+        let scan = self.strstart & (POS - 1);
         let mut best = self.prev_length;
         let limit = scan.saturating_sub(self.max_dist());
         if self.prev_length >= self.good_match {
@@ -1199,8 +1201,9 @@ impl<'a> Deflater<'a> {
                 } else {
                     self.strstart += self.match_length;
                     self.match_length = 0;
-                    self.ins_h = usize::from(self.window[self.strstart]);
-                    self.update_hash(self.window[self.strstart + 1]);
+                    let s = self.strstart & (POS - 1);
+                    self.ins_h = usize::from(self.window[s]);
+                    self.update_hash(self.window[s + 1]);
                 }
             } else {
                 full = self.literal(self.window[self.strstart & (POS - 1)]);
@@ -1325,7 +1328,7 @@ impl<'a> Deflater<'a> {
     /// The end of [`Deflater::slow`]: the waiting literal, then the last block.
     fn slow_end(&mut self) {
         if self.match_available {
-            self.literal(self.window[self.strstart - 1]);
+            self.literal(self.window[(self.strstart - 1) & (POS - 1)]);
             self.match_available = false;
         }
         self.finish();
@@ -1340,7 +1343,7 @@ impl<'a> Deflater<'a> {
             self.match_length = 0;
             if self.lookahead >= MIN_MATCH && self.strstart > 0 {
                 let w = &self.window;
-                let s = self.strstart;
+                let s = self.strstart & (POS - 1);
                 let b = w[s - 1];
                 if w[s] == b && w[s + 1] == b && w[s + 2] == b {
                     let run = 3 + w[s + 3..s + MAX_MATCH].iter().take_while(|&&c| c == b).count();
@@ -1354,7 +1357,7 @@ impl<'a> Deflater<'a> {
                 self.match_length = 0;
                 full
             } else {
-                let full = self.literal(self.window[self.strstart]);
+                let full = self.literal(self.window[self.strstart & (POS - 1)]);
                 self.lookahead -= 1;
                 self.strstart += 1;
                 full
@@ -1376,7 +1379,7 @@ impl<'a> Deflater<'a> {
                 break;
             }
             self.match_length = 0;
-            let full = self.literal(self.window[self.strstart]);
+            let full = self.literal(self.window[self.strstart & (POS - 1)]);
             self.lookahead -= 1;
             self.strstart += 1;
             if full {

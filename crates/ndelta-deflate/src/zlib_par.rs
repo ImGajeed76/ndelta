@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use core::ops::Range;
 
-use super::{Deflater, MIN_LOOKAHEAD, Rsync, Settings, Strategy, Tool};
+use super::{Deflater, MIN_LOOKAHEAD, POS, Rsync, Settings, Strategy, Tool};
 use crate::inflate::Token;
 use crate::trees::{BitWriter, Blocks, Choice, dist_code, gzip_stop};
 
@@ -207,7 +207,7 @@ where
         tokens.append(&mut take(&mut runner));
     }
     if runner.match_available {
-        tokens.push(Token::Literal(runner.window[runner.strstart - 1]));
+        tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
     }
     (write(plain, settings, &tokens, &map), joins)
 }

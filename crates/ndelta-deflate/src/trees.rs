@@ -6,7 +6,6 @@
 // The tables are built in `const` code from values that fit; the block sizes too.
 #![allow(clippy::cast_possible_truncation)]
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// Literal/length symbols (256 literals, end of block, 29 lengths).
@@ -97,8 +96,9 @@ pub(crate) const BASE_DIST: [u16; 30] = {
     t
 };
 
+/// The code of distance minus 1 `dist` (below 32768; the top bits taken modulo 256, a no-op).
 pub(crate) const fn dist_code(dist: usize) -> usize {
-    if dist < 256 { DIST_CODE[dist] as usize } else { DIST_CODE[256 + (dist >> 7)] as usize }
+    if dist < 256 { DIST_CODE[dist] as usize } else { DIST_CODE[256 + (dist >> 7) % 256] as usize }
 }
 
 /// The first `len` bits of `code` reversed.
@@ -121,7 +121,7 @@ const fn codes<const N: usize>(len: &[u8; N], count: &[u16; MAX_BITS + 1], max_c
     while n <= max_code && n < N {
         let l = len[n] as usize;
         if l != 0 {
-            out[n] = reverse(next[l], l);
+            out[n] = reverse(next[l % 16], l);
             next[l] += 1;
         }
         n += 1;
@@ -213,12 +213,13 @@ impl BitWriter {
     }
 }
 
-/// One Huffman tree being built: per node its frequency, parent, code length and code.
+/// One Huffman tree being built: per node its frequency, parent, code length and code. Room
+/// for the largest tree's nodes in each, so that symbols index them without a check.
 struct Tree {
-    freq: Vec<u32>,
-    dad: Vec<u16>,
-    len: Vec<u16>,
-    code: Vec<u16>,
+    freq: [u32; HEAP_SIZE],
+    dad: [u16; HEAP_SIZE],
+    len: [u16; HEAP_SIZE],
+    code: [u16; HEAP_SIZE],
     /// The largest symbol with a nonzero frequency (after `build`).
     max_code: usize,
     elems: usize,
@@ -231,12 +232,11 @@ struct Tree {
 
 impl Tree {
     fn new(elems: usize, max_length: usize, extra: &'static [u8], extra_base: usize, fixed: Option<&'static [u8]>) -> Self {
-        let nodes = 2 * elems + 1;
         Self {
-            freq: vec![0; nodes],
-            dad: vec![0; nodes],
-            len: vec![0; nodes],
-            code: vec![0; nodes],
+            freq: [0; HEAP_SIZE],
+            dad: [0; HEAP_SIZE],
+            len: [0; HEAP_SIZE],
+            code: [0; HEAP_SIZE],
             max_code: 0,
             elems,
             max_length,
@@ -277,15 +277,8 @@ const fn entry(freq: u32, depth: u8, node: usize) -> u64 {
     (freq as u64) << 24 | (depth as u64) << 16 | node as u64
 }
 
-/// The block being collected and the stream written so far.
-pub(crate) struct Blocks {
-    lit: Tree,
-    dist: Tree,
-    bl: Tree,
-    /// Symbols of the block: (distance, literal or length minus 3), distance 0 for literals.
-    syms: Vec<(u16, u8)>,
-    /// The block ends when it holds this many symbols.
-    sym_end: usize,
+/// zlib's tree building state and the block's bits it counts.
+struct Builder {
     /// zlib's heap: in `1..=heap_len` [`entry`]s, from `heap_max` on the nodes in order.
     heap: [u64; HEAP_SIZE + 1],
     heap_len: usize,
@@ -295,6 +288,18 @@ pub(crate) struct Blocks {
     /// `static_len`; wrapping as zlib's unsigned longs do).
     opt_len: u64,
     static_len: u64,
+}
+
+/// The block being collected and the stream written so far.
+pub(crate) struct Blocks {
+    lit: Tree,
+    dist: Tree,
+    bl: Tree,
+    /// Symbols of the block: (distance, literal or length minus 3), distance 0 for literals.
+    syms: Vec<(u16, u8)>,
+    /// The block ends when it holds this many symbols.
+    sym_end: usize,
+    builder: Builder,
     /// Whether the stream is stored (level 0): no trees are built.
     stored_only: bool,
     fixed_strategy: bool,
@@ -310,12 +315,7 @@ impl Blocks {
             bl: Tree::new(BL_CODES, MAX_BL_BITS, &EXTRA_BLBITS, 0, None),
             syms: Vec::with_capacity(lit_bufsize),
             sym_end: lit_bufsize - 1,
-            heap: [0; HEAP_SIZE + 1],
-            heap_len: 0,
-            heap_max: 0,
-            bl_count: [0; MAX_BITS + 1],
-            opt_len: 0,
-            static_len: 0,
+            builder: Builder { heap: [0; HEAP_SIZE + 1], heap_len: 0, heap_max: 0, bl_count: [0; MAX_BITS + 1], opt_len: 0, static_len: 0 },
             stored_only,
             fixed_strategy,
             bits: BitWriter::default(),
@@ -329,8 +329,8 @@ impl Blocks {
         self.dist.freq[..D_CODES].fill(0);
         self.bl.freq[..BL_CODES].fill(0);
         self.lit.freq[END_BLOCK] = 1;
-        self.opt_len = 0;
-        self.static_len = 0;
+        self.builder.opt_len = 0;
+        self.builder.static_len = 0;
         self.syms.clear();
     }
 
@@ -347,7 +347,7 @@ impl Blocks {
     pub(crate) fn copy(&mut self, dist: usize, len: usize) -> bool {
         #[allow(clippy::cast_possible_truncation)]
         self.syms.push((dist as u16, (len - 3) as u8));
-        self.lit.freq[usize::from(LENGTH_CODE[len - 3]) + END_BLOCK + 1] += 1;
+        self.lit.freq[usize::from(LENGTH_CODE[(len - 3) % 256]) + END_BLOCK + 1] += 1;
         self.dist.freq[dist_code(dist - 1)] += 1;
         self.syms.len() == self.sym_end
     }
@@ -370,24 +370,37 @@ impl Blocks {
         !self.syms.is_empty()
     }
 
+}
+
+/// A heap slot (at most `HEAP_SIZE`) and a tree node (below it), clamped (a no-op) so that
+/// none needs a bounds check.
+const fn slot(k: usize) -> usize {
+    if k < HEAP_SIZE { k } else { HEAP_SIZE }
+}
+
+const fn nd(n: usize) -> usize {
+    if n < HEAP_SIZE { n } else { HEAP_SIZE - 1 }
+}
+
+impl Builder {
     fn down_heap(&mut self, mut k: usize) {
         // zlib's `smaller`: frequency, then depth, no greater (the node numbers below them
         // left out of the comparison).
         let smaller = |a: u64, b: u64| a <= b | 0xffff;
-        let v = self.heap[k];
+        let v = self.heap[slot(k)];
         let mut j = k << 1;
         while j <= self.heap_len {
-            if j < self.heap_len && smaller(self.heap[j + 1], self.heap[j]) {
+            if j < self.heap_len && smaller(self.heap[slot(j + 1)], self.heap[slot(j)]) {
                 j += 1;
             }
-            if smaller(v, self.heap[j]) {
+            if smaller(v, self.heap[slot(j)]) {
                 break;
             }
-            self.heap[k] = self.heap[j];
+            self.heap[slot(k)] = self.heap[slot(j)];
             k = j;
             j <<= 1;
         }
-        self.heap[k] = v;
+        self.heap[slot(k)] = v;
     }
 
     /// Builds `tree`'s code from its frequencies, adding its cost to the block's.
@@ -396,11 +409,11 @@ impl Blocks {
         self.heap_max = HEAP_SIZE;
         let mut max_code: isize = -1;
         for n in 0..tree.elems {
-            if tree.freq[n] == 0 {
-                tree.len[n] = 0;
+            if tree.freq[nd(n)] == 0 {
+                tree.len[nd(n)] = 0;
             } else {
                 self.heap_len += 1;
-                self.heap[self.heap_len] = entry(tree.freq[n], 0, n);
+                self.heap[slot(self.heap_len)] = entry(tree.freq[nd(n)], 0, n);
                 #[allow(clippy::cast_possible_wrap)]
                 {
                     max_code = n as isize;
@@ -416,11 +429,11 @@ impl Blocks {
                 0
             };
             self.heap_len += 1;
-            self.heap[self.heap_len] = entry(1, 0, node);
-            tree.freq[node] = 1;
+            self.heap[slot(self.heap_len)] = entry(1, 0, node);
+            tree.freq[nd(node)] = 1;
             self.opt_len = self.opt_len.wrapping_sub(1);
             if let Some(fixed) = tree.fixed {
-                self.static_len = self.static_len.wrapping_sub(u64::from(fixed[node]));
+                self.static_len = self.static_len.wrapping_sub(fixed.get(node).map_or(0, |&l| u64::from(l)));
             }
         }
         tree.max_code = max_code.unsigned_abs();
@@ -431,21 +444,21 @@ impl Blocks {
         #[allow(clippy::cast_possible_truncation)]
         loop {
             let a = self.heap[1];
-            self.heap[1] = self.heap[self.heap_len];
+            self.heap[1] = self.heap[slot(self.heap_len)];
             self.heap_len -= 1;
             self.down_heap(1);
             let b = self.heap[1];
             let (n, m) = (a as u16, b as u16);
             self.heap_max -= 1;
-            self.heap[self.heap_max] = u64::from(n);
+            self.heap[slot(self.heap_max)] = u64::from(n);
             self.heap_max -= 1;
-            self.heap[self.heap_max] = u64::from(m);
+            self.heap[slot(self.heap_max)] = u64::from(m);
             let (n, m) = (usize::from(n), usize::from(m));
-            tree.freq[node] = tree.freq[n] + tree.freq[m];
+            tree.freq[nd(node)] = tree.freq[nd(n)] + tree.freq[nd(m)];
             let depth = ((a >> 16) as u8).max((b >> 16) as u8) + 1;
-            tree.dad[n] = node as u16;
-            tree.dad[m] = node as u16;
-            self.heap[1] = entry(tree.freq[node], depth, node);
+            tree.dad[nd(n)] = node as u16;
+            tree.dad[nd(m)] = node as u16;
+            self.heap[1] = entry(tree.freq[nd(node)], depth, node);
             node += 1;
             self.down_heap(1);
             if self.heap_len < 2 {
@@ -453,7 +466,7 @@ impl Blocks {
             }
         }
         self.heap_max -= 1;
-        self.heap[self.heap_max] = self.heap[1] & 0xffff;
+        self.heap[slot(self.heap_max)] = self.heap[1] & 0xffff;
         self.bit_lengths(tree);
         let mut count = [0u16; MAX_BITS + 1];
         count.copy_from_slice(&self.bl_count);
@@ -464,10 +477,10 @@ impl Blocks {
             next[bits] = code;
         }
         for n in 0..=tree.max_code {
-            let l = usize::from(tree.len[n]);
+            let l = usize::from(tree.len[nd(n)]);
             if l != 0 {
-                tree.code[n] = reverse(next[l], l);
-                next[l] += 1;
+                tree.code[nd(n)] = reverse(next[l % 16], l);
+                next[l % 16] += 1;
             }
         }
     }
@@ -477,30 +490,30 @@ impl Blocks {
         self.bl_count = [0; MAX_BITS + 1];
         #[allow(clippy::cast_possible_truncation)]
         let node = |e: u64| e as usize;
-        tree.len[node(self.heap[self.heap_max])] = 0;
+        tree.len[nd(node(self.heap[slot(self.heap_max)]))] = 0;
         let mut overflow = 0i32;
         let mut h = self.heap_max + 1;
         while h < HEAP_SIZE {
-            let n = node(self.heap[h]);
+            let n = node(self.heap[slot(h)]);
             h += 1;
-            let mut bits = usize::from(tree.len[usize::from(tree.dad[n])]) + 1;
+            let mut bits = usize::from(tree.len[nd(usize::from(tree.dad[nd(n)]))]) + 1;
             if bits > tree.max_length {
                 bits = tree.max_length;
                 overflow += 1;
             }
             #[allow(clippy::cast_possible_truncation)]
             {
-                tree.len[n] = bits as u16;
+                tree.len[nd(n)] = bits as u16;
             }
             if n > tree.max_code {
                 continue;
             }
-            self.bl_count[bits] += 1;
-            let xbits = if n >= tree.extra_base { usize::from(tree.extra[n - tree.extra_base]) } else { 0 };
-            let f = u64::from(tree.freq[n]);
+            self.bl_count[bits % 16] += 1;
+            let xbits = n.checked_sub(tree.extra_base).and_then(|k| tree.extra.get(k)).map_or(0, |&x| usize::from(x));
+            let f = u64::from(tree.freq[nd(n)]);
             self.opt_len = self.opt_len.wrapping_add(f * (bits + xbits) as u64);
             if let Some(fixed) = tree.fixed {
-                self.static_len = self.static_len.wrapping_add(f * (usize::from(fixed[n]) + xbits) as u64);
+                self.static_len = self.static_len.wrapping_add(f * (fixed.get(n).map_or(0, |&l| usize::from(l)) + xbits) as u64);
             }
         }
         if overflow == 0 {
@@ -509,37 +522,39 @@ impl Blocks {
         // Move leaves down from the deepest lengths that are too long, a pair at a time.
         while overflow > 0 {
             let mut bits = tree.max_length - 1;
-            while self.bl_count[bits] == 0 {
+            while self.bl_count[bits % 16] == 0 {
                 bits -= 1;
             }
-            self.bl_count[bits] -= 1;
-            self.bl_count[bits + 1] += 2;
-            self.bl_count[tree.max_length] -= 1;
+            self.bl_count[bits % 16] -= 1;
+            self.bl_count[(bits + 1) % 16] += 2;
+            self.bl_count[tree.max_length % 16] -= 1;
             overflow -= 2;
         }
         // Lengths again, in order of increasing frequency.
         let mut h = HEAP_SIZE;
         for bits in (1..=tree.max_length).rev() {
-            let mut n = self.bl_count[bits];
+            let mut n = self.bl_count[bits % 16];
             while n != 0 {
                 h -= 1;
-                let m = node(self.heap[h]);
+                let m = node(self.heap[slot(h)]);
                 if m > tree.max_code {
                     continue;
                 }
-                if usize::from(tree.len[m]) != bits {
-                    let diff = (bits as u64).wrapping_sub(u64::from(tree.len[m]));
-                    self.opt_len = self.opt_len.wrapping_add(diff.wrapping_mul(u64::from(tree.freq[m])));
+                if usize::from(tree.len[nd(m)]) != bits {
+                    let diff = (bits as u64).wrapping_sub(u64::from(tree.len[nd(m)]));
+                    self.opt_len = self.opt_len.wrapping_add(diff.wrapping_mul(u64::from(tree.freq[nd(m)])));
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        tree.len[m] = bits as u16;
+                        tree.len[nd(m)] = bits as u16;
                     }
                 }
                 n -= 1;
             }
         }
     }
+}
 
+impl Blocks {
     /// Counts the code-length symbols of a tree's lengths into the bit-length tree.
     fn scan(&mut self, lit: bool) {
         let tree = if lit { &self.lit } else { &self.dist };
@@ -594,14 +609,12 @@ impl Blocks {
     fn build_bl_tree(&mut self) -> usize {
         self.scan(true);
         self.scan(false);
-        let mut bl = core::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
-        self.build(&mut bl);
-        self.bl = bl;
+        self.builder.build(&mut self.bl);
         let mut max_blindex = BL_CODES - 1;
         while max_blindex >= 3 && self.bl.len[BL_ORDER[max_blindex]] == 0 {
             max_blindex -= 1;
         }
-        self.opt_len = self.opt_len.wrapping_add(3 * (max_blindex as u64 + 1) + 5 + 5 + 4);
+        self.builder.opt_len = self.builder.opt_len.wrapping_add(3 * (max_blindex as u64 + 1) + 5 + 5 + 4);
         max_blindex
     }
 
@@ -612,14 +625,10 @@ impl Blocks {
     pub(crate) fn zlib_lengths(&mut self, lit_freq: &[u32], dist_freq: &[u32]) -> (Vec<u8>, Vec<u8>) {
         self.lit.freq[..L_CODES].copy_from_slice(&lit_freq[..L_CODES]);
         self.dist.freq[..D_CODES].copy_from_slice(&dist_freq[..D_CODES]);
-        self.opt_len = 0;
-        self.static_len = 0;
-        let mut lit = core::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
-        self.build(&mut lit);
-        self.lit = lit;
-        let mut dist = core::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
-        self.build(&mut dist);
-        self.dist = dist;
+        self.builder.opt_len = 0;
+        self.builder.static_len = 0;
+        self.builder.build(&mut self.lit);
+        self.builder.build(&mut self.dist);
         let take = |t: &Tree| t.len[..=t.max_code.max(if t.elems == L_CODES { 256 } else { 0 })].iter().map(|&l| l as u8).collect();
         (take(&self.lit), take(&self.dist))
     }
@@ -656,9 +665,7 @@ impl Blocks {
         for &(sym, _) in syms {
             self.bl.freq[usize::from(sym)] += 1;
         }
-        let mut bl = core::mem::replace(&mut self.bl, Tree::new(0, 0, &[], 0, None));
-        self.build(&mut bl);
-        self.bl = bl;
+        self.builder.build(&mut self.bl);
         let mut max_blindex = BL_CODES - 1;
         while max_blindex >= 3 && self.bl.len[BL_ORDER[max_blindex]] == 0 {
             max_blindex -= 1;
@@ -687,15 +694,11 @@ impl Blocks {
             static_lenb = opt_lenb;
             max_blindex = 0;
         } else {
-            let mut lit = core::mem::replace(&mut self.lit, Tree::new(0, 0, &[], 0, None));
-            self.build(&mut lit);
-            self.lit = lit;
-            let mut dist = core::mem::replace(&mut self.dist, Tree::new(0, 0, &[], 0, None));
-            self.build(&mut dist);
-            self.dist = dist;
+            self.builder.build(&mut self.lit);
+            self.builder.build(&mut self.dist);
             max_blindex = self.build_bl_tree();
-            opt_lenb = self.opt_len.wrapping_add(3 + 7) >> 3;
-            static_lenb = self.static_len.wrapping_add(3 + 7) >> 3;
+            opt_lenb = self.builder.opt_len.wrapping_add(3 + 7) >> 3;
+            static_lenb = self.builder.static_len.wrapping_add(3 + 7) >> 3;
             if static_lenb <= opt_lenb || self.fixed_strategy {
                 opt_lenb = static_lenb;
             }
@@ -703,9 +706,9 @@ impl Blocks {
         if stored && stored_len + 4 <= opt_lenb {
             Choice::Stored
         } else if static_lenb == opt_lenb {
-            Choice::Fixed(3 + self.static_len)
+            Choice::Fixed(3 + self.builder.static_len)
         } else {
-            Choice::Dynamic(3 + self.opt_len, max_blindex)
+            Choice::Dynamic(3 + self.builder.opt_len, max_blindex)
         }
     }
 
@@ -764,6 +767,13 @@ impl Blocks {
             }
             (lcode, llen, dcode, dlen) = (&self.lit.code, &lit_lengths, &self.dist.code, &dist_lengths);
         }
+        // Every table has a code per symbol (fixed and own ones alike), and the codes below
+        // are clamped to theirs (a no-op), so that no lookup needs a check.
+        let (Some(lcode), Some(llen), Some(dcode), Some(dlen)) =
+            (lcode.first_chunk::<L_CODES>(), llen.first_chunk::<L_CODES>(), dcode.first_chunk::<D_CODES>(), dlen.first_chunk::<D_CODES>())
+        else {
+            return;
+        };
         let bits = &mut self.bits;
         for &(dist, lc) in &self.syms {
             let lc = usize::from(lc);
@@ -771,7 +781,7 @@ impl Blocks {
                 bits.put(u32::from(lcode[lc]), u32::from(llen[lc]));
                 continue;
             }
-            let code = usize::from(LENGTH_CODE[lc]);
+            let code = usize::from(LENGTH_CODE[lc]).min(28);
             let s = code + END_BLOCK + 1;
             bits.put(u32::from(lcode[s]), u32::from(llen[s]));
             let extra = u32::from(EXTRA_LBITS[code]);
@@ -779,7 +789,7 @@ impl Blocks {
                 bits.put(lc as u32 - u32::from(BASE_LENGTH[code]), extra);
             }
             let d = usize::from(dist) - 1;
-            let code = dist_code(d);
+            let code = dist_code(d).min(D_CODES - 1);
             bits.put(u32::from(dcode[code]), u32::from(dlen[code]));
             let extra = u32::from(EXTRA_DBITS[code]);
             if extra != 0 {

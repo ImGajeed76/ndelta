@@ -441,6 +441,12 @@ impl<'a> Predictor<'a> {
     }
 
     /// The match length at `dist` back from `pos`.
+    /// Whether the byte at `at` is the one `dist` before it (both in the text: `get`, so that
+    /// no read needs a bounds check).
+    fn same(&self, at: usize, dist: usize) -> bool {
+        self.plain.get(at) == self.plain.get(at.wrapping_sub(dist))
+    }
+
     fn length_at(&self, pos: usize, dist: usize) -> usize {
         let end = (pos + MAX_MATCH).min(self.plain.len());
         common(&self.plain[pos..end], &self.plain[pos - dist..])
@@ -479,7 +485,7 @@ impl<'a> Predictor<'a> {
             // As zlib: a candidate that differs at the byte that would make it longer is
             // passed over without comparing the rest.
             let at = pos + best;
-            if at < self.plain.len() && (self.plain[at] != self.plain[at - dist] || self.plain[at - 1] != self.plain[at - 1 - dist] || self.plain[pos] != self.plain[pos - dist]) {
+            if at < self.plain.len() && !(self.same(at, dist) && self.same(at - 1, dist) && self.same(pos, dist)) {
                 chain -= 1;
                 link = self.prev[c & (WINDOW - 1)];
                 if link as usize > c {
@@ -559,13 +565,13 @@ impl<'a> Predictor<'a> {
                 link = if next as usize > c { 0 } else { next };
                 let dist = pos - c;
                 let at = pos + best;
-                if at < n && self.plain[at] == self.plain[at - dist] && self.plain[at - 1] == self.plain[at - 1 - dist] {
+                if at < n && self.same(at, dist) && self.same(at - 1, dist) {
                     found = Some(dist);
                     break;
                 }
             }
             let Some(dist) = found else { continue };
-            if self.plain[pos] != self.plain[pos - dist] || self.plain[pos + 1] != self.plain[pos + 1 - dist] {
+            if !(self.same(pos, dist) && self.same(pos + 1, dist)) {
                 continue;
             }
             let len = self.length_at(pos, dist);
@@ -659,7 +665,8 @@ impl<'a> Predictor<'a> {
     /// The distances of the chain at `pos` (up to `HOPS` of them) whose match is at least
     /// `len` long, `skip` left out.
     fn hash3(&self, at: usize) -> usize {
-        let b = u32::from(self.plain[at]) | u32::from(self.plain[at + 1]) << 8 | u32::from(self.plain[at + 2]) << 16;
+        let [b0, b1, b2] = self.plain.get(at..).and_then(<[u8]>::first_chunk::<3>).copied().unwrap_or_default();
+        let b = u32::from(b0) | u32::from(b1) << 8 | u32::from(b2) << 16;
         (b.wrapping_mul(0x9e37_79b1) >> (32 - FALLBACK_BITS)) as usize
     }
 
@@ -714,7 +721,7 @@ impl<'a> Predictor<'a> {
                 }
                 // The last byte the match needs first: most candidates fail there.
                 let end = pos + len - 1;
-                if dist != skip && end < self.plain.len() && self.plain[end] == self.plain[end - dist] && self.length_at(pos, dist) >= len {
+                if dist != skip && end < self.plain.len() && self.same(end, dist) && self.length_at(pos, dist) >= len {
                     out.push(dist);
                 }
             }
@@ -827,8 +834,9 @@ fn frequencies(tokens: &[Token]) -> ([u32; 286], [u32; 30]) {
         match t {
             Token::Literal(b) => lit[usize::from(b)] += 1,
             Token::Copy { len, dist: d } => {
-                lit[257 + usize::from(LENGTH_CODE[usize::from(len) - 3])] += 1;
-                dist[dist_code(usize::from(d) - 1)] += 1;
+                // Codes clamped to theirs (a no-op), so that no index needs a check.
+                lit[257 + usize::from(LENGTH_CODE[(usize::from(len) - 3) % 256]).min(28)] += 1;
+                dist[dist_code(usize::from(d) - 1).min(29)] += 1;
             }
         }
     }
@@ -1347,7 +1355,7 @@ impl Trees {
         }
         let mut freq = [0u32; 19];
         for &(sym, _) in syms {
-            freq[usize::from(sym)] += 1;
+            freq[usize::from(sym).min(18)] += 1;
         }
         let lengths = miniz_lengths(&freq, 7);
         let mut out = [0u8; 19];
@@ -1964,8 +1972,8 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
         match t {
             Token::Literal(b) => put_code(w, lcodes, llens, usize::from(b))?,
             Token::Copy { len, dist } => {
-                let l = usize::from(len) - 3;
-                let code = usize::from(LENGTH_CODE[l]);
+                let l = (usize::from(len) - 3) % 256;
+                let code = usize::from(LENGTH_CODE[l]).min(28);
                 put_code(w, lcodes, llens, 257 + code)?;
                 let extra = u32::from(EXTRA_LBITS[code]);
                 if extra > 0 {
@@ -1973,7 +1981,7 @@ fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8],
                     w.put(l as u32 - u32::from(BASE_LENGTH[code]), extra);
                 }
                 let d = usize::from(dist) - 1;
-                let code = dist_code(d);
+                let code = dist_code(d).min(29);
                 put_code(w, dcodes, dlens, code)?;
                 let extra = u32::from(EXTRA_DBITS[code]);
                 if extra > 0 {

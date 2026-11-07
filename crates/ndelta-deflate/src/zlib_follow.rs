@@ -25,7 +25,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::par::{Piece, Rec, lazy, take, write};
-use super::{Deflater, MAX_MATCH, Settings, common};
+use super::{Deflater, MAX_MATCH, POS, Settings, common};
 use crate::inflate::{Block, COPY, Coding, STORED, Stream, Token};
 
 /// Plain bytes after a token's last that its steps may read (lazy matching's step one on
@@ -576,7 +576,7 @@ where
     }
     tokens.append(&mut take(&mut runner));
     if runner.match_available {
-        tokens.push(Token::Literal(runner.window[runner.strstart - 1]));
+        tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
     }
     if check.is_none() && found != exceptions {
         return None;
