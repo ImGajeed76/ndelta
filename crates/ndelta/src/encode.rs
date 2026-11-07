@@ -1221,6 +1221,18 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             .filter_map(move |(same, p)| (same && p >= low).then_some(p))
     }
 
+    /// [`Index::bucket_tagged`] of a short key already loaded in `word`.
+    #[inline(always)]
+    fn tagged_bucket_of(&self, word: u64) -> impl Iterator<Item = usize> + '_ {
+        const { assert!(LEN <= 8) };
+        let (h, tag) = if Self::TAGS {
+            split_product::<LEN, TAG_MIN>(product(word, LEN), self.bits)
+        } else {
+            (hash(word, LEN, self.bits), 0)
+        };
+        self.tagged_at(h, tag & self.tag_mask)
+    }
+
     /// [`Index::bucket`] of the bytes whose first eight (zero past the end) are `word`, in a
     /// table without tags (the greedy parser's: text), whose values need no mask (the mask
     /// cost level 1 0.8% more instructions on mostly new text).
@@ -4144,11 +4156,11 @@ impl Parser<'_> {
     /// `best` or a better copy from the indexes at `i`, each match grown back into the
     /// literals from `pending` on.
     fn scan_search(&self, i: usize, pending: usize, best: Found) -> Found {
-        let (base, new) = (self.base, self.new);
+        let new = self.new;
         let run = i - pending;
         let here = read_u64(new, i);
         let mut best = best;
-        for p in self.target_index.bucket(new, i) {
+        for p in self.target_index.untagged_bucket_of(here) {
             if p < i {
                 let len = word_match(new, p, new, i, here, new.len() - i);
                 if len >= MIN_TARGET_COPY {
@@ -4159,16 +4171,26 @@ impl Parser<'_> {
             }
         }
         // Only candidates that start with the same `BASE_HASH_LEN` bytes are taken.
-        let near = self.near.as_ref().map(|near| near.index.bucket_tagged(new, i));
-        for p in self.base_index.bucket_tagged(new, i).chain(near.into_iter().flatten()) {
+        self.scan_base_search(self.base_index, (i, pending, here), &mut best);
+        if let Some(near) = &self.near {
+            self.scan_base_search(&near.index, (i, pending, here), &mut best);
+        }
+        best
+    }
+
+    /// Offers one base index's candidates to the scan, in bucket order.
+    #[inline(always)]
+    fn scan_base_search(&self, index: &BaseIndex, (i, pending, here): (usize, usize, u64), best: &mut Found) {
+        let (base, new) = (self.base, self.new);
+        let run = i - pending;
+        for p in index.tagged_bucket_of(here) {
             let len = word_match(base, p, new, i, here, new.len() - i);
             if len >= BASE_HASH_LEN {
                 let k = run.min(p);
                 let back = common_suffix(&base[p - k..p], &new[i - k..i]);
-                self.scan_consider(&mut best, run, Src::Base(p - back), back, len + back);
+                self.scan_consider(best, run, Src::Base(p - back), back, len + back);
             }
         }
-        best
     }
 
     /// Takes the copy `found` at `i` after the literals from `pending` on; returns where the
