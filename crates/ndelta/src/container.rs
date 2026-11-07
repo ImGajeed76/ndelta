@@ -438,29 +438,30 @@ impl<'a> Signatures<'a> {
 }
 
 /// Inflates the raw deflate stream at the start of `data`: the bytes it takes and its plain
-/// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: that is
-/// what its zip header says it holds).
-fn inflate(data: &[u8], limit: usize, stated: bool) -> Option<(usize, Vec<u8>)> {
-    let mut s = if stated {
-        ndelta_deflate::inflate::inflate_sized(data, limit, limit)
-    } else {
-        ndelta_deflate::inflate::inflate(data, limit)
+/// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: what it is
+/// said to hold, a hint for the room to make).
+fn inflate(data: &[u8], limit: usize, stated: Option<usize>) -> Option<(usize, Vec<u8>)> {
+    let mut s = match stated {
+        Some(size) => ndelta_deflate::inflate::inflate_sized(data, limit, size),
+        None => ndelta_deflate::inflate::inflate(data, limit),
     }
     .ok()?;
     s.plain.shrink_to_fit();
     Some((s.consumed, s.plain))
 }
 
-/// Plain text the deflate stream found at `i` may have. With large streams allowed, a zip
-/// entry's may be as large as its header says, any other only the usual size: candidates that
-/// fail after inflating gigabytes (a stream inside an executable of a zip) took 2.4 GB on their
-/// way to failing.
-fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> (usize, bool) {
-    if !scan.big {
-        return (stream_max, false);
-    }
+/// Plain text the deflate stream found at `i` may have, and what it is said to have: by its zip
+/// header, or for a gzip file by its last four bytes (its last member's size modulo 4 GiB; a
+/// hint only). With large streams allowed, a zip entry's may be as large as its header says, any
+/// other only the usual size: candidates that fail after inflating gigabytes (a stream inside an
+/// executable of a zip) took 2.4 GB on their way to failing.
+fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> (usize, Option<usize>) {
     let stated = if pdf { None } else { crate::zip::local_entry(&data[i..], 0) };
-    stated.and_then(|e| usize::try_from(e.size).ok()).map_or((MAX_STREAM_PLAIN, false), |size| (size.min(stream_max), true))
+    let stated = stated.and_then(|e| usize::try_from(e.size).ok());
+    let limit = if scan.big { stated.map_or(MAX_STREAM_PLAIN, |size| size.min(stream_max)) } else { stream_max };
+    let gzip = data.last_chunk().filter(|_| i == 0 && data.starts_with(&[0x1f, 0x8b]));
+    let gzip = gzip.and_then(|&end| usize::try_from(u32::from_le_bytes(end)).ok());
+    (limit, stated.or(gzip).filter(|&size| size > 0))
 }
 
 /// Plain text a scan expands per stream and over all streams.
@@ -593,7 +594,7 @@ fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, 
         if zlib.len() < 6 + MIN_STREAM || !zlib_header(zlib[0], zlib[1]) {
             return None;
         }
-        let (len, plain) = inflate(&zlib[2..], stream_max.min(left), false)?;
+        let (len, plain) = inflate(&zlib[2..], stream_max.min(left), None)?;
         let stream = Stream { start: i - 4, len: end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false };
         return (len + 6 == zlib.len()).then_some((stream, end));
     }
