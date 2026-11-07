@@ -954,18 +954,17 @@ impl Unwind {
 /// The file range and the address (low 32 bits) of the first section named `name` (with its
 /// NUL) among the ELF64 section headers at `shoff` (`count` of `entsize` bytes), the names in
 /// the file range `names`; none if it holds no data in the file.
-fn elf_section<const N: usize>(
+fn elf_section(
     data: &(impl Bytes + ?Sized),
     (shoff, entsize, count): (usize, usize, usize),
     names: (usize, usize),
-    name: &[u8; N],
+    name: &[u8],
 ) -> Option<(usize, usize, u32)> {
     let header = (0..count).map(|k| shoff + k * entsize).find(|&at| {
         u32_at(data, at)
             .and_then(|n| usize::try_from(n).ok()?.checked_add(names.0))
-            .filter(|&n| n.checked_add(N).is_some_and(|e| e <= names.1))
-            .and_then(|n| data.read::<N>(n))
-            == Some(*name)
+            .filter(|&n| n.checked_add(name.len()).is_some_and(|e| e <= names.1))
+            .is_some_and(|n| name.iter().enumerate().all(|(k, &c)| data.read::<1>(n + k) == Some([c])))
     })?;
     let (offset, size) = (u64_at(data, header + 0x18)?, u64_at(data, header + 0x20)?);
     // Type 8: SHT_NOBITS.
@@ -1030,13 +1029,7 @@ pub(crate) fn unwind(data: &mut [u8], forward: bool) {
 fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
     let table = u.table - at..u.table - at + 8 * u.entries;
     let frames = u.frames.0 - at..u.frames.1 - at;
-    let (table, frames) = if table.start < frames.start {
-        let (a, b) = data.split_at_mut(frames.start);
-        (&mut a[table], &mut b[..frames.len()])
-    } else {
-        let (a, b) = data.split_at_mut(table.start);
-        (&mut b[..table.len()], &mut a[frames])
-    };
+    let (table, frames) = two_ranges(data, table, frames);
     if !forward {
         table_steps(table, false);
     }
@@ -1056,11 +1049,29 @@ fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
 
 /// `.eh_frame_hdr`'s table `table` as steps ([`unwind`]), or back.
 fn table_steps(table: &mut [u8], forward: bool) {
-    let mut last = [0u32; 2];
-    for entry in table.as_chunks_mut::<8>().0 {
-        let [code, frame] = entry.as_chunks_mut::<4>().0 else { break };
-        step_u32(code, &mut last[0], forward);
-        step_u32(frame, &mut last[1], forward);
+    column_steps(table, 8, forward);
+}
+
+/// Each u32 of the `entry`-byte entries of `table` (at most 3 words each) as the step from the
+/// same word of the entry before ([`step_u32`], `forward`), or back.
+#[inline(never)]
+fn column_steps(table: &mut [u8], entry: usize, forward: bool) {
+    let mut last = [0u32; 3];
+    for entry in table.chunks_exact_mut(entry) {
+        for (word, last) in entry.as_chunks_mut::<4>().0.iter_mut().zip(&mut last) {
+            step_u32(word, last, forward);
+        }
+    }
+}
+
+/// The disjoint ranges `a` and `b` of `data`, each mutable.
+fn two_ranges(data: &mut [u8], a: core::ops::Range<usize>, b: core::ops::Range<usize>) -> (&mut [u8], &mut [u8]) {
+    if a.start < b.start {
+        let (x, y) = data.split_at_mut(b.start);
+        (&mut x[a], &mut y[..b.len()])
+    } else {
+        let (x, y) = data.split_at_mut(a.start);
+        (&mut y[..a.len()], &mut x[b])
     }
 }
 
@@ -1386,14 +1397,7 @@ const fn dwarf_mode(arm: bool) -> u32 {
 /// LSDA offsets as steps (`forward`), or back.
 fn info_pages(info: &mut [u8], arm: bool, forward: bool) {
     let Some(index) = info_index(info) else { return };
-    let index_steps = |info: &mut [u8]| {
-        let mut last = [0u32; 3];
-        for entry in info[index.0..index.1].as_chunks_mut::<12>().0 {
-            for (word, last) in entry.as_chunks_mut::<4>().0.iter_mut().zip(&mut last) {
-                step_u32(word, last, forward);
-            }
-        }
-    };
+    let index_steps = |info: &mut [u8]| column_steps(&mut info[index.0..index.1], 12, forward);
     if !forward {
         index_steps(info);
     }
@@ -1428,12 +1432,7 @@ fn info_pages(info: &mut [u8], arm: bool, forward: bool) {
                 }
             }
         }
-        let mut lasts = [0u32; 2];
-        for entry in info[layout.lsda.0..layout.lsda.1].as_chunks_mut::<8>().0 {
-            for (word, last) in entry.as_chunks_mut::<4>().0.iter_mut().zip(&mut lasts) {
-                step_u32(word, last, forward);
-            }
-        }
+        column_steps(&mut info[layout.lsda.0..layout.lsda.1], 8, forward);
     }
     if forward {
         index_steps(info);
@@ -1470,13 +1469,7 @@ fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) {
         return;
     };
     let frames = start - at..end - at;
-    let (info, frames) = if info.start < frames.start {
-        let (a, b) = data.split_at_mut(frames.start);
-        (&mut a[info], &mut b[..frames.len()])
-    } else {
-        let (a, b) = data.split_at_mut(info.start);
-        (&mut b[..info.len()], &mut a[frames])
-    };
+    let (info, frames) = two_ranges(data, info, frames);
     if !forward {
         info_pages(info, m.arm, false);
     }
