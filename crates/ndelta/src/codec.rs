@@ -2648,12 +2648,12 @@ pub(crate) fn decode_output(
 }
 
 /// What a [`crate::Decoder`] keeps from one decode for the next: the model of inline and
-/// separated deltas, whose literal tables are a decode's largest allocation. (Not the buffers
-/// of the versions a history rebuilds: reused, chains of 50 versions took up to twice the page
-/// faults of fresh allocations.)
+/// separated deltas, whose literal tables are a decode's largest allocation; and within a
+/// history decode, the buffers of the versions it no longer needs, for the next ones.
 #[derive(Debug, Default)]
 pub(crate) struct Spare {
     model: Option<Model>,
+    versions: Vec<Vec<u8>>,
 }
 
 /// A copy holds nothing: what it holds is only memory to reuse.
@@ -2664,6 +2664,35 @@ impl Clone for Spare {
 }
 
 impl Spare {
+    /// An empty buffer for a version of `len` bytes, in the memory of one given back if there
+    /// is one: the smallest that holds it, else the largest, grown with an eighth more room so
+    /// that the next versions, a little longer, still fit (room never written costs no memory).
+    pub(crate) fn version(&mut self, len: usize) -> Vec<u8> {
+        let need = len.saturating_add(SLACK);
+        let fit = |b: &Vec<u8>| match b.capacity() {
+            c if c >= need => (false, c),
+            c => (true, usize::MAX - c),
+        };
+        let best = (0..self.versions.len()).min_by_key(|&i| fit(&self.versions[i]));
+        let mut buf = best.map(|i| self.versions.swap_remove(i)).unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < need {
+            // Too much for memory is left for the decode to report.
+            let _ = buf.try_reserve(need.saturating_add(len / 8));
+        }
+        buf
+    }
+
+    /// Gives back the buffer of a version no longer needed.
+    pub(crate) fn give_version(&mut self, buf: Vec<u8>) {
+        self.versions.push(buf);
+    }
+
+    /// Drops the version buffers given back: a decoder keeps them only within a decode.
+    pub(crate) fn drop_versions(&mut self) {
+        self.versions = Vec::new();
+    }
+
     /// A model as [`Model::new`] makes it, in the memory of the last one. The decoding loops
     /// take it as an argument: moved into a local and back, it cost 2-4K instructions a decode.
     fn model(&mut self) -> &mut Model {

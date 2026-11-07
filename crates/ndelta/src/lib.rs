@@ -966,7 +966,11 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if container_layer(delta) {
         return Err(Error::MissingFeature("containers"));
     }
-    let delta = versioned(delta)?;
+    core_len(base_len, versioned(delta)?)
+}
+
+/// [`decoded_len`] of a core delta.
+pub(crate) fn core_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if delta.first().is_some_and(|&b| b & 1 == 1) {
         let (_, removed, _, inserted) = splice_header(base_len, delta)?;
         return (base_len - removed).checked_add(inserted).ok_or(Error::Corrupt);

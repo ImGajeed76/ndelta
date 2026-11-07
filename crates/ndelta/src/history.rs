@@ -143,14 +143,16 @@ fn rebuild<'a>(
             Version::Data(data) => Cow::Borrowed(data),
             Version::Delta(delta) => {
                 let parts: Vec<&[u8]> = bases[k].iter().map(|&j| out[j].as_deref().expect("rebuilt before")).collect();
-                let mut version = Output::plain(Vec::new());
+                let mut version = Output::plain(spare.version(version_len(&parts, delta, limit)));
                 decode_against(&parts, delta, limit, &mut version, spare)?;
                 Cow::Owned(version.buf)
             }
         });
         for &j in &bases[k] {
-            if last_use[j] == k {
-                out[j] = None;
+            if last_use[j] == k
+                && let Some(Cow::Owned(buf)) = out[j].take()
+            {
+                spare.give_version(buf);
             }
         }
     }
@@ -174,7 +176,23 @@ fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output,
     if let [one] = parts {
         return crate::decode_one_into(one, inner, limit, out, spare);
     }
-    crate::decode_one_into(&parts.concat(), inner, limit, out, spare)
+    let mut joined = spare.version(parts.iter().map(|p| p.len()).sum());
+    for part in parts {
+        joined.extend_from_slice(part);
+    }
+    let done = crate::decode_one_into(&joined, inner, limit, out, spare);
+    spare.give_version(joined);
+    done
+}
+
+/// The length of the version `delta` rebuilds from `parts`, as a core delta's header gives it
+/// (at most `limit`); for other deltas, the longest part's.
+fn version_len(parts: &[&[u8]], delta: &[u8], limit: usize) -> usize {
+    let len = refs(delta)
+        .ok()
+        .filter(|(_, inner)| inner.first().is_some_and(|&b| crate::is_core(b)))
+        .and_then(|(_, inner)| crate::core_len(parts.iter().map(|p| p.len()).sum(), inner).ok());
+    len.unwrap_or_else(|| parts.iter().map(|p| p.len()).max().unwrap_or(0)).min(limit)
 }
 
 /// The data `delta` rebuilds after `history`.
@@ -196,9 +214,17 @@ pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: 
         .iter()
         .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(b)))
         .collect::<Result<Vec<_>, _>>()?;
-    let versions = rebuild(history, &wanted, limit, spare)?;
-    let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
-    decode_against(&parts, delta, limit, out, spare)
+    let versions = rebuild(history, &wanted, limit, spare);
+    let done = versions.and_then(|versions| {
+        let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
+        // An output with no memory of its own takes a version's that is done.
+        if out.buf.capacity() == 0 {
+            out.buf = spare.version(version_len(&parts, delta, limit));
+        }
+        decode_against(&parts, delta, limit, out, spare)
+    });
+    spare.drop_versions();
+    done
 }
 
 /// Content-defined fingerprints of a version, distinct (in no particular order), and a table
