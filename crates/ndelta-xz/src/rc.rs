@@ -41,18 +41,25 @@ const fn prices() -> [u32; (BIT_MODEL_TOTAL >> MOVE_REDUCING_BITS) as usize] {
 
 #[inline(always)]
 pub(crate) fn bit_price(prob: u16, bit: u32) -> u32 {
-    let p = u32::from(prob) ^ (0u32.wrapping_sub(bit) & (BIT_MODEL_TOTAL - 1));
-    PRICES[(p >> MOVE_REDUCING_BITS) as usize]
+    price(u32::from(prob) ^ (0u32.wrapping_sub(bit) & (BIT_MODEL_TOTAL - 1)))
 }
 
 #[inline(always)]
 pub(crate) fn bit_0_price(prob: u16) -> u32 {
-    PRICES[(u32::from(prob) >> MOVE_REDUCING_BITS) as usize]
+    price(u32::from(prob))
 }
 
 #[inline(always)]
 pub(crate) fn bit_1_price(prob: u16) -> u32 {
-    PRICES[((u32::from(prob) ^ (BIT_MODEL_TOTAL - 1)) >> MOVE_REDUCING_BITS) as usize]
+    price(u32::from(prob) ^ (BIT_MODEL_TOTAL - 1))
+}
+
+/// The price of a zero bit of probability `p` (below `BIT_MODEL_TOTAL`, as every probability
+/// is: the mask only lets the compiler see the index fits, without a check and panic site
+/// in each of the encoder's many price sums).
+#[inline(always)]
+fn price(p: u32) -> u32 {
+    PRICES[((p & (BIT_MODEL_TOTAL - 1)) >> MOVE_REDUCING_BITS) as usize]
 }
 
 /// The price of `symbol` in a bit tree of `bits` levels.
