@@ -6789,24 +6789,19 @@ fn approximate(
         LiteralMode::InlineApproximateAhead
     };
     let mut smallest = None;
-    keep_approximate(&mut smallest, encode_approximate(base, new, &first, cursor, first_mode, close, models), price);
+    // The candidate to code again with plain flags where the maps predict them.
+    let mut source = Retry::default();
+    let kept = keep_approximate(&mut smallest, encode_approximate(base, new, &first, cursor, first_mode, close, models), price);
+    source.note(kept, &first, first_mode);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
-    if records_family
-        && !printable_at_least(new, PURE_TEXT_SHARE)
-        && let Some(machine) = merge_diagonals(
-            base,
-            new,
-            &absolute,
-            true,
-            MIN_JOINS,
-            MERGE_RECENT,
-            MERGE_SIMILAR,
-        )
-        .map(|merged| canonical_owned(extend_forward(base, new, &merged), cursor))
-    {
+    let machine = (records_family && !printable_at_least(new, PURE_TEXT_SHARE))
+        .then(|| merge_diagonals(base, new, &absolute, true, MIN_JOINS, MERGE_RECENT, MERGE_SIMILAR))
+        .flatten()
+        .map(|machine| canonical_owned(extend_forward(base, new, &machine), cursor));
+    if let Some(machine) = &machine {
         let limit = approximate_limit(smallest.as_ref(), price, close);
-        let candidate = encode_approximate(base, new, &machine, cursor, LiteralMode::Approximate, limit, models);
-        keep_approximate(&mut smallest, candidate, price);
+        let candidate = encode_approximate(base, new, machine, cursor, LiteralMode::Approximate, limit, models);
+        source.note(keep_approximate(&mut smallest, candidate, price), machine, LiteralMode::Approximate);
     }
     if smallest.is_none() && !priced {
         return (best, best_work, replaced);
@@ -6830,7 +6825,26 @@ fn approximate(
         }
         let limit = approximate_limit(smallest.as_ref(), price, close);
         let candidate = encode_approximate(base, new, variant, cursor, mode, limit, models);
-        keep_approximate(&mut smallest, candidate, price);
+        source.note(keep_approximate(&mut smallest, candidate, price), variant, mode);
+    }
+    // Where the maps predict the change flags (levels 4-6), which costs a lookup per copied
+    // byte, the coding kept also with plain flags: price and cap choose (x86 executables at
+    // level 4: predicted flags 0.5% smaller per file for 1.2-2.6x the decoding cycles, LOG
+    // 2026-11-07 core round 21). Research (`NDT_PLAINFLAGS=2`): also where the cap refused
+    // every candidate, the smallest; that kept codings much smaller, measured over the cap
+    // (the codings without approximate copies, the cap's reference, are modelled up to 1.5x
+    // slow on executables); `NDT_PLAINFLAGS=0`: never.
+    let plain_flags = crate::tune::get("PLAINFLAGS", 1);
+    if models.predicted
+        && priced
+        && ((plain_flags == 1 && source.refused.is_none()) || plain_flags == 2)
+        && let Some(mode) = source.mode
+        && mode != LiteralMode::ApproximateClusters
+    {
+        let ops = source.ops;
+        let limit = approximate_limit(smallest.as_ref(), price, close);
+        let plain = InlineModels { predicted: false, ..models };
+        keep_approximate(&mut smallest, encode_approximate(base, new, ops, cursor, mode, limit, plain), price);
     }
     let (coding, work, passed) = clearly_smaller(best, (best_work, price), smallest, margin);
     #[cfg(feature = "knobs")]
@@ -6841,17 +6855,52 @@ fn approximate(
 }
 
 /// Keeps `candidate` in `kept` where its size, weighed by its decoding time as `price` weighs
-/// it, is at most `kept`'s, and its time is within `price`'s cap.
-fn keep_approximate(kept: &mut Option<Approximate>, candidate: Option<Approximate>, price: Price) {
-    let Some(c) = candidate else { return };
+/// it, is at most `kept`'s, and its time is within `price`'s cap: whether it was kept, and its
+/// size where the cap refused it.
+fn keep_approximate(kept: &mut Option<Approximate>, candidate: Option<Approximate>, price: Price) -> Keeping {
+    let Some(c) = candidate else { return Keeping::Left };
     let time = c.work.cost(c.coded.len());
     // A segment's are capped for the delta, as in `clearly_pays`.
     let whole = price.cap.is_some_and(|(_, start)| start == 0);
     if whole && price.fastest.is_some_and(|fastest| !price.capped(1, time, fastest)) {
-        return;
+        return Keeping::Refused(c.coded.len());
     }
     if kept.as_ref().is_none_or(|k| price.weighed(c.coded.len(), time) <= price.weighed(k.coded.len(), k.work.cost(k.coded.len()))) {
         *kept = Some(c);
+        return Keeping::Kept;
+    }
+    Keeping::Left
+}
+
+/// What [`keep_approximate`] did with a candidate.
+#[derive(Clone, Copy)]
+enum Keeping {
+    Kept,
+    Left,
+    /// Over the cap, this many bytes.
+    Refused(usize),
+}
+
+/// The operations and mode of the approximate coding kept, or while none is, of the smallest
+/// one the cap refused.
+#[derive(Default)]
+struct Retry<'o> {
+    ops: &'o [(Option<Src>, usize)],
+    /// `None` while nothing is noted.
+    mode: Option<LiteralMode>,
+    /// The size of the refused one, while no coding is kept.
+    refused: Option<usize>,
+}
+
+impl<'o> Retry<'o> {
+    fn note(&mut self, kept: Keeping, ops: &'o [(Option<Src>, usize)], mode: LiteralMode) {
+        match kept {
+            Keeping::Kept => *self = Self { ops, mode: Some(mode), refused: None },
+            Keeping::Refused(size) if self.refused.is_some_and(|r| size < r) || self.mode.is_none() => {
+                *self = Self { ops, mode: Some(mode), refused: Some(size) };
+            }
+            _ => {}
+        }
     }
 }
 
