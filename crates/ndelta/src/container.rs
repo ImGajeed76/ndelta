@@ -1726,9 +1726,16 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
         return None;
     }
     let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
-    #[cfg(feature = "knobs")]
-    count_deflate("zf", settings.level, plain.len());
     let threads = crate::decode_cores();
+    #[cfg(feature = "knobs")]
+    {
+        count_deflate("zf", settings.level, plain.len());
+        // The bytes deflated (the rest takes the base's tokens): following again, counted apart.
+        if crate::tune::get("DSTAT", 0) == 1 {
+            let followed = ndelta_deflate::zlib::follow_tokens(plain, settings, &following, None, &exceptions, |n, f| crate::parallel(n, threads, f))?;
+            count_deflate("zfd", settings.level, followed.deflated);
+        }
+    }
     ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, crate::tune::get("FOLLOW_WIDTH", 2) * threads, |n, f| crate::parallel(n, threads, f))
 }
 
@@ -1948,7 +1955,7 @@ pub(crate) fn decode(
         pieces.push((raw, kind, plain, these));
     }
     #[cfg(feature = "knobs")]
-    count_decode(base.len(), new_len, &places, &ranges, &pieces);
+    count_decode((base.len(), new_len), &places, (&ranges, remaps), &pieces);
     let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
@@ -1977,7 +1984,8 @@ pub(crate) fn decode(
 }
 
 /// Research (`NDT_DSTAT`): plain bytes deflated again by zlib's method at `level`, as `how`
-/// (`zl` from the settings alone, `zf` following a base stream's tokens).
+/// (`zl` from the settings alone, `zf` following a base stream's tokens, `zfd` of those the
+/// bytes deflated).
 #[cfg(feature = "knobs")]
 fn count_deflate(how: &str, level: u8, plain: usize) {
     const LEVELS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -1985,9 +1993,10 @@ fn count_deflate(how: &str, level: u8, plain: usize) {
 }
 
 /// Research (`NDT_DSTAT`): a container decode's own work: the base's streams inflated (where
-/// they are and their plain text) and the new data's rebuilt, by kind.
+/// they are and their plain text), the new data's rebuilt, by kind, and the base's DEX and class
+/// files renumbered.
 #[cfg(feature = "knobs")]
-fn count_decode(base: usize, new_len: usize, places: &[(usize, usize, bool, usize)], ranges: &[core::ops::Range<usize>], pieces: &[Piece]) {
+fn count_decode((base, new_len): (usize, usize), places: &[(usize, usize, bool, usize)], (ranges, remaps): (&[core::ops::Range<usize>], &[RemapTable<'_>]), pieces: &[Piece]) {
     let png: usize = places.iter().zip(ranges).filter(|(p, _)| p.2).map(|(_, r)| r.len()).sum();
     let mut counts = vec![
         ("decodes", 1),
@@ -2006,6 +2015,10 @@ fn count_decode(base: usize, new_len: usize, places: &[(usize, usize, bool, usiz
             _ => "doc",
         };
         counts.extend([("pieces", 1), ("fixes", these.len() as u64), (name, plain.len() as u64)]);
+    }
+    for &(k, kind, _) in remaps {
+        let name = if kind == CLASS_MAPS { "class" } else { "dex" };
+        counts.push((name, ranges.get(k).map_or(0, core::ops::Range::len) as u64));
     }
     crate::tune::work::add("cont", &counts);
 }
