@@ -7,9 +7,114 @@
 
 
 /// Each word as a length byte and its bytes (4 to 24), in rank order: for building the tables
-/// below at compile time, and once in the binary as [`LIST`].
+/// below at compile time; the decoder holds it as [`PACKED`] and [`ESCAPES`], the encoder as
+/// [`LIST`] too.
 const BYTES: &[u8] = include_bytes!("dict.bin");
 static LIST: &[u8] = BYTES;
+
+/// The 31 bytes most frequent in the words (98% of them), by their 5-bit codes; code 31 stands
+/// for a byte in [`ESCAPE_BYTES`].
+const ALPHABET: &[u8; 31] = b"etioan rslcdhupmfgbywvkx,.q0\nIT";
+
+/// The 5-bit code of byte `at` of [`BYTES`]: a length byte as it is (below 31), a word's byte
+/// its place in [`ALPHABET`] or 31.
+#[allow(clippy::cast_possible_truncation)]
+const fn code_at(at: usize, length: bool) -> u8 {
+    if length {
+        return BYTES[at];
+    }
+    let mut k = 0;
+    while k < ALPHABET.len() {
+        if ALPHABET[k] == BYTES[at] {
+            return k as u8;
+        }
+        k += 1;
+    }
+    31
+}
+
+/// [`BYTES`] as 5-bit codes, little-endian from bit 0 (23 KB of 36.7 KB, with [`ESCAPES`]
+/// 24.7 KB), and 8 bytes more for reading codes as part of a 64-bit word.
+#[allow(clippy::cast_possible_truncation)]
+static PACKED: [u8; (5 * BYTES.len()).div_ceil(8) + 8] = {
+    let mut packed = [0; (5 * BYTES.len()).div_ceil(8) + 8];
+    let (mut at, mut next_length) = (0, 0);
+    while at < BYTES.len() {
+        let code = code_at(at, at == next_length) as u32;
+        if at == next_length {
+            next_length += 1 + BYTES[at] as usize;
+        }
+        let bit = 5 * at;
+        packed[bit / 8] |= (code << (bit % 8)) as u8;
+        packed[bit / 8 + 1] |= (code << (bit % 8) >> 8) as u8;
+        at += 1;
+    }
+    packed
+};
+
+/// How many bytes of [`BYTES`] are coded 31.
+const ESCAPED: usize = {
+    let (mut at, mut next_length, mut n) = (0, 0, 0);
+    while at < BYTES.len() {
+        if at == next_length {
+            next_length += 1 + BYTES[at] as usize;
+        } else if code_at(at, false) == 31 {
+            n += 1;
+        }
+        at += 1;
+    }
+    n
+};
+
+/// The places in [`BYTES`] of the bytes coded 31, rising, and the bytes ([`ESCAPE_BYTES`]).
+#[allow(clippy::cast_possible_truncation)]
+static ESCAPES: [u16; ESCAPED] = {
+    let mut escapes = [0; ESCAPED];
+    let (mut at, mut next_length, mut n) = (0, 0, 0);
+    while at < BYTES.len() {
+        if at == next_length {
+            next_length += 1 + BYTES[at] as usize;
+        } else if code_at(at, false) == 31 {
+            escapes[n] = at as u16;
+            n += 1;
+        }
+        at += 1;
+    }
+    escapes
+};
+
+static ESCAPE_BYTES: [u8; ESCAPED] = {
+    let mut bytes = [0; ESCAPED];
+    let mut n = 0;
+    while n < ESCAPED {
+        bytes[n] = BYTES[ESCAPES[n] as usize];
+        n += 1;
+    }
+    bytes
+};
+
+/// The code of byte `at` of [`BYTES`].
+#[inline(always)]
+fn code(at: usize) -> usize {
+    let bit = 5 * at;
+    let word = PACKED.get(bit / 8..).and_then(<[u8]>::first_chunk::<2>).map_or(0, |w| u16::from_le_bytes(*w));
+    usize::from(word >> (bit % 8)) & 31
+}
+
+/// A word of [`word`]: up to 24 bytes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Word {
+    bytes: [u8; 24],
+    len: usize,
+}
+
+impl core::ops::Deref for Word {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
 
 pub(crate) const WORDS: usize = 3902;
 
@@ -36,17 +141,48 @@ static STARTS: [u16; WORDS.div_ceil(STRIDE)] = {
     starts
 };
 
+/// The encoder's word of rank `rank` (below [`WORDS`]), from [`LIST`]: its matching reads every
+/// word starting where the text does, too often to unpack them (text at level 3: +0.7% median
+/// encode instructions).
+#[inline]
+fn listed(rank: usize) -> &'static [u8] {
+    let mut at = usize::from(STARTS[rank / STRIDE]);
+    for _ in 0..rank % STRIDE {
+        at += 1 + usize::from(LIST[at]);
+    }
+    &LIST[at + 1..at + 1 + usize::from(LIST[at])]
+}
+
 /// The word of rank `rank`.
 #[inline]
-pub(crate) fn word(rank: usize) -> Option<&'static [u8]> {
+pub(crate) fn word(rank: usize) -> Option<Word> {
     if rank >= WORDS {
         return None;
     }
     let mut at = usize::from(STARTS[rank / STRIDE]);
     for _ in 0..rank % STRIDE {
-        at += 1 + usize::from(LIST[at]);
+        at += 1 + code(at);
     }
-    Some(&LIST[at + 1..at + 1 + usize::from(LIST[at])])
+    let mut out = Word { len: code(at).min(24), ..Word::default() };
+    // The codes from a 64-bit word at a time: 11 or more from each.
+    let (mut done, mut bit) = (0, 5 * (at + 1));
+    while done < out.len {
+        let window = PACKED.get(bit / 8..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |w| u64::from_le_bytes(*w));
+        let mut codes = window >> (bit % 8);
+        let n = ((64 - bit % 8) / 5).min(out.len - done);
+        for byte in &mut out.bytes[done..done + n] {
+            #[allow(clippy::cast_possible_truncation)]
+            let next = (codes & 31) as usize;
+            codes >>= 5;
+            *byte = match ALPHABET.get(next) {
+                Some(&known) => known,
+                None => ESCAPES.binary_search_by_key(&(at + 1 + done), |&e| usize::from(e)).map_or(0, |i| ESCAPE_BYTES[i]),
+            };
+            done += 1;
+        }
+        bit += 5 * n;
+    }
+    Some(out)
 }
 
 /// Appends form `form` of `word` to `out`; false (nothing appended) where the form does not
@@ -172,7 +308,7 @@ fn find_at(text: &[u8], s: usize, space_before: bool, found: &mut impl FnMut(u32
 #[inline(never)]
 fn find_in(text: &[u8], s: usize, space_before: bool, (key, first, end): (u32, u16, u16), found: &mut impl FnMut(u32, u8, usize)) {
     for &rank in &LOOKUP.ranks[usize::from(first)..usize::from(end)] {
-        let w = word(usize::from(rank)).unwrap_or_default();
+        let w = listed(usize::from(rank));
         let Some(t) = text.get(s..s + w.len()) else {
             continue;
         };
@@ -205,6 +341,19 @@ mod tests {
     use super::*;
     use crate::prelude::*;
 
+    /// The packed words are the list's, every one.
+    #[test]
+    fn packed_words_are_the_list() {
+        let mut at = 0;
+        for rank in 0..WORDS {
+            let len = usize::from(BYTES[at]);
+            assert_eq!(word(rank).as_deref(), Some(&BYTES[at + 1..at + 1 + len]), "{rank}");
+            at += 1 + len;
+        }
+        assert_eq!(at, BYTES.len());
+        assert!(word(WORDS).is_none());
+    }
+
     #[test]
     fn list_and_forms() {
         let total: usize = (0..WORDS).map(|r| word(r).expect("a word").len()).sum();
@@ -220,10 +369,10 @@ mod tests {
         }
         for &(i, rank, form, len) in &hits {
             let mut out = Vec::new();
-            assert!(put_form(word(rank as usize).expect("a word"), usize::from(form), &mut out));
+            assert!(put_form(&word(rank as usize).expect("a word"), usize::from(form), &mut out));
             assert_eq!(out, &text[i..i + len]);
         }
-        let data = (0..WORDS).find(|&r| word(r) == Some(b"data")).and_then(|r| u32::try_from(r).ok()).expect("data");
+        let data = (0..WORDS).find(|&r| word(r).as_deref() == Some(&b"data"[..])).and_then(|r| u32::try_from(r).ok()).expect("data");
         assert!(hits.contains(&(4, data, 0, 4)));
         assert!(hits.contains(&(10, data, 4, 4)));
         assert!(hits.contains(&(9, data, 10, 5)));

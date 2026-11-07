@@ -2551,7 +2551,7 @@ fn decode_copy(
             let form = model.word_p.form.decode(dec);
             let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
             let at = out.buf.len();
-            if !crate::dict::put_form(word, form, &mut out.buf) || (out.buf.len() - at) as u64 > remaining {
+            if !crate::dict::put_form(&word, form, &mut out.buf) || (out.buf.len() - at) as u64 > remaining {
                 return Err(Error::Corrupt);
             }
             st.apply_word(out.buf.len() - at);

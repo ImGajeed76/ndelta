@@ -1175,7 +1175,7 @@ fn decode_word_literals(
             }
             let rank = len_value(code, lr.bits_long(extra_bits(code)));
             let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
-            if !crate::dict::put_form(word, symbol - 256, out) || out.len() > end {
+            if !crate::dict::put_form(&word, symbol - 256, out) || out.len() > end {
                 return Err(Error::Corrupt);
             }
         } else {

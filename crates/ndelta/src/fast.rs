@@ -2673,7 +2673,7 @@ fn decode_word_literals(
             }
             let rank = len_value(code, r.bits_long(extra_bits(code)));
             let word = usize::try_from(rank).ok().and_then(crate::dict::word).ok_or(Error::Corrupt)?;
-            if !crate::dict::put_form(word, symbol - 256, out) || out.len() > end {
+            if !crate::dict::put_form(&word, symbol - 256, out) || out.len() > end {
                 return Err(Error::Corrupt);
             }
         }
@@ -3255,7 +3255,7 @@ mod tests {
             let word = crate::dict::word(rank).unwrap_or_default();
             let form = [0, 1, 7, 2, 6, 5, 10, 0, 1][k % 9];
             let at = new.len();
-            if crate::dict::put_form(word, form, &mut new) {
+            if crate::dict::put_form(&word, form, &mut new) {
                 #[allow(clippy::cast_possible_truncation)]
                 ops.push((Some(crate::codec::word_src(rank as u32, form as u8)), new.len() - at));
             }
