@@ -2508,9 +2508,9 @@ pub(crate) fn decode_one_into(
         }
         if choice == filter::MACHO_SIGNATURE {
             let (tables, inner) = signed_inner(inner)?;
-            let mut data = decode_one_with(base, inner, limit, spare)?;
-            codesign::fill(&mut data, &tables)?;
-            *out = codec::Output::plain(data);
+            *out = codec::Output::plain(core::mem::take(&mut out.buf));
+            decode_one_into(base, inner, limit, out, spare)?;
+            codesign::fill(&mut out.buf, &tables)?;
             return Ok(());
         }
         if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
@@ -2531,11 +2531,11 @@ pub(crate) fn decode_one_into(
         if !inner.first().is_some_and(|&b| is_core(b)) {
             return Err(Error::Corrupt);
         }
-        let mut data = decode_one_with(&filtering.filtered(base, 0), inner, limit, spare)?;
-        filtering.apply(&mut data, 1, false);
+        *out = codec::Output::plain(core::mem::take(&mut out.buf));
+        decode_one_into(&filtering.filtered(base, 0), inner, limit, out, spare)?;
+        filtering.apply(&mut out.buf, 1, false);
         #[cfg(feature = "knobs")]
-        tune::work::add("filter", &[("bytes", (base.len() + data.len()) as u64)]);
-        *out = codec::Output::plain(data);
+        tune::work::add("filter", &[("bytes", (base.len() + out.buf.len()) as u64)]);
         return Ok(());
     }
     if delta.first() == Some(&raw::RAW_BYTE) {

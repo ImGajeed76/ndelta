@@ -1553,6 +1553,10 @@ mod tests {
             decode_stream_mut(&mut changing, &delta[..], &mut back).unwrap();
             assert!(back == new && changing == base, "{threads} threads");
         }
+        let mut reused = Vec::with_capacity(2 * new.len());
+        let at = reused.as_ptr();
+        crate::Decoder::new().decode_into(&base[..], &delta, new.len(), &mut reused).unwrap();
+        assert!(reused == new && core::ptr::eq(reused.as_ptr(), at));
     }
 
     #[test]
