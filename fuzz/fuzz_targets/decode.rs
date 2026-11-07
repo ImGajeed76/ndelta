@@ -276,6 +276,50 @@ fn go_base() -> &'static [u8] {
     })
 }
 
+/// A little-endian ELF64 file with unwind tables for 128 functions (`.eh_frame_hdr`,
+/// `.eh_frame` with one CIE, the section names and headers), for filter 11.
+fn unwind_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let (n, hdr) = (128u32, 0x40usize);
+        let frames = hdr + 12 + 8 * n as usize;
+        let addr = |at: usize| 0x40_0000 + at as u32;
+        let mut d = vec![0u8; frames];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        d.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0, 0, 0]);
+        let mut table = Vec::new();
+        for k in 0..n {
+            let (begin, length) = (0x1000 + 64 * k + 8 * (k * k % 5), 40 + k * 37 % 23);
+            let at = d.len();
+            table.push([begin.wrapping_sub(addr(hdr)), addr(at).wrapping_sub(addr(hdr))]);
+            let fields = [24, (at + 4 - frames) as u32, begin.wrapping_sub(addr(at + 8)), length];
+            d.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
+            d.extend_from_slice(&[0, 0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06, 0, 0, 0]);
+        }
+        d.extend_from_slice(&[0; 4]);
+        d[hdr..hdr + 4].copy_from_slice(&[1, 0x1b, 3, 0x3b]);
+        d[hdr + 4..hdr + 8].copy_from_slice(&((frames - hdr - 4) as u32).to_le_bytes());
+        d[hdr + 8..hdr + 12].copy_from_slice(&n.to_le_bytes());
+        for (k, entry) in table.iter().enumerate() {
+            d[hdr + 12 + 8 * k..hdr + 20 + 8 * k].copy_from_slice(&[entry[0].to_le_bytes(), entry[1].to_le_bytes()].concat());
+        }
+        let names = d.len();
+        d.extend_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0.shstrtab\0");
+        let shoff = d.len();
+        d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        d[0x3a..0x40].copy_from_slice(&[0x40, 0, 4, 0, 3, 0]);
+        d.extend_from_slice(&[0u8; 0x40]);
+        for (name, start, end, kind) in [(1u32, hdr, frames, 1u32), (15, frames, names, 1), (25, names, shoff, 3)] {
+            let mut header = [0u8; 0x40];
+            header[..8].copy_from_slice(&[name.to_le_bytes(), kind.to_le_bytes()].concat());
+            let fields = [u64::from(addr(start)), start as u64, (end - start) as u64];
+            header[0x10..0x28].copy_from_slice(&fields.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            d.extend_from_slice(&header);
+        }
+        d
+    })
+}
+
 /// Prose of a few hundred words, each used many times: a dictionary with one- and two-byte
 /// codes for the word layer (`0xA0` deltas).
 fn prose_base() -> &'static [u8] {
@@ -335,6 +379,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(rela_base(), data);
     check_in_place(pe_reloc_base(), data);
     check_in_place(go_base(), data);
+    check_in_place(unwind_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
     let _ = ndelta::decode_with_limit(prose_base(), data, 1 << 24);

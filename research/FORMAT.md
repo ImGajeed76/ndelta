@@ -761,14 +761,19 @@ the base's offsets into its data section too (below); encoders write it where th
 relocation tables of ELF64 files (below), at every level from 1 when both base and new have
 at least 64 entries in them. Filter 7: filter 2 and then the base relocations of PE32+
 images (below), at every level when both base and new have an exception table or a base
-relocation directory; encoders no longer write filter 2. Filter 16: Go's function table
-(below), at levels 1 to 3 when both base and new are executables (ELF, PE or Mach-O) with
-one; alone, or plus filter 1, 6 or 7 (17, 22, 23), which then comes after it. Filter 8: the
+relocation directory; encoders no longer write filter 2. Filter 11: filter 6 and then the
+unwind tables of ELF64 files (below), at every level from 1 when both base and new have an
+unwind table index of at least 64 entries (above the default level ARM64 images without
+relocation tables get filter 1 instead where smaller); encoders write filter 6 only where they
+do not.
+Filter 16: Go's function table (below), at levels 1 to 3 when both base and new are
+executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7 or 11 (17, 22, 23,
+27), which then comes after it. Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 16, 17, 22 or 23), for filters 3 and 9 the maps
-(below), for filters 16 to 23 two varints (the offsets of Go's header in the base and in the
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 16, 17, 22, 23 or 27), for filters 3 and 9 the maps
+(below), for filters 16 to 27 two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
@@ -799,6 +804,48 @@ its difference from the previous block's (wrapping, the first from 0); in each e
 the block, modulo 4096 (the first from 0), and the top 4 bits (the type) stay. Undone in the
 reverse order: relocations, then the exception table.
 
+**Filter 11 (ELF tables)**: filter 6's rewriting of the relocation tables, then the unwind
+tables. In a file starting `7F 45 4C 46 02 01`, with section headers as for filter 6 and
+`e_shstrndx` (u16 at 0x3e) below `e_shnum`, the section names are the file range of that
+section (`sh_offset`, `sh_size`, ending within the file), and a section's name the bytes at
+its `sh_name` (u32 at +0) in that range. The first section named `.eh_frame_hdr` and the first
+named `.eh_frame` (names compared with their NUL, which must lie in the range) are the tables,
+each over `sh_offset` to `sh_offset + sh_size` (within the file; not of type 8, `SHT_NOBITS`)
+at address `A` = the low 32 bits of `sh_addr` (u64 at +0x10). Both tables must start at or
+after 0x40 and not overlap each other, the section header table or the names' range;
+`.eh_frame_hdr` must be at least 12 bytes and start `01 1B 03 3B` (version 1, a 32-bit
+PC-relative `.eh_frame` pointer, a u32 count, a table of 32-bit offsets from the section's
+start). Else the unwind tables stay as they are. Its table: from byte 12, `n` = the smaller
+of the count (u32 at +8) and `(sh_size - 12) / 8` entries of a u32 code offset and a u32 FDE
+offset; entry `k`'s code address `loc(k)` is `A_hdr + ` its code offset, and its FDE's offset
+in `.eh_frame` is `A_hdr + ` its FDE offset `- A_eh` (32-bit wrapping arithmetic throughout).
+Forward, `.eh_frame` first, with the table as it is: records from its start, each a u32 length
+`L` and `L` bytes, the walk stopping at a length of 0 or `FFFFFFFF` or one that ends past the
+section. A record shorter than 4 bytes is skipped; one whose u32 id (after the length) is 0 is
+a CIE and stays. A CIE's FDEs have PC-relative 32-bit code addresses if it has version 1 or 3,
+an augmentation string (from its byte 9 to a NUL) starting `z`, and, after code and data
+alignment (LEB128), the return address register (a byte in version 1, a ULEB128 else) and the
+augmentation length (ULEB128), augmentation data in which, for the string's letters after `z`
+in order, `R` holds the encoding byte `1B`; `L` gives the LSDA encoding byte (the same
+condition, `1B`, for LSDA pointers), `P` an encoding byte and a pointer (8 bytes for low
+nibble 0, 4 or C, 2 for 2 or A, 4 for 3 or B, a LEB128 for 1 or 9; any other ends the
+reading), `S` and `B` nothing, and any other letter ends the reading (LEB128s here are at most
+5 bytes). Other records are FDEs: with `p` the id's offset in the section plus 1 and `v` the id,
+`t = p - v`, and the id becomes `t`, or `p` if `t` is 0 (back: `t` is the coded id, or 0 if
+that is `p`, and `v = p - t`). The CIE is the record starting `v` bytes before the id, if one
+seen before is there; if its FDEs have PC-relative code addresses and the record is at least 16
+bytes long: the code address `b` (`A_eh` + offset of the field + the u32 at +8) and the
+length (u32 at +12); if an entry points to this record (the first such entry), with `k` that
+entry, the field at +8 becomes `b - loc(k)`, and, if `k + 1 < n`, the length becomes
+`loc(k + 1) - b - length`. Then, if the CIE gives LSDA pointers, the augmentation length (a
+ULEB128 at +16) is at least 4 and 4 bytes after it lie in the record: the LSDA pointer there,
+its address `l` (as for the code address), becomes `l - l'`, with `l'` the last FDE's `l` (0
+before the first). After the walk, each table entry's code and FDE offsets become their
+differences from the previous entry's (the first's from 0). Back: the table first, by summing,
+then the walk with it. The section headers, the names and `.eh_frame_hdr`'s first 12 bytes
+stay, so the result finds the same tables. Undone as a whole: the unwind tables, then the
+relocation tables.
+
 **Filter 16 (Go function table)**, Go 1.20 and later: the table is found through the
 `pcHeader` at the offset the delta gives for that side (the encoder writes the first one in
 the file at an offset that is a multiple of 8): the bytes `F1 FF FF FF 00 00`, a byte 1, 2 or
@@ -817,7 +864,7 @@ difference from the same field of the last record rewritten (wrapping; the first
 0); the record ends 40 bytes on. Then the entries: the code and the record offset of each of
 the `nfunc + 1` become their difference from the entry before's (the first's from 0). Undone
 in the reverse order: the entries by summing, then the records through them. The header stays,
-so the result finds the same table. With filter 1, 6 or 7 (filter 16 plus its number): forward
+so the result finds the same table. With filter 1, 6, 7 or 11 (filter 16 plus its number): forward
 this filter first, then the other; undone the other first.
 
 **Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table

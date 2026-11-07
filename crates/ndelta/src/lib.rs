@@ -1490,7 +1490,13 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             None if never_lost => Vec::new(),
             Some((expanded, 0)) if never_lost => expanded,
             expanded => {
-                let delta = plain.unwrap_or_else(|| plain_delta(base, new, options));
+                let delta = plain.unwrap_or_else(|| match choice.and_then(|c| filter::fallback(c, base, new)) {
+                    Some(other) => {
+                        let inner = encode_at_least_as_small(&other.filtered(base, 0), &other.filtered(new, 1), options.tuned());
+                        with_filtered(Vec::new(), other, &inner)
+                    }
+                    None => plain_delta(base, new, options),
+                });
                 match expanded {
                     Some((expanded, weight)) if expanded.len() + weight < delta.len() => expanded,
                     _ => delta,

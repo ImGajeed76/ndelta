@@ -960,7 +960,7 @@ fn undo_in_order(
 ) -> io::Result<u64> {
     let starts: Vec<usize> = parts.iter().scan(0, |at, p| Some(core::mem::replace(at, *at + p.3 * segment))).collect();
     // Hashed in the workers only where the filter is undone in pieces (others change all).
-    let sign = sign.filter(|_| matches!(choice.filter & !filter::GO_FUNCS, 0 | filter::ELF_RELA | filter::PE_TABLES));
+    let sign = sign.filter(|_| matches!(choice.filter & !filter::GO_FUNCS, 0 | filter::ELF_RELA | filter::PE_TABLES | filter::ELF_TABLES));
     let work = parts.iter().map(|&(_, layout, body, units)| {
         crate::segment_work(layout, body, units * segment) + hash_work(sign, units * segment)
     });

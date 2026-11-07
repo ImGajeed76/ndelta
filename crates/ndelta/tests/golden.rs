@@ -130,6 +130,66 @@ fn elf(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
     data
 }
 
+/// An ELF64 file with unwind tables for 200 functions of a `seed`'s sizes, the functions from
+/// the 50th on `shift` bytes later: `.eh_frame_hdr`, `.eh_frame` (a CIE and one FDE per
+/// function), the section names and headers.
+#[allow(clippy::cast_possible_truncation)]
+fn elf_unwind(seed: u64, shift: u32) -> Vec<u8> {
+    let mut rng = Rng(seed);
+    let addr = |at: usize| 0x40_0000 + at as u32;
+    let n = 200;
+    let mut code = 0x1000;
+    let functions: Vec<(u32, u32)> = (0..n)
+        .map(|k| {
+            code += 16 + rng.below(64) as u32 + if k == 50 { shift } else { 0 };
+            let f = (code, 16 + rng.below(800) as u32);
+            code += f.1;
+            f
+        })
+        .collect();
+    let (hdr, frames) = (0x40, 0x40 + 12 + 8 * n);
+    let mut data = vec![0u8; frames];
+    data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    data.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0, 0, 0]);
+    let mut table = Vec::new();
+    for &(begin, length) in &functions {
+        let at = data.len();
+        table.push((begin.wrapping_sub(addr(hdr)), addr(at).wrapping_sub(addr(hdr))));
+        data.extend_from_slice(&24u32.to_le_bytes());
+        data.extend_from_slice(&((at + 4 - frames) as u32).to_le_bytes());
+        data.extend_from_slice(&begin.wrapping_sub(addr(at + 8)).to_le_bytes());
+        data.extend_from_slice(&length.to_le_bytes());
+        data.extend_from_slice(&[0, 0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06, 0, 0, 0]);
+    }
+    data.extend_from_slice(&[0; 4]);
+    data[hdr..hdr + 4].copy_from_slice(&[1, 0x1b, 3, 0x3b]);
+    data[hdr + 4..hdr + 8].copy_from_slice(&((frames - hdr - 4) as u32).to_le_bytes());
+    data[hdr + 8..hdr + 12].copy_from_slice(&(n as u32).to_le_bytes());
+    for (k, (begin, fde)) in table.into_iter().enumerate() {
+        data[hdr + 12 + 8 * k..hdr + 16 + 8 * k].copy_from_slice(&begin.to_le_bytes());
+        data[hdr + 16 + 8 * k..hdr + 20 + 8 * k].copy_from_slice(&fde.to_le_bytes());
+    }
+    let sections = [(1u32, hdr, frames), (15, frames, data.len())];
+    let names = data.len();
+    data.extend_from_slice(b"\0.eh_frame_hdr\0.eh_frame\0.shstrtab\0");
+    let shoff = data.len();
+    data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    data[0x3c..0x3e].copy_from_slice(&4u16.to_le_bytes());
+    data[0x3e..0x40].copy_from_slice(&3u16.to_le_bytes());
+    data.extend_from_slice(&[0u8; 0x40]);
+    for (name, start, end) in sections.into_iter().chain([(25, names, shoff)]) {
+        let mut header = [0u8; 0x40];
+        header[..4].copy_from_slice(&name.to_le_bytes());
+        header[4] = if name == 25 { 3 } else { 1 };
+        header[0x10..0x18].copy_from_slice(&u64::from(addr(start)).to_le_bytes());
+        header[0x18..0x20].copy_from_slice(&(start as u64).to_le_bytes());
+        header[0x20..0x28].copy_from_slice(&((end - start) as u64).to_le_bytes());
+        data.extend_from_slice(&header);
+    }
+    data
+}
+
 /// A PE32+ image with one base-relocation table: `pages` blocks of `offsets` (DIR64 entries).
 fn pe(pages: &[u32], offsets: &[u16]) -> Vec<u8> {
     let raw = 0x400;
@@ -514,6 +574,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         ("zip", zip_base, zip_new),
         ("gzip", gzip(&a), gzip(&a2)),
         ("elf-relocations", elf(&entries, &filler), elf(&shifted, &filler)),
+        ("elf-unwind", elf_unwind(22, 0), elf_unwind(22, 40)),
         ("base64", base64_doc(&blob, 41), base64_doc(&blob2, 41)),
     ];
     #[cfg(feature = "xz")]
