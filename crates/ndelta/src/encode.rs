@@ -267,6 +267,11 @@ const KEPT_MODELS: usize = 4;
 const KEPT_APPROX: usize = 2;
 /// Vectors of each type kept at most (of more, the smallest are dropped).
 const KEPT_VECS: usize = 2;
+/// Vectors of more bytes than this are not kept: what an encoder holds stays bounded whatever
+/// the largest input it saw (kept vectors take the size of the largest use: 10 MB for the
+/// joined bases of a 10 MB history), and mapping a block this large afresh costs little beside
+/// the encode's work over the data it is for (a page fault per 4 KiB).
+const KEPT_VEC_BYTES: usize = 4 << 20;
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -412,9 +417,9 @@ pub(crate) fn filled<T: Pooled + Clone>(n: usize, x: T) -> Vec<T> {
 }
 
 /// Gives `v`, which is done, to the lent pool if one is lent (of more than [`KEPT_VECS`], the
-/// smallest is dropped).
+/// smallest is dropped; one of more than [`KEPT_VEC_BYTES`] is dropped at once).
 pub(crate) fn give_vec<T: Pooled>(mut v: Vec<T>) {
-    if v.capacity() == 0 {
+    if v.capacity() == 0 || v.capacity() > KEPT_VEC_BYTES / size_of::<T>() {
         return;
     }
     let left = with_pool(|pool| {
