@@ -101,15 +101,18 @@ pub(crate) fn dist_slot(dist: u32) -> u32 {
 
 /// Prices of a length coder, kept current for the normal parser.
 struct LenPrices {
-    /// Per position state.
-    prices: Box<[[u32; LEN_SYMBOLS]]>,
+    /// Per position state (a fixed number of them: indexes masked to it need no checks).
+    prices: Box<[[u32; LEN_SYMBOLS]; POS_STATES_MAX]>,
     table_size: u32,
     counters: [u32; POS_STATES_MAX],
 }
 
 impl LenPrices {
     fn new(table_size: u32) -> Self {
-        Self { prices: vec![[0; LEN_SYMBOLS]; POS_STATES_MAX].into_boxed_slice(), table_size, counters: [0; POS_STATES_MAX] }
+        let Ok(prices) = vec![[0; LEN_SYMBOLS]; POS_STATES_MAX].into_boxed_slice().try_into() else {
+            unreachable!()
+        };
+        Self { prices, table_size, counters: [0; POS_STATES_MAX] }
     }
 
     fn update(&mut self, probs: &LenProbs, pos_state: usize) {
@@ -183,6 +186,8 @@ pub(crate) struct Encoder<'a> {
     matches_count: u32,
     longest_match_length: u32,
     initialized: bool,
+    /// Position states are taken modulo `POS_STATES_MAX` as well (they are below it), so
+    /// indexing the tables by them needs no bounds checks.
     pos_mask: u32,
     literal_mask: u32,
     probs: Box<Probs>,
@@ -307,7 +312,7 @@ impl<'a> Encoder<'a> {
     }
 
     fn encode_symbol(&mut self, back: u32, len: u32, position: u32) {
-        let pos_state = (position & self.pos_mask) as usize;
+        let pos_state = (position & self.pos_mask) as usize % POS_STATES_MAX;
         let s = self.state.index();
         if back == u32::MAX {
             self.rc.bit(&mut self.probs.is_match[s][pos_state], 0);
@@ -688,7 +693,7 @@ impl<'a> Encoder<'a> {
             return Err((u32::MAX, 1));
         }
         self.opts[0].state = self.state;
-        let pos_state = (position & self.pos_mask) as usize;
+        let pos_state = (position & self.pos_mask) as usize % POS_STATES_MAX;
         let s = self.state.index();
         self.opts[1].price = bit_0_price(self.probs.is_match[s][pos_state])
             + self.literal_price(position, self.mf.byte(buf - 1), !self.state.is_literal(), match_byte, current_byte);
@@ -840,7 +845,7 @@ impl<'a> Encoder<'a> {
         let cur_price = self.opts[cur as usize % OPTS].price;
         let current_byte = self.mf.byte(buf);
         let match_byte = self.mf.byte(buf - reps[0] as usize - 1);
-        let pos_state = (position & self.pos_mask) as usize;
+        let pos_state = (position & self.pos_mask) as usize % POS_STATES_MAX;
         let s = state.index();
         let cur_and_1_price = cur_price
             + bit_0_price(self.probs.is_match[s][pos_state])
@@ -875,7 +880,7 @@ impl<'a> Encoder<'a> {
             if len_test >= 2 {
                 let mut state_2 = state;
                 state_2.update_literal();
-                let pos_state_next = ((position + 1) & self.pos_mask) as usize;
+                let pos_state_next = ((position + 1) & self.pos_mask) as usize % POS_STATES_MAX;
                 let next_rep_match_price = cur_and_1_price
                     + bit_1_price(self.probs.is_match[state_2.index()][pos_state_next])
                     + bit_1_price(self.probs.is_rep[state_2.index()]);
@@ -935,7 +940,7 @@ impl<'a> Encoder<'a> {
             if len_test_2 >= 2 {
                 let mut state_2 = state;
                 state_2.update_long_rep();
-                let mut pos_state_next = ((position + len_test) & self.pos_mask) as usize;
+                let mut pos_state_next = ((position + len_test) & self.pos_mask) as usize % POS_STATES_MAX;
                 let cur_and_len_literal_price = price
                     + self.rep_len.price(len_test, pos_state)
                     + bit_0_price(self.probs.is_match[state_2.index()][pos_state_next])
@@ -947,7 +952,7 @@ impl<'a> Encoder<'a> {
                         self.mf.byte(buf + len_test as usize),
                     );
                 state_2.update_literal();
-                pos_state_next = ((position + len_test + 1) & self.pos_mask) as usize;
+                pos_state_next = ((position + len_test + 1) & self.pos_mask) as usize % POS_STATES_MAX;
                 let next_rep_match_price = cur_and_len_literal_price
                     + bit_1_price(self.probs.is_match[state_2.index()][pos_state_next])
                     + bit_1_price(self.probs.is_rep[state_2.index()]);
@@ -1010,7 +1015,7 @@ impl<'a> Encoder<'a> {
                     if len_test_2 >= 2 {
                         let mut state_2 = state;
                         state_2.update_match();
-                        let mut pos_state_next = ((position + len_test) & self.pos_mask) as usize;
+                        let mut pos_state_next = ((position + len_test) & self.pos_mask) as usize % POS_STATES_MAX;
                         let cur_and_len_literal_price = cur_and_len_price
                             + bit_0_price(self.probs.is_match[state_2.index()][pos_state_next])
                             + self.literal_price(
@@ -1021,7 +1026,7 @@ impl<'a> Encoder<'a> {
                                 self.mf.byte(buf + len_test as usize),
                             );
                         state_2.update_literal();
-                        pos_state_next = (pos_state_next + 1) & self.pos_mask as usize;
+                        pos_state_next = ((pos_state_next + 1) & self.pos_mask as usize) % POS_STATES_MAX;
                         let next_rep_match_price = cur_and_len_literal_price
                             + bit_1_price(self.probs.is_match[state_2.index()][pos_state_next])
                             + bit_1_price(self.probs.is_rep[state_2.index()]);
