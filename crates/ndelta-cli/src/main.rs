@@ -17,6 +17,11 @@ usage:
                                                write a delta that turns BASE into NEW
   ndelta decode [--threads N] [--max-output SIZE] BASE DELTA [-o NEW]
                                                rebuild NEW from BASE and DELTA
+  ndelta decode [--threads N] [--max-output SIZE] --list FILE
+                                               decode every line BASE<TAB>DELTA<TAB>OUT of FILE
+                    (- for stdin) in one process: N workers (default one per core), each item
+                    tried; failures reported as LINE: PATH: ERROR, their outputs not written,
+                    and the exit status is non-zero if any item failed
   ndelta info BASE DELTA                       show the size DELTA rebuilds
   ndelta encode [OPTIONS] EARLIER... NEW, ndelta decode [OPTIONS] EARLIER... DELTA
                                                the same after a history: EARLIER are the
@@ -540,6 +545,8 @@ struct Parsed<'a> {
     quiet: bool,
     /// Which positionals are deltas (`-d`): versions of a history given as deltas.
     deltas: Vec<usize>,
+    /// `--list`: the file (or `-`) of items to decode.
+    list: Option<&'a str>,
 }
 
 /// A byte count, with an optional K, M or G suffix (powers of 1024).
@@ -560,6 +567,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut level = None;
     let mut stream = false;
     let mut threads = 0;
+    let mut list = None;
     let mut max_output = usize::MAX;
     let mut containers = true;
     let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64) = (true, true, true, true, true, true, true);
@@ -573,6 +581,8 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
         } else if arg == "--max-output" {
             let n = it.next().ok_or("--max-output needs a size")?;
             max_output = size(n).ok_or_else(|| format!("--max-output: not a size: {n}"))?;
+        } else if arg == "--list" {
+            list = Some(it.next().ok_or("--list needs a file of items (- for stdin)")?.as_str());
         } else if arg == "--threads" {
             let n = it.next().ok_or("--threads needs a number")?;
             threads = n.parse().map_err(|_| format!("--threads: not a number: {n}"))?;
@@ -611,7 +621,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas })
+    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas, list })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -627,7 +637,11 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas } = parse(rest)?;
+    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas, list } = parse(rest)?;
+    if let Some(list) = list {
+        let alone = command == "decode" && positional.is_empty() && deltas.is_empty() && out.is_none() && !stream;
+        return decode_list(list, alone, (threads, max_output));
+    }
     if positional.len() > 2 || !deltas.is_empty() {
         if stream {
             return Err("--stream takes one base, not a history".to_owned());
@@ -785,6 +799,69 @@ fn after_history(
         }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+/// `decode --list`: every `BASE<TAB>DELTA<TAB>OUT` line of `list` (a file, or `-` for stdin)
+/// decoded by `threads` workers (0: one per core), each reusing one decoder: a process per small
+/// item paid five times its decoding in start-up, page faults and table set-up. Every item is
+/// tried; each failure is reported as `LINE: PATH: ERROR`, and its output is not written.
+/// `alone`: no other paths, nor options that only one item takes, were given.
+fn decode_list(list: &str, alone: bool, (threads, max_output): (usize, usize)) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if !alone {
+        return Err("--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] --list FILE".to_owned());
+    }
+    let text = if list == "-" { io::read_to_string(io::stdin()) } else { fs::read_to_string(list) }
+        .map_err(|e| format!("{list}: {e}"))?;
+    let items: Vec<(usize, &str)> = text
+        .lines()
+        .enumerate()
+        .map(|(n, line)| (n + 1, line.strip_suffix('\r').unwrap_or(line)))
+        .filter(|(_, line)| !line.is_empty())
+        .collect();
+    let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let workers = if threads == 0 { cores() } else { threads }.min(items.len()).max(1);
+    // Several items at once: one thread each (the decoders' thread count is the process's).
+    ndelta::set_decode_threads(if workers > 1 { 1 } else { threads });
+    let next = AtomicUsize::new(0);
+    let failed = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut decoder = ndelta::Decoder::new();
+                let mut data = Vec::new();
+                while let Some(&(line, item)) = items.get(next.fetch_add(1, Relaxed)) {
+                    if let Err(e) = decode_item(list, item, &mut decoder, &mut data, max_output) {
+                        failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((line, e));
+                    }
+                }
+            });
+        }
+    });
+    let mut failed = failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    failed.sort_unstable();
+    for (line, e) in &failed {
+        eprintln!("{line}: {e}");
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("{} of {} items failed", failed.len(), items.len())) }
+}
+
+/// One `BASE<TAB>DELTA<TAB>OUT` item of `list`, decoded with `decoder` into `data` and written:
+/// the output only once decoded whole, removed if writing it fails.
+fn decode_item(list: &str, item: &str, decoder: &mut ndelta::Decoder, data: &mut Vec<u8>, max_output: usize) -> Result<(), String> {
+    let [base, delta, out] = item.split('\t').collect::<Vec<_>>()[..] else {
+        return Err(format!("{list}: not BASE<TAB>DELTA<TAB>OUT"));
+    };
+    let mut base_file = input(base)?;
+    let (file, len) = open_input(delta)?;
+    let delta_bytes = read_from(&file, len, delta)?;
+    decoder
+        .decode_into(&bytes(&mut base_file)[..], &delta_bytes, max_output, data)
+        .map_err(|e| format!("{delta}: {e}"))?;
+    fs::write(out, &*data).map_err(|e| {
+        let _ = fs::remove_file(out);
+        format!("{out}: {e}")
+    })
 }
 
 fn main() -> ExitCode {

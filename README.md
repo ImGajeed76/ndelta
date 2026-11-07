@@ -27,8 +27,17 @@ ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
 ndelta encode --threads 4 --no-containers -q old.bin new.bin -o patch
 ndelta decode --max-output 2G old.bin patch -o new.bin   # refuse deltas that rebuild more
+ndelta decode --list items.txt    # many deltas in one process: BASE<TAB>DELTA<TAB>OUT per line
 ndelta --help
 ```
+
+**Many deltas at once.** `decode --list FILE` (or `--list -` for stdin) decodes every line
+`BASE<TAB>DELTA<TAB>OUT` in one process, by `--threads N` workers (default one per core) that
+each reuse one decoder: for small files most of a process's time is starting it, so an updater
+or a sync tool applying many per-file deltas saves most of it (50 deltas of 10-50 KB text: a
+sixth of the cycles per item). Every item is tried; each failure is reported on stderr as
+`LINE: PATH: ERROR`, the failed item's output is not written, and the exit status is non-zero if
+any item failed.
 
 **Histories.** A delta can also be made *after a history*: the earlier versions, oldest
 first, each given whole or as the delta that rebuilds it. The encoder looks at the last 16 and
