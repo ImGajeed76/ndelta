@@ -822,30 +822,44 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
 }
 
 /// The base with the plain texts of its `streams` appended (taken out of them), and where
-/// each one went.
+/// each one went, in memory of exactly its size (grown by doubling it was up to twice that: a
+/// 47 MB tar.gz's 331 MB for 212).
 fn expanded(base: &[u8], streams: &mut [Stream]) -> (Vec<u8>, Vec<core::ops::Range<usize>>) {
+    let total = streams.iter().fold(base.len(), |n, s| n + s.plain.len());
     let mut out = base.to_vec();
     let ranges = streams
         .iter_mut()
         .map(|s| {
             let at = out.len();
-            append_plain(&mut out, core::mem::take(&mut s.plain));
+            append_plain(&mut out, core::mem::take(&mut s.plain), total);
             at..out.len()
         })
         .collect();
     (out, ranges)
 }
 
-/// Appends a stream's plain text to `out`. Plain texts can run to gigabytes: one larger than
-/// what is in `out` keeps its own memory, with `out` moved in front of it, instead of being
-/// copied while both exist (a 1.7 GB kernel tar: 1.7 GB less at the peak).
-fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>) {
+/// Appends a stream's plain text to `out`, which will hold at most `total` bytes. Plain texts
+/// can run to gigabytes: one larger than what is in `out` keeps its own memory, with `out`
+/// moved in front of it, instead of being copied while both exist (a 1.7 GB kernel tar: 1.7 GB
+/// less at the peak).
+fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
     if plain.len() > out.len() {
         let mut whole = plain;
+        make_room(&mut whole, out.len(), total);
         whole.splice(0..0, out.iter().copied());
         *out = whole;
     } else {
+        make_room(out, plain.len(), total);
         out.extend_from_slice(&plain);
+    }
+}
+
+/// Room in `v` for `more` bytes, made by doubling as `Vec` does but never past `total` bytes:
+/// at every step no more than doubling makes, and none to spare at the end.
+fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
+    let need = v.len() + more;
+    if v.capacity() < need {
+        v.reserve_exact((v.capacity() * 2).min(total).max(need) - v.len());
     }
 }
 
@@ -1142,7 +1156,7 @@ pub(crate) fn encode(
         new_names.push(s.name.clone());
         body.extend_from_slice(&new[raw_from..s.start]);
         let at = body.len();
-        append_plain(&mut body, core::mem::take(&mut s.plain));
+        append_plain(&mut body, core::mem::take(&mut s.plain), usize::MAX);
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
         corrections.extend_from_slice(&these);
