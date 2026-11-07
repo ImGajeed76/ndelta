@@ -1,7 +1,8 @@
 //! Many small decodes in one process, as a version store reads them: every delta of a list
 //! decoded in turn, `ROUNDS` times, by the plain functions or by one reused `Decoder`;
 //! allocations counted over the decodes, and the most bytes held at once (inputs included), every
-//! output checked.
+//! output checked. With `PEAKAT=<bytes>`, also what was held at the peak: every allocation of at
+//! least that many bytes then live, with where it was made, and the bytes in smaller ones.
 //!
 //! Usage: decloop pairs <list: lines "base delta new"> plain|reuse|load
 //!        decloop history <list: lines "dir n"> plain|reuse|load (dir/d0.. dir/d<n-1> written by
@@ -21,6 +22,14 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Allocations of at least this many bytes are printed with a backtrace (env `BIG`), once counting starts.
 static BIG: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+/// Live allocations of at least `PEAKAT` bytes: address, size, index of their backtrace; and
+/// a copy of them taken at the peak, with the bytes then held in smaller ones.
+type Tracked = Vec<(usize, usize, usize)>;
+static TRACKED: std::sync::Mutex<Tracked> = std::sync::Mutex::new(Vec::new());
+static AT_PEAK: std::sync::Mutex<(Tracked, usize)> = std::sync::Mutex::new((Vec::new(), 0));
+static TRACES: std::sync::Mutex<Vec<std::backtrace::Backtrace>> = std::sync::Mutex::new(Vec::new());
+static PEAKAT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 thread_local! {
     static INSIDE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
@@ -28,7 +37,14 @@ thread_local! {
 fn note(size: usize) {
     ALLOCS.fetch_add(1, Relaxed);
     BYTES.fetch_add(size, Relaxed);
-    PEAK.fetch_max(LIVE.fetch_add(size, Relaxed) + size, Relaxed);
+    let live = LIVE.fetch_add(size, Relaxed) + size;
+    if PEAK.fetch_max(live, Relaxed) < live && PEAKAT.load(Relaxed) != usize::MAX && !INSIDE.with(|i| i.replace(true)) {
+        let tracked = TRACKED.lock().unwrap();
+        let mut at = AT_PEAK.lock().unwrap();
+        at.0.clone_from(&tracked);
+        at.1 = live - tracked.iter().map(|t| t.1).sum::<usize>();
+        INSIDE.with(|i| i.set(false));
+    }
     if size >= BIG.load(Relaxed) && !INSIDE.with(|i| i.replace(true)) {
         eprintln!("ALLOC {size}\n{}", std::backtrace::Backtrace::force_capture());
         INSIDE.with(|i| i.set(false));
@@ -39,25 +55,56 @@ fn note(size: usize) {
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        note(layout.size());
         // SAFETY: as the caller's contract.
-        unsafe { System.alloc(layout) }
+        let p = unsafe { System.alloc(layout) };
+        track(p, layout.size());
+        note(layout.size());
+        p
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        note(layout.size());
         // SAFETY: as the caller's contract.
-        unsafe { System.alloc_zeroed(layout) }
+        let p = unsafe { System.alloc_zeroed(layout) };
+        track(p, layout.size());
+        note(layout.size());
+        p
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         LIVE.fetch_sub(layout.size(), Relaxed);
-        note(size);
+        untrack(ptr);
         // SAFETY: as the caller's contract.
-        unsafe { System.realloc(ptr, layout, size) }
+        let p = unsafe { System.realloc(ptr, layout, size) };
+        track(p, size);
+        note(size);
+        p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Relaxed);
+        untrack(ptr);
         // SAFETY: as the caller's contract.
         unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+fn track(p: *mut u8, size: usize) {
+    if size >= PEAKAT.load(Relaxed) && !INSIDE.with(|i| i.replace(true)) {
+        let trace = std::backtrace::Backtrace::force_capture();
+        let mut traces = TRACES.lock().unwrap();
+        traces.push(trace);
+        let k = traces.len() - 1;
+        drop(traces);
+        TRACKED.lock().unwrap().push((p as usize, size, k));
+        INSIDE.with(|i| i.set(false));
+    }
+}
+
+fn untrack(p: *mut u8) {
+    if PEAKAT.load(Relaxed) != usize::MAX && !INSIDE.with(|i| i.replace(true)) {
+        let mut tracked = TRACKED.lock().unwrap();
+        if let Some(k) = tracked.iter().position(|t| t.0 == p as usize) {
+            tracked.swap_remove(k);
+        }
+        drop(tracked);
+        INSIDE.with(|i| i.set(false));
     }
 }
 
@@ -65,6 +112,9 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn main() {
+    if let Ok(b) = std::env::var("PEAKAT") {
+        PEAKAT.store(b.parse().unwrap(), Relaxed);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args[0] == "chain" {
         return chain(&args[1], &args[2], args.get(3).map_or(3, |l| l.parse().unwrap()));
@@ -130,6 +180,7 @@ fn start() -> (usize, usize) {
     if let Ok(b) = std::env::var("BIG") {
         BIG.store(b.parse().unwrap(), Relaxed);
     }
+
     (ALLOCS.load(Relaxed), BYTES.load(Relaxed))
 }
 
@@ -142,6 +193,24 @@ fn report(n: usize, bytes: usize, a0: usize, b0: usize) {
         b as f64 / n.max(1) as f64,
         PEAK.load(Relaxed)
     );
+    if PEAKAT.swap(usize::MAX, Relaxed) == usize::MAX {
+        return;
+    }
+    let (mut held, small) = AT_PEAK.lock().unwrap().clone();
+    held.sort_unstable_by_key(|t| core::cmp::Reverse(t.1));
+    println!("at the peak: {small} B in smaller allocations");
+    let traces = TRACES.lock().unwrap();
+    for (_, size, k) in held {
+        // The crate's own frames, innermost first.
+        let trace = traces[k].to_string();
+        let frames: Vec<&str> = trace
+            .lines()
+            .filter(|l| l.contains(": ndelta") || l.contains(": decloop"))
+            .map(|l| l.split_once(": ").map_or(l, |x| x.1))
+            .take(6)
+            .collect();
+        println!("{size:>12} {}", frames.join(" < "));
+    }
 }
 
 /// Writes the deltas of the versions `v0..` in `dir` as `Chain::push` makes them to `out/d0..`,
