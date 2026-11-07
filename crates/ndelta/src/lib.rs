@@ -1640,7 +1640,9 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     } else {
         options
     };
-    // The levels coded, highest first; the smallest delta wins, a higher level on ties.
+    // The levels coded, highest first; the smallest delta wins, the lower level on ties: it
+    // decodes at least as fast (level 6's mixed models took 5x level 3's fast layout's cycles
+    // for the same 40 bytes of a 54 KB source file).
     let mut chain = vec![options];
     // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
     // parse, sometimes smaller (fonts: 12,433 against 14,224 bytes); on text level 1 decoded
@@ -1679,7 +1681,7 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     bodies
         .into_iter()
         .rev()
-        .reduce(|below, body| if below.len() < body.len() { below } else { body })
+        .reduce(|below, body| if below.len() <= body.len() { below } else { body })
         .unwrap_or_default()
 }
 
