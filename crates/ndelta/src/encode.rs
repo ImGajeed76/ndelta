@@ -207,6 +207,36 @@ type Spare = Vec<(Vec<u32>, u32, u32)>;
 std::thread_local! {
     /// This thread's spare tables.
     static SPARE_SLOTS: core::cell::RefCell<Spare> = const { core::cell::RefCell::new(Vec::new()) };
+    /// Whether this thread keeps spare tables up to [`KEPT_SPARE_SLOTS`] ([`LargeSpares`]).
+    static LARGE_SPARES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// While it lives, this thread keeps spare tables up to [`KEPT_SPARE_SLOTS`]: a stream encode
+/// and its workers, which build indexes of the same size round after round.
+#[cfg(feature = "std")]
+pub(crate) struct LargeSpares(bool);
+
+#[cfg(feature = "std")]
+impl LargeSpares {
+    pub(crate) fn on() -> Self {
+        Self(LARGE_SPARES.replace(true))
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for LargeSpares {
+    fn drop(&mut self) {
+        LARGE_SPARES.set(self.0);
+    }
+}
+
+/// The most slots a spare table of this thread may have.
+fn spare_max_slots() -> usize {
+    #[cfg(feature = "std")]
+    let large = LARGE_SPARES.get();
+    #[cfg(not(feature = "std"))]
+    let large = false;
+    if large || lent() { KEPT_SPARE_SLOTS } else { SPARE_MAX_SLOTS }
 }
 
 /// Drops this thread's spare tables (a stream's workers before an archive entry is coded in
@@ -227,11 +257,17 @@ fn with_spare<R>(f: impl FnOnce(&mut Spare) -> R) -> R {
     }
 }
 
-/// Index tables up to this many slots (128 MiB) are kept for reuse, at most `SPARE_TABLES`
-/// per thread: up to 16 MiB, the target index of every 8 MiB stream segment (32 M slots) was
-/// allocated and zeroed afresh, a third of the time of a 20 GB streamed encode.
-const SPARE_MAX_SLOTS: usize = 32 << 20;
+/// Index tables up to this many slots (16 MiB) are kept for reuse, at most `SPARE_TABLES` per
+/// thread (many encodes on a thread: level 1 +24% speed, LOG 2026-10-14).
+const SPARE_MAX_SLOTS: usize = 4 << 20;
 const SPARE_TABLES: usize = 4;
+/// Up to this many slots (128 MiB) in a stream encode and in an [`crate::Encoder`]'s encodes,
+/// which build indexes that large again: up to 16 MiB, the target index of every 8 MiB stream
+/// segment (32 M slots) was allocated and zeroed afresh, a third of the time of a 20 GB
+/// streamed encode. Elsewhere one encode builds few such tables and reuses hardly any: kept,
+/// they stood beside the rest of its work (a 233 MB tar at level 3 on one thread: 1,223 MiB
+/// peak RSS against 1,031) and stayed with the thread after it (up to 446 MiB).
+const KEPT_SPARE_SLOTS: usize = 32 << 20;
 
 /// What a [`crate::Encoder`] keeps from one encode for the next: what it lends each encode
 /// ([`Pool`]) and its spare index tables.
@@ -663,7 +699,7 @@ struct Index<const LEN: usize, const TAG_MIN: usize = 0> {
 
 impl<const LEN: usize, const TAG_MIN: usize> Drop for Index<LEN, TAG_MIN> {
     fn drop(&mut self) {
-        if self.slots.capacity() <= SPARE_MAX_SLOTS {
+        if self.slots.capacity() <= spare_max_slots() {
             let table = (core::mem::take(&mut self.slots), self.top, self.tag_mask);
             with_spare(|spare| {
                 if spare.len() < SPARE_TABLES {

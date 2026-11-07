@@ -454,6 +454,7 @@ fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment
 /// A stream worker: codes the segments it is sent until the queue closes; drops its spare
 /// tables when told to.
 fn work(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
+    let _large = encode::LargeSpares::on();
     loop {
         let job = match queue.lock() {
             Ok(queue) => queue.recv(),
@@ -650,6 +651,7 @@ fn encode_stream_from(
     mut out: impl Write,
     options: Options,
 ) -> io::Result<u64> {
+    let _large = encode::LargeSpares::on();
     let segment = 1usize << STREAM_SEGMENT_LOG;
     let total =
         usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
