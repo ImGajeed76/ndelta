@@ -6894,7 +6894,7 @@ impl Work {
 /// 8 MB 0.93/1.01/1.21/1.23 -> 0.97/1.01/1.09/0.97, mean |log| 0.131 -> 0.107; the output
 /// bytes cost a quarter of before (none at all fits best, 0.107 out of fold, but left decodes
 /// of 8 MB or more at 0.83).
-const START_COST: u64 = 3_800_000;
+pub(crate) const START_COST: u64 = 3_800_000;
 const BASE_COST: u64 = 1;
 /// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
@@ -6961,7 +6961,7 @@ const SEED_SAMPLE_COST: u64 = 307;
 /// static table built, fitted table read, fitted table built, and symbol decoded without its
 /// table.
 const TABLE_COSTS: [u64; 5] = [26_102, 190_937, 17_370, 250_188, 2_188];
-const COST_SCALE: u64 = 16;
+pub(crate) const COST_SCALE: u64 = 16;
 
 /// `candidate` as a separated layout if it is smaller than `best` (whose decoding does
 /// `best_work`) by `1/margin` of it and by enough to pay for decoding more slowly, else `best`.

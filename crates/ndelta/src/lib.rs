@@ -834,6 +834,37 @@ pub(crate) fn rebuild_charge(len: usize, work: usize, new_len: usize) -> usize {
     usize::try_from(len as u128 * work as u128 * REBUILD_COST.0 / plain_time).unwrap_or(usize::MAX)
 }
 
+/// The modelled start of a decode, nanoseconds: the process and the container's
+/// ([`encode::START_COST`], cycles at 4.5 a nanosecond as [`segment_work`]).
+const DECODE_START: u64 = encode::START_COST / encode::COST_SCALE * 2 / 9;
+
+/// A delta's modelled decoding time from its work ([`delta_work`]): the start included.
+const fn decode_time(work: u64) -> u64 {
+    DECODE_START + work
+}
+
+/// The price level 3 puts on a container delta's slower decoding against the delta without the
+/// layer: the level's ([`encode::SLOWDOWN_PRICE`]), on modelled decoding times (the layer's own
+/// work fitted, `container::DECODE_WORK`), rather than the 1.25x cap of its other choices, which
+/// would give the layer up nearly everywhere (container deltas are 0.04-0.55x the size of the
+/// plain ones and decode 4.7-74x as slowly; coordinator's decision 2026-11-07). So a container
+/// 27x smaller (APKs, 24x the decode) is kept and one 21% smaller at 67x the decode (PNG images)
+/// is not. Level 2 keeps its own charge ([`rebuild_charge`]); levels 4-6, which put size first,
+/// keep the smaller delta. Research: `NDT_CPRICE` (0: the smaller).
+fn container_price(level: u8) -> Option<usize> {
+    let price = tune::get("CPRICE", encode::SLOWDOWN_PRICE);
+    (level == 3 && price > 0).then_some(price)
+}
+
+/// The size [`container_price`]'s `price` charges a delta of `len` bytes decoding in `time`
+/// against one decoding in `other` (both [`decode_time`]s): it is kept where its size and the
+/// charge beat the other's, `len (1 + (s - 1) / price)` for a slowdown `s` (as the level's
+/// other choices weigh time).
+fn slowdown_charge(len: usize, time: u64, other: u64, price: usize) -> usize {
+    let charge = len as u128 * u128::from(time.saturating_sub(other)) / (price as u128 * u128::from(other.max(1)));
+    usize::try_from(charge).unwrap_or(usize::MAX)
+}
+
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
 ///
 /// # Errors
@@ -1242,9 +1273,9 @@ fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        Unfiltered::Filter(choice, delta) => {
+        Unfiltered::Filter(choice, delta, priced) => {
             let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
+            with_filtered((delta, priced), choice, &encode_at_least_as_small(&base, &new, options.tuned()), (base.len(), new.len()))
         }
     }
 }
@@ -1282,17 +1313,17 @@ fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
-        Unfiltered::Filter(choice, delta) if filter::in_place(choice.filter) => {
+        Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
             choice.apply(base, 0, true);
             choice.apply(new, 1, true);
             let inner = encode_at_least_as_small(base, new, options.tuned());
             choice.apply(base, 0, false);
             choice.apply(new, 1, false);
-            with_filtered(delta, choice, &inner)
+            with_filtered((delta, priced), choice, &inner, (base.len(), new.len()))
         }
-        Unfiltered::Filter(choice, delta) => {
+        Unfiltered::Filter(choice, delta, priced) => {
             let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered(delta, choice, &encode_at_least_as_small(&base, &new, options.tuned()))
+            with_filtered((delta, priced), choice, &encode_at_least_as_small(&base, &new, options.tuned()), (base.len(), new.len()))
         }
     }
 }
@@ -1369,16 +1400,19 @@ impl Signed {
 const SIGNED_MIN_SAVED: usize = 64;
 
 /// What [`unfiltered`] leaves: the delta, or the filter to try and the delta so far (empty
-/// if there is none to compare with).
+/// if there is none to compare with; a container delta's modelled decoding time and the price
+/// on it where the level has one, [`container_price`]).
 enum Unfiltered {
     Done(Vec<u8>),
-    Filter(filter::Choice, Vec<u8>),
+    Filter(filter::Choice, Vec<u8>, Option<(u64, usize)>),
 }
 
-/// The filtered delta (`inner`, coded by `choice`) if smaller than `delta` or if that is
-/// empty, else `delta`.
-fn with_filtered(delta: Vec<u8>, choice: filter::Choice, inner: &[u8]) -> Vec<u8> {
-    if delta.is_empty() || inner.len() + 3 < delta.len() {
+/// The filtered delta (`inner`, coded by `choice` for the filtered base and new data of
+/// `lens`) if smaller than `delta` (with the charge on its decoding time where priced,
+/// [`slowdown_charge`]) or if that is empty, else `delta`.
+fn with_filtered((delta, priced): (Vec<u8>, Option<(u64, usize)>), choice: filter::Choice, inner: &[u8], (base_len, new_len): (usize, usize)) -> Vec<u8> {
+    let charge = priced.map_or(0, |(time, price)| slowdown_charge(delta.len(), time, decode_time(delta_work(inner, base_len, new_len)), price));
+    if delta.is_empty() || inner.len() + 3 < delta.len().saturating_add(charge) {
         let mut filtered = vec![filter::FILTER_BYTE];
         filter::write(choice, &mut filtered);
         filtered.extend_from_slice(inner);
@@ -1428,7 +1462,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     }
     let choice = choice.filter(|c| c.filter != filter::DEX);
     let never_lost = choice.is_some_and(|c| filter::never_lost(c.filter));
-    let delta = {
+    let (delta, priced) = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
         // as much as compressing them again, which loses wherever bandwidth is plentiful. So
@@ -1453,64 +1487,85 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         #[cfg(feature = "containers")]
         let expanded = if expand { container::encode(base, new, options, true, budget) } else { Err(false) };
         #[cfg(not(feature = "containers"))]
-        let expanded: Option<(Vec<u8>, usize, bool)> = None;
+        let expanded: Result<(Vec<u8>, usize, u64, bool), bool> = Err(false);
         // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds:
         // a container delta is kept where its size times its decode time is the smaller
         // (`rebuild_charge`; an arXiv paper's PDF: 1,177,246 bytes decoded in 420 ms, through
-        // 204 MB of streams, against 1,591,311 in 13 ms plain). Levels 3 and up keep the
-        // containers wherever smaller.
-        let weigh = |(delta, work, _): (Vec<u8>, usize, bool)| {
+        // 204 MB of streams, against 1,591,311 in 13 ms plain). Level 3 puts its price on the
+        // modelled decoding time ([`container_price`]); levels 4 and up keep the containers
+        // wherever smaller.
+        let weigh = |(delta, work, time, _): (Vec<u8>, usize, u64, bool)| {
             let weight = if level2 { rebuild_charge(delta.len(), work, new.len()) } else { 0 };
-            (delta, weight)
+            (delta, weight, decode_time(time))
         };
         // There, PNG images may cost more to rebuild than they save, and the documents
         // around them (an OpenDocument file's thumbnail) less: the container without them
         // too (odt edits of 295 bytes otherwise came to 22,682, plain).
         #[cfg(feature = "containers")]
         let without_png = match &expanded {
-            Ok((_, _, true)) | Err(true) if level2 => container::encode(base, new, options, false, budget).ok().map(weigh),
+            Ok((.., true)) | Err(true) if level2 => container::encode(base, new, options, false, budget).ok().map(weigh),
             _ => None,
         };
+        // Level 3 tries it where the container with them does not pay its price (coding both
+        // took its encode of OpenDocument spreadsheets to 1.78x).
+        let price = container_price(options.tuned().level).filter(|_| expand);
+        #[cfg(feature = "containers")]
+        let pngs = price.is_some() && matches!(expanded, Ok((.., true)) | Err(true));
         #[cfg(feature = "containers")]
         let expanded = expanded.ok();
         #[cfg(not(feature = "containers"))]
-        let without_png: Option<(Vec<u8>, usize)> = None;
+        let (expanded, without_png): (_, Option<(Vec<u8>, usize, u64)>) = (expanded.ok(), None);
         let expanded = match (expanded.map(weigh), without_png) {
             (Some(a), Some(b)) => Some(if b.0.len() + b.1 < a.0.len() + a.1 { b } else { a }),
             (a, b) => a.or(b),
         };
+        let priced = |time: u64| price.map(|price| (time, price));
         // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
-            Some((expanded, weight)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => {
-                expanded
-            }
+            Some((expanded, weight, time)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => (expanded, priced(time)),
             // The table filters lost only where the container layer found streams; there the
             // filtered delta stands in for the plain one against the container delta (Go
             // programs with compressed assets: coding all three took about 1.5x two).
-            None if never_lost => Vec::new(),
-            Some((expanded, 0)) if never_lost => expanded,
+            None if never_lost => (Vec::new(), None),
+            Some((expanded, 0, time)) if never_lost => (expanded, priced(time)),
             expanded => {
-                let delta = plain.unwrap_or_else(|| match choice.and_then(|c| filter::fallback(c, base, new)) {
-                    Some(other) => {
-                        let inner = encode_at_least_as_small(&other.filtered(base, 0), &other.filtered(new, 1), options.tuned());
-                        with_filtered(Vec::new(), other, &inner)
-                    }
-                    None => plain_delta(base, new, options),
-                });
-                match expanded {
-                    Some((expanded, weight)) if expanded.len() + weight < delta.len() => expanded,
-                    _ => delta,
+                let delta = plain.unwrap_or_else(|| fallback_delta(base, new, choice, options));
+                let plain_time = decode_time(delta_work(&delta, base.len(), new.len()));
+                let pays = |(expanded, weight, time): &(Vec<u8>, usize, u64)| {
+                    let charge = price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price));
+                    expanded.len() + weight + charge < delta.len()
+                };
+                #[cfg(feature = "containers")]
+                let without_png = || if pngs { container::encode(base, new, options, false, budget).ok().map(weigh) } else { None };
+                #[cfg(not(feature = "containers"))]
+                let without_png = || -> Option<(Vec<u8>, usize, u64)> { None };
+                match expanded.filter(pays).or_else(|| without_png().filter(pays)) {
+                    Some((expanded, _, time)) => (expanded, priced(time)),
+                    None => (delta, None),
                 }
             }
         }
     };
     match choice {
-        Some(choice) => Unfiltered::Filter(choice, delta),
+        Some(choice) => Unfiltered::Filter(choice, delta, priced),
         None if options.tuned().level == 2 => {
             let delta = raw_if_faster(base, new, delta, options);
             Unfiltered::Done(zstd_after(base, new, options, &delta).unwrap_or(delta))
         }
         None => Unfiltered::Done(delta),
+    }
+}
+
+/// The delta the container delta must beat where the plain one was not coded: the fallback
+/// filter's ([`filter::fallback`]) where `choice` has one, else the plain delta.
+fn fallback_delta(base: &[u8], new: &[u8], choice: Option<filter::Choice>, options: Options) -> Vec<u8> {
+    match choice.and_then(|c| filter::fallback(c, base, new)) {
+        Some(other) => {
+            let (base, new) = (other.filtered(base, 0), other.filtered(new, 1));
+            let inner = encode_at_least_as_small(&base, &new, options.tuned());
+            with_filtered((Vec::new(), None), other, &inner, (base.len(), new.len()))
+        }
+        None => plain_delta(base, new, options),
     }
 }
 
