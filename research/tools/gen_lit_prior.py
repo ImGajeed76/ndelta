@@ -27,16 +27,26 @@ def lit_class(b):
     return 15
 
 def pack(table, path):
-    """Each row's counts (differences of the cumulative ones, which start at 0): one byte below
-    255, else 255 and the count as a little-endian u16 (half the size of the table)."""
+    """Each row's counts (differences of the cumulative ones, which start at 0) in 16 groups of
+    16, each group's counts in as many bits as its largest needs (at most 12), least significant
+    first: an 8-byte row header of the 16 widths (a nibble each, the first group low), then the
+    groups (2 * width bytes each). 8 bytes of padding end it, so that every group can be read
+    8 bytes at a time. 45 KB, against 131 KB as it is."""
     out = bytearray()
     for p in range(256):
         cum = [int.from_bytes(table[2 * (p * 257 + b):2 * (p * 257 + b) + 2], "little") for b in range(257)]
         assert cum[0] == 0
-        for b in range(256):
-            c = cum[b + 1] - cum[b]
-            assert 0 <= c < 65536
-            out += bytes([c]) if c < 255 else bytes([255]) + c.to_bytes(2, "little")
+        counts = [cum[b + 1] - cum[b] for b in range(256)]
+        assert min(counts) >= 0
+        widths = [max(counts[16 * g:16 * g + 16]).bit_length() for g in range(16)]
+        assert max(widths) <= 12
+        out += bytes(widths[2 * k] | widths[2 * k + 1] << 4 for k in range(8))
+        for g, w in enumerate(widths):
+            bits = 0
+            for k in range(16):
+                bits |= counts[16 * g + k] << (k * w)
+            out += bits.to_bytes(2 * w, "little")
+    out += bytes(8)
     open(path, "wb").write(out)
 
 if sys.argv[1] == "--pack":

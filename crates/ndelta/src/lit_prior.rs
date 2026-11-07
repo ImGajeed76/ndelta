@@ -4,23 +4,29 @@
 
 use crate::prelude::*;
 
-/// The table's counts (not cumulative) as `research/tools/gen_lit_prior.py` packs them: one
-/// byte below 255, else 255 and a little-endian `u16`. Half the table's 131,584 bytes in the
-/// decoder; each row expanded when first used.
+/// The table's counts (not cumulative) as `research/tools/gen_lit_prior.py` packs them: per
+/// row 16 groups of 16 counts, each in the bits of its group's largest (at most 12), least
+/// significant first, after an 8-byte header of the 16 widths (a nibble each); 8 bytes of
+/// padding at the end. A third of the table's 131,584 bytes in the decoder; each row expanded
+/// when first used.
 static PACKED: &[u8] = include_bytes!("lit_prior.pack");
 
-/// Where each row starts in [`PACKED`], found at compile time (66 KB: the casts fit).
+/// Where each row starts in [`PACKED`], found at compile time (45 KB: the casts fit).
 #[allow(clippy::cast_possible_truncation)]
 const STARTS: [u32; 256] = {
     const PACKED: &[u8] = include_bytes!("lit_prior.pack");
     let mut starts = [0u32; 256];
-    let (mut at, mut value) = (0, 0);
-    while at < PACKED.len() && value < 256 * 256 {
-        if value % 256 == 0 {
-            starts[value / 256] = at as u32;
+    let (mut at, mut ctx) = (0, 0);
+    while ctx < 256 && at + 8 <= PACKED.len() {
+        starts[ctx] = at as u32;
+        let mut size = 8;
+        let mut k = 0;
+        while k < 8 {
+            size += 2 * (PACKED[at + k] as usize & 15) + 2 * (PACKED[at + k] as usize >> 4);
+            k += 1;
         }
-        at += if PACKED[at] == 255 { 3 } else { 1 };
-        value += 1;
+        at += size;
+        ctx += 1;
     }
     starts
 };
@@ -43,44 +49,43 @@ pub(crate) fn row(ctx: usize) -> &'static [u8; 514] {
     }
 }
 
-/// Row `ctx` of the table into `row`: 257 cumulative counts as little-endian `u16`. Runs of
-/// 16 counts without an escape (98.6% of the counts) are summed in one unrolled pass.
+/// Row `ctx` of the table into `row`: 257 cumulative counts as little-endian `u16`. A group's
+/// counts come eight from each 8 bytes read where its width is at most 7 (as for 94% of the
+/// groups), else four.
 #[cold]
 fn expand(ctx: usize, row: &mut [u8; 514]) {
-    let slots = row[2..].as_chunks_mut::<2>().0;
     let mut at = STARTS[ctx] as usize;
-    let (mut sum, mut n) = (0u16, 0);
-    while n < slots.len() {
-        // Counts summed one by one: up to an escape in the next 16, or 1 near the end.
-        let mut one_by_one = 1;
-        let next = PACKED.get(at..).and_then(<[u8]>::first_chunk::<16>);
-        if let (Some(c), Some(out)) = (next, slots.get_mut(n..).and_then(<[_]>::first_chunk_mut::<16>)) {
-            if let Some(escape) = c.iter().position(|&c| c == 255) {
-                one_by_one = escape + 1;
-            } else {
-                for (slot, &c) in out.iter_mut().zip(c) {
-                    sum = sum.wrapping_add(u16::from(c));
-                    *slot = sum.to_le_bytes();
-                }
-                (at, n) = (at + 16, n + 16);
-                continue;
-            }
-        }
-        for slot in slots.iter_mut().skip(n).take(one_by_one) {
-            let count = match PACKED.get(at) {
-                Some(&255) => {
-                    at += 3;
-                    PACKED.get(at - 2..at).map_or(0, |c| u16::from_le_bytes([c[0], c[1]]))
-                }
-                c => {
-                    at += 1;
-                    c.map_or(0, |&c| u16::from(c))
-                }
-            };
+    let Some(&widths) = PACKED.get(at..).and_then(<[u8]>::first_chunk::<8>) else {
+        return;
+    };
+    at += 8;
+    let mut sum = 0u16;
+    let mut put = |slots: &mut [[u8; 2]], mut bits: u64, w: u32| {
+        for slot in slots {
+            // At most 12 bits: the cast keeps them.
+            #[allow(clippy::cast_possible_truncation)]
+            let count = (bits & ((1 << w) - 1)) as u16;
             sum = sum.wrapping_add(count);
             *slot = sum.to_le_bytes();
+            bits >>= w;
         }
-        n += one_by_one;
+    };
+    let read = |at: usize| PACKED.get(at..).and_then(<[u8]>::first_chunk::<8>).map_or(0, |b| u64::from_le_bytes(*b));
+    for (g, group) in row[2..].as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let w = u32::from(widths[g / 2] >> (4 * (g % 2)) & 15);
+        let slots = group.as_chunks_mut::<2>().0;
+        if w <= 7 {
+            let (first, second) = slots.split_at_mut(8);
+            put(first, read(at), w);
+            put(second, read(at + w as usize), w);
+        } else {
+            // Four counts from the 8 bytes at their first bit (4w + 4 <= 52 bits).
+            for (q, slots) in slots.chunks_mut(4).enumerate() {
+                let bit = q * 4 * w as usize;
+                put(slots, read(at + bit / 8) >> (bit % 8), w);
+            }
+        }
+        at += 2 * w as usize;
     }
 }
 
