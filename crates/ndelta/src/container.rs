@@ -1208,7 +1208,7 @@ pub(crate) fn encode(
     if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(false); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
-    let packed: usize = base_streams.iter().map(|s| s.len).sum();
+    let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works);
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     let pairs = {
@@ -1246,15 +1246,24 @@ pub(crate) fn encode(
     if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
         return Err(scan.png);
     }
-    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false));
+    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false).outer_work(layer * 9 / 2000));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: new {rebuilt} base {} delta {} work {work}", base_plain.len(), inner.len());
     }
-    let time = (DECODE_WORK + PACKED_WORK * packed as u64 + OUT_WORK * new.len() as u64 + works.iter().map(|w| w.1).sum::<u64>()) / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
+    let time = layer / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
     Ok((out, work, time, scan.png))
+}
+
+/// The layer's own decoding work (thousandths of a nanosecond, [`DECODE_WORK`]) for base streams
+/// of `packed` bytes, `new_len` bytes of new data and streams rebuilt with `works` (level 2's,
+/// and their work). Its inner delta's codings are capped with it (a jar's lost its approximate
+/// copies at 4.1x the modelled cycles of the coding without them, 1.14x for the whole decode:
+/// 5,059 bytes came to 7,998).
+fn layer_work(packed: usize, new_len: usize, works: &[(usize, u64)]) -> u64 {
+    DECODE_WORK + PACKED_WORK * packed as u64 + OUT_WORK * new_len as u64 + works.iter().map(|w| w.1).sum::<u64>()
 }
 
 /// Whether level 2 would refuse a container whose expanded data is `plains` (base, new) and

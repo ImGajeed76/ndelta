@@ -609,6 +609,9 @@ pub struct Options {
     /// Whether the new data is text whatever its bytes look like (the word layer's inner
     /// delta).
     text: bool,
+    /// Modelled cycles of the decoding around this delta (a layer's own work), which the
+    /// level's cap on its decoding time counts ([`encode::Config::outer_work`]).
+    outer_work: u64,
 }
 
 impl Options {
@@ -649,6 +652,7 @@ impl Options {
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
             text: false,
+            outer_work: 0,
         }
     }
 
@@ -752,6 +756,12 @@ impl Options {
         Self { containers, ..self }
     }
 
+    /// The options for a delta inside a layer whose own decoding takes `cycles` (modelled).
+    #[cfg_attr(not(feature = "containers"), allow(dead_code))]
+    pub(crate) const fn outer_work(self, cycles: u64) -> Self {
+        Self { outer_work: cycles, ..self }
+    }
+
     /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
     /// of 8 MiB or more are split into segments that are coded, and decoded, in parallel.
     #[must_use]
@@ -792,7 +802,7 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        let cfg = encode::Config::level(self.level);
+        let cfg = encode::Config::level(self.level).with_outer_work(self.outer_work);
         let cfg = if self.single { cfg.single() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };

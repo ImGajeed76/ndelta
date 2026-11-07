@@ -1514,7 +1514,7 @@ pub(crate) struct Config {
     /// The largest search step ([`skip_step`]): [`SKIP_MAX`], or `random_skip_max` in data
     /// that looks random ([`Shared::config_for`]).
     skip_max: usize,
-    random_skip_max: usize,
+    random_skip_max: u8,
     greedy: bool,
     /// The greedy parse prices copies in level 0's raw operations' bytes ([`Pick::offer_raw`])
     /// instead of level 1's coded bits (level 0 on fair12-14 tuning text and 3,320 history
@@ -1534,6 +1534,10 @@ pub(crate) struct Config {
     /// Percent of the fastest candidate's modelled decoding time a coding that
     /// `slowdown_price` weighs may take at most ([`Price::cap`]); 0: no cap.
     slowdown_cap: u16,
+    /// Modelled cycles (thousands) of the decoding around this delta that every coding of it
+    /// shares (a layer's own work: the container layer's inflating and rebuilding,
+    /// `Options::outer_work`), which the cap counts on both sides: it caps the whole decode.
+    outer_work: u32,
     /// Whether all of [`approximate`]'s choices are weighed by `slowdown_price` and
     /// `slowdown_cap`: difference literals too, and every variant is tried, not only where the
     /// first coding comes within a tenth of the best one. That pruning also kept slow codings
@@ -1716,7 +1720,7 @@ fn skip_step(beyond: usize, max: usize) -> usize {
 /// See [`skip_step`]. Odd, so that the searched positions move through every alignment: 16
 /// sampled one phase of aligned machine code and missed a moved copy for 40 KB (the arm64
 /// insertion test at level 1: 40,819 bytes, 7,636 with 15).
-const SKIP_MAX: usize = 15;
+const SKIP_MAX: u8 = 15;
 
 /// Levels 0 and 1 cross random-looking data (compressed packages) in steps of up to this:
 /// the lookups every 15 bytes, each a cache miss in a large index, were most of their encode
@@ -1724,7 +1728,7 @@ const SKIP_MAX: usize = 15;
 /// Sweep over 237 package pairs: 31, 63, 255 made the deltas 0.10/0.23/0.62% larger for
 /// 0.56/0.37/0.24x the CPU at level 0 (level 1 0.08/0.19/0.49%, 0.70/0.50/0.38x); executables
 /// and fonts gained little time from any cap. Odd, as [`SKIP_MAX`].
-const RANDOM_SKIP_MAX: usize = 63;
+const RANDOM_SKIP_MAX: u8 = 63;
 
 /// [`RANDOM_SKIP_MAX`] applies to new data of at least this size (all of it, not the segment:
 /// level 1 parses a 2 MiB package in 128 KiB segments): in small PNGs and
@@ -2107,6 +2111,16 @@ impl Config {
         Self { slowdown_cap: cap, ..self.without_mixed_literals().with_fast_trial() }
     }
 
+    /// The same inside a layer whose own decoding takes `cycles` ([`Config::outer_work`]).
+    pub(crate) fn with_outer_work(self, cycles: u64) -> Self {
+        Self { outer_work: u32::try_from(cycles / 1000).unwrap_or(u32::MAX), ..self }
+    }
+
+    /// [`Config::outer_work`] in cycles.
+    fn outer(self) -> u64 {
+        u64::from(self.outer_work) * 1000
+    }
+
     /// The same without context mixing.
     pub(crate) const fn without_cm(self) -> Self {
         Self { cm: false, ..self }
@@ -2169,13 +2183,14 @@ impl Config {
                 nice: 64,
                 all_lengths: 2,
                 skip_after: 32,
-                skip_max: SKIP_MAX,
+                skip_max: usize::from(SKIP_MAX),
                 random_skip_max: RANDOM_SKIP_MAX,
                 greedy: true,
                 raw_prices: false,
                 fast: true,
                 slowdown_price: FAST_SLOWDOWN_PRICE,
                 slowdown_cap: SLOWDOWN_CAP,
+                outer_work: 0,
                 approx_priced: false,
                 mixed_priced: false,
                 price_joins: false,
@@ -2279,7 +2294,7 @@ impl Config {
                 nice: 128,
                 all_lengths: 128,
                 skip_after: 256,
-                skip_max: SKIP_MAX,
+                skip_max: usize::from(SKIP_MAX),
                 random_skip_max: SKIP_MAX,
                 greedy: false,
                 raw_prices: false,
@@ -2292,6 +2307,7 @@ impl Config {
                 // round 15).
                 slowdown_price: SLOWDOWN_PRICE,
                 slowdown_cap: LEVEL4_SLOWDOWN_CAP,
+                outer_work: 0,
                 approx_priced: true,
                 mixed_priced: false,
                 price_joins: false,
@@ -5253,8 +5269,8 @@ impl<'a> Shared<'a> {
         {
             cfg.scan = true;
         }
-        if cfg.random_skip_max != cfg.skip_max && self.new_len >= RANDOM_SKIP_MIN && !self.looks_textual(new) && looks_random(new) {
-            cfg.skip_max = cfg.random_skip_max;
+        if usize::from(cfg.random_skip_max) != cfg.skip_max && self.new_len >= RANDOM_SKIP_MIN && !self.looks_textual(new) && looks_random(new) {
+            cfg.skip_max = usize::from(cfg.random_skip_max);
         }
         if cfg.structured_nice > cfg.nice
             && self.looks_textual(new)
@@ -5481,10 +5497,11 @@ impl<'a> Shared<'a> {
         let price = cfg.slowdown_price as u64;
         let fastest = joined.min(segments);
         // Neither may decode more slowly than the cap allows.
-        if !capped_at(5, cfg.slowdown_cap, true, joined, fastest) {
+        let outer = cfg.outer();
+        if !capped_at(5, cfg.slowdown_cap, true, joined + outer, fastest + outer) {
             return (1, 0);
         }
-        if !capped_at(6, cfg.slowdown_cap, true, segments, fastest) {
+        if !capped_at(6, cfg.slowdown_cap, true, segments + outer, fastest + outer) {
             return (0, 1);
         }
         #[cfg(feature = "knobs")]
@@ -5601,7 +5618,7 @@ impl<'a> Shared<'a> {
         let joined_time = timed.remove(0).map(|t| t.time);
         let mut segments_time = None;
         if joined_cfg.slowdown_price > 0 {
-            let price = (joined_cfg.slowdown_price, joined_cfg.slowdown_cap);
+            let price = (joined_cfg.slowdown_price, joined_cfg.slowdown_cap, joined_cfg.outer());
             segments_time = price_segments(&mut segments, timed, price, self.base.len());
         }
         let windows = Windows {
@@ -5651,7 +5668,7 @@ impl<'a> Shared<'a> {
         .into_iter()
         .unzip();
         let cfg = self.config_for(new);
-        let price = (cfg.slowdown_price, cfg.slowdown_cap);
+        let price = (cfg.slowdown_price, cfg.slowdown_cap, cfg.outer());
         let priced = |mut parts: Vec<Part>, timed: Vec<Option<Timed>>, shift: u32| -> Segments {
             if price.0 == 0 {
                 return (parts, shift, None);
@@ -5888,6 +5905,7 @@ impl<'a> Shared<'a> {
         let models = InlineModels { words: false, ..models };
         // What the cap leaves out of a segment's modelled time: the start, which is the delta's.
         let start = if new.len() == self.new_len { 0 } else { (START_COST + BASE_COST * base.len() as u64) / COST_SCALE };
+        let outer = u64::try_from(u128::from(cfg.outer()) * new.len() as u128 / self.new_len.max(1) as u128).unwrap_or(u64::MAX);
         // `best`'s decoding work is that of `ops` in its layout unless given; decode time
         // weighs here only where this coding is the whole delta (a segment's own size and time
         // are not the delta's: `price_segments` weighs it for the delta).
@@ -5902,7 +5920,7 @@ impl<'a> Shared<'a> {
                 new,
                 ops,
                 cursor,
-                (best, work, Price { rate: price, faster, cap: capped_from(cfg, start), fastest: None }),
+                (best, work, Price { rate: price, faster, cap: capped_from(cfg, start), outer, fastest: None }),
                 (quick, cfg.approx_search, cfg.approx_priced, self.known_textual(new)),
                 models,
             )
@@ -7053,11 +7071,12 @@ fn timed((coding, work, passed): Chosen) -> Coded {
 /// Level 3's price for decoding time over the segments of a delta (`codings`, decoding from a
 /// `base_len`-byte base): approximate copies, taken in each segment where smaller, are kept
 /// where the delta's size `(1 + (s - 1) / price)` is smallest, `s` its modelled slowdown over
-/// the delta without them, within the level's `cap` ([`Config::slowdown_cap`]): the segments
-/// that save the most per unit of time first. A segment's own size and time are not the
+/// the delta without them, within the level's `cap` ([`Config::slowdown_cap`], with the decoding
+/// around the delta, `outer`: [`Config::outer_work`]): the segments that save the most per unit
+/// of time first. A segment's own size and time are not the
 /// delta's (a segment 1.9% smaller for a 6.5x slowdown of its own was 1.18x for the delta).
 /// Returns the segments' modelled decoding time (beyond the delta's start), if all have one.
-fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, (price, cap): (usize, u16), base_len: usize) -> Option<u64> {
+fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, (price, cap, outer): (usize, u16, u64), base_len: usize) -> Option<u64> {
     if timed.iter().all(|t| t.as_ref().is_none_or(|t| t.without.is_none())) || crate::tune::get("SEGPRICE", 1) == 0 {
         return timed.iter().map(|t| t.as_ref().map(|t| t.time)).sum();
     }
@@ -7097,7 +7116,7 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
         size -= saved;
         time += slower;
         // The level's cap on decoding time, for the delta (see `clearly_pays`).
-        if !capped_at(1, cap, true, time, fastest) {
+        if !capped_at(1, cap, true, time + outer, fastest + outer) {
             break;
         }
         if value(size, time) < best {
@@ -7126,6 +7145,8 @@ struct Price {
     /// Where the level caps decoding time: [`Config::slowdown_cap`], and the modelled cycles
     /// that are not the coding's own (a segment's: the delta's start).
     cap: Option<(u16, u64)>,
+    /// The coding's share of [`Config::outer_work`] (by its bytes), which the cap counts.
+    outer: u64,
     /// Where [`approximate`] weighs all its choices ([`Config::approx_priced`]): the modelled
     /// time of the fastest coding it started from, against which the price and the cap weigh
     /// every candidate; else each is capped against the coding it would replace.
@@ -7136,7 +7157,8 @@ impl Config {
     /// `pays` within the level's cap of `fastest` ([`capped_at`]) where the level caps decoding
     /// time ([`capped_from`]).
     pub(crate) fn capped(self, site: u8, pays: bool, time: u64, fastest: u64) -> bool {
-        capped_from(self, 0).map_or(pays, |(cap, _)| capped_at(site, cap, pays, time, fastest))
+        let outer = self.outer();
+        capped_from(self, 0).map_or(pays, |(cap, _)| capped_at(site, cap, pays, time + outer, fastest + outer))
     }
 }
 
@@ -7156,7 +7178,7 @@ impl Price {
                 let faster = self.faster.filter(|_| crate::tune::get("CAPREF", 0) == 1);
                 faster.map_or(u64::MAX, |f| f.1).min(replaced)
             });
-            capped_at(site, cap, true, time.saturating_sub(start), fastest.saturating_sub(start))
+            capped_at(site, cap, true, time.saturating_sub(start) + self.outer, fastest.saturating_sub(start) + self.outer)
         })
     }
 
