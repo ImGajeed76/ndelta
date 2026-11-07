@@ -1080,6 +1080,25 @@ pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
     base.encode_after(new, Options::default())
 }
 
+/// How many of the most recent earlier versions an encode after a history ([`encode_with`])
+/// with `options` can use: older versions may be omitted without changing the delta, where the
+/// versions kept are given whole ([`Version::Data`]). A caller that stores many versions can
+/// read only these. The count may depend on the options and change in later releases.
+///
+/// ```
+/// use ndelta::{Options, Version};
+/// let versions: Vec<Vec<u8>> = (0..30).map(|k| format!("version {k} of a file\n").repeat(40).into_bytes()).collect();
+/// let history: Vec<Version> = versions.iter().map(|v| Version::Data(v)).collect();
+/// let new = b"version 30 of a file\n".repeat(40);
+/// let options = Options::default();
+/// let recent = &history[history.len() - ndelta::history_window(options)..];
+/// assert_eq!(ndelta::encode_with(recent, &new, options), ndelta::encode_with(&history[..], &new, options));
+/// ```
+#[must_use]
+pub const fn history_window(options: Options) -> usize {
+    history::window(options)
+}
+
 /// Encodes `new` as a delta against `base` with the given options.
 ///
 /// `base` is one earlier version, or a history: the earlier versions, oldest first, each
@@ -1087,7 +1106,7 @@ pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
 /// ([`Version::Delta`]). After a history the delta may copy from any of the last versions, not
 /// only the one before: the other parent of a merge (list it before the parent the merge was
 /// made on), or text an earlier version had that came back. The encoder rebuilds the last 16 (up
-/// to 1 GiB) where given as deltas, and where earlier ones hold parts of `new` that the version
+/// to 1 GiB; [`history_window`]) where given as deltas, and where earlier ones hold parts of `new` that the version
 /// before lacks, encodes `new` twice (against the version before, and against it with them) and
 /// keeps the smaller delta; without such parts the delta is the one against the version before.
 /// The delta records how far back it reaches; decode it after a history ending with the same

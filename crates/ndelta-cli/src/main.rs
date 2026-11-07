@@ -712,6 +712,15 @@ fn after_history(
     if earlier.is_empty() || deltas.contains(&earlier.len()) {
         return Err(USAGE.to_owned());
     }
+    let options = ndelta::Options::level(level.unwrap_or(3)).threads(threads);
+    // An encode after whole versions uses only the last few: older ones are not even opened
+    // (a long history's encode read them all each time).
+    let skipped = if command == "encode" && deltas.is_empty() {
+        earlier.len().saturating_sub(ndelta::history_window(options))
+    } else {
+        0
+    };
+    let earlier = &earlier[skipped..];
     let mut files = earlier.iter().map(|path| input(path)).collect::<Result<Vec<_>, _>>()?;
     // Rebuilt versions are allocated and freed one after another: the tuned allocator reuses
     // their memory instead of mapping and zeroing fresh pages for each (200 versions of 1 MB:
@@ -729,7 +738,6 @@ fn after_history(
     match command {
         "encode" => {
             let new = read(last)?;
-            let options = ndelta::Options::level(level.unwrap_or(3)).threads(threads);
             let start = Instant::now();
             let delta = ndelta::encode_with(&history[..], &new, options).map_err(|e| e.to_string())?;
             let mut sink = output(out)?;

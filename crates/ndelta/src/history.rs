@@ -50,6 +50,12 @@ pub enum Version<'a> {
 /// fingerprinted.
 const LOOK_BACK: usize = 16;
 
+/// How many of the last versions an encode after a history can use (the version before and
+/// [`LOOK_BACK`]): [`crate::history_window`].
+pub(crate) const fn window(_options: Options) -> usize {
+    LOOK_BACK + 1
+}
+
 /// Bytes of earlier versions (beyond the one before) the encoder looks at at most: the
 /// look-back ends before the version that would pass them, so versions of huge files are
 /// rebuilt and kept only within it.
@@ -737,7 +743,7 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
         return Ok(encode_one(&[], new, options));
     }
     // The version before, and earlier ones nearest first within the look-back.
-    let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
+    let start = lengths(history).map_or(n.saturating_sub(window(options)), |len| look_from(n, |k| len[k]));
     let wanted: Vec<usize> = (start..n).rev().collect();
     let versions = rebuild(history, &wanted, usize::MAX, &mut Spare::default())?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
@@ -1412,6 +1418,33 @@ mod tests {
         // The versions' lengths from the deltas' headers.
         let history: Vec<Version> = (0..8).map(|k| if k == 0 { Version::Data(&v[0]) } else { Version::Delta(&deltas[k]) }).collect();
         assert_eq!(lengths(&history).unwrap(), v.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+
+    /// Versions older than the window change nothing: a history and its last
+    /// `history_window` versions give the same delta at every level, also histories shorter
+    /// than it, where the new version brings back text of versions outside it.
+    #[test]
+    fn versions_before_the_window_change_nothing() {
+        let w = window(Options::default());
+        let versions: Vec<Vec<u8>> = (0..w as u64 + 6)
+            .map(|k| {
+                let mut v = text(30, 120);
+                v.splice(k as usize * 60..k as usize * 60 + 40, text(40 + k, 3));
+                v
+            })
+            .collect();
+        let mut new = versions[w + 5].clone();
+        new.extend_from_slice(&versions[0][..2000]);
+        new.extend_from_slice(&text(41, 4));
+        for level in 0..=6 {
+            let options = Options::level(level);
+            assert_eq!(crate::history_window(options), w);
+            for n in [1, 2, 7, w - 1, w, w + 1, w + 6] {
+                let history: Vec<Version> = versions[..n].iter().map(|v| Version::Data(v)).collect();
+                let recent = &history[n.saturating_sub(w)..];
+                assert_eq!(encode(recent, &new, options).unwrap(), encode(&history, &new, options).unwrap(), "level {level}, {n} versions");
+            }
+        }
     }
 
     #[test]
