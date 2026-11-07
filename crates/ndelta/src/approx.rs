@@ -2074,7 +2074,9 @@ impl<'c> Classes<'c> {
     /// Whether a field starts at `f`, inside the code range that starts at `start`.
     #[inline(always)]
     fn starts_at(base: &[u8], start: usize, f: usize) -> bool {
-        f > start && FIELD_LEAD[usize::from(base[f - 1])] && crate::filter::x86_field_at(base, f)
+        f > start
+            && base.get(f - 1).is_some_and(|&lead| FIELD_LEAD[usize::from(lead)])
+            && crate::filter::x86_field_at(base, f)
     }
 
     /// The field class of `q`: along increasing positions each is tested once as a field start.

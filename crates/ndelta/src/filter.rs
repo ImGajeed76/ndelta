@@ -296,7 +296,7 @@ pub(crate) fn x86_field_at(data: &[u8], f: usize) -> bool {
     let Some(word) = data.get(f..f + 4) else {
         return false;
     };
-    let opcode = |k: usize| f.checked_sub(k).map(|i| data[i]);
+    let opcode = |k: usize| f.checked_sub(k).and_then(|i| data.get(i).copied());
     let starts = matches!(opcode(1), Some(0xe8 | 0xe9))
         || (opcode(2) == Some(0x0f) && opcode(1).is_some_and(|b| (0x80..=0x8f).contains(&b)))
         || (opcode(1).is_some_and(|m| m & 0xc7 == 5)
