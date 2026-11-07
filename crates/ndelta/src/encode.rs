@@ -5493,15 +5493,15 @@ impl<'a> Shared<'a> {
         }
         let start = (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE;
         let segments = if parallel { segments.min(joined) } else { segments };
-        let (joined, segments) = (joined + start, segments + start);
+        // The decoding around the delta (a layer's) counts in both, for the cap and the price.
+        let (joined, segments) = (joined + start + cfg.outer(), segments + start + cfg.outer());
         let price = cfg.slowdown_price as u64;
         let fastest = joined.min(segments);
         // Neither may decode more slowly than the cap allows.
-        let outer = cfg.outer();
-        if !capped_at(5, cfg.slowdown_cap, true, joined + outer, fastest + outer) {
+        if !capped_at(5, cfg.slowdown_cap, true, joined, fastest) {
             return (1, 0);
         }
-        if !capped_at(6, cfg.slowdown_cap, true, segments + outer, fastest + outer) {
+        if !capped_at(6, cfg.slowdown_cap, true, segments, fastest) {
             return (0, 1);
         }
         #[cfg(feature = "knobs")]
@@ -5859,7 +5859,8 @@ impl<'a> Shared<'a> {
             (Some(timed), Some(plain_timed), Some(fastest)) => {
                 let (time, plain_time) = (timed.time + start, plain_timed.time + start);
                 let sizes = (coded.0.0.len(), plain.0.0.len());
-                let pays = !(cfg.mixed_priced && whole) || pays_for_time(cfg.slowdown_price, (sizes.0, time), (sizes.1, plain_time));
+                let outer = cfg.outer();
+                let pays = !(cfg.mixed_priced && whole) || pays_for_time(cfg.slowdown_price, (sizes.0, time + outer), (sizes.1, plain_time + outer));
                 cfg.capped(9, pays, time, fastest)
             }
             _ => true,
@@ -7027,7 +7028,7 @@ fn clearly_pays((size, work): (usize, &Work), (best, best_work): (usize, &Work),
         && [Some((best, best_work.cost(best))), price.faster]
             .into_iter()
             .flatten()
-            .all(|other| pays_for_time(price.rate, (size, time), other))
+            .all(|(other, other_time)| pays_for_time(price.rate, (size, time + price.outer), (other, other_time + price.outer)))
         // A segment's approximate copies are capped for the delta (`price_segments`): a segment
         // that hardly changed decodes 3x as slowly with them in executables, for 1% of the delta.
         && (price.cap.is_some_and(|(_, start)| start > 0) || price.capped(1, time, best_work.cost(best)))
@@ -7071,17 +7072,18 @@ fn timed((coding, work, passed): Chosen) -> Coded {
 /// Level 3's price for decoding time over the segments of a delta (`codings`, decoding from a
 /// `base_len`-byte base): approximate copies, taken in each segment where smaller, are kept
 /// where the delta's size `(1 + (s - 1) / price)` is smallest, `s` its modelled slowdown over
-/// the delta without them, within the level's `cap` ([`Config::slowdown_cap`], with the decoding
-/// around the delta, `outer`: [`Config::outer_work`]): the segments that save the most per unit
-/// of time first. A segment's own size and time are not the
+/// the delta without them, within the level's `cap` ([`Config::slowdown_cap`]), both times with
+/// the decoding around the delta (`outer`, [`Config::outer_work`]): the segments that save the
+/// most per unit of time first. A segment's own size and time are not the
 /// delta's (a segment 1.9% smaller for a 6.5x slowdown of its own was 1.18x for the delta).
-/// Returns the segments' modelled decoding time (beyond the delta's start), if all have one.
+/// Returns the segments' modelled decoding time (beyond the delta's start and the decoding
+/// around it), if all have one.
 fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, (price, cap, outer): (usize, u16, u64), base_len: usize) -> Option<u64> {
     if timed.iter().all(|t| t.as_ref().is_none_or(|t| t.without.is_none())) || crate::tune::get("SEGPRICE", 1) == 0 {
         return timed.iter().map(|t| t.as_ref().map(|t| t.time)).sum();
     }
     let start = BASE_COST * base_len as u64 / COST_SCALE;
-    let (mut size, mut time) = (0u64, start);
+    let (mut size, mut time) = (0u64, start + outer);
     // Each segment that took approximate copies: what they save and what they cost; and its
     // coding without them.
     let (mut gains, mut withouts) = (Vec::new(), Vec::new());
@@ -7116,7 +7118,7 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
         size -= saved;
         time += slower;
         // The level's cap on decoding time, for the delta (see `clearly_pays`).
-        if !capped_at(1, cap, true, time + outer, fastest + outer) {
+        if !capped_at(1, cap, true, time, fastest) {
             break;
         }
         if value(size, time) < best {
@@ -7132,7 +7134,7 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
         codings[gains[g].0] = core::mem::replace(&mut withouts[g], (Vec::new(), Layout::Fast));
         time -= gains[g].2;
     }
-    Some(time - start)
+    Some(time - start - outer)
 }
 
 /// How decoding time weighs in [`clearly_smaller`]: the level's [`Config::slowdown_price`]
@@ -7145,7 +7147,8 @@ struct Price {
     /// Where the level caps decoding time: [`Config::slowdown_cap`], and the modelled cycles
     /// that are not the coding's own (a segment's: the delta's start).
     cap: Option<(u16, u64)>,
-    /// The coding's share of [`Config::outer_work`] (by its bytes), which the cap counts.
+    /// The coding's share of [`Config::outer_work`] (by its bytes), which the cap and the price
+    /// count.
     outer: u64,
     /// Where [`approximate`] weighs all its choices ([`Config::approx_priced`]): the modelled
     /// time of the fastest coding it started from, against which the price and the cap weigh
@@ -7192,10 +7195,11 @@ impl Price {
         size as u128 * u128::from(self.unit() + slower)
     }
 
-    /// The weight of a coding decoding as fast as `fastest`, per byte.
+    /// The weight of a coding decoding as fast as `fastest`, per byte (the decoding around the
+    /// coding, [`Price::outer`], counted in its time).
     fn unit(self) -> u64 {
         match self.fastest {
-            Some(fastest) if self.rate > 0 => self.rate as u64 * fastest.max(1),
+            Some(fastest) if self.rate > 0 => self.rate as u64 * (fastest + self.outer).max(1),
             _ => 1,
         }
     }
