@@ -2,13 +2,15 @@
 //!
 //! Every position before the current one in the concatenation (all of the base and the
 //! already coded part of the target) is a legal copy source, so the best matches for a
-//! target suffix are its nearest such neighbours in suffix order. Their match lengths are
-//! running minima of the LCP array, found without comparing any bytes.
+//! target suffix are its nearest such neighbours in suffix order. Their match lengths fall
+//! with the distance in suffix order, so a search compares bytes only at the neighbours it
+//! offers and stops at the first too short (no array of common prefix lengths: building one
+//! took about as long as sorting, and 2 bytes per position).
 
 use crate::encode::prefetch;
 use crate::prelude::*;
 
-/// About 10 bytes of memory per input byte are needed; larger inputs use hashing only.
+/// About 9 bytes of memory per input byte are needed; larger inputs use hashing only.
 const MAX_INPUT: usize = 1 << 28;
 
 /// Inputs from this size on start loading a search's lines early ([`SaIndex::prefetch`]):
@@ -17,8 +19,12 @@ const PREFETCH_FROM: usize = 1 << 17;
 
 pub(crate) struct SaIndex {
     sa: Vec<u32>,
-    /// Common prefix lengths, saturated: callers use at most a few hundred bytes of a match.
+    /// Where the array holds all of the new data: common prefix lengths, saturated (callers
+    /// use at most a few hundred bytes of a match). Else empty, and lengths are compared.
     lcp: Vec<u16>,
+    /// Where it leaves stretches out: the text after the base (the held stretches of the new
+    /// data, joined). Else empty.
+    held_text: Vec<u8>,
     /// The ranks of the held new positions, in order.
     rank: Vec<u32>,
     base_len: usize,
@@ -236,6 +242,7 @@ impl Drop for SaIndex {
     fn drop(&mut self) {
         crate::encode::give_vec(core::mem::take(&mut self.sa));
         crate::encode::give_vec(core::mem::take(&mut self.lcp));
+        crate::encode::give_vec(core::mem::take(&mut self.held_text));
         crate::encode::give_vec(core::mem::take(&mut self.rank));
     }
 }
@@ -269,16 +276,19 @@ impl SaIndex {
         for (r, &p) in sa.iter().enumerate() {
             rank[p as usize] = r as u32;
         }
-        let lcp = if twins.is_empty() {
-            // The bytes are compared where they are: the copy would take as much memory as the
-            // prefix lengths.
+        // Where all of the new data is held, a search near every position of much changed data
+        // reads prefix lengths: comparing bytes there cost 2% more than finding them first.
+        // Where stretches are left out, searches are few: the text after the base is kept to
+        // compare (the base is the parsers'), and no lengths are found (they took as long as
+        // the sorting at level 5).
+        let (lcp, held_text) = if twins.is_empty() {
             crate::encode::give_vec(text);
-            prefix_lengths(&sa, &rank, (base, new))
+            (prefix_lengths(&sa, &rank, (base, new)), Vec::new())
         } else {
-            // Without the stretches left out, base and text take less than the whole input.
-            let lcp = prefix_lengths(&sa, &rank, (&text, &[]));
+            let mut held_text = crate::encode::vec_for(new_held);
+            held_text.extend_from_slice(&text[base.len()..]);
             crate::encode::give_vec(text);
-            lcp
+            (Vec::new(), held_text)
         };
         rank.drain(..base.len());
         if !crate::encode::lent() {
@@ -288,6 +298,7 @@ impl SaIndex {
         Some(Self {
             sa,
             lcp,
+            held_text,
             rank,
             base_len: base.len(),
             held,
@@ -305,6 +316,45 @@ impl SaIndex {
             for at in [r.saturating_sub(8), r + 8] {
                 prefetch(&self.sa, at);
                 prefetch(&self.lcp, at);
+            }
+        }
+    }
+
+    /// The text from position `x` (`base` and then the held new data), as two pieces.
+    #[inline]
+    fn text_from<'t>(&'t self, base: &'t [u8], x: usize) -> (&'t [u8], &'t [u8]) {
+        match base.get(x..) {
+            Some(b) => (b, &self.held_text),
+            None => (self.held_text.get(x - base.len()..).unwrap_or_default(), &[]),
+        }
+    }
+
+    /// The common prefix of the text's suffixes at `x` and `y`, up to `cap` bytes.
+    #[allow(clippy::many_single_char_names)]
+    fn common(&self, base: &[u8], x: usize, y: usize, cap: usize) -> usize {
+        let (mut a, a_next) = self.text_from(base, x);
+        let (mut b, b_next) = self.text_from(base, y);
+        let (mut a_next, mut b_next) = (Some(a_next), Some(b_next));
+        let mut len = 0;
+        loop {
+            let k = a.len().min(b.len()).min(cap - len);
+            let m = crate::encode::match_len(&a[..k], &b[..k]);
+            len += m;
+            if m < k || len == cap {
+                return len;
+            }
+            // A piece ended: the next one goes on.
+            if a.len() == k {
+                let Some(next) = a_next.take() else { return len };
+                a = next;
+            } else {
+                a = &a[k..];
+            }
+            if b.len() == k {
+                let Some(next) = b_next.take() else { return len };
+                b = next;
+            } else {
+                b = &b[k..];
             }
         }
     }
@@ -333,22 +383,24 @@ impl SaIndex {
     }
 
     /// Pushes `(concat_position, len)` for the closest earlier suffixes in both directions,
-    /// up to `per_side` each, with lengths of at least `min_len`; nothing for a new position
-    /// the array leaves out. Positions it leaves out are offered as the twins of their base
+    /// up to `per_side` each, with lengths of at least `min_len` (where the array leaves
+    /// stretches out, told up to `cap`, at least `min_len`: a longer match may be told as `cap`
+    /// long); nothing for a new position the array leaves out. Positions it leaves out are offered as the twins of their base
     /// positions, as the next suffix along.
     /// Target positions before `target_floor` (relative to the new data) are not offered;
-    /// `new` is the new data from there on.
-    #[allow(clippy::too_many_arguments)]
+    /// `new` is the new data from there on, `base` the whole base.
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
     pub(crate) fn matches(
         &self,
-        new: &[u8],
+        (base, new): (&[u8], &[u8]),
         i: usize,
         target_floor: usize,
-        min_len: usize,
+        (min_len, cap): (usize, usize),
         per_side: usize,
         steps: usize,
         out: &mut Vec<(usize, usize)>,
     ) {
+        debug_assert!(cap >= min_len);
         if self.twins.is_empty() {
             self.matches_all(i, target_floor, min_len, (per_side, steps), out);
             return;
@@ -356,18 +408,19 @@ impl SaIndex {
         let Some((c, end)) = self.held_at(i) else {
             return;
         };
+        let here = self.base_len + c;
         // In the text, the held stretch of `i` goes on with the next one: new matches end with it.
         let real = end - i;
-        // Offers the suffix at text position `t`, then the twin of a base position; whether the
-        // side has all it takes.
-        let mut visit = |t: usize, len: usize, found: &mut usize, k: &mut usize| {
+        // Offers the suffix at text position `t` (`len` long as far as `cap`), then the twin of
+        // a base position; whether the side has all it takes.
+        let mut visit = |t: usize, len: usize, twin: Option<(usize, usize)>, found: &mut usize, k: &mut usize| {
             let twin = if t < self.base_len {
                 out.push((t, len));
                 *found += 1;
                 if *found == per_side {
                     return true;
                 }
-                match self.twin(t) {
+                match twin {
                     Some(twin) if *k < steps => {
                         *k += 1;
                         twin
@@ -376,43 +429,53 @@ impl SaIndex {
                     None => return false,
                 }
             } else {
-                self.held_position(t - self.base_len)
+                twin.unwrap_or_default()
             };
             // A match as long as the array can tell goes on as far as the bytes agree, up to
             // the saturated lengths a whole array would tell.
             let (u, cut) = (twin.0, (twin.1 - twin.0).min(real));
+            if u >= i || u < target_floor {
+                return *found == per_side;
+            }
             let mut len = len.min(cut);
-            if len == cut && u < i && u >= target_floor {
+            if len == cut {
                 let from = |p: usize| new.get(p - target_floor + len..).unwrap_or_default();
                 len = (len + crate::encode::match_len(from(u), from(i))).min(usize::from(u16::MAX));
             }
-            if u < i && u >= target_floor && len >= min_len {
+            if len >= min_len {
                 out.push((self.base_len + u, len));
                 *found += 1;
             }
             *found == per_side
         };
-        let r = self.rank[c] as usize;
-        let (mut len, mut found, mut k) = (usize::MAX, 0, 0);
-        for s in (0..r).rev() {
-            len = len.min(self.lcp[s + 1] as usize);
-            if len < min_len || k >= steps {
-                break;
+        // The neighbour at text position `t`: its length (if it can be offered) and twin. Lengths
+        // fall with the distance from `here`, so one too short ends the side.
+        let neighbour = |t: usize| -> Option<Neighbour> {
+            if t < self.base_len {
+                let len = self.common(base, here, t, cap);
+                return (len >= min_len).then(|| (Some(len), self.twin(t)));
             }
-            k += 1;
-            if visit(self.sa[s] as usize, len, &mut found, &mut k) {
-                break;
+            let held = self.held_position(t - self.base_len);
+            if held.0 < i && held.0 >= target_floor {
+                let len = self.common(base, here, t, cap);
+                return (len >= min_len).then_some((Some(len), Some(held)));
             }
-        }
-        (len, found, k) = (usize::MAX, 0, 0);
-        for s in r + 1..self.sa.len() {
-            len = len.min(self.lcp[s] as usize);
-            if len < min_len || k >= steps {
-                break;
-            }
-            k += 1;
-            if visit(self.sa[s] as usize, len, &mut found, &mut k) {
-                break;
+            Some((None, None))
+        };
+        for side in [false, true] {
+            let (mut found, mut k) = (0, 0);
+            for at in r_side(self.rank[c] as usize, side, self.sa.len()) {
+                if k >= steps {
+                    break;
+                }
+                let t = self.sa[at] as usize;
+                let Some((len, twin)) = neighbour(t) else { break };
+                k += 1;
+                if let Some(len) = len
+                    && visit(t, len, twin, &mut found, &mut k)
+                {
+                    break;
+                }
             }
         }
     }
@@ -458,6 +521,16 @@ impl SaIndex {
     }
 }
 
+/// A neighbour in the array: its length (if it can be offered) and its twin, or the new
+/// position it stands for.
+type Neighbour = (Option<usize>, Option<(usize, usize)>);
+
+/// The ranks on one side of `r` among `n`, nearest first: below it, or (`after`) above it.
+fn r_side(r: usize, after: bool, n: usize) -> impl Iterator<Item = usize> {
+    let (below, above) = if after { (0..0, r + 1..n) } else { (0..r, 0..0) };
+    below.rev().chain(above)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +561,147 @@ mod tests {
         }
     }
 
+    /// [`SaIndex::matches`] as it was with an array of common prefix lengths (`lcp[s]`: of the
+    /// suffixes at ranks `s - 1` and `s`, saturated), for comparison.
+    #[allow(clippy::too_many_arguments)]
+    fn with_prefix_lengths(sa: &SaIndex, lcp: &[u16], new: &[u8], i: usize, target_floor: usize, min_len: usize, (per_side, steps): (usize, usize)) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        if sa.twins.is_empty() {
+            let here = sa.base_len + i;
+            let floor = sa.base_len + target_floor;
+            let usable = |p: usize| p < here && (p < sa.base_len || p >= floor);
+            let r = sa.rank[i] as usize;
+            for side in [false, true] {
+                let (mut len, mut found) = (usize::MAX, 0);
+                for (k, s) in r_side(r, side, sa.sa.len()).enumerate() {
+                    len = len.min(lcp[if side { s } else { s + 1 }] as usize);
+                    if len < min_len || k >= steps {
+                        break;
+                    }
+                    let p = sa.sa[s] as usize;
+                    if usable(p) {
+                        out.push((p, len));
+                        found += 1;
+                        if found == per_side {
+                            break;
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        let Some((c, end)) = sa.held_at(i) else { return out };
+        let real = end - i;
+        let mut visit = |t: usize, len: usize, found: &mut usize, k: &mut usize| {
+            let twin = if t < sa.base_len {
+                out.push((t, len));
+                *found += 1;
+                if *found == per_side {
+                    return true;
+                }
+                match sa.twin(t) {
+                    Some(twin) if *k < steps => {
+                        *k += 1;
+                        twin
+                    }
+                    Some(_) => return true,
+                    None => return false,
+                }
+            } else {
+                sa.held_position(t - sa.base_len)
+            };
+            let (u, cut) = (twin.0, (twin.1 - twin.0).min(real));
+            let mut len = len.min(cut);
+            if len == cut && u < i && u >= target_floor {
+                let from = |p: usize| new.get(p - target_floor + len..).unwrap_or_default();
+                len = (len + crate::encode::match_len(from(u), from(i))).min(usize::from(u16::MAX));
+            }
+            if u < i && u >= target_floor && len >= min_len {
+                out.push((sa.base_len + u, len));
+                *found += 1;
+            }
+            *found == per_side
+        };
+        let r = sa.rank[c] as usize;
+        for side in [false, true] {
+            let (mut len, mut found, mut k) = (usize::MAX, 0, 0);
+            for s in r_side(r, side, sa.sa.len()) {
+                len = len.min(lcp[if side { s } else { s + 1 }] as usize);
+                if len < min_len || k >= steps {
+                    break;
+                }
+                k += 1;
+                if visit(sa.sa[s] as usize, len, &mut found, &mut k) {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Searches comparing bytes offer what searches over an array of prefix lengths offered,
+    /// with the lengths the callers read (up to the cap): on random, two-letter, periodic and
+    /// edited texts, with and without stretches left out, from window floors on.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn matches_as_with_prefix_lengths() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut texts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for letters in [256u64, 8, 2] {
+            let base: Vec<u8> = (0..20_000).map(|_| (next() % letters) as u8).collect();
+            let mut new = base.clone();
+            for at in [3_000, 9_000, 15_000] {
+                for b in &mut new[at..at + 30] {
+                    *b = (next() % letters) as u8;
+                }
+            }
+            texts.push((base, new));
+        }
+        let periodic: Vec<u8> = b"abcabcabd".iter().cycle().take(15_000).copied().collect();
+        texts.push((periodic.clone(), periodic.iter().rev().copied().collect()));
+        for (base, new) in &texts {
+            let prefix = crate::encode::match_len(base, new);
+            let suffix = crate::encode::common_suffix(&base[prefix..], &new[prefix..]);
+            for left in [Vec::new(), unchanged(base, new, (prefix, suffix))] {
+                let sa = SaIndex::build(base, new, &left).expect("a small input");
+                // The text as the array holds it, and its prefix lengths.
+                let held: &[u8] = if left.is_empty() { new } else { &sa.held_text };
+                let text: Vec<u8> = base.iter().chain(held).copied().collect();
+                // Where the array holds everything, its own lengths (they may stop short at the
+                // join of base and new data, where a length carried over reaches past it).
+                let lcp: Vec<u16> = if left.is_empty() { sa.lcp.clone() } else { (0..sa.sa.len())
+                    .map(|s| {
+                        if s == 0 {
+                            return 0;
+                        }
+                        let (x, y) = (&text[sa.sa[s - 1] as usize..], &text[sa.sa[s] as usize..]);
+                        u16::try_from(crate::encode::match_len(x, y)).unwrap_or(u16::MAX)
+                    })
+                    .collect() };
+                let mut out = Vec::new();
+                for floor in [0, 7_777] {
+                    for (min_len, cap) in [(4, 4), (6, 16), (3, 300)] {
+                        for (per_side, steps) in [(1, 8), (4, 64)] {
+                            for i in (floor..new.len()).step_by(7) {
+                                out.clear();
+                                sa.matches((base, &new[floor..]), i, floor, (min_len, cap), per_side, steps, &mut out);
+                                let was = with_prefix_lengths(&sa, &lcp, &new[floor..], i, floor, min_len, (per_side, steps));
+                                let cut = |v: &[(usize, usize)]| v.iter().map(|&(p, len)| (p, len.min(cap))).collect::<Vec<_>>();
+                                assert_eq!(cut(&out), cut(&was), "{i} {floor} {min_len} {cap} {per_side} {} held", left.len());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn matches_without_unchanged_stretches_hold() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -514,7 +728,7 @@ mod tests {
         let mut targets = 0;
         for i in 0..new.len() {
             out.clear();
-            sa.matches(&new, i, 0, 4, 4, 64, &mut out);
+            sa.matches((&base, &new), i, 0, (4, 64), 4, 64, &mut out);
             for &(p, len) in &out {
                 assert!(len >= 4);
                 if p >= base.len() {

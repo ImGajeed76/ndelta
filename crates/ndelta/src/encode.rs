@@ -3040,11 +3040,15 @@ impl Parser<'_> {
         if let Some(sa) = self.sa {
             let mut found = core::mem::take(&mut *self.sa_buf.borrow_mut());
             found.clear();
+            let min_len = if self.cfg.suffix_array { MIN_TARGET_COPY } else { TEXT_SA_MIN };
+            // Longer lengths than these are not used: base candidates are compared again, target
+            // ones cut at `rest`.
+            let cap = rest.len().max(min_len).max(MIN_BASE_COPY);
             sa.matches(
-                self.new,
+                (self.base, self.new),
                 i + self.offset,
                 self.offset,
-                if self.cfg.suffix_array { MIN_TARGET_COPY } else { TEXT_SA_MIN },
+                (min_len, cap),
                 self.cfg.sa_side,
                 self.cfg.sa_steps,
                 &mut found,
