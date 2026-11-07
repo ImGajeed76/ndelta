@@ -32,7 +32,8 @@ impl Fingerprint {
             } else {
                 (u32::from(u16::from_le_bytes([src[n], src[n + 1]])).wrapping_mul(0x9e37_79b9) >> (32 - log)) as usize
             };
-            self.events[h] += 1;
+            // Below `1 << log`, at most 1024 (modulo, a no-op).
+            self.events[h % 1024] += 1;
             n += rate;
         }
         self.count += (limit / rate) as u64;
@@ -41,8 +42,8 @@ impl Fingerprint {
 
 fn distance(a: &Fingerprint, b: &Fingerprint, log: u32) -> u64 {
     let mut d = 0u64;
-    for n in 0..1usize << log {
-        let x = i64::from(a.events[n]) * b.count as i64 - i64::from(b.events[n]) * a.count as i64;
+    for (&ea, &eb) in a.events.iter().zip(&b.events).take(1 << log) {
+        let x = i64::from(ea) * b.count as i64 - i64::from(eb) * a.count as i64;
         d = d.wrapping_add(x.unsigned_abs());
     }
     d
@@ -56,7 +57,7 @@ fn differ(r: &Fingerprint, n: &Fingerprint, penalty: u64, log: u32) -> bool {
 fn by_chunks(block: &[u8], level: usize) -> usize {
     const RATES: [usize; 4] = [43, 11, 5, 1];
     const LOGS: [u32; 4] = [8, 9, 10, 10];
-    let (rate, log) = (RATES[level], LOGS[level]);
+    let (rate, log) = (RATES[level % 4], LOGS[level % 4]);
     let mut past = Fingerprint::new();
     let mut new = Fingerprint::new();
     let mut penalty = 3u64;

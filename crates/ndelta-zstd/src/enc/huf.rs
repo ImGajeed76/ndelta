@@ -1,7 +1,6 @@
 //! Huffman coding of literals as libzstd 1.5.7 does it: the same sort (ties included), tree,
 //! depth limit, code assignment, table description and depth search, so that the bytes match.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::fse::{self, high_bit};
@@ -42,18 +41,23 @@ struct Node {
 /// Index 0 of the nodes is libzstd's `huffNode0[0]`, the barrier below the symbols.
 const BASE: usize = 1;
 const START: usize = 256;
+/// The nodes: 256 leaves, 255 internal ones and the barrier. Indices are taken modulo their
+/// count (a no-op: the tree never reaches past it), so that none needs a bounds check.
+const NODES: usize = 512;
+type Nodes = [Node; NODES];
 
 fn bucket(count: u32) -> usize {
-    // Distinct buckets for counts below 166, then one per power of two.
-    if count < 166 { count as usize } else { high_bit(count) as usize + 158 }
+    // Distinct buckets for counts below 166, then one per power of two (below 190).
+    usize::from(if count < 166 { count as u8 } else { high_bit(count) as u8 + 158 })
 }
 
 /// Sorts the symbols by decreasing count into `nodes[BASE..]`, as `HUF_sort` does.
-fn sort(nodes: &mut [Node], count: &[u32], max_symbol: u32) {
+fn sort(nodes: &mut Nodes, count: &[u32], max_symbol: u32) {
     const BUCKETS: usize = 192;
     let n = max_symbol as usize + 1;
-    let mut base = [0u16; BUCKETS];
-    let mut curr = [0u16; BUCKETS];
+    // Room for any `bucket(c) + 1`, so that no index needs a check.
+    let mut base = [0u16; 257];
+    let mut curr = [0u16; 257];
     for &c in &count[..n] {
         base[bucket(c)] += 1;
     }
@@ -65,8 +69,8 @@ fn sort(nodes: &mut [Node], count: &[u32], max_symbol: u32) {
         let r = bucket(c) + 1;
         let pos = usize::from(curr[r]);
         curr[r] += 1;
-        nodes[BASE + pos].count = c;
-        nodes[BASE + pos].byte = s as u8;
+        nodes[(BASE + pos) % NODES].count = c;
+        nodes[(BASE + pos) % NODES].byte = s as u8;
     }
     for k in 166..BUCKETS - 1 {
         let size = usize::from(curr[k]) - usize::from(base[k]);
@@ -124,8 +128,8 @@ fn quick_sort(a: &mut [Node], mut low: isize, mut high: isize) {
 }
 
 /// Builds the unlimited tree over the sorted symbols; returns the last symbol with a count.
-fn build_tree(nodes: &mut [Node], max_symbol: u32) -> usize {
-    let at = |k: isize| (k + BASE as isize) as usize;
+fn build_tree(nodes: &mut Nodes, max_symbol: u32) -> usize {
+    let at = |k: isize| (k + BASE as isize) as usize % NODES;
     let mut last = max_symbol as isize;
     while nodes[at(last)].count == 0 {
         last -= 1;
@@ -178,8 +182,10 @@ const NONE: u32 = 0xF0F0_F0F0;
 
 /// Limits the code lengths to `target`, repaying the excess as `HUF_setMaxHeight` does;
 /// returns the longest code.
-fn set_max_height(nodes: &mut [Node], last: usize, target: u32) -> u32 {
-    let h = |n: usize| BASE + n;
+fn set_max_height(nodes: &mut Nodes, last: usize, target: u32) -> u32 {
+    let h = |n: usize| (BASE + n) % NODES;
+    // Ranks (at most TABLE_LOG_MAX + 1) modulo the table's 16 entries, a no-op.
+    let r = |d: u32| d as usize % 16;
     let largest = u32::from(nodes[h(last)].bits);
     if largest <= target {
         return largest;
@@ -196,7 +202,7 @@ fn set_max_height(nodes: &mut [Node], last: usize, target: u32) -> u32 {
         n -= 1;
     }
     total_cost >>= largest - target;
-    let mut rank_last = [NONE; TABLE_LOG_MAX as usize + 2];
+    let mut rank_last = [NONE; 16];
     {
         let mut current = target;
         let mut pos = n;
@@ -204,7 +210,7 @@ fn set_max_height(nodes: &mut [Node], last: usize, target: u32) -> u32 {
             let b = u32::from(nodes[h(pos as usize)].bits);
             if b < current {
                 current = b;
-                rank_last[(target - current) as usize] = pos as u32;
+                rank_last[r(target - current)] = pos as u32;
             }
             pos -= 1;
         }
@@ -212,8 +218,8 @@ fn set_max_height(nodes: &mut [Node], last: usize, target: u32) -> u32 {
     while total_cost > 0 {
         let mut decrease = high_bit(total_cost as u32) + 1;
         while decrease > 1 {
-            let high_pos = rank_last[decrease as usize];
-            let low_pos = rank_last[decrease as usize - 1];
+            let high_pos = rank_last[r(decrease)];
+            let low_pos = rank_last[r(decrease - 1)];
             if high_pos == NONE {
                 decrease -= 1;
                 continue;
@@ -228,14 +234,14 @@ fn set_max_height(nodes: &mut [Node], last: usize, target: u32) -> u32 {
             }
             decrease -= 1;
         }
-        while decrease <= TABLE_LOG_MAX && rank_last[decrease as usize] == NONE {
+        while decrease <= TABLE_LOG_MAX && rank_last[r(decrease)] == NONE {
             decrease += 1;
         }
-        let d = decrease as usize;
+        let (d, d1) = (r(decrease), r(decrease - 1));
         total_cost -= 1 << (decrease - 1);
         nodes[h(rank_last[d] as usize)].bits += 1;
-        if rank_last[d - 1] == NONE {
-            rank_last[d - 1] = rank_last[d];
+        if rank_last[d1] == NONE {
+            rank_last[d1] = rank_last[d];
         }
         if rank_last[d] == 0 {
             rank_last[d] = NONE;
@@ -268,29 +274,30 @@ impl Table {
     /// codes of at most `max_bits` (libzstd's `HUF_buildCTable`).
     pub(crate) fn build(count: &[u32], max_symbol: u32, max_bits: u32) -> Self {
         let max_bits = if max_bits == 0 { MAX_LOG } else { max_bits };
-        let mut nodes = vec![Node::default(); 2 * 256 + 1];
+        let mut nodes = [Node::default(); NODES];
         sort(&mut nodes, count, max_symbol);
         let last = build_tree(&mut nodes, max_symbol);
         let longest = set_max_height(&mut nodes, last, max_bits);
-        let mut per_rank = [0u16; TABLE_LOG_MAX as usize + 1];
+        // Code lengths (at most TABLE_LOG_MAX) modulo the 16 ranks, a no-op.
+        let mut per_rank = [0u16; 16];
         for node in &nodes[BASE..=BASE + last] {
-            per_rank[usize::from(node.bits)] += 1;
+            per_rank[usize::from(node.bits) % 16] += 1;
         }
-        let mut start = [0u16; TABLE_LOG_MAX as usize + 1];
+        let mut start = [0u16; 16];
         let mut min = 0u16;
-        for k in (1..=longest as usize).rev() {
+        for k in (1..=longest as usize % 16).rev() {
             start[k] = min;
             min += per_rank[k];
             min >>= 1;
         }
         let mut bits = [0u8; 256];
-        for node in &nodes[BASE..=BASE + max_symbol as usize] {
+        for node in &nodes[BASE..=BASE + max_symbol as u8 as usize] {
             bits[usize::from(node.byte)] = node.bits;
         }
         let mut value = [0u16; 256];
-        for s in 0..=max_symbol as usize {
-            let b = usize::from(bits[s]);
-            value[s] = start[b];
+        for (v, &b) in value.iter_mut().zip(&bits).take(max_symbol as usize + 1) {
+            let b = usize::from(b) % 16;
+            *v = start[b];
             start[b] = start[b].wrapping_add(1);
         }
         Self { log: longest, max_symbol, bits, value }
@@ -321,13 +328,13 @@ impl Table {
 
     /// The size in bytes of coding `count` (rounded down).
     pub(crate) fn estimate(&self, count: &[u32], max_symbol: u32) -> usize {
-        let bits: usize = (0..=max_symbol as usize).map(|s| usize::from(self.bits[s]) * count[s] as usize).sum();
+        let bits: usize = self.bits.iter().zip(count).take(max_symbol as usize + 1).map(|(&b, &c)| usize::from(b) * c as usize).sum();
         bits >> 3
     }
 
     /// Whether every symbol present in `count` has a code.
     pub(crate) fn valid_for(&self, count: &[u32], max_symbol: u32) -> bool {
-        self.max_symbol >= max_symbol && (0..=max_symbol as usize).all(|s| count[s] == 0 || self.bits[s] != 0)
+        self.max_symbol >= max_symbol && self.bits.iter().zip(count).take(max_symbol as usize + 1).all(|(&b, &c)| c == 0 || b != 0)
     }
 
     /// Codes `src` as one stream.

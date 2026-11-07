@@ -168,8 +168,12 @@ pub(crate) fn splits(seqs: &[Seq], literals: &[u8], prev: &Entropy, strategy: St
 }
 
 fn resolve(rep: &[u32; 3], off_base: u32, ll0: bool) -> u32 {
-    let code = off_base - 1 + u32::from(ll0);
-    if code == 3 { rep[0].wrapping_sub(1) } else { rep[code as usize] }
+    match off_base - 1 + u32::from(ll0) {
+        0 => rep[0],
+        1 => rep[1],
+        2 => rep[2],
+        _ => rep[0].wrapping_sub(1),
+    }
 }
 
 /// Rewrites repeat offsets that the decoder would resolve differently (after raw or RLE

@@ -61,15 +61,15 @@ pub(crate) fn normalize(count: &[u32], total: usize, max_symbol: u32, log: u32, 
     }
     let rare: i16 = if low_prob { -1 } else { 1 };
     let scale = 62 - log;
-    let step = (1u64 << 62) / total as u64;
+    // No symbols (a total of 0) return below before the step is used.
+    let step = (1u64 << 62) / (total as u64).max(1);
     let v_step = 1u64 << (scale - 20);
     let mut left = 1i32 << log;
     let mut largest = 0usize;
     let mut largest_p = 0i16;
     let low = (total >> log) as u32;
     let mut norm = vec![0i16; max_symbol as usize + 1];
-    for s in 0..=max_symbol as usize {
-        let c = count[s];
+    for (s, (&c, n)) in count[..=max_symbol as usize].iter().zip(&mut norm).enumerate() {
         if c as usize == total {
             return Ok(None);
         }
@@ -77,20 +77,20 @@ pub(crate) fn normalize(count: &[u32], total: usize, max_symbol: u32, log: u32, 
             continue;
         }
         if c <= low {
-            norm[s] = rare;
+            *n = rare;
             left -= 1;
         } else {
             let scaled = u64::from(c).wrapping_mul(step);
             let mut p = (scaled >> scale) as i16;
             if p < 8 {
-                let beat = v_step * ROUND_UP[p as usize];
+                let beat = v_step * ROUND_UP[p as usize % 8];
                 p += i16::from(scaled - ((p as u64) << scale) > beat);
             }
             if p > largest_p {
                 largest_p = p;
                 largest = s;
             }
-            norm[s] = p;
+            *n = p;
             left -= i32::from(p);
         }
     }
@@ -109,20 +109,21 @@ fn normalize_slow(norm: &mut [i16], log: u32, count: &[u32], total: usize, max_s
     let mut given = 0u32;
     let low = (total >> log) as u32;
     let mut low_one = ((total * 3) >> (log + 1)) as u32;
-    for s in 0..=max_symbol as usize {
-        let c = count[s];
+    let count = &count[..=max_symbol as usize];
+    let norm = &mut norm[..count.len()];
+    for (&c, n) in count.iter().zip(norm.iter_mut()) {
         if c == 0 {
-            norm[s] = 0;
+            *n = 0;
         } else if c <= low {
-            norm[s] = rare;
+            *n = rare;
             given += 1;
             total -= c as usize;
         } else if c <= low_one {
-            norm[s] = 1;
+            *n = 1;
             given += 1;
             total -= c as usize;
         } else {
-            norm[s] = UNSET;
+            *n = UNSET;
         }
     }
     let mut to_give = (1u32 << log) - given;
@@ -131,11 +132,11 @@ fn normalize_slow(norm: &mut [i16], log: u32, count: &[u32], total: usize, max_s
     }
     if (total / to_give as usize) as u64 > u64::from(low_one) {
         low_one = ((total * 3) / (to_give as usize * 2)) as u32;
-        for s in 0..=max_symbol as usize {
-            if norm[s] == UNSET && count[s] <= low_one {
-                norm[s] = 1;
+        for (&c, n) in count.iter().zip(norm.iter_mut()) {
+            if *n == UNSET && c <= low_one {
+                *n = 1;
                 given += 1;
-                total -= count[s] as usize;
+                total -= c as usize;
             }
         }
         to_give = (1u32 << log) - given;
@@ -143,23 +144,26 @@ fn normalize_slow(norm: &mut [i16], log: u32, count: &[u32], total: usize, max_s
     if given == max_symbol + 1 {
         // Everything is rare: the rest goes to the most frequent symbol (the first of them).
         let (mut best, mut best_count) = (0usize, 0u32);
-        for s in 0..=max_symbol as usize {
-            if count[s] > best_count {
+        for (s, &c) in count.iter().enumerate() {
+            if c > best_count {
                 best = s;
-                best_count = count[s];
+                best_count = c;
             }
         }
-        norm[best] += to_give as i16;
+        if let Some(n) = norm.get_mut(best) {
+            *n += to_give as i16;
+        }
         return Ok(());
     }
     if total == 0 {
-        let mut s = 0usize;
         while to_give > 0 {
-            if norm[s] > 0 {
+            for n in norm.iter_mut().filter(|n| **n > 0) {
+                if to_give == 0 {
+                    break;
+                }
                 to_give -= 1;
-                norm[s] += 1;
+                *n += 1;
             }
-            s = (s + 1) % (max_symbol as usize + 1);
         }
         return Ok(());
     }
@@ -167,14 +171,14 @@ fn normalize_slow(norm: &mut [i16], log: u32, count: &[u32], total: usize, max_s
     let mid = (1u64 << (v_log - 1)) - 1;
     let r_step = ((1u64 << v_log).wrapping_mul(u64::from(to_give)).wrapping_add(mid)) / u64::from(total as u32);
     let mut acc = mid;
-    for s in 0..=max_symbol as usize {
-        if norm[s] == UNSET {
-            let end = acc.wrapping_add(u64::from(count[s]).wrapping_mul(r_step));
+    for (&c, n) in count.iter().zip(norm.iter_mut()) {
+        if *n == UNSET {
+            let end = acc.wrapping_add(u64::from(c).wrapping_mul(r_step));
             let weight = (end >> v_log) as u32 - (acc >> v_log) as u32;
             if weight < 1 {
                 return Err(Failed);
             }
-            norm[s] = weight as i16;
+            *n = weight as i16;
             acc = end;
         }
     }
@@ -210,7 +214,9 @@ pub(crate) fn write_counts(out: &mut Vec<u8>, norm: &[i16], log: u32) {
             }
             w.add((symbol - start) as u64, 2);
         }
-        let mut c = i32::from(norm[symbol]);
+        // Below `alphabet` (the loop's test, or the zeros skipped short of it).
+        let Some(&n) = norm.get(symbol) else { break };
+        let mut c = i32::from(n);
         symbol += 1;
         let max = 2 * threshold - 1 - remaining;
         remaining -= c.abs();
@@ -345,15 +351,15 @@ pub(crate) fn table_cost(table: &CTable, count: &[u32], max: u32) -> Option<usiz
     }
     let bad = (table.log + 1) << ACCURACY;
     let mut cost = 0usize;
-    for s in 0..=max as usize {
-        if count[s] == 0 {
+    for (s, &n) in count[..=max as usize].iter().enumerate() {
+        if n == 0 {
             continue;
         }
         let c = table.bit_cost(s, ACCURACY);
         if c >= bad {
             return None;
         }
-        cost += count[s] as usize * c as usize;
+        cost += n as usize * c as usize;
     }
     Some(cost >> ACCURACY)
 }
@@ -406,7 +412,8 @@ pub(crate) fn entropy_cost(count: &[u32], max: u32, total: usize) -> usize {
         if c != 0 && norm == 0 {
             norm = 1;
         }
-        cost += u64::from(c) * u64::from(INVERSE_LOG[norm as usize]);
+        // A symbol that is all of them (256) costs nothing: modulo 256 it reads 0.
+        cost += u64::from(c) * u64::from(INVERSE_LOG[norm as usize % 256]);
     }
     // libzstd sums in 32 bits.
     (cost as u32 >> 8) as usize
@@ -417,9 +424,9 @@ pub(crate) fn entropy_cost(count: &[u32], max: u32, total: usize) -> usize {
 pub(crate) fn cross_entropy_cost(norm: &[i16], log: u32, count: &[u32], max: u32) -> usize {
     let shift = 8 - log;
     let mut cost = 0usize;
-    for s in 0..=max as usize {
-        let n = if norm[s] == -1 { 1 } else { norm[s] as u32 };
-        cost += count[s] as usize * INVERSE_LOG[(n << shift) as usize] as usize;
+    for (&n, &c) in norm.iter().zip(count).take(max as usize + 1) {
+        let n = if n == -1 { 1 } else { n as u32 };
+        cost += c as usize * INVERSE_LOG[(n << shift) as usize % 256] as usize;
     }
     cost >> 8
 }
@@ -454,17 +461,17 @@ pub(crate) fn compress(src: &[u8], table: &CTable, out: &mut Vec<u8>) -> Option<
         s1 = table.first_state(src[i - 2]);
         i -= 2;
     }
-    if (src.len() - 2) & 2 != 0 {
-        table.encode(&mut w, &mut s2, src[i - 1]);
-        table.encode(&mut w, &mut s1, src[i - 2]);
-        i -= 2;
+    // The rest (even) in fours from the end, after a pair when it is 2 modulo 4.
+    let (quads, pair) = src[..i].as_chunks::<4>();
+    if let [a, b] = *pair {
+        table.encode(&mut w, &mut s2, b);
+        table.encode(&mut w, &mut s1, a);
     }
-    while i > 0 {
-        table.encode(&mut w, &mut s2, src[i - 1]);
-        table.encode(&mut w, &mut s1, src[i - 2]);
-        table.encode(&mut w, &mut s2, src[i - 3]);
-        table.encode(&mut w, &mut s1, src[i - 4]);
-        i -= 4;
+    for &[a, b, c, d] in quads.iter().rev() {
+        table.encode(&mut w, &mut s2, d);
+        table.encode(&mut w, &mut s1, c);
+        table.encode(&mut w, &mut s2, b);
+        table.encode(&mut w, &mut s1, a);
     }
     table.flush(&mut w, s2);
     table.flush(&mut w, s1);

@@ -107,8 +107,12 @@ impl Blocks {
     fn compress_part(&mut self, literals: &[u8], seqs: &[Seq], src: &[u8], next: &mut BlockState) -> Option<Vec<u8>> {
         let body = compress_block_body(literals, seqs, src.len(), &self.state.entropy, &mut next.entropy, self.strategy, self.literals_disabled);
         let size = body.as_ref().map_or(0, Vec::len);
-        if !self.first_block && size < 25 && src.iter().all(|&b| b == src[0]) {
-            return Some(alloc::vec![src[0]]);
+        if let Some(&first) = src.first()
+            && !self.first_block
+            && size < 25
+            && src.iter().all(|&b| b == first)
+        {
+            return Some(alloc::vec![first]);
         }
         if size > 1 {
             core::mem::swap(&mut self.state, next);

@@ -69,17 +69,18 @@ impl Bits {
 }
 
 /// Counts the bytes of `src` (symbols up to `max`): returns the largest count and lowers
-/// `max` to the largest symbol present (libzstd's `HIST_count`).
-pub(crate) fn histogram(count: &mut [u32], max: &mut u32, src: &[u8]) -> u32 {
+/// `max` to the largest symbol present (libzstd's `HIST_count`). Symbols are below `N`
+/// (taken modulo `N`, a no-op).
+pub(crate) fn histogram<const N: usize>(count: &mut [u32; N], max: &mut u32, src: &[u8]) -> u32 {
     count[..=*max as usize].fill(0);
     if src.is_empty() {
         *max = 0;
         return 0;
     }
     for &b in src {
-        count[usize::from(b)] += 1;
+        count[usize::from(b) % N] += 1;
     }
-    while count[*max as usize] == 0 {
+    while count[*max as usize % N] == 0 {
         *max -= 1;
     }
     count[..=*max as usize].iter().copied().max().unwrap_or(0)

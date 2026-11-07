@@ -1,7 +1,6 @@
 //! A block's entropy coding as libzstd 1.5.7 writes it: literals section, sequences section
 //! (table modes chosen by its heuristics or costs), and the raw / RLE / compressed choice.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use super::fse::{self, CTable};
@@ -75,12 +74,26 @@ pub(crate) fn ml_code(ml_base: u32) -> u32 {
     }
 }
 
+/// The extra bits of the codes with any (20 literal length codes from 16, 21 match length
+/// codes from 32; 0 past them), indexed modulo 32 so that no lookup needs a check.
+const fn padded(extra: &[u32]) -> [u32; 32] {
+    let mut t = [0u32; 32];
+    let mut k = 0;
+    while k < extra.len() {
+        t[k] = extra[k];
+        k += 1;
+    }
+    t
+}
+const LL_EXTRA_32: [u32; 32] = padded(&LL_EXTRA);
+const ML_EXTRA_32: [u32; 32] = padded(&ML_EXTRA);
+
 pub(crate) fn ll_bits(code: u32) -> u32 {
-    if code < 16 { 0 } else { LL_EXTRA[code as usize - 16] }
+    if code < 16 { 0 } else { LL_EXTRA_32[(code as usize - 16) % 32] }
 }
 
 pub(crate) fn ml_bits(code: u32) -> u32 {
-    if code < 32 { 0 } else { ML_EXTRA[code as usize - 32] }
+    if code < 32 { 0 } else { ML_EXTRA_32[(code as usize - 32) % 32] }
 }
 
 /// Whether a sequence table may be repeated (libzstd's `FSE_repeat`).
@@ -285,7 +298,7 @@ pub(crate) fn sequence_tables(
     let mut last_count_size = 0;
     for (k, kind) in KINDS.iter().enumerate() {
         let symbols: Vec<u8> = table_codes.iter().map(|c| c[k] as u8).collect();
-        let mut count = vec![0u32; 64];
+        let mut count = [0u32; 64];
         let mut max = kind.max;
         let most = histogram(&mut count, &mut max, &symbols) as usize;
         let default_allowed = k != 1 || max <= DEFAULT_MAX_OFF;
@@ -356,17 +369,19 @@ fn encode_sequences(out: &mut Vec<u8>, seqs: &[Seq], codes: &[[u32; 3]], ll: &CT
         w.add(u64::from(s.match_len - 3), ml_bits(c[2]));
         w.add(u64::from(s.off_base), c[1]);
     };
-    let last = &codes[n - 1];
+    let (codes, seqs) = (&codes[..n], &seqs[..n]);
+    let (Some((last, codes)), Some((last_seq, seqs))) = (codes.split_last(), seqs.split_last()) else {
+        return;
+    };
     let mut ml_state = ml.first_state(last[2] as u8);
     let mut of_state = of.first_state(last[1] as u8);
     let mut ll_state = ll.first_state(last[0] as u8);
-    extra(&mut w, &seqs[n - 1], last);
-    for k in (0..n - 1).rev() {
-        let c = &codes[k];
+    extra(&mut w, last_seq, last);
+    for (c, s) in codes.iter().zip(seqs).rev() {
         of.encode(&mut w, &mut of_state, c[1] as u8);
         ml.encode(&mut w, &mut ml_state, c[2] as u8);
         ll.encode(&mut w, &mut ll_state, c[0] as u8);
-        extra(&mut w, &seqs[k], c);
+        extra(&mut w, s, c);
     }
     ml.flush(&mut w, ml_state);
     of.flush(&mut w, of_state);

@@ -220,7 +220,9 @@ impl Stats {
             self.lit_w[b] = weight(self.lit[b], level);
         }
         self.lit_sum = self.lit_sum.wrapping_add(literals.len() as u32 * LITFREQ_ADD);
-        let (ll, of, ml) = (ll_code(literals.len() as u32) as usize, high_bit(off_base) as usize, ml_code(len - 3) as usize);
+        // Codes below 36, 32 and 53 (`min` and modulo, no-ops, so that no index needs a check).
+        let (ll, of, ml) =
+            ((ll_code(literals.len() as u32) as usize).min(35), high_bit(off_base) as usize % 32, (ml_code(len - 3) as usize).min(52));
         self.ll[ll] += 1;
         self.ll_w[ll] = weight(self.ll[ll], level);
         self.ll_sum += 1;
@@ -241,7 +243,11 @@ pub(crate) fn update_rep(rep: &mut [u32; 3], off_base: u32, ll0: bool) {
     }
     let code = off_base - 1 + u32::from(ll0);
     if code > 0 {
-        let current = if code == 3 { rep[0].wrapping_sub(1) } else { rep[code as usize] };
+        let current = match code {
+            1 => rep[1],
+            2 => rep[2],
+            _ => rep[0].wrapping_sub(1),
+        };
         rep[2] = if code >= 2 { rep[1] } else { rep[2] };
         rep[1] = rep[0];
         rep[0] = current;
