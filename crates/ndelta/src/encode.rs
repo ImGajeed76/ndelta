@@ -5069,7 +5069,8 @@ impl<'a> Shared<'a> {
 
     /// A base position to start the cursor at for the segment `window`, which begins at
     /// `start` in the new data: on the diagonal of the common prefix or suffix, where its first
-    /// bytes occur in the base, or the proportional position.
+    /// bytes occur in the base (the proportional position if it matches further), or the
+    /// proportional position.
     pub(crate) fn cursor_for(&self, window: &[u8], start: usize) -> usize {
         // In the common prefix or suffix, its diagonal: an edit near the end of a large file
         // left the windows before it to the index, which the fast levels keep sparse there
@@ -5081,21 +5082,23 @@ impl<'a> Shared<'a> {
             return start + self.base.len() - self.new_len;
         }
         let rest = &window[..4096.min(window.len())];
+        let scaled = usize::try_from(u128::from(start as u64) * self.base.len() as u128 / self.new_len.max(1) as u128).unwrap_or(0);
         let found = if rest.len() >= BASE_HASH_LEN {
             self.base_index
                 .bucket(window, 0)
                 .map(|p| (match_len(&self.base[p..], rest), p))
                 .max()
                 .filter(|&(len, _)| len >= MIN_BASE_COPY)
-                .map(|(_, p)| p)
         } else {
             None
         };
-        found.unwrap_or_else(|| {
-            let scaled =
-                u128::from(start as u64) * self.base.len() as u128 / self.new_len.max(1) as u128;
-            usize::try_from(scaled).unwrap_or(0)
-        })
+        // The proportional position where it matches further: unchanged data stays where it was,
+        // which the sparse index of a large base often does not find (a 680 MB stored zip whose
+        // tar changed, level 1: 819,642 -> 122,180 bytes).
+        match found {
+            Some((len, p)) if self.base.get(scaled..).is_none_or(|b| match_len(b, rest) <= len) => p,
+            _ => scaled,
+        }
     }
 
     /// Positions the target index of a segment of `len` bytes is sized for.
