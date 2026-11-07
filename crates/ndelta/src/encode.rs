@@ -5411,7 +5411,7 @@ impl<'a> Shared<'a> {
         cursors: &[usize],
         threads: usize,
     ) -> Windows {
-        let separate = self.encode_separate_windows(new, starts, cursors, threads);
+        let (separate, first) = self.encode_separate_windows(new, starts, cursors, threads);
         let segmented: usize = separate.segments.iter().map(|s| s.0.len()).sum();
         let (joined_time, segments_time) = separate.times;
         let parallel = starts.len() > crate::SEGMENTS_PER_THREAD;
@@ -5428,7 +5428,9 @@ impl<'a> Shared<'a> {
         {
             return separate;
         }
-        let Some((joined, time)) = self.prefixed_windows(new, starts, cursors, threads, &[]) else {
+        // The first window sees no data before it: its parse apart is the same.
+        let kept = [first.as_ref().map(|(ops, cfg)| (ops, *cfg))];
+        let Some((joined, time)) = self.prefixed_windows(new, starts, cursors, threads, &kept) else {
             return Windows {
                 joined: (Vec::new(), Layout::Fast),
                 segments: Vec::new(),
@@ -5540,24 +5542,26 @@ impl<'a> Shared<'a> {
         Some((joined_ops(&windows, 0), cfg))
     }
 
-    /// [`Shared::encode_windows`] with each window parsed on its own.
+    /// [`Shared::encode_windows`] with each window parsed on its own, and the first window's
+    /// parse where the level may parse the windows again, each after the data before it.
     fn encode_separate_windows(
         &self,
         new: &[u8],
         starts: &[usize],
         cursors: &[usize],
         threads: usize,
-    ) -> Windows {
+    ) -> (Windows, Option<(Ops, Config)>) {
         let window = |k: usize| &new[starts[k]..starts.get(k + 1).copied().unwrap_or(new.len())];
         let parsed = crate::parallel(starts.len(), threads, |k| {
             self.parse(window(k), starts[k], cursors[k])
         });
         if self.abandoned() {
-            return Windows {
+            let windows = Windows {
                 joined: (Vec::new(), Layout::Fast),
                 segments: Vec::new(),
                 times: (None, None),
             };
+            return (windows, None);
         }
         // Taken by the joined coding: one op list of all the new data less at the peak, while
         // the windows are coded too.
@@ -5572,6 +5576,7 @@ impl<'a> Shared<'a> {
             .into_iter()
             .map(|p| crate::sync::Lock::new(Some(p)))
             .collect();
+        let first = crate::sync::Lock::new(None);
         // The joined coding takes longest, so it goes first (on one thread: the segments' codings
         // take the others).
         let codings = crate::parallel(starts.len() + 1, threads, |k| {
@@ -5584,7 +5589,11 @@ impl<'a> Shared<'a> {
                 .take();
             let (ops, cfg, inline) =
                 taken.unwrap_or_else(|| self.parse(window(k - 1), starts[k - 1], cursors[k - 1]));
-            self.code_ops_timed(window(k - 1), &ops, cursors[k - 1], cfg, inline, true)
+            let coded = self.code_ops_timed(window(k - 1), &ops, cursors[k - 1], cfg, inline, true);
+            if k == 1 && self.text_window_prefix() {
+                *first.lock() = Some((ops, cfg));
+            }
+            coded
         });
         let (mut codings, mut timed): (Vec<_>, Vec<_>) = codings.into_iter().unzip();
         let mut segments = codings.split_off(1);
@@ -5595,11 +5604,12 @@ impl<'a> Shared<'a> {
             let price = (joined_cfg.slowdown_price, joined_cfg.slowdown_cap);
             segments_time = price_segments(&mut segments, timed, price, self.base.len());
         }
-        Windows {
+        let windows = Windows {
             joined,
             segments,
             times: (joined_time, segments_time),
-        }
+        };
+        (windows, first.lock().take())
     }
 
     /// Parses the segments of `new` (every `segment` bytes, each from its cursor in `cursors`)
