@@ -6981,6 +6981,7 @@ impl Work {
         let a = self.approx;
         let approx = match (self.clusters, self.layout) {
             (true, _) => CLUSTER_COSTS,
+            (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) if self.predicted => BINARY_PREDICTED_APPROX_COSTS,
             (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) => BINARY_APPROX_COSTS,
             (false, _) if self.predicted => PREDICTED_APPROX_COSTS,
             (false, _) => APPROX_COSTS,
@@ -7102,6 +7103,12 @@ const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
 const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
 const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
 const BINARY_APPROX_COSTS: [u64; 6] = [70_126, 167, 1_602, 0, 0, 0];
+/// [`BINARY_APPROX_COSTS`] with flags the maps predict (levels 4-6): a map lookup per byte, 2.3x
+/// the plain cost per inexact byte. Fitted to one-thread decoding cycles of 35 level 4 deltas
+/// of x86 executables (ELF, Mach-O and PE builds of 20 programs, tuning pairs), the plain row
+/// kept: predicted/measured 0.77 -> 0.99 (median, out of fold by program), p10-p90 0.69-0.89 ->
+/// 0.91-1.11; the plain row there 1.01 (LOG 2026-11-07 core rounds 21-22).
+const BINARY_PREDICTED_APPROX_COSTS: [u64; 6] = [101_142, 390, 224, 0, 0, 0];
 /// Context mixing's costs beyond the mixed models' row: per literal, per table entry (the
 /// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages)
 /// and per segment. Context-mixing deltas predicted 0.15x -> 0.91x of their measured time
