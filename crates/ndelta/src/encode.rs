@@ -4546,6 +4546,9 @@ pub(crate) struct Shared<'a> {
     /// If set, parses give up once they are clearly larger than `LAZY_INDEX_ACCEPT` bytes
     /// would allow, and set it.
     abandon: Option<core::sync::atomic::AtomicBool>,
+    /// Whether the level's cap refused an approximate candidate smaller than the coding it kept
+    /// ([`Shared::over_cap`]).
+    over_cap: core::sync::atomic::AtomicBool,
     /// Bytes at the start and at the end of the new data that equal those of the base (0 if
     /// unknown).
     prefix: usize,
@@ -4754,6 +4757,7 @@ impl<'a> Shared<'a> {
             textual,
             touch: touch.then_some((dense, far)),
             abandon: None,
+            over_cap: core::sync::atomic::AtomicBool::new(false),
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
@@ -5280,6 +5284,13 @@ impl<'a> Shared<'a> {
     pub(crate) fn with_abandon(mut self) -> Self {
         self.abandon = Some(core::sync::atomic::AtomicBool::new(false));
         self
+    }
+
+    /// Whether the level's cap refused an approximate coding smaller than the one kept, for
+    /// its decoding time: where the level codes only its own body, the level below's is then
+    /// coded too (`encode_at_least_as_small`).
+    pub(crate) fn over_cap(&self) -> bool {
+        self.over_cap.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a parse gave up (see [`Shared::with_abandon`]).
@@ -6003,7 +6014,7 @@ impl<'a> Shared<'a> {
                 cursor,
                 (best, work, Price { rate: price, faster, cap: capped_from(cfg, start), outer, fastest: None }),
                 (quick, cfg.approx_search, cfg.approx_priced, self.known_textual(new)),
-                models,
+                (models, &self.over_cap),
             )
         };
         // An inline coding with other models is a separated layout of inline mode.
@@ -6734,7 +6745,7 @@ fn approximate(
     cursor: usize,
     (mut best, mut best_work, price): ((Vec<u8>, Layout), Work, Price),
     (quick, search, priced, textual): (bool, bool, bool, Option<bool>),
-    models: InlineModels,
+    (models, over_cap): (InlineModels, &core::sync::atomic::AtomicBool),
 ) -> Chosen {
     if (quick && ops.len() < QUICK_MIN_OPS) || crate::tune::get("NOAPX", 0) == 1 {
         return (best, best_work, None);
@@ -6889,6 +6900,11 @@ fn approximate(
         keep_approximate(&mut smallest, encode_approximate(base, new, ops, cursor, mode, (limit, None), plain), price);
     }
     let (coding, work, passed) = clearly_smaller(best, (best_work, price), smallest, margin);
+    // The cap kept the level from a smaller candidate: its body may be weighed against the
+    // level below's ([`Shared::over_cap`]).
+    if source.least_refused.is_some_and(|r| r < coding.0.len()) {
+        over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(feature = "knobs")]
     if crate::tune::get("APXPRINT", 0) == 1 {
         std::eprintln!("NDTAPX {} {} {} {} {}", new.len(), coding.0.len(), work.cost(coding.0.len()), fastest, passed.is_some());
@@ -6932,16 +6948,22 @@ struct Retry<'o> {
     mode: Option<LiteralMode>,
     /// The size of the refused one, while no coding is kept.
     refused: Option<usize>,
+    /// The smallest candidate the cap refused.
+    least_refused: Option<usize>,
 }
 
 impl<'o> Retry<'o> {
     fn note(&mut self, kept: Keeping, ops: &'o [(Option<Src>, usize)], mode: LiteralMode) {
+        let least_refused = match kept {
+            Keeping::Refused(size) => Some(self.least_refused.map_or(size, |r| r.min(size))),
+            _ => self.least_refused,
+        };
         match kept {
-            Keeping::Kept => *self = Self { ops, mode: Some(mode), refused: None },
+            Keeping::Kept => *self = Self { ops, mode: Some(mode), refused: None, least_refused },
             Keeping::Refused(size) if self.refused.is_some_and(|r| size < r) || self.mode.is_none() => {
-                *self = Self { ops, mode: Some(mode), refused: Some(size) };
+                *self = Self { ops, mode: Some(mode), refused: Some(size), least_refused };
             }
-            _ => {}
+            _ => self.least_refused = least_refused,
         }
     }
 }

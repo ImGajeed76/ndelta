@@ -2001,7 +2001,24 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
         1
     };
     let sa = encode::SaCell::new();
-    let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa));
+    let over_cap: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
+    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa, &over_cap[k]));
+    // A level above the default that codes only its own body, where its cap refused a smaller
+    // coding for its decoding time, also codes the default level's and weighs the two within its
+    // cap (an x86 PE fzf build at level 4: its own coding without approximate copies 4x the size
+    // of level 3's, which decodes within level 4's cap). Only there: the encode of such pairs
+    // only, kept where its time is modelled.
+    if chain.len() == 1 && level > DEFAULT_LEVEL && over_cap[0].load(core::sync::atomic::Ordering::Relaxed) {
+        #[cfg(feature = "knobs")]
+        if tune::get("LOWERPRINT", 0) == 1 {
+            std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
+        }
+        let lower = Options { level: DEFAULT_LEVEL, single: false, ..options };
+        let body = encode_body(base, new, lower, &sa, &core::sync::atomic::AtomicBool::new(false));
+        if body.1.is_some() {
+            bodies.push(body);
+        }
+    }
     // Above the default level, where every body's decoding time is modelled, the level's cap
     // between them ([`encode::Config::chosen_body`]); else the smallest. Not level 2's binaries
     // (its own body and level 1's): there the model put 29 of 52 bodies it refused within the
@@ -2056,7 +2073,7 @@ const THREAD_WORTH: usize = 10;
 /// A delta without its version byte, with its modelled decoding time where known (cycles
 /// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
 /// `new` comes from `sa`.
-fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -> (Vec<u8>, Option<u64>) {
+fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, over_cap: &core::sync::atomic::AtomicBool) -> (Vec<u8>, Option<u64>) {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
@@ -2088,6 +2105,9 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
             simple.as_deref(),
             (prefix, suffix),
         );
+        if index.over_cap() {
+            over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         if !index.abandoned() {
             if coded.0.len() <= LAZY_INDEX_ACCEPT {
                 return coded;
@@ -2104,6 +2124,9 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
         simple.as_deref(),
         (prefix, suffix),
     );
+    if shared.over_cap() {
+        over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     // Distant candidates can also mislead the parse: keep whichever came out smaller, where
     // both decoding times are modelled within the level's cap of the faster
     // ([`encode::Config::chosen_body`]; an ARM64 rg build at level 4: the coding from the
