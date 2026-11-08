@@ -734,6 +734,8 @@ pub struct Options {
     /// Whether text may be rewritten with the base's vocabulary (the word layer, levels 5-6).
     #[cfg_attr(not(feature = "words"), allow(dead_code))]
     words: bool,
+    /// Offers native dictionary words at identifier parts, including in lower-level trials.
+    word_parts: bool,
     /// Whether the new data is text whatever its bytes look like (the word layer's inner
     /// delta).
     text: bool,
@@ -779,6 +781,7 @@ impl Options {
             corrections: true,
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
+            word_parts: level == 5,
             text: false,
             outer_work: 0,
         }
@@ -931,7 +934,7 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        let cfg = encode::Config::level(self.level).with_outer_work(self.outer_work);
+        let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work);
         let cfg = if self.single { cfg.single() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };

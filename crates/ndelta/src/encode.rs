@@ -1704,6 +1704,8 @@ pub(crate) struct Config {
     target_back: bool,
     /// New text may refer to the static dictionary's words ([`crate::dict`]).
     words: bool,
+    /// Offers words after underscores and at ASCII case transitions.
+    word_parts: bool,
     /// Whether small codings of text parsed for the adaptive coder are also tried in the fast
     /// layout, kept where smaller (level 4: [`FAST_TRIAL_MAX`]).
     fast_trial: bool,
@@ -2120,6 +2122,11 @@ impl Config {
         Self { fast_trial: true, ..self }
     }
 
+    /// The same with words offered at identifier parts.
+    pub(crate) fn with_word_parts(self, word_parts: bool) -> Self {
+        Self { word_parts: crate::tune::get("WORD_PARTS", usize::from(word_parts)) == 1, ..self }
+    }
+
     /// Level 4's settings from level 5's (`Options::level`): without mixed literals, small text
     /// codings also tried in the fast layout, decoding time capped at [`LEVEL4_SLOWDOWN_CAP`].
     pub(crate) fn single(self) -> Self {
@@ -2249,6 +2256,7 @@ impl Config {
                 text_rep_enough: 0,
                 target_back: false,
                 words: false,
+                word_parts: false,
                 fast_trial: false,
                 parse_work: GREEDY_WORK,
             },
@@ -2365,6 +2373,7 @@ impl Config {
                 text_rep_enough: 0,
                 target_back: false,
                 words: true,
+                word_parts: false,
                 fast_trial: false,
                 parse_work: (0, 0),
             },
@@ -3733,7 +3742,18 @@ impl Parser<'_> {
     /// their forms. Returns the furthest node reached.
     #[allow(clippy::cast_possible_truncation)]
     fn relax_words(&mut self, j: usize, i: usize, limit: usize) -> usize {
-        if !self.dict || !crate::dict::starts_word(self.new, i) {
+        if !self.dict {
+            return 0;
+        }
+        let starts = crate::dict::starts_word(self.new, i)
+            || self.cfg.word_parts && {
+                let (before, byte) = (self.new[i - 1], self.new[i]);
+                before == b'_'
+                    || before.is_ascii_lowercase() && byte.is_ascii_uppercase()
+                    || before.is_ascii_uppercase() && byte.is_ascii_uppercase()
+                        && self.new.get(i + 1).is_some_and(u8::is_ascii_lowercase)
+            };
+        if !starts {
             return 0;
         }
         let mut found = core::mem::take(&mut self.words);
