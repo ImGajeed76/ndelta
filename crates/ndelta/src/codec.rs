@@ -1547,12 +1547,35 @@ impl PricedModel {
         let (epoch, valid) = self.len_rows_valid[coder];
         let from = if epoch == self.epoch { valid } else { 0 };
         if from < count {
-            for value in from..count {
-                self.len_rows[coder][value] = self.coded_len_price(coder, value);
-            }
+            self.make_len_prices(coder, from, count);
             self.len_rows_valid[coder] = (self.epoch, count);
         }
         &self.len_rows[coder][..count]
+    }
+
+    #[inline(never)]
+    fn make_len_prices(&mut self, coder: usize, from: usize, count: usize) {
+        if count - from >= 8 {
+            let mut parts = None;
+            let model = self.model.len_coder_ref(coder);
+            for value in from..count {
+                let cell = &self.len_cache[coder][value];
+                let (cached, epoch) = cell.get();
+                let fresh = if epoch == self.epoch {
+                    cached
+                } else {
+                    let parts = parts.get_or_insert_with(NumPrices::<{ LEN_CACHE.ilog2() as usize + 1 }>::new);
+                    let price = model.cached_price(value as u64, parts, 0);
+                    cell.set((price, self.epoch));
+                    price
+                };
+                self.len_rows[coder][value] = fresh;
+            }
+        } else {
+            for value in from..count {
+                self.len_rows[coder][value] = self.coded_len_price(coder, value);
+            }
+        }
     }
 
     /// [`Model::len_prices`] made before, unchanged since.
@@ -1703,6 +1726,48 @@ fn x86_slot_by_search(data: &[u8], i: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn length_rows_preserve_cached_prices() {
+        let mut row = super::PricedModel::new();
+        let scalar = super::PricedModel::new();
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        for epoch in 1..=3 {
+            row.model.p.visit(&mut |probs| {
+                for prob in probs {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    *prob = rng as u16;
+                }
+            });
+            row.model.epoch = epoch;
+            for coder in 0..5 {
+                for from in 0..=super::LEN_CACHE {
+                    for count in from..=super::LEN_CACHE {
+                        row.len_rows_valid[coder] = (epoch, from);
+                        for value in 0..super::LEN_CACHE {
+                            let price = row.len_coder_ref(coder).price(value as u64) + value as u32;
+                            let entry = (price, if value % 3 == 0 { epoch } else { epoch - 1 });
+                            row.len_cache[coder][value].set(entry);
+                            scalar.len_cache[coder][value].set(entry);
+                            row.len_rows[coder][value] = price;
+                        }
+                        let mut expected = row.len_rows[coder][..from].to_vec();
+                        for value in from..count {
+                            let (price, e) = scalar.len_cache[coder][value].get();
+                            expected.push(if e == epoch { price } else { row.len_coder_ref(coder).price(value as u64) });
+                        }
+                        assert_eq!(row.len_prices(coder, count), expected, "{epoch} {coder} {from} {count}");
+                        for value in count..super::LEN_CACHE {
+                            assert_eq!(row.len_cache[coder][value].get(), scalar.len_cache[coder][value].get());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn packed_priors_expand_exactly() {

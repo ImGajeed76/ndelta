@@ -171,7 +171,7 @@ impl NumCoder {
     /// [`NumCoder::price`] from prices of its parts cached in `cache` for epoch `epoch`.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn cached_price(&self, value: u64, cache: &NumPrices, epoch: u32) -> u32 {
+    pub(crate) fn cached_price<const S: usize>(&self, value: u64, cache: &NumPrices<S>, epoch: u32) -> u32 {
         let (slot, bits, mantissa) = split(value);
         let modeled = bits.min(MODELED_BITS);
         let raw = bits - modeled;
@@ -226,18 +226,18 @@ impl NumCoder {
 /// Prices of a [`NumCoder`]'s bit lengths and modeled mantissa bits, each with the epoch it
 /// was computed in.
 #[derive(Debug)]
-pub(crate) struct NumPrices {
-    slot: [core::cell::Cell<(u32, u32)>; SLOTS],
-    top: [[core::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; SLOTS],
+pub(crate) struct NumPrices<const S: usize = SLOTS> {
+    slot: [core::cell::Cell<(u32, u32)>; S],
+    top: [[core::cell::Cell<(u32, u32)>; 1 << MODELED_BITS]; S],
 }
 
 /// A price cache entry that holds no price (only ever copied into new caches).
 #[allow(clippy::declare_interior_mutable_const)]
 pub(crate) const STALE: core::cell::Cell<(u32, u32)> = core::cell::Cell::new((0, u32::MAX));
 
-impl NumPrices {
+impl<const S: usize> NumPrices<S> {
     pub(crate) fn new() -> Self {
-        Self { slot: [STALE; SLOTS], top: [const { [STALE; 1 << MODELED_BITS] }; SLOTS] }
+        Self { slot: [STALE; S], top: [const { [STALE; 1 << MODELED_BITS] }; S] }
     }
 }
 
