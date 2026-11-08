@@ -6035,7 +6035,7 @@ impl<'a> Shared<'a> {
             let absolute = absolute_ops(ops, cursor);
             let mode = inline_flags(base, new, &absolute);
             // Without a size limit, never `None`.
-            let plain = encode_approximate(base, new, ops, cursor, mode, usize::MAX, models);
+            let plain = encode_approximate(base, new, ops, cursor, mode, (usize::MAX, None), models);
             let limit = plain.as_ref().map_or(0, |a| a.coded.len());
             let merged =
                 merge_diagonals(base, new, &absolute, true, 1, MERGE_RECENT, MERGE_SIMILAR)
@@ -6791,6 +6791,22 @@ fn approximate(
     // The other variants are tried only when the first comes close (at the fastest level,
     // only when it is as small as it must be); else each only as large as it may be.
     let first = canonical_ops(&chained, cursor);
+    // Where `clearly_pays` alone takes or refuses the candidate kept (not `priced`) and the coding
+    // is a whole delta's, a candidate it refuses for its size and time (past the cap, or too
+    // slow for what it saves) stops coding there: it would only take the place of a later one
+    // that is taken. Below the fastest level one stopped counts as coming close, for the
+    // variants; at the fastest only one that may be taken does.
+    let stopped = core::cell::Cell::new(false);
+    let plain = (best.0.len(), best_work.cost(best.0.len()));
+    let refuses = |size: usize, time: u64| {
+        !price.capped(1, time, plain.1)
+            || [Some(plain), price.faster]
+                .into_iter()
+                .flatten()
+                .any(|(other, other_time)| !pays_for_time(price.rate, (size, time + price.outer), (other, other_time + price.outer)))
+    };
+    let whole = price.cap.is_some_and(|(_, start)| start == 0);
+    let stop: Option<Refusal<'_>> = (whole && !priced).then_some((&refuses, &stopped));
     let close = if crate::tune::get("FORCE", 0) == 2 {
         usize::MAX
     } else if quick || priced {
@@ -6817,7 +6833,7 @@ fn approximate(
     let mut smallest = None;
     // The candidate to code again with plain flags where the maps predict them.
     let mut source = Retry::default();
-    let kept = keep_approximate(&mut smallest, encode_approximate(base, new, &first, cursor, first_mode, close, models), price);
+    let kept = keep_approximate(&mut smallest, encode_approximate(base, new, &first, cursor, first_mode, (close, stop), models), price);
     source.note(kept, &first, first_mode);
     // Machine code with text in it (scripts, string tables) may still be best coded as code.
     let machine = (records_family && !printable_at_least(new, PURE_TEXT_SHARE))
@@ -6826,10 +6842,10 @@ fn approximate(
         .map(|machine| canonical_owned(extend_forward(base, new, &machine), cursor));
     if let Some(machine) = &machine {
         let limit = approximate_limit(smallest.as_ref(), price, close);
-        let candidate = encode_approximate(base, new, machine, cursor, LiteralMode::Approximate, limit, models);
+        let candidate = encode_approximate(base, new, machine, cursor, LiteralMode::Approximate, (limit, stop), models);
         source.note(keep_approximate(&mut smallest, candidate, price), machine, LiteralMode::Approximate);
     }
-    if smallest.is_none() && !priced {
+    if smallest.is_none() && (quick || !stopped.get()) && !priced {
         return (best, best_work, replaced);
     }
     let (lists, variants) = later_variants(
@@ -6850,7 +6866,7 @@ fn approximate(
             continue;
         }
         let limit = approximate_limit(smallest.as_ref(), price, close);
-        let candidate = encode_approximate(base, new, variant, cursor, mode, limit, models);
+        let candidate = encode_approximate(base, new, variant, cursor, mode, (limit, stop), models);
         source.note(keep_approximate(&mut smallest, candidate, price), variant, mode);
     }
     // Where the maps predict the change flags (levels 4-6), which costs a lookup per copied
@@ -6868,7 +6884,7 @@ fn approximate(
         let ops = source.ops;
         let limit = approximate_limit(smallest.as_ref(), price, close);
         let plain = InlineModels { predicted: false, ..models };
-        keep_approximate(&mut smallest, encode_approximate(base, new, ops, cursor, mode, limit, plain), price);
+        keep_approximate(&mut smallest, encode_approximate(base, new, ops, cursor, mode, (limit, None), plain), price);
     }
     let (coding, work, passed) = clearly_smaller(best, (best_work, price), smallest, margin);
     #[cfg(feature = "knobs")]
@@ -7571,7 +7587,7 @@ fn machine_copies(
     // Each coding of canonical operations with the change flags of their absolute ones.
     let mut code = |mode: LiteralMode, ops: &[(Option<Src>, usize)]| {
         let limit = smallest.as_ref().map_or(limit, |a| a.coded.len());
-        if let Some(coded) = encode_approximate(base, new, ops, cursor, mode, limit, models)
+        if let Some(coded) = encode_approximate(base, new, ops, cursor, mode, (limit, None), models)
             && coded.coded.len() < limit
         {
             smallest = Some(coded);
@@ -7644,7 +7660,7 @@ fn scan_coding(
         let mode = inline_flags(base, new, &absolute_ops(ops, cursor));
         let limit = coded.len() * 100 / (100 + RACE_MARGIN);
         if let Some(separated) =
-            encode_approximate(base, new, ops, cursor, mode, limit, InlineModels::PLAIN)
+            encode_approximate(base, new, ops, cursor, mode, (limit, None), InlineModels::PLAIN)
             && separated.coded.len() < limit
         {
             return (separated.coded, Layout::Separated);
@@ -7939,7 +7955,7 @@ fn encode_inline(
     models: InlineModels,
 ) -> Vec<u8> {
     let enc = Encoder::new(inline_header(models, 16 + new.len() / 8));
-    write_inline(base, new, ops, cursor, enc, None, usize::MAX, models).unwrap_or_default().0
+    write_inline(base, new, ops, cursor, enc, None, Limits::size(usize::MAX), models).unwrap_or_default().0
 }
 
 /// Inline codings with fewer dictionary words are made without them, and the fast layout's
@@ -8006,10 +8022,11 @@ fn write_inline(
     cursor: usize,
     mut enc: Encoder,
     mut approx: Option<crate::approx::Approx>,
-    limit: usize,
+    limit: Limits<'_>,
     models: InlineModels,
 ) -> Option<(Vec<u8>, crate::approx::Work)> {
     let start = enc.len();
+    let mut checked = 0u32;
     let mut model = model();
     model.set_up(models, base, new.len());
     model.seed_literals(base);
@@ -8053,7 +8070,8 @@ fn write_inline(
                 stats::op_log(i as u32, len as u32, enc.bits() - before);
             }
         }
-        if enc.len() > limit {
+        checked += 1;
+        if enc.len() > limit.size || (checked.is_multiple_of(32) && limit.passed(enc.len(), approx.as_ref())) {
             give(&mut model);
             give_approx(approx);
             return None;
@@ -8160,7 +8178,7 @@ fn encode_separated(
             &diffs,
             LiteralMode::Diffs,
             cursor,
-            usize::MAX,
+            Limits::size(usize::MAX),
             InlineModels::PLAIN,
         )
     } else {
@@ -8171,7 +8189,7 @@ fn encode_separated(
             &bytes,
             LiteralMode::Raw,
             cursor,
-            usize::MAX,
+            Limits::size(usize::MAX),
             InlineModels::PLAIN,
         )
     }
@@ -8181,13 +8199,14 @@ fn encode_separated(
 
 /// Codes `ops` whose base copies may differ from the base, with approximate copies; `None`
 /// as soon as the output would exceed `limit` bytes.
+#[allow(clippy::too_many_arguments)]
 fn encode_approximate(
     base: &[u8],
     new: &[u8],
     ops: &[(Option<Src>, usize)],
     cursor: usize,
     mode: LiteralMode,
-    limit: usize,
+    (limit, stop): (usize, Option<Refusal<'_>>),
     models: InlineModels,
 ) -> Option<Approximate> {
     // Research (`NDT_APXMODE=m`, for fitting [`APPROX_COSTS`]): only literal mode `m - 1`.
@@ -8202,7 +8221,6 @@ fn encode_approximate(
         }
         i += len;
     }
-    let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limit, models)?;
     let work = Work {
         layout: match (mode.inline(), models.binary) {
             (true, true) => CostLayout::InlineBinaryApprox,
@@ -8212,10 +8230,42 @@ fn encode_approximate(
         clusters: mode == LiteralMode::ApproximateClusters,
         // As `Approx::predicting` sets it.
         predicted: models.predicted && mode != LiteralMode::ApproximateClusters,
-        approx,
         ..Work::of(ops, base.len(), new.len(), false)
     };
-    Some(Approximate { coded, work })
+    let limits = Limits { size: limit, time: stop.map(|stop| (work, stop)) };
+    let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limits, models)?;
+    Some(Approximate { coded, work: Work { approx, ..work } })
+}
+
+/// Where an approximate coding stops: past `size` bytes, or where what it has coded is already
+/// refused for its size and modelled decoding time (`time`: the work of its operations, whether
+/// a coding of that size and time is refused, and what notes that it stopped there): both only
+/// grow as it codes.
+#[derive(Clone, Copy)]
+struct Limits<'s> {
+    size: usize,
+    time: Option<(Work, Refusal<'s>)>,
+}
+
+/// Whether a coding of a size and modelled decoding time is refused, and what notes that one
+/// stopped for it.
+type Refusal<'s> = (&'s dyn Fn(usize, u64) -> bool, &'s core::cell::Cell<bool>);
+
+impl Limits<'_> {
+    const fn size(size: usize) -> Self {
+        Self { size, time: None }
+    }
+
+    /// Whether a coding of `bytes` so far, with approximate copies of `approx`, is past them.
+    fn passed(&self, bytes: usize, approx: Option<&crate::approx::Approx>) -> bool {
+        if bytes > self.size {
+            return true;
+        }
+        let Some((work, (refused, stopped))) = self.time else { return false };
+        let past = refused(bytes, Work { approx: approx.map(|a| a.work).unwrap_or_default(), ..work }.cost(bytes));
+        stopped.set(stopped.get() || past);
+        past
+    }
 }
 
 /// An approximate coding and what it costs to decode.
@@ -8232,7 +8282,7 @@ fn write_separated(
     literals: &[u8],
     mode: LiteralMode,
     cursor: usize,
-    limit: usize,
+    limit: Limits<'_>,
     models: InlineModels,
 ) -> Option<(Vec<u8>, crate::approx::Work)> {
     let mut out = Vec::with_capacity(16 + literals.len());
@@ -8262,7 +8312,7 @@ fn write_separated(
     let mut approx = approx_model(mode).map(|a| a.predicting(models.predicted));
     model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
-    let mut run = 0;
+    let (mut run, mut checked) = (0, 0u32);
     let mut i = 0;
     for &(src, len) in ops {
         match src {
@@ -8275,7 +8325,8 @@ fn write_separated(
                 if let (Some(approx), Some(offset)) = (approx.as_mut(), offset) {
                     approx.encode(&mut enc, base, offset, &new[i..i + len], i);
                 }
-                if enc.len() > limit {
+                checked += 1;
+                if enc.len() > limit.size || (checked.is_multiple_of(32) && limit.passed(enc.len(), approx.as_ref())) {
                     give(&mut model);
                     give_approx(approx);
                     return None;
