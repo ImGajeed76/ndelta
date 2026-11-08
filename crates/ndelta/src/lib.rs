@@ -954,26 +954,13 @@ pub(crate) const DEFAULT_LEVEL: u8 = 3;
 /// computing the plain delta.
 pub(crate) const CONTAINER_SURE: usize = 16;
 
-/// Level 2's model of decode time, in bytes of plain decoding (about 1.15 ns each): a fixed
-/// `DECODE_FIXED` (0.92 ms: starting up, reading and mapping the inputs), one per byte of new
-/// data, and `REBUILD_COST` per byte of streams rebuilt ([`container::encode`]'s work, on
-/// several threads). Fitted to end-to-end decodes of 481 container pairs at level 2 (office
-/// documents, PDFs, PNG images of the tuning sets): a property of the decoder, not of any link.
-const DECODE_FIXED: u128 = 800 << 10;
-/// See [`DECODE_FIXED`]: 0.75 ns per byte of work, two thirds of a plain byte.
-const REBUILD_COST: (u128, u128) = (2, 3);
-
-/// Level 2's charge on a container delta of `len` bytes whose decoder rebuilds `work` bytes of
-/// streams on the way to `new_len`: the delta is kept where its size times its modelled decode
-/// time beats the plain delta's (`len * t_container < plain * t_plain`), so the charge is the
-/// size its extra decode time is worth as a share of the plain decode (no exchange rate
-/// between bytes and seconds).
-pub(crate) fn rebuild_charge(len: usize, work: usize, new_len: usize) -> usize {
-    if tune::get("REBUILD", 1) == 0 {
-        return 0;
-    }
-    let plain_time = (new_len as u128 + DECODE_FIXED) * REBUILD_COST.1;
-    usize::try_from(len as u128 * work as u128 * REBUILD_COST.0 / plain_time).unwrap_or(usize::MAX)
+/// Level 2's charge on a container delta of `len` bytes decoding `extra` nanoseconds more slowly
+/// than the plain delta (`plain_time`, [`decode_time`]) at the level's price
+/// ([`container_price`]): what its slower decoding costs ([`slowdown_charge`]), for streams
+/// and containers that cannot pay before they are coded ([`container::encode`]).
+#[cfg(feature = "containers")]
+pub(crate) fn rebuild_charge(len: usize, extra: u64, plain_time: u64) -> usize {
+    container_price(2).map_or(0, |price| slowdown_charge(len, plain_time.saturating_add(extra), plain_time, price))
 }
 
 /// The modelled start of a decode, nanoseconds: the process and the container's
@@ -985,18 +972,28 @@ const fn decode_time(work: u64) -> u64 {
     DECODE_START + work
 }
 
-/// The price level 3 puts on a container delta's slower decoding against the delta without the
-/// layer: the level's ([`encode::SLOWDOWN_PRICE`]), on modelled decoding times (the layer's own
-/// work fitted, `container::DECODE_WORK`), rather than the 1.25x cap of its other choices, which
-/// would give the layer up nearly everywhere (container deltas are 0.04-0.55x the size of the
-/// plain ones and decode 4.7-74x as slowly; coordinator's decision 2026-11-07). So a container
-/// 27x smaller (APKs, 24x the decode) is kept and one 21% smaller at 67x the decode (PNG images)
-/// is not. Level 2 keeps its own charge ([`rebuild_charge`]); levels 4-6, which put size first,
-/// keep the smaller delta. Research: `NDT_CPRICE` (0: the smaller).
-fn container_price(level: u8) -> Option<usize> {
-    let price = tune::get("CPRICE", encode::SLOWDOWN_PRICE);
-    (level == 3 && price > 0).then_some(price)
+/// The price levels 2 and 3 put on a container delta's slower decoding against the delta
+/// without the layer, on modelled decoding times (the inner delta's, the kernel's for the
+/// output and the layer's own work fitted, `container::DECODE_WORK`), rather than the 1.25x cap
+/// of their other choices, which would give the layer up nearly everywhere (container deltas
+/// are 0.04-0.55x the size of the plain ones and decode 4.7-74x as slowly; coordinator's
+/// decision 2026-11-07). Level 3: its own price ([`encode::SLOWDOWN_PRICE`]), so a container
+/// 27x smaller (APKs, 24x the decode) is kept and one 21% smaller at 67x the decode (PNG
+/// images) is not. Level 2: price 1, the container kept where its size times its decoding time
+/// is the smaller (user's level decision, 2026-11-01). Levels 4-6, which put size first, keep
+/// the smaller delta. Research: `NDT_CPRICE` (level 3), `NDT_CPRICE2` (level 2; 0: the
+/// smaller).
+pub(crate) fn container_price(level: u8) -> Option<usize> {
+    let price = match level {
+        2 => tune::get("CPRICE2", LEVEL2_CONTAINER_PRICE),
+        3 => tune::get("CPRICE", encode::SLOWDOWN_PRICE),
+        _ => 0,
+    };
+    (price > 0).then_some(price)
 }
+
+/// See [`container_price`].
+const LEVEL2_CONTAINER_PRICE: usize = 1;
 
 /// The size [`container_price`]'s `price` charges a delta of `len` bytes decoding in `time`
 /// against one decoding in `other` (both [`decode_time`]s): it is kept where its size and the
@@ -1643,26 +1640,21 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         #[cfg(not(feature = "containers"))]
         let expand = false;
         // Level 2 codes the plain delta first, the budget a container must beat with its
-        // rebuild charge (`container::encode`; office documents' level 2 encode 22x level 1's
-        // for containers that then lost).
+        // charge for decoding more slowly (`container::encode`; office documents' level 2 encode
+        // 22x level 1's for containers that then lost).
         let level2 = options.tuned().level == 2;
         let plain = (expand && level2).then(|| plain_delta(base, new, options));
         #[cfg(feature = "containers")]
-        let budget = plain.as_ref().map_or(usize::MAX, Vec::len);
+        let budget = plain.as_ref().map(|plain| (plain.len(), decode_time(delta_work(plain, base.len(), new.len()))));
         #[cfg(feature = "containers")]
         let expanded = if expand { container::encode(base, new, options, true, budget) } else { Err(false) };
         #[cfg(not(feature = "containers"))]
-        let expanded: Result<(Vec<u8>, usize, u64, bool), bool> = Err(false);
-        // Level 2, for fast decoding, weighs the streams the decoder inflates and rebuilds:
-        // a container delta is kept where its size times its decode time is the smaller
-        // (`rebuild_charge`; an arXiv paper's PDF: 1,177,246 bytes decoded in 420 ms, through
-        // 204 MB of streams, against 1,591,311 in 13 ms plain). Level 3 puts its price on the
-        // modelled decoding time ([`container_price`]); levels 4 and up keep the containers
-        // wherever smaller.
-        let weigh = |(delta, work, time, _): (Vec<u8>, usize, u64, bool)| {
-            let weight = if level2 { rebuild_charge(delta.len(), work, new.len()) } else { 0 };
-            (delta, weight, decode_time(time))
-        };
+        let expanded: Result<(Vec<u8>, u64, bool), bool> = Err(false);
+        // Levels 2 and 3 put their price on the modelled decoding time ([`container_price`];
+        // level 2's, a size times decode time product: an arXiv paper's PDF, 1,177,246 bytes
+        // decoded in 420 ms through 204 MB of streams, against 1,591,311 in 13 ms plain); levels
+        // 4 and up keep the containers wherever smaller.
+        let weigh = |(delta, time, _): (Vec<u8>, u64, bool)| (delta, decode_time(time));
         // There, PNG images may cost more to rebuild than they save, and the documents
         // around them (an OpenDocument file's thumbnail) less: the container without them
         // too (odt edits of 295 bytes otherwise came to 22,682, plain).
@@ -1675,37 +1667,41 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // took its encode of OpenDocument spreadsheets to 1.78x).
         let price = container_price(options.tuned().level).filter(|_| expand);
         #[cfg(feature = "containers")]
-        let pngs = price.is_some() && matches!(expanded, Ok((.., true)) | Err(true));
+        let pngs = !level2 && price.is_some() && matches!(expanded, Ok((.., true)) | Err(true));
         #[cfg(feature = "containers")]
-        let expanded = expanded.ok();
+        let expanded = expanded.ok().map(weigh);
         #[cfg(not(feature = "containers"))]
-        let (expanded, without_png): (_, Option<(Vec<u8>, usize, u64)>) = (expanded.ok(), None);
-        let expanded = match (expanded.map(weigh), without_png) {
-            (Some(a), Some(b)) => Some(if b.0.len() + b.1 < a.0.len() + a.1 { b } else { a }),
-            (a, b) => a.or(b),
-        };
+        let (expanded, without_png) = (expanded.ok().map(weigh), None::<(Vec<u8>, u64)>);
         let priced = |time: u64| price.map(|price| (time, price));
-        // A container delta this much smaller than the data leaves the plain delta no chance.
         match expanded {
-            Some((expanded, weight, time)) if (expanded.len() + weight) * CONTAINER_SURE <= new.len() => (expanded, priced(time)),
+            // A container delta this much smaller than the data leaves the plain delta no chance
+            // (level 2, which coded the plain delta first, weighs them).
+            Some((expanded, time)) if !level2 && expanded.len() * CONTAINER_SURE <= new.len() => (expanded, priced(time)),
             // The table filters lost only where the container layer found streams; there the
             // filtered delta stands in for the plain one against the container delta (Go
             // programs with compressed assets: coding all three took about 1.5x two).
-            None if never_lost => (Vec::new(), None),
-            Some((expanded, 0, time)) if never_lost => (expanded, priced(time)),
+            None if never_lost && without_png.is_none() => (Vec::new(), None),
+            Some((expanded, time)) if never_lost && !level2 => (expanded, priced(time)),
             expanded => {
                 let delta = plain.unwrap_or_else(|| fallback_delta(base, new, choice, options));
                 let plain_time = decode_time(delta_work(&delta, base.len(), new.len()));
-                let pays = |(expanded, weight, time): &(Vec<u8>, usize, u64)| {
-                    let charge = price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price));
-                    expanded.len() + weight + charge < delta.len()
+                let charged = |(expanded, time): &(Vec<u8>, u64)| {
+                    expanded.len() + price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price))
                 };
                 #[cfg(feature = "containers")]
-                let without_png = || if pngs { container::encode(base, new, options, false, budget).ok().map(weigh) } else { None };
+                let later = || if pngs { container::encode(base, new, options, false, budget).ok().map(weigh) } else { None };
                 #[cfg(not(feature = "containers"))]
-                let without_png = || -> Option<(Vec<u8>, usize, u64)> { None };
-                match expanded.filter(pays).or_else(|| without_png().filter(pays)) {
-                    Some((expanded, _, time)) => (expanded, priced(time)),
+                let later = || -> Option<(Vec<u8>, u64)> { None };
+                // Level 2 coded the container without PNG images too: the one charged less.
+                let best = match (expanded, without_png) {
+                    (Some(a), Some(b)) => Some(if charged(&b) < charged(&a) { b } else { a }),
+                    (a, b) => a.or(b),
+                };
+                let pays = |c: &(Vec<u8>, u64)| charged(c) < delta.len();
+                #[cfg(feature = "knobs")]
+                container_print(best.as_ref(), (delta.len(), plain_time));
+                match best.filter(pays).or_else(|| later().filter(pays)) {
+                    Some((expanded, time)) => (expanded, priced(time)),
                     None => (delta, None),
                 }
             }
@@ -1718,6 +1714,15 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             Unfiltered::Done(zstd_after(base, new, options, &delta).unwrap_or(delta))
         }
         None => Unfiltered::Done(delta),
+    }
+}
+
+/// Research (`NDT_CONTPRINT=1`): a container delta's size and modelled decoding time against the
+/// plain delta's, where the level weighs them.
+#[cfg(feature = "knobs")]
+fn container_print(container: Option<&(Vec<u8>, u64)>, (plain, plain_time): (usize, u64)) {
+    if tune::get("CONTPRINT", 0) == 1 {
+        std::eprintln!("NDTCONT {} {} {plain} {plain_time}", container.map_or(0, |c| c.0.len()), container.map_or(0, |c| c.1));
     }
 }
 

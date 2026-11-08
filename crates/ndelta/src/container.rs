@@ -201,20 +201,10 @@ fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// A PNG's plain bytes cost the decoder this many times as much to rebuild as those of
-/// documents: deflating filtered pixel rows again took about 20 ns per byte (a 4.8 MB image
-/// in 95 ms), document text 2.4–4.4.
-const PNG_REBUILD_COST: usize = 6;
-
 /// Percent of level 1's inner delta that level 2's is assumed to reach at least (see
 /// [`encode`]): 288 container pairs at level 2 had 0.178-1.0 of it (median 0.957); 15 kept
 /// every pair the container won and skipped 74% of the expanded data's coding.
 const INNER_FLOOR_PERCENT: usize = 15;
-
-/// The decoder's work rebuilding a stream of `plain` bytes, in document bytes.
-const fn rebuild_work(plain: usize, png: bool) -> usize {
-    if png { plain * PNG_REBUILD_COST } else { plain }
-}
 
 /// The container layer's own decoding work beyond its inner delta's, in thousandths of a
 /// nanosecond (as [`crate::segment_work`], cycles at 4.5 a nanosecond), for level 3's price
@@ -277,6 +267,16 @@ fn rebuild_time(kind: Kind, (level, steps): Deflating, plain: usize, these: usiz
         _ => ZLIB_WORK[1] * plain as u64,
     };
     PIECE_WORK + FIX_WORK * these as u64 + deflating
+}
+
+/// About what rebuilding stream `s` (compressed as `raw`) takes before it is analysed: deflating
+/// it again at zlib's per-byte cost for the level its header names ([`ZLIB_WORK`]; a PNG's zlib
+/// header, else the default levels' cost).
+fn likely_rebuild_time(s: &Stream, raw: &[u8]) -> u64 {
+    let header = if s.kind.png() { idat_chunks(raw, 4).and_then(|(_, _, zlib)| zlib.get(1).copied()) } else { None };
+    // FLEVEL 3: zlib's levels 7-9.
+    let slow = usize::from(header.is_some_and(|flg| flg >> 6 == 3));
+    PIECE_WORK + ZLIB_WORK[slow] * s.plain.len() as u64
 }
 
 /// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
@@ -1167,17 +1167,17 @@ fn write_remaps(
 }
 
 /// A container delta of `new` against `base`, if `new` holds deflate streams worth
-/// expanding (PNG images' only if `png`): the delta, the decoder's work for it (the bytes of
-/// streams it inflates from the base and of the new streams it deflates again), its modelled
-/// decoding time (nanoseconds as [`crate::delta_work`]: the inner delta's and the layer's own,
-/// [`DECODE_WORK`]; the start not included), and whether it expands PNG images.
+/// expanding (PNG images' only if `png`): the delta, its modelled decoding time (nanoseconds as
+/// [`crate::delta_work`]: the inner delta's and the layer's own, [`DECODE_WORK`]; the start not
+/// included), and whether it expands PNG images. `budget`: level 2's plain delta, its size and
+/// modelled decoding time, against which streams that cannot pay are not expanded.
 pub(crate) fn encode(
     base: &[u8],
     new: &[u8],
     options: Options,
     png: bool,
-    budget: usize,
-) -> Result<(Vec<u8>, usize, u64, bool), bool> {
+    budget: Option<(usize, u64)>,
+) -> Result<(Vec<u8>, u64, bool), bool> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
@@ -1201,6 +1201,8 @@ pub(crate) fn encode(
             !by_len.get(&s.len).is_some_and(|same| same.contains(&&new[s.start..s.start + s.len]))
         })
         .collect();
+    let budget = budget.filter(|_| options.tuned().level == 2);
+    let Ok((changed, least)) = weigh_early(budget, (base, &base_streams), (new, &found, changed), options) else { return Err(scan.png) };
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -1269,29 +1271,27 @@ pub(crate) fn encode(
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
-    let rebuilt: usize = works.iter().map(|w| w.0).sum();
-    let work = rebuilt + base_plain.len();
-    if beyond_budget((&base_plain, &body), work, budget, new.len(), options) {
+    if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(scan.png);
     }
     let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false).outer_work(layer * 9 / 2000));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
-        eprintln!("rebuild: new {rebuilt} base {} delta {} work {work}", base_plain.len(), inner.len());
+        eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());
     }
     let time = layer / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
     write_header(&mut out, new.len(), &manifest, scan);
     out.extend_from_slice(&inner);
-    Ok((out, work, time, scan.png))
+    Ok((out, time, scan.png))
 }
 
 /// The layer's own decoding work (thousandths of a nanosecond, [`DECODE_WORK`]) for base streams
-/// of `packed` bytes, `new_len` bytes of new data and streams rebuilt with `works` (level 2's,
-/// and their work). Its inner delta's codings are capped with it (a jar's lost its approximate
+/// of `packed` bytes, `new_len` bytes of new data and streams rebuilt in `works` (their modelled
+/// times). Its inner delta's codings are capped with it (a jar's lost its approximate
 /// copies at 4.1x the modelled cycles of the coding without them, 1.14x for the whole decode:
 /// 5,059 bytes came to 7,998).
-fn layer_work(packed: usize, new_len: usize, works: &[(usize, u64)]) -> u64 {
-    DECODE_WORK + PACKED_WORK * packed as u64 + OUT_WORK * new_len as u64 + works.iter().map(|w| w.1).sum::<u64>()
+fn layer_work(packed: usize, new_len: usize, works: &[u64]) -> u64 {
+    DECODE_WORK + PACKED_WORK * packed as u64 + OUT_WORK * new_len as u64 + works.iter().sum::<u64>()
 }
 
 /// The kernel's share of the layer's decoding work (thousandths of a nanosecond, as
@@ -1313,37 +1313,111 @@ const KERNEL_LAYER_WORK: u64 = 418_539_556;
 const KERNEL_BASE_PLAIN_WORK: u64 = 255;
 const KERNEL_NEW_PLAIN_WORK: u64 = 121;
 
-/// Whether level 2 would refuse a container whose expanded data is `plains` (base, new) and
-/// whose decoder rebuilds `work` bytes, against `budget`, the plain delta. Before the inner
-/// delta, level 1's of the same data bounds it from below (no level 2 inner delta was under
-/// 0.178 of it, 288 container pairs): where the charge and that bound already reach the plain
-/// delta and the container could not be sure (`CONTAINER_SURE`), it is not coded.
-fn beyond_budget((base, new): (&[u8], &[u8]), work: usize, budget: usize, new_len: usize, options: Options) -> bool {
-    if options.tuned().level != 2 || budget == usize::MAX {
+/// Whether level 2 charges PNG image stream `s` in `new` its compressed size or more for its
+/// rebuild ([`crate::rebuild_charge`], its likely time, [`likely_rebuild_time`]) on a delta of
+/// the plain one's size (`budget`): then it cannot pay even if its delta came to nothing, and is
+/// not expanded (a 382 KB PNG of 5.6 MB pixels took the corrections predictor 8.4 s, and then
+/// lost; 1 of 98 tuning PNG images pays even at level 3). Other streams are weighed with the
+/// container ([`cannot_pay`]): text ones make container deltas far smaller than the plain one,
+/// so charged as if of its size, jars and APKs lost every stream at price 1, a tar.gz its
+/// 6,259x smaller delta, a zstd frame its 1 KB one.
+fn png_cannot_pay(s: &Stream, new: &[u8], budget: Option<(usize, u64)>) -> bool {
+    let raw = &new[s.start..s.start + s.len];
+    s.kind.png() && budget.is_some_and(|(len, plain_time)| crate::rebuild_charge(len, likely_rebuild_time(s, raw) / 1000, plain_time) >= raw.len())
+}
+
+/// Where level 2 weighs a container against its plain delta (`budget`): the changed streams
+/// but PNG images that cannot pay ([`png_cannot_pay`]), and the container's inner delta's least
+/// size ([`least_inner`]); `Err` where none are left or it cannot pay with its least decoding
+/// time before its streams are analysed ([`least_layer_work`]), so that they are not.
+fn weigh_early(budget: Option<(usize, u64)>, base: (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], Vec<usize>), options: Options) -> Result<(Vec<usize>, Option<usize>), ()> {
+    let Some(budget) = budget else { return Ok((changed, None)) };
+    let changed: Vec<usize> = changed.into_iter().filter(|&k| !png_cannot_pay(&found[k], new, Some(budget))).collect();
+    if changed.is_empty() {
+        return Err(());
+    }
+    let least = least_inner(base, (new, found, &changed), options);
+    if cannot_pay(least, least_layer_work((base.1, found, &changed), new.len()), budget, new.len()) {
+        return Err(());
+    }
+    Ok((changed, Some(least)))
+}
+
+/// Level 2's bound from below on a container's inner delta, before its streams are analysed:
+/// level 1's deltas of the changed streams (`changed` of `found`) against their counterparts in
+/// the base, of which no level 2 inner delta was under 0.178 (288 container pairs, level 1's
+/// delta of all the expanded data; `INNER_FLOOR_PERCENT`). Stream by stream, so that nothing
+/// is copied (a whole expanded copy took an arXiv paper's PDF from 0.96 GB to 1.5 GB), and
+/// large streams by a sample ([`LEAST_SAMPLE`]). Made once
+/// for both of [`cannot_pay`]'s checks.
+fn least_inner((base, base_streams): (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], &[usize]), options: Options) -> usize {
+    let quick = Options { level: 1, ..options.containers(false) };
+    let deltas: usize = changed
+        .iter()
+        .map(|&k| {
+            let s = &found[k];
+            let other = nearest(s, new, base_streams, base).map_or(&[][..], |k| &base_streams[k].plain[..]);
+            // Larger streams by their first `LEAST_SAMPLE` bytes, scaled to their length.
+            let (from, to) = (&other[..other.len().min(LEAST_SAMPLE)], &s.plain[..s.plain.len().min(LEAST_SAMPLE)]);
+            let delta = crate::encode_one(from, to, quick).len();
+            usize::try_from(delta as u128 * s.plain.len() as u128 / to.len().max(1) as u128).unwrap_or(usize::MAX)
+        })
+        .sum();
+    deltas * INNER_FLOOR_PERCENT / 100
+}
+
+/// The most of a stream's plain text (and of its counterpart's) [`least_inner`] codes: the
+/// memory of a 16 MiB level 1 delta, where a tar.gz's 161 MB stream took its level 2 encode
+/// from 1.0 GB to 1.7 GB.
+const LEAST_SAMPLE: usize = 16 << 20;
+
+/// The base stream [`least_inner`] codes new stream `s` against: the zip entry of the same
+/// name, else the stream of the same kind (PNG or not, any method) whose plain text is closest
+/// in length.
+fn nearest(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> Option<usize> {
+    let named = s.name.as_ref().and_then(|name| {
+        let name = &new[name.clone()];
+        base_streams.iter().position(|b| b.name.as_ref().is_some_and(|n| &base[n.clone()] == name))
+    });
+    named.or_else(|| {
+        (0..base_streams.len())
+            .filter(|&k| base_streams[k].kind.png() == s.kind.png())
+            .min_by_key(|&k| base_streams[k].plain.len().abs_diff(s.plain.len()))
+    })
+}
+
+/// The least of the layer's decoding work (thousandths of a nanosecond, [`layer_work`] and
+/// [`layer_kernel_work`]) before the streams are analysed: each changed stream rebuilt at the
+/// least cost a byte of any rebuild (corrections, [`CORRECTED_WORK`]).
+fn least_layer_work((base_streams, found, changed): (&[Stream], &[Stream], &[usize]), new_len: usize) -> u64 {
+    let rebuilt: Vec<u64> = changed.iter().map(|&k| PIECE_WORK + CORRECTED_WORK * found[k].plain.len() as u64).collect();
+    let plains: Vec<core::ops::Range<usize>> = changed.iter().map(|&k| 0..found[k].plain.len()).collect();
+    layer_work(base_streams.iter().map(|s| s.len).sum(), new_len, &rebuilt) + layer_kernel_work(base_streams, &plains)
+}
+
+/// Whether level 2 would refuse a container whose inner delta is `least` bytes at least and whose
+/// layer takes `layer` at least to decode, against `budget` (the plain delta and its decoding
+/// time): where its size and its charge for decoding more slowly ([`crate::rebuild_charge`])
+/// already reach the plain delta, it is not analysed (`layer` the least before) or not coded.
+/// Research (`NDT_BEYOND=0`): weighed only once coded (the 261 container tuning pairs: no delta
+/// changes, PDFs' encode 2.3x).
+fn cannot_pay(least: usize, layer: u64, (budget, plain_time): (usize, u64), new_len: usize) -> bool {
+    if crate::tune::get("BEYOND", 1) == 0 {
         return false;
     }
-    let quick = crate::encode_one(base, new, Options { level: 1, ..options.containers(false) });
-    let least = quick.len() * INNER_FLOOR_PERCENT / 100;
-    let floor = least + crate::rebuild_charge(least, work, new_len);
+    // Its inner delta decodes in about the plain one's time: the layer's is the difference.
+    let floor = least + crate::rebuild_charge(least, layer / 1000, plain_time);
     floor >= budget && floor.saturating_mul(crate::CONTAINER_SURE) > new_len
 }
 
 /// What rebuilds new stream `s` from its plain text (as [`corrections`]), if it is worth
 /// expanding: large corrections can cost more than they save, and then the stream stays
 /// compressed (looked at early, from an estimate, and again).
-fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, usize), threads: usize) -> Option<(Kind, Vec<u8>, (usize, u64))> {
+fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, Option<(usize, u64)>), threads: usize) -> Option<(Kind, Vec<u8>, u64)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
-    // Level 2 charges the decoder's rebuild (`crate::rebuild_charge`) on a delta about the
-    // plain one's size (`budget`): a stream charged its compressed size or more cannot pay
-    // even if its delta came to nothing, and is not looked at (a 382 KB PNG of 5.6 MB pixels
-    // took the corrections predictor 8.4 s, and then lost). A deflate stream with a base
-    // stream to follow may cost as little as following it all ([`following_work`]).
-    let charged = |work: usize| options.tuned().level == 2 && budget != usize::MAX && crate::rebuild_charge(budget, work, new.len()) >= raw.len();
-    let followable = other.is_some_and(|k| !s.kind.png() && !s.kind.other_method() && !base_streams[k].kind.png() && !base_streams[k].kind.other_method());
-    let in_full = charged(rebuild_work(s.plain.len(), s.kind.png()));
-    if in_full && (!followable || charged(following_work(0, s.plain.len()))) {
-        return None;
-    }
+    // A PNG image's rebuild is charged again with its time once known ([`png_cannot_pay`]).
+    let budget = budget.filter(|_| options.tuned().level == 2 && s.kind.png());
+    let charged = |time: u64| budget.is_some_and(|(len, plain_time)| crate::rebuild_charge(len, time / 1000, plain_time) >= raw.len());
     let sizes = core::cell::OnceCell::new();
     // Corrections only where the receiver can apply them (`Options::corrections`).
     let pays = |corrections: usize| {
@@ -1355,24 +1429,20 @@ fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (op
     };
     let slow = options.zstd_high;
     let follow = match options.tuned().level {
-        // Where a full rebuild cannot pay, only following is tried.
-        _ if in_full => Follow::Only,
         2..=4 => Follow::Any,
         _ => Follow::Exact,
     };
-    let (kind, data, work) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged), &pays)?;
-    (!charged(work.0) && (!kind.corrected() || pays(data.len()))).then_some((kind, data, work))
+    let (kind, data, time) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged), &pays)?;
+    (!charged(time) && (!kind.corrected() || pays(data.len()))).then_some((kind, data, time))
 }
 
 /// Where a stream zlib wrote is rebuilt following its base stream's tokens: levels 2 to 4,
 /// whose decoding comes first, take it whatever the exceptions cost; levels 5 and 6, whose
-/// size does, where it needs none; and a stream whose full rebuild level 2 would not pay for
-/// is expanded only so.
+/// size does, where it needs none.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Follow {
     Any,
     Exact,
-    Only,
 }
 
 /// Streams whose corrections are at least `1 / DOUBTFUL_SHARE` of their compressed bytes are
@@ -1442,48 +1512,47 @@ fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &St
 /// stream `other`: its index, the base and the stream) and its data.
 /// `pays` says whether corrections of a size would pay (asked early, from an estimate); `slow`
 /// whether rebuilds as slow as the zstd tool's high levels are allowed.
-fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, (threads, slow, follow, charged): (usize, bool, Follow, &dyn Fn(usize) -> bool), pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>, (usize, u64))> {
+fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stream)>, (threads, slow, follow, charged): (usize, bool, Follow, &dyn Fn(u64) -> bool), pays: &dyn Fn(usize) -> bool) -> Option<(Kind, Vec<u8>, u64)> {
     // The base stream is guessed from if it is a deflate stream of the same kind.
     let other = other.filter(|o| !o.2.kind.other_method() && o.2.kind.png() == s.kind.png());
     let source = other.map(|(k, base, b)| (k, base, b.start, b.len, b.kind.png(), b.plain.as_slice()));
-    let work = rebuild_work(s.plain.len(), s.kind.png());
-    // Its work and its modelled time, deflating as zlib's settings say where it does.
-    let timed = |(kind, data, deflating): (Kind, Vec<u8>, Deflating), work: usize| {
+    // Its modelled time, deflating as zlib's settings say where it does.
+    let timed = |(kind, data, deflating): (Kind, Vec<u8>, Deflating)| {
         let time = rebuild_time(kind, deflating, s.plain.len(), data.len());
-        (kind, data, (work, time))
+        (kind, data, time)
     };
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
-            Some(timed((Kind::Xz, params, (0, None)), work))
+            Some(timed((Kind::Xz, params, (0, None))))
         }
         Kind::Zstd => {
             let params = zstd_params(compressed, &s.plain, threads, slow)?;
-            Some(timed((Kind::Zstd, params.to_vec(), (params[0], None)), work))
+            Some(timed((Kind::Zstd, params.to_vec(), (params[0], None))))
         }
-        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays).map(|c| timed(c, work)),
+        Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays).map(timed),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed | Kind::ZlibFollowed => {
             match deflate_rebuild(compressed, &s.plain, source, threads, pays, Some((follow, charged)))? {
-                Rebuilt::Zlib(data, deflating) => Some(timed((Kind::Zlib, data, deflating), work)),
-                Rebuilt::Following { base, data, deflated, deflating } => {
+                Rebuilt::Zlib(data, deflating) => Some(timed((Kind::Zlib, data, deflating))),
+                Rebuilt::Following { base, data, deflating, .. } => {
                     let mut out = Vec::with_capacity(data.len() + 4);
                     write_varint(&mut out, base as u64);
                     out.extend_from_slice(&data);
-                    Some(timed((Kind::ZlibFollowed, out, deflating), following_work(deflated, s.plain.len())))
+                    Some(timed((Kind::ZlibFollowed, out, deflating)))
                 }
                 Rebuilt::Corrected(data, followed) => {
                     let (kind, data) = with_base(Kind::Corrected, Kind::Followed, followed, data);
-                    Some(timed((kind, data, (0, None)), work))
+                    Some(timed((kind, data, (0, None))))
                 }
             }
         }
     }
 }
 
-/// The decoder's work rebuilding a stream of `plain` bytes following its base stream, of which
-/// it deflates `deflated` bytes, in document bytes ([`rebuild_work`]): taking the base's tokens
-/// and writing the blocks cost about an eighth of deflating (typescript 5.4.2 -> 5.4.3, 32 MB:
+/// A stream of `plain` bytes rebuilt following its base stream, of which it deflates `deflated`
+/// bytes, in bytes deflated: taking the base's tokens and writing the blocks cost about an
+/// eighth of deflating (typescript 5.4.2 -> 5.4.3, 32 MB:
 /// 0.12 s in all with 2.7% deflated, 0.95 s deflating all, one thread each).
 const fn following_work(deflated: usize, plain: usize) -> usize {
     deflated + plain / 8
@@ -1496,11 +1565,11 @@ const FOLLOWABLE_PART: usize = 4 << 20;
 const FOLLOW_SAVE: usize = 4096;
 
 /// How a deflate stream is rebuilt ([`deflate_rebuild`]): by zlib's settings (two bytes; and
-/// how they deflate), by them following base stream `base` (the settings and exceptions;
-/// `deflated` plain bytes deflated), or by corrections (guessing from a base stream).
+/// how they deflate), by them following base stream `base` (the settings and exceptions, and
+/// how they deflate), or by corrections (guessing from a base stream).
 enum Rebuilt {
     Zlib(Vec<u8>, Deflating),
-    Following { base: usize, data: Vec<u8>, deflated: usize, deflating: Deflating },
+    Following { base: usize, data: Vec<u8>, deflating: Deflating },
     Corrected(Vec<u8>, Option<usize>),
 }
 
@@ -1525,28 +1594,23 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 /// What rebuilds the raw deflate stream `deflate` from `plain`: zlib's settings following the
 /// base stream `source` where `follow` allows that, else zlib's settings alone, else
 /// corrections, which may guess from that base stream (then its index).
-fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, follow: Option<(Follow, &dyn Fn(usize) -> bool)>) -> Option<Rebuilt> {
+fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, follow: Option<(Follow, &dyn Fn(u64) -> bool)>) -> Option<Rebuilt> {
     if plain.len() > MAX_STREAM_PLAIN {
         return direct_recipe(deflate, plain, threads).map(|recipe| Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, None)));
     }
-    let only = follow.is_some_and(|(f, _)| f == Follow::Only);
     let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
     // Following is tried only where the text the base's tokens could cover pays for it (by
-    // `Following::followable`, from the plain texts: where only following can pay, most
-    // streams stop before their tokens are inflated; `charged`: level 2's charge on the
-    // decoder's work).
+    // `Following::followable`, from the plain texts) and level 2's charge on its least modelled
+    // time (`charged`) leaves it something to save.
     let following = match (follow, tokens.as_ref()) {
         (Some((_, charged)), Some((base_plain, base_tokens))) => ndelta_deflate::zlib::Following::new(base_plain, base_tokens.clone()).filter(|f| {
             let part = plain.len().div_ceil(threads).max(FOLLOWABLE_PART);
             let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
             let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
-            least < plain.len() && !charged(least)
+            least < plain.len() && !charged(PIECE_WORK + STEPPED_FOLLOW_WORK[0] * plain.len() as u64)
         }),
         _ => None,
     };
-    if only && following.is_none() {
-        return None;
-    }
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
         return None;
@@ -1570,11 +1634,8 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
         let extra = data.len() - 3;
         let pays = saved > 0 && extra.saturating_mul(FOLLOW_SAVE) <= saved;
         if pays && (follow != Follow::Exact || followed.exceptions.is_empty()) {
-            return Some(Rebuilt::Following { base: k, data, deflated: followed.deflated, deflating: (settings.level, Some(followed.steps)) });
+            return Some(Rebuilt::Following { base: k, data, deflating: (settings.level, Some(followed.steps)) });
         }
-    }
-    if only {
-        return None;
     }
     if let Some((recipe, steps)) = ndelta_deflate::zlib::find_recipe_counted(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
         return Some(Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, Some(steps))));
@@ -2205,7 +2266,13 @@ mod tests {
         for tool in [Tool::Zlib, Tool::Chromium] {
             let settings = Settings { level: 9, tool, ..Settings::default() };
             let (base, target) = (gzip_with(&old, settings), gzip_with(&new, settings));
-            for level in [2u8, 3, 5] {
+            // Level 2 weighs the container by its decoding time first (level 9's following
+            // decodes ~250x as slowly as the plain delta here), from level 1's inner delta, which
+            // on this made-up text is ~20x level 2's: it may keep the plain delta.
+            let two = crate::encode_one(&base, &target, crate::Options::level(2));
+            assert!(two[0] != super::CONTAINER_SCAN_BYTE || first_kind(&two) == 10, "{tool:?} level 2");
+            assert_eq!(crate::decode(&base, &two).unwrap(), target, "{tool:?} level 2");
+            for level in [3u8, 5] {
                 let delta = crate::encode_one(&base, &target, crate::Options::level(level));
                 let kind = first_kind(&delta);
                 assert!(if level < 5 { kind == 10 } else { matches!(kind, 3 | 10) }, "{tool:?} level {level}: kind {kind}");
