@@ -226,7 +226,8 @@ fn prefix_lengths(sa: &[u32], rank: &[u32], (a, b): (&[u8], &[u8])) -> Vec<u16> 
         while h < m && x[h] == y[h] {
             h += 1;
         }
-        if h == m {
+        // A length carried over may reach past the piece already: it goes on across the join too.
+        if h >= m {
             while p + h < n && q + h < n && byte(p + h) == byte(q + h) {
                 h += 1;
             }
@@ -673,9 +674,7 @@ mod tests {
                 // The text as the array holds it, and its prefix lengths.
                 let held: &[u8] = if left.is_empty() { new } else { &sa.held_text };
                 let text: Vec<u8> = base.iter().chain(held).copied().collect();
-                // Where the array holds everything, its own lengths (they may stop short at the
-                // join of base and new data, where a length carried over reaches past it).
-                let lcp: Vec<u16> = if left.is_empty() { sa.lcp.clone() } else { (0..sa.sa.len())
+                let lcp: Vec<u16> = (0..sa.sa.len())
                     .map(|s| {
                         if s == 0 {
                             return 0;
@@ -683,7 +682,10 @@ mod tests {
                         let (x, y) = (&text[sa.sa[s - 1] as usize..], &text[sa.sa[s] as usize..]);
                         u16::try_from(crate::encode::match_len(x, y)).unwrap_or(u16::MAX)
                     })
-                    .collect() };
+                    .collect();
+                if left.is_empty() {
+                    assert_eq!(sa.lcp, lcp, "prefix lengths are the bytes' (also across the join)");
+                }
                 let mut out = Vec::new();
                 for floor in [0, 7_777] {
                     for (min_len, cap) in [(4, 4), (6, 16), (3, 300)] {
