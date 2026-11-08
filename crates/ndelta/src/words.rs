@@ -669,29 +669,37 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Ve
         return None;
     }
     let inner = Options { words: false, text: true, base64: false, ..options };
+    // With its modelled decoding time: the inner delta's and the layer's own.
     let layered = || {
-        let inner = crate::encode_one(&rewritten_base, &dict.rewrite(new), inner);
+        let (inner, time) = crate::encode_text_timed(&rewritten_base, &dict.rewrite(new), inner);
         // The layer holds a core delta only.
         inner.first().is_some_and(|&b| crate::is_core(b)).then(|| {
             let mut out = header(base.len(), new.len());
             out.extend_from_slice(&inner);
-            out
+            (out, time.map(|t| t + crate::encode::words_cost(base.len(), new.len())))
         })
     };
     if trial == Trial::Alone {
-        return layered();
+        return layered().map(|(delta, _)| delta);
     }
     let plain = Options { words: false, ..options };
     let level = options.tuned().level;
     let mut both = crate::parallel(2, options.job_threads(new.len(), &[level, level]), |k| match k {
         0 => layered(),
-        _ => Some(crate::encode_one(base, new, plain)),
+        _ => Some(crate::encode_text_timed(base, new, plain)),
     });
     let plain = both.pop()??;
-    Some(match both.pop()? {
-        Some(layered) if layered.len() < plain.len() => layered,
-        _ => plain,
-    })
+    let Some(layered) = both.pop()? else {
+        return Some(plain.0);
+    };
+    // Where both decoding times are modelled, the level's cap between them, as between the
+    // bodies of its levels ([`crate::encode::Config::chosen_body`]); else the smaller.
+    let chosen = match (layered.1, plain.1) {
+        (Some(lt), Some(pt)) => options.tuned().config().chosen_body(&[(layered.0.len(), lt), (plain.0.len(), pt)], base.len()),
+        _ => None,
+    };
+    let layered_kept = chosen.map_or(layered.0.len() < plain.0.len(), |k| k == 0);
+    Some(if layered_kept { layered.0 } else { plain.0 })
 }
 
 /// How the layer is tried.

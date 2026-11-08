@@ -1948,6 +1948,12 @@ fn changed_places(a: &[u8], b: &[u8], limit: usize) -> usize {
 /// nor level 2, whose deltas are for fast decoding (level 1's of a CSV were smaller but decoded
 /// half as fast).
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    encode_at_least_as_small_timed(base, new, options).0
+}
+
+/// [`encode_at_least_as_small`] and the kept body's modelled decoding time, where known (cycles
+/// beyond the start, [`encode::Config::chosen_body`]).
+fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> (Vec<u8>, Option<u64>) {
     let level = options.level.min(Options::MAX_LEVEL);
     // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
     // level 4 does: its own body and the lower levels' came within 0.07% of level 4's at 2.5x
@@ -1996,19 +2002,39 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
     };
     let sa = encode::SaCell::new();
     let bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa));
-    // Research: where every body's decoding time is modelled, the level's cap between them
-    // ([`encode::Config::chosen_body`]); else the smallest.
+    // Above the default level, where every body's decoding time is modelled, the level's cap
+    // between them ([`encode::Config::chosen_body`]); else the smallest. Not level 2's binaries
+    // (its own body and level 1's): there the model put 29 of 52 bodies it refused within the
+    // 1.25x cap, measured, 13% larger for nothing (99 tuning executables, LOG 2026-11-08 core
+    // round 23).
     let times: Option<Vec<(usize, u64)>> = bodies.iter().map(|(body, time)| time.map(|t| (body.len(), t))).collect();
-    let chosen = times.and_then(|times| options.tuned().config().chosen_body(&times, base.len()));
+    let chosen = times
+        .filter(|_| level > DEFAULT_LEVEL)
+        .and_then(|times| options.tuned().config().chosen_body(&times, base.len()));
     if let Some(k) = chosen {
-        return bodies.into_iter().nth(k).map(|(body, _)| body).unwrap_or_default();
+        return bodies.into_iter().nth(k).unwrap_or_default();
     }
     bodies
         .into_iter()
-        .map(|(body, _)| body)
         .rev()
-        .reduce(|below, body| if below.len() <= body.len() { below } else { body })
+        .reduce(|below, body| if below.0.len() <= body.0.len() { below } else { body })
         .unwrap_or_default()
+}
+
+/// [`encode_one`] of text, with the delta's modelled decoding time where it is the kept body of
+/// [`encode_at_least_as_small`] (no filter, container or stream around it: the same delta);
+/// else [`encode_one`]'s delta and no time.
+#[cfg(feature = "words")]
+pub(crate) fn encode_text_timed(base: &[u8], new: &[u8], options: Options) -> (Vec<u8>, Option<u64>) {
+    let level = options.tuned().level;
+    #[cfg(feature = "containers")]
+    let containers = options.containers && (container::has_control_bytes(new) || container::has_control_bytes(base));
+    #[cfg(not(feature = "containers"))]
+    let containers = false;
+    if level < DEFAULT_LEVEL || containers || filter::choice(base, new, level, options.jvm_maps()).is_some() {
+        return (encode_one(base, new, options), None);
+    }
+    encode_at_least_as_small_timed(base, new, options.tuned())
 }
 
 /// Inputs below this size code the bodies of [`encode_at_least_as_small`] in parallel.

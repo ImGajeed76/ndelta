@@ -5251,14 +5251,14 @@ impl<'a> Shared<'a> {
     }
 
     /// [`Shared::encode_segment`] of all of `new`, the same coding, with its modelled decoding
-    /// time (beyond the delta's start) where the bodies of the levels below are weighed by it
-    /// ([`Config::chosen_body`], research: `NDT_BODYCAP=1`; else no time, no extra work).
+    /// time (beyond the delta's start), by which the bodies of the levels below are weighed
+    /// ([`Config::chosen_body`]; research `NDT_BODYCAP=0`: no time, no extra work).
     pub(crate) fn encode_whole(&self, new: &[u8]) -> Coding {
         let (ops, cfg, inline) = self.parse(new, 0, 0);
         if self.abandoned() {
             return ((Vec::new(), Layout::Fast), None);
         }
-        let priced = crate::tune::get("BODYCAP", 0) != 0;
+        let priced = crate::tune::get("BODYCAP", 1) != 0;
         let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, inline, (true, priced), self.threads);
         (coding, timed.map(|t| t.time))
     }
@@ -7209,6 +7209,18 @@ const BINARY_APPROX_COSTS: [u64; 6] = [70_126, 167, 1_602, 0, 0, 0];
 /// kept: predicted/measured 0.77 -> 0.99 (median, out of fold by program), p10-p90 0.69-0.89 ->
 /// 0.91-1.11; the plain row there 1.01 (LOG 2026-11-07 core rounds 21-22).
 const BINARY_PREDICTED_APPROX_COSTS: [u64; 6] = [101_142, 390, 224, 0, 0, 0];
+/// The words layer's decoding beyond its inner delta's ([`crate::words`]), in cycles: building
+/// the base's dictionary, per base byte, and restoring the new data, per byte.
+#[cfg(feature = "words")]
+pub(crate) fn words_cost(base_len: usize, new_len: usize) -> u64 {
+    (WORDS_COSTS[0] * base_len as u64 + WORDS_COSTS[1] * new_len as u64) / COST_SCALE
+}
+/// [`words_cost`]'s rates in `1/COST_SCALE` cycles: 5.3 a base byte and 2.8 an output byte, the
+/// medians of one-thread cycles over 54 tuning text bases of 20 KB-19 MB (p10-p90 3.9-7.7 and
+/// 1.2-4.8; `examples/wordsdec.rs`). A 616 KB source file's layer took 5 M cycles where its
+/// inner delta took 2 M (LOG 2026-11-08 core round 23).
+#[cfg(feature = "words")]
+const WORDS_COSTS: [u64; 2] = [85, 45];
 /// Context mixing's costs beyond the mixed models' row: per literal, per table entry (the
 /// tables are sized to the output, [`crate::cm::table_bits`], and touched from fresh pages)
 /// and per segment. Context-mixing deltas predicted 0.15x -> 0.91x of their measured time
@@ -7408,13 +7420,15 @@ impl Config {
     /// level keeps: within its cap of the fastest, the smallest (weighed by the level's price
     /// where it prices its mixed models, [`Config::mixed_priced`], as the bodies differ mostly in
     /// those), the lower level on ties; `None` where the level does not cap decoding time
-    /// (then the smallest is kept). Research only (`NDT_BODYCAP=1`; `NDT_BODYPRICE=1`: priced
-    /// at every level): on 5,650 tuning text pairs the cap alone made level 5 1.0% and level 6
-    /// 3.0% larger in total, and where a lower level's body was kept the words layer's delta,
-    /// chosen by size alone above the bodies (`words::with_words`), often won and decoded more
-    /// slowly still (LOG 2026-11-07 core round 20).
+    /// (then the smallest is kept). By size alone a lower level's smaller body was kept however
+    /// slowly it decoded (an ARM64 rg build at level 4: level 3's body at 2.1x the fastest
+    /// candidate of level 4, whose own body had refused that coding). The words layer weighs
+    /// its delta against the plain one the same way ([`crate::words`]): before, where a lower
+    /// level's body was kept, the layer's delta won by size and decoded more slowly still (LOG
+    /// 2026-11-07 core round 20). Research: `NDT_BODYCAP=0` by size alone, `NDT_BODYPRICE=1`
+    /// priced at every level.
     pub(crate) fn chosen_body(self, bodies: &[(usize, u64)], base_len: usize) -> Option<usize> {
-        if crate::tune::get("BODYCAP", 0) == 0 {
+        if crate::tune::get("BODYCAP", 1) == 0 {
             return None;
         }
         let (cap, _) = capped_from(self, 0)?;
