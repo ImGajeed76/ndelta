@@ -674,7 +674,7 @@ const CRC32C: [u32; 256] = {
 /// builds) up to and including it sum to a multiple of `win` (from position `win` on, the
 /// first one after the last sync). The block ends after the symbol that holds it, padded to a
 /// byte boundary with an empty stored block. Bytes are summed in order, those of each symbol
-/// after the end of the one before.
+/// after the end of the one before; a deflate with a dictionary starts with its bytes summed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rsync {
     sum: u64,
@@ -704,6 +704,12 @@ impl Rsync {
                 self.pending |= self.sum.is_multiple_of(self.win as u64);
             }
         }
+    }
+
+    /// Starts as if `bytes` had been summed, without a sync point waiting (a dictionary: the
+    /// deflate goes on from its end as one gzip run would).
+    pub(crate) fn prime(&mut self, bytes: &[u8]) {
+        self.sum = bytes[bytes.len().saturating_sub(self.win)..].iter().map(|&b| u64::from(b)).sum();
     }
 
     /// Whether a sync point waits (then no longer).
@@ -869,6 +875,9 @@ impl<'a> Deflater<'a> {
             self.fill_window();
         }
         self.strstart += self.lookahead;
+        if let Some(r) = &mut self.rsync {
+            r.prime(&self.window[..self.strstart]);
+        }
         #[allow(clippy::cast_possible_wrap)]
         {
             self.block_start = self.strstart as isize;

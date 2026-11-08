@@ -226,6 +226,56 @@ fn pieces_with_dictionaries() {
     }
 }
 
+/// GNU gzip's `--rsyncable` sync points in pieces with dictionaries: each piece goes on from the
+/// dictionary as one gzip run would, so a block ends after a symbol exactly when the bytes up to
+/// some position in it sum to a multiple of the window (summed over the input itself, not the
+/// rolling sum the deflate keeps), as in one deflate of the whole input.
+#[test]
+fn rsyncable_pieces_with_dictionaries() {
+    use ndelta_deflate::inflate::Coding;
+    use ndelta_deflate::zlib::{Chunks, Recipe, deflate_recipe, reproduces_recipe};
+    for (tool, win) in [(Tool::GzipRsyncable, 4096), (Tool::GzipRsyncable8K, 8192)] {
+        for kind in 0..2 {
+            let input = generated(kind, 300_000);
+            let synced: Vec<bool> = (0..input.len())
+                .map(|q| q >= win && input[q + 1 - win..=q].iter().map(|&b| u64::from(b)).sum::<u64>() % win as u64 == 0)
+                .collect();
+            for level in [1, 6, 9] {
+                let settings = Settings { level, mem_level: 9, window_bits: 15, strategy: Strategy::Default, tool };
+                let size = 100_000;
+                let pieces = Recipe { settings, chunks: Some(Chunks { size, dictionary: true }) };
+                for (recipe, chunks) in [(Recipe { settings, chunks: None }, false), (pieces, true)] {
+                    let out = deflate_recipe(&input, recipe);
+                    assert!(reproduces_recipe(&input, recipe, &out));
+                    let stream = inflate_tokens(&out, 1 << 20).unwrap();
+                    assert_eq!(stream.plain, input);
+                    // Each block's symbols' plain ranges: a sync point only in the last one, and one
+                    // there before each padding (an empty stored block).
+                    let mut at = 0;
+                    let mut last = None;
+                    for b in &stream.blocks {
+                        if matches!(b.coding, Coding::Stored { len: 0, .. }) && !b.last && !(chunks && b.plain.start % size == 0) {
+                            let r: std::ops::Range<usize> = last.clone().unwrap();
+                            assert!(synced[r.clone()].contains(&true), "{recipe:?}: padding at {} without a sync point", r.end);
+                        }
+                        let n = b.tokens.len();
+                        for (k, t) in stream.tokens[b.tokens.clone()].iter().enumerate() {
+                            let len = match *t {
+                                ndelta_deflate::inflate::Token::Literal(_) => 1,
+                                ndelta_deflate::inflate::Token::Copy { len, .. } => usize::from(len),
+                            };
+                            assert!(k + 1 == n || !synced[at..at + len].contains(&true), "{recipe:?}: sync point in {}..{} inside a block", at, at + len);
+                            last = Some(at..at + len);
+                            at += len;
+                        }
+                        at = at.max(b.plain.end);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A stream deflated following a base stream of the same settings (`zlib::follow_tokens`):
 /// the encoder's exceptions, then the decoder's tokens and bytes as one deflate's, for edits
 /// that keep the length and that do not, in each tool.
