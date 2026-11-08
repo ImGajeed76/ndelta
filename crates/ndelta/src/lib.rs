@@ -592,10 +592,10 @@ pub(crate) fn delta_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
     kernel_work(new_len) + layout_work(delta, base_len, new_len)
 }
 
-/// The kernel's work for `new_len` bytes of output, nanoseconds ([`encode::KERNEL_OUT_COST`] and
-/// [`encode::KERNEL_FRESH_COST`], all of it in fresh memory, at 4.5 cycles a nanosecond). Research: `NDT_KWORK` (picoseconds a byte; 0: none).
+/// The kernel's work for `new_len` bytes of output, nanoseconds ([`encode::KERNEL_FRESH_COST`],
+/// all of it in fresh memory, at 4.5 cycles a nanosecond). Research: `NDT_KWORK` (picoseconds a byte; 0: none).
 fn kernel_work(new_len: usize) -> u64 {
-    let per_byte = tune::get("KWORK", (encode::KERNEL_OUT_COST + encode::KERNEL_FRESH_COST) * 1000 * 2 / 9 / 16) as u64;
+    let per_byte = tune::get("KWORK", encode::KERNEL_FRESH_COST * 1000 * 2 / 9 / 16) as u64;
     per_byte * new_len as u64 / 1000
 }
 

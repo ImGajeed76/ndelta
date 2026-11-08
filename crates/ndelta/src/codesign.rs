@@ -519,12 +519,12 @@ pub(crate) mod tests {
     #[test]
     fn hashes_left_to_the_decoder() {
         let base = signed(5, 40, 0);
-        // A small delta of 40 signed pages keeps them up to level 4: hashing would slow its
-        // decoding more than the level's cap allows (`Config::capped`); level 5 (4x of the whole
-        // decode, the kernel's work for its output included) takes the filter. Pages of new code
-        // (a larger delta, slower to decode) take it from level 5 too, never at levels 1-2
-        // (levels 3-4: as the price and the model decide).
-        for (seed, from, sure) in [(5, 5, 1..=6), (6, 5, 1..=2)] {
+        // A small delta of 40 signed pages keeps them up to level 5: hashing would slow its
+        // decoding more than the level's cap allows (`Config::capped`; level 5's 4x of the whole
+        // decode a library user pays, without the CLI's writing); level 6 takes the filter. Pages
+        // of new code (a larger delta, slower to decode) take it from level 5, never at levels
+        // 1-2 (levels 3-4: as the price and the model decide).
+        for (seed, from, sure) in [(5, 6, 1..=6), (6, 5, 1..=2)] {
             let new = signed(seed, 40, 24);
             for level in 1..=6 {
                 let options = crate::Options::level(level).threads(2);

@@ -5902,7 +5902,7 @@ impl<'a> Shared<'a> {
             return (coding, None);
         }
         let timed = timed.unwrap_or_else(|| Timed {
-            time: Work::coded(ops, (self.base, new), &coding, models, new.len() == self.new_len).segment_cost(coding.0.len()),
+            time: Work::coded(ops, (self.base, new), &coding, models).segment_cost(coding.0.len()),
             without: None,
         });
         (coding, Some(timed))
@@ -5992,7 +5992,7 @@ impl<'a> Shared<'a> {
         models: InlineModels,
     ) -> Coded {
         let base = self.base;
-        // Whether this coding is the whole delta (not a segment): only then do long copies become holes.
+        // Whether this coding is the whole delta (its times from the start), not a segment.
         let whole = new.len() == self.new_len;
         // Dictionary words are in the inline coding (where enough to pay for its models' 2 bytes)
         // and the fast layout; the others take them as literals. A coding without words is as it
@@ -6012,7 +6012,7 @@ impl<'a> Shared<'a> {
         // weighs here only where this coding is the whole delta (a segment's own size and time
         // are not the delta's: `price_segments` weighs it for the delta).
         let approximate = |best: (Vec<u8>, Layout), work: Option<Work>, faster, quick| -> Chosen {
-            let work = work.unwrap_or_else(|| Work::coded(ops, (base, new), &best, models, whole));
+            let work = work.unwrap_or_else(|| Work::coded(ops, (base, new), &best, models));
             if !try_approximate {
                 return (best, work, None);
             }
@@ -6092,7 +6092,7 @@ impl<'a> Shared<'a> {
             // Clustered literal contexts from level 2: at level 1 their encoding time (+7%)
             // costs 1:1 updates more than their size (-0.9%) saves.
             let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, !cfg.greedy, threads);
-            let fast_work = Work { tables, ..Work::of(ops, base.len(), new.len(), whole).with_layout(CostLayout::Fast) };
+            let fast_work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
             // The fastest level codes text in the fast layout only: the adaptive one was never
             // the quarter smaller it would have to be (2,330 tuning pairs of fair12-14 and 8
             // container pairs: the same deltas without trying it, 3-6% less encode time).
@@ -6169,7 +6169,7 @@ impl<'a> Shared<'a> {
         };
         let chosen = approximate(best, None, None, false);
         if cfg.fast_trial && chosen.0.0.len() <= FAST_TRIAL_MAX && self.looks_textual(new) {
-            return fast_if_smaller((base, new), ops, word_ops, cursor, chosen, whole);
+            return fast_if_smaller((base, new), ops, word_ops, cursor, chosen);
         }
         timed(chosen)
     }
@@ -6177,12 +6177,12 @@ impl<'a> Shared<'a> {
 
 /// `chosen`, or the fast layout's coding of `word_ops` (`ops` with their dictionary words) where
 /// smaller ([`Config::fast_trial`]).
-fn fast_if_smaller((base, new): (&[u8], &[u8]), ops: &[(Option<Src>, usize)], word_ops: &[(Option<Src>, usize)], cursor: usize, chosen: Chosen, whole: bool) -> Coded {
+fn fast_if_smaller((base, new): (&[u8], &[u8]), ops: &[(Option<Src>, usize)], word_ops: &[(Option<Src>, usize)], cursor: usize, chosen: Chosen) -> Coded {
     let (fast, tables) = crate::fast::encode_smaller(base, new, word_ops, cursor, true, 1);
     if fast.len() >= chosen.0.0.len() {
         return timed(chosen);
     }
-    let work = Work { tables, ..Work::of(ops, base.len(), new.len(), whole).with_layout(CostLayout::Fast) };
+    let work = Work { tables, ..Work::of(ops, base.len(), new.len()).with_layout(CostLayout::Fast) };
     let time = work.segment_cost(fast.len());
     ((fast, Layout::Fast), Some(Timed { time, without: None }))
 }
@@ -6822,7 +6822,7 @@ fn approximate(
     // or decode clearly faster; where `priced`, pay for their time. Segments can return to what
     // they replace ([`price_segments`]).
     let mut replaced = None;
-    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, (similar, price.cap.is_some_and(|(_, start)| start == 0)), !records_family)
+    if let Some((separated, work)) = difference_literals(base, new, &absolute, cursor, similar, !records_family)
         && forced(
             1,
             separated.len() < best.0.len()
@@ -7043,9 +7043,6 @@ pub(crate) struct Work {
     copies: u64,
     literals: u64,
     out: u64,
-    /// Output bytes in copies a writer leaves out of memory, as holes it fills from the base
-    /// ([`crate::codec::HOLE_MIN`] and longer).
-    holes: u64,
     /// Approximate copies in the cluster variant, and with flags the maps predict.
     clusters: bool,
     predicted: bool,
@@ -7058,18 +7055,12 @@ pub(crate) struct Work {
 
 impl Work {
     /// The work of `ops` (for `new_len` bytes from a `base_len`-byte base) in the inline
-    /// layout without approximate copies; with holes for its long copies if it is a `whole`
-    /// delta (a writer leaves them out of memory: not a segment's).
-    fn of(ops: &[(Option<Src>, usize)], base_len: usize, new_len: usize, whole: bool) -> Self {
-        let (mut copies, mut literals, mut holes) = (0u64, 0u64, 0u64);
+    /// layout without approximate copies.
+    fn of(ops: &[(Option<Src>, usize)], base_len: usize, new_len: usize) -> Self {
+        let (mut copies, mut literals) = (0u64, 0u64);
         for &(src, len) in ops {
             match src {
-                Some(_) => {
-                    copies += 1;
-                    if whole && len >= crate::codec::HOLE_MIN {
-                        holes += len as u64;
-                    }
-                }
+                Some(_) => copies += 1,
                 None => literals += len as u64,
             }
         }
@@ -7079,7 +7070,6 @@ impl Work {
             copies,
             literals,
             out: new_len as u64,
-            holes,
             clusters: false,
             predicted: false,
             cm_tables: 0,
@@ -7094,7 +7084,7 @@ impl Work {
     pub(crate) fn splice_time(base_len: usize, new_len: usize, inserted: usize, coded: usize) -> u64 {
         let copied = new_len - inserted;
         let ops = [(Some(Src::Base(0)), copied / 2), (None, inserted), (Some(Src::Base(0)), copied - copied / 2)];
-        Self::of(&ops, base_len, new_len, true).with_layout(CostLayout::Separated).segment_cost(coded)
+        Self::of(&ops, base_len, new_len).with_layout(CostLayout::Separated).segment_cost(coded)
     }
 
     fn with_layout(self, layout: CostLayout) -> Self {
@@ -7103,23 +7093,14 @@ impl Work {
 
     /// The work of `coded`, a coding of `ops` for `new` against `base` without approximate
     /// copies.
-    fn coded(ops: &[(Option<Src>, usize)], (base, new): (&[u8], &[u8]), coded: &(Vec<u8>, Layout), models: InlineModels, whole: bool) -> Self {
+    fn coded(ops: &[(Option<Src>, usize)], (base, new): (&[u8], &[u8]), coded: &(Vec<u8>, Layout), models: InlineModels) -> Self {
         let layout = cost_layout(&coded.0, coded.1, models);
         // The decoder sizes the tables to the coding's output (`Cm::new`).
         #[cfg(feature = "cm")]
         let cm_tables = if models.cm && layout == CostLayout::InlineModels { 1 << crate::cm::table_bits(new.len()) } else { 0 };
         #[cfg(not(feature = "cm"))]
         let cm_tables = 0;
-        Self { cm_tables, ..Self::of(ops, base.len(), new.len(), whole).with_layout(layout) }
-    }
-
-    /// Output bytes the decoder writes into fresh memory: all of an approximate coding's (its
-    /// copies differ from the base), the others' but for their holes.
-    fn fresh(&self) -> u64 {
-        match self.layout {
-            CostLayout::InlineApprox | CostLayout::SeparatedApprox | CostLayout::InlineBinaryApprox => self.out,
-            _ => self.out.saturating_sub(self.holes),
-        }
+        Self { cm_tables, ..Self::of(ops, base.len(), new.len()).with_layout(layout) }
     }
 
     /// [`Work::cost`] but for the start of the decoding and its base: a segment's share.
@@ -7157,8 +7138,7 @@ impl Work {
             + literal * self.literals
             + out * self.out
             + LARGE_OUT_COST * self.out.saturating_sub(LARGE_OUT)
-            + crate::tune::get("KOUT", KERNEL_OUT_COST) as u64 * self.out
-            + crate::tune::get("KFRESH", KERNEL_FRESH_COST) as u64 * self.fresh()
+            + crate::tune::get("KFRESH", KERNEL_FRESH_COST) as u64 * self.out
             + if self.layout == CostLayout::Fast {
                 crate::tune::get("FLOUT", FAST_LARGE_OUT_COST) as u64 * self.out.saturating_sub(LARGE_OUT)
             } else {
@@ -7238,22 +7218,24 @@ const LARGE_OUT_COST: u64 = 2;
 /// Research: `NDT_FLOUT` (0: as before).
 const FAST_LARGE_OUT_COST: usize = 13;
 /// The kernel's work per output byte, which the rows above (user space) leave out: the levels'
-/// caps and prices weigh whole decodes (coordinator's decision 2026-11-07). Every byte written
-/// is copied into the page cache and written back (on btrfs at the file's close); bytes built
-/// in fresh memory are also mapped and zeroed at first touch, and a writer leaves long copies
-/// of the base out of memory ([`Work::fresh`]). Fitted to the bare-metal Ryzen's profiles (Zen
-/// 5, Linux 7.2, btrfs; a caddy ELF decode, 52 MB: copy 0.19, writeback 0.53, maps 0.11 and
-/// page faults 0.35 cycles a byte), the fresh part scaled from this VM's measured difference
-/// (a 22 MB JSON at level 3: approximate copies 1.5 cycles a byte more than the fast coding
-/// whose copies became holes) by the machines' ratio (the VM's kernel 3.4-5.6 cycles a byte
-/// against the Ryzen's 1.2-1.6). The process's own start, exit and opens (~2 M cycles, the
-/// same for every coding of a file and absent in library use) stay out. Research: `NDT_KOUT`,
-/// `NDT_KFRESH` (0: as before).
-pub(crate) const KERNEL_OUT_COST: usize = 13;
+/// caps and prices weigh the whole decode a library user pays (coordinator's decisions
+/// 2026-11-07, 2026-11-08). The output is built in fresh memory, mapped and zeroed at first touch:
+/// every coding's output, as a library decode writes it all into its buffer. The CLI's own
+/// writing (the copy into the page cache, its writeback, and the holes its writer leaves for
+/// long copies) is not the decode's and stays out, as the process's start, exit and opens do: on
+/// 8 text deltas weighed whole, library decodes' approximate/exact ratio 1.40 was modelled 1.86
+/// with the holes, 1.49 without (LOG 2026-11-08 hist 26), and the writeback's cost per byte, the
+/// same for every coding of a file, made slower codings look closer to the fastest (an SVG at
+/// level 1 then took the separated layout, 1.7x the fast one's library decode; hist 27). Fitted
+/// to the bare-metal Ryzen's profiles (Zen 5, Linux 7.2; a caddy ELF decode, 52 MB: maps 0.11
+/// and page faults 0.35 cycles a byte), scaled from this VM's measured difference (a 22 MB JSON
+/// at level 3: approximate copies 1.5 cycles a byte more than the fast coding whose copies
+/// became holes) by the machines' ratio (the VM's kernel 3.4-5.6 cycles a byte against the
+/// Ryzen's 1.2-1.6). Research: `NDT_KFRESH` (0: none).
 pub(crate) const KERNEL_FRESH_COST: usize = 7;
 /// Approximate copies' costs: per inexact copy, byte of one (with its flag), changed byte,
 /// byte in a cluster, record position indexed and base byte searched; plain and cluster
-/// variants, and plain ones in binary contexts (refitted with the binary rows above). Plain copies
+/// variants, and plain ones in binary contexts ([`BINARY_APPROX_COSTS`]). Plain copies
 /// whose flags the maps predict (levels 4-6) look a word up in them per byte: 2.4x the plain cost
 /// per inexact byte. Those and the cluster variant fitted to one-thread decoding cycles of 403 text
 /// deltas of tuning pairs, every approximate mode forced; on 589 deltas of 329 other tuning pairs,
@@ -7715,7 +7697,7 @@ fn difference_literals(
     new: &[u8],
     absolute: &[(Option<Src>, usize)],
     cursor: usize,
-    (similar, whole): (usize, bool),
+    similar: usize,
     binary: bool,
 ) -> Option<(Vec<u8>, Work)> {
     let merged = canonical_owned(merge_diagonals(base, new, absolute, false, MIN_JOINS, MERGE_RECENT, similar)?, cursor);
@@ -7726,7 +7708,7 @@ fn difference_literals(
         .sum();
     let coded = encode_separated(base, new, &merged, literals, cursor);
     let models = InlineModels { exact_targets: binary, ..InlineModels::PLAIN };
-    let work = Work::of(&merged, base.len(), new.len(), whole).with_layout(cost_layout(&coded, Layout::Separated, models));
+    let work = Work::of(&merged, base.len(), new.len()).with_layout(cost_layout(&coded, Layout::Separated, models));
     Some((coded, work))
 }
 
@@ -8325,7 +8307,7 @@ fn encode_approximate(
         clusters: mode == LiteralMode::ApproximateClusters,
         // As `Approx::predicting` sets it.
         predicted: models.predicted && mode != LiteralMode::ApproximateClusters,
-        ..Work::of(ops, base.len(), new.len(), false)
+        ..Work::of(ops, base.len(), new.len())
     };
     let limits = Limits { size: limit, time: stop.map(|stop| (work, stop)) };
     let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limits, models)?;
