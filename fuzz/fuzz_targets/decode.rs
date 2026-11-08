@@ -276,6 +276,37 @@ fn go_base() -> &'static [u8] {
     })
 }
 
+/// An x86-64 ELF64 file whose RELA table's 128 RELATIVE entries hold their addends in their
+/// words too (a writable section after the table), for filters 6 and 11 with the addends.
+fn addends_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let (table, n) = (0x100usize, 128usize);
+        let words = table + 24 * n;
+        let addr = 0x20_0000 + words as u64;
+        let mut d = vec![0u8; table];
+        d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        d[0x12] = 62;
+        for k in 0..n as u64 {
+            d.extend([addr + 8 * k, 8, 0x40_0000 + 16 * k].iter().flat_map(|v| v.to_le_bytes()));
+        }
+        d.extend((0..n as u64).flat_map(|k| (0x40_0000 + 16 * k).to_le_bytes()));
+        let shoff = d.len();
+        d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        d[0x3a..0x3e].copy_from_slice(&[0x40, 0, 3, 0]);
+        d.extend_from_slice(&[0u8; 0x40]);
+        for fields in [[4, 0, 0, table as u64, 24 * n as u64, 24], [1, 3, addr, words as u64, 8 * n as u64, 0]] {
+            let mut header = [0u8; 0x40];
+            header[4] = fields[0] as u8;
+            for (k, at) in [(1, 8), (2, 0x10), (3, 0x18), (4, 0x20), (5, 0x38)] {
+                header[at..at + 8].copy_from_slice(&fields[k].to_le_bytes());
+            }
+            d.extend_from_slice(&header);
+        }
+        d
+    })
+}
+
 /// A little-endian ELF64 file with unwind tables for 128 functions (`.eh_frame_hdr`,
 /// `.eh_frame` with one CIE, the section names and headers), for filter 11.
 fn unwind_base() -> &'static [u8] {
@@ -511,6 +542,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(pe_reloc_base(), data);
     check_in_place(go_base(), data);
     check_in_place(unwind_base(), data);
+    check_in_place(addends_base(), data);
     check_in_place(macho_unwind_base(), data);
     check_in_place(pe_unwind_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);

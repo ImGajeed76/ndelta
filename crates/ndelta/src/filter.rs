@@ -50,6 +50,16 @@ pub(crate) const PE_UNWIND: u64 = 13;
 /// Go's function table ([`go_funcs`]): alone, or added to the ARM64, ELF or PE table filter,
 /// which then follows it.
 pub(crate) const GO_FUNCS: u64 = 16;
+/// On [`ELF_RELA`] and [`ELF_TABLES`]: the base's RELATIVE relocations hold their addends in
+/// their words, which [`addends`] codes as the difference from it; twice this, the new data's.
+pub(crate) const ADDENDS: u64 = 32;
+/// The bits added to a table filter: Go's function table and the addends of each side.
+const FLAGS: u64 = GO_FUNCS | ADDENDS | ADDENDS << 1;
+
+/// The table filter of `filter`, without the bits added to it.
+pub(crate) const fn table_filter(filter: u64) -> u64 {
+    filter & !FLAGS
+}
 
 /// RELA entries both files need for the relocation filter.
 const RELA_MIN_ENTRIES: usize = 64;
@@ -931,6 +941,102 @@ fn has_rela(data: &[u8]) -> bool {
     rela_ranges(data).iter().map(|r| (r.1 - r.0) / 24).sum::<usize>() >= RELA_MIN_ENTRIES
 }
 
+/// Where the RELATIVE relocations of an ELF64 file may have their words ([`addends`]): its
+/// relocation type for the machine (x86-64 8, `AArch64` 1027), the writable sections with data
+/// (address, file offset, size; by address) and the section headers the words must keep apart
+/// from.
+#[derive(Debug)]
+struct Relocated {
+    kind: u64,
+    sections: Vec<(usize, usize, usize)>,
+    headers: (usize, usize),
+    /// The end of the last word taken, from the end of the last RELA table on.
+    last: usize,
+}
+
+impl Relocated {
+    fn of(data: &(impl Bytes + ?Sized)) -> Option<Self> {
+        let kind = match u16_at(data, 0x12)? {
+            62 => 8,
+            183 => 1027,
+            _ => return None,
+        };
+        let after = rela_ranges(data).last()?.1;
+        let (shoff, entsize, count) = (u64_at(data, 0x28)?, u16_at(data, 0x3a)?, u16_at(data, 0x3c)?);
+        let headers = (shoff, shoff.checked_add(entsize * count)?);
+        let mut sections = Vec::new();
+        for header in (0..count).map(|k| shoff + k * entsize) {
+            // SHF_WRITE; PROGBITS, INIT_ARRAY, FINI_ARRAY, PREINIT_ARRAY.
+            if u64_at(data, header + 8)? & 1 != 0 && matches!(u32_at(data, header + 4)?, 1 | 14..=16) {
+                let (addr, offset, size) = (u64_at(data, header + 0x10)?, u64_at(data, header + 0x18)?, u64_at(data, header + 0x20)?);
+                // In address order, as linkers write them (others are left out, without a sort).
+                let apart = sections.last().is_none_or(|&(a, _, n): &(usize, usize, usize)| a + n <= addr);
+                if apart && offset.checked_add(size).is_some_and(|e| e <= data.size()) && addr.checked_add(size).is_some() {
+                    sections.push((addr, offset, size));
+                }
+            }
+        }
+        Some(Self { kind, sections, headers, last: after })
+    }
+
+    /// The file offset of the word of RELA entry `entry` (plain) if it is a RELATIVE one whose
+    /// word lies in a writable section, after the RELA tables and the last word taken and apart
+    /// from the section headers; it is then taken.
+    fn word(&mut self, entry: &[u8]) -> Option<usize> {
+        let field = |k: usize| u64::from_le_bytes(*entry[k..].first_chunk().unwrap_or(&[0; 8]));
+        if field(8) & 0xffff_ffff != self.kind {
+            return None;
+        }
+        let addr = usize::try_from(field(0)).ok()?;
+        let k = self.sections.partition_point(|s| s.0 <= addr).checked_sub(1)?;
+        let (start, offset, size) = self.sections[k];
+        let at = offset + (addr - start);
+        let end = at.checked_add(8)?;
+        (addr - start <= size.checked_sub(8)? && at >= self.last && (end <= self.headers.0 || at >= self.headers.1))
+            .then(|| {
+                self.last = end;
+                at
+            })
+    }
+}
+
+/// Codes each RELATIVE relocation's word of an ELF64 file ([`Relocated`]) as the difference
+/// from its addend (`forward`), or back: GNU ld writes the addend there as well as in the
+/// table, so that the word changes whenever its target moves (lld writes zeros there).
+pub(crate) fn addends(data: &mut [u8], forward: bool) {
+    let Some(mut words) = Relocated::of(data) else { return };
+    for (start, end) in rela_ranges(data) {
+        for at in (start..end).step_by(24) {
+            if let Some(word) = words.word(&data[at..at + 24]) {
+                let addend = u64::from_le_bytes(*data[at + 16..].first_chunk().unwrap_or(&[0; 8]));
+                addend_word(&mut data[word..word + 8], addend, forward);
+            }
+        }
+    }
+}
+
+fn addend_word(word: &mut [u8], addend: u64, forward: bool) {
+    let v = u64::from_le_bytes(*word.first_chunk().unwrap_or(&[0; 8]));
+    word.copy_from_slice(&if forward { v.wrapping_sub(addend) } else { v.wrapping_add(addend) }.to_le_bytes());
+}
+
+/// Whether more of the RELATIVE relocations' words of `data` ([`Relocated`]) hold their addend
+/// than zero, and at least [`RELA_MIN_ENTRIES`] do.
+fn holds_addends(data: &[u8]) -> bool {
+    let Some(mut words) = Relocated::of(data) else { return false };
+    let (mut same, mut zero) = (0, 0);
+    for (start, end) in rela_ranges(data) {
+        for at in (start..end).step_by(24) {
+            if let Some(word) = words.word(&data[at..at + 24]) {
+                let v = data[word..word + 8].first_chunk().copied().map(u64::from_le_bytes);
+                same += usize::from(v == data[at + 16..at + 24].first_chunk().copied().map(u64::from_le_bytes));
+                zero += usize::from(v == Some(0));
+            }
+        }
+    }
+    same > zero && same >= RELA_MIN_ENTRIES
+}
+
 /// The unwind tables of an ELF64 file ([`unwind`]): the file offset of `.eh_frame_hdr`'s
 /// table, its entries and the section's address, and the file range of `.eh_frame` and its
 /// address (addresses to 32 bits: the tables' pointers are 32-bit offsets).
@@ -1645,6 +1751,11 @@ pub(crate) struct Undo {
     pub(crate) changed: core::ops::Range<usize>,
     /// The headers [`PE_UNWIND`] reads.
     pe: Option<PeLayout>,
+    /// Where the new data's RELATIVE relocations' words may be ([`ADDENDS`]); the words of the
+    /// RELA tables restored so far with their addends, and how many are restored.
+    relocated: Option<Relocated>,
+    words: Vec<(usize, u64)>,
+    words_done: usize,
 }
 
 #[cfg(feature = "std")]
@@ -1655,7 +1766,7 @@ impl Undo {
     pub(crate) fn plan(choice: Choice, data: &(impl Bytes + ?Sized)) -> Option<Self> {
         let mut tables = Vec::new();
         let mut pe = None;
-        match choice.filter & !GO_FUNCS {
+        match table_filter(choice.filter) {
             0 => {}
             ELF_RELA => tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela))),
             ELF_TABLES => {
@@ -1709,7 +1820,33 @@ impl Undo {
             }
             go_functab(data, at)
         };
-        Some(Self { tables, restored: 0, go, records: None, records_done: 0, last: [0; GO_STEPPED.len()], changed: 0..0, pe })
+        // The words are restored after the tables that may share their bytes in the whole
+        // data's undoing: here only if none does (nor Go's records).
+        let relocated = if choice.filter & ADDENDS << 1 == 0 {
+            None
+        } else {
+            let relocated = Relocated::of(data);
+            let shared = relocated.as_ref().is_some_and(|r| {
+                tables.iter().any(|t| r.sections.iter().any(|s| s.1 < t.1 && t.0 < s.1 + s.2))
+            });
+            if shared || (relocated.is_some() && go.is_some()) {
+                return None;
+            }
+            relocated
+        };
+        Some(Self {
+            tables,
+            restored: 0,
+            go,
+            records: None,
+            records_done: 0,
+            last: [0; GO_STEPPED.len()],
+            changed: 0..0,
+            pe,
+            relocated,
+            words: Vec::new(),
+            words_done: 0,
+        })
     }
 
     /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
@@ -1726,7 +1863,16 @@ impl Undo {
             change(s, e);
             let range = &mut held[s - held_at..e - held_at];
             match table {
-                Table::Rela => rela_entries(range, false),
+                Table::Rela => {
+                    rela_entries(range, false);
+                    if let Some(relocated) = &mut self.relocated {
+                        for entry in range.as_chunks::<24>().0 {
+                            if let Some(word) = relocated.word(entry) {
+                                self.words.push((word, u64::from_le_bytes(*entry[16..].first_chunk().unwrap_or(&[0; 8]))));
+                            }
+                        }
+                    }
+                }
                 Table::Pdata => pdata_entries(range, false),
                 Table::Relocations => relocation_blocks(range, false),
                 Table::Unwind(u) => unwind_in(range, s, u, false),
@@ -1743,6 +1889,15 @@ impl Undo {
         // Go's table and records follow every table that starts before their end.
         let pending = self.tables.get(self.restored).map_or(usize::MAX, |t| t.0);
         let mut next = pending;
+        while let Some(&(at, addend)) = self.words.get(self.words_done) {
+            if at + 8 > decoded {
+                next = next.min(at);
+                break;
+            }
+            change(at, at + 8);
+            addend_word(&mut held[at - held_at..at - held_at + 8], addend, false);
+            self.words_done += 1;
+        }
         if let Some((table, count)) = self.go {
             let end = table + 8 * (count + 1);
             if self.records.is_none() {
@@ -1785,7 +1940,7 @@ pub(crate) struct Choice {
 impl Choice {
     /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone.
     pub(crate) fn apply(self, data: &mut [u8], side: usize, forward: bool) {
-        apply(self.filter, self.go[side], data, forward);
+        apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward);
     }
 
     /// `data` (`side` as for [`Choice::apply`]) with the filter applied.
@@ -1835,14 +1990,23 @@ fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     } else if crate::tune::get("UNWIND", 1) == 1 && !arm64 && has_macho_unwind(base) && has_macho_unwind(new) {
         Some(MACHO_TABLES)
     } else if crate::tune::get("UNWIND", 1) == 1 && has_unwind(base) && has_unwind(new) && (rela || !arm64) {
-        Some(ELF_TABLES)
+        Some(ELF_TABLES | addend_bits(base, new, rela))
     } else if rela {
-        Some(ELF_RELA)
+        Some(ELF_RELA | addend_bits(base, new, rela))
     } else if arm64 {
         Some(ARM64)
     } else {
         None
     }
+}
+
+/// [`ADDENDS`] for the sides whose RELATIVE relocations' words hold their addends, where both
+/// have the relocation tables.
+fn addend_bits(base: &[u8], new: &[u8], rela: bool) -> u64 {
+    if !rela || crate::tune::get("ADDENDS", 1) != 1 {
+        return 0;
+    }
+    (u64::from(holds_addends(base)) * ADDENDS) | (u64::from(holds_addends(new)) * (ADDENDS << 1))
 }
 
 /// The filter whose delta `choice`'s must beat where it can lose, if not the plain delta: the
@@ -1863,22 +2027,25 @@ pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
+    matches!(table_filter(filter), ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
 }
 
 /// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
 pub(crate) const fn never_lost(filter: u64) -> bool {
-    matches!(filter & !GO_FUNCS, ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
+    matches!(table_filter(filter), ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
 }
 
 /// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
-/// header at `go`.
-fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
+/// header at `go`, the RELATIVE relocations' words first if `with_addends` ([`addends`]).
+fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: bool) {
     let with_go = filter & GO_FUNCS != 0;
     if with_go && forward {
         go_funcs(data, go, true);
     }
-    match filter & !GO_FUNCS {
+    if with_addends && forward {
+        addends(data, true);
+    }
+    match table_filter(filter) {
         ARM64 => arm64(data, forward),
         PE_PDATA => pdata(data, forward),
         ELF_RELA => rela(data, forward),
@@ -1887,6 +2054,9 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
         ELF_TABLES => elf_tables(data, forward),
         MACHO_TABLES => macho_tables(data, forward),
         _ => {}
+    }
+    if with_addends && !forward {
+        addends(data, false);
     }
     if with_go && !forward {
         go_funcs(data, go, false);
@@ -1897,10 +2067,13 @@ fn apply(filter: u64, go: usize, data: &mut [u8], forward: bool) {
 /// and the new data after it) and the inner delta after them.
 pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
-    let with_go =
-        filter & GO_FUNCS != 0
-            && matches!(filter & !GO_FUNCS, 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND);
-    if !(ARM64..=PE_UNWIND).contains(&filter) && !with_go {
+    let with_go = filter & GO_FUNCS != 0;
+    let valid = match filter & FLAGS {
+        0 => (ARM64..=PE_UNWIND).contains(&filter),
+        GO_FUNCS => matches!(table_filter(filter), 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND),
+        _ => matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
+    };
+    if !valid {
         return Err(Error::Corrupt);
     }
     let mut go = [0; 2];
@@ -2039,21 +2212,25 @@ mod tests {
     }
 
     /// An ELF64 image: two RELA tables among filler, Go's function table between them if
-    /// `go`, the unwind tables after them if `unwind`, the section names and headers last;
-    /// with the filter's choice.
-    fn elf(rng: &mut Rng, go: bool, unwind: bool) -> (Vec<u8>, Choice) {
+    /// `go`, the unwind tables after them if `unwind`, an x86-64 image's writable data with the
+    /// RELA entries' words, most holding their addends, if `addends`, the section names and
+    /// headers last; with the filter's choice.
+    fn elf(rng: &mut Rng, go: bool, unwind: bool, addends: bool) -> (Vec<u8>, Choice) {
         let mut out = vec![0u8; 0x40];
         put(&mut out, 0, b"\x7fELF\x02\x01");
+        if addends {
+            put(&mut out, 0x12, &62u16.to_le_bytes());
+        }
         out.extend(rng.filler(3000));
         let mut ranges = Vec::new();
         let mut header = 0;
         for k in 0..2 {
             let start = out.len();
             let mut offset = 0x1000u64;
-            for _ in 0..64 + rng.below(300) {
+            for _ in 0..if addends { 200 } else { 64 } + rng.below(300) {
                 offset += 8 * rng.below(4) as u64;
                 out.extend_from_slice(&offset.to_le_bytes());
-                out.extend_from_slice(&8u64.to_le_bytes());
+                out.extend_from_slice(&(if rng.below(8) == 0 { 6u64 } else { 8 }).to_le_bytes());
                 out.extend_from_slice(&(offset * 3).to_le_bytes());
             }
             ranges.push((start, out.len()));
@@ -2063,7 +2240,29 @@ mod tests {
                 out.extend(rng.filler(5000));
             }
         }
+        let mut writable = Vec::new();
+        if addends {
+            // Offsets 0x1000 on of the entries land in the data, a few past it.
+            let start = out.len();
+            out.extend(rng.filler(0x3000));
+            let base = 0x40_0000 + start as u64 - 0x1000;
+            for &(s, e) in &ranges {
+                for at in (s..e).step_by(24) {
+                    let offset = u64::from_le_bytes(out[at..at + 8].try_into().unwrap()) + base;
+                    put(&mut out, at, &offset.to_le_bytes());
+                    let word = (offset - 0x40_0000) as usize;
+                    if rng.below(10) != 0 && word + 8 <= out.len() {
+                        let addend = out[at + 16..at + 24].to_vec();
+                        put(&mut out, word, &addend);
+                    }
+                }
+            }
+            writable.push((0, start, out.len(), 1));
+            out.extend(rng.filler(500));
+        }
         let mut sections: Vec<(u32, usize, usize, u32)> = ranges.into_iter().map(|(s, e)| (0, s, e, 4)).collect();
+        let first_writable = sections.len();
+        sections.extend(writable);
         if unwind {
             let [hdr, frames] = unwind_sections(&mut out, 64 + rng.below(300), rng);
             sections.extend([(1, hdr.0, hdr.1, 1), (15, frames.0, frames.1, 1)]);
@@ -2077,10 +2276,13 @@ mod tests {
         put(&mut out, 0x3c, &(sections.len() as u16 + 1).to_le_bytes());
         put(&mut out, 0x3e, &(sections.len() as u16).to_le_bytes());
         out.extend_from_slice(&[0u8; 0x40]);
-        for (name, start, end, kind) in sections {
+        for (k, (name, start, end, kind)) in sections.into_iter().enumerate() {
             let mut section = [0u8; 0x40];
             put(&mut section, 0, &name.to_le_bytes());
             put(&mut section, 4, &kind.to_le_bytes());
+            if addends && k == first_writable {
+                put(&mut section, 8, &3u64.to_le_bytes());
+            }
             put(&mut section, 0x10, &(0x40_0000 + start as u64).to_le_bytes());
             put(&mut section, 0x18, &(start as u64).to_le_bytes());
             put(&mut section, 0x20, &((end - start) as u64).to_le_bytes());
@@ -2088,6 +2290,7 @@ mod tests {
             out.extend_from_slice(&section);
         }
         let tables = if unwind { ELF_TABLES } else { ELF_RELA };
+        let tables = if addends { tables | ADDENDS << 1 } else { tables };
         let filter = if go { tables | GO_FUNCS } else { tables };
         (out, Choice { filter, go: [0, header] })
     }
@@ -2428,7 +2631,7 @@ mod tests {
     fn unwind_tables_come_back_and_moved_functions_read_the_same() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         for _ in 0..20 {
-            let (plain, choice) = elf(&mut rng, false, true);
+            let (plain, choice) = elf(&mut rng, false, true, false);
             assert!(has_unwind(&plain));
             let mut data = plain.clone();
             choice.apply(&mut data, 1, true);
@@ -2444,6 +2647,33 @@ mod tests {
             choice.apply(&mut data, 1, false);
             assert_eq!(data, plain);
         }
+    }
+
+    /// The addends filter finds the RELATIVE relocations' words that hold their addends, leaves
+    /// zeros there, and comes back, alone and with the tables; a side without it is unchanged.
+    #[test]
+    fn addends_come_back_and_leave_zeros() {
+        let mut rng = Rng(0x510e_527f_ade6_82d1);
+        for case in 0..20 {
+            let (plain, choice) = elf(&mut rng, false, case % 2 == 0, true);
+            assert!(holds_addends(&plain));
+            let mut data = plain.clone();
+            addends(&mut data, true);
+            let zeros = |d: &[u8]| d.as_chunks::<8>().0.iter().filter(|w| **w == [0; 8]).count();
+            assert!(zeros(&data) > zeros(&plain) + 20, "case {case}");
+            addends(&mut data, false);
+            assert_eq!(data, plain);
+            choice.apply(&mut data, 1, true);
+            choice.apply(&mut data, 1, false);
+            assert_eq!(data, plain);
+            choice.apply(&mut data, 0, true);
+            assert_eq!(addend_bits(&plain, &plain, true), ADDENDS * 3);
+            choice.apply(&mut data, 0, false);
+            assert_eq!(data, plain);
+            let (filter, _) = split(&[u8::try_from(choice.filter).unwrap(), 9]).unwrap();
+            assert_eq!(filter.filter, choice.filter);
+        }
+        assert!(split(&[ARM64 as u8 | ADDENDS as u8, 9]).is_err());
     }
 
     /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
@@ -2476,7 +2706,7 @@ mod tests {
         let mut planned = 0;
         for case in 0..400 {
             let (plain, choice) = match case % 3 {
-                0 => elf(&mut rng, case % 4 == 0, case % 6 < 3),
+                0 => elf(&mut rng, case % 4 == 0, case % 6 < 3, case % 5 < 3),
                 1 => pe(&mut rng, case % 4 == 1, case % 6 < 3),
                 _ => {
                     let n = 64 + rng.below(300);

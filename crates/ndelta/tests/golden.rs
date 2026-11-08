@@ -130,6 +130,43 @@ fn elf(entries: &[(u64, u64)], filler: &[u8]) -> Vec<u8> {
     data
 }
 
+/// An x86-64 ELF64 file as GNU ld links one: a RELA table of 300 RELATIVE entries whose words,
+/// in a writable section after it, hold their addends too, the targets from the 100th on
+/// `shift` bytes later; then `filler` and the section headers.
+fn elf_addends(shift: u64, filler: &[u8]) -> Vec<u8> {
+    let (table, n) = (0x100, 300);
+    let words = table + 24 * n;
+    let addr = 0x20_0000 + words as u64;
+    let mut data = vec![0u8; table];
+    data[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    data[0x12..0x14].copy_from_slice(&62u16.to_le_bytes());
+    let addends: Vec<u64> = (0..n as u64).map(|k| 0x40_0000 + 16 * k + if k >= 100 { shift } else { 0 }).collect();
+    for (k, &addend) in addends.iter().enumerate() {
+        for v in [addr + 8 * k as u64, 8, addend] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for &addend in &addends {
+        data.extend_from_slice(&addend.to_le_bytes());
+    }
+    data.extend_from_slice(filler);
+    let shoff = data.len();
+    data[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    data[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    data[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+    data.extend_from_slice(&[0u8; 0x40]);
+    // Type, flags, address, offset, size, entry size.
+    for fields in [[4, 0, 0, table as u64, 24 * n as u64, 24], [1, 3, addr, words as u64, 8 * n as u64, 0]] {
+        let mut header = [0u8; 0x40];
+        header[4..8].copy_from_slice(&(fields[0] as u32).to_le_bytes());
+        for (k, at) in [(1, 8), (2, 0x10), (3, 0x18), (4, 0x20), (5, 0x38)] {
+            header[at..at + 8].copy_from_slice(&fields[k].to_le_bytes());
+        }
+        data.extend_from_slice(&header);
+    }
+    data
+}
+
 /// An ELF64 file with unwind tables for 200 functions of a `seed`'s sizes, the functions from
 /// the 50th on `shift` bytes later: `.eh_frame_hdr`, `.eh_frame` (a CIE and one FDE per
 /// function), the section names and headers.
@@ -694,6 +731,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         ("gzip", gzip(&a), gzip(&a2)),
         ("elf-relocations", elf(&entries, &filler), elf(&shifted, &filler)),
         ("elf-unwind", elf_unwind(22, 0), elf_unwind(22, 40)),
+        ("elf-addends", elf_addends(0, &filler), elf_addends(0x40, &filler)),
         ("macho-unwind", macho_unwind(0), macho_unwind(24)),
         ("pe-unwind", pe_unwind(0), pe_unwind(32)),
         ("base64", base64_doc(&blob, 41), base64_doc(&blob2, 41)),

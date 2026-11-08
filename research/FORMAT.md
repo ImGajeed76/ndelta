@@ -781,12 +781,17 @@ images and then filter 7 (below), from the default level on when both base and n
 least 64 unwind records with handlers; encoders write filter 7 where they do not.
 Filter 16: Go's function table (below), at levels 1 to 3 when both base and new are
 executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11, 12 or 13 (17,
-22, 23, 27, 28, 29), which then comes after it. Filter 8: the
+22, 23, 27, 28, 29), which then comes after it. Filters 6 and 11 plus 32, 64 or 96 (38, 70,
+102, 43, 75, 107; plus 16 for Go's table: 54, 86, 118, 59, 91, 123): the words of the base's
+(32), the new data's (64) or both sides' RELATIVE relocations first coded as the difference
+from their addends (below), on the sides where more of those words hold their addend than
+zero and at least 64 do (GNU ld writes the addend there, lld zero). Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28 or 29), for filters 3 and 9 the maps
-(below), for filters 16 to 29 two varints (the offsets of Go's header in the base and in the
+**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28,
+29, or 6 or 11 plus any non-empty combination of 16, 32 and 64), for filters 3 and 9 the maps
+(below), for filters with 16 added two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
 of the filtered new data against the filtered base. Decoding: filter the base, decode the
@@ -803,6 +808,20 @@ file, not overlapping the section header table. Taken by start, a table overlapp
 earlier one is skipped. In each table, entry by entry, the offset (u64 at +0) and the addend
 (u64 at +16) become their difference from the previous entry's (wrapping; the first entry's
 from 0); the info field stays. Undone by summing.
+
+**Addends (32, 64)**, on filter 6 or 11, for a side with its bit: in an ELF64 file as filter 6
+reads it with `e_machine` (u16 at 0x12) 62 (x86-64, relocation type 8) or 183 (`AArch64`,
+type 1027), the writable data are the sections, in header order, whose flags (u64 at +8) have
+bit 0 (`SHF_WRITE`) and whose type is 1, 14, 15 or 16 (`PROGBITS` and the array kinds), with
+`sh_offset + sh_size` within the file, each kept only if its `sh_addr` is at or after the end
+(`sh_addr + sh_size`) of the last one kept. Through filter 6's tables in order (plain, before
+filter 6 rewrites them), each entry whose info field's low 32 bits are the machine's type and
+whose offset field lies in a kept section with 8 bytes before its end (by address: the last
+kept section starting at or below it) names the word at that section's `sh_offset` plus the
+offset's distance from its `sh_addr`, if that word starts at or after the end of the last
+table, and of the last word named, and lies apart from the section header table. Forward, each
+named u64 word becomes its difference from the entry's addend (wrapping), before filter 6 (and
+11's unwind tables); undone after them, by adding.
 
 **Filter 7 (PE tables)**: filter 2's rewriting of the exception table (if the image has one),
 then the base relocations: data directory 5 of a PE32+ image (`MZ`, `PE\0\0` at the u32 at
