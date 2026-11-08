@@ -181,16 +181,18 @@ impl<'a> Locator<'a> {
 /// The new data as read so far: where reading has got to, and the segments read but not yet
 /// coded (where each starts, its bytes). New data already in memory (`whole`) is read from
 /// there, not from `new`.
-struct Reader<'r, R: Read> {
+struct Reader<'r, 'w, R: Read> {
     new: &'r mut R,
-    whole: Option<&'r [u8]>,
+    whole: Option<&'w [u8]>,
     start: usize,
     total: usize,
     segment: usize,
-    pending: VecDeque<(usize, Vec<u8>)>,
+    /// Of new data in memory, the bytes there, not copies (8 workers held 2 x 8 segments of
+    /// 8 MiB copied).
+    pending: VecDeque<(usize, Cow<'w, [u8]>)>,
 }
 
-impl<'r, R: Read> Reader<'r, R> {
+impl<'w, R: Read> Reader<'_, 'w, R> {
     /// Reads segments until new position `at` has been read or the stream has ended.
     fn fill_past(&mut self, at: usize) -> io::Result<()> {
         while self.start <= at && self.start < self.total {
@@ -205,8 +207,8 @@ impl<'r, R: Read> Reader<'r, R> {
         while self.pending.len() < count && self.start < self.total {
             let want = self.segment.min(self.total - self.start);
             let window = match self.whole {
-                Some(whole) => whole[self.start..self.start + want].to_vec(),
-                None => read_window(self.new, want)?,
+                Some(whole) => Cow::Borrowed(&whole[self.start..self.start + want]),
+                None => Cow::Owned(read_window(self.new, want)?),
             };
             if window.len() != want {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -221,7 +223,7 @@ impl<'r, R: Read> Reader<'r, R> {
     /// as many as that takes): of new data in memory, the bytes there rather than a copy (a
     /// changed entry of a 5 GB zip encoded in memory was copied whole, in a buffer grown to
     /// twice its size).
-    fn take_until(&mut self, end: usize) -> io::Result<Cow<'r, [u8]>> {
+    fn take_until(&mut self, end: usize) -> io::Result<Cow<'w, [u8]>> {
         let from = self.pending.front().map_or(self.start, |p| p.0);
         // Segments start at multiples of `segment`: at least one is taken, the last ending at
         // the first multiple from `end` on, or at the end of the data.
@@ -307,7 +309,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn walk(&mut self, pending: &VecDeque<(usize, Vec<u8>)>) {
+    fn walk(&mut self, pending: &VecDeque<(usize, Cow<'_, [u8]>)>) {
         let (Some(&(first, _)), Some((last, window))) = (pending.front(), pending.back()) else { return };
         let end = last + window.len();
         self.waiting = None;
@@ -353,7 +355,7 @@ impl<'a> Walker<'a> {
 
     /// How many of the pending segments a round of up to `threads` may take: none from the
     /// first one of a planned group, or from the one holding a header not yet read in full.
-    fn round_size(&self, pending: &VecDeque<(usize, Vec<u8>)>, threads: usize) -> usize {
+    fn round_size(&self, pending: &VecDeque<(usize, Cow<'_, [u8]>)>, threads: usize) -> usize {
         let waiting = self.waiting.map_or(usize::MAX, |at| at / self.segment * self.segment);
         let limit = self.groups.front().map_or(usize::MAX, |g| g.start).min(waiting);
         pending.iter().take(threads).take_while(|p| p.0 < limit).count()
@@ -410,7 +412,7 @@ pub(crate) fn plans_groups(base: &[u8], new: &[u8], options: Options) -> bool {
 }
 
 /// `len` bytes of the pending segments from new position `at`, if they have been read.
-fn gather(pending: &VecDeque<(usize, Vec<u8>)>, at: usize, len: usize) -> Option<Vec<u8>> {
+fn gather(pending: &VecDeque<(usize, Cow<'_, [u8]>)>, at: usize, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
     for (start, window) in pending {
         let end = start + window.len();
@@ -511,7 +513,7 @@ fn write_parts(out: &mut impl Write, mut parts: Vec<Done>) -> io::Result<u64> {
 
 /// A segment for a stream worker: its index among the round's, the base index, the new
 /// data, where it starts, and its cursor if the locator placed it.
-type Job<'a> = (usize, Arc<encode::Shared<'a>>, Vec<u8>, usize, Option<usize>);
+type Job<'a> = (usize, Arc<encode::Shared<'a>>, Cow<'a, [u8]>, usize, Option<usize>);
 
 /// What a stream worker is sent: a segment, or to drop its spare tables and wait at the
 /// barrier (each worker takes exactly one of these, as the others wait).
@@ -560,7 +562,7 @@ impl<'a> Placer<'a> {
 
     /// The index for a round of `windows` (new data at `offsets`, ending at `end`) and each
     /// window's cursor if placed here (else the index's own guess).
-    fn round(&mut self, windows: &[Vec<u8>], offsets: &[usize], end: usize) -> (Arc<encode::Shared<'a>>, Vec<Option<usize>>) {
+    fn round(&mut self, windows: &[Cow<'_, [u8]>], offsets: &[usize], end: usize) -> (Arc<encode::Shared<'a>>, Vec<Option<usize>>) {
         let len = self.base.len();
         let Some(locator) = &self.locator else {
             // A whole base, indexed again after a release.
@@ -729,10 +731,10 @@ fn encode_stream_from(
                 }
                 take = 1;
             }
-            let round: Vec<(usize, Vec<u8>)> = reader.pending.drain(..take).collect();
+            let round: Vec<(usize, Cow<'_, [u8]>)> = reader.pending.drain(..take).collect();
             let offsets: Vec<usize> = round.iter().map(|r| r.0).collect();
-            let windows: Vec<Vec<u8>> = round.into_iter().map(|r| r.1).collect();
-            let end = offsets.last().map_or(0, |&o| o + windows.last().map_or(0, Vec::len));
+            let windows: Vec<Cow<'_, [u8]>> = round.into_iter().map(|r| r.1).collect();
+            let end = offsets.last().map_or(0, |&o| o + windows.last().map_or(0, |w| w.len()));
             let (shared, cursors) = placer.round(&windows, &offsets, end);
             let count = windows.len();
             for (k, (window, offset)) in windows.into_iter().zip(offsets).enumerate() {
