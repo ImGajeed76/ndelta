@@ -726,8 +726,18 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let blob = binary(31, 6000);
     let mut blob2 = blob.clone();
     blob2[3000..3100].copy_from_slice(&binary(32, 100));
+    // Entries that did not change, which level 2 leaves compressed (scan flag 256): enough
+    // of them that inflating them would be most of the decode.
+    let parts: Vec<Vec<u8>> = (0..12).map(|k| prose(60 + k, 3000)).collect();
+    let skipped = |first: &[u8]| -> Vec<u8> {
+        let entries: Vec<(String, &[u8])> = parts.iter().enumerate().map(|(k, p)| (format!("{k}.txt"), if k == 0 { first } else { &p[..] })).collect();
+        zip(&entries.iter().map(|(n, p)| (n.as_str(), *p)).collect::<Vec<_>>())
+    };
+    let mut first = parts[0].clone();
+    first.splice(2000..2000, b"one line more\n".iter().copied());
     let mut cases = vec![
         ("zip", zip_base, zip_new),
+        ("zip-skipped", skipped(&parts[0]), skipped(&first)),
         ("gzip", gzip(&a), gzip(&a2)),
         ("elf-relocations", elf(&entries, &filler), elf(&shifted, &filler)),
         ("elf-unwind", elf_unwind(22, 0), elf_unwind(22, 40)),
@@ -850,7 +860,9 @@ fn stored_deltas_decode_and_are_written_again() {
 #[test]
 fn stored_layer_deltas_decode_and_are_written_again() {
     for (name, base, new) in layer_cases() {
-        for level in [1, 3, 5] {
+        // Skipped base streams: level 2 only.
+        let levels: &[u8] = if name == "zip-skipped" { &[1, 2, 3, 5] } else { &[1, 3, 5] };
+        for &level in levels {
             let options = ndelta::Options::level(level).threads(1);
             let delta = ndelta::encode_with(&base, &new, options);
             let stored = check(&format!("{name}-{level}.delta"), &delta);

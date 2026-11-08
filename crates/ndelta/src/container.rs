@@ -68,6 +68,9 @@ struct Scan {
     /// Whether streams of up to `MAX_STREAM_PLAIN_BIG` plain bytes are expanded (a stream's
     /// changed archive entry, where one stream may be a 1.7 GB tar).
     big: bool,
+    /// Whether the header lists ranges of the base the scan passes over: base streams the new
+    /// data holds byte for byte, left compressed ([`skipped`]).
+    skips: bool,
 }
 
 impl Scan {
@@ -79,6 +82,7 @@ impl Scan {
     const FOLLOW: u64 = 32;
     const ZSTD: u64 = 64;
     const BIG: u64 = 128;
+    const SKIPS: u64 = 256;
 
     fn flags(self) -> u64 {
         (u64::from(self.xz) * Self::XZ)
@@ -89,10 +93,11 @@ impl Scan {
             | (u64::from(self.follow) * Self::FOLLOW)
             | (u64::from(self.zstd) * Self::ZSTD)
             | (u64::from(self.big) * Self::BIG)
+            | (u64::from(self.skips) * Self::SKIPS)
     }
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
-        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD | Self::BIG) != 0 {
+        if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD | Self::BIG | Self::SKIPS) != 0 {
             return Err(Error::Corrupt);
         }
         Ok(Self {
@@ -104,6 +109,7 @@ impl Scan {
             follow: flags & Self::FOLLOW != 0,
             zstd: flags & Self::ZSTD != 0,
             big: flags & Self::BIG != 0,
+            skips: flags & Self::SKIPS != 0,
         })
     }
 }
@@ -402,6 +408,8 @@ struct Stream {
     name: Option<core::ops::Range<usize>>,
     /// Whether it is a PDF's zlib stream.
     pdf: bool,
+    /// Where the scan found it (its signature) and where it went on after it.
+    scanned: core::ops::Range<usize>,
 }
 
 /// An xz stream's magic bytes.
@@ -548,19 +556,25 @@ const fn limits(scan: Scan) -> (usize, usize) {
 /// itself, and passes over those inside a stream it took.
 ///
 /// `known`: deflate streams known before (their plain text is taken without inflating).
-fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>) -> Vec<Stream> {
+/// `skips`: ranges of `data` passed over, in order (a signature in one goes on at its end).
+fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Vec<Stream> {
     let (stream_max, max_plain) = limits(scan);
-    let mut ahead = found_ahead(data, scan, threads, known);
+    let mut ahead = found_ahead(data, scan, threads, known, skips);
     let mut found = Vec::new();
     let mut total = 0;
     let mut signatures = Signatures::new(data, scan);
     let mut i = 0;
     let mut k = 0;
+    let mut skip = Skips::new(skips);
     while i < data.len() && total < max_plain {
         let Some(next) = signatures.at_or_after(i) else {
             break;
         };
         i = next;
+        if let Some(end) = skip.over(i) {
+            i = end;
+            continue;
+        }
         let left = max_plain - total;
         while ahead.get(k).is_some_and(|a| a.0 < i) {
             ahead[k].1 = None;
@@ -593,14 +607,19 @@ const PARALLEL_SCAN: usize = 1 << 16;
 /// one). Large streams' (`Scan::big`) are not: on several threads at once they would take
 /// gigabytes each. Once those found hold as much plain text as a scan takes, the rest are not
 /// tried (a scan stops there).
-fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>) -> Ahead {
+fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Ahead {
     if threads < 2 || scan.big || data.len() < PARALLEL_SCAN {
         return Vec::new();
     }
     let mut at = Vec::new();
     let mut signatures = Signatures::new(data, scan);
     let mut from = 0;
+    let mut skip = Skips::new(skips);
     while let Some(next) = signatures.at_or_after(from) {
+        if let Some(end) = skip.over(next) {
+            from = end;
+            continue;
+        }
         if may_start(data, next, scan) {
             at.push(next);
         }
@@ -624,6 +643,25 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
     at.into_iter().zip(found).collect()
 }
 
+/// Ranges a scan passes over, met in order.
+struct Skips<'a> {
+    ranges: &'a [core::ops::Range<usize>],
+}
+
+impl<'a> Skips<'a> {
+    fn new(ranges: &'a [core::ops::Range<usize>]) -> Self {
+        Self { ranges }
+    }
+
+    /// The end of the range holding `i`, if one does (`i` never less than before).
+    fn over(&mut self, i: usize) -> Option<usize> {
+        while self.ranges.first().is_some_and(|r| r.end <= i) {
+            self.ranges = &self.ranges[1..];
+        }
+        self.ranges.first().filter(|r| r.start <= i).map(|r| r.end)
+    }
+}
+
 /// Whether a stream may start at the signature at `i`: [`stream_at`]'s tests before it
 /// inflates (a PNG's first IDAT chunk starts with the zlib header).
 fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
@@ -643,7 +681,7 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
 /// and where the scan goes on after it. Any larger `left` finds the same stream.
 fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, known: Option<Known<'_>>) -> Option<(Stream, usize)> {
-    let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false }, i + len);
+    let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
     if scan.xz && data[i..].starts_with(XZ_MAGIC) {
         let (len, plain) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
         return Some(other(len, plain, Kind::Xz));
@@ -658,7 +696,7 @@ fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, 
             return None;
         }
         let (len, plain) = inflate(&zlib[2..], stream_max.min(left), None)?;
-        let stream = Stream { start: i - 4, len: end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false };
+        let stream = Stream { start: i - 4, len: end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..end };
         return (len + 6 == zlib.len()).then_some((stream, end));
     }
     let pdf = scan.pdf && data[i..].starts_with(b"stream");
@@ -669,7 +707,7 @@ fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, 
         None => inflate(&data[start..], limit.min(left), stated)?,
     };
     let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
-    (len >= MIN_STREAM).then_some((Stream { start, len, plain, kind: Kind::Deflate, name, pdf }, start + len))
+    (len >= MIN_STREAM).then_some((Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len))
 }
 
 /// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
@@ -1086,9 +1124,9 @@ impl<'a> BaseStreams<'a> {
 /// The streams of `new` and of `base`, and the scan the layer names: what `wanted` allows and
 /// either side holds (a scan without a kind finds the same streams of the other kinds).
 fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stream>, Vec<Stream>, Scan) {
-    let base_streams = streams(base, wanted, threads, None);
+    let base_streams = streams(base, wanted, threads, None, &[]);
     let known = BaseStreams::new(base, &base_streams);
-    let found = streams(new, wanted, threads, Some(&|data, limit| known.plain(data, limit)));
+    let found = streams(new, wanted, threads, Some(&|data, limit| known.plain(data, limit)), &[]);
     let all = || found.iter().chain(&base_streams);
     let used = Scan {
         xz: wanted.xz && all().any(|s| s.kind == Kind::Xz),
@@ -1099,13 +1137,14 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stre
         follow: false,
         zstd: wanted.zstd && all().any(|s| s.kind == Kind::Zstd),
         big: wanted.big,
+        skips: false,
     };
     let total: usize = all().map(|s| s.plain.len()).sum();
     if !wanted.big && (wanted.xz || wanted.zstd) && !(used.xz || used.zstd) && total >= MAX_PLAIN {
         // Without xz streams or zstd frames the scan stops at less plain text.
-        let base_streams = streams(base, used, threads, None);
+        let base_streams = streams(base, used, threads, None, &[]);
         let known = BaseStreams::new(base, &base_streams);
-        return (streams(new, used, threads, Some(&|data, limit| known.plain(data, limit))), base_streams, used);
+        return (streams(new, used, threads, Some(&|data, limit| known.plain(data, limit)), &[]), base_streams, used);
     }
     (found, base_streams, used)
 }
@@ -1114,7 +1153,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stre
 /// the length of what rebuilds it.
 type Expanded = (usize, Kind, usize, usize);
 
-fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan) {
+fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[core::ops::Range<usize>]) {
     let version2 = scan != Scan::default();
     match scan.flags() {
         0 => out.push(CONTAINER_BYTE),
@@ -1133,6 +1172,15 @@ fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: 
         }
         write_varint(out, plain as u64);
         write_varint(out, corrections as u64);
+    }
+    if scan.skips {
+        write_varint(out, skips.len() as u64);
+        let mut last = 0;
+        for r in skips {
+            write_varint(out, (r.start - last) as u64);
+            write_varint(out, r.len() as u64);
+            last = r.end;
+        }
     }
 }
 
@@ -1170,14 +1218,34 @@ fn write_remaps(
 /// expanding (PNG images' only if `png`): the delta, its modelled decoding time (nanoseconds as
 /// [`crate::delta_work`]: the inner delta's and the layer's own, [`DECODE_WORK`]; the start not
 /// included), and whether it expands PNG images. `budget`: level 2's plain delta, its size and
-/// modelled decoding time, against which streams that cannot pay are not expanded.
-pub(crate) fn encode(
-    base: &[u8],
-    new: &[u8],
-    options: Options,
-    png: bool,
-    budget: Option<(usize, u64)>,
-) -> Result<(Vec<u8>, u64, bool), bool> {
+/// modelled decoding time, against which containers that cannot pay are not coded.
+///
+/// At level 2 the base streams the new data holds byte for byte are left compressed
+/// ([`skipped`]) where the level's rule says the decoding time that saves is worth the bytes of
+/// their ranges ([`skips_pay`]); else the delta is coded again without them. Not at level 3
+/// (coordinator's decision 2026-11-08): the delta coded twice where they did not pay took office
+/// documents' encode to 1.6-1.9x; it needs a decision before the encode.
+pub(crate) fn encode(base: &[u8], new: &[u8], options: Options, png: bool, budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), bool> {
+    let skips = options.tuned().level == 2 && budget.is_some() && crate::tune::get("SKIPS", 1) != 0;
+    let failed = |e| match e {
+        Failed::Png(png) => png,
+        Failed::Retry => false,
+    };
+    match encode_with(base, new, options, (png, skips), budget) {
+        Err(Failed::Retry) => encode_with(base, new, options, (png, false), budget).map_err(failed),
+        done => done.map_err(failed),
+    }
+}
+
+/// Why [`encode_with`] gave no delta: as [`encode`]'s error (whether it expands PNG images),
+/// or the skipped streams did not pay (code again without them).
+enum Failed {
+    Png(bool),
+    Retry,
+}
+
+/// [`encode`], with skipped base streams if `skips`.
+fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
@@ -1186,9 +1254,9 @@ pub(crate) fn encode(
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
     let threads = options.thread_count();
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big }, threads);
+    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big, skips: false }, threads);
     if found.is_empty() {
-        return Err(false);
+        return Err(Failed::Png(false));
     }
     // Streams the base holds byte for byte are left as they are.
     let mut by_len: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
@@ -1201,8 +1269,10 @@ pub(crate) fn encode(
             !by_len.get(&s.len).is_some_and(|same| same.contains(&&new[s.start..s.start + s.len]))
         })
         .collect();
+    let (skips, skipped_work) = if skips { skipped((base, &mut base_streams), (new, &found), &changed, scan) } else { (Vec::new(), 0) };
+    scan.skips = !skips.is_empty();
     let budget = budget.filter(|_| options.tuned().level == 2);
-    let Ok((changed, least)) = weigh_early(budget, (base, &base_streams), (new, &found, changed), options) else { return Err(scan.png) };
+    let Ok((changed, least)) = weigh_early(budget, (base, &base_streams), (new, &found, changed), options) else { return Err(Failed::Png(scan.png)) };
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -1230,12 +1300,12 @@ pub(crate) fn encode(
     }
     drop(found);
     if manifest.is_empty() {
-        return Err(false);
+        return Err(Failed::Png(false));
     }
     body.extend_from_slice(&new[raw_from..]);
     body.extend_from_slice(&corrections);
     // The decoder's bound: corrections pay against a stream's delta, not its length.
-    if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(false); }
+    if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(Failed::Png(false)); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
     let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works) + layer_kernel_work(&base_streams, &plain_ranges);
@@ -1252,27 +1322,12 @@ pub(crate) fn encode(
             .iter()
             .map(|r| r.clone().map(|r| &new[r]))
             .collect();
-        if options.jvm_maps() {
-            let mut pairs: Vec<(usize, Maps)> = dex_pairs(&base_plains, &plains, threads)
-                .into_iter()
-                .map(|(k, maps)| (k, Maps::Dex(maps, true)))
-                .collect();
-            let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
-            pairs.extend(
-                class_pairs((&base_plains, &base_names), (&plains, &names), threads)
-                    .into_iter()
-                    .filter(|p| !taken.contains(&p.0)),
-            );
-            pairs.sort_unstable_by_key(|p| p.0);
-            pairs
-        } else {
-            Vec::new()
-        }
+        if options.jvm_maps() { jvm_pairs((&base_plains, &base_names), (&plains, &names), threads) } else { Vec::new() }
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
-        return Err(scan.png);
+        return Err(Failed::Png(scan.png));
     }
     let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false).outer_work(layer * 9 / 2000));
     #[cfg(feature = "research")]
@@ -1280,9 +1335,102 @@ pub(crate) fn encode(
         eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());
     }
     let time = layer / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
-    write_header(&mut out, new.len(), &manifest, scan);
+    write_header(&mut out, new.len(), &manifest, scan, &skips);
     out.extend_from_slice(&inner);
+    if let Some((_, plain_time)) = budget.filter(|_| scan.skips)
+        && !skips_pay((out.len(), ranges_len(new.len(), &manifest, scan, &skips)), (crate::decode_time(time), plain_time), skipped_work)
+    {
+        return Err(Failed::Retry);
+    }
     Ok((out, time, scan.png))
+}
+
+/// The base streams whose DEX and class files filter 5 remaps, with their maps: DEX files'
+/// first, then class files' not taken already.
+fn jvm_pairs(base: (&[&[u8]], &[Option<&[u8]>]), new: (&[&[u8]], &[Option<&[u8]>]), threads: usize) -> Vec<(usize, Maps)> {
+    let mut pairs: Vec<(usize, Maps)> = dex_pairs(base.0, new.0, threads)
+        .into_iter()
+        .map(|(k, maps)| (k, Maps::Dex(maps, true)))
+        .collect();
+    let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
+    pairs.extend(class_pairs(base, new, threads).into_iter().filter(|p| !taken.contains(&p.0)));
+    pairs.sort_unstable_by_key(|p| p.0);
+    pairs
+}
+
+/// The bytes `skips` add to a container delta's header.
+fn ranges_len(new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[core::ops::Range<usize>]) -> usize {
+    let (mut with, mut without) = (Vec::new(), Vec::new());
+    write_header(&mut with, new_len, manifest, scan, skips);
+    write_header(&mut without, new_len, manifest, Scan { skips: false, ..scan }, &[]);
+    with.len().saturating_sub(without.len())
+}
+
+/// Whether a container delta of `len` bytes, `ranges` of them its skipped streams' ranges,
+/// decoding in `time` (nanoseconds, [`crate::decode_time`]), beats the same without them as level
+/// 2 weighs size and decoding time against the plain delta's (`plain_time`;
+/// [`crate::rebuild_charge`]): that one `ranges` bytes smaller, decoding `saved` (thousandths of
+/// a nanosecond: inflating the skipped streams and their expanded memory) more slowly. The bytes
+/// the other one might gain as copy sources are not guessed. Research: `NDT_SKIPPAY=0` takes them
+/// wherever found, `NDT_SKIPPRINT=1` prints each.
+fn skips_pay((len, ranges): (usize, usize), (time, plain_time): (u64, u64), saved: u64) -> bool {
+    let other = len.saturating_sub(ranges);
+    let with = len + crate::rebuild_charge(len, time.saturating_sub(plain_time), plain_time);
+    let without = other + crate::rebuild_charge(other, (time + saved / 1000).saturating_sub(plain_time), plain_time);
+    #[cfg(feature = "knobs")]
+    if crate::tune::get("SKIPPRINT", 0) == 1 {
+        std::eprintln!("SKIPPAY len {len} ranges {ranges} time {time} saved {saved} plain {plain_time}: {with} against {without}");
+    }
+    with < without || crate::tune::get("SKIPPAY", 1) == 0
+}
+
+/// Base streams the new data holds byte for byte, taken out of `base_streams` (but those the
+/// new data's other streams take as their counterparts): the ranges of the base, from each run
+/// of them in the scan's order, that the decoder's scan passes over, so it does not inflate
+/// them. Unchanged entries of a zip are copied from the base's compressed bytes; their plain
+/// texts were inflated only as a source of rare copies (a jar's decode spent 62% of its
+/// instructions inflating the base). Only where the scan's plain text budget never ran short:
+/// then with less of it taken, the decoder's scan finds the same streams at every other place.
+/// Returns the ranges and the decoding work (thousandths of a nanosecond) skipping saves:
+/// inflating the skipped streams and their expanded memory ([`PACKED_WORK`],
+/// [`KERNEL_BASE_PLAIN_WORK`]).
+fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, found): (&[u8], &[Stream]), changed: &[usize], scan: Scan) -> (Vec<core::ops::Range<usize>>, u64) {
+    let (stream_max, max_plain) = limits(scan);
+    let widest = if scan.xz || scan.zstd { stream_max.max(MAX_XZ_PLAIN) } else { stream_max };
+    let total = base_streams.iter().fold(0usize, |n, s| n.saturating_add(s.plain.len()));
+    if total.saturating_add(widest) > max_plain {
+        return (Vec::new(), 0);
+    }
+    let mut by_len: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
+    for s in found {
+        by_len.entry(s.len).or_default().push(&new[s.start..s.start + s.len]);
+    }
+    let partners: alloc::collections::BTreeSet<usize> =
+        changed.iter().filter_map(|&k| counterpart(&found[k], new, base_streams, base)).collect();
+    let skip: Vec<bool> = base_streams
+        .iter()
+        .enumerate()
+        .map(|(k, b)| !partners.contains(&k) && by_len.get(&b.len).is_some_and(|same| same.contains(&&base[b.start..b.start + b.len])))
+        .collect();
+    let mut ranges: Vec<core::ops::Range<usize>> = Vec::new();
+    let mut work = 0;
+    let mut after_skipped = false;
+    for (b, &skipped) in base_streams.iter().zip(&skip) {
+        if skipped {
+            work += PACKED_WORK * b.len as u64 + KERNEL_BASE_PLAIN_WORK * b.plain.len() as u64;
+            match ranges.last_mut() {
+                Some(r) if after_skipped => r.end = b.scanned.end,
+                _ => ranges.push(b.scanned.clone()),
+            }
+        }
+        after_skipped = skipped;
+    }
+    let mut k = 0;
+    base_streams.retain(|_| {
+        k += 1;
+        !skip[k - 1]
+    });
+    (ranges, work)
 }
 
 /// The layer's own decoding work (thousandths of a nanosecond, [`DECODE_WORK`]) for base streams
@@ -1929,6 +2077,7 @@ fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
             follow: false,
             zstd: false,
             big: false,
+            skips: false,
         },
         Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
         _ => return Err(Error::Corrupt),
@@ -2031,8 +2180,9 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
     }
+    let skips = if scan.skips { read_skips(delta, &mut pos, base.len())? } else { Vec::new() };
     let threads = crate::decode_cores();
-    let mut base_streams = streams(base, scan, threads, None);
+    let mut base_streams = streams(base, scan, threads, None, &skips);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
@@ -2098,6 +2248,23 @@ pub(crate) fn decode(
         return Err(Error::Corrupt);
     }
     Ok(assemble(body, &pieces, &streams, at..split, new_len))
+}
+
+/// The skipped ranges of a container header (scan flag 256), each within a base of `base_len`
+/// bytes.
+fn read_skips(delta: &[u8], pos: &mut usize, base_len: usize) -> Result<Vec<core::ops::Range<usize>>, Error> {
+    let mut skips = Vec::new();
+    let mut last = 0usize;
+    for _ in 0..read_usize(delta, pos)? {
+        let start = last.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
+        let end = start.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
+        if end <= start || end > base_len {
+            return Err(Error::Corrupt);
+        }
+        skips.push(start..end);
+        last = end;
+    }
+    Ok(skips)
 }
 
 /// Research (`NDT_DSTAT`): plain bytes deflated again by zlib's method at `level`, as `how`
@@ -2324,15 +2491,55 @@ mod tests {
         }
         let scan = Scan { pdf: true, ..Scan::default() };
         let key = |s: &Stream| (s.start, s.len, s.plain.clone(), s.kind as u8, s.name.clone(), s.pdf);
-        let serial: Vec<_> = streams(&data, scan, 1, None).iter().map(key).collect();
+        let serial: Vec<_> = streams(&data, scan, 1, None, &[]).iter().map(key).collect();
         assert_eq!(serial.len(), 15);
         for threads in [2, 5] {
-            assert_eq!(streams(&data, scan, threads, None).iter().map(key).collect::<Vec<_>>(), serial);
+            assert_eq!(streams(&data, scan, threads, None, &[]).iter().map(key).collect::<Vec<_>>(), serial);
         }
-        let base_streams = streams(&data, scan, 1, None);
+        let base_streams = streams(&data, scan, 1, None, &[]);
         let known = BaseStreams::new(&data, &base_streams);
-        let found = streams(&data, scan, 3, Some(&|data, limit| known.plain(data, limit)));
+        let found = streams(&data, scan, 3, Some(&|data, limit| known.plain(data, limit)), &[]);
         assert_eq!(found.iter().map(key).collect::<Vec<_>>(), serial);
+    }
+
+    // The decoder's scan, passing over the ranges the encoder lists, finds exactly the base
+    // streams the encoder kept: on one thread and ahead on several.
+    #[cfg(feature = "corrections")]
+    #[test]
+    fn skipped_streams_leave_the_others_found() {
+        use super::{Scan, Stream, scan_both, skipped, streams};
+        let parts: Vec<Vec<u8>> = (0..16).map(|k| text(k, 9_000 + 700 * k as usize)).collect();
+        let build = |changed: &[usize]| {
+            let mut data = Vec::new();
+            for (k, p) in parts.iter().enumerate() {
+                let mut p = p.clone();
+                if changed.contains(&k) {
+                    p[100] ^= 1;
+                }
+                data.extend_from_slice(&zip_entry(format!("{k}.txt").as_bytes(), &p));
+                if k % 5 == 2 {
+                    data.extend_from_slice(b"PK\x03\x04 not an entry");
+                    data.extend_from_slice(&gzip(&p, 1 + k as u8 % 9));
+                }
+            }
+            data
+        };
+        let base = build(&[]);
+        let new = build(&[3, 4, 9, 15]);
+        let key = |s: &Stream| (s.start, s.len, s.plain.clone(), s.kind as u8, s.name.clone(), s.pdf);
+        for threads in [1, 3] {
+            let (found, mut base_streams, scan) = scan_both(&base, &new, Scan { pdf: true, ..Scan::default() }, threads);
+            let all = base_streams.len();
+            let changed: Vec<usize> = (0..found.len()).filter(|&k| base_streams.iter().all(|b| base[b.start..b.start + b.len] != new[found[k].start..found[k].start + found[k].len])).collect();
+            assert_eq!(changed.len(), 4);
+            let (skips, ..) = skipped((&base, &mut base_streams), (&new, &found), &changed, scan);
+            // The changed entries' counterparts are kept, the rest skipped in runs between them.
+            assert!(skips.len() >= 3 && base_streams.len() < all, "{skips:?} {}", base_streams.len());
+            for scan_threads in [1, 3] {
+                let again = streams(&base, Scan { skips: true, ..scan }, scan_threads, None, &skips);
+                assert_eq!(again.iter().map(key).collect::<Vec<_>>(), base_streams.iter().map(key).collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
@@ -2351,6 +2558,38 @@ mod tests {
         let delta = crate::encode(&base, &new);
         assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16 | 32]);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+    }
+
+    // A zip whose other entries did not change: level 2 leaves them compressed (scan flag 256),
+    // the decoder passes over them, and a damaged header fails cleanly.
+    #[test]
+    fn unchanged_entries_stay_compressed() {
+        let parts: Vec<Vec<u8>> = (0..12).map(|k| text(20 + k, 30_000)).collect();
+        let mut changed = parts[5].clone();
+        changed[10_000] = b'!';
+        let zip_of = |five: &[u8]| -> Vec<u8> {
+            parts.iter().enumerate().flat_map(|(k, p)| zip_entry(format!("{k}.txt").as_bytes(), if k == 5 { five } else { p })).collect()
+        };
+        let (base, new) = (zip_of(&parts[5]), zip_of(&changed));
+        let delta = crate::encode_with(&base, &new, crate::Options::level(2));
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        let (flags, _) = crate::read_varint(&delta[1..]).unwrap();
+        assert!(flags & super::Scan::SKIPS != 0, "{flags}");
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        // Levels 3 and 5 write no ranges.
+        for level in [3, 5] {
+            let other = crate::encode_with(&base, &new, crate::Options::level(level));
+            assert_eq!(crate::read_varint(&other[1..]).unwrap().0 & super::Scan::SKIPS, 0, "level {level}");
+        }
+        for i in 1..delta.len().min(48) {
+            for flip in [1u8, 0x80, 0xff] {
+                let mut bad = delta.clone();
+                bad[i] ^= flip;
+                if let Ok(out) = crate::decode(&base, &bad) {
+                    assert_eq!(out.len(), crate::decoded_len(base.len(), &bad).unwrap());
+                }
+            }
+        }
     }
 
     // Streams made by miniz_oxide: rebuilt from corrections.

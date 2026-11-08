@@ -1222,7 +1222,18 @@ manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain
 all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
 may then have as much plain text as its local header states (the 32-bit size, or the ZIP64
 extra field's when that is `0xffffffff`), at most 4 GiB, and other streams 256 MiB as before.
-Encoders set it for a stream's archive entries (segmented layout). Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds skipped
+ranges of the base: after the manifest, a varint `count`, then `count` pairs of varints (gap from
+the previous range's end, the first from 0; length, at least 1), each range within the base. The
+scan of the base (not of the new data) does not look inside them: a signature it finds in a range
+goes on at the range's end (also when streams are found ahead on several threads), so the
+streams there are neither inflated nor in the expanded base, and stream indexes (filters 4 and
+5, kinds 7, 8 and 10) count the streams found. Encoders list base streams the new data holds byte
+for byte, those found in a row as one range (from the first one's signature to where the scan
+went on after the last), never one a changed stream takes as its counterpart, and only where
+the scan's plain text limits did not bind, so that it finds the same streams elsewhere. Level 2
+writes them where its rule weighs the decoding time saved above the ranges' bytes.
+Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
 dictionary, window at most 2 GiB) that decodes completely within the plain-text limits (at
