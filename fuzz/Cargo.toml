@@ -74,6 +74,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "history_window"
+path = "fuzz_targets/history_window.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "history"
 path = "fuzz_targets/history.rs"
 test = false
