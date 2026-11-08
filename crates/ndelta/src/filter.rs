@@ -87,15 +87,15 @@ impl Bytes for [u8] {
     }
 }
 
-fn u16_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
+pub(crate) fn u16_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
     Some(usize::from(u16::from_le_bytes(data.read(i)?)))
 }
 
-fn u32_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<u32> {
+pub(crate) fn u32_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.read(i)?))
 }
 
-fn u64_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
+pub(crate) fn u64_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
     usize::try_from(u64::from_le_bytes(data.read(i)?)).ok()
 }
 
@@ -1060,7 +1060,7 @@ impl Unwind {
 /// The file range and the address (low 32 bits) of the first section named `name` (with its
 /// NUL) among the ELF64 section headers at `shoff` (`count` of `entsize` bytes), the names in
 /// the file range `names`; none if it holds no data in the file.
-fn elf_section(
+pub(crate) fn elf_section(
     data: &(impl Bytes + ?Sized),
     (shoff, entsize, count): (usize, usize, usize),
     names: (usize, usize),
@@ -1078,12 +1078,11 @@ fn elf_section(
     Some((offset, end, u32_at(data, header + 0x10)?))
 }
 
-/// The unwind tables of a little-endian ELF64 file, found through the section headers: a
-/// `.eh_frame_hdr` of version 1 with a 32-bit PC-relative `.eh_frame` pointer, a 32-bit count
-/// and a table of 32-bit offsets from its start, and an `.eh_frame`. Both sections must lie
-/// after the ELF header and apart from each other, the section headers and their names, which
-/// the filter must leave as they are (the decoder reads them from its output).
-fn unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<Unwind> {
+/// The section headers of a little-endian ELF64 file (offset, entry size and count; entries of
+/// at least 0x40 bytes, after the ELF header), the file range of their names and their own file
+/// range, for [`elf_section`].
+#[allow(clippy::type_complexity)]
+pub(crate) fn elf_headers(data: &(impl Bytes + ?Sized)) -> Option<((usize, usize, usize), (usize, usize), (usize, usize))> {
     if data.read(0)? != *b"\x7fELF\x02\x01" {
         return None;
     }
@@ -1095,7 +1094,16 @@ fn unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<Unwind> {
     let at = shoff + names * entsize;
     let (start, size) = (u64_at(data, at + 0x18)?, u64_at(data, at + 0x20)?);
     let names = (start, start.checked_add(size).filter(|&e| e <= data.size())?);
-    let sections = (shoff, entsize, count);
+    Some(((shoff, entsize, count), names, headers))
+}
+
+/// The unwind tables of a little-endian ELF64 file, found through the section headers: a
+/// `.eh_frame_hdr` of version 1 with a 32-bit PC-relative `.eh_frame` pointer, a 32-bit count
+/// and a table of 32-bit offsets from its start, and an `.eh_frame`. Both sections must lie
+/// after the ELF header and apart from each other, the section headers and their names, which
+/// the filter must leave as they are (the decoder reads them from its output).
+fn unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<Unwind> {
+    let (sections, names, headers) = elf_headers(data)?;
     let (hdr, hdr_end, table_addr) = elf_section(data, sections, names, b".eh_frame_hdr\0")?;
     let (frames, frames_end, frames_addr) = elf_section(data, sections, names, b".eh_frame\0")?;
     let header: [u8; 12] = data.read(hdr)?;
@@ -1182,7 +1190,7 @@ fn two_ranges(data: &mut [u8], a: core::ops::Range<usize>, b: core::ops::Range<u
 }
 
 /// An unsigned LEB128 value at `at` in `data` (at most 5 bytes, to 32 bits), and where it ends.
-fn uleb(data: &[u8], at: usize) -> Option<(u32, usize)> {
+pub(crate) fn uleb(data: &[u8], at: usize) -> Option<(u32, usize)> {
     let (mut value, mut shift) = (0u32, 0);
     for (k, &b) in data.get(at..)?.iter().take(5).enumerate() {
         value |= u32::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
@@ -1197,41 +1205,45 @@ fn uleb(data: &[u8], at: usize) -> Option<(u32, usize)> {
 /// Whether the FDEs of the CIE `cie` (its bytes after the CIE id: version 1 or 3 and a `z`
 /// augmentation) hold code addresses of pointer encoding `encoding` (`R`), and LSDA pointers
 /// of that encoding too (`L`).
-fn cie_pointers(cie: &[u8], encoding: u8) -> (bool, bool) {
-    let parse = || -> Option<(bool, bool)> {
-        let version = *cie.first()?;
-        let nul = 1 + cie.get(1..)?.iter().position(|&b| b == 0)?;
-        let augmentation = &cie[1..nul];
-        if !matches!(version, 1 | 3) || augmentation.first() != Some(&b'z') {
-            return None;
-        }
-        // Code and data alignment, return address register, augmentation length.
-        let mut at = uleb(cie, uleb(cie, nul + 1)?.1)?.1;
-        at = if version == 1 { at + 1 } else { uleb(cie, at)?.1 };
-        at = uleb(cie, at)?.1;
-        let (mut code, mut lsda) = (false, false);
-        for &c in &augmentation[1..] {
-            let byte = *cie.get(at)?;
-            match c {
-                b'R' => code = byte == encoding,
-                b'L' => lsda = byte == encoding,
-                b'P' => {
-                    at = match byte & 0xf {
-                        0 | 4 | 0xc => at + 8,
-                        2 | 0xa => at + 2,
-                        3 | 0xb => at + 4,
-                        1 | 9 => uleb(cie, at + 1)?.1 - 1,
-                        _ => break,
-                    };
-                }
-                b'S' | b'B' => continue,
-                _ => break,
+pub(crate) fn cie_pointers(cie: &[u8], encoding: u8) -> (bool, bool) {
+    cie_encodings(cie).map_or((false, false), |(code, lsda)| (code == encoding, lsda == Some(encoding)))
+}
+
+/// The pointer encodings of the FDEs of the CIE `cie` ([`cie_pointers`]): their code addresses'
+/// (`R`, 0 without) and their LSDA pointers' (`L`), if the augmentation reads to its end or to
+/// both.
+pub(crate) fn cie_encodings(cie: &[u8]) -> Option<(u8, Option<u8>)> {
+    let version = *cie.first()?;
+    let nul = 1 + cie.get(1..)?.iter().position(|&b| b == 0)?;
+    let augmentation = &cie[1..nul];
+    if !matches!(version, 1 | 3) || augmentation.first() != Some(&b'z') {
+        return None;
+    }
+    // Code and data alignment, return address register, augmentation length.
+    let mut at = uleb(cie, uleb(cie, nul + 1)?.1)?.1;
+    at = if version == 1 { at + 1 } else { uleb(cie, at)?.1 };
+    at = uleb(cie, at)?.1;
+    let (mut code, mut lsda) = (0, None);
+    for &c in &augmentation[1..] {
+        let byte = *cie.get(at)?;
+        match c {
+            b'R' => code = byte,
+            b'L' => lsda = Some(byte),
+            b'P' => {
+                at = match byte & 0xf {
+                    0 | 4 | 0xc => at + 8,
+                    2 | 0xa => at + 2,
+                    3 | 0xb => at + 4,
+                    1 | 9 => uleb(cie, at + 1)?.1 - 1,
+                    _ => break,
+                };
             }
-            at += 1;
+            b'S' | b'B' => continue,
+            _ => break,
         }
-        Some((code, lsda))
-    };
-    parse().unwrap_or((false, false))
+        at += 1;
+    }
+    Some((code, lsda))
 }
 
 /// A function of an unwind index ([`frame_entries`]): its FDE's offset in `.eh_frame`, its
@@ -1329,11 +1341,13 @@ fn elf_tables(data: &mut [u8], forward: bool) {
 /// `__TEXT,__unwind_info`, that of `__TEXT,__eh_frame` and its address (if it has one), the
 /// image's base address (the `__TEXT` segment's) and whether it is ARM64 code.
 #[derive(Clone, Copy, Debug)]
-struct MachoUnwind {
-    info: (usize, usize),
-    frames: Option<(usize, usize, u64)>,
-    base: u64,
+pub(crate) struct MachoUnwind {
+    pub(crate) info: (usize, usize),
+    pub(crate) frames: Option<(usize, usize, u64)>,
+    pub(crate) base: u64,
     arm: bool,
+    /// `__TEXT,__gcc_except_tab` ([`crate::callsite`]), apart from the other two.
+    pub(crate) except: Option<(usize, usize, u64)>,
 }
 
 #[cfg(feature = "std")]
@@ -1349,7 +1363,8 @@ impl MachoUnwind {
 /// than 8 bytes ends the walk): the first `__TEXT` segment's address and the first sections
 /// `__TEXT,__unwind_info` and `__TEXT,__eh_frame`, within the file, after the load commands
 /// (which the filter must leave as they are) and apart from each other.
-fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
+#[inline(never)]
+pub(crate) fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
     const TEXT: [u8; 16] = *b"__TEXT\0\0\0\0\0\0\0\0\0\0";
     if data.read(0)? != [0xcf, 0xfa, 0xed, 0xfe] {
         return None;
@@ -1361,7 +1376,7 @@ fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
     };
     let count = usize::try_from(u32_at(data, 16)?).ok()?;
     let commands_end = usize::try_from(u32_at(data, 20)?).ok()?.checked_add(32).filter(|&e| e <= data.size())?;
-    let (mut base, mut info, mut frames) = (None, None, None);
+    let (mut base, mut info, mut frames, mut except) = (None, None, None, None);
     let mut at = 32;
     for _ in 0..count.min(4096) {
         let (Some(cmd), Some(len)) = (u32_at(data, at), u32_at(data, at + 4).and_then(|l| usize::try_from(l).ok())) else { break };
@@ -1379,6 +1394,7 @@ fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
                 let slot = match &name {
                     b"__unwind_info\0\0\0" if segment == TEXT => &mut info,
                     b"__eh_frame\0\0\0\0\0\0" if segment == TEXT => &mut frames,
+                    b"__gcc_except_tab" if segment == TEXT => &mut except,
                     _ => continue,
                 };
                 if slot.is_none() {
@@ -1392,14 +1408,16 @@ fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoUnwind> {
         at += len;
     }
     let (start, end, _) = info?;
-    let frames = frames.filter(|f| f.1 <= start || end <= f.0);
-    Some(MachoUnwind { info: (start, end), frames, base: base?, arm })
+    let apart = |a: (usize, usize), b: (usize, usize)| a.1 <= b.0 || b.1 <= a.0;
+    let frames = frames.filter(|f| apart((f.0, f.1), (start, end)));
+    let except = except.filter(|x| apart((x.0, x.1), (start, end)) && frames.is_none_or(|f| apart((x.0, x.1), (f.0, f.1))));
+    Some(MachoUnwind { info: (start, end), frames, base: base?, arm, except })
 }
 
 /// The file range of `__unwind_info`'s first-level index in `info` (12-byte entries: function
 /// offset, second-level page offset, LSDA index offset), if it is of version 1 and the index
 /// lies in it after the 28-byte header.
-fn info_index(info: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn info_index(info: &[u8]) -> Option<(usize, usize)> {
     let field = |k: usize| u32_at(info, 4 * k).and_then(|v| usize::try_from(v).ok());
     let (start, count) = (field(5)?, field(6)?);
     let end = count.checked_mul(12)?.checked_add(start)?;
@@ -2069,7 +2087,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
     let with_go = filter & GO_FUNCS != 0;
     let valid = match filter & FLAGS {
-        0 => (ARM64..=PE_UNWIND).contains(&filter),
+        0 => (ARM64..=crate::callsite::CALL_SITES).contains(&filter),
         GO_FUNCS => matches!(table_filter(filter), 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND),
         _ => matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
     };

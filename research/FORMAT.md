@@ -785,12 +785,14 @@ executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11, 12 
 102, 43, 75, 107; plus 16 for Go's table: 54, 86, 118, 59, 91, 123): the words of the base's
 (32), the new data's (64) or both sides' RELATIVE relocations first coded as the difference
 from their addends (below), on the sides where more of those words hold their addend than
-zero and at least 64 do (GNU ld writes the addend there, lld zero). Filter 8: the
+zero and at least 64 do (GNU ld writes the addend there, lld zero). Filter 14: the call-site
+tables of ELF and Mach-O images' exception records coded against the base's apart from the rest
+(below), around any other delta. Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
 **Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28,
-29, or 6 or 11 plus any non-empty combination of 16, 32 and 64), for filters 3 and 9 the maps
+29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 14), for filters 3 and 9 the maps
 (below), for filters with 16 added two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta
@@ -1019,6 +1021,61 @@ slots zeroed in the new data it codes: `start` is the slice's offset (0 for a th
 `slots` the directory's offset in the file plus its hash offset. Levels 0-2 do not write it;
 level 3 where `size * (1 + (s - 1) / 20)` is smaller than the delta with the hashes, `s` the
 modelled slowdown of hashing (about 12 cycles a byte on one core); levels 4-6 always.
+
+**Filter 14 (call-site tables)**: `0x20`, varint 14, varint `len`, `len` bytes: the rows' delta,
+then the inner delta: any delta of this format against the same base except a filter 8 or 14
+one. Inside filter 8 (whose hashes are of the final data). The rows' delta is a core delta (its
+first byte's low bit set, or low bits `10`) against the rows of all the base's call-site tables
+(below); it gives varint `count`, `count` varints (each the gap from the index after the
+previous one, the first from 0: the indices, rising, of the tables taken among the result's
+call-site tables), then the taken tables' rows. Decoding: decode the inner delta; list the
+call-site tables of the result and of the base; decode the rows' delta against the base's rows
+(at most 10 + the sum over the result's tables of 4 times their length plus 10 bytes); write the
+rows into the taken tables in order, each filled exactly to its end, the rows ending with the
+last. Else the delta is corrupt.
+
+*Call-site tables* of a little-endian ELF64 file (`7F 45 4C 46 02 01`, section headers and their
+names as for filter 11): the first sections named `.eh_frame` and `.gcc_except_table`, each with
+data in the file, starting at or after 0x40, apart from each other, the section header table
+and the names' range; addresses are their `sh_addr`'s low 32 bits. `.eh_frame` is walked as for
+filter 11 (records from its start to a length of 0, `FFFFFFFF`, below 4 or past the section; a
+CIE id of 0 marks a CIE, else the CIE is at the id field's offset minus the id, and must be one
+read before). A CIE's augmentation (version 1 or 3, a string starting `z`; code and data
+alignment, return register (a byte for version 1, else ULEB128), the augmentation length, then a
+byte for each of `R` and `L` and the encoding and pointer for `P` (2, 4 or 8 bytes by its low
+nibble, ULEB128 for 1 or 9), `S` and `B` with no data, reading stopping at any other letter)
+must give `R` and `L` encodings of PC-relative (0x10) or absolute (0x00) application and 4-byte
+(low nibble 3 or B) or 8-byte (0, 4 or C) form; no `R` is encoding 0. An FDE of such a CIE has
+its code address and range in `R`'s width each after its CIE pointer, then the ULEB128
+augmentation length (at least the LSDA pointer's width, the pointer within the record) and the
+LSDA pointer; the LSDA's address is the low 32 bits of the pointer, plus the field's address if
+PC-relative, and it lies at that minus the section's address in `.gcc_except_table` (if below the
+section's size). LSDAs are taken in file order, each once (the same offset named twice is one);
+an LSDA starting before the end of the last table taken is skipped. An LSDA: byte `FF` (no
+landing-pad base), a type-table encoding byte (unless `FF`, followed by a ULEB128 offset), byte
+`01` (ULEB128 call sites), the table's length as ULEB128 (up to 5 bytes, bits past 32 dropped),
+then the table, which must end within the section. Its rows are four ULEB128 numbers: start,
+length, landing pad, action, each below 2^32.
+
+*Rows*, 16 bytes each, four u32: the start minus the end (start + length) of the row before in
+the same table (the first: minus 0), the length, the landing pad coded against the last nonzero
+landing pad `p` of the table (0 at its start): 0 for 0, `-p` (mod 2^32) for `p`, else the
+difference; the action. Undone: start = the end before + the first; a landing pad of 0 for 0,
+`p` for `-p`, else `p` + the value. The base's rows are those of each of its tables that is
+whole rows (others give none). Written back, each number takes ULEB128's shortest form; encoders
+take only tables whose numbers are in it, that appear nowhere among the base's tables byte for
+byte, from the default level on (the rows' delta at the default level, above it at level 5 or
+the level if higher), and above the default level keep the layer only where it is smaller than
+the delta without it.
+
+*Call-site tables* of a thin 64-bit Mach-O image (`CF FA ED FE`, x86-64 or ARM64; `__TEXT`, its
+address, `__unwind_info` and `__eh_frame` as filter 12 finds them, and likewise the first
+`__TEXT,__gcc_except_tab` section, apart from `__unwind_info` and `__eh_frame`): LSDAs named by
+`__unwind_info`'s LSDA index (version 1; the first-level index at the header's u32 at +20, its
+count at +24, 12-byte entries; the index runs from the first entry's LSDA-index offset (u32 at +8)
+to the last entry's, 8-byte entries whose second u32 is the LSDA's offset from `__TEXT`'s address)
+and by `__eh_frame`'s FDEs as in ELF files, at their address (low 32 bits) minus the section's in
+`__gcc_except_tab`; then taken and read as in ELF files.
 
 **Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;

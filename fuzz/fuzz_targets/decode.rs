@@ -276,6 +276,157 @@ fn go_base() -> &'static [u8] {
     })
 }
 
+/// `v` as ULEB128 into `out`.
+fn uleb_bytes(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        out.push(byte | if v == 0 { 0 } else { 0x80 });
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// A little-endian ELF64 file with exception records for 64 functions (`.eh_frame` FDEs naming
+/// LSDAs of three call sites in `.gcc_except_table`), for filter 14.
+fn call_sites_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| elf_call_sites(64, 64, 0))
+}
+
+/// The same exception records in a thin x86-64 Mach-O image, for filter 14.
+fn macho_call_sites_base() -> &'static [u8] {
+    static BASE: OnceLock<Vec<u8>> = OnceLock::new();
+    BASE.get_or_init(|| macho_call_sites(64, 64, 0))
+}
+
+/// The LSDAs of `n` functions of three call sites each; from function `from` on, each
+/// function's code before its call sites is `shift` plus up to 39 bytes longer (so they and
+/// their landing pads move), and every other one has a fourth call site.
+#[allow(clippy::cast_possible_truncation)]
+fn lsda_records(n: u32, from: u32, shift: u32) -> Vec<Vec<u8>> {
+    let mut lsdas = Vec::new();
+    for k in 0..n {
+        let extra = if k >= from { shift + k * 13 % 40 } else { 0 };
+        let mut table = Vec::new();
+        let mut sites = vec![(4 + extra, 8, 0, 0), (20 + extra, 6, 60 + extra, 1), (40 + extra, 12, 70 + extra, 0)];
+        if k >= from && k % 2 == 0 {
+            sites.insert(1, (14 + extra, 3, 50 + extra, 2));
+        }
+        for (start, len, pad, action) in sites {
+            for v in [start + k % 3, len, pad, action] {
+                uleb_bytes(v, &mut table);
+            }
+        }
+        let mut lsda = vec![0xff, 0xff, 1];
+        uleb_bytes(table.len() as u32, &mut lsda);
+        lsda.extend_from_slice(&table);
+        lsdas.push(lsda);
+    }
+    lsdas
+}
+
+/// A little-endian ELF64 file with `n` functions, each with an FDE naming an LSDA of three
+/// call sites in `.gcc_except_table` (`lsda_records`).
+#[allow(clippy::cast_possible_truncation)]
+fn elf_call_sites(n: u32, from: u32, shift: u32) -> Vec<u8> {
+    let addr = |at: usize| 0x40_0000 + at as u32;
+    let frames = 0x40;
+    let mut d = vec![0u8; frames];
+    d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    // CIE: version 1, "zLR", alignments, return register, augmentation data: LSDA and code
+    // pointers 32-bit PC-relative.
+    d.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b, 0x1b, 0, 0, 0, 0, 0]);
+    let lsdas = lsda_records(n, from, shift);
+    let fdes = d.len();
+    let except = fdes + 28 * n as usize + 4;
+    let mut offsets = Vec::new();
+    let mut at = except;
+    for lsda in &lsdas {
+        offsets.push(at);
+        at += lsda.len().next_multiple_of(4);
+    }
+    for (k, &offset) in offsets.iter().enumerate() {
+        let at = d.len();
+        let fields = [24u32, (at + 4 - frames) as u32, (0x1000 + 128 * k as u32).wrapping_sub(addr(at + 8)), 100];
+        d.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
+        d.push(4);
+        d.extend_from_slice(&addr(offset).wrapping_sub(addr(at + 17)).to_le_bytes());
+        d.extend_from_slice(&[0; 7]);
+    }
+    d.extend_from_slice(&[0; 4]);
+    for lsda in &lsdas {
+        d.extend_from_slice(lsda);
+        d.resize(d.len().next_multiple_of(4), 0);
+    }
+    let names = d.len();
+    d.extend_from_slice(b"\0.eh_frame\0.gcc_except_table\0.shstrtab\0");
+    let shoff = d.len();
+    d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    d[0x3a..0x40].copy_from_slice(&[0x40, 0, 4, 0, 3, 0]);
+    d.extend_from_slice(&[0u8; 0x40]);
+    for (name, start, end, kind) in [(1u32, frames, except, 1u32), (11, except, names, 1), (30, names, shoff, 3)] {
+        let mut header = [0u8; 0x40];
+        header[..8].copy_from_slice(&[name.to_le_bytes(), kind.to_le_bytes()].concat());
+        let fields = [u64::from(addr(start)), start as u64, (end - start) as u64];
+        header[0x10..0x28].copy_from_slice(&fields.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        d.extend_from_slice(&header);
+    }
+    d
+}
+
+/// The LSDAs of `elf`'s functions in a thin x86-64 Mach-O image instead: `__TEXT` (base
+/// address `0x1_0000_0000`, file offsets as addresses) with `__unwind_info` (version 1, a
+/// first-level index of one entry and the end marker, an LSDA index of every function) and
+/// `__gcc_except_tab`.
+#[allow(clippy::cast_possible_truncation)]
+fn macho_call_sites(n: u32, from: u32, shift: u32) -> Vec<u8> {
+    let lsdas = lsda_records(n, from, shift);
+    let (commands, info) = (72 + 2 * 80usize, 0x200);
+    let index = 28;
+    let lsda_at = index + 24;
+    let except = (info + lsda_at + 8 * n as usize).next_multiple_of(16);
+    let mut d = vec![0u8; except];
+    d[..8].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
+    d[16..24].copy_from_slice(&[1, 0, 0, 0, commands as u8, 0, 0, 0]);
+    let mut offsets = Vec::new();
+    for lsda in &lsdas {
+        offsets.push(d.len());
+        d.extend_from_slice(lsda);
+        d.resize(d.len().next_multiple_of(4), 0);
+    }
+    let end = d.len();
+    let put = |d: &mut [u8], at: usize, v: &[u8]| d[at..at + v.len()].copy_from_slice(v);
+    // LC_SEGMENT_64 __TEXT, two sections.
+    put(&mut d, 32, &0x19u32.to_le_bytes());
+    put(&mut d, 36, &(commands as u32).to_le_bytes());
+    put(&mut d, 40, b"__TEXT");
+    put(&mut d, 56, &0x1_0000_0000u64.to_le_bytes());
+    put(&mut d, 96, &2u32.to_le_bytes());
+    for (k, (name, start, stop)) in [(&b"__unwind_info"[..], info, except), (b"__gcc_except_tab", except, end)].into_iter().enumerate() {
+        let at = 104 + 80 * k;
+        put(&mut d, at, name);
+        put(&mut d, at + 16, b"__TEXT");
+        put(&mut d, at + 32, &(0x1_0000_0000 + start as u64).to_le_bytes());
+        put(&mut d, at + 40, &((stop - start) as u64).to_le_bytes());
+        put(&mut d, at + 48, &(start as u32).to_le_bytes());
+    }
+    let header = [1u32, 28, 0, 28, 0, index as u32, 2];
+    for (k, v) in header.iter().enumerate() {
+        put(&mut d, info + 4 * k, &v.to_le_bytes());
+    }
+    let last = (lsda_at + 8 * n as usize) as u32;
+    for (k, v) in [0x1000, 0, lsda_at as u32, 0x1000 + 128 * n, 0, last].iter().enumerate() {
+        put(&mut d, info + index + 4 * k, &v.to_le_bytes());
+    }
+    for (k, &offset) in offsets.iter().enumerate() {
+        put(&mut d, info + lsda_at + 8 * k, &(0x1000 + 128 * k as u32).to_le_bytes());
+        put(&mut d, info + lsda_at + 8 * k + 4, &(offset as u32).to_le_bytes());
+    }
+    d
+}
+
 /// An x86-64 ELF64 file whose RELA table's 128 RELATIVE entries hold their addends in their
 /// words too (a writable section after the table), for filters 6 and 11 with the addends.
 fn addends_base() -> &'static [u8] {
@@ -543,6 +694,8 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(go_base(), data);
     check_in_place(unwind_base(), data);
     check_in_place(addends_base(), data);
+    check_in_place(call_sites_base(), data);
+    check_in_place(macho_call_sites_base(), data);
     check_in_place(macho_unwind_base(), data);
     check_in_place(pe_unwind_base(), data);
     let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);

@@ -36,6 +36,7 @@ mod cm;
 #[path = "cm_stub.rs"]
 mod cm;
 mod codec;
+mod callsite;
 mod codesign;
 #[cfg(feature = "jvm")]
 mod dex;
@@ -600,6 +601,10 @@ fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
     let delta = match delta.split_first() {
         Some((&filter::FILTER_BYTE, rest)) => match filter::split(rest) {
             Ok((choice, inner)) if filter::in_place(choice.filter) => inner,
+            Ok((choice, inner)) if choice.filter == callsite::CALL_SITES => match callsite::split(inner) {
+                Ok((_, inner)) => return layout_work(inner, base_len, new_len),
+                Err(_) => return unknown,
+            },
             _ => return unknown,
         },
         _ => delta,
@@ -1055,6 +1060,8 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
             inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
         } else if choice == filter::MACHO_SIGNATURE {
             codesign::read(inner)?.1
+        } else if choice == callsite::CALL_SITES {
+            callsite::split(inner)?.1
         } else {
             inner
         };
@@ -1419,8 +1426,70 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     encode_inner(base, new, options)
 }
 
-/// [`encode_one`] after the code signature filter.
+/// [`encode_one`] after the code signature filter: with the call-site layer where it is smaller
+/// ([`with_call_sites`]).
 fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    if let Some(plan) = call_sites(base, new, options) {
+        let mut zeroed = new.to_vec();
+        for &(s, e) in &plan.2 {
+            zeroed[s..e].fill(0);
+        }
+        let inner = encode_rest(base, &zeroed, options);
+        drop(zeroed);
+        let plain = call_sites_trial(options).then(|| encode_rest(base, new, options));
+        return with_call_sites(plan, &inner, plain, options);
+    }
+    encode_rest(base, new, options)
+}
+
+/// The plan of the call-site layer ([`callsite::plan`]) for `base` and `new`, from the default
+/// level on.
+fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Plan> {
+    (options.tuned().level >= DEFAULT_LEVEL && tune::get("CALLSITES", 1) == 1)
+        .then(|| callsite::plan(base, new))
+        .flatten()
+}
+
+/// Whether the call-site layer is compared with the delta without it (a second encode): above
+/// the default level, which put size first. At the default level, speed first, the layer is
+/// taken where any table changed (unchanged ones are never taken, so a version whose tables did
+/// not change gets none), where the trial doubled the encode. On 40 Rust/C++ ELF pairs one came
+/// out larger, by 0.42% (duckdb x64, light update): its changed tables cost the plain delta
+/// 0.6x what they cost a delta of their section alone, the estimate that is within a few percent
+/// on the others, so no estimate short of the trial tells it. Research: `NDT_CSTRIAL` 0 never,
+/// 1 at every level.
+fn call_sites_trial(options: Options) -> bool {
+    match tune::get("CSTRIAL", 2) {
+        0 => false,
+        1 => true,
+        _ => options.tuned().level > DEFAULT_LEVEL,
+    }
+}
+
+/// The call-site layer's delta ([`callsite::CALL_SITES`]): its header from `plan`, the taken
+/// records' rows coded against the base's, then `inner` (the delta of the new data with their
+/// tables zeroed), unless `plain`, the delta without the layer where coded, is as small.
+fn with_call_sites((base_rows, side, _): callsite::Plan, inner: &[u8], plain: Option<Vec<u8>>, options: Options) -> Vec<u8> {
+    // Above the default level at least level 5: the rows are a few percent of the delta and of
+    // its decoding time (40 Rust/C++ pairs at level 3: -0.5% median for +0.1% decode
+    // instructions, but +14% encode, which the default level does not pay).
+    let own = options.tuned().level;
+    let level = if own <= DEFAULT_LEVEL { own } else { own.max(5) };
+    let level = u8::try_from(tune::get("CSLEVEL", usize::from(level))).unwrap_or(level);
+    let rows = encode_at_least_as_small(&base_rows, &side, Options { level, ..options.tuned() });
+    let mut delta = vec![filter::FILTER_BYTE];
+    write_varint(&mut delta, callsite::CALL_SITES);
+    write_varint(&mut delta, rows.len() as u64);
+    delta.extend_from_slice(&rows);
+    delta.extend_from_slice(inner);
+    match plain {
+        Some(plain) if plain.len() <= delta.len() => plain,
+        _ => delta,
+    }
+}
+
+/// [`encode_inner`] without the call-site layer.
+fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;
@@ -1459,8 +1528,26 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
     encode_inner_mut(base, new, options)
 }
 
-/// [`encode_with_mut`] after the code signature filter.
+/// [`encode_with_mut`] after the code signature filter, as [`encode_inner`] (the taken tables
+/// zeroed in place, and restored).
 fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    if let Some(plan) = call_sites(base, new, options) {
+        let kept: Vec<Vec<u8>> = plan.2.iter().map(|&(s, e)| new[s..e].to_vec()).collect();
+        for &(s, e) in &plan.2 {
+            new[s..e].fill(0);
+        }
+        let inner = encode_rest_mut(base, new, options);
+        for (&(s, e), kept) in plan.2.iter().zip(kept) {
+            new[s..e].copy_from_slice(&kept);
+        }
+        let plain = call_sites_trial(options).then(|| encode_rest_mut(base, new, options));
+        return with_call_sites(plan, &inner, plain, options);
+    }
+    encode_rest_mut(base, new, options)
+}
+
+/// [`encode_inner_mut`] without the call-site layer.
+fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
         return delta;
@@ -2602,6 +2689,12 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
             codesign::fill(&mut out, &tables)?;
             return Ok(out);
         }
+        if choice.filter == callsite::CALL_SITES {
+            let (rows, inner) = call_sites_inner(inner)?;
+            let mut out = decode_one_mut(base, inner, limit)?;
+            callsite::fill(&mut out, base, rows)?;
+            return Ok(out);
+        }
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             choice.apply(base, 0, true);
             let out = decode_one(base, inner, limit);
@@ -2624,6 +2717,26 @@ pub(crate) fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8])
         return Err(Error::Corrupt);
     }
     Ok((tables, inner))
+}
+
+/// The parts of a delta of [`callsite::CALL_SITES`] ([`callsite::split`]), whose inner delta may be
+/// any other but the code signature filter's or another of these (those come outside it).
+fn call_sites_inner(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let (rows, inner) = callsite::split(delta)?;
+    if inner.first() == Some(&filter::FILTER_BYTE)
+        && matches!(read_varint(&inner[1..])?.0, filter::MACHO_SIGNATURE | callsite::CALL_SITES)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((rows, inner))
+}
+
+/// [`decode_one_into`] of a delta of [`callsite::CALL_SITES`] after its filter number.
+fn decode_call_sites(base: &[u8], delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
+    let (rows, inner) = call_sites_inner(delta)?;
+    *out = codec::Output::plain(core::mem::take(&mut out.buf));
+    decode_one_into(base, inner, limit, out, spare)?;
+    callsite::fill(&mut out.buf, base, rows)
 }
 
 /// The data a delta rebuilds from one earlier version.
@@ -2680,6 +2793,9 @@ pub(crate) fn decode_one_into(
             decode_one_into(base, inner, limit, out, spare)?;
             codesign::fill(&mut out.buf, &tables)?;
             return Ok(());
+        }
+        if choice == callsite::CALL_SITES {
+            return decode_call_sites(base, inner, limit, out, spare);
         }
         if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
             let (len, used) = read_varint(inner)?;
