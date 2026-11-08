@@ -246,9 +246,17 @@ const STEP_WORK: [[u64; 2]; 2] = [[2_210, 841], [5_598, 1_980]];
 /// From corrections, per plain byte.
 const CORRECTED_WORK: u64 = 1_553;
 /// Per plain byte deflated again where the steps are not counted (streams too large to check
-/// in memory, [`direct_recipe`]), as fitted without them (round 20); xz and zstd frames, not
-/// measured, as zlib's slow levels.
+/// in memory, [`direct_recipe`]), as fitted without them (round 20); xz frames, not measured,
+/// as zlib's slow levels.
 const ZLIB_WORK: [u64; 2] = [3_270, 11_490];
+/// Per plain byte of a zstd frame compressed again, at the tool's default levels (up to
+/// `ZSTD_FAST_LEVELS`) and its high ones: 2.8 ns (median of 31 frames of zstd -3 from a pipe of
+/// 1-16 MB text tuning files, user and kernel time of one-thread level 2 decodes, the rest
+/// modelled; was taken as zlib's slow levels, 11.5, which modelled those containers' decodes
+/// at 2.6x their time) and 472 ns (the zstd tool's level 19 compressing on the same machine,
+/// not measured through the rebuild: expanded only at level 6 or where asked).
+const ZSTD_WORK: [u64; 2] = [2_800, 472_000];
+const ZSTD_FAST_LEVELS: u8 = 4;
 const FOLLOW_WORK: [u64; 2] = [2_600, 5_070];
 
 /// How a stream's deflate is rebuilt, for its modelled time: zlib's level and the match
@@ -265,6 +273,7 @@ fn rebuild_time(kind: Kind, (level, steps): Deflating, plain: usize, these: usiz
         (Kind::Zlib | Kind::ZlibPng, None) => ZLIB_WORK[slow] * plain as u64,
         (Kind::ZlibFollowed, None) => FOLLOW_WORK[slow] * plain as u64,
         _ if kind.corrected() => CORRECTED_WORK * plain as u64,
+        (Kind::Zstd, _) => ZSTD_WORK[usize::from(level > ZSTD_FAST_LEVELS)] * plain as u64,
         _ => ZLIB_WORK[1] * plain as u64,
     };
     PIECE_WORK + FIX_WORK * these as u64 + deflating
@@ -1227,7 +1236,7 @@ pub(crate) fn encode(
     if body.len() > limits(scan).1.saturating_add(new.len()) { return Err(false); }
     let base_names: Vec<Option<core::ops::Range<usize>>> =
         base_streams.iter().map(|s| s.name.clone()).collect();
-    let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works);
+    let layer = layer_work(base_streams.iter().map(|s| s.len).sum(), new.len(), &works) + layer_kernel_work(&base_streams, &plain_ranges);
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     let pairs = {
@@ -1284,6 +1293,25 @@ pub(crate) fn encode(
 fn layer_work(packed: usize, new_len: usize, works: &[(usize, u64)]) -> u64 {
     DECODE_WORK + PACKED_WORK * packed as u64 + OUT_WORK * new_len as u64 + works.iter().map(|w| w.1).sum::<u64>()
 }
+
+/// The kernel's share of the layer's decoding work (thousandths of a nanosecond, as
+/// [`layer_work`]): the fresh memory of the base's streams expanded and of the new ones' plain
+/// text (at `plains` in the body), and a decode's own. Fitted to the kernel cycles of 1,040
+/// one-thread decodes of the 261 container tuning pairs at levels 2 and 3 with and without the
+/// layer, with lib round 17's cost per output byte and a start of each decode that the model
+/// leaves out (the process's, about 2 M cycles, which library decodes do not pay): out of fold,
+/// container decodes' kernel time predicted 0.86x of measured (median), was 0.06x.
+fn layer_kernel_work(base_streams: &[Stream], plains: &[core::ops::Range<usize>]) -> u64 {
+    let base_plain: usize = base_streams.iter().map(|s| s.plain.len()).sum();
+    let new_plain: usize = plains.iter().map(core::ops::Range::len).sum();
+    KERNEL_LAYER_WORK + KERNEL_BASE_PLAIN_WORK * base_plain as u64 + KERNEL_NEW_PLAIN_WORK * new_plain as u64
+}
+
+/// See [`layer_kernel_work`]: 1.88 M cycles, 1.15 a base plain byte, 0.54 a new one (at 4.5 a
+/// nanosecond).
+const KERNEL_LAYER_WORK: u64 = 418_539_556;
+const KERNEL_BASE_PLAIN_WORK: u64 = 255;
+const KERNEL_NEW_PLAIN_WORK: u64 = 121;
 
 /// Whether level 2 would refuse a container whose expanded data is `plains` (base, new) and
 /// whose decoder rebuilds `work` bytes, against `budget`, the plain delta. Before the inner
@@ -1430,7 +1458,10 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
             xz_params(compressed, &s.plain, threads)?.write(&mut params);
             Some(timed((Kind::Xz, params, (0, None)), work))
         }
-        Kind::Zstd => Some(timed((Kind::Zstd, zstd_params(compressed, &s.plain, threads, slow)?.to_vec(), (0, None)), work)),
+        Kind::Zstd => {
+            let params = zstd_params(compressed, &s.plain, threads, slow)?;
+            Some(timed((Kind::Zstd, params.to_vec(), (params[0], None)), work))
+        }
         Kind::Png | Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_corrections(compressed, &s.plain, source, threads, pays).map(|c| timed(c, work)),
         Kind::Deflate | Kind::Zlib | Kind::Corrected | Kind::Followed | Kind::ZlibFollowed => {
             match deflate_rebuild(compressed, &s.plain, source, threads, pays, Some((follow, charged)))? {

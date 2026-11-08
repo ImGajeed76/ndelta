@@ -2887,6 +2887,10 @@ pub(crate) fn decode_output(
     tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
     #[cfg(feature = "knobs")]
     crate::tune::work::add(if approx_layout { "fapx" } else { "fast" }, &[("words", u64::from(words)), ("fitted", fitted.count() as u64)]);
+    #[cfg(feature = "knobs")]
+    if let Some((literals, coded)) = approx_literals(data) {
+        crate::tune::work::add("fapx", &[("aplits", literals as u64), ("apcoded", coded as u64)]);
+    }
     Ok(())
 }
 
