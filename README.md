@@ -108,11 +108,14 @@ A few bytes of delta can describe gigabytes of output, as with any compressed fo
 deltas from untrusted sources use `decode_with_limit` / `decode_stream_with_limit` in the
 library and `--max-output` on the command line, which refuse such deltas before decoding.
 
-For a binary to distribute (no symbols, static, relocations packed; starts about 0.3 ms sooner,
-which matters on small files; the packing needs binutils 2.38 or lld 15):
+For a binary to distribute (no symbols, static, relocations packed, the code short runs use
+placed together; starts about 0.3 ms sooner and faults in less code, which matters on small files;
+the packing needs binutils 2.38 or lld 15, the order lld, Rust's default linker on this target):
 
 ```
-RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
+RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
+  -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
+  -C link-arg=-Wl,--no-warn-symbol-ordering" \
   cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 ```
 

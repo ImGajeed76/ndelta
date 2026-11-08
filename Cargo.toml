@@ -48,8 +48,13 @@ lto = "thin"
 
 # Distributed binaries: no symbols. Linked statically the CLI starts about 0.3 ms sooner, which
 # decides small-file timings; its ~3,800 start-up relocations packed (RELR, binutils 2.38+) make
-# the binary 89 KB smaller and save ~4% of the kernel's work at start (a few page faults):
-#   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
+# the binary 89 KB smaller and save ~4% of the kernel's work at start (a few page faults); the
+# code short runs execute placed first (research/tools/textorder: lld, Rust's default linker
+# there) spans fewer of the 64 KiB windows a process faults its code in by: 10-20 fewer faults,
+# 1-5% of the cycles of a small encode or decode:
+#   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
+#     -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
+#     -C link-arg=-Wl,--no-warn-symbol-ordering" \
 #     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 [profile.dist]
 inherits = "release"
