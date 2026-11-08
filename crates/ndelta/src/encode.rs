@@ -6124,14 +6124,21 @@ impl<'a> Shared<'a> {
                 let time = fast_work.segment_cost(fast_len);
                 return ((fast, Layout::Fast), Some(Timed { time, without: None }));
             }
-            // Research (`NDT_LAYOUTPRICE=1`): beyond the slack, the adaptive layout also pays the
-            // level's price for its modelled decoding time over the fast one's, as the level's
-            // other choices do ([`pays_for_time`]): a whole delta on its times from the start, a
-            // segment on its own. (Offered to `price_segments` as a segment's alternative, the fast
-            // coding changed which other segments kept approximate copies within the delta's cap:
-            // 4 of 29 DEX pairs changed, two decoded 2.7-3.8% more slowly.) Not in a lower level's
-            // body for a higher level, which keeps the smallest.
-            if crate::tune::get("LAYOUTPRICE", 0) == 1 && cfg.slowdown_price > 0 && !cfg.fallback {
+            // Beyond the slack, the adaptive layout also pays the level's price for its modelled
+            // decoding time over the fast one's, as the level's other choices do
+            // ([`pays_for_time`]): a whole delta on its times from the start, a segment on its own
+            // (offered to `price_segments` as a segment's alternative, the fast coding changed which
+            // other segments kept approximate copies within the delta's cap: 4 of 29 DEX pairs
+            // changed, two decoded 2.7-3.8% more slowly). The slack stays a floor, so the price only
+            // ever moves codings to the faster layout (alone it would take the adaptive one for
+            // less than 3% where the start makes the times nearly equal). Size alone 3% beyond
+            // the slack took the adaptive layout at up to 4.7x the decode instructions (a 22 MB JSON
+            // 0->4 3.7% smaller); with the price 277 of 8,572 tuning pairs (fair12-14 text,
+            // sample, chains, containers, executables, DEX) go fast: per-file median 1.0000 in every
+            // category, those 6.1% larger (text totals +2.2..+3.6%), decoded in 0.65x the cycles
+            // (none slower). Not in a lower level's body for a higher level, which keeps the
+            // smallest. Research: `NDT_LAYOUTPRICE=0` (size alone).
+            if crate::tune::get("LAYOUTPRICE", 1) == 1 && cfg.slowdown_price > 0 && !cfg.fallback {
                 let time = |len: usize, work: &Work| (if whole { work.cost(len) } else { work.segment_cost(len) }) + outer;
                 let fast_time = time(fast_len, &fast_work);
                 let pays = |len: usize, work: &Work| pays_for_time(cfg.slowdown_price, (len, time(len, work)), (fast_len, fast_time));
