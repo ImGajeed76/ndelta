@@ -3858,8 +3858,10 @@ impl Parser<'_> {
                             insert_path_range(t, self.new, range);
                         }
                     }
+                    // A dictionary word's source is no distance (`WORD_MARK + rank * 16 + form`):
+                    // its price is the word's, not a copy's, and stays out of the copy statistics.
                     #[cfg(feature = "research")]
-                    if let Some(c) = self.coder.as_deref() {
+                    if let Some(c) = self.coder.as_deref().filter(|_| crate::codec::word_ref(src).is_none()) {
                         let parts = c.model.copy_price_parts(&self.st, src, len, (self.base, &self.new[..i]));
                         let kind = match src {
                             Src::Rep(0) => 1,
