@@ -6042,7 +6042,8 @@ impl<'a> Shared<'a> {
         if cfg.fast_slack == FAST_ALWAYS && (!self.looks_textual(new) || cfg.approx_parse) {
             return (scan_coding(base, new, ops, cursor, false, true), None);
         }
-        if cfg.approx_parse && literals * 2 >= new.len() {
+        // Research (`NDT_NOAPX=1`): no approximate copies anywhere, also here.
+        if cfg.approx_parse && (literals * 2 >= new.len() || crate::tune::get("NOAPX", 0) == 1) {
             // Mostly literals (compressed data): approximate copies can only save on the copied
             // bytes, and the approximate coding codes literals and copy flags at a higher cost.
             // The runs become exact copies and literals, coded as exact parses are (zstd
@@ -8301,10 +8302,12 @@ fn encode_approximate(
     (limit, stop): (usize, Option<Refusal<'_>>),
     models: InlineModels,
 ) -> Option<Approximate> {
-    // Research (`NDT_APXMODE=m`, for fitting [`APPROX_COSTS`]): only literal mode `m - 1`.
-    if crate::tune::get("APXMODE", 0).checked_sub(1).is_some_and(|m| m != mode as usize) {
-        return None;
-    }
+    // Research (`NDT_APXMODE=m`, for fitting the approximate rows): every approximate coding in
+    // literal mode `m - 1` (2-6), also where only one is coded (an approximate parse).
+    let mode = match crate::tune::get("APXMODE", 0).checked_sub(1) {
+        Some(m @ 2..=6) => LiteralMode::from_bits(m as u64).unwrap_or(mode),
+        _ => mode,
+    };
     let mut bytes = Vec::new();
     let mut i = 0;
     for &(src, len) in ops {
