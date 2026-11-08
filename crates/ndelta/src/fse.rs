@@ -74,7 +74,7 @@ pub(crate) struct Table {
     pairs: Vec<(u16, u16)>,
     last: (u16, u16),
     index: Index,
-    built: crate::sync::Once<Box<[u32; SIZE]>>,
+    built: Built,
 }
 
 impl Table {
@@ -128,7 +128,7 @@ impl Table {
             pairs: Vec::new(),
             last: (0, 0),
             index: [(0, 0); BUCKETS],
-            built: crate::sync::Once::new(),
+            built: Built(crate::sync::Once::new()),
         }
     }
 
@@ -197,7 +197,7 @@ impl Table {
 
     /// Whether the decoding states are not built yet (and [`Table::entry`] applies).
     pub(crate) fn lazy(&self) -> bool {
-        self.decode.is_empty() && self.built.get().is_none() && self.last.1 > 0
+        self.decode.is_empty() && self.built.0.get().is_none() && self.last.1 > 0
     }
 
     /// The decoding entry of `state` of a table made by [`Table::for_decoding_pairs`],
@@ -237,7 +237,7 @@ impl Table {
             return Some(states);
         }
         (self.last.1 > 0).then(|| {
-            &**self.built.get_or_init(|| {
+            &**self.built.0.get_or_init(|| {
                 #[cfg(feature = "knobs")]
                 crate::tune::work::add("tables", &[("fbuilt", 1)]);
                 decoding_states(self.pairs.iter().copied().chain(core::iter::once(self.last)))
@@ -344,8 +344,16 @@ fn after_table() -> &'static [u32; 2 * SIZE] {
 /// `u * STEP_INVERSE`, which is where [`spread`] put it. Each symbol's counter carries the
 /// symbol in its high half, and the rest of the entry comes from [`after_table`]. Same result in
 /// about 60% of the time.
-#[allow(clippy::cast_possible_truncation)]
+#[cfg(test)]
 fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
+    let mut out = Box::new([0u32; SIZE]);
+    decode_states_into(pairs, &mut out);
+    out.to_vec()
+}
+
+/// [`decode_states_from`] into `out`, every state written.
+#[allow(clippy::cast_possible_truncation)]
+fn decode_states_into(pairs: impl Iterator<Item = (u16, u16)>, out: &mut [u32; SIZE]) {
     // Places hold an index into `next`, so that the counters are few and dense.
     let mut places = [0u16; SIZE + 8];
     let mut next = [0u32; SIZE];
@@ -367,16 +375,14 @@ fn decode_states_from(pairs: impl Iterator<Item = (u16, u16)>) -> Vec<u32> {
     }
     debug_assert_eq!(pos, SIZE);
     let after = after_table();
-    let mut out = vec![0u32; SIZE];
     let mut c = 0usize;
-    for slot in &mut out {
+    for slot in out.iter_mut() {
         let k = usize::from(places[c]) & (SIZE - 1);
         c = (c + STEP_INVERSE) & (SIZE - 1);
         let v = next[k];
         next[k] = v + 1;
         *slot = (v >> 16) | after[(v as usize) & (2 * SIZE - 1)];
     }
-    out
 }
 
 /// The spreading step of [`spread`].
@@ -586,8 +592,52 @@ fn entry_from<P: Pairs + ?Sized>(
 /// The decoding states of the table whose symbols' frequencies are `pairs`: `(symbol,
 /// frequency)` in ascending symbol order, none zero, summing to `SIZE`.
 pub(crate) fn decoding_states(pairs: impl Iterator<Item = (u16, u16)>) -> Box<[u32; SIZE]> {
-    let states = decode_states_from(pairs).into_boxed_slice();
-    states.try_into().unwrap_or_else(|_| Box::new([0; SIZE]))
+    let mut states = spare_states().unwrap_or_else(|| {
+        let fresh: Box<[u32]> = vec![0; SIZE].into_boxed_slice();
+        fresh.try_into().unwrap_or_else(|_| Box::new([0; SIZE]))
+    });
+    decode_states_into(pairs, &mut states);
+    states
+}
+
+// Memory of the decoding states of tables dropped on this thread, for the next ones built
+// ([`decoding_states`] writes every state): a [`crate::Decoder`] or any thread decoding delta
+// after delta builds its tables in memory already touched instead of faulting in fresh pages
+// (a 3.8 MB text's level 1 delta builds about 200, 0.8 MB). At most `SPARE_STATES` kept.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static STATES: core::cell::RefCell<Vec<Box<[u32; SIZE]>>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// The most decoding states a thread keeps for reuse (1 MiB).
+#[cfg(feature = "std")]
+const SPARE_STATES: usize = 256;
+
+/// Memory for a table's decoding states given back on this thread, if any.
+fn spare_states() -> Option<Box<[u32; SIZE]>> {
+    #[cfg(feature = "std")]
+    return STATES.try_with(|s| s.borrow_mut().pop()).ok().flatten();
+    #[cfg(not(feature = "std"))]
+    None
+}
+
+/// A [`Table`]'s decoding states, built when first asked for; their memory goes to this
+/// thread's spare ([`spare_states`]) when the table is dropped.
+#[derive(Debug)]
+struct Built(crate::sync::Once<Box<[u32; SIZE]>>);
+
+impl Drop for Built {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        if let Some(states) = self.0.take() {
+            let _ = STATES.try_with(|s| {
+                let mut spare = s.borrow_mut();
+                if spare.len() < SPARE_STATES {
+                    spare.push(states);
+                }
+            });
+        }
+    }
 }
 
 /// Per state: symbol (bits 0..16), bits to read (16..20), next state base (20..32).
