@@ -740,6 +740,9 @@ pub struct Options {
     cm: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
+    /// A lower level's body coded for a higher one, which keeps the smallest body: its choices
+    /// that only the level's own decoding speed asks for are left out ([`encode::Config::fallback`]).
+    fallback: bool,
     /// Whether text may be rewritten with the base's vocabulary (the word layer, levels 5-6).
     #[cfg_attr(not(feature = "words"), allow(dead_code))]
     words: bool,
@@ -777,6 +780,7 @@ impl Options {
         Self {
             level,
             single,
+            fallback: false,
             threads: 0,
             big_streams: false,
             containers: true,
@@ -945,6 +949,7 @@ impl Options {
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work);
         let cfg = if self.single { cfg.single() } else { cfg };
+        let cfg = if self.fallback { cfg.fallback() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };
         if self.order2 { cfg.with_text_order2() } else { cfg }
@@ -1997,10 +2002,10 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
             let lower = u8::try_from(fallback.min(usize::from(last) - 1)).unwrap_or(DEFAULT_LEVEL);
             // Level 6's level 5 takes the random-data rule above too, and then stops there.
             if lower == 5 && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
-                chain.push(Options { level: lower, single: true, ..options });
+                chain.push(Options { level: lower, single: true, fallback: true, ..options });
                 break;
             }
-            chain.push(Options { level: lower, ..options });
+            chain.push(Options { level: lower, fallback: true, ..options });
         }
     }
     // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
@@ -2024,7 +2029,7 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
         if tune::get("LOWERPRINT", 0) == 1 {
             std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
         }
-        let lower = Options { level: DEFAULT_LEVEL, single: false, ..options };
+        let lower = Options { level: DEFAULT_LEVEL, single: false, fallback: true, ..options };
         let body = encode_body(base, new, lower, &sa, &core::sync::atomic::AtomicBool::new(false));
         if body.1.is_some() {
             bodies.push(body);
