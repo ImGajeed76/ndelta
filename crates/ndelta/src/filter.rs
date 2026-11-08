@@ -99,8 +99,10 @@ pub(crate) fn u32_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.read(i)?))
 }
 
+/// A 64-bit field as a position or length: one beyond the address space (32-bit targets) as
+/// the largest, past any data, as it is on 64-bit targets (where a delta decodes the same).
 pub(crate) fn u64_at(data: &(impl Bytes + ?Sized), i: usize) -> Option<usize> {
-    usize::try_from(u64::from_le_bytes(data.read(i)?)).ok()
+    Some(usize::try_from(u64::from_le_bytes(data.read(i)?)).unwrap_or(usize::MAX))
 }
 
 /// Whether `data` starts like an executable: ELF, PE (with .NET assemblies) or thin Mach-O.
@@ -237,7 +239,8 @@ fn macho_x86_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
         if cmd == 0x19 {
             let sections = usize::try_from(u32_at(data, at + 64)?).ok()?;
             for k in 0..sections.min(len.saturating_sub(72) / 80) {
-                let section = at + 72 + 80 * k;
+                // Past the address space on 32-bit targets: past the data, as on 64-bit.
+                let section = at.checked_add(72 + 80 * k)?;
                 // S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS.
                 if u32_at(data, section + 64)? & 0x8000_0400 != 0 {
                     let offset = usize::try_from(u32_at(data, section + 48)?).ok()?;
@@ -261,7 +264,9 @@ fn pe_code_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
     if data.get(..2)? != b"MZ" {
         return None;
     }
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
+    // the next read fails the same way).
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
     if data.get(pe..pe + 4)? != b"PE\0\0" || u16_at(data, pe + 4)? != 0x8664 {
         return None;
     }
@@ -388,7 +393,9 @@ pub(crate) fn x86_field_in(window: &[u8; 7], f: usize, len: usize) -> bool {
 /// The file range of the exception table (`.pdata`: `RUNTIME_FUNCTION` entries of 12 bytes)
 /// of an x86-64 PE image, whole entries only.
 fn pdata_range(data: &(impl Bytes + ?Sized)) -> Option<(usize, usize)> {
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
+    // the next read fails the same way).
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
     if u16_at(data, pe + 4)? != 0x8664 {
         return None;
     }
@@ -401,7 +408,9 @@ fn pe_directory(data: &(impl Bytes + ?Sized), k: usize) -> Option<(usize, usize)
     if data.read(0)? != *b"MZ" {
         return None;
     }
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
+    // the next read fails the same way).
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
     if data.read(pe)? != *b"PE\0\0" {
         return None;
     }
@@ -435,7 +444,9 @@ fn pe_directory(data: &(impl Bytes + ?Sized), k: usize) -> Option<(usize, usize)
 
 /// The virtual address range a PE32+ image is linked at: its preferred base and size.
 pub(crate) fn pe_image(data: &[u8]) -> Option<(u64, u64)> {
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
+    // the next read fails the same way).
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
     if data.get(..2)? != b"MZ" || data.get(pe..pe + 4)? != b"PE\0\0" {
         return None;
     }
@@ -485,7 +496,9 @@ impl PeLayout {
 /// [`PeLayout`] of an x86-64 PE32+ image with an exception table.
 fn pe_layout(data: &(impl Bytes + ?Sized)) -> Option<PeLayout> {
     let pdata = pdata_range(data)?;
-    let pe = usize::try_from(u32_at(data, 0x3c)?).ok()?;
+    // Inside the data (on 32-bit targets `pe + 4` could pass the address space; past the data
+    // the next read fails the same way).
+    let pe = usize::try_from(u32_at(data, 0x3c)?).ok().filter(|&p| p < data.size())?;
     let (count, optional) = (u16_at(data, pe + 6)?, u16_at(data, pe + 20)?);
     let table = pe + 24 + optional;
     let mut sections = Vec::new();
@@ -1384,7 +1397,7 @@ pub(crate) fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoU
     let mut at = 32;
     for _ in 0..count.min(4096) {
         let (Some(cmd), Some(len)) = (u32_at(data, at), u32_at(data, at + 4).and_then(|l| usize::try_from(l).ok())) else { break };
-        if len < 8 || at + len > commands_end {
+        if len < 8 || at.saturating_add(len) > commands_end {
             break;
         }
         if cmd == 0x19 && len >= 72 {
@@ -1393,7 +1406,8 @@ pub(crate) fn macho_unwind_tables(data: &(impl Bytes + ?Sized)) -> Option<MachoU
             }
             let sections = usize::try_from(u32_at(data, at + 64)?).ok()?;
             for k in 0..sections.min((len - 72) / 80) {
-                let section = at + 72 + 80 * k;
+                // Past the address space on 32-bit targets: past the data, as on 64-bit.
+                let section = at.checked_add(72 + 80 * k)?;
                 let (name, segment) = (data.read::<16>(section)?, data.read::<16>(section + 16)?);
                 let slot = match &name {
                     b"__unwind_info\0\0\0" if segment == TEXT => &mut info,
@@ -2119,7 +2133,8 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     if with_go {
         for at in &mut go {
             let (v, n) = crate::read_varint(&delta[used..])?;
-            *at = usize::try_from(v).map_err(|_| Error::Corrupt)?;
+            // Past the address space (32-bit targets): past any data, as on 64-bit targets.
+            *at = usize::try_from(v).unwrap_or(usize::MAX);
             used += n;
         }
     }

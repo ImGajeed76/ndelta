@@ -22,8 +22,11 @@ const MIN_WORD: usize = 3;
 const PREFIXES: usize = 8;
 /// Fewest free byte values for the layer.
 const MIN_FREE: usize = 16;
-/// Largest base and new data for the layer: offsets in the dictionary are 32 bits.
-const MAX_LEN: usize = u32::MAX as usize;
+/// Whether data of `len` bytes is too long for the layer: offsets in the dictionary are 32 bits
+/// (never on 32-bit targets).
+fn too_long(len: usize) -> bool {
+    u32::try_from(len).is_err()
+}
 
 /// The byte values that may become code bytes, in the order they do: those that are never in
 /// UTF-8 text, control characters but tab and line breaks, then the bytes of UTF-8 sequences,
@@ -412,7 +415,7 @@ impl<'a> Dict<'a> {
     /// base rewritten with it.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn new(base: &'a [u8]) -> Option<(Self, Vec<u8>)> {
-        if base.len() > MAX_LEN {
+        if too_long(base.len()) {
             return None;
         }
         let mut table = Table::with_capacity(base.len() / 32 + 64);
@@ -654,7 +657,7 @@ fn header(base_len: usize, new_len: usize) -> Vec<u8> {
 /// The word layer's delta, if the options allow it, the new data looks like text and the
 /// layer is worth trying ([`trial`]); against the plain delta where that is not clear.
 pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    if !options.words || options.text || new.len() > MAX_LEN || !crate::encode::looks_textual(new) {
+    if !options.words || options.text || too_long(new.len()) || !crate::encode::looks_textual(new) {
         return None;
     }
     let changed = changed(base, new);

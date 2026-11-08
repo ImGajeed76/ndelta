@@ -463,8 +463,9 @@ fn follow(plain: &[u8], base: &Following<'_>, first: usize, (at, agreed, stop): 
         let t = unpack(v);
         // A copy from before where the text has been the base's is followed only if its
         // source is the same as the base's (an edit of the same length before it).
+        // (A copy from before the start never is: wrapped, the difference was never below.)
         if let Token::Copy { len, dist } = t
-            && pos - usize::from(dist) < agreed
+            && pos.checked_sub(usize::from(dist)).is_some_and(|from| from < agreed)
         {
             let (from, len) = (pos - usize::from(dist), usize::from(len));
             let base_from = (base_at + pos - at).checked_sub(usize::from(dist));

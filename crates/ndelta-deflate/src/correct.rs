@@ -1663,7 +1663,9 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
     }
     ranked.sort_by_key(|r| r.0);
     let short_tokens = tokens_within(stream, &short);
-    if !pays(ranked[0].0 * stream.tokens.len() / short_tokens.max(1) * EST_BYTES_PER_WRONG.0 / EST_BYTES_PER_WRONG.1) {
+    // In 64 bits (32-bit targets overflowed: a wrong guess count times the tokens).
+    let estimate = ranked[0].0 as u64 * stream.tokens.len() as u64 / short_tokens.max(1) as u64 * EST_BYTES_PER_WRONG.0 as u64 / EST_BYTES_PER_WRONG.1 as u64;
+    if !pays(usize::try_from(estimate).unwrap_or(usize::MAX)) {
         return Vec::new();
     }
     let base = ranked[0].1;

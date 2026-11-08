@@ -59,8 +59,14 @@ pub(crate) enum Src {
 }
 
 /// Target distances from this on name dictionary words ([`crate::dict`]),
-/// `WORD_MARK + rank * 16 + form`: only between the parse and the codings that take them.
+/// `WORD_MARK + rank * 16 + form`: only between the parse and the codings that take them. Above
+/// any distance real data can have: on 32-bit targets the top 256 MiB of the address space
+/// (a distance there needs 3.75 GB of new data; ranks are 16-bit, so the marks end below
+/// `0xf010_0000`).
+#[cfg(target_pointer_width = "64")]
 pub(crate) const WORD_MARK: usize = 1 << 48;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const WORD_MARK: usize = 0xf000_0000;
 
 /// The rank and form of a dictionary word.
 #[inline]
@@ -2663,8 +2669,8 @@ fn decode_copy(
         } else {
             cursor.saturating_add(dist)
         };
-        #[allow(clippy::cast_possible_truncation)]
-        let offset = offset.min(u64::MAX >> 1) as usize;
+        // Beyond the address space (32-bit targets): past any base, so corrupt below.
+        let offset = usize::try_from(offset.min(u64::MAX >> 1)).unwrap_or(usize::MAX >> 1);
         let len = match model.decode_predicted(dec, (st, base), offset, (2, MIN_BASE_COPY))? {
             Some(len) => len as u64,
             None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),

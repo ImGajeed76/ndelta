@@ -97,7 +97,7 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
         (count, offset) = (u64_at(data, at + 32)?, u64_at(data, at + 48)?);
     }
     let mut at = usize::try_from(offset).ok()?;
-    let mut entries = Vec::with_capacity(usize::try_from(count).ok()?.min(1 << 20));
+    let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20));
     for _ in 0..count {
         if data.get(at..at + 4)? != CENTRAL {
             return None;

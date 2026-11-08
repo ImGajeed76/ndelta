@@ -1457,7 +1457,7 @@ mod tests {
         assert_eq!(look_from(1, |_| MIB), 0);
         assert_eq!(look_from(40, |_| MIB), 40 - 17);
         // The version before is not counted; earlier ones while they total at most 1 GiB.
-        assert_eq!(look_from(40, |k| if k == 39 { 4096 * MIB } else { 300 * MIB }), 36);
+        assert_eq!(look_from(40, |k| if k == 39 { usize::MAX } else { 300 * MIB }), 36);
         assert_eq!(look_from(40, |k| [600 * MIB, 424 * MIB, 1][k % 3]), 37);
         assert_eq!(look_from(40, |_| 2048 * MIB), 39);
     }

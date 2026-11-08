@@ -336,6 +336,8 @@ mod tests {
     /// Every version this processor runs, by name.
     #[allow(unsafe_code)]
     fn versions() -> Vec<(&'static str, Find)> {
+        // Only the plain versions elsewhere (32-bit x86 among them).
+        #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_mut))]
         let mut all: Vec<(&'static str, Find)> = vec![
             ("dispatched", super::find),
             ("plain", |h, n| with(h, n, super::plain::find_byte, super::plain::find_pair)),

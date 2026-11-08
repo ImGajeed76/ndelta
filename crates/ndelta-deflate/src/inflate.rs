@@ -968,7 +968,7 @@ mod tests {
             }
             .expect("inflates");
             assert!(s.plain == plain && s.consumed == stream.len(), "{size:?}");
-            assert!(s.plain.capacity() <= data.len() * MAX_RATIO + SLACK, "{size:?}");
+            assert!(s.plain.capacity() <= data.len().saturating_mul(MAX_RATIO).saturating_add(SLACK), "{size:?}");
         }
         // A short stream in long data: room for it, not for what the data could inflate to.
         let small = crate::zlib::deflate(&plain[..1000], crate::zlib::Settings::default());

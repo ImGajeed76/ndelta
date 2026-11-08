@@ -84,8 +84,9 @@ fn be32(data: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
 }
 
+/// One beyond the address space (32-bit targets) as the largest, as on 64-bit targets.
 fn be64(data: &[u8], at: usize) -> Option<usize> {
-    usize::try_from(u64::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()
+    Some(usize::try_from(u64::from_be_bytes(*data.get(at..)?.first_chunk()?)).unwrap_or(usize::MAX))
 }
 
 fn le32(data: &[u8], at: usize) -> Option<usize> {

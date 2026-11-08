@@ -528,7 +528,8 @@ fn inflate(data: &[u8], limit: usize, stated: Option<usize>) -> Option<(usize, V
 /// executable of a zip) took 2.4 GB on their way to failing.
 fn stream_limit(data: &[u8], i: usize, pdf: bool, scan: Scan, stream_max: usize) -> (usize, Option<usize>) {
     let stated = if pdf { None } else { crate::zip::local_entry(&data[i..], 0) };
-    let stated = stated.and_then(|e| usize::try_from(e.size).ok());
+    // A size beyond the address space (32-bit targets) as the largest, as on 64-bit targets.
+    let stated = stated.map(|e| usize::try_from(e.size).unwrap_or(usize::MAX));
     let limit = if scan.big { stated.map_or(MAX_STREAM_PLAIN, |size| size.min(stream_max)) } else { stream_max };
     let gzip = data.last_chunk().filter(|_| i == 0 && data.starts_with(&[0x1f, 0x8b]));
     let gzip = gzip.and_then(|&end| usize::try_from(u32::from_le_bytes(end)).ok());
@@ -2051,7 +2052,8 @@ fn parallel_map<T: Sync, R: Send>(
 fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
     let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
     *pos += used;
-    usize::try_from(value).map_err(|_| Error::Corrupt)
+    // Beyond the address space (32-bit targets): too large here.
+    usize::try_from(value).map_err(|_| Error::TooLarge)
 }
 
 /// The length of the data a container delta rebuilds.

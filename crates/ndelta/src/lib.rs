@@ -617,7 +617,7 @@ fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
         return segment_time(layout, body, new_len);
     }
     segment_parts(base_len, body, new_len).map_or(unknown, |(segment, parts)| {
-        parts.iter().map(|&(_, layout, body, units)| segment_time(layout, body, units * segment)).sum()
+        parts.iter().map(|&(_, layout, body, units)| segment_time(layout, body, units.saturating_mul(segment))).sum()
     })
 }
 
@@ -1103,7 +1103,11 @@ pub(crate) fn core_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
 pub(crate) fn len_after(base_len: usize, zigzag: u64) -> Result<usize, Error> {
     let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
     let len = i128::try_from(base_len).map_err(|_| Error::Corrupt)? + diff;
-    usize::try_from(len).map_err(|_| Error::Corrupt)
+    if len < 0 {
+        return Err(Error::Corrupt);
+    }
+    // Beyond the address space (32-bit targets): too large here.
+    usize::try_from(len).map_err(|_| Error::TooLarge)
 }
 
 /// What a delta is made against: one earlier version (`&[u8]`, `Vec<u8>`, a byte string), or
@@ -2518,7 +2522,7 @@ pub(crate) fn archive_segments(base_len: usize, body: &[u8], len: usize, cursor:
     let parts = parts
         .into_iter()
         .map(|(cursor, layout, body, units)| {
-            let bytes = (units * segment).min(len - at);
+            let bytes = units.saturating_mul(segment).min(len - at);
             at += bytes;
             (cursor, layout, body, bytes)
         })
@@ -2572,7 +2576,9 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
     if !(16..=40).contains(&log) {
         return Err(Error::Corrupt);
     }
-    let segment = 1usize << log;
+    // A segment larger than the address space (32-bit targets) is longer than any data here:
+    // as many segments as on 64-bit, one.
+    let segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
     let count = new_len.div_ceil(segment);
     let mut parts = Vec::with_capacity(count.min(data.len()));
     let mut covered = 0;
@@ -2631,12 +2637,12 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
     // Each place is prepared by the thread that decodes it (`codec::Out::start`).
     let mut rest = &mut out.spare_capacity_mut()[..new_len];
     for &(_, _, _, units) in &parts {
-        let len = (units * segment).min(rest.len());
+        let len = units.saturating_mul(segment).min(rest.len());
         let (place, after) = core::mem::take(&mut rest).split_at_mut(len);
         places.push(sync::Lock::new(Some(place)));
         rest = after;
     }
-    let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units * segment)).sum();
+    let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units.saturating_mul(segment))).sum();
     let done = parallel(parts.len(), decode_threads(parts.len(), (parts.len(), work)), |k| {
         let (cursor, layout, body, _) = parts[k];
         let place = places[k].lock().take().ok_or(Error::Corrupt)?;

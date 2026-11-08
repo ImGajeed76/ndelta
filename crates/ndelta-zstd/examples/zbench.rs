@@ -12,7 +12,7 @@ fn main() {
     let (mut ours, mut theirs) = (f64::MAX, f64::MAX);
     for _ in 0..rounds {
         let t = Instant::now();
-        let out = ndelta_zstd::decode(&data, 1 << 34).expect("ours");
+        let out = ndelta_zstd::decode(&data, usize::try_from(1u64 << 34).unwrap_or(usize::MAX)).expect("ours");
         ours = ours.min(t.elapsed().as_secs_f64());
         assert!(out.as_slice() == reference.as_slice(), "outputs differ");
         let t = Instant::now();

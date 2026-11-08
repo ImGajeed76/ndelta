@@ -962,21 +962,21 @@ fn undo_in_order(
     out: &mut dyn Write,
     sign: Option<&Signing>,
 ) -> io::Result<u64> {
-    let starts: Vec<usize> = parts.iter().scan(0, |at, p| Some(core::mem::replace(at, *at + p.3 * segment))).collect();
+    let starts: Vec<usize> = parts.iter().scan(0usize, |at, p| Some(core::mem::replace(at, at.saturating_add(p.3.saturating_mul(segment))))).collect();
     // Hashed in the workers only where the filter is undone in pieces (others change all).
     let sign = sign.filter(|_| {
         choice.filter & filter::ARM64_CODE == 0
             && matches!(filter::table_filter(choice.filter), 0 | filter::ELF_RELA | filter::PE_TABLES | filter::ELF_TABLES | filter::MACHO_TABLES | filter::PE_UNWIND)
     });
     let work = parts.iter().map(|&(_, layout, body, units)| {
-        crate::segment_work(layout, body, units * segment) + hash_work(sign, units * segment)
+        crate::segment_work(layout, body, units.saturating_mul(segment)) + hash_work(sign, units.saturating_mul(segment))
     });
     let threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
     let ahead = decode_ahead(threads, segment);
     let buffers = crate::Buffers::default();
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
-        let len = (units * segment).min(size - starts[k]);
+        let len = units.saturating_mul(segment).min(size - starts[k]);
         let part = decode_segment(base, body, layout, len, cursor, buffers.take());
         if let (Some(sign), Ok(part)) = (sign, &part) {
             sign.hash_inside(starts[k], part, false);
@@ -1154,8 +1154,10 @@ fn decode_stream_signed(
     if !(16..=40).contains(&log) {
         return Err(invalid(Error::Corrupt));
     }
-    let segment = 1usize << log;
-    let max_body = (segment as u64) * 2 + (1 << 20);
+    // A segment larger than the address space (32-bit targets) is longer than any data here:
+    // as many segments as on 64-bit, one.
+    let segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
+    let max_body = (1u64 << log) * 2 + (1 << 20);
     // The next segment's header and body, with the length it rebuilds, or `None` at the end.
     // An archive entry's group is taken apart into its own segments where it can be.
     let mut at = 0;
@@ -1196,7 +1198,7 @@ fn decode_stream_signed(
         if body.len() as u64 != word >> 2 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let len = (units * segment).min(new_len - at);
+        let len = units.saturating_mul(segment).min(new_len - at);
         at += len;
         if layout == crate::LAYOUT_SEGMENTED
             && let Some((slice, parts)) = crate::archive_segments(base.len(), &body, len, cursor)

@@ -525,14 +525,14 @@ impl Remap<'_> {
                         i32_at(base, p + 4).zip(i32_at(base, p + 8)).and_then(|(low, high)| {
                             usize::try_from(i64::from(high) - i64::from(low) + 1).ok()
                         })
-                        .map(|n| 12 + 4 * n.min(end))
+                        .map(|n| n.min(end).saturating_mul(4).saturating_add(12))
                     } else {
-                        u32_at(base, p + 4).map(|n| 8 + 8 * n.min(end))
+                        u32_at(base, p + 4).map(|n| n.min(end).saturating_mul(8).saturating_add(8))
                     };
                     let Some(n) = n else {
                         return;
                     };
-                    1 + pad + n
+                    n.saturating_add(1 + pad)
                 }
                 0xc4 => {
                     if base.get(pc + 1) == Some(&0x84) {
@@ -543,7 +543,7 @@ impl Remap<'_> {
                 }
                 _ => usize::from(SIZES[usize::from(op)]),
             };
-            if size == 0 || pc + size > end {
+            if size == 0 || pc.saturating_add(size) > end {
                 return;
             }
             match op {
