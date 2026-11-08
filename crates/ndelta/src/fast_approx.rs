@@ -115,8 +115,8 @@ pub(crate) struct Model {
     hot_index: [u16; 256],
     hot_count: usize,
     used_repeats: usize,
-    /// A base position and whether each of the 64 bytes from it is hot.
-    hot_window: core::cell::Cell<(usize, u64)>,
+    /// The start and end of a cached window, and which of its bytes are hot.
+    hot_window: core::cell::Cell<(usize, usize, u64)>,
     /// Recent differences and recent target shifts, as rings with their newest entries.
     words: [[u32; WORDS]; 2],
     heads: [usize; 2],
@@ -217,7 +217,7 @@ impl Model {
             hot_index,
             hot_count: usize::from(n),
             used_repeats: repeats,
-            hot_window: core::cell::Cell::new((usize::MAX / 2, 0)),
+            hot_window: core::cell::Cell::new((usize::MAX / 2, usize::MAX / 2, 0)),
             words: [[0; WORDS]; 2],
             heads: [0; 2],
             filter: None,
@@ -282,7 +282,7 @@ impl Model {
         let mut n = 0;
         while n < want.min(NEXT_PREDICTED) && c < end {
             let first = (src + c).max(1) - 1;
-            let Some(p) = self.next_hot(base, first, src + end - 1) else {
+            let Some(p) = self.next_hot(base, first, src + end - 1, src + len - 1) else {
                 break;
             };
             c = p + 1 - src;
@@ -348,7 +348,7 @@ impl Model {
         let first = (src + from).max(1) - 1;
         let last = (src + next).saturating_sub(1);
         if self.hot_count > 0
-            && let Some(at) = self.next_hot(base, first, last)
+            && let Some(at) = self.next_hot(base, first, last, (src + len).saturating_sub(1))
         {
             return at + 1 - src;
         }
@@ -358,22 +358,22 @@ impl Model {
     /// The first base position from `first` on, below `last`, of a hot byte. A mask of the
     /// hot bytes among 64 base positions is kept: consecutive searches mostly stay in it.
     #[inline]
-    fn next_hot(&self, base: &[u8], first: usize, last: usize) -> Option<usize> {
+    fn next_hot(&self, base: &[u8], first: usize, last: usize, copy_end: usize) -> Option<usize> {
         let mut p = first;
         while p < last {
-            let (start, mut mask) = self.hot_window.get();
-            if p < start || p >= start + 64 {
+            let (start, end, mut mask) = self.hot_window.get();
+            if p < start || p >= end {
                 mask = 0;
-                let end = (p + 64).min(base.len());
+                let end = (p + 64).min(copy_end).min(base.len());
                 for (j, &b) in base[p..end].iter().enumerate() {
                     mask |= u64::from(self.hot[usize::from(b)]) << j;
                 }
-                self.hot_window.set((p, mask));
+                self.hot_window.set((p, end, mask));
                 let found = p + mask.trailing_zeros() as usize;
                 if mask != 0 {
                     return (found < last).then_some(found);
                 }
-                p += 64;
+                p = end;
                 continue;
             }
             let m = mask >> (p - start);
@@ -381,7 +381,7 @@ impl Model {
                 let found = p + m.trailing_zeros() as usize;
                 return (found < last).then_some(found);
             }
-            p = start + 64;
+            p = end;
         }
         None
     }
@@ -1155,4 +1155,30 @@ pub(crate) fn best_code(zeros: u64, ones: u64) -> u32 {
         }
     }
     best.1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn cached_hot_search_matches_bytes() {
+        let base: alloc::vec::Vec<u8> = (0usize..513).map(|i| (i * 73) as u8).collect();
+        for selected in 0..259 {
+            let hot = core::array::from_fn(|b| match selected {
+                256 => false,
+                257 => true,
+                258 => (b * 17) % 11 < 3,
+                _ => b == selected,
+            });
+            let model = super::Model::new(0, hot, 0);
+            for first in 0..base.len() {
+                for len in [0, 1, 2, 3, 31, 32, 63, 64, 65, 127, 256, 513] {
+                    let last = (first + len).min(base.len());
+                    let expected = base[first..last].iter().position(|&b| hot[usize::from(b)]).map(|i| first + i);
+                    let copy_end = if len % 3 == 0 { base.len() } else { last };
+                    assert_eq!(model.next_hot(&base, first, last, copy_end), expected, "{selected} {first} {last}");
+                }
+            }
+        }
+    }
 }
