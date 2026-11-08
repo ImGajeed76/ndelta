@@ -828,6 +828,19 @@ fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out
     // it), in front of the main one (header, runs) that gives their sizes: the decoder's
     // symbol chains then overlap instead of waiting on one bit position. A chunk starts with
     // a run's symbol.
+    let mut coded = if threads > 1 { coded_in_parts(items, tables, threads) } else { coded_in_one_pass(items, tables) };
+    for (_, stream) in &coded[SOURCES..] {
+        crate::fast::put_number(&mut header, stream.len() as u64);
+        out.extend_from_slice(stream);
+    }
+    let mut enc = coded.swap_remove(RUNS).0.unwrap_or_else(crate::fse::Encoder::new);
+    code_into(&mut enc, header.iter(), tables);
+    enc.finish(out);
+}
+
+/// The groups' streams of [`code_streams`] (the runs' as its encoder, to which the header is
+/// added): each chunk's items sorted out by group, each group coded on a thread of its own.
+fn coded_in_parts(items: &[Vec<Item>], tables: &Tables, threads: usize) -> Vec<(Option<crate::fse::Encoder>, Vec<u8>)> {
     let parts: Vec<[Vec<Item>; GROUPS]> = crate::parallel(items.len(), threads, |k| {
         let mut parts: [Vec<Item>; GROUPS] = core::array::from_fn(|_| Vec::new());
         let mut last = RUNS;
@@ -842,7 +855,7 @@ fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out
     });
     // The main stream's runs are coded with the others, its header (which gives their sizes)
     // after.
-    let mut coded = crate::parallel(GROUPS, threads, |g| {
+    crate::parallel(GROUPS, threads, |g| {
         let mut enc = crate::fse::Encoder::new();
         for chunk in parts.iter().rev() {
             code_into(&mut enc, chunk[g].iter(), tables);
@@ -853,14 +866,38 @@ fn code_streams(items: &[Vec<Item>], tables: &Tables, mut header: Vec<Item>, out
         let mut out = Vec::new();
         enc.finish(&mut out);
         (None, out)
-    });
-    for (_, stream) in &coded[SOURCES..] {
-        crate::fast::put_number(&mut header, stream.len() as u64);
-        out.extend_from_slice(stream);
+    })
+}
+
+/// [`coded_in_parts`] on one thread: the items go to their groups' encoders in one pass from
+/// the end, without the sorted copy of them all (a 7.6 MB text at level 1: 47 MB peak RSS, not
+/// 63). A symbol's raw bits follow it, so going back they wait for it.
+fn coded_in_one_pass(items: &[Vec<Item>], tables: &Tables) -> Vec<(Option<crate::fse::Encoder>, Vec<u8>)> {
+    let mut encs: [crate::fse::Encoder; GROUPS] = core::array::from_fn(|_| crate::fse::Encoder::new());
+    for chunk in items.iter().rev() {
+        // The symbol at `k` and the raw bits up to `end` go together.
+        let mut end = chunk.len();
+        for k in (0..end).rev() {
+            if let Kind::Symbol { group, .. } = chunk[k].get() {
+                // Ranks go with the words' literal symbols.
+                code_into(&mut encs[usize::from(group).min(LITERALS)], chunk[k..end].iter(), tables);
+                end = k;
+            }
+        }
+        // A chunk starts with a run's symbol; raw bits before any go with the runs.
+        code_into(&mut encs[RUNS], chunk[..end].iter(), tables);
     }
-    let mut enc = coded.swap_remove(RUNS).0.unwrap_or_else(crate::fse::Encoder::new);
-    code_into(&mut enc, header.iter(), tables);
-    enc.finish(out);
+    encs.into_iter()
+        .enumerate()
+        .map(|(g, enc)| {
+            if g == RUNS {
+                return (Some(enc), Vec::new());
+            }
+            let mut out = Vec::new();
+            enc.finish(&mut out);
+            (None, out)
+        })
+        .collect()
 }
 
 /// Codes `items` (in decoding order) as one tANS stream appended to `out`.
