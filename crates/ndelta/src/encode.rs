@@ -695,11 +695,16 @@ struct Index<const LEN: usize, const TAG_MIN: usize = 0> {
     /// none). Each bit counts: two bits fewer above 4 M positions made level 1 3.5% slower on
     /// executables.
     tag_mask: u32,
+    /// Whether the parse fills it only where it goes ([`Index::new`]).
+    sparse: bool,
 }
 
 impl<const LEN: usize, const TAG_MIN: usize> Drop for Index<LEN, TAG_MIN> {
     fn drop(&mut self) {
-        if self.slots.capacity() <= spare_max_slots() {
+        // A large table the parse fills only where it goes is not kept: the next one is taken
+        // zeroed and faults in only the pages it uses, where this one's pages, touched segment
+        // after segment, stayed with the thread (8 stream workers each held up to 192 MiB).
+        if self.slots.capacity() <= spare_max_slots() && !(self.sparse && self.slots.capacity() > SPARE_MAX_SLOTS) {
             let table = (core::mem::take(&mut self.slots), self.top, self.tag_mask);
             with_spare(|spare| {
                 if spare.len() < SPARE_TABLES {
@@ -785,6 +790,7 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             low: 0,
             top,
             tag_mask,
+            sparse,
         }
     }
 
