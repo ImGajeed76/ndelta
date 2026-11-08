@@ -7072,6 +7072,7 @@ impl Work {
             (true, _) => CLUSTER_COSTS,
             (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) if self.predicted => BINARY_PREDICTED_APPROX_COSTS,
             (false, CostLayout::InlineBinary | CostLayout::InlineBinaryApprox) => BINARY_APPROX_COSTS,
+            (false, _) if self.predicted && a.x86_code => MACHINE_PREDICTED_APPROX_COSTS,
             (false, _) if self.predicted => PREDICTED_APPROX_COSTS,
             (false, _) => APPROX_COSTS,
         };
@@ -7190,6 +7191,14 @@ pub(crate) const KERNEL_FRESH_COST: usize = 7;
 /// (p10-p90) with clusters (LOG 2026-11-06 core round 16).
 const APPROX_COSTS: [u64; 6] = [21_542, 103, 2_970, 0, 0, 0];
 const PREDICTED_APPROX_COSTS: [u64; 6] = [49_288, 250, 1_551, 0, 0, 0];
+/// [`PREDICTED_APPROX_COSTS`] for copies of x86-64 code outside the binary-context loop (flags in
+/// reference-field classes, [`crate::approx::Work::x86_code`]; the separated layout of PE files
+/// mostly). Fitted, the rest of the model kept, to one-thread cycles of 80 level 4 decodes of x86
+/// executables with such copies (54 tuning pairs of 3-25 MB, ELF, Mach-O and PE; the default
+/// coding and the separated approximate modes forced), out of fold by program: predicted/measured
+/// 0.83 -> 1.00 (p10-p90 0.79-0.88 -> 0.94-1.07); against the same pair's coding without
+/// approximate copies, the ratio the cap compares, 0.86 -> 1.03 (LOG 2026-11-08 core round 23).
+const MACHINE_PREDICTED_APPROX_COSTS: [u64; 6] = [68_840, 285, 2_345, 0, 0, 0];
 const CLUSTER_COSTS: [u64; 6] = [19_154, 0, 4_413, 189, 317, 3];
 const BINARY_APPROX_COSTS: [u64; 6] = [70_126, 167, 1_602, 0, 0, 0];
 /// [`BINARY_APPROX_COSTS`] with flags the maps predict (levels 4-6): a map lookup per byte, 2.3x
@@ -8079,7 +8088,7 @@ fn write_inline(
         i += len;
     }
     give(&mut model);
-    let work = approx.as_ref().map(|a| a.work).unwrap_or_default();
+    let work = approx.as_ref().map(crate::approx::Approx::encoder_work).unwrap_or_default();
     give_approx(approx);
     Some((enc.finish(start), work))
 }
@@ -8339,7 +8348,7 @@ fn write_separated(
         model.encode_literal_run(&mut enc, &mut st, run);
     }
     give(&mut model);
-    let work = approx.as_ref().map(|a| a.work).unwrap_or_default();
+    let work = approx.as_ref().map(crate::approx::Approx::encoder_work).unwrap_or_default();
     give_approx(approx);
     Some((enc.finish(start), work))
 }

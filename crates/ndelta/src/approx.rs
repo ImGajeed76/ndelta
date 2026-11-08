@@ -193,6 +193,9 @@ pub(crate) struct Work {
     /// Searches for the next record (clusters), and the base bytes they look at.
     pub(crate) searches: u64,
     pub(crate) searched: u64,
+    /// Whether the copies are of x86-64 code, their flags in reference-field classes (the
+    /// encoder's estimate only: [`Approx::encoder_work`]).
+    pub(crate) x86_code: bool,
 }
 
 /// The memory of an [`Approx`]: what [`Approx::renewed`] keeps.
@@ -345,6 +348,11 @@ impl Approx {
                 ("searched", w.searched),
             ],
         );
+    }
+
+    /// The decoding work of the copies coded so far, as the encoder prices it.
+    pub(crate) fn encoder_work(&self) -> Work {
+        Work { x86_code: !self.arm && self.code.is_some(), ..self.work }
     }
 
     /// Lets flags know whether the maps predict a change (not with clusters).
