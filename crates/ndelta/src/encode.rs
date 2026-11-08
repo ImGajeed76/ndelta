@@ -717,13 +717,19 @@ impl<const LEN: usize, const TAG_MIN: usize> Drop for Index<LEN, TAG_MIN> {
 impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     const TAGS: bool = TAG_MIN > 0;
 
-    /// An empty index for `span` positions of data `len` bytes long.
+    /// An empty index for `span` positions of data `len` bytes long, which the parse fills
+    /// only where it goes (a target index).
     fn new(span: usize, ways: usize, len: usize) -> Self {
-        Self::with_tags(span, ways, len, false)
+        Self::made(span, ways, len, false, true)
     }
 
-    /// [`Index::new`], with tags if `tags` and the type keeps them.
+    /// [`Index::new`], filled whole, with tags if `tags` and the type keeps them.
     fn with_tags(span: usize, ways: usize, len: usize, tags: bool) -> Self {
+        Self::made(span, ways, len, tags, false)
+    }
+
+    /// [`Index::new`] (`sparse`) or [`Index::with_tags`].
+    fn made(span: usize, ways: usize, len: usize, tags: bool, sparse: bool) -> Self {
         const { assert!(TAG_MIN <= LEN && TAG_MIN <= 8) };
         let cap = MAX_SLOTS_LOG2 - ways.next_power_of_two().ilog2();
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
@@ -753,6 +759,16 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
             slots.truncate(size);
             slots.resize(size, 0);
             used
+        } else if sparse && slots.capacity() == 0 && size > SPARE_MAX_SLOTS {
+            // A large table the parse fills only where it goes, with no spare to clear, is
+            // taken zeroed from the allocator, not written with zeros: freshly mapped, its pages
+            // fault in only where positions go in (a stream segment like its base: at the ends
+            // of its long copies; 8 threads streaming a 357 MB zip held 1,638 MiB, not 2,860).
+            // Not a table filled whole: each page it reads before writing faulted twice (the
+            // zero page, then its own), 46% more faults for a base index. A spare too small is
+            // still grown, its pages kept.
+            slots = vec![0; size];
+            0
         } else {
             slots.clear();
             slots.resize(size, 0);
