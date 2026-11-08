@@ -344,11 +344,11 @@ pub(super) struct Part<'a> {
 }
 
 impl Part<'_> {
-    /// Notes the ends of the copies among `tokens` (from `at`, the first after `made` tokens).
+    /// Notes the ends of the copies after `made` tokens, from `at`.
     #[allow(clippy::cast_possible_truncation)]
-    fn note(&mut self, mut at: usize, made: usize, tokens: &[Token]) {
+    fn note(&mut self, mut at: usize, made: usize) {
         let record = self.start + RECORD;
-        for (i, &t) in tokens.iter().enumerate() {
+        for (i, &t) in self.tokens[made..].iter().enumerate() {
             at += token_len(t);
             if at >= record {
                 break;
@@ -361,9 +361,9 @@ impl Part<'_> {
 
     /// The tokens the runner made since they were last taken, from `at`.
     fn take_own(&mut self, at: usize) {
-        let own = take(&mut self.runner);
-        self.note(at, self.tokens.len(), &own);
-        self.tokens.extend_from_slice(&own);
+        let made = self.tokens.len();
+        self.tokens.extend_from_slice(&take(&mut self.runner));
+        self.note(at, made);
     }
 }
 
@@ -400,9 +400,7 @@ fn follow_part<'a, const COUNT: bool>(plain: &'a [u8], s: Settings, base: &Follo
                 let next = if check.is_some() { None } else { next_exception.peek().copied() };
                 let made = part.tokens.len();
                 let (end, next_try, wrong) = follow(plain, base, j, (at, agreed, stop), &mut part.tokens, check.as_mut(), next);
-                let taken = part.tokens.split_off(made);
-                part.note(at, made, &taken);
-                part.tokens.extend_from_slice(&taken);
+                part.note(at, made);
                 if let Some(y) = wrong {
                     #[allow(clippy::cast_possible_truncation)]
                     part.exceptions.push(y as u32);
