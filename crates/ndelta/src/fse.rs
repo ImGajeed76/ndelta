@@ -14,6 +14,44 @@ use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 pub(crate) const LOG: u32 = 10;
 pub(crate) const SIZE: usize = 1 << LOG;
 
+/// States of every prefix of 16 spread positions, without pointers into the table.
+static PREFIX_STATES: [[u64; SIZE / 64]; SIZE / 16 + 1] = {
+    let mut prefixes = [[0; SIZE / 64]; SIZE / 16 + 1];
+    let mut c = 0;
+    while c < SIZE {
+        let mut set = prefixes[c / 16];
+        let end = c + 16;
+        while c < end {
+            let u = (c * STEP) & (SIZE - 1);
+            set[u / 64] |= 1 << (u % 64);
+            c += 1;
+        }
+        prefixes[c / 16] = set;
+    }
+    prefixes
+};
+
+#[inline(always)]
+fn transition_states(first: usize, f: usize) -> [u64; SIZE / 64] {
+    let end = first + f;
+    let mut set = [0; SIZE / 64];
+    if f >= 64 {
+        for (i, word) in set.iter_mut().enumerate() {
+            *word = PREFIX_STATES[end / 16][i] ^ PREFIX_STATES[first / 16][i];
+        }
+        for c in (first / 16 * 16..first).chain(end / 16 * 16..end) {
+            let u = (c * STEP) & (SIZE - 1);
+            set[u / 64] ^= 1 << (u % 64);
+        }
+    } else {
+        for c in first..end {
+            let u = (c * STEP) & (SIZE - 1);
+            set[u / 64] |= 1 << (u % 64);
+        }
+    }
+    set
+}
+
 /// One static distribution, ready for coding.
 #[derive(Debug)]
 pub(crate) struct Table {
@@ -127,11 +165,7 @@ impl Table {
         let f = usize::from(self.freq[symbol]);
         let first = usize::from(self.start[symbol]);
         // Its states as a set, read out in order.
-        let mut set = [0u64; SIZE / 64];
-        for c in first..first + f {
-            let u = (c * STEP) & (SIZE - 1);
-            set[u / 64] |= 1 << (u % 64);
-        }
+        let set = transition_states(first, f);
         let mut slots = self.lazy[first..first + f].iter();
         for (k, &word) in set.iter().enumerate() {
             let mut bits = word;
@@ -870,6 +904,20 @@ impl<'a> Reader<'a> {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_sets_match_every_interval() {
+        for first in 0..=SIZE {
+            let mut expected = [0; SIZE / 64];
+            for end in first..=SIZE {
+                assert_eq!(transition_states(first, end - first), expected, "{first} {end}");
+                if end < SIZE {
+                    let u = (end * STEP) & (SIZE - 1);
+                    expected[u / 64] |= 1 << (u % 64);
+                }
+            }
+        }
+    }
 
     fn normalized(counts: &[u32]) -> Vec<u16> {
         let total: u32 = counts.iter().sum();
