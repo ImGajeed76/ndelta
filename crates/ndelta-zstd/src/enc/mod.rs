@@ -323,7 +323,9 @@ pub fn stream_starts_as(src: &[u8], level: i32, version: Libzstd, frame: &[u8]) 
 fn run_jobs<J: Sync, F: Fn(&J) -> Vec<u8> + Sync>(jobs: &[J], threads: usize, f: F) -> Vec<Vec<u8>> {
     use core::sync::atomic::{AtomicUsize, Ordering};
     let threads = threads.clamp(1, jobs.len().max(1));
-    if threads == 1 {
+    // WebAssembly without atomics has no threads (spawning one panics): the jobs one by one, the
+    // same.
+    if threads == 1 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
         return jobs.iter().map(&f).collect();
     }
     let next = AtomicUsize::new(0);

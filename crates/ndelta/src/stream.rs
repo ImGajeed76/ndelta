@@ -462,28 +462,54 @@ fn work(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
             Ok(queue) => queue.recv(),
             Err(_) => break,
         };
-        let (k, shared, window, offset, cursor) = match job {
-            Ok(Work::Segment(job)) => job,
-            Ok(Work::Clear(barrier)) => {
-                encode::clear_spare();
-                barrier.wait();
-                continue;
-            }
-            Err(_) => break,
-        };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let cursor = cursor.unwrap_or_else(|| shared.cursor_for(&window, offset));
-            (cursor, shared.encode_segment(&window, offset, cursor))
-        }));
-        drop(shared);
-        if done.send((k, result.ok())).is_err() {
+        let Ok(job) = job else { break };
+        if !run_job(job, done) {
             break;
         }
     }
 }
 
+/// [`work`] on this thread for the jobs queued now, where there are no threads
+/// ([`crate::sync::THREADS`]).
+fn work_queued(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
+    loop {
+        let job = match queue.lock() {
+            Ok(queue) => queue.try_recv(),
+            Err(_) => break,
+        };
+        let Ok(job) = job else { break };
+        if !run_job(job, done) {
+            break;
+        }
+    }
+}
+
+/// Does a stream worker's job: codes a segment and sends it, or drops the spare tables and
+/// waits at the barrier. Whether the results are still taken.
+fn run_job(job: Work<'_>, done: &mpsc::Sender<Done>) -> bool {
+    let (k, shared, window, offset, cursor) = match job {
+        Work::Segment(job) => job,
+        Work::Clear(barrier) => {
+            encode::clear_spare();
+            barrier.wait();
+            return true;
+        }
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cursor = cursor.unwrap_or_else(|| shared.cursor_for(&window, offset));
+        (cursor, shared.encode_segment(&window, offset, cursor))
+    }));
+    drop(shared);
+    done.send((k, result.ok())).is_ok()
+}
+
 /// Has each of the `workers` drop its spare tables, and waits until all have.
 fn clear_workers(jobs: &mpsc::Sender<Work<'_>>, workers: usize) -> io::Result<()> {
+    // Without threads this one is the worker.
+    if !crate::sync::THREADS {
+        encode::clear_spare();
+        return Ok(());
+    }
     let barrier = Arc::new(std::sync::Barrier::new(workers + 1));
     for _ in 0..workers {
         jobs.send(Work::Clear(Arc::clone(&barrier))).map_err(|_| io::Error::other("stream worker stopped"))?;
@@ -688,10 +714,15 @@ fn encode_stream_from(
         // Owned here, so that leaving (also early, on an error) lets the workers finish.
         let (jobs, results) = (jobs, results);
         let workers = threads.max(1);
-        for _ in 0..workers {
-            let (job_queue, done) = (&job_queue, done.clone());
-            scope.spawn(move || work(job_queue, &done));
+        if crate::sync::THREADS {
+            for _ in 0..workers {
+                let (job_queue, done) = (&job_queue, done.clone());
+                scope.spawn(move || work(job_queue, &done));
+            }
         }
+        // Without threads this one codes the round's jobs, as the workers would, once it has
+        // sent them all.
+        let here = (!crate::sync::THREADS).then(|| done.clone());
         drop(done);
         let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
         let mut walker = Walker::new(base, options);
@@ -744,6 +775,9 @@ fn encode_stream_from(
             drop(shared);
             // The next round is read while this one is coded.
             reader.fill(threads.max(1))?;
+            if let Some(done) = &here {
+                work_queued(&job_queue, done);
+            }
             let mut parts: Vec<Done> = Vec::with_capacity(count);
             for _ in 0..count {
                 parts.push(results.recv().map_err(|_| io::Error::other("stream worker stopped"))?);

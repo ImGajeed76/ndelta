@@ -430,6 +430,10 @@ const fn parse_header(head: u64) -> (u64, u64) {
 /// output buffers and maps (page faults) and cold caches.
 #[inline(never)]
 pub(crate) fn decode_threads(segments: usize, (read, work): (usize, u64)) -> usize {
+    // Decoding comes out the same on any number of threads.
+    if !sync::THREADS {
+        return 1;
+    }
     let threads = match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
         0 => {
             let likely = work.saturating_mul(segments as u64) / read.max(1) as u64;

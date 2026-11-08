@@ -301,8 +301,10 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let _ = threads;
     // The blocks' LZMA2 data, coded independently.
     let mut datas: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    // WebAssembly without atomics has no threads (spawning one panics): the blocks one by one,
+    // the same.
     #[cfg(feature = "std")]
-    if threads > 1 && pieces.len() > 1 {
+    if threads > 1 && pieces.len() > 1 && !cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut datas);
         std::thread::scope(|scope| {

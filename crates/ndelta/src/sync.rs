@@ -167,6 +167,12 @@ pub(crate) fn env(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }
 
+/// Whether this target runs threads: not WebAssembly without atomics (`wasm32-wasip1`,
+/// `wasm32-unknown-unknown`), where `std` has none and spawning one panics. There the work a
+/// number of threads would share is done by this one, split the same way, so that deltas are
+/// the same as where it runs on threads.
+pub(crate) const THREADS: bool = !cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
 /// Threads to use: those available with `std`, one without.
 pub(crate) fn threads_available() -> usize {
     #[cfg(feature = "std")]
@@ -182,7 +188,7 @@ pub(crate) fn threads_available() -> usize {
 /// the results by index.
 pub(crate) fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     #[cfg(feature = "std")]
-    if threads.min(count) > 1 {
+    if THREADS && threads.min(count) > 1 {
         // Each result in its own slot: the threads' loop below is one function for every
         // caller (it was generic, with a sort of the results, at each call site: code size).
         let slots: Vec<std::sync::Mutex<Option<T>>> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
@@ -229,7 +235,7 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
 /// their results in order.
 pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> {
     #[cfg(feature = "std")]
-    if jobs.len() > 1 {
+    if THREADS && jobs.len() > 1 {
         let mut jobs = jobs;
         let last = jobs.pop();
         return std::thread::scope(|scope| {
