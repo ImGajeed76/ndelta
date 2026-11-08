@@ -2065,7 +2065,8 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
     if let Some(simple) = &simple
         && inserted <= SPLICE_ALWAYS
     {
-        return (simple.clone(), Some(0));
+        let time = encode::Work::splice_time(base.len(), new.len(), inserted, simple.len());
+        return (simple.clone(), Some(time));
     }
     let threads = options.thread_count();
     let cfg = options.config().for_changed(inserted);
@@ -2103,11 +2104,19 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell) -
         simple.as_deref(),
         (prefix, suffix),
     );
-    // Distant candidates can also mislead the parse: keep whichever came out smaller.
-    match near {
-        Some(near) if near.0.len() < coded.0.len() => near,
-        _ => coded,
-    }
+    // Distant candidates can also mislead the parse: keep whichever came out smaller, where
+    // both decoding times are modelled within the level's cap of the faster
+    // ([`encode::Config::chosen_body`]; an ARM64 rg build at level 4: the coding from the
+    // nearby base kept approximate copies at 2.2x the cycles of the whole base's, which had
+    // refused them, by 40% fewer bytes).
+    let Some(near) = near else {
+        return coded;
+    };
+    let chosen = match (near.1, coded.1) {
+        (Some(nt), Some(ct)) => cfg.chosen_body(&[(near.0.len(), nt), (coded.0.len(), ct)], base.len()),
+        _ => None,
+    };
+    if chosen.map_or(near.0.len() < coded.0.len(), |k| k == 0) { near } else { coded }
 }
 
 /// Level 0: the fastest level's parse, written raw ([`raw`]); large inputs are parsed in
@@ -2260,13 +2269,15 @@ fn code(
         coded.extend_from_slice(&body);
         time = whole_time;
     }
-    // A splice decodes in two copies and its stored bytes: no more than the start.
+    // A splice decodes in two copies and its stored bytes.
+    let splice_time = |len: usize| Some(encode::Work::splice_time(base.len(), new.len(), inserted, len));
     match simple {
-        Some(simple) if simple.len() <= coded.len() => (simple.to_vec(), Some(0)),
+        Some(simple) if simple.len() <= coded.len() => (simple.to_vec(), splice_time(simple.len())),
         _ if coded.len() > inserted + STORED_MARGIN => {
             let stored = splice(base, new, prefix, suffix);
             if stored.len() < coded.len() {
-                (stored, Some(0))
+                let time = splice_time(stored.len());
+                (stored, time)
             } else {
                 (coded, time)
             }

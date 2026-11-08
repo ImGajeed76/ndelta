@@ -7029,6 +7029,15 @@ impl Work {
         }
     }
 
+    /// The modelled decoding time (beyond the start) of a splice of `coded` bytes
+    /// ([`crate::splice`]): the new data around its `inserted` stored bytes copied from a
+    /// `base_len`-byte base, as a separated coding of two copies and those literals.
+    pub(crate) fn splice_time(base_len: usize, new_len: usize, inserted: usize, coded: usize) -> u64 {
+        let copied = new_len - inserted;
+        let ops = [(Some(Src::Base(0)), copied / 2), (None, inserted), (Some(Src::Base(0)), copied - copied / 2)];
+        Self::of(&ops, base_len, new_len, true).with_layout(CostLayout::Separated).segment_cost(coded)
+    }
+
     fn with_layout(self, layout: CostLayout) -> Self {
         Self { layout, ..self }
     }
