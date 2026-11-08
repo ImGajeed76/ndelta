@@ -247,7 +247,7 @@ impl Prints {
     #[cfg(test)]
     fn of(data: &[u8]) -> Self {
         let mut list = Vec::with_capacity(data.len() / 16 + 1);
-        for_each_print(data, |_, f| list.push(f));
+        for_each_print(data, |_, _, f| list.push(f));
         let (distinct, table, _) = Table::distinct(&list);
         Self { distinct, table }
     }
@@ -417,7 +417,7 @@ fn known_new(new: &[u8]) -> (Prints, Known<'_>) {
     let (lanes, len) = lanes(new.len());
     // About one cut in 16 bytes.
     let mut lists: [Vec<(usize, u64)>; LANES] = core::array::from_fn(|lane| if lane < lanes { vec_for(len / 16) } else { Vec::new() });
-    for_each_print(new, |cut, f| lists[(cut / len).min(lanes - 1)].push((cut, f)));
+    for_each_print(new, |lane, cut, f| lists[lane].push((cut, f)));
     let total = lists.iter().map(Vec::len).sum();
     let (mut cuts, mut list) = (vec_for(total), vec_for(total));
     for lane in &lists {
@@ -528,13 +528,13 @@ impl Known<'_> {
         while at < data.len() {
             let end = (at + piece).min(skip.map_or(data.len(), |(from, _, _)| from));
             // Each lane's cuts come in order: the lanes one after the other are.
-            let (lanes, len) = lanes(end - at);
+            let (lanes, _) = lanes(end - at);
             cuts.clear();
             if lanes == 1 {
-                prints_in(data, at, end, |q, f| cuts.push((q, f)));
+                prints_in(data, at, end, |_, q, f| cuts.push((q, f)));
             } else {
                 lists.iter_mut().for_each(Vec::clear);
-                prints_in(data, at, end, |q, f| lists[((q - at) / len).min(lanes - 1)].push((q, f)));
+                prints_in(data, at, end, |lane, q, f| lists[lane].push((q, f)));
                 for list in &lists {
                     cuts.extend_from_slice(list);
                 }
@@ -638,14 +638,15 @@ const fn lanes(len: usize) -> (usize, usize) {
     if len / LANES >= 4 * 64 { (LANES, len / LANES) } else { (1, len) }
 }
 
-/// Calls `found` with each cut of `data` (see [`fingerprints`]) and its fingerprint: in
-/// increasing order within each of the quarters hashed side by side (see [`lanes`]).
-fn for_each_print(data: &[u8], found: impl FnMut(usize, u64)) {
+/// Calls `found` with the lane, each cut of `data` (see [`fingerprints`]) and its fingerprint:
+/// in increasing order within each of the quarters hashed side by side (the lanes, see
+/// [`lanes`]).
+fn for_each_print(data: &[u8], found: impl FnMut(usize, usize, u64)) {
     prints_in(data, 0, data.len(), found);
 }
 
 /// [`for_each_print`] for the cuts of `data` at `from..to`.
-fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u64)) {
+fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, usize, u64)) {
     // A byte's gear hash depends on the 64 bytes up to it only (older ones are shifted out), so
     // four quarters of the data are hashed side by side, each from 64 bytes before its start:
     // four independent chains instead of one (the shift and add of each byte wait on the last).
@@ -659,7 +660,9 @@ fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u
         *hash = data[start.saturating_sub(64)..start].iter().fold(0, |h, &b| step(h, b));
     }
     // A cut shifts its bit in from the bottom, so the first byte of a stretch ends up highest.
-    let shift_in = |cuts: u64, hash: u64| cuts.wrapping_add(cuts).wrapping_add(u64::from(is_cut(hash)));
+    // Rotated rather than shifted: within a stretch the top bit is still clear when it moves
+    // (they are the same), and a rotate and a carry take one instruction less per byte.
+    let shift_in = |cuts: u64, hash: u64| cuts.rotate_left(1).wrapping_add(u64::from(is_cut(hash)));
     for start in (0..len).step_by(STRETCH) {
         let end = (start + STRETCH).min(len);
         let mut cuts = [0u64; LANES];
@@ -682,7 +685,7 @@ fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u
                 let bit = cuts.ilog2();
                 let cut = from + lane * len + end - 1 - bit as usize;
                 if cut >= 16 {
-                    found(cut, print(data, cut));
+                    found(lane, cut, print(data, cut));
                 }
                 cuts ^= 1 << bit;
             }
@@ -694,7 +697,7 @@ fn prints_in(data: &[u8], from: usize, to: usize, mut found: impl FnMut(usize, u
         for (at, &byte) in data[..to].iter().enumerate().skip(from + LANES * len) {
             last = step(last, byte);
             if is_cut(last) {
-                found(at, print(data, at));
+                found(LANES - 1, at, print(data, at));
             }
         }
     }
@@ -1156,13 +1159,13 @@ fn cuts_in(data: &[u8], from: usize, to: usize, out: &mut Vec<Cut>) {
     if from >= to {
         return;
     }
-    let (lanes, len) = lanes(to - from);
+    let (lanes, _) = lanes(to - from);
     if lanes == 1 {
-        prints_in(data, from, to, |q, f| out.push((q, f)));
+        prints_in(data, from, to, |_, q, f| out.push((q, f)));
         return;
     }
     let mut lists: [Vec<(usize, u64)>; LANES] = Default::default();
-    prints_in(data, from, to, |q, f| lists[((q - from) / len).min(lanes - 1)].push((q, f)));
+    prints_in(data, from, to, |lane, q, f| lists[lane].push((q, f)));
     for list in &lists {
         out.extend_from_slice(list);
     }
