@@ -579,11 +579,23 @@ const APPROX_CODED_WORK: u64 = 75_400;
 const FAST_LITERAL_WORK: u64 = 444;
 /// About how long one core takes to decode `delta`, a delta of `new_len` bytes against a
 /// `base_len`-byte base without its version byte, in nanoseconds ([`segment_time`] of its
-/// segments, through a table filter); a layer it does not model (containers, transforms) is
-/// taken to decode as fast as the fast layout, so that a slower decode is not taken for one
-/// whose time is not known (a Go program's container delta at level 3 decoded at 3.2 cycles a
+/// segments, through a table filter, and the kernel's work for its output); a layer it does
+/// not model (containers, transforms) is taken to decode as fast as the fast layout, so that a
+/// slower decode is not taken for one whose time is not known (a Go program's container delta at level 3 decoded at 3.2 cycles a
 /// byte: prometheus 3.13.4 -> 3.15.0, Mach-O ARM64).
 pub(crate) fn delta_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
+    kernel_work(new_len) + layout_work(delta, base_len, new_len)
+}
+
+/// The kernel's work for `new_len` bytes of output, nanoseconds ([`encode::KERNEL_OUT_COST`] and
+/// [`encode::KERNEL_FRESH_COST`], all of it in fresh memory, at 4.5 cycles a nanosecond). Research: `NDT_KWORK` (picoseconds a byte; 0: none).
+fn kernel_work(new_len: usize) -> u64 {
+    let per_byte = tune::get("KWORK", (encode::KERNEL_OUT_COST + encode::KERNEL_FRESH_COST) * 1000 * 2 / 9 / 16) as u64;
+    per_byte * new_len as u64 / 1000
+}
+
+/// [`delta_work`] without the kernel's.
+fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
     let unknown = FAST_WORK * new_len as u64 / 1000;
     let delta = match delta.split_first() {
         Some((&filter::FILTER_BYTE, rest)) => match filter::split(rest) {

@@ -2261,7 +2261,7 @@ pub(crate) struct Out<'a> {
 /// Base copies from this long become holes but for their last [`HOLE_TAIL`] bytes, kept for
 /// what reads the output just before a position. A page: the least whose fresh memory and copy
 /// a hole saves, and below the writer's buffer, where a short piece is copied anyway.
-const HOLE_MIN: usize = 4 << 10;
+pub(crate) const HOLE_MIN: usize = 4 << 10;
 const HOLE_TAIL: usize = 64;
 
 impl<'a> Out<'a> {
