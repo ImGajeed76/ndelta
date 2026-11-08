@@ -749,6 +749,12 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
     /// 16 bytes left, and `out` room for any symbol within the limit.
     #[inline(always)]
     fn symbol<const SAFE: bool>(&mut self, lit: &Table, dist: &Table, bits: &mut Bits<'a>, out: &mut Vec<u8>, pos: &mut usize) -> Result<bool, Error> {
+        // Past the end of the data the bits read as zeros: a stream cut short inside a block
+        // whose all-zero code is a copy went on copying until the limit (20 bytes of a container
+        // scan's candidate made 256 MiB in 4.8 s) before its end was found truncated.
+        if !SAFE && bits.over > 0 && bits.overrun() {
+            return Err(Error::Truncated);
+        }
         // A symbol takes at most 15 bits; a length's extra bits, the distance and its extra
         // bits at most 5 + 15 + 13 more.
         if bits.n < 15 {
@@ -931,6 +937,12 @@ mod tests {
     #[test]
     fn errors() {
         assert_eq!(inflate(&[], 10), Err(Error::Truncated));
+        // Cut short inside a block whose all-zero code is a copy (found by fuzzing): truncated at
+        // once, not decoded on zeros until the limit.
+        let cut = [5, 193, 65, 13, 0, 32, 12, 0, 49, 37, 220, 19, 117, 77, 48, 52, 49, 147, 70, 219];
+        assert_eq!(inflate(&cut, 1 << 20), Err(Error::Truncated));
+        assert_eq!(inflate_tokens(&cut, 1 << 20).map(|s| s.plain.len()), Err(Error::Truncated));
+        assert_eq!(inflate_packed(&cut, 1 << 20).map(|p| p.len()), Err(Error::Truncated));
         assert_eq!(inflate(&[0x07], 10), Err(Error::Corrupt));
         assert_eq!(inflate(&[0x01, 3, 0, 0xfc, 0xff, b'a', b'b', b'c'], 2), Err(Error::Limit));
         assert_eq!(inflate(&[0x01, 3, 0, 0xfc, 0xff, b'a'], 10), Err(Error::Truncated));
