@@ -2318,11 +2318,12 @@ fn decode_segment(
         _ => Err(Error::Corrupt),
     }?;
     // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
-    // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to.
+    // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to, and with
+    // `NDT_DSTAT=1` its decode counters (on one thread).
     #[cfg(feature = "knobs")]
     if tune::get("SEGTIME", 0) == 1 {
         let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
-        std::eprintln!("SEGTIME {layout} {} {len} {} {mode}", body.len(), t0.elapsed().as_nanos());
+        std::eprintln!("SEGTIME {layout} {} {len} {} {mode} {}", body.len(), t0.elapsed().as_nanos(), tune::work::take());
     }
     // Both decoders (in memory and streaming) rely on this.
     if part.len() != len {

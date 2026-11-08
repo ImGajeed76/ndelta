@@ -128,6 +128,14 @@ pub(crate) mod work {
     pub(crate) static FLAGS_UNSETTLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     pub(crate) static FLAGS_SETTLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+    /// [`report`], the counters then cleared: each segment's own (`NDT_SEGTIME=1` decoding on one
+    /// thread).
+    pub(crate) fn take() -> String {
+        let counts = report();
+        COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        counts
+    }
+
     /// The counters so far as `name=value` pairs.
     pub(crate) fn report() -> String {
         for (name, c) in [("unsettled", &FLAGS_UNSETTLED), ("settled", &FLAGS_SETTLED)] {
