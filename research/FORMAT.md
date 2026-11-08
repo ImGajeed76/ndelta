@@ -1062,11 +1062,11 @@ the same table (the first: minus 0), the length, the landing pad coded against t
 landing pad `p` of the table (0 at its start): 0 for 0, `-p` (mod 2^32) for `p`, else the
 difference; the action. Undone: start = the end before + the first; a landing pad of 0 for 0,
 `p` for `-p`, else `p` + the value. The base's rows are those of each of its tables that is
-whole rows (others give none). Written back, each number takes ULEB128's shortest form; encoders
-take only tables whose numbers are in it, that appear nowhere among the base's tables byte for
-byte, from the default level on (the rows' delta at the default level, above it at level 5 or
-the level if higher), and above the default level keep the layer only where it is smaller than
-the delta without it.
+whole rows of numbers in ULEB128's shortest form (others give none). Written back, each number
+takes that form; encoders take only tables whose numbers are in it, that appear nowhere among
+the base's tables byte for byte, from the default level on (the rows' delta at the default
+level, above it at level 5 or the level if higher), and above the default level keep the layer
+only where it is smaller than the delta without it.
 
 *Call-site tables* of a thin 64-bit Mach-O image (`CF FA ED FE`, x86-64 or ARM64; `__TEXT`, its
 address, `__unwind_info` and `__eh_frame` as filter 12 finds them, and likewise the first
