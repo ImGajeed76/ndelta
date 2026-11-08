@@ -560,7 +560,32 @@ fn elf_arm64(seed: u64, gap: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A Go 1.20+ ELF image's function table: 400 functions (`extra` more inserted at the
+/// [`elf_arm64`] with a RELA table of 100 entries and section headers after it, so that above the
+/// default level the table filter takes the ARM64 code with it (filter 6 plus 128).
+fn elf_arm64_rela(seed: u64, gap: usize, data: &[u8]) -> Vec<u8> {
+    let mut out = elf_arm64(seed, gap, data);
+    let table = out.len().next_multiple_of(8);
+    out.resize(table, 0);
+    for k in 0..100u64 {
+        for v in [0x10_0000 + 8 * k, 1027, 0x40_0000 + 16 * k] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let shoff = out.len();
+    out[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    out[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    out[0x3c..0x3e].copy_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&[0u8; 0x40]);
+    let mut header = [0u8; 0x40];
+    header[4] = 4;
+    header[0x18..0x20].copy_from_slice(&(table as u64).to_le_bytes());
+    header[0x20..0x28].copy_from_slice(&(2400u64).to_le_bytes());
+    header[0x38] = 24;
+    out.extend_from_slice(&header);
+    out
+}
+
+/// A Go 1.20+ ELF image's function table: 400 functions/// A Go 1.20+ ELF image's function table: 400 functions (`extra` more inserted at the
 /// middle, which moves the code, names and pc-tables of those after them), each with a
 /// record of the fixed fields, two pcdata and two funcdata offsets, after `filler`.
 fn go_elf(seed: u64, extra: usize, filler: &[u8]) -> Vec<u8> {
@@ -901,6 +926,7 @@ fn layer_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let table = binary(51, 2048);
     cases.push(("macho-x64", macho_x64(52, 0, &table), macho_x64(52, 40, &table)));
     cases.push(("elf-arm64", elf_arm64(53, 0, &table), elf_arm64(53, 40, &table)));
+    cases.push(("elf-arm64-rela", elf_arm64_rela(53, 0, &table), elf_arm64_rela(53, 40, &table)));
     cases.push(("go-functab", go_elf(54, 0, &table), go_elf(54, 3, &table)));
     cases.push(("macho-signed", macho_signed(55, 24, 0), macho_signed(55, 24, 24)));
     // New code pages: a delta slow enough to decode that level 5 takes the signature filter

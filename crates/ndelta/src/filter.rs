@@ -53,8 +53,12 @@ pub(crate) const GO_FUNCS: u64 = 16;
 /// On [`ELF_RELA`] and [`ELF_TABLES`]: the base's RELATIVE relocations hold their addends in
 /// their words, which [`addends`] codes as the difference from it; twice this, the new data's.
 pub(crate) const ADDENDS: u64 = 32;
-/// The bits added to a table filter: Go's function table and the addends of each side.
-const FLAGS: u64 = GO_FUNCS | ADDENDS | ADDENDS << 1;
+/// On [`ELF_RELA`] and [`ELF_TABLES`] of ARM64 images: the [`ARM64`] filter's rewriting of the
+/// code too, after the table filter's (undone before it).
+pub(crate) const ARM64_CODE: u64 = 128;
+/// The bits added to a table filter: Go's function table, the addends of each side and the ARM64
+/// code.
+const FLAGS: u64 = GO_FUNCS | ADDENDS | ADDENDS << 1 | ARM64_CODE;
 
 /// The table filter of `filter`, without the bits added to it.
 pub(crate) const fn table_filter(filter: u64) -> u64 {
@@ -1784,6 +1788,10 @@ impl Undo {
     pub(crate) fn plan(choice: Choice, data: &(impl Bytes + ?Sized)) -> Option<Self> {
         let mut tables = Vec::new();
         let mut pe = None;
+        // The ARM64 code is rewritten throughout: undone on the whole data.
+        if choice.filter & ARM64_CODE != 0 {
+            return None;
+        }
         match table_filter(choice.filter) {
             0 => {}
             ELF_RELA => tables.extend(rela_ranges(data).into_iter().map(|(s, e)| (s, e, Table::Rela))),
@@ -1997,6 +2005,9 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Ch
 fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     let rela = crate::tune::get("RELA", 1) == 1 && has_rela(base) && has_rela(new);
     let arm64 = level > crate::DEFAULT_LEVEL && crate::approx::is_arm64(base) && crate::approx::is_arm64(new);
+    // The ARM64 code with the ELF table filters from level 5, which code both and keep the
+    // smaller (an encode more; level 4 is for faster encodes). Research: `NDT_ARMTAB=0` never.
+    let code = level >= 5 && crate::tune::get("ARMTAB", 1) == 1;
     if [base, new]
         .iter()
         .all(|&d| pdata_range(d).is_some() || pe_directory(d, 5).is_some())
@@ -2008,9 +2019,9 @@ fn table_choice(base: &[u8], new: &[u8], level: u8) -> Option<u64> {
     } else if crate::tune::get("UNWIND", 1) == 1 && !arm64 && has_macho_unwind(base) && has_macho_unwind(new) {
         Some(MACHO_TABLES)
     } else if crate::tune::get("UNWIND", 1) == 1 && has_unwind(base) && has_unwind(new) && (rela || !arm64) {
-        Some(ELF_TABLES | addend_bits(base, new, rela))
+        Some(ELF_TABLES | addend_bits(base, new, rela) | if arm64 && code { ARM64_CODE } else { 0 })
     } else if rela {
-        Some(ELF_RELA | addend_bits(base, new, rela))
+        Some(ELF_RELA | addend_bits(base, new, rela) | if arm64 && code { ARM64_CODE } else { 0 })
     } else if arm64 {
         Some(ARM64)
     } else {
@@ -2032,6 +2043,9 @@ fn addend_bits(base: &[u8], new: &[u8], rela: bool) -> u64 {
 /// changes, the unwind tables after small ones (zellij 0.45.1 at level 5: heavy update +1.8%
 /// with the tables instead of it, light update -14%).
 pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice> {
+    if choice.filter & ARM64_CODE != 0 {
+        return Some(Choice { filter: choice.filter & !ARM64_CODE, go: [0; 2] });
+    }
     if choice.filter != ARM64 || crate::tune::get("UNWIND", 1) != 1 {
         None
     } else if has_unwind(base) && has_unwind(new) {
@@ -2050,7 +2064,8 @@ pub(crate) const fn in_place(filter: u64) -> bool {
 
 /// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
 pub(crate) const fn never_lost(filter: u64) -> bool {
-    matches!(table_filter(filter), ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
+    filter & ARM64_CODE == 0 && matches!(table_filter(filter), ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND)
+        || filter == GO_FUNCS
 }
 
 /// `data` with filter `filter` applied (`forward`) or undone; Go's function table from the
@@ -2063,6 +2078,9 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
     if with_addends && forward {
         addends(data, true);
     }
+    if filter & ARM64_CODE != 0 && !forward {
+        arm64(data, false);
+    }
     match table_filter(filter) {
         ARM64 => arm64(data, forward),
         PE_PDATA => pdata(data, forward),
@@ -2072,6 +2090,9 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
         ELF_TABLES => elf_tables(data, forward),
         MACHO_TABLES => macho_tables(data, forward),
         _ => {}
+    }
+    if filter & ARM64_CODE != 0 && forward {
+        arm64(data, true);
     }
     if with_addends && !forward {
         addends(data, false);
@@ -2089,7 +2110,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let valid = match filter & FLAGS {
         0 => (ARM64..=crate::callsite::CALL_SITES).contains(&filter),
         GO_FUNCS => matches!(table_filter(filter), 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND),
-        _ => matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
+        _ => (filter & ARM64_CODE == 0 || filter & GO_FUNCS == 0) && matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
     };
     if !valid {
         return Err(Error::Corrupt);
@@ -2694,7 +2715,47 @@ mod tests {
         assert!(split(&[ARM64 as u8 | ADDENDS as u8, 9]).is_err());
     }
 
-    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
+    /// The ARM64 code bit: only on the ELF table filters, without Go's table, and it comes back
+    /// exactly with the tables.
+    #[test]
+    fn arm64_code_with_tables() {
+        for (filter, ok) in [
+            (ELF_TABLES | ARM64_CODE, true),
+            (ELF_RELA | ARM64_CODE | ADDENDS << 1, true),
+            (MACHO_TABLES | ARM64_CODE, false),
+            (ELF_TABLES | ARM64_CODE | GO_FUNCS, false),
+            (ARM64 | ARM64_CODE, false),
+            (PE_TABLES | ARM64_CODE, false),
+        ] {
+            let mut delta = Vec::new();
+            crate::write_varint(&mut delta, filter);
+            delta.extend_from_slice(&[0, 0, 9]);
+            assert_eq!(split(&delta).is_ok(), ok, "{filter}");
+        }
+        let mut rng = Rng(0x1f83_d9ab_fb41_bd6b);
+        for case in 0..10 {
+            let (mut plain, mut choice) = elf(&mut rng, false, case % 2 == 0, false);
+            // An AArch64 image whose one executable segment covers the tables.
+            plain[0x12] = 183;
+            let phoff = plain.len();
+            plain.extend_from_slice(&[0u8; 56]);
+            plain[phoff..phoff + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+            let end = plain.len() as u64;
+            plain[phoff + 32..phoff + 40].copy_from_slice(&end.to_le_bytes());
+            plain[0x20..0x28].copy_from_slice(&(phoff as u64).to_le_bytes());
+            plain[0x36] = 56;
+            plain[0x38] = 1;
+            choice.filter |= ARM64_CODE;
+            assert!(!never_lost(choice.filter) && Undo::plan(choice, &plain[..]).is_none());
+            let mut data = plain.clone();
+            choice.apply(&mut data, 1, true);
+            assert_ne!(data, plain);
+            choice.apply(&mut data, 1, false);
+            assert_eq!(data, plain);
+        }
+    }
+
+    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded,    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
     /// random sizes, or whole where it cannot.
     fn streamed(choice: Choice, data: &[u8], rng: &mut Rng) -> Vec<u8> {
         let Some(mut undo) = Undo::plan(choice, data) else {

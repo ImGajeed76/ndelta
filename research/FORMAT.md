@@ -785,14 +785,19 @@ executables (ELF, PE or Mach-O) with one; alone, or plus filter 1, 6, 7, 11, 12 
 102, 43, 75, 107; plus 16 for Go's table: 54, 86, 118, 59, 91, 123): the words of the base's
 (32), the new data's (64) or both sides' RELATIVE relocations first coded as the difference
 from their addends (below), on the sides where more of those words hold their addend than
-zero and at least 64 do (GNU ld writes the addend there, lld zero). Filter 14: the call-site
+zero and at least 64 do (GNU ld writes the addend there, lld zero). Filters 6 and 11 plus 128
+(134, 139; also with 32, 64 or 96 added): filter 1's rewriting of the code too (below), after the
+table filter and the addends, undone before them; never with 16. Encoders write it for ARM64 ELF
+images at levels 5 and 6, coded against the delta without it and kept only where smaller.
+Filter 14: the call-site
 tables of ELF and Mach-O images' exception records coded against the base's apart from the rest
 (below), around any other delta. Filter 8: the
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
 **Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28,
-29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 14), for filters 3 and 9 the maps
+29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 6 or 11 plus 128 as above, or
+14), for filters 3 and 9 the maps
 (below), for filters with 16 added two varints (the offsets of Go's header in the base and in the
 new data, see filter 16), then an
 ordinary core delta

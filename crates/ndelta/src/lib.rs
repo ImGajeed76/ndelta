@@ -1676,7 +1676,10 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
         return Unfiltered::Done(encode_raw(base, new, options));
     }
-    let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps());
+    let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps())
+        // Level 4 (level 5's parse once) is for faster encodes: not the ARM64 code with the
+        // table filters, which costs an encode more.
+        .map(|c| if options.single { filter::Choice { filter: c.filter & !filter::ARM64_CODE, ..c } } else { c });
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice.is_some_and(|c| c.filter == filter::DEX)
         && let Some((maps, remapped)) = dex::maps(base, new)
