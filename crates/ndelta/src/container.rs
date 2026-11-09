@@ -228,30 +228,40 @@ const PIECE_WORK: u64 = 31_069_531;
 const FIX_WORK: u64 = 2_655_613;
 const PACKED_WORK: u64 = 7_563;
 const OUT_WORK: u64 = 357;
-/// Per plain byte deflated again by zlib's levels 1-6 and 7-9 (by the settings, and following a
-/// base stream's tokens), and per match candidate deflating tries (a hash chain step, which the
-/// encoder counts as it checks the rebuild: [`ndelta_deflate::zlib::find_recipe_counted`]), by
-/// the same levels and the same two ways: deflate's speed follows the data, DEX files took about
-/// 200 cycles a byte at level 6 where documents took 15. A step costs 9.9 cycles at levels 1-6,
-/// 3.8 at 7-9 (their long chains spread a search's fixed work over more steps: with one cost, a
-/// PNG image deflated at level 9 was predicted at 1.27x its time), and 2.5x that following (its
-/// parse records its state at every position).
-const STEPPED_ZLIB_WORK: [u64; 2] = [1_729, 2_036];
-const STEPPED_FOLLOW_WORK: [u64; 2] = [1_975, 3_890];
-const STEP_WORK: [[u64; 2]; 2] = [[2_210, 841], [5_598, 1_980]];
+/// A stream deflated again by zlib's settings ([`Kind::Zlib`], [`Kind::ZlibPng`]) or following
+/// a base stream's tokens ([`Kind::ZlibFollowed`]), where the match candidates deflating tries
+/// are counted (hash chain steps, as the encoder counts them checking the rebuild:
+/// [`ndelta_deflate::zlib::find_recipe_counted`], `follow_tokens`): a stream at zlib's levels
+/// 1-6 and 7-9, a plain byte (zlib's more for each of its first [`WARM_BYTES`]: its window and
+/// tables filling) and a step at those levels. Fitted to library decodes (in process, one
+/// thread, fresh buffers) of 894 container deltas of the tuning sets (jars, APKs, office
+/// documents, PDFs, tar.gz files and zips of tars, images), each stream rebuilt both ways
+/// (lib round 25: 15,584 streams), on each decode's summed rebuild time, each family weighted
+/// alike; out of fold by family the summed time's error was within main's on APKs and below it
+/// on jars (0.17 against 0.24 mean |log|), office (0.20, 0.27) and PDFs (0.37, 0.40).
+/// Following costs more a byte (taking the base's tokens, its parse's records) and a step (its
+/// parse starts afresh after them): it is taken only where faster ([`deflate_rebuild`]).
+const ZLIB_PIECE_WORK: [u64; 2] = [29_813_098, 105_772_378];
+const ZLIB_BYTE_WORK: u64 = 1_550;
+const ZLIB_WARM_WORK: u64 = 2_836;
+const WARM_BYTES: usize = 1 << 15;
+const FOLLOW_PIECE_WORK: [u64; 2] = [69_393_206, 309_383_922];
+const FOLLOW_BYTE_WORK: u64 = 3_849;
+const STEP_WORK: [[u64; 2]; 2] = [[2_319, 967], [4_821, 1_355]];
 /// From corrections, per plain byte.
 const CORRECTED_WORK: u64 = 1_553;
 /// Per plain byte deflated again where the steps are not counted (streams too large to check
-/// in memory, [`direct_recipe`]), as fitted without them (round 20); xz frames, not measured,
-/// as zlib's slow levels.
-const ZLIB_WORK: [u64; 2] = [3_270, 11_490];
+/// in memory, [`direct_recipe`], and before a stream is analysed), as fitted without them to
+/// the same library decodes (lib round 25; was 3,270 and 11,490 from CLI decodes); xz frames,
+/// not measured, as zlib's slow levels.
+const ZLIB_WORK: [u64; 2] = [2_642, 15_239];
 /// Per plain byte of a zstd frame compressed again, at the tool's default levels (up to
 /// `ZSTD_FAST_LEVELS`) and its high ones: 2.8 ns (median of 31 frames of zstd -3 from a pipe of
 /// 1-16 MB text tuning files, user and kernel time of one-thread level 2 decodes, the rest
 /// modelled; was taken as zlib's slow levels, 11.5, which modelled those containers' decodes
-/// at 2.6x their time) and 472 ns (the zstd tool's level 19 compressing on the same machine,
-/// not measured through the rebuild: expanded only at level 6 or where asked).
-const ZSTD_WORK: [u64; 2] = [2_800, 472_000];
+/// at 2.6x their time) and 172 ns (15 package frames of levels 19 and 20 rebuilt in library
+/// decodes at level 6, lib round 25; was 472 from the zstd tool's own time).
+const ZSTD_WORK: [u64; 2] = [2_800, 171_621];
 const ZSTD_FAST_LEVELS: u8 = 4;
 const FOLLOW_WORK: [u64; 2] = [2_600, 5_070];
 
@@ -264,8 +274,10 @@ type Deflating = (u8, Option<u64>);
 fn rebuild_time(kind: Kind, (level, steps): Deflating, plain: usize, these: usize) -> u64 {
     let slow = usize::from(level > 6);
     let deflating = match (kind, steps) {
-        (Kind::Zlib | Kind::ZlibPng, Some(steps)) => STEPPED_ZLIB_WORK[slow] * plain as u64 + STEP_WORK[0][slow] * steps,
-        (Kind::ZlibFollowed, Some(steps)) => STEPPED_FOLLOW_WORK[slow] * plain as u64 + STEP_WORK[1][slow] * steps,
+        (Kind::Zlib | Kind::ZlibPng, Some(steps)) => {
+            return ZLIB_PIECE_WORK[slow] + ZLIB_BYTE_WORK * plain as u64 + ZLIB_WARM_WORK * plain.min(WARM_BYTES) as u64 + STEP_WORK[0][slow].saturating_mul(steps);
+        }
+        (Kind::ZlibFollowed, Some(steps)) => return FOLLOW_PIECE_WORK[slow] + FOLLOW_BYTE_WORK * plain as u64 + STEP_WORK[1][slow].saturating_mul(steps),
         (Kind::Zlib | Kind::ZlibPng, None) => ZLIB_WORK[slow] * plain as u64,
         (Kind::ZlibFollowed, None) => FOLLOW_WORK[slow] * plain as u64,
         _ if kind.corrected() => CORRECTED_WORK * plain as u64,
@@ -351,6 +363,7 @@ const MAX_PLAIN_XZ: usize = if usize::BITS > 32 { 4 << 30 } else { isize::MAX as
 
 /// How a stream is compressed.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "knobs", derive(Debug))]
 enum Kind {
     Deflate = 0,
     Xz = 1,
@@ -1296,6 +1309,8 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         append_plain(&mut body, core::mem::take(&mut s.plain), usize::MAX);
         plain_ranges.push(at..body.len());
         manifest.push((s.start - raw_from, s.kind, body.len() - at, these.len()));
+        #[cfg(feature = "knobs")]
+        research::print_piece(s.start);
         corrections.extend_from_slice(&these);
         raw_from = s.start + s.len;
     }
@@ -1537,11 +1552,26 @@ fn nearest(s: &Stream, new: &[u8], base_streams: &[Stream], base: &[u8]) -> Opti
 
 /// The least of the layer's decoding work (thousandths of a nanosecond, [`layer_work`] and
 /// [`layer_kernel_work`]) before the streams are analysed: each changed stream rebuilt at the
-/// least cost a byte of any rebuild (corrections, [`CORRECTED_WORK`]).
+/// least a stream and the least a byte any rebuild costs ([`rebuild_time`]).
 fn least_layer_work((base_streams, found, changed): (&[Stream], &[Stream], &[usize]), new_len: usize) -> u64 {
-    let rebuilt: Vec<u64> = changed.iter().map(|&k| PIECE_WORK + CORRECTED_WORK * found[k].plain.len() as u64).collect();
+    let rebuilt: Vec<u64> = changed.iter().map(|&k| LEAST_PIECE_WORK + LEAST_BYTE_WORK * found[k].plain.len() as u64).collect();
     let plains: Vec<core::ops::Range<usize>> = changed.iter().map(|&k| 0..found[k].plain.len()).collect();
     layer_work(base_streams.iter().map(|s| s.len).sum(), new_len, &rebuilt) + layer_kernel_work(base_streams, &plains)
+}
+
+/// The least of [`rebuild_time`]'s costs a stream and a plain byte, over every way to rebuild.
+const LEAST_PIECE_WORK: u64 = min_of(&[PIECE_WORK, ZLIB_PIECE_WORK[0], ZLIB_PIECE_WORK[1], FOLLOW_PIECE_WORK[0], FOLLOW_PIECE_WORK[1]]);
+const LEAST_BYTE_WORK: u64 = min_of(&[ZLIB_BYTE_WORK, FOLLOW_BYTE_WORK, CORRECTED_WORK, ZLIB_WORK[0], ZLIB_WORK[1], ZSTD_WORK[0], ZSTD_WORK[1], FOLLOW_WORK[0], FOLLOW_WORK[1]]);
+
+const fn min_of(values: &[u64]) -> u64 {
+    let (mut least, mut k) = (u64::MAX, 0);
+    while k < values.len() {
+        if values[k] < least {
+            least = values[k];
+        }
+        k += 1;
+    }
+    least
 }
 
 /// Whether level 2 would refuse a container whose inner delta is `least` bytes at least and whose
@@ -1668,6 +1698,8 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
     // Its modelled time, deflating as zlib's settings say where it does.
     let timed = |(kind, data, deflating): (Kind, Vec<u8>, Deflating)| {
         let time = rebuild_time(kind, deflating, s.plain.len(), data.len());
+        #[cfg(feature = "knobs")]
+        research::note_piece(s.start, kind, deflating, s.plain.len(), data.len(), time);
         (kind, data, time)
     };
     match s.kind {
@@ -1751,12 +1783,14 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     // Following is tried only where the text the base's tokens could cover pays for it (by
     // `Following::followable`, from the plain texts) and level 2's charge on its least modelled
     // time (`charged`) leaves it something to save.
+    #[cfg(feature = "knobs")]
+    let follow = follow.filter(|_| crate::tune::get("FOLLOWRULE", 0) != 1);
     let following = match (follow, tokens.as_ref()) {
         (Some((_, charged)), Some((base_plain, base_tokens))) => ndelta_deflate::zlib::Following::new(base_plain, base_tokens.clone()).filter(|f| {
             let part = plain.len().div_ceil(threads).max(FOLLOWABLE_PART);
             let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
             let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
-            least < plain.len() && !charged(PIECE_WORK + STEPPED_FOLLOW_WORK[0] * plain.len() as u64)
+            least < plain.len() && !charged(FOLLOW_PIECE_WORK[0] + FOLLOW_BYTE_WORK * plain.len() as u64)
         }),
         _ => None,
     };
@@ -1765,6 +1799,9 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
         return None;
     }
     let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);
+    // Following that pays but is slower than deflating all: taken only if zlib's settings alone
+    // do not give the stream.
+    let mut slower = None;
     if let (Some((follow, _)), Some((k, ..)), Some(following)) = (follow, source, following.as_ref())
         && let Some((settings, followed)) = ndelta_deflate::zlib::find_following(&inflated, deflate, following, piece, |n, f| crate::parallel(n, threads, f))
     {
@@ -1782,12 +1819,31 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
         let saved = plain.len().saturating_sub(following_work(followed.deflated, plain.len()));
         let extra = data.len() - 3;
         let pays = saved > 0 && extra.saturating_mul(FOLLOW_SAVE) <= saved;
+        #[cfg(feature = "knobs")]
+        research::set_deflated(followed.deflated);
+        #[cfg(feature = "knobs")]
+        let pays = pays || crate::tune::get("FOLLOWRULE", 0) == 2;
         if pays && (follow != Follow::Exact || followed.exceptions.is_empty()) {
-            return Some(Rebuilt::Following { base: k, data, deflating: (settings.level, Some(followed.steps)) });
+            let deflating = (settings.level, Some(followed.steps));
+            // And be faster than deflating all of it, by the decode's model ([`rebuild_time`]),
+            // the full rebuild trying as many steps a byte as following did where it deflated.
+            let full_steps = u64::try_from(u128::from(followed.steps) * plain.len() as u128 / followed.deflated.max(1) as u128).unwrap_or(u64::MAX);
+            let faster = followed.deflated == 0
+                || rebuild_time(Kind::ZlibFollowed, deflating, plain.len(), data.len()) < rebuild_time(Kind::Zlib, (settings.level, Some(full_steps)), plain.len(), 2);
+            #[cfg(feature = "knobs")]
+            let faster = faster || crate::tune::get("FOLLOWRULE", 0) == 2;
+            let rebuilt = Rebuilt::Following { base: k, data, deflating };
+            if faster {
+                return Some(rebuilt);
+            }
+            slower = Some(rebuilt);
         }
     }
     if let Some((recipe, steps)) = ndelta_deflate::zlib::find_recipe_counted(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
         return Some(Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, Some(steps))));
+    }
+    if slower.is_some() {
+        return slower;
     }
     let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
     let data = correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
@@ -2229,14 +2285,7 @@ pub(crate) fn decode(
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
-        let (plain, these) = (&body[plain.clone()], &body[these.clone()]);
-        if *kind == Kind::Xz {
-            return xz_deflate(plain, XzParams::read(these).ok()?, threads);
-        }
-        if *kind == Kind::Zstd {
-            return zstd_deflate(plain, these, threads);
-        }
-        rebuild_stream(*kind, plain, these, new_len, (base, &base_places))
+        rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), threads)
     });
     drop(base_places);
     drop(base_plain);
@@ -2250,6 +2299,28 @@ pub(crate) fn decode(
         return Err(Error::Corrupt);
     }
     Ok(assemble(body, &pieces, &streams, at..split, new_len))
+}
+
+/// The stream of a piece of kind `kind` rebuilt from its plain text and its own bytes (in new
+/// data of `new_len` bytes; `base` and `places` for those that guess from or follow the base's).
+fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (base, places): (&[u8], &[Place<'_>]), threads: usize) -> Option<Vec<u8>> {
+    #[cfg(feature = "knobs")]
+    let start = std::time::Instant::now();
+    let out = match kind {
+        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads),
+        Kind::Zstd => zstd_deflate(plain, these, threads),
+        _ => rebuild_stream(kind, plain, these, new_len, (base, places)),
+    };
+    #[cfg(feature = "knobs")]
+    time_piece(kind, plain, these, start);
+    out
+}
+
+/// Research: a piece's rebuild time, for `piecetime` ([`research::take_pieces`]).
+#[cfg(feature = "knobs")]
+fn time_piece(kind: Kind, plain: &[u8], these: &[u8], start: std::time::Instant) {
+    let ns = start.elapsed().as_nanos();
+    research::PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(alloc::format!("{kind:?} {} {} {ns}", plain.len(), these.len()));
 }
 
 /// The skipped ranges of a container header (scan flag 256), each within a base of `base_len`
@@ -2819,5 +2890,46 @@ mod tests {
             assert_eq!(super::read_idat_sizes(&out, &mut pos, 100).unwrap(), sizes);
             assert_eq!(pos, out.len());
         }
+    }
+}
+
+/// Research (`knobs`): each rebuilt piece's model inputs as the encoder priced them (printed in
+/// the manifest's order with `NDT_PIECEPRINT=1`), and each decoded piece's time.
+#[cfg(feature = "knobs")]
+pub(crate) mod research {
+    use super::{Deflating, Kind};
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    static NOTED: std::sync::Mutex<BTreeMap<usize, String>> = std::sync::Mutex::new(BTreeMap::new());
+    pub(crate) static PIECES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    std::thread_local! {
+        static DEFLATED: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+    }
+
+    /// Plain bytes the last following deflated (on this thread).
+    pub(crate) fn set_deflated(n: usize) {
+        DEFLATED.with(|d| d.set(n));
+    }
+
+    pub(super) fn note_piece(start: usize, kind: Kind, (level, steps): Deflating, plain: usize, these: usize, time: u64) {
+        if crate::tune::get("PIECEPRINT", 0) == 0 {
+            return;
+        }
+        let deflated = if kind == Kind::ZlibFollowed { DEFLATED.with(core::cell::Cell::get) } else { plain };
+        let line = alloc::format!("{kind:?} {level} {plain} {these} {} {deflated} {time}", steps.map_or(-1, |s| i64::try_from(s).unwrap_or(-1)));
+        NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(start, line);
+    }
+
+    pub(crate) fn print_piece(start: usize) {
+        if let Some(line) = NOTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&start) {
+            std::eprintln!("PIECE {line}");
+        }
+    }
+
+    /// The decoded pieces so far (`kind plain these ns` each), then cleared.
+    pub(crate) fn take_pieces() -> Vec<String> {
+        core::mem::take(&mut *PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }

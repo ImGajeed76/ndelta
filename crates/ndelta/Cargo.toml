@@ -59,6 +59,10 @@ name = "stream"
 required-features = ["std"]
 
 [[example]]
+name = "piecetime"
+required-features = ["knobs", "containers"]
+
+[[example]]
 name = "stats"
 required-features = ["research"]
 

@@ -61,6 +61,13 @@ mod filter;
 mod fse;
 #[cfg(feature = "research")]
 pub use approx::stats as approx_stats;
+/// The container pieces rebuilt so far (`kind plain these ns`, research builds), then cleared.
+#[cfg(all(feature = "knobs", feature = "containers"))]
+#[doc(hidden)]
+#[must_use]
+pub fn research_pieces() -> Vec<String> {
+    container::research::take_pieces()
+}
 /// Decode work counted so far by layout (research builds, `NDT_DSTAT=1`).
 #[cfg(feature = "knobs")]
 #[doc(hidden)]
