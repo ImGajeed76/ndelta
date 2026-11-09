@@ -5182,7 +5182,7 @@ impl<'a> Shared<'a> {
             });
             c.model.set_up(models, base, new.len());
             if !cfg.greedy {
-                c.model.seed_literals(base);
+                c.model.seed_encoder_literals(base);
             }
             c
         });
@@ -5257,6 +5257,7 @@ impl<'a> Shared<'a> {
         start: usize,
         cursor: usize,
     ) -> (Vec<u8>, Layout) {
+        let _samples = crate::model::cache_samples(self.cfg.text_order2 && self.cfg.cm);
         let (ops, cfg, inline) = self.parse(new, start, cursor);
         if self.abandoned() {
             return (Vec::new(), Layout::Fast);
@@ -5268,6 +5269,7 @@ impl<'a> Shared<'a> {
     /// time (beyond the delta's start), by which the bodies of the levels below are weighed
     /// ([`Config::chosen_body`]; research `NDT_BODYCAP=0`: no time, no extra work).
     pub(crate) fn encode_whole(&self, new: &[u8]) -> Coding {
+        let _samples = crate::model::cache_samples(self.cfg.text_order2 && self.cfg.cm);
         let (ops, cfg, inline) = self.parse(new, 0, 0);
         if self.abandoned() {
             return ((Vec::new(), Layout::Fast), None);
@@ -5280,6 +5282,7 @@ impl<'a> Shared<'a> {
     /// [`Shared::encode_segment`] and its modelled decoding time (beyond the delta's start)
     /// where the level prices joining.
     pub(crate) fn encode_segment_timed(&self, new: &[u8], start: usize, cursor: usize) -> Coding {
+        let _samples = crate::model::cache_samples(self.cfg.text_order2 && self.cfg.cm);
         let (ops, cfg, inline) = self.parse(new, start, cursor);
         if self.abandoned() {
             return ((Vec::new(), Layout::Fast), None);
@@ -8114,7 +8117,7 @@ fn write_inline(
     let mut checked = 0u32;
     let mut model = model();
     model.set_up(models, base, new.len());
-    model.seed_literals(base);
+    model.seed_encoder_literals(base);
     model.predict_lengths(approx.is_none());
     let mut st = State::at(cursor);
     let mut i = 0;
@@ -8182,7 +8185,7 @@ fn split_sizes(
     let (mut ops_model, mut lit_model) = (Model::new(), Model::new());
     ops_model.set_up(models, base, new.len());
     lit_model.set_up(models, base, new.len());
-    lit_model.seed_literals(base);
+    lit_model.seed_encoder_literals(base);
     let (mut a, mut b) = (Encoder::new(Vec::new()), Encoder::new(Vec::new()));
     let mut st = State::at(cursor);
     let (mut i, mut run) = (0, 0);

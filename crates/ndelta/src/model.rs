@@ -419,6 +419,98 @@ struct Mix {
     cm: Option<Box<crate::cm::Cm>>,
 }
 
+/// One base sample's immutable index, kept only while an encoder compares its codings.
+#[cfg(feature = "std")]
+struct SampleIndex {
+    lengths: Vec<usize>,
+    bytes: Vec<u8>,
+    sample: Vec<u32>,
+    sample3: Vec<u32>,
+    bucket_start: Vec<u32>,
+    bucket3_start: Vec<u32>,
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    // The flag has no destructor: decoders and lower levels never register the cache's.
+    static CACHING_SAMPLES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static SAMPLES_USED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static SAMPLES: core::cell::RefCell<Option<Box<[Option<SampleIndex>; 2]>>> = const { core::cell::RefCell::new(None) };
+}
+
+/// A scope in which repeated codings may reuse their base sample's index.
+#[derive(Debug)]
+pub(crate) struct SampleScope(bool);
+
+impl Drop for SampleScope {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        if self.0 {
+            if SAMPLES_USED.replace(false) {
+                SAMPLES.with_borrow_mut(|s| *s = None);
+            }
+            CACHING_SAMPLES.set(false);
+        }
+        #[cfg(not(feature = "std"))]
+        let _ = self.0;
+    }
+}
+
+/// Keeps the two indexes (with and without order 3) across level 6's coding trials, and
+/// drops them on return, also on panic. Other levels and decoders keep no sample cache.
+pub(crate) fn cache_samples(on: bool) -> SampleScope {
+    #[cfg(feature = "std")]
+    return SampleScope(on && !CACHING_SAMPLES.replace(true));
+    #[cfg(not(feature = "std"))]
+    SampleScope({ let _ = on; false })
+}
+
+/// Whether this encode has a sample cache, without touching its allocation.
+pub(crate) fn caching_samples() -> bool {
+    #[cfg(feature = "std")]
+    return CACHING_SAMPLES.get();
+    #[cfg(not(feature = "std"))]
+    false
+}
+
+#[cfg(feature = "std")]
+impl SampleIndex {
+    fn same(&self, pieces: &[(&[u8], usize)]) -> bool {
+        if self.lengths.len() != pieces.len() || self.lengths.iter().zip(pieces).any(|(&n, p)| n != p.1) {
+            return false;
+        }
+        let mut at = 0;
+        pieces.iter().all(|&(c, n)| {
+            let read = &c[..(n + 2).min(c.len())];
+            let same = self.bytes.get(at..at + read.len()) == Some(read);
+            at += read.len();
+            same
+        }) && at == self.bytes.len()
+    }
+
+    fn of(mix: &Mix, pieces: &[(&[u8], usize)]) -> Self {
+        let mut bytes = Vec::with_capacity(pieces.iter().map(|&(c, n)| (n + 2).min(c.len())).sum());
+        for &(c, n) in pieces {
+            bytes.extend_from_slice(&c[..(n + 2).min(c.len())]);
+        }
+        Self {
+            lengths: pieces.iter().map(|p| p.1).collect(),
+            bytes,
+            sample: mix.sample.clone(),
+            sample3: mix.sample3.clone(),
+            bucket_start: mix.bucket_start.clone(),
+            bucket3_start: mix.bucket3_start.clone(),
+        }
+    }
+
+    fn copy_to(&self, mix: &mut Mix) {
+        mix.sample.clone_from(&self.sample);
+        mix.sample3.clone_from(&self.sample3);
+        mix.bucket_start.clone_from(&self.bucket_start);
+        mix.bucket3_start.clone_from(&self.bucket3_start);
+    }
+}
+
 /// The buffers of a [`Mix`], for a new one to reuse.
 #[derive(Default)]
 struct MixBuffers {
@@ -580,6 +672,33 @@ impl Mix {
         self.bucket_start = start;
         self.sample3 = sample3;
         self.bucket3_start = start3;
+    }
+
+    #[cfg(feature = "std")]
+    fn cached_index_sample<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone) {
+        let mut budget = O1_WIDE_SAMPLE;
+        let pieces: Vec<_> = chunks.clone().map_while(|c| {
+            (budget > 0).then(|| {
+                let n = c.len().saturating_sub(2).min(budget);
+                budget -= n;
+                (c, n)
+            })
+        }).collect();
+        let cm = usize::from(self.cm.is_some());
+        SAMPLES_USED.set(true);
+        if SAMPLES.with_borrow(|s| {
+            s.as_ref().and_then(|s| s[cm].as_ref()).is_some_and(|index| {
+                if !index.same(&pieces) {
+                    return false;
+                }
+                index.copy_to(self);
+                true
+            })
+        }) {
+            return;
+        }
+        self.index_sample(chunks);
+        SAMPLES.with_borrow_mut(|s| s.get_or_insert_with(|| Box::new([None, None]))[cm] = Some(SampleIndex::of(self, &pieces)));
     }
 
     /// Bucket of the three-byte context `ctx` in the order-3 sample index.
@@ -913,6 +1032,15 @@ impl LitCoder {
     /// With `lanes` (chunks start at multiples of four), byte frequencies are also kept per
     /// place in four.
     pub(crate) fn seed_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
+        self.seed_from_with::<false>(chunks, lanes, wide);
+    }
+
+    /// Encoder seeding, with the sample's index reused inside [`cache_samples`].
+    pub(crate) fn seed_encoder_from<'a>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
+        self.seed_from_with::<true>(chunks, lanes, wide);
+    }
+
+    fn seed_from_with<'a, const ENCODING: bool>(&mut self, chunks: impl Iterator<Item = &'a [u8]> + Clone, lanes: bool, wide: bool) {
         let mut pair_chunks: Vec<&[u8]> = Vec::with_capacity(4);
         let mut budget = if wide { O1_WIDE_SAMPLE } else { O1_SAMPLE };
         self.own_shift = if wide { WIDE_OWN_SHIFT } else { 0 };
@@ -947,7 +1075,7 @@ impl LitCoder {
         for i in 1..257 {
             start[i] += start[i - 1];
         }
-        let next = self.scatter_pairs(&pair_chunks, chunks.clone(), &start, wide);
+        let next = self.scatter_pairs::<ENCODING>(&pair_chunks, chunks.clone(), &start, wide);
         for (k, chunk) in chunks.enumerate() {
             let taken = pair_chunks.get(k).map_or(0, |c| c.len());
             count_lanes(&mut lane_counts, &chunk[taken..], taken);
@@ -990,7 +1118,7 @@ impl LitCoder {
 
     /// What followed each byte of the pairs `pair_chunks` (prefixes of `chunks`), grouped by
     /// byte from `start`; with `wide`, the second model's order-2 seeds from them.
-    fn scatter_pairs<'a>(
+    fn scatter_pairs<'a, const ENCODING: bool>(
         &mut self,
         pair_chunks: &[&[u8]],
         chunks: impl Iterator<Item = &'a [u8]> + Clone,
@@ -1043,6 +1171,13 @@ impl LitCoder {
                 mix.group_start = *start;
                 mix.group_end = core::array::from_fn(|b| fill[b]);
             } else {
+                #[cfg(feature = "std")]
+                if ENCODING && CACHING_SAMPLES.get() {
+                    mix.cached_index_sample(chunks);
+                } else {
+                    mix.index_sample(chunks);
+                }
+                #[cfg(not(feature = "std"))]
                 mix.index_sample(chunks);
             }
         }
@@ -1593,6 +1728,45 @@ impl LitCoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn sample_cache_keys_include_bytes_and_piece_boundaries() {
+        let data: Vec<u8> = (0..8192u32).flat_map(u32::to_le_bytes).collect();
+        let changed: Vec<u8> = data.iter().map(|b| b ^ 1).collect();
+        let pieces = [vec![&data[..]], vec![&data[..4096], &data[4096..]], vec![&changed[..]]];
+        for cm in [false, cfg!(feature = "cm")] {
+            let expected: Vec<_> = pieces.iter().map(|chunks| {
+                let mut mix = Mix::new(true, cm, 2048);
+                mix.index_sample(chunks.iter().copied());
+                (mix.sample, mix.sample3, mix.bucket_start, mix.bucket3_start)
+            }).collect();
+            let scope = cache_samples(true);
+            for k in [0, 0, 1, 1, 2, 2, 0] {
+                let mut mix = Mix::new(true, cm, 2048);
+                mix.cached_index_sample(pieces[k].iter().copied());
+                assert_eq!((mix.sample, mix.sample3, mix.bucket_start, mix.bucket3_start), expected[k]);
+            }
+            drop(cache_samples(true));
+            assert!(CACHING_SAMPLES.get());
+            drop(scope);
+            assert!(!CACHING_SAMPLES.get());
+            assert!(SAMPLES.with_borrow(Option::is_none));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn sample_cache_clears_on_panic() {
+        assert!(std::panic::catch_unwind(|| {
+            let _scope = cache_samples(true);
+            let mut mix = Mix::new(true, false, 2048);
+            mix.cached_index_sample(core::iter::once(&b"a base sample"[..]));
+            panic!("end the coding early");
+        }).is_err());
+        assert!(!CACHING_SAMPLES.get());
+        assert!(SAMPLES.with_borrow(Option::is_none));
+    }
 
     fn sample(len: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;

@@ -957,6 +957,21 @@ impl Model {
         }
     }
 
+    /// [`Model::seed_literals`] while encoding: level 6 may reuse the sample's index.
+    pub(crate) fn seed_encoder_literals(&mut self, base: &[u8]) {
+        if !crate::model::caching_samples() {
+            return self.seed_literals(base);
+        }
+        if self.lit.is_seeded() {
+            return;
+        }
+        if self.lit.mixes_order2() {
+            self.lit.seed_encoder_from(base_sample(base, false, crate::model::O2_SAMPLE_CHUNKS), false, true);
+        } else {
+            self.lit.seed_from(base_sample(base, self.p.arm64, SAMPLE_CHUNKS), self.p.arm64, false);
+        }
+    }
+
     /// Every operation probability in a fixed order, for training priors.
     #[cfg(feature = "research")]
     pub(crate) fn visit(&mut self, f: &mut dyn FnMut(&mut Prob)) {

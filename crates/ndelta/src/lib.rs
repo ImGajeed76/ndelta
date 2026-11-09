@@ -1434,6 +1434,7 @@ fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 
 /// The delta of `new` against one earlier version.
 pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
@@ -1561,6 +1562,7 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
@@ -2182,6 +2184,7 @@ const THREAD_WORTH: usize = 10;
 /// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
 /// `new` comes from `sa`.
 fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, over_cap: &core::sync::atomic::AtomicBool) -> (Vec<u8>, Option<u64>) {
+    let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
