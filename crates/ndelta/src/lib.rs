@@ -986,11 +986,13 @@ pub(crate) fn rebuild_charge(len: usize, extra: u64, plain_time: u64) -> usize {
 
 /// The modelled start of a decode, nanoseconds: the process and the container's
 /// ([`encode::START_COST`], cycles at 4.5 a nanosecond as [`segment_work`]).
-const DECODE_START: u64 = encode::START_COST / encode::COST_SCALE * 2 / 9;
+fn decode_start() -> u64 {
+    encode::start_cost() / encode::COST_SCALE * 2 / 9
+}
 
 /// A delta's modelled decoding time from its work ([`delta_work`]): the start included.
-const fn decode_time(work: u64) -> u64 {
-    DECODE_START + work
+fn decode_time(work: u64) -> u64 {
+    decode_start() + work
 }
 
 /// The price levels 2 and 3 put on a container delta's slower decoding against the delta

@@ -5592,7 +5592,7 @@ impl<'a> Shared<'a> {
         if !cfg.price_joins || cfg.slowdown_price == 0 {
             return (1, 1);
         }
-        let start = (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE;
+        let start = (start_cost() + BASE_COST * self.base.len() as u64) / COST_SCALE;
         let segments = if parallel { segments.min(joined) } else { segments };
         // The decoding around the delta (a layer's) counts in both, for the cap and the price.
         let (joined, segments) = (joined + start + cfg.outer(), segments + start + cfg.outer());
@@ -5951,7 +5951,7 @@ impl<'a> Shared<'a> {
         // fastest candidate: the plain coding or either one without its approximate copies (a
         // segment: its own time, as `approximate` caps it).
         let whole = new.len() == self.new_len;
-        let start = if whole { (START_COST + BASE_COST * self.base.len() as u64) / COST_SCALE } else { 0 };
+        let start = if whole { (start_cost() + BASE_COST * self.base.len() as u64) / COST_SCALE } else { 0 };
         let without = |t: &Timed| t.without.as_ref().map_or(t.time, |w| w.1.min(t.time));
         let fastest = match (&first.1, &plain.1) {
             (Some(timed), Some(plain_timed)) => Some(without(timed).min(without(plain_timed)) + start),
@@ -6009,7 +6009,7 @@ impl<'a> Shared<'a> {
         let inline = inline.filter(|_| (with_words.words || !coder_models.words) && soft == coder_models.soft);
         let models = InlineModels { words: false, ..models };
         // What the cap leaves out of a segment's modelled time: the start, which is the delta's.
-        let start = if new.len() == self.new_len { 0 } else { (START_COST + BASE_COST * base.len() as u64) / COST_SCALE };
+        let start = if new.len() == self.new_len { 0 } else { (start_cost() + BASE_COST * base.len() as u64) / COST_SCALE };
         let outer = u64::try_from(u128::from(cfg.outer()) * new.len() as u128 / self.new_len.max(1) as u128).unwrap_or(u64::MAX);
         // `best`'s decoding work is that of `ops` in its layout unless given; decode time
         // weighs here only where this coding is the whole delta (a segment's own size and time
@@ -7109,7 +7109,7 @@ impl Work {
     /// [`Work::cost`] but for the start of the decoding and its base: a segment's share.
     fn segment_cost(&self, bytes: usize) -> u64 {
         self.cost(bytes)
-            .saturating_sub((START_COST + BASE_COST * self.base) / COST_SCALE)
+            .saturating_sub((start_cost() + BASE_COST * self.base) / COST_SCALE)
     }
 
     /// Modelled decoding cycles (user space, one thread) of a `bytes`-byte coding with
@@ -7134,7 +7134,7 @@ impl Work {
         let t = self.tables;
         let tables = [t.indexed, t.built, t.fitted, t.fitted_built, t.slow];
         let dot = |costs: &[u64], units: &[u64]| -> u64 { costs.iter().zip(units).map(|(&c, &n)| c * n).sum() };
-        (START_COST
+        (start_cost()
             + BASE_COST * self.base
             + segment
             + copy * self.copies
@@ -7170,6 +7170,14 @@ impl Work {
 /// bytes cost a quarter of before (none at all fits best, 0.107 out of fold, but left decodes
 /// of 8 MB or more at 0.83).
 pub(crate) const START_COST: u64 = 3_800_000;
+/// [`START_COST`]; research: `NDT_START` (the start in `1/COST_SCALE` cycles, for the cap's basis:
+/// a library's first decode, a CLI's).
+pub(crate) fn start_cost() -> u64 {
+    match crate::tune::get("START", 0) {
+        0 => START_COST,
+        start => start as u64,
+    }
+}
 const BASE_COST: u64 = 1;
 /// Per layout ([`CostLayout`] order): a segment, a copy, a
 /// literal byte, an output byte, a coded byte, and the literal model's seeding from the base
@@ -7514,7 +7522,7 @@ impl Config {
 /// The modelled cycles of a decoding's start and its `base_len`-byte base, which the times of
 /// [`Config::chosen_body`]'s bodies leave out.
 pub(crate) fn decode_start(base_len: usize) -> u64 {
-    (START_COST + BASE_COST * base_len as u64) / COST_SCALE
+    (start_cost() + BASE_COST * base_len as u64) / COST_SCALE
 }
 
 /// [`Price::cap`] for a coding at `cfg`'s level: decoding time is capped where the level
