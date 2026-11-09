@@ -1691,6 +1691,15 @@ fn with_filtered((delta, priced): (Vec<u8>, Option<(u64, usize)>), choice: filte
     }
 }
 
+/// Tenths of a cycle per base byte the decoding of a DEX delta with remapped offsets takes beyond
+/// its inner delta's modelled time (remapping the base): the inner codings' cap counts it on
+/// both sides ([`Options::outer_work`]). Measured on 15 tuning DEX files (9 programs, levels 1-5,
+/// one thread, min of 7 interleaved, task-clock): 5.5-7.7 cycles a base byte by level, median 6;
+/// on library decodes (in process) the ratios between their codings fit as well from 4 to 7.
+/// Without it, a level 4 coding 41% smaller was refused at a modelled 1.64x of the fastest
+/// (antennapod classes3: measured 1.11x).
+const DEX_LAYER_WORK: u64 = 60;
+
 /// Everything of [`encode_with`] but the coding of filtered inputs.
 fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
@@ -1723,7 +1732,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // with it; 72-240 KB against 0.6-3.9 KB).
         let places = changed_places(base, &remapped, delta.len());
         let maps_len = delta.len();
-        delta.extend_from_slice(&encode_at_least_as_small(&remapped, new, options.tuned()));
+        delta.extend_from_slice(&encode_at_least_as_small(&remapped, new, options.tuned().outer_work(DEX_LAYER_WORK * base.len() as u64 / 10)));
         if places < maps_len {
             let body = encode_at_least_as_small(base, new, options.tuned());
             if body.len() < delta.len() {

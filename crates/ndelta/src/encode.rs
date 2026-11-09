@@ -7438,9 +7438,11 @@ fn price_segments(codings: &mut [(Vec<u8>, Layout)], timed: Vec<Option<Timed>>, 
         let g: Vec<_> = order.iter().map(|&g| gains[g]).collect();
         std::eprintln!("NDTSEG segments {} fastest {fastest} size {size} time {time} keep {keep} of {g:?}", codings.len());
     }
+    // The kept segments' slowdowns on the time without approximate copies (the loop above may
+    // have stopped at the cap before reaching the others).
+    let time = fastest + order[..keep].iter().map(|&g| gains[g].2).sum::<u64>();
     for &g in &order[keep..] {
         codings[gains[g].0] = core::mem::replace(&mut withouts[g], (Vec::new(), Layout::Fast));
-        time -= gains[g].2;
     }
     Some(time - start - outer)
 }
@@ -7482,11 +7484,13 @@ impl Config {
             return None;
         }
         let (cap, _) = capped_from(self, 0)?;
-        let start = (START_COST + BASE_COST * base_len as u64) / COST_SCALE;
+        let start = decode_start(base_len);
         let fastest = bodies.iter().map(|b| b.1 + start).min()?;
         let priced = self.mixed_priced || crate::tune::get("BODYPRICE", 0) == 1;
         let rate = if priced { self.slowdown_price } else { 0 };
-        let price = Price { rate, faster: None, cap: Some((cap, 0)), outer: 0, fastest: Some(fastest) };
+        // The decoding around the bodies (a layer's, [`Config::outer_work`]) on both sides, as
+        // the cap counts it everywhere else.
+        let price = Price { rate, faster: None, cap: Some((cap, 0)), outer: self.outer(), fastest: Some(fastest) };
         bodies
             .iter()
             .enumerate()
@@ -7502,6 +7506,12 @@ impl Config {
         let outer = self.outer();
         capped_from(self, 0).map_or(pays, |(cap, _)| capped_at(site, cap, pays, time + outer, fastest + outer))
     }
+}
+
+/// The modelled cycles of a decoding's start and its `base_len`-byte base, which the times of
+/// [`Config::chosen_body`]'s bodies leave out.
+pub(crate) fn decode_start(base_len: usize) -> u64 {
+    (START_COST + BASE_COST * base_len as u64) / COST_SCALE
 }
 
 /// [`Price::cap`] for a coding at `cfg`'s level: decoding time is capped where the level
