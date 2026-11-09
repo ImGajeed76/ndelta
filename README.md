@@ -7,6 +7,14 @@ that rebuilds the new version from the base. It is designed around how people ac
 text: single-character fixes, scattered word and line changes, inserted and moved blocks,
 rewrites. It also handles binaries, data files, executables and compressed archives.
 
+> **Written by AI.** All of ndelta, the code, the benchmarks and this README, was written by AI
+> (Claude), with a person directing the work. Everything was checked and tested carefully: every
+> result here is measured on held-out files never used while tuning, every decoded file is
+> compared with the original, and the format is fuzzed and pinned by stored deltas. Still, things
+> can be wrong, so take it with a grain of salt, as you would any repository. That is not special
+> to AI: people make mistakes too. Having seen how much testing and checking went into this, I
+> think it holds up very well.
+
 - **Rust, no dependencies.** No third-party crates and no C code. Suffix arrays, substring
   search, SHA-256, deflate, xz and zstd are ndelta's own crates in this workspace.
 - **Runs everywhere Rust does.** It runs on 64-bit and 32-bit targets and on wasm32, and with
@@ -216,6 +224,40 @@ fair re-run, on the same files and machine:
 | Linux x64 executables (66) | 1.08 / 0.81 / 1.29 | 0.85 / 0.06 / 0.35 | 0.80 / 0.01 / 0.23 |
 | Windows x64 executables (63) | 1.23 / 0.78 / 0.92 | 0.96 / 0.06 / 0.31 | 0.92 / 0.01 / 0.22 |
 | Arch packages (144) | 1.00 / 0.95 / 1.29 | 1.00 / 0.04 / 1.06 | 1.00 / 0.01 / 1.13 |
+
+Each dot below is one tool's median over every held-out pair. Its size is divided by the
+smallest delta any tool made for that pair, and its time by the fastest. Lower left is better,
+and 1 on an axis means best on every pair. The blue line joins ndelta's levels. The dashed line
+joins the other tools that no other tool beats on both size and time; points on it are the best
+the others offer at that speed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="research/plots/overall-dark.svg">
+  <img alt="Delta size against decode time and against encode time for ndelta's levels and the other tools, all held-out pairs of milestone 15" src="research/plots/overall-light.svg">
+</picture>
+
+<details>
+<summary>The same per kind of file: decode time</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="research/plots/groups-decode-dark.svg">
+  <img alt="Delta size against decode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="research/plots/groups-decode-light.svg">
+</picture>
+</details>
+
+<details>
+<summary>The same per kind of file: encode time</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="research/plots/groups-encode-dark.svg">
+  <img alt="Delta size against encode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="research/plots/groups-encode-light.svg">
+</picture>
+</details>
+
+A tool that finished fewer than 90% of a group's pairs is left out of that group (level 6 on the
+largest executables). For Arch packages, the smallest deltas come from tools that unpack the zstd
+frames: ndelta's level 6, and zstd -19 run on the unpacked files and repacked. Everything else
+sits together near 2.6x their size. The plots come from `research/tools/plots/readme_plots.py`.
 
 The other tools are gdelta, xpatch, xdelta3, zstd `--patch-from`, bsdiff, HDiffPatch, brotli -D
 and Zucchini + xz, at both fast and slow settings.
