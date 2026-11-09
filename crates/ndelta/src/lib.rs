@@ -995,19 +995,19 @@ const fn decode_time(work: u64) -> u64 {
 
 /// The price levels 2 and 3 put on a container delta's slower decoding against the delta
 /// without the layer, on modelled decoding times (the inner delta's, the kernel's for the
-/// output and the layer's own work fitted, `container::DECODE_WORK`), rather than the 1.25x cap
-/// of their other choices, which would give the layer up nearly everywhere (container deltas
-/// are 0.04-0.55x the size of the plain ones and decode 4.7-74x as slowly; coordinator's
-/// decision 2026-11-07). Level 3: its own price ([`encode::SLOWDOWN_PRICE`]), so a container
-/// 27x smaller (APKs, 24x the decode) is kept and one 21% smaller at 67x the decode (PNG
-/// images) is not. Level 2: price 1, the container kept where its size times its decoding time
-/// is the smaller (user's level decision, 2026-11-01). Levels 4-6, which put size first, keep
-/// the smaller delta. Research: `NDT_CPRICE` (level 3), `NDT_CPRICE2` (level 2; 0: the
+/// output and the layer's own work fitted, `container::DECODE_WORK`). Level 2: price 1, the
+/// container kept where its size times its decoding time is the smaller (user's level decision,
+/// 2026-11-01). Level 3: none, the smaller delta kept, as milestone 15 did and as levels 4-6 do
+/// (user's decision 2026-11-10: never bigger beats a faster decode). With price 20, milestone 16
+/// coded 54 of 154 tuning images and 39 of 66 PDFs at level 3 more than 25% larger than
+/// milestone 15; kept wherever smaller they decode as milestone 15's did (0.7-0.9x its one-thread
+/// first call), 6.6-15x milestone 16's in images, spreadsheets and PDFs. Research: `NDT_CPRICE`
+/// (level 3's price, milestone 16's [`encode::SLOWDOWN_PRICE`]), `NDT_CPRICE2` (level 2; 0: the
 /// smaller).
 pub(crate) fn container_price(level: u8) -> Option<usize> {
     let price = match level {
         2 => tune::get("CPRICE2", LEVEL2_CONTAINER_PRICE),
-        3 => tune::get("CPRICE", encode::SLOWDOWN_PRICE),
+        3 => tune::get("CPRICE", 0),
         _ => 0,
     };
     (price > 0).then_some(price)
@@ -1383,10 +1383,14 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     } else {
         0
     };
-    // Not where it decodes more slowly than the level's cap allows (`Config::capped`): the
-    // transforms take 5-33 cycles per byte of glyph data, so a light edit of a 16 MB CJK font,
-    // 427 bytes through the layer, decoded in 678 M cycles, 672 bytes plain in 7.8 M.
-    let fast = options.tuned().config().capped(8, true, font::delta_work(base, new, &layered), delta_work(&plain, base.len(), new.len()));
+    // Kept wherever smaller, as the containers are at level 3 (user's decision 2026-11-10: never
+    // bigger beats a faster decode). The transforms take 5-33 cycles per byte of glyph data, so a
+    // light edit of a 16 MB CJK font, 427 bytes through the layer, decodes in about 700 M cycles,
+    // 667 bytes plain in 64 M; the level's 1.25x cap had made 19 of 82 tuning font pairs at level
+    // 3 more than 25% bigger than at milestone 15 (worst 4.1x). Research: `NDT_FONTCAP=1` weighs
+    // the layer within the level's cap (`Config::capped`) as before.
+    let fast = tune::get("FONTCAP", 0) == 0
+        || options.tuned().config().capped(8, true, font::delta_work(base, new, &layered), delta_work(&plain, base.len(), new.len()));
     Some(if layered.len() + margin < plain.len() && fast { layered } else { plain })
 }
 

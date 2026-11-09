@@ -1320,19 +1320,13 @@ mod tests {
         for level in [3, 5] {
             let delta = crate::encode_one(&base, &new, crate::Options::level(level).threads(1));
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/golden/font-{level}.delta"));
-            // Level 3 now keeps this small edit plain (the decode-time cap): its stored layer
-            // delta must still decode.
-            if level == 3 {
-                assert_ne!(delta[0], FONT_BYTE);
-            } else {
-                assert_eq!(delta[0], FONT_BYTE);
-                if std::env::var_os("NDELTA_BLESS").is_some() {
-                    std::fs::write(&path, &delta).unwrap();
-                }
+            assert_eq!(delta[0], FONT_BYTE);
+            if std::env::var_os("NDELTA_BLESS").is_some() {
+                std::fs::write(&path, &delta).unwrap();
             }
             let stored = std::fs::read(&path).unwrap();
             assert_eq!(stored[0], FONT_BYTE);
-            assert!(level == 3 || stored == delta, "font level {level}: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
+            assert!(stored == delta, "font level {level}: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
             assert_eq!(crate::decode(&base, &stored).unwrap(), new);
         }
     }
