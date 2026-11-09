@@ -2468,6 +2468,7 @@ impl Config {
         c.rep_enough = t("REPENOUGH", c.rep_enough);
         c.text_rep_enough = t("TREPENOUGH", c.text_rep_enough);
         c.target_back = t("TBACK", usize::from(c.target_back)) == 1;
+        c.fast_trial = t("FASTTRIAL", usize::from(c.fast_trial)) == 1;
         c.older_targets = t("OLDER", usize::from(c.older_targets)) == 1;
         c.text_touch = t("TTOUCH", usize::from(c.text_touch)) == 1;
         c
@@ -4559,6 +4560,13 @@ pub(crate) struct Shared<'a> {
     /// Whether the level's cap refused an approximate candidate smaller than the coding it kept
     /// ([`Shared::over_cap`]).
     over_cap: core::sync::atomic::AtomicBool,
+    /// Finished codings of the whole new data that the encoder set aside for another (the level
+    /// 5 parse coded without the mixed literal models where the mixed coding was kept; the
+    /// coding without approximate copies where those were kept): the level chain weighs them
+    /// with the levels' bodies ([`Shared::take_alternatives`]).
+    alternatives: crate::sync::Lock<Vec<SetAside>>,
+    /// Whether the codings are set aside at all ([`Shared::keeping_alternatives`]).
+    keep_alternatives: bool,
     /// Bytes at the start and at the end of the new data that equal those of the base (0 if
     /// unknown).
     prefix: usize,
@@ -4653,7 +4661,7 @@ impl<'a> Shared<'a> {
         Self::build_in(base, None, None, Some((lo, hi.min(base.len()).max(lo))), new_len, cfg, threads, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // every field's initial value
     fn build_in(
         base: &'a [u8],
         new: Option<&[u8]>,
@@ -4768,6 +4776,8 @@ impl<'a> Shared<'a> {
             touch: touch.then_some((dense, far)),
             abandon: None,
             over_cap: core::sync::atomic::AtomicBool::new(false),
+            alternatives: crate::sync::Lock::new(Vec::new()),
+            keep_alternatives: false,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
@@ -5276,6 +5286,14 @@ impl<'a> Shared<'a> {
         }
         let priced = crate::tune::get("BODYCAP", 1) != 0;
         let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, inline, (true, priced), self.threads);
+        // The coding without its approximate copies (faster, larger) is a finished delta too:
+        // the level chain keeps it where its cap refuses this one for a faster lower body.
+        if let Some(Timed { without: Some(without), .. }) = &timed
+            && self.keep_alternatives
+            && crate::tune::get("KEEPWITHOUT", 1) == 1
+        {
+            self.alternatives.lock().push(without.clone());
+        }
         (coding, timed.map(|t| t.time))
     }
 
@@ -5942,7 +5960,9 @@ impl<'a> Shared<'a> {
         } else {
             (None, inline)
         };
-        let first = self.code_ops_with(new, ops, cursor, cfg, for_mixed, (try_approximate, threads), models);
+        // The fast trial ([`Config::fast_trial`]) only on the coding without the mixed models:
+        // level 4's coding of this parse, which a level's candidates then hold.
+        let first = self.code_ops_with(new, ops, cursor, Config { fast_trial: false, ..cfg }, for_mixed, (try_approximate, threads), models);
         let plain = self.code_ops_with(new, ops, cursor, cfg, for_plain, (try_approximate, threads), unmixed);
         if plain.0.0.len() <= first.0.0.len() || crate::tune::get("NOMIX", 0) == 1 {
             return plain;
@@ -5968,6 +5988,7 @@ impl<'a> Shared<'a> {
             _ => true,
         };
         if pays(&first) {
+            self.keep_alternative(new, cursor, plain);
             return first;
         }
         // Context mixing decodes several times as slowly as the mixed models alone: where the
@@ -5975,10 +5996,37 @@ impl<'a> Shared<'a> {
         if models.cm {
             let mixed = self.code_ops_with(new, ops, cursor, cfg, None, (try_approximate, threads), InlineModels { cm: false, ..models });
             if mixed.0.0.len() < plain.0.0.len() && pays(&mixed) {
+                self.keep_alternative(new, cursor, plain);
                 return mixed;
             }
         }
         plain
+    }
+
+    /// Sets `coded` aside ([`Shared::alternatives`]) where it codes the whole new data and its
+    /// decoding time is modelled: the coding the mixed one was kept over, which is smaller within
+    /// the cap of a faster body of the level chain where that refuses the mixed one (level 5
+    /// above level 4: the same parse, which level 4 codes so).
+    fn keep_alternative(&self, new: &[u8], cursor: usize, coded: Coded) {
+        if let ((coding, layout), Some(timed)) = coded
+            && self.keep_alternatives
+            && cursor == 0
+            && new.len() == self.new_len
+        {
+            self.alternatives.lock().push(((coding, layout), timed.time));
+        }
+    }
+
+    /// The same, setting codings aside ([`Shared::alternatives`]): where the level chain weighs
+    /// them (above the default level; below it they would only cost encode time).
+    pub(crate) fn keeping_alternatives(mut self) -> Self {
+        self.keep_alternatives = true;
+        self
+    }
+
+    /// The codings [`Shared::keep_alternative`] and [`Shared::encode_whole`] set aside.
+    pub(crate) fn take_alternatives(&self) -> Vec<SetAside> {
+        core::mem::take(&mut *self.alternatives.lock())
     }
 
     /// [`Shared::code_ops`] with the inline models `models`, the fast layout's on up to
@@ -7367,6 +7415,10 @@ type Chosen = ((Vec<u8>, Layout), Work, Option<((Vec<u8>, Layout), Work)>);
 
 /// A coding and, for a segment of a delta at a level that prices decoding time, its [`Timed`].
 type Coded = ((Vec<u8>, Layout), Option<Timed>);
+
+/// A finished coding set aside for the level chain, with its modelled decoding time
+/// ([`Shared::alternatives`]).
+pub(crate) type SetAside = ((Vec<u8>, Layout), u64);
 
 /// A coding and its modelled decoding time where the level prices it.
 pub(crate) type Coding = ((Vec<u8>, Layout), Option<u64>);

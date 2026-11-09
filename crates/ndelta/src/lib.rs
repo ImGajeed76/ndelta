@@ -953,6 +953,22 @@ impl Options {
         Self { level, ..self }
     }
 
+    /// The settings of a lower level's body coded for this level ([`Options::fallback`]): with
+    /// that level's identifier word parts (`Options::level`), so that a level's candidates hold
+    /// what the level below codes (level 6's level 5 body had no word parts: with them, level 6
+    /// larger than level 5 on 13 of 300 tuning text pairs instead of 21; 19 of its deltas smaller,
+    /// 1 larger). Word parts stay where this level offers them in its lower-level trials;
+    /// the literal contexts stay this level's (level 6's order-2 ones in its level 5 body: that
+    /// body is smaller with them, at a third of level 6's encode). Research: `NDT_LOWERSAME=0` as
+    /// before (this level's settings), `2` also the lower level's literal contexts.
+    fn lower(self, level: u8) -> Self {
+        match tune::get("LOWERSAME", 1) {
+            0 => Self { level, fallback: true, ..self },
+            2 => Self { level, fallback: true, order2: level > 5, word_parts: self.word_parts || level == 5, ..self },
+            _ => Self { level, fallback: true, word_parts: self.word_parts || level == 5, ..self },
+        }
+    }
+
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work);
         let cfg = if self.single { cfg.single() } else { cfg };
@@ -2097,10 +2113,10 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
             let lower = u8::try_from(fallback.min(usize::from(last) - 1)).unwrap_or(DEFAULT_LEVEL);
             // Level 6's level 5 takes the random-data rule above too, and then stops there.
             if lower == 5 && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
-                chain.push(Options { level: lower, single: true, fallback: true, ..options });
+                chain.push(Options { single: true, ..options.lower(lower) });
                 break;
             }
-            chain.push(Options { level: lower, fallback: true, ..options });
+            chain.push(options.lower(lower));
         }
     }
     // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
@@ -2113,22 +2129,42 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     };
     let sa = encode::SaCell::new();
     let over_cap: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
-    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa, &over_cap[k]));
+    // Set-aside codings only where the chain weighs times (above the default level).
+    let alternatives: Vec<Alternatives> = if level > DEFAULT_LEVEL { chain.iter().map(|_| sync::Lock::new(Vec::new())).collect() } else { Vec::new() };
+    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa, (&over_cap[k], alternatives.get(k))));
     // A level above the default that codes only its own body, where its cap refused a smaller
     // coding for its decoding time, also codes the default level's and weighs the two within its
     // cap (an x86 PE fzf build at level 4: its own coding without approximate copies 4x the size
     // of level 3's, which decodes within level 4's cap). Only there: the encode of such pairs
     // only, kept where its time is modelled.
-    if chain.len() == 1 && level > DEFAULT_LEVEL && over_cap[0].load(core::sync::atomic::Ordering::Relaxed) {
+    // Research (an option with an encode cost): `NDT_L4LOWER=N` also where its own body is at
+    // most N bytes (level 3's parse beat level 5's by a few bytes on small text deltas).
+    let small = bodies[0].0.len() <= tune::get("L4LOWER", 0);
+    if chain.len() == 1 && level > DEFAULT_LEVEL && (over_cap[0].load(core::sync::atomic::Ordering::Relaxed) || small) {
         #[cfg(feature = "knobs")]
         if tune::get("LOWERPRINT", 0) == 1 {
             std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
         }
-        let lower = Options { level: DEFAULT_LEVEL, single: false, fallback: true, ..options };
-        let body = encode_body(base, new, lower, &sa, &core::sync::atomic::AtomicBool::new(false));
+        let lower = Options { single: false, ..options.lower(DEFAULT_LEVEL) };
+        let body = encode_body(base, new, lower, &sa, (&core::sync::atomic::AtomicBool::new(false), None));
         if body.1.is_some() {
             bodies.push(body);
         }
+    }
+    // The codings the bodies' encoders set aside (level 5's parse without the mixed literal
+    // models where the mixed coding was kept, level 4's coding of it): finished deltas, weighed
+    // with the bodies, so that the cap refusing a body's coding leaves its other one rather than
+    // a lower level's larger body.
+    // Each right after its body: on ties the lower level's body wins, as it decodes at least
+    // as fast.
+    let mut set_aside: Vec<Vec<(Vec<u8>, Option<u64>)>> = alternatives.iter().map(|a| core::mem::take(&mut *a.lock())).collect();
+    if set_aside.iter().any(|a| !a.is_empty()) {
+        let mut all = Vec::with_capacity(bodies.len() + set_aside.len());
+        for (k, body) in bodies.into_iter().enumerate() {
+            all.push(body);
+            all.extend(set_aside.get_mut(k).map(core::mem::take).unwrap_or_default());
+        }
+        bodies = all;
     }
     // Above the default level, where every body's decoding time is modelled, the level's cap
     // between them ([`encode::Config::chosen_body`]); else the smallest. Not level 2's binaries
@@ -2186,10 +2222,25 @@ const THREAD_START_NS: usize = 30_000;
 /// took 75 µs.
 const THREAD_WORTH: usize = 10;
 
+/// Finished deltas of a body that its encoder set aside ([`encode::Shared::take_alternatives`]),
+/// with their modelled decoding times: the level chain weighs them with its bodies.
+type Alternatives = sync::Lock<Vec<(Vec<u8>, Option<u64>)>>;
+
+/// Adds the codings `shared` set aside to `alternatives` as deltas of `new`.
+fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives: Option<&Alternatives>) {
+    let Some(alternatives) = alternatives else { return };
+    for ((body, layout), time) in shared.take_alternatives() {
+        let mut delta = Vec::with_capacity(16 + body.len());
+        coded_header(&mut delta, base, new, layout_code(layout));
+        delta.extend_from_slice(&body);
+        alternatives.lock().push((delta, Some(time)));
+    }
+}
+
 /// A delta without its version byte, with its modelled decoding time where known (cycles
 /// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
 /// `new` comes from `sa`.
-fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, over_cap: &core::sync::atomic::AtomicBool) -> (Vec<u8>, Option<u64>) {
+fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, (over_cap, alternatives): (&core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
@@ -2214,6 +2265,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, o
     {
         let index =
             encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon();
+        let index = if alternatives.is_some() { index.keeping_alternatives() } else { index };
         let coded = code(
             base,
             new,
@@ -2225,6 +2277,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, o
         if index.over_cap() {
             over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
         }
+        set_aside(base, new, &index, alternatives);
         if !index.abandoned() {
             if coded.0.len() <= LAZY_INDEX_ACCEPT {
                 return coded;
@@ -2233,6 +2286,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, o
         }
     }
     let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa);
+    let shared = if alternatives.is_some() { shared.keeping_alternatives() } else { shared };
     let coded = code(
         base,
         new,
@@ -2244,6 +2298,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, o
     if shared.over_cap() {
         over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    set_aside(base, new, &shared, alternatives);
     // Distant candidates can also mislead the parse: keep whichever came out smaller, where
     // both decoding times are modelled within the level's cap of the faster
     // ([`encode::Config::chosen_body`]; an ARM64 rg build at level 4: the coding from the
