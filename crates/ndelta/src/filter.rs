@@ -1996,6 +1996,10 @@ impl Choice {
 /// the default level (above it the approximate copies predict moved offsets better: 3 of 15
 /// Go pairs larger at level 5, up to 4.8%, against the table filter alone).
 pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Choice> {
+    // Research: `NDT_NOFILTER=1` no filter (the deltas filters are weighed against).
+    if crate::tune::get("NOFILTER", 0) == 1 {
+        return None;
+    }
     if jvm && crate::dex::is_dex(base) && crate::dex::is_dex(new) {
         return Some(Choice { filter: DEX, go: [0; 2] });
     }

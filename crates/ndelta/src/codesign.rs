@@ -540,7 +540,7 @@ pub(crate) mod tests {
                 assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
                 assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
                 if filtered {
-                    let plain = crate::encode_inner(&base, &new, options);
+                    let plain = crate::encode_inner(&base, &new, options).0;
                     assert!(delta.len() + 40 * 32 - 64 < plain.len(), "level {level}: {} {}", delta.len(), plain.len());
                 }
             }
@@ -551,7 +551,7 @@ pub(crate) mod tests {
     fn bad_tables_refused() {
         let base = vec![7u8; 9000];
         let new: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
-        let inner = crate::encode_inner(&base, &new, crate::Options::level(3));
+        let inner = crate::encode_inner(&base, &new, crate::Options::level(3)).0;
         // Start, limit, gap to the slots, page log.
         let table = |t: &[&[u64]]| {
             let mut d = vec![crate::filter::FILTER_BYTE, 8];

@@ -1443,12 +1443,12 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     {
         return delta;
     }
-    encode_inner(base, new, options)
+    encode_inner(base, new, options).0
 }
 
 /// [`encode_one`] after the code signature filter: with the call-site layer where it is smaller
-/// ([`with_call_sites`]).
-fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+/// ([`with_call_sites`]), with its modelled decoding time where known ([`Timed`]).
+fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Timed {
     if let Some(plan) = call_sites(base, new, options) {
         let mut zeroed = new.to_vec();
         for &(s, e) in &plan.2 {
@@ -1457,7 +1457,7 @@ fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         let inner = encode_rest(base, &zeroed, options);
         drop(zeroed);
         let plain = call_sites_trial(options).then(|| encode_rest(base, new, options));
-        return with_call_sites(plan, &inner, plain, options);
+        return with_call_sites(plan, inner, plain, (base.len(), options));
     }
     encode_rest(base, new, options)
 }
@@ -1488,45 +1488,70 @@ fn call_sites_trial(options: Options) -> bool {
 
 /// The call-site layer's delta ([`callsite::CALL_SITES`]): its header from `plan`, the taken
 /// records' rows coded against the base's, then `inner` (the delta of the new data with their
-/// tables zeroed), unless `plain`, the delta without the layer where coded, is as small.
-fn with_call_sites((base_rows, side, _): callsite::Plan, inner: &[u8], plain: Option<Vec<u8>>, options: Options) -> Vec<u8> {
+/// tables zeroed), unless `plain`, the delta without the layer where coded, is as small; where
+/// both decoding times are modelled, the smaller within the level's cap of the faster
+/// ([`encode::Config::chosen_body`], as the level's bodies), the delta without the layer on ties.
+fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Timed, plain: Option<Timed>, (base_len, options): (usize, Options)) -> Timed {
     // Above the default level at least level 5: the rows are a few percent of the delta and of
     // its decoding time (40 Rust/C++ pairs at level 3: -0.5% median for +0.1% decode
     // instructions, but +14% encode, which the default level does not pay).
     let own = options.tuned().level;
     let level = if own <= DEFAULT_LEVEL { own } else { own.max(5) };
     let level = u8::try_from(tune::get("CSLEVEL", usize::from(level))).unwrap_or(level);
-    let rows = encode_at_least_as_small(&base_rows, &side, Options { level, ..options.tuned() });
+    let (rows, rows_time) = encode_at_least_as_small_timed(&base_rows, &side, Options { level, ..options.tuned() });
     let mut delta = vec![filter::FILTER_BYTE];
     write_varint(&mut delta, callsite::CALL_SITES);
     write_varint(&mut delta, rows.len() as u64);
     delta.extend_from_slice(&rows);
-    delta.extend_from_slice(inner);
+    delta.extend_from_slice(&inner);
+    let time = inner_time.zip(rows_time).map(|(a, b)| a + b);
+    #[cfg(feature = "knobs")]
+    if tune::get("LAYERPRINT", 0) == 1 {
+        let plain_len = plain.as_ref().map_or(-1, |p| i128::from(u64::try_from(p.0.len()).unwrap_or(u64::MAX)));
+        std::eprintln!("NDTCS {} {} {} {plain_len}", side.len(), rows.len(), delta.len());
+    }
     match plain {
-        Some(plain) if plain.len() <= delta.len() => plain,
-        _ => delta,
+        Some(plain) if !takes_layer((delta.len(), time), (plain.0.len(), plain.1), (base_len, options)).unwrap_or(plain.0.len() > delta.len()) => plain,
+        _ => (delta, time),
     }
 }
 
+/// A delta and its modelled decoding time (cycles beyond the start, as
+/// [`encode_at_least_as_small_timed`]'s) where known.
+type Timed = (Vec<u8>, Option<u64>);
+
+/// Whether a delta with a layer or filter (`layered`: its size and modelled decoding time) is
+/// kept over the same without it (`plain`): where both times are modelled and the level caps
+/// decoding time, the smaller within the cap of the faster ([`encode::Config::chosen_body`], as
+/// the level's bodies), `plain` on ties; else `None`, the layer's own size rule. Research:
+/// `NDT_LAYERCAP=0` always `None`.
+fn takes_layer(layered: (usize, Option<u64>), plain: (usize, Option<u64>), (base_len, options): (usize, Options)) -> Option<bool> {
+    let (Some(lt), Some(pt)) = (layered.1, plain.1) else { return None };
+    if tune::get("LAYERCAP", 1) == 0 {
+        return None;
+    }
+    options.tuned().config().chosen_body(&[(layered.0, lt), (plain.0, pt)], base_len).map(|k| k == 0)
+}
+
 /// [`encode_inner`] without the call-site layer.
-fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     #[cfg(feature = "base64")]
     if let Some(delta) = with_base64(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     #[cfg(feature = "words")]
     if let Some(delta) = words::with_words(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta, priced) => {
             let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered((delta, priced), choice, &encode_at_least_as_small(&base, &new, options.tuned()), (base.len(), new.len()))
+            with_filtered((delta, priced), choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options))
         }
     }
 }
@@ -1545,12 +1570,12 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
     {
         return delta;
     }
-    encode_inner_mut(base, new, options)
+    encode_inner_mut(base, new, options).0
 }
 
 /// [`encode_with_mut`] after the code signature filter, as [`encode_inner`] (the taken tables
 /// zeroed in place, and restored).
-fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     if let Some(plan) = call_sites(base, new, options) {
         let kept: Vec<Vec<u8>> = plan.2.iter().map(|&(s, e)| new[s..e].to_vec()).collect();
         for &(s, e) in &plan.2 {
@@ -1561,38 +1586,38 @@ fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8
             new[s..e].copy_from_slice(&kept);
         }
         let plain = call_sites_trial(options).then(|| encode_rest_mut(base, new, options));
-        return with_call_sites(plan, &inner, plain, options);
+        return with_call_sites(plan, inner, plain, (base.len(), options));
     }
     encode_rest_mut(base, new, options)
 }
 
 /// [`encode_inner_mut`] without the call-site layer.
-fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     #[cfg(feature = "fonts")]
     if let Some(delta) = with_fonts(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     #[cfg(feature = "base64")]
     if let Some(delta) = with_base64(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     #[cfg(feature = "words")]
     if let Some(delta) = words::with_words(base, new, options) {
-        return delta;
+        return (delta, None);
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
             choice.apply(base, 0, true);
             choice.apply(new, 1, true);
-            let inner = encode_at_least_as_small(base, new, options.tuned());
+            let inner = encode_at_least_as_small_timed(base, new, options.tuned());
             choice.apply(base, 0, false);
             choice.apply(new, 1, false);
-            with_filtered((delta, priced), choice, &inner, (base.len(), new.len()))
+            with_filtered((delta, priced), choice, inner, (base.len(), new.len(), options))
         }
         Unfiltered::Filter(choice, delta, priced) => {
             let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
-            with_filtered((delta, priced), choice, &encode_at_least_as_small(&base, &new, options.tuned()), (base.len(), new.len()))
+            with_filtered((delta, priced), choice, encode_at_least_as_small_timed(&base, &new, options.tuned()), (base.len(), new.len(), options))
         }
     }
 }
@@ -1632,7 +1657,7 @@ impl Signed {
     fn price(level: u8) -> Option<u64> {
         match tune::get("CODESIGN", 1) {
             0 => None,
-            2 => Some(0),
+            2 | 3 => Some(0),
             _ => match level {
                 0..=2 => None,
                 DEFAULT_LEVEL => Some(encode::SLOWDOWN_PRICE as u64),
@@ -1644,11 +1669,18 @@ impl Signed {
     /// The delta of `new` with the slots zeroed, coded by `encode` (`new` is as it was when
     /// this returns) and wrapped in filter 8, where its size with the hashing time priced as
     /// the level does beats that of the delta with the hashes (`saved` bytes larger, decoding
-    /// as fast as the inner delta); else `None`.
-    fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Vec<u8>) -> Option<Vec<u8>> {
+    /// as fast as the inner delta); else `None`. The inner delta's time is [`delta_work`]'s;
+    /// research `NDT_SIGNTIME=1`: its modelled one where known (the caps' [`Timed`], cycles
+    /// from the start). That model is the better one for the inner delta (filtered/plain decode
+    /// ratios of 33 signed Mach-O tuning pairs at level 3: 1.052x measured against 1.087x,
+    /// median), but against it [`codesign::HASH_WORK`], the rate x86-64 slices' hashing is priced
+    /// at (SHA-256 without the SHA instructions), takes more of the time: at level 4 two x86-64
+    /// slices then lost their filter over the cap (ruff, uv: +27%) where with SHA-NI they decode
+    /// 1.03x as slowly as without it. Off until that rate is settled.
+    fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Timed) -> Option<Vec<u8>> {
         let price = Self::price(options.tuned().level)?;
         let kept = codesign::zero(new, &self.tables);
-        let inner = encode(new);
+        let (inner, inner_time) = encode(new);
         codesign::restore(new, &self.tables, &kept);
         let mut delta = vec![filter::FILTER_BYTE];
         write_varint(&mut delta, filter::MACHO_SIGNATURE);
@@ -1657,10 +1689,19 @@ impl Signed {
         // `size (1 + (s - 1) / price) < size + saved` for the slowdown `s` hashing adds.
         // The inner delta's time is known only once it is coded: a refused filter costs a
         // second encode (no bound on that time decides it before).
-        let hashing = u128::from(self.hashing);
-        let time = u128::from(delta_work(&inner, self.base_len, new.len()));
+        let modelled = inner_time.filter(|_| tune::get("SIGNTIME", 0) == 1);
+        let (time, hashing) = match modelled {
+            // Cycles, at the 4.5 a nanosecond the hashing's rate is priced at.
+            Some(t) => (u128::from(t + encode::decode_start(self.base_len)), u128::from(self.hashing) * 9 / 2),
+            None => (u128::from(delta_work(&inner, self.base_len, new.len())), u128::from(self.hashing)),
+        };
         let pays = (price == 0 || delta.len() as u128 * hashing < self.saved as u128 * u128::from(price) * time)
-            && options.tuned().config().capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX));
+            && options.tuned().config().capped(7, true, u64::try_from(time + hashing).unwrap_or(u64::MAX), u64::try_from(time).unwrap_or(u64::MAX))
+            || tune::get("CODESIGN", 1) == 3;
+        #[cfg(feature = "knobs")]
+        if tune::get("LAYERPRINT", 0) == 1 {
+            std::eprintln!("NDTSIGN {} {} {} {} {pays}", new.len(), delta.len(), time, hashing);
+        }
         pays.then_some(delta)
     }
 }
@@ -1672,24 +1713,53 @@ const SIGNED_MIN_SAVED: usize = 64;
 /// if there is none to compare with; a container delta's modelled decoding time and the price
 /// on it where the level has one, [`container_price`]).
 enum Unfiltered {
-    Done(Vec<u8>),
-    Filter(filter::Choice, Vec<u8>, Option<(u64, usize)>),
+    Done(Timed),
+    Filter(filter::Choice, Timed, Option<(u64, usize)>),
 }
 
 /// The filtered delta (`inner`, coded by `choice` for the filtered base and new data of
 /// `lens`) if smaller than `delta` (with the charge on its decoding time where priced,
-/// [`slowdown_charge`]) or if that is empty, else `delta`.
-fn with_filtered((delta, priced): (Vec<u8>, Option<(u64, usize)>), choice: filter::Choice, inner: &[u8], (base_len, new_len): (usize, usize)) -> Vec<u8> {
-    let charge = priced.map_or(0, |(time, price)| slowdown_charge(delta.len(), time, decode_time(delta_work(inner, base_len, new_len)), price));
-    if delta.is_empty() || inner.len() + 3 < delta.len().saturating_add(charge) {
+/// [`slowdown_charge`]) or if that is empty, else `delta`; where both decoding times are
+/// modelled (no container delta), as [`takes_layer`] weighs them.
+fn with_filtered(((delta, delta_time), priced): (Timed, Option<(u64, usize)>), choice: filter::Choice, (inner, inner_time): Timed, (base_len, new_len, options): (usize, usize, Options)) -> Timed {
+    let charge = priced.map_or(0, |(time, price)| slowdown_charge(delta.len(), time, decode_time(delta_work(&inner, base_len, new_len)), price));
+    #[cfg(feature = "knobs")]
+    if tune::get("LAYERPRINT", 0) == 1 {
+        std::eprintln!("NDTFILT {} {new_len} {} {} {charge}", choice.filter, delta.len(), inner.len());
+    }
+    let filtered = |inner: Vec<u8>| {
         let mut filtered = vec![filter::FILTER_BYTE];
         filter::write(choice, &mut filtered);
-        filtered.extend_from_slice(inner);
+        filtered.extend_from_slice(&inner);
         filtered
+    };
+    let inner_time = inner_time.map(|t| t + filter_work(choice, new_len));
+    if delta.is_empty() {
+        return (filtered(inner), inner_time);
+    }
+    let takes = if priced.is_none() { takes_layer((inner.len() + 3, inner_time), (delta.len(), delta_time), (base_len, options)) } else { None };
+    if takes.unwrap_or(inner.len() + 3 < delta.len().saturating_add(charge)) { (filtered(inner), inner_time) } else { (delta, delta_time) }
+}
+
+/// Modelled cycles of undoing `choice` on `new_len` bytes of decoded data, beyond the inner
+/// delta's: [`ARM64_FILTER_WORK`] for the ARM64 code's rewriting (the ARM64 filter, or its bit
+/// on the ELF table filters); the table filters' own passes are within the model's error
+/// without a term (filters 11, 12, 16: 31 of 34, 60 of 64 and 9 of 10 tuning pairs'
+/// filtered/plain decode ratios within 10% of measured).
+fn filter_work(choice: filter::Choice, new_len: usize) -> u64 {
+    if filter::table_filter(choice.filter) == filter::ARM64 || choice.filter & filter::ARM64_CODE != 0 {
+        tune::get("F1WORK", ARM64_FILTER_WORK) as u64 * new_len as u64 / 10
     } else {
-        delta
+        0
     }
 }
+
+/// Tenths of a cycle per output byte the decoder takes to undo the ARM64 filter: fitted to the
+/// filtered/plain library decode ratios of 17 level 4 tuning pairs (12 programs, Mach-O and ELF;
+/// in process, one thread, least of 7): without it the model put the filtered delta at 0.935x
+/// its measured ratio (median; 13 within 10%), with it 1.004 (16 within 10%, out of fold by
+/// program; CLI decodes gave 4.9). Research: `NDT_F1WORK`.
+const ARM64_FILTER_WORK: usize = 41;
 
 /// Tenths of a cycle per base byte the decoding of a DEX delta with remapped offsets takes beyond
 /// its inner delta's modelled time (remapping the base): the inner codings' cap counts it on
@@ -1703,7 +1773,7 @@ const DEX_LAYER_WORK: u64 = 60;
 /// Everything of [`encode_with`] but the coding of filtered inputs.
 fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
-        return Unfiltered::Done(encode_raw(base, new, options));
+        return Unfiltered::Done((encode_raw(base, new, options), None));
     }
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps())
         // Level 4 (level 5's parse once) is for faster encodes: not the ARM64 code with the
@@ -1736,14 +1806,14 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         if places < maps_len {
             let body = encode_at_least_as_small(base, new, options.tuned());
             if body.len() < delta.len() {
-                return Unfiltered::Done(body);
+                return Unfiltered::Done((body, None));
             }
         }
-        return Unfiltered::Done(delta);
+        return Unfiltered::Done((delta, None));
     }
     let choice = choice.filter(|c| c.filter != filter::DEX);
     let never_lost = choice.is_some_and(|c| filter::never_lost(c.filter));
-    let (delta, priced) = {
+    let ((delta, delta_time), priced) = {
         #[cfg(feature = "containers")]
         // The fastest level leaves archives compressed: rebuilding their streams costs about
         // as much as compressing them again, which loses wherever bandwidth is plentiful. So
@@ -1764,7 +1834,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         let level2 = options.tuned().level == 2;
         let plain = (expand && level2).then(|| plain_delta(base, new, options));
         #[cfg(feature = "containers")]
-        let budget = plain.as_ref().map(|plain| (plain.len(), decode_time(delta_work(plain, base.len(), new.len()))));
+        let budget = plain.as_ref().map(|(plain, _)| (plain.len(), decode_time(delta_work(plain, base.len(), new.len()))));
         #[cfg(feature = "containers")]
         let expanded = if expand { container::encode(base, new, options, true, budget) } else { Err(false) };
         #[cfg(not(feature = "containers"))]
@@ -1795,14 +1865,14 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         match expanded {
             // A container delta this much smaller than the data leaves the plain delta no chance
             // (level 2, which coded the plain delta first, weighs them).
-            Some((expanded, time)) if !level2 && expanded.len() * CONTAINER_SURE <= new.len() => (expanded, priced(time)),
+            Some((expanded, time)) if !level2 && expanded.len() * CONTAINER_SURE <= new.len() => ((expanded, None), priced(time)),
             // The table filters lost only where the container layer found streams; there the
             // filtered delta stands in for the plain one against the container delta (Go
             // programs with compressed assets: coding all three took about 1.5x two).
-            None if never_lost && without_png.is_none() => (Vec::new(), None),
-            Some((expanded, time)) if never_lost && !level2 => (expanded, priced(time)),
+            None if never_lost && without_png.is_none() => ((Vec::new(), None), None),
+            Some((expanded, time)) if never_lost && !level2 => ((expanded, None), priced(time)),
             expanded => {
-                let delta = plain.unwrap_or_else(|| fallback_delta(base, new, choice, options));
+                let (delta, delta_time) = plain.unwrap_or_else(|| fallback_delta(base, new, choice, options));
                 let plain_time = decode_time(delta_work(&delta, base.len(), new.len()));
                 let charged = |(expanded, time): &(Vec<u8>, u64)| {
                     expanded.len() + price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price))
@@ -1820,19 +1890,20 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
                 #[cfg(feature = "knobs")]
                 container_print(best.as_ref(), (delta.len(), plain_time));
                 match best.filter(pays).or_else(|| later().filter(pays)) {
-                    Some((expanded, time)) => (expanded, priced(time)),
-                    None => (delta, None),
+                    Some((expanded, time)) => ((expanded, None), priced(time)),
+                    None => ((delta, delta_time), None),
                 }
             }
         }
     };
     match choice {
-        Some(choice) => Unfiltered::Filter(choice, delta, priced),
+        Some(choice) => Unfiltered::Filter(choice, (delta, delta_time), priced),
         None if options.tuned().level == 2 => {
+            // No layer above level 2 weighs times.
             let delta = raw_if_faster(base, new, delta, options);
-            Unfiltered::Done(zstd_after(base, new, options, &delta).unwrap_or(delta))
+            Unfiltered::Done((zstd_after(base, new, options, &delta).unwrap_or(delta), None))
         }
-        None => Unfiltered::Done(delta),
+        None => Unfiltered::Done((delta, delta_time)),
     }
 }
 
@@ -1847,20 +1918,20 @@ fn container_print(container: Option<&(Vec<u8>, u64)>, (plain, plain_time): (usi
 
 /// The delta the container delta must beat where the plain one was not coded: the fallback
 /// filter's ([`filter::fallback`]) where `choice` has one, else the plain delta.
-fn fallback_delta(base: &[u8], new: &[u8], choice: Option<filter::Choice>, options: Options) -> Vec<u8> {
+fn fallback_delta(base: &[u8], new: &[u8], choice: Option<filter::Choice>, options: Options) -> Timed {
     match choice.and_then(|c| filter::fallback(c, base, new)) {
         Some(other) => {
             let (base, new) = (other.filtered(base, 0), other.filtered(new, 1));
-            let inner = encode_at_least_as_small(&base, &new, options.tuned());
-            with_filtered((Vec::new(), None), other, &inner, (base.len(), new.len()))
+            let inner = encode_at_least_as_small_timed(&base, &new, options.tuned());
+            with_filtered(((Vec::new(), None), None), other, inner, (base.len(), new.len(), options))
         }
         None => plain_delta(base, new, options),
     }
 }
 
-/// The delta without the container layer.
-fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
-    encode_at_least_as_small(base, new, options.tuned())
+/// The delta without the container layer, with its modelled decoding time where known.
+fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Timed {
+    encode_at_least_as_small_timed(base, new, options.tuned())
 }
 
 /// Level 2's choice for mostly new binary data (fonts with new outlines, variable fonts): one
@@ -2060,6 +2131,11 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     let chosen = times
         .filter(|_| level > DEFAULT_LEVEL)
         .and_then(|times| options.tuned().config().chosen_body(&times, base.len()));
+    #[cfg(feature = "knobs")]
+    if tune::get("LAYERPRINT", 0) == 1 {
+        let all: Vec<String> = bodies.iter().map(|(b, t)| alloc::format!("{}:{}", b.len(), t.map_or(-1, i128::from))).collect();
+        std::eprintln!("NDTBODY {level} {} {} {chosen:?} {}", base.len(), new.len(), all.join(","));
+    }
     if let Some(k) = chosen {
         return bodies.into_iter().nth(k).unwrap_or_default();
     }
