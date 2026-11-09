@@ -14,6 +14,8 @@ rewrites. It also handles binaries, data files, executables and compressed archi
 > can be wrong, so take it with a grain of salt, as you would any repository. That is not special
 > to AI: people make mistakes too. Having seen how much testing and checking went into this, I
 > think it holds up very well.
+>
+> — Oliver
 
 - **Rust, no dependencies.** No third-party crates and no C code. Suffix arrays, substring
   search, SHA-256, deflate, xz and zstd are ndelta's own crates in this workspace.
