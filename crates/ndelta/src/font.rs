@@ -226,11 +226,14 @@ struct Outline {
     flags: (usize, usize),
     /// Where the glyph's data ends (before padding).
     end: usize,
+    /// Scratch of [`Outline::canonical`]: the points' flags and their runs.
+    computed: Vec<u8>,
+    runs: Vec<u8>,
 }
 
 impl Outline {
     fn new() -> Self {
-        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0 }
+        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() }
     }
 
     /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
@@ -309,30 +312,18 @@ impl Outline {
 
     /// Whether [`glyphs_back`] gives the points of the glyph `g` this parsed back as they are
     /// (it does exactly when the flags are its own: the coordinates follow from them), without
-    /// writing them.
-    fn canonical(&self, g: &[u8], min_run: usize) -> bool {
-        let n = self.on.len();
-        let (mut p, mut k) = (self.flags.0, 0);
-        while k < n {
-            let f = self.flag(k);
-            let mut run = 1;
-            while k + run < n && run < 256 && self.flag(k + run) == f {
-                run += 1;
-            }
-            let ok = if run >= min_run {
-                p += 2;
-                g.get(p - 2..p) == Some(&[f | 8, (run - 1) as u8][..])
-            } else {
-                run = 1;
-                p += 1;
-                g.get(p - 1) == Some(&f)
-            };
-            if !ok {
-                return false;
-            }
-            k += run;
-        }
-        p == self.flags.1
+    /// writing them: its flags written as it writes them ([`write_flags`]) are the glyph's. Each
+    /// point's flag is worked out once (walking the runs worked them out about twice: 34% of a
+    /// font-layer decode was the base's transform).
+    fn canonical(&mut self, g: &[u8], min_run: usize) -> bool {
+        let (mut flags, mut runs) = (core::mem::take(&mut self.computed), core::mem::take(&mut self.runs));
+        flags.clear();
+        flags.extend((0..self.on.len()).map(|k| self.flag(k)));
+        runs.clear();
+        write_flags(&flags, min_run, &mut runs);
+        let same = g.get(self.flags.0..self.flags.1) == Some(&runs[..]);
+        (self.computed, self.runs) = (flags, runs);
+        same
     }
 }
 
@@ -684,14 +675,15 @@ fn transform_with(d: &[u8], min_run: Option<usize>) -> Option<Vec<u8>> {
 }
 
 /// The glyphs from the streams `r`: `count` of them appended to `glyf` (at most `glyf_len`
-/// bytes), each one's start in `offsets`.
+/// bytes of them), each one's start (from where they begin in `glyf`) in `offsets`.
 fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mut Vec<u8>, offsets: &mut Vec<usize>, glyf_len: usize) -> Result<(), Error> {
+    let start = glyf.len();
     let [kinds, contours, points, point_flags, triplets, box_bits, boxes, ins_len, ins, comps, raw, pad_len, pads] = r;
     // A glyph's end points, flags and coordinates, written as `encode_points` (the tests'
     // reference) writes them.
     let (mut ends, mut flags, mut xs, mut ys) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for _ in 0..count {
-        offsets.push(glyf.len());
+        offsets.push(glyf.len() - start);
         let kind = kinds.byte()?;
         match kind {
             0 => continue,
@@ -774,7 +766,7 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
         }
         let pad = usize::from(pad_len.byte()?);
         glyf.extend_from_slice(pads.bytes(pad)?);
-        if glyf.len() > glyf_len {
+        if glyf.len() - start > glyf_len {
             return Err(Error::Corrupt);
         }
     }
@@ -862,18 +854,18 @@ const GLYF_RESERVE: usize = 64 << 20;
 
 /// [`glyphs_back`] for all `glyphs`: in pieces of `GLYPH_PIECE` glyphs on all threads, each
 /// piece's place in the streams found by a first pass that only skips (rebuilding the glyphs
-/// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread).
-fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize) -> Result<(Vec<u8>, Vec<usize>), Error> {
+/// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread). Appended to
+/// `glyf` (the font being rebuilt: no copy of the table of its own); the glyphs' starts from
+/// where they begin there.
+fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize, glyf: &mut Vec<u8>) -> Result<Vec<usize>, Error> {
     let piece = crate::tune::get("GLYPHPIECE", GLYPH_PIECE);
     let pieces = glyphs.div_ceil(piece);
     let threads = crate::decode_cores();
-    // Reserved up to `GLYF_RESERVE`: a corrupt transform may declare any length when no limit
-    // is set, and the glyphs check theirs as they grow.
-    let mut glyf = Vec::with_capacity(glyf_len.min(GLYF_RESERVE));
+    let start = glyf.len();
     let mut offsets = Vec::with_capacity(glyphs + 1);
     if pieces < 2 || threads < 2 {
-        glyphs_back(r, glyphs, min_run, &mut glyf, &mut offsets, glyf_len)?;
-        return Ok((glyf, offsets));
+        glyphs_back(r, glyphs, min_run, glyf, &mut offsets, glyf_len)?;
+        return Ok(offsets);
     }
     let mut starts = Vec::with_capacity(pieces + 1);
     let mut at = *r;
@@ -897,15 +889,15 @@ fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize,
     });
     for part in parts {
         let (g, o) = part?;
-        let shift = glyf.len();
+        let shift = glyf.len() - start;
         offsets.extend(o.into_iter().map(|x| x + shift));
         glyf.extend_from_slice(&g);
-        if glyf.len() > glyf_len {
+        if glyf.len() - start > glyf_len {
             return Err(Error::Corrupt);
         }
     }
     *r = at;
-    Ok((glyf, offsets))
+    Ok(offsets)
 }
 
 /// Glyphs per piece of [`glyphs_back_parallel`] (as [`STREAM_PIECE`]).
@@ -942,40 +934,49 @@ pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if !h.done() {
         return Err(Error::Corrupt);
     }
-    let (glyf, mut offsets) = glyphs_back_parallel(&mut readers, glyphs, min_run, glyf_len)?;
-    let [kinds, .., raw, _, _] = &mut readers;
-    offsets.push(glyf.len());
-    if glyf.len() != glyf_len {
-        return Err(Error::Corrupt);
-    }    let loca = if rebuilt {
-        let mut loca = Vec::with_capacity(loca_len);
-        for o in offsets {
-            if long_loca {
-                loca.extend_from_slice(&u32::try_from(o).map_err(|_| Error::Corrupt)?.to_be_bytes());
-            } else {
-                loca.extend_from_slice(&u16::try_from(o / 2).map_err(|_| Error::Corrupt)?.to_be_bytes());
-            }
-        }
-        loca
-    } else {
-        raw.bytes(loca_len)?.to_vec()
-    };
-    if loca.len() != loca_len || !raw.done() || !kinds.done() {
-        return Err(Error::Corrupt);
-    }
-    // The two tables back in their places.
-    let mut parts = [(glyf_at, glyf), (loca_at, loca)];
+    // The two tables back in their places: the glyphs rebuilt where they go, `loca` (which
+    // follows from them) written into its place after.
+    let mut parts = [(glyf_at, true), (loca_at, false)];
     parts.sort_unstable_by_key(|p| p.0);
-    let mut out = Vec::with_capacity(len);
-    let mut from = 0;
-    for (at, bytes) in parts {
+    // Reserved with the glyphs up to `GLYF_RESERVE`: a corrupt transform may declare any length
+    // when no limit is set, and the glyphs check theirs as they grow.
+    let mut out = Vec::with_capacity(rest.len() + loca_len + glyf_len.min(GLYF_RESERVE));
+    let (mut from, mut offsets, mut loca_place) = (0, Vec::new(), 0);
+    for (at, glyf) in parts {
         let take = at.checked_sub(out.len()).ok_or(Error::Corrupt)?;
         out.extend_from_slice(rest.get(from..from + take).ok_or(Error::Corrupt)?);
         from += take;
-        out.extend_from_slice(&bytes);
+        if glyf {
+            let start = out.len();
+            offsets = glyphs_back_parallel(&mut readers, glyphs, min_run, glyf_len, &mut out)?;
+            if out.len() - start != glyf_len {
+                return Err(Error::Corrupt);
+            }
+            offsets.push(glyf_len);
+        } else {
+            loca_place = out.len();
+            out.resize(loca_place + loca_len, 0);
+        }
     }
     out.extend_from_slice(rest.get(from..).ok_or(Error::Corrupt)?);
-    if out.len() != len {
+    let [kinds, .., raw, _, _] = &mut readers;
+    let loca = &mut out[loca_place..loca_place + loca_len];
+    if rebuilt {
+        let entry = if long_loca { 4 } else { 2 };
+        if offsets.len() * entry != loca_len {
+            return Err(Error::Corrupt);
+        }
+        for (o, place) in offsets.into_iter().zip(loca.chunks_exact_mut(entry)) {
+            if long_loca {
+                place.copy_from_slice(&u32::try_from(o).map_err(|_| Error::Corrupt)?.to_be_bytes());
+            } else {
+                place.copy_from_slice(&u16::try_from(o / 2).map_err(|_| Error::Corrupt)?.to_be_bytes());
+            }
+        }
+    } else {
+        loca.copy_from_slice(raw.bytes(loca_len)?);
+    }
+    if !raw.done() || !kinds.done() || out.len() != len {
         return Err(Error::Corrupt);
     }
     Ok(out)
@@ -1059,14 +1060,20 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     }
     #[cfg(feature = "knobs")]
     let base_original = base;
-    let t_base;
-    let base = if base_run == 0 {
-        base
-    } else {
-        t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
-        &t_base[..]
+    // The transformed base is let go before the font is rebuilt: one copy of the font less at
+    // the decode's peak.
+    let (t, t_base_len) = {
+        let t_base;
+        let base = if base_run == 0 {
+            base
+        } else {
+            t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
+            &t_base[..]
+        };
+        (crate::decode_one_with(base, inner, transformed_limit(len), spare)?, base.len())
     };
-    let t = crate::decode_one_with(base, inner, transformed_limit(len), spare)?;
+    #[cfg(not(feature = "knobs"))]
+    let _ = t_base_len;
     let font = untransform(&t, len);
     #[cfg(feature = "knobs")]
     {
@@ -1080,7 +1087,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
                 ("base", if base_run == 0 { 0 } else { base_original.len() as u64 }),
                 ("bglyf", bglyf),
                 ("bglyphs", bglyphs),
-                ("tbase", base.len() as u64),
+                ("tbase", t_base_len as u64),
                 ("tnew", t.len() as u64),
                 ("out", len as u64),
                 ("nglyf", nglyf),
@@ -1142,7 +1149,7 @@ mod tests {
             sizes.push(1 + r.below(30) as usize);
         }
         let n: usize = sizes.iter().sum();
-        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0 };
+        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() };
         for _ in 0..n {
             o.on.push(r.below(3) != 0);
             // Every size class: 0, short, medium, long.
@@ -1336,7 +1343,7 @@ mod tests {
     #[test]
     fn fonts_transforming_too_large_are_coded_as_they_are() {
         let glyph = |n: usize, il: usize| {
-            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0 };
+            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() };
             let mut g = Vec::new();
             g.extend_from_slice(&1i16.to_be_bytes());
             g.extend_from_slice(&[0; 8]);
