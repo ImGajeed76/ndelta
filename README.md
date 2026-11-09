@@ -208,7 +208,7 @@ RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs
 
 ## Results
 
-**Milestone 15** (2026-11-05, ndelta `74e26aca`). The run used milestone 13's held-out sets
+**Milestone 16** (2026-11-09, ndelta `91e848fc`). The run used milestone 13's held-out sets
 (files never used while tuning) with ndelta at every level and the other tools' rows from the
 fair re-run, on the same files and machine:
 
@@ -218,14 +218,19 @@ fair re-run, on the same files and machine:
 
 | group (pairs) | level 1: c / s encode / s decode | level 3 | level 5 |
 |---|---|---|---|
-| data (368) | 1.19 / 0.97 / 1.15 | 0.90 / 0.20 / 1.07 | 0.81 / 0.03 / 0.65 |
-| documents (320) | 1.21 / 0.92 / 1.11 | 1.00 / 0.23 / 1.01 | 0.93 / 0.13 / 0.62 |
-| source (1,068) | 1.22 / 1.11 / 1.15 | 0.99 / 0.30 / 1.05 | 0.92 / 0.13 / 0.71 |
-| fonts (148) | 1.33 / 1.16 / 1.13 | 0.82 / 0.12 / 0.41 | 0.77 / 0.02 / 0.35 |
-| images (364) | 1.05 / 0.94 / 1.11 | 0.52 / 0.03 / 0.22 | 0.48 / 0.01 / 0.21 |
-| Linux x64 executables (66) | 1.08 / 0.81 / 1.29 | 0.85 / 0.06 / 0.35 | 0.80 / 0.01 / 0.23 |
-| Windows x64 executables (63) | 1.23 / 0.78 / 0.92 | 0.96 / 0.06 / 0.31 | 0.92 / 0.01 / 0.22 |
-| Arch packages (144) | 1.00 / 0.95 / 1.29 | 1.00 / 0.04 / 1.06 | 1.00 / 0.01 / 1.13 |
+| data (368) | 1.18 / 1.07 / 1.24 | 0.91 / 0.34 / 1.19 | 0.79 / 0.04 / 0.70 |
+| documents (320) | 1.18 / 1.03 / 1.15 | 1.00 / 0.36 / 1.09 | 0.90 / 0.14 / 0.67 |
+| source (1,068) | 1.18 / 1.20 / 1.20 | 1.00 / 0.49 / 1.14 | 0.87 / 0.15 / 0.74 |
+| fonts (148) | 1.32 / 1.03 / 1.07 | 0.94 / 0.12 / 0.62 | 0.79 / 0.02 / 0.40 |
+| images (364) | 1.05 / 1.05 / 1.18 | 0.80 / 0.04 / 0.74 | 0.47 / 0.01 / 0.23 |
+| Linux x64 executables (66) | 0.99 / 0.73 / 1.01 | 0.81 / 0.07 / 0.56 | 0.80 / 0.01 / 0.40 |
+| Windows x64 executables (63) | 1.14 / 0.71 / 0.96 | 0.92 / 0.07 / 0.53 | 0.92 / 0.01 / 0.41 |
+| Arch packages (144) | 1.00 / 0.86 / 1.11 | 1.00 / 0.04 / 1.02 | 1.00 / 0.01 / 1.01 |
+
+Not everything improved since milestone 15: a few levels got slower or bigger in places (level 1 on
+executables decodes slower; level 4 is often bigger than level 3 on executables; some fonts and
+images got bigger at level 3 in exchange for faster decoding). Those are being fixed; the
+details are in `research/LOG.md` (2026-11-09).
 
 Each dot below is one tool's median over every held-out pair. Its size is divided by the
 smallest delta any tool made for that pair, and its time by the fastest. Lower left is better,
@@ -235,7 +240,7 @@ the others offer at that speed.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="research/plots/overall-dark.svg">
-  <img alt="Delta size against decode time and against encode time for ndelta's levels and the other tools, all held-out pairs of milestone 15" src="research/plots/overall-light.svg">
+  <img alt="Delta size against decode time and against encode time for ndelta's levels and the other tools, all held-out pairs of milestone 16" src="research/plots/overall-light.svg">
 </picture>
 
 <details>
@@ -266,10 +271,11 @@ and Zucchini + xz, at both fast and slow settings.
 
 - **Speed.** Level 1 encodes source files faster than `zstd -3 --patch-from`, and levels 1–3
   decode text faster than every other tool.
-- **Scenarios.** ndelta wins 94 of the 96 cells. The two losses are both against brotli -q11: a
-  full update over 1 Mbit/s of documents (1.025) and of source files (1.003).
-- **Histories.** Given 16 earlier versions, level 5 stores the 120 version chains in 0.64–0.80x
-  the bytes of the best other tool given the same versions joined, and level 3 in 0.74–0.89x.
+- **Scenarios.** ndelta wins 92 of the 96 cells. The four losses are all against zstd
+  `--patch-from` on executables, a full update over 1 and 10 Gbit/s (Linux 1.005 and 1.050,
+  Windows 1.019 and 1.073), where encode and decode time decide.
+- **Histories.** Given 16 earlier versions, level 5 stores the 120 version chains in 0.62–0.78x
+  the bytes of the best other tool given the same versions joined, and level 3 in 0.78–0.97x.
 - Every decoded file matched.
 
 [research/RESULTS.md](research/RESULTS.md) has every earlier milestone, the tools' exact command
