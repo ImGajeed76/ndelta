@@ -779,24 +779,7 @@ fn zstd_deflate(_: &[u8], _: &[u8], _: usize) -> Option<Vec<u8>> {
 /// first.
 #[cfg(feature = "zstd")]
 fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option<[u8; 2]> {
-    // Frames of the zstd tool reading a pipe: a checksum, no content size, a window.
-    let descriptor = *frame.get(4)?;
-    if descriptor != 0x04 {
-        return None;
-    }
-    let window_log = u32::from(*frame.get(5)? >> 3) + 10;
-    let levels: &[u8] = match window_log {
-        // Its default level (3) and level 4 rebuild at about 150 MB/s, the high levels at
-        // 1–6 MB/s: those only where asked (`Options::zstd_high`).
-        21 => &[3, 4],
-        _ if !slow => return None,
-        22 => &[16],
-        23 => &[19, 18, 17],
-        25 => &[20],
-        26 => &[21],
-        _ => return None,
-    };
-    for &level in levels {
+    for &level in zstd_levels(frame, slow)? {
         for version in [0u8, 1] {
             let params = [level, version];
             // The first 512 KiB first: a wrong level or release rarely gets past them.
@@ -814,6 +797,28 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option
 #[cfg(not(feature = "zstd"))]
 fn zstd_params(_: &[u8], _: &[u8], _: usize, _: bool) -> Option<[u8; 2]> {
     None
+}
+
+/// The zstd tool's levels that may have written `frame`, by its header (the high ones only if
+/// `slow`): none for frames no level rebuilds here.
+fn zstd_levels(frame: &[u8], slow: bool) -> Option<&'static [u8]> {
+    // Frames of the zstd tool reading a pipe: a checksum, no content size, a window.
+    let descriptor = *frame.get(4)?;
+    if descriptor != 0x04 {
+        return None;
+    }
+    let window_log = u32::from(*frame.get(5)? >> 3) + 10;
+    match window_log {
+        // Its default level (3) and level 4 rebuild at about 150 MB/s, the high levels at
+        // 1–6 MB/s: those only where asked (`Options::zstd_high`).
+        21 => Some(&[3, 4]),
+        _ if !slow => None,
+        22 => Some(&[16]),
+        23 => Some(&[19, 18, 17]),
+        25 => Some(&[20]),
+        26 => Some(&[21]),
+        _ => None,
+    }
 }
 
 /// How an xz stream was made: the preset (`0x80` set for extreme) and integrity check of the
@@ -1496,7 +1501,15 @@ fn png_cannot_pay(s: &Stream, new: &[u8], budget: Option<(usize, u64)>) -> bool 
 /// time before its streams are analysed ([`least_layer_work`]), so that they are not.
 fn weigh_early(budget: Option<(usize, u64)>, base: (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], Vec<usize>), options: Options) -> Result<(Vec<usize>, Option<usize>), ()> {
     let Some(budget) = budget else { return Ok((changed, None)) };
-    let changed: Vec<usize> = changed.into_iter().filter(|&k| !png_cannot_pay(&found[k], new, Some(budget))).collect();
+    // Streams no setting can rebuild here (zstd frames of the tool's high levels below level 6)
+    // are not expanded: they are left out before their level 1 deltas are made.
+    let changed: Vec<usize> = changed
+        .into_iter()
+        .filter(|&k| {
+            let s = &found[k];
+            !png_cannot_pay(s, new, Some(budget)) && (s.kind != Kind::Zstd || zstd_levels(&new[s.start..s.start + s.len], options.zstd_high).is_some())
+        })
+        .collect();
     if changed.is_empty() {
         return Err(());
     }
