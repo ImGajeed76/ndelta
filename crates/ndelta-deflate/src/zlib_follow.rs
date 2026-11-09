@@ -59,8 +59,14 @@ pub struct Following<'b> {
     plain: &'b [u8],
     tokens: Vec<u32>,
     starts: Vec<u32>,
+    /// By the hash of the bytes around a token's start ([`Following::hash`]): the last such
+    /// token after a copy (its index plus one, in the bits of `index`), and above it bits of
+    /// that hash, so a lookup whose bytes cannot be the token's is turned away without reading
+    /// the token's start and text (which a later compare would find different).
     table: Vec<u32>,
     bits: u32,
+    index_bits: u32,
+    index: u32,
 }
 
 /// The plain bytes of a packed token or stored block.
@@ -95,7 +101,10 @@ impl<'b> Following<'b> {
     pub fn new(plain: &'b [u8], tokens: Vec<u32>) -> Option<Self> {
         u32::try_from(plain.len()).ok()?;
         let bits = (tokens.len() / 2).next_power_of_two().trailing_zeros().clamp(10, 24);
-        let mut base = Self { plain, starts: Vec::with_capacity(tokens.len()), tokens, table: vec![0; 1 << bits], bits };
+        // Token indexes plus one are at most `tokens.len()`.
+        let index_bits = usize::BITS - tokens.len().leading_zeros();
+        let index = u32::MAX.checked_shr(32u32.saturating_sub(index_bits)).unwrap_or(0);
+        let mut base = Self { plain, starts: Vec::with_capacity(tokens.len()), tokens, table: vec![0; 1 << bits], bits, index_bits, index };
         let mut pos = 0usize;
         let mut after_copy = false;
         for j in 0..base.tokens.len() {
@@ -104,11 +113,12 @@ impl<'b> Following<'b> {
             base.starts.push(pos as u32);
             if after_copy
                 && j >= AGREE
-                && let Some(h) = base.key(plain, pos)
+                && let Some(h) = Self::hash(plain, pos)
             {
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    base.table[h] = j as u32 + 1;
+                    let (slot, entry) = (base.slot(h), (j as u32 + 1) | base.tag(h));
+                    base.table[slot] = entry;
                 }
             }
             after_copy = v & COPY != 0;
@@ -117,13 +127,37 @@ impl<'b> Following<'b> {
         (pos == plain.len()).then_some(base)
     }
 
-    fn key(&self, plain: &[u8], at: usize) -> Option<usize> {
+    /// The hash of the [`KEY`] bytes on each side of `at` in `plain`.
+    fn hash(plain: &[u8], at: usize) -> Option<u64> {
         let bytes = plain.get(at.checked_sub(KEY)?..at + KEY)?;
         let a = u64::from_le_bytes(bytes[..KEY].try_into().ok()?);
         let b = u64::from_le_bytes(bytes[KEY..].try_into().ok()?);
         let h = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b.wrapping_mul(0xc2b2_ae3d_27d4_eb4f).rotate_left(29);
-        #[allow(clippy::cast_possible_truncation)]
-        Some((h.wrapping_mul(0x1656_67b1_9e37_79f9) >> (64 - self.bits)) as usize)
+        Some(h.wrapping_mul(0x1656_67b1_9e37_79f9))
+    }
+
+    /// The table's slot for hash `h` (its top bits).
+    #[allow(clippy::cast_possible_truncation)]
+    const fn slot(&self, h: u64) -> usize {
+        (h >> (64 - self.bits)) as usize
+    }
+
+    /// Bits of hash `h` other than the slot's, above the index in an entry (none if the index
+    /// takes all 32).
+    #[allow(clippy::cast_possible_truncation)]
+    fn tag(&self, h: u64) -> u32 {
+        ((h >> 8) as u32).checked_shl(self.index_bits).unwrap_or(0)
+    }
+
+    /// The token after a copy that the bytes around `at` of `plain` may start (by their hash,
+    /// unless its tag says the bytes differ).
+    fn lookup(&self, plain: &[u8], at: usize) -> Option<usize> {
+        let h = Self::hash(plain, at)?;
+        let e = self.table[self.slot(h)];
+        if e & !self.index != self.tag(h) {
+            return None;
+        }
+        ((e & self.index) as usize).checked_sub(1)
     }
 
     /// The base's tokens up to `bytes` of its text, unless a stored block comes first (whose
@@ -155,7 +189,7 @@ impl<'b> Following<'b> {
         let to = to.min(plain.len());
         let (mut total, mut p, mut done) = (0, from.max(KEY), from);
         while p + KEY <= to {
-            let Some(j) = self.key(plain, p).and_then(|h| (self.table[h] as usize).checked_sub(1)) else {
+            let Some(j) = self.lookup(plain, p) else {
                 p += PROBE_STEP;
                 continue;
             };
@@ -202,7 +236,7 @@ impl<'b> Following<'b> {
     /// The base's token after a copy whose start has the bytes around `at` of `plain` and
     /// whose [`AGREE`] tokens before are `last`.
     fn find(&self, plain: &[u8], at: usize, last: &[Token]) -> Option<usize> {
-        let j = (self.table[self.key(plain, at)?] as usize).checked_sub(1)?;
+        let j = self.lookup(plain, at)?;
         let q = self.starts[j] as usize;
         let before = &self.tokens[j - AGREE..j];
         (self.plain.get(q - KEY..q + KEY)? == &plain[at - KEY..at + KEY]

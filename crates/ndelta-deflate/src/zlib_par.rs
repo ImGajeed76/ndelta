@@ -325,22 +325,30 @@ where
             };
         }
     };
-    let choices: Vec<Choice> = map(groups, &|g| {
-        let mut bl = Blocks::new(lit_bufsize, false, fixed);
-        let mut out = Vec::with_capacity(per);
-        for (b, planned) in blocks.iter().enumerate().take((g + 1) * per).skip(g * per) {
-            let (t, p) = range(b);
-            tally(&mut bl, t);
-            out.push(bl.choose(planned.stored, p.len()));
-            bl.init_block();
-        }
-        Piece(Work::Choices(out))
-    })
-    .into_iter()
-    .flat_map(Piece::choices)
-    .collect();
-    // Each group's first bit.
+    // Each group's first bit, from every block's coding chosen first (where there are groups
+    // to write apart: one group is written as it is chosen).
+    let choices: Vec<Choice> = if groups > 1 {
+        map(groups, &|g| {
+            let mut bl = Blocks::new(lit_bufsize, false, fixed);
+            let mut out = Vec::with_capacity(per);
+            for (b, planned) in blocks.iter().enumerate().take((g + 1) * per).skip(g * per) {
+                let (t, p) = range(b);
+                tally(&mut bl, t);
+                out.push(bl.choose(planned.stored, p.len()));
+                bl.init_block();
+            }
+            Piece(Work::Choices(out))
+        })
+        .into_iter()
+        .flat_map(Piece::choices)
+        .collect()
+    } else {
+        Vec::new()
+    };
     let mut starts = Vec::with_capacity(groups);
+    if groups == 1 {
+        starts.push(0);
+    }
     let mut bit = 0u64;
     for (b, &c) in choices.iter().enumerate() {
         if b % per == 0 {
@@ -365,7 +373,7 @@ where
             let (t, p) = range(b);
             tally(&mut bl, t);
             let choice = bl.choose(planned.stored, p.len());
-            debug_assert!(choice == choices[b], "the same choice twice");
+            debug_assert!(choices.get(b).is_none_or(|&c| c == choice), "the same choice twice");
             bl.emit(choice, planned.stored.then(|| &plain[p]), b == last);
             if planned.pad {
                 bl.gzip_pad();
