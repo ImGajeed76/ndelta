@@ -148,6 +148,28 @@ pub(crate) struct Model {
     predicted: core::cell::Cell<(usize, u32, Option<u32>)>,
 }
 
+/// The hot-byte mask of a refill (at most 64 bytes), outside the candidate loop.
+#[inline(never)]
+fn hot_mask(hot: &[bool; 256], bytes: &[u8]) -> u64 {
+    let mut mask = 0;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (k, chunk) in chunks.iter().enumerate() {
+        let bits = u64::from(hot[usize::from(chunk[0])])
+            | u64::from(hot[usize::from(chunk[1])]) << 1
+            | u64::from(hot[usize::from(chunk[2])]) << 2
+            | u64::from(hot[usize::from(chunk[3])]) << 3
+            | u64::from(hot[usize::from(chunk[4])]) << 4
+            | u64::from(hot[usize::from(chunk[5])]) << 5
+            | u64::from(hot[usize::from(chunk[6])]) << 6
+            | u64::from(hot[usize::from(chunk[7])]) << 7;
+        mask |= bits << (8 * k);
+    }
+    for (j, &b) in tail.iter().enumerate() {
+        mask |= u64::from(hot[usize::from(b)]) << (8 * chunks.len() + j);
+    }
+    mask
+}
+
 #[inline]
 fn word_at(data: &[u8], at: usize) -> u32 {
     data.get(at..at + WORD)
@@ -363,11 +385,8 @@ impl Model {
         while p < last {
             let (start, end, mut mask) = self.hot_window.get();
             if p < start || p >= end {
-                mask = 0;
                 let end = (p + 64).min(copy_end).min(base.len());
-                for (j, &b) in base[p..end].iter().enumerate() {
-                    mask |= u64::from(self.hot[usize::from(b)]) << j;
-                }
+                mask = hot_mask(&self.hot, &base[p..end]);
                 self.hot_window.set((p, end, mask));
                 let found = p + mask.trailing_zeros() as usize;
                 if mask != 0 {
@@ -700,7 +719,10 @@ impl Model {
                     self.learn_missed(base, src, new, s, shift);
                 }
                 let f = k + crate::encode::match_len(&new[k..], &source[k..]);
-                let next = if f < len {
+                let predicted = f < len && self.predicts(base, src, f, len, shift);
+                // A named predicted gap needs a hot preceding byte and a predicted change.
+                let next = if self.hot_count > 0 && predicted && f - k < PREDICTED_REACH
+                    && src + f > 0 && self.hot[usize::from(base[src + f - 1])] {
                     self.next_predicted(base, src, (k, f + 1, len), shift, NEXT_PREDICTED)
                 } else {
                     [usize::MAX; NEXT_PREDICTED]
@@ -719,7 +741,7 @@ impl Model {
                 }
                 let context = CANDIDATE_FIELD_CONTEXTS
                     + 2 * gap_context
-                    + usize::from(self.predicts(base, src, f, len, shift));
+                    + usize::from(predicted);
                 k = self.encode_field(base, src, at, new, f, context, symbols, &mut pending);
                 gap_context = gap_context_after(self.last_symbol);
             }

@@ -1157,6 +1157,7 @@ pub(crate) fn unwind(data: &mut [u8], forward: bool) {
 }
 
 /// [`unwind`] on `data`, the file from offset `at` on, holding [`Unwind::span`] of `u`.
+#[allow(clippy::cast_possible_truncation)]
 fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
     let table = u.table - at..u.table - at + 8 * u.entries;
     let frames = u.frames.0 - at..u.frames.1 - at;
@@ -1165,14 +1166,17 @@ fn unwind_in(data: &mut [u8], at: usize, u: Unwind, forward: bool) {
         table_steps(table, false);
     }
     let entry = |k: usize| u64::from(u.table_addr.wrapping_add(u32_at(&*table, 8 * k).unwrap_or(0)));
-    // The table's entries by the offset of the FDE they point to, the first one first.
-    let index: Vec<Indexed> = (0..u.entries)
-        .map(|k| {
-            let frame = u.table_addr.wrapping_add(u32_at(&*table, 8 * k + 4).unwrap_or(0)).wrapping_sub(u.frames_addr);
-            (frame, entry(k), (k + 1 < u.entries).then(|| entry(k + 1)))
-        })
-        .collect();
-    frame_entries(frames, (u64::from(u.frames_addr), 0x1b), &by_frame(&index), forward);
+    // Sort only the FDE offsets and entry positions; addresses stay in the table.
+    let mut keys: Vec<u64> = (0..u.entries).map(|k| {
+        let frame = u.table_addr.wrapping_add(u32_at(&*table, 8 * k + 4).unwrap_or(0)).wrapping_sub(u.frames_addr);
+        u64::from(frame) << 32 | k as u64
+    }).collect();
+    keys.sort_unstable();
+    let index = keys.into_iter().map(|key| {
+        let k = key as u32 as usize;
+        ((key >> 32) as u32, entry(k), (k + 1 < u.entries).then(|| entry(k + 1)))
+    });
+    frame_entries(frames, (u64::from(u.frames_addr), 0x1b), index, forward);
     if forward {
         table_steps(table, true);
     }
@@ -1270,10 +1274,10 @@ type Indexed = (u32, u64, Option<u64>);
 /// `index` by FDE offset, functions that name the same FDE in their order (sorting the offsets
 /// with the positions, which the decoder's other sorts share, not the entries).
 #[allow(clippy::cast_possible_truncation)]
-fn by_frame(index: &[Indexed]) -> Vec<Indexed> {
+fn by_frame(index: &[Indexed]) -> impl Iterator<Item = Indexed> + '_ {
     let mut keys: Vec<u64> = index.iter().enumerate().map(|(k, e)| u64::from(e.0) << 32 | k as u64).collect();
     keys.sort_unstable();
-    keys.iter().map(|&key| index[key as u32 as usize]).collect()
+    keys.into_iter().map(move |key| index[key as u32 as usize])
 }
 
 /// The FDEs of `.eh_frame` `frames` (at address `addr`) rewritten ([`unwind`]): those whose
@@ -1281,17 +1285,30 @@ fn by_frame(index: &[Indexed]) -> Vec<Indexed> {
 /// `10`, 64-bit, in Mach-O images), their code addresses and lengths through the functions
 /// of `index` (sorted by FDE offset) as they are unfiltered. Records are walked from the start
 /// to a zero or 64-bit length or one that ends past the section.
+fn frame_entries(frames: &mut [u8], address: (u64, u8), mut index: impl Iterator<Item = Indexed>, forward: bool) {
+    frame_entries_in(frames, address, &mut index, forward);
+}
+
+#[inline(never)]
 #[allow(clippy::cast_possible_truncation)]
-fn frame_entries(frames: &mut [u8], (addr, encoding): (u64, u8), index: &[Indexed], forward: bool) {
+fn frame_entries_in(frames: &mut [u8], (addr, encoding): (u64, u8), index: &mut dyn Iterator<Item = Indexed>, forward: bool) {
     let width = if encoding == 0x10 { 8 } else { 4 };
     let mask = u64::MAX >> (64 - 8 * width);
     let get = |data: &[u8], at: usize| {
-        let mut word = [0u8; 8];
-        word[..width].copy_from_slice(&data[at..at + width]);
-        u64::from_le_bytes(word)
+        if width == 4 {
+            u64::from(u32::from_le_bytes(data[at..at + 4].try_into().unwrap_or_default()))
+        } else {
+            u64::from_le_bytes(data[at..at + 8].try_into().unwrap_or_default())
+        }
     };
-    let put = |data: &mut [u8], at: usize, v: u64| data[at..at + width].copy_from_slice(&v.to_le_bytes()[..width]);
-    let mut index = index.iter().peekable();
+    let put = |data: &mut [u8], at: usize, v: u64| {
+        if width == 4 {
+            data[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        } else {
+            data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    let mut index = index.peekable();
     let mut cies: Vec<(usize, (bool, bool))> = Vec::new();
     let mut last_lsda = 0u64;
     let mut at = 0;
@@ -1321,7 +1338,7 @@ fn frame_entries(frames: &mut [u8], (addr, encoding): (u64, u8), index: &[Indexe
         let field = record + 8;
         let address = addr.wrapping_add(field as u64);
         while index.next_if(|e| (e.0 as usize) < record).is_some() {}
-        if let Some(&(_, entry, next)) = index.next_if(|e| e.0 as usize == record) {
+        if let Some((_, entry, next)) = index.next_if(|e| e.0 as usize == record) {
             let (v, length) = (get(frames, field), get(frames, field + width));
             let begin = (if forward { address.wrapping_add(v) } else { v.wrapping_add(entry) }) & mask;
             let coded = if forward { begin.wrapping_sub(entry) } else { begin.wrapping_sub(address) };
@@ -1622,7 +1639,7 @@ fn macho_in(data: &mut [u8], at: usize, m: MachoUnwind, forward: bool) {
         .filter(|w| w[0].1 & 0x0f00_0000 == mode)
         .map(|w| (w[0].1 & 0xff_ffff, w[0].0, Some(w[1].0)))
         .collect();
-    frame_entries(frames, (addr, 0x10), &by_frame(&index), forward);
+    frame_entries(frames, (addr, 0x10), by_frame(&index), forward);
     if forward {
         info_pages(info, m.arm, true);
     }
