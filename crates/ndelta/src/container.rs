@@ -1835,20 +1835,36 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     if plain.len() > MAX_STREAM_PLAIN {
         return direct_recipe(deflate, plain, threads).map(|recipe| Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, None)));
     }
-    let tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
+    let mut tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
     // Following is tried only where the text the base's tokens could cover pays for it (by
     // `Following::followable`, from the plain texts) and level 2's charge on its least modelled
     // time (`charged`) leaves it something to save.
     #[cfg(feature = "knobs")]
     let follow = follow.filter(|_| crate::tune::get("FOLLOWRULE", 0) != 1);
-    let following = match (follow, tokens.as_ref()) {
-        (Some((_, charged)), Some((base_plain, base_tokens))) => ndelta_deflate::zlib::Following::new(base_plain, base_tokens.clone()).filter(|f| {
-            let part = plain.len().div_ceil(threads).max(FOLLOWABLE_PART);
-            let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
-            let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
-            least < plain.len() && !charged(FOLLOW_PIECE_WORK[0] + FOLLOW_BYTE_WORK * plain.len() as u64)
-        }),
-        _ => None,
+    // The base's tokens are moved into the following and taken back for the corrections where
+    // they are needed after (a copy of them was 134 MB of a 165 MB tar stream's analysis).
+    let following = match (follow, tokens.take()) {
+        (Some((_, charged)), Some((base_plain, base_tokens))) => match ndelta_deflate::zlib::Following::try_new(base_plain, base_tokens) {
+            Ok(f) => {
+                let part = plain.len().div_ceil(threads).max(FOLLOWABLE_PART);
+                let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
+                let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
+                if least < plain.len() && !charged(FOLLOW_PIECE_WORK[0] + FOLLOW_BYTE_WORK * plain.len() as u64) {
+                    Some((base_plain, f))
+                } else {
+                    tokens = Some((base_plain, f.into_tokens()));
+                    None
+                }
+            }
+            Err(t) => {
+                tokens = Some((base_plain, t));
+                None
+            }
+        },
+        (_, t) => {
+            tokens = t;
+            None
+        }
     };
     let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
     if inflated.consumed != deflate.len() || inflated.plain != plain {
@@ -1858,7 +1874,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     // Following that pays but is slower than deflating all: taken only if zlib's settings alone
     // do not give the stream.
     let mut slower = None;
-    if let (Some((follow, _)), Some((k, ..)), Some(following)) = (follow, source, following.as_ref())
+    if let (Some((follow, _)), Some((k, ..)), Some(following)) = (follow, source, following.as_ref().map(|f| &f.1))
         && let Some((settings, followed)) = ndelta_deflate::zlib::find_following(&inflated, deflate, following, piece, |n, f| crate::parallel(n, threads, f))
     {
         let mut data = settings.to_bytes().to_vec();
@@ -1901,6 +1917,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     if slower.is_some() {
         return slower;
     }
+    let tokens = tokens.or_else(|| following.map(|(p, f)| (p, f.into_tokens())));
     let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
     let data = correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
     let followed = source.filter(|_| correct::reuses(&data)).map(|s| s.0);

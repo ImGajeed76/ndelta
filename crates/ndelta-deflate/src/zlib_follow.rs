@@ -99,7 +99,18 @@ impl<'b> Following<'b> {
     /// text's length (and it is under 4 GiB).
     #[must_use]
     pub fn new(plain: &'b [u8], tokens: Vec<u32>) -> Option<Self> {
-        u32::try_from(plain.len()).ok()?;
+        Self::try_new(plain, tokens).ok()
+    }
+
+    /// [`Following::new`], with the tokens given back where they do not make the text (so a
+    /// caller that needs them after need not keep a copy).
+    ///
+    /// # Errors
+    /// The tokens, where they do not make the text's length or it is 4 GiB or more.
+    pub fn try_new(plain: &'b [u8], tokens: Vec<u32>) -> Result<Self, Vec<u32>> {
+        if u32::try_from(plain.len()).is_err() {
+            return Err(tokens);
+        }
         let bits = (tokens.len() / 2).next_power_of_two().trailing_zeros().clamp(10, 24);
         // Token indexes plus one are at most `tokens.len()`.
         let index_bits = usize::BITS - tokens.len().leading_zeros();
@@ -124,7 +135,13 @@ impl<'b> Following<'b> {
             after_copy = v & COPY != 0;
             pos += packed_len(v);
         }
-        (pos == plain.len()).then_some(base)
+        if pos == plain.len() { Ok(base) } else { Err(base.tokens) }
+    }
+
+    /// The packed tokens it was made from.
+    #[must_use]
+    pub fn into_tokens(self) -> Vec<u32> {
+        self.tokens
     }
 
     /// The hash of the [`KEY`] bytes on each side of `at` in `plain`.
