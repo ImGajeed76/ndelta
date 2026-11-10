@@ -6049,14 +6049,29 @@ impl<'a> Shared<'a> {
             self.keep_alternative(new, cursor, plain);
             return first;
         }
+        // A body coded for a higher level ([`Config::fallback`]) sets the mixed codings this
+        // level's cap refused aside for the level chain, which weighs them within the higher
+        // level's cap: level 6's level 5 body, where the fast trial made the plain coding faster
+        // and level 5's cap then refused the mixed coding level 6's admits (tuning text at level 6:
+        // 117 of 300 source pairs smaller, none larger; level 1-5 bodies are never fallbacks).
+        let refused = cfg.fallback.then_some(first);
         // Context mixing decodes several times as slowly as the mixed models alone: where the
         // cap refuses it, the mixed coding without it (level 5's) is the next candidate.
         if models.cm {
             let mixed = self.code_ops_with(new, ops, cursor, cfg, None, (try_approximate, threads), InlineModels { cm: false, ..models });
             if mixed.0.0.len() < plain.0.0.len() && pays(&mixed) {
                 self.keep_alternative(new, cursor, plain);
+                if let Some(refused) = refused.filter(|r| r.0.0.len() < mixed.0.0.len()) {
+                    self.keep_alternative(new, cursor, refused);
+                }
                 return mixed;
             }
+            if cfg.fallback && mixed.0.0.len() < plain.0.0.len() {
+                self.keep_alternative(new, cursor, mixed);
+            }
+        }
+        if let Some(refused) = refused.filter(|r| r.0.0.len() < plain.0.0.len()) {
+            self.keep_alternative(new, cursor, refused);
         }
         plain
     }
