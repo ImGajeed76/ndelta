@@ -13,6 +13,11 @@ use crate::prelude::*;
 /// About 9 bytes of memory per input byte are needed; larger inputs use hashing only.
 const MAX_INPUT: usize = 1 << 28;
 
+/// [`MAX_INPUT`]; research: `NDT_SAMAX` (bytes).
+fn max_input() -> usize {
+    crate::tune::get("SAMAX", MAX_INPUT)
+}
+
 /// Inputs from this size on start loading a search's lines early ([`SaIndex::prefetch`]):
 /// below it the arrays stay in the near caches and the prefetches only cost.
 const PREFETCH_FROM: usize = 1 << 17;
@@ -163,7 +168,7 @@ pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize
     let (from, to) = (prefix, new.len() - suffix);
     let enough = |left_out: usize, rest: usize| 2 * (left_out + rest) >= new.len();
     // Larger inputs get no array (and base positions fit in 32 bits).
-    if base.len() + new.len() <= MAX_INPUT && to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
+    if base.len() + new.len() <= max_input() && to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
         let anchors = Anchors::new(base);
         let mut i = from;
         let mut last = from;
@@ -254,7 +259,7 @@ impl SaIndex {
     /// 32-bit positions.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)]) -> Option<Self> {
-        if base.len() + new.len() > MAX_INPUT {
+        if base.len() + new.len() > max_input() {
             return None;
         }
         let mut held = Vec::with_capacity(left.len() + 1);
