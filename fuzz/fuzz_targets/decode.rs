@@ -672,15 +672,17 @@ fuzz_target!(|data: &[u8]| {
     QUIET.get_or_init(|| std::panic::set_hook(Box::new(|_| {})));
     let pattern = b"fn main() { let x = 1; }\n";
     let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
-    // The streaming decoder (the CLI's path) must agree with the in-memory one.
+    // The streaming decoder (the CLI's path) must agree with the in-memory one, under the same
+    // limit: unlimited, a delta of a few bytes may ask for gigabytes of room (by design; 68 bytes
+    // asked for 9.6 GB, regress/decode/oom-f01feff7...).
     match ndelta::decode_with_limit(&base, data, 1 << 24) {
         Ok(whole) => {
             let mut streamed = Vec::new();
-            ndelta::decode_stream(&base, data, &mut streamed).unwrap();
+            ndelta::decode_stream_with_limit(&base, data, &mut streamed, 1 << 24).unwrap();
             assert!(streamed == whole, "decode_stream differs");
         }
         Err(ndelta::Error::TooLarge) => {}
-        Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink()).is_err()),
+        Err(_) => assert!(ndelta::decode_stream_with_limit(&base, data, std::io::sink(), 1 << 24).is_err()),
     }
     let _ = ndelta::decode_with_limit(b"", data, 1 << 24);
     let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
