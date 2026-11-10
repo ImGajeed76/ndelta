@@ -598,6 +598,48 @@ impl<'a> Decoder<'a> {
         None
     }
 
+    /// [`Decoder::fine_until_one`] over the positions whose contexts are `contexts`, in order:
+    /// the index in it of the first one bit, if any. A loop of its own: the contexts walked as a
+    /// slice rather than asked of a closure per position (the flags of approximate copies' unchanged
+    /// bytes, a third of a level 3 executable's decode).
+    pub(crate) fn fine_until_one_in(&mut self, probs: &mut [FineProb], contexts: &[u16]) -> Option<usize> {
+        let (data, mut pos, mut range, mut code) = (self.data, self.pos, self.range, self.code);
+        for (k, &context) in contexts.iter().enumerate() {
+            let prob = &mut probs[usize::from(context)];
+            let p = *prob;
+            let settled = p.wrapping_sub(FINE_SETTLED) < FINE_SETTLED_SPAN;
+            let bound = (range >> 16) * if settled { 0xffff } else { fine_get(p) };
+            if code >= bound {
+                code -= bound;
+                range -= bound;
+                fine_update(prob, true);
+                while range < TOP {
+                    range <<= 8;
+                    code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
+                    pos += 1;
+                }
+                (self.pos, self.range, self.code) = (pos, range, code);
+                return Some(k);
+            }
+            range = bound;
+            #[cfg(feature = "knobs")]
+            if crate::tune::get("DSTAT", 0) == 1 {
+                let c = if settled { &crate::tune::work::FLAGS_SETTLED } else { &crate::tune::work::FLAGS_UNSETTLED };
+                c.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            if !settled {
+                fine_update_zero(prob);
+            }
+            while range < TOP {
+                range <<= 8;
+                code = (code << 8) | u32::from(data.get(pos).copied().unwrap_or(0));
+                pos += 1;
+            }
+        }
+        (self.pos, self.range, self.code) = (pos, range, code);
+        None
+    }
+
     /// [`Decoder::bit`] on a probability already loaded: the bit and the updated probability.
     #[inline(always)]
     pub(crate) fn bit_of(&mut self, prob: Prob) -> (bool, Prob) {

@@ -1446,10 +1446,7 @@ impl Approx {
                         contexts[r] += term;
                     }
                 }
-                let contexts = &*contexts;
-                one = dec
-                    .fine_until_one(&mut self.changed, (lo, hi), |j| usize::from(contexts[j % BLOCK]))
-                    .map(|j| from + j - src);
+                one = dec.fine_until_one_in(&mut self.changed, &contexts[lo..hi]).map(|j| from + lo + j - src);
                 let contexts = classes.contexts_mut();
                 for (mark, term) in marks.into_iter().zip([2, 1]) {
                     if let Some(r) = mark {
