@@ -788,6 +788,9 @@ pub struct Options {
     /// Modelled cycles of the decoding around this delta (a layer's own work), which the
     /// level's cap on its decoding time counts ([`encode::Config::outer_work`]).
     outer_work: u64,
+    /// The bytes of the caller's input a layer expanded into this delta's data (0: none),
+    /// whose size bounds the index ([`encode::Config::with_expansion`]).
+    expanded_from: usize,
 }
 
 impl Options {
@@ -831,6 +834,7 @@ impl Options {
             word_parts: level == 5,
             text: false,
             outer_work: 0,
+            expanded_from: 0,
         }
     }
 
@@ -941,6 +945,13 @@ impl Options {
         Self { outer_work: self.outer_work.saturating_add(cycles), ..self }
     }
 
+    /// The options for a delta of data a layer expanded from `len` bytes of the caller's input
+    /// (the outermost layer's, where layers nest).
+    #[cfg_attr(not(feature = "containers"), allow(dead_code))]
+    pub(crate) const fn expanded_from(self, len: usize) -> Self {
+        Self { expanded_from: if self.expanded_from == 0 { len } else { self.expanded_from }, ..self }
+    }
+
     /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
     /// of 8 MiB or more are split into segments that are coded, and decoded, in parallel.
     #[must_use]
@@ -997,7 +1008,7 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work);
+        let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work).with_expansion(self.expanded_from);
         let cfg = if self.single { cfg.single() } else { cfg };
         let cfg = if self.fallback { cfg.fallback() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };

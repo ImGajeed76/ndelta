@@ -1393,7 +1393,8 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(Failed::Png(scan.png));
     }
-    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options.containers(false).outer_work(layer * 9 / 2000));
+    let options = options.containers(false).outer_work(layer * 9 / 2000).expanded_from(base.len() + new.len());
+    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options);
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());

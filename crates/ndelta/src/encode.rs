@@ -159,6 +159,20 @@ fn split_product<const LEN: usize, const MIN: usize>(product: u64, bits: u32) ->
     ((product >> (64 - bits)) as usize, (product << (64 - below) >> 32) as u32)
 }
 
+/// How much more data than the input itself levels 4-6 build the suffix array over inside a
+/// layer that expanded it ([`Config::with_expansion`]), bytes: the array takes about 10 bytes
+/// of memory a byte at its peak (the array, the ranks and the prefix lengths at once), so an
+/// expansion adds at most about 1 GiB to it (user's decision 8, 2026-11-10). On the L4/L5
+/// tuning sample's pairs over 250 MB (46, levels 4-6) no delta changed but three PDF pairs that
+/// needed over 1.5 GB (2.2-2.3 GB: 1.9-2.0 MB PDFs expanding to about 177 MB) and now take
+/// 0.45-0.86 GB; plain inputs are not bounded (a coreutils tar, 66 MB, keeps its 2.0 GB and its
+/// delta: a flat 96 MiB made it 4.7-11% larger, texinfo's 11-17%) (LOG hist round 36).
+const SA_BUDGET: usize = 96 << 20;
+
+/// [`crate::sa::MAX_INPUT`] in MiB ([`Config::sa_max_mib`]).
+#[allow(clippy::cast_possible_truncation)]
+const SA_WHOLE_MIB: u16 = (crate::sa::MAX_INPUT >> 20) as u16;
+
 /// Tags take at most this many of a slot's high bits.
 const TAG_BITS: u32 = 8;
 
@@ -1525,6 +1539,10 @@ pub(crate) struct Config {
     /// smaller, one larger, -2.0..-2.6% in total; encode +14..+25% in total, +1..+3% the median
     /// file).
     text_suffix_array: bool,
+    /// The most base and new data the suffix array is built over, MiB: [`crate::sa::MAX_INPUT`]'s,
+    /// less inside a layer that expanded the input ([`Config::with_expansion`]). Research:
+    /// `NDT_SAMAX` (bytes, rounded down to MiB).
+    sa_max_mib: u16,
     sa_side: usize,
     sa_steps: usize,
     nice: usize,
@@ -2148,6 +2166,24 @@ impl Config {
         Self { slowdown_cap: cap, ..self.without_mixed_literals().with_fast_trial() }
     }
 
+    /// The same for data a layer expanded from `input` bytes of the caller's input (0: the input
+    /// itself, [`Options::expanded_from`](crate::Options)): levels 4-6 build the suffix array
+    /// over at most the input and [`SA_BUDGET`] more (down to a MiB). Its memory follows the input's size, as
+    /// the hashed indexes' does, and not what a container holds inside it: a 1.9 MB PDF's
+    /// images expand to 177 MB, whose array took 2.2 GB. Research: `NDT_SABUDGET` (bytes).
+    pub(crate) fn with_expansion(self, input: usize) -> Self {
+        if input == 0 || !self.suffix_array {
+            return self;
+        }
+        let max = input.saturating_add(crate::tune::get("SABUDGET", SA_BUDGET)) >> 20;
+        Self { sa_max_mib: self.sa_max_mib.min(u16::try_from(max).unwrap_or(u16::MAX)), ..self }
+    }
+
+    /// [`Config::sa_max_mib`] in bytes.
+    pub(crate) const fn sa_max(self) -> usize {
+        (self.sa_max_mib as usize) << 20
+    }
+
     /// The same inside a layer whose own decoding takes `cycles` ([`Config::outer_work`]).
     pub(crate) fn with_outer_work(self, cycles: u64) -> Self {
         Self { outer_work: u32::try_from(cycles / 1000).unwrap_or(u32::MAX), ..self }
@@ -2215,6 +2251,7 @@ impl Config {
                 base_copy_edge: 16,
                 suffix_array: false,
                 text_suffix_array: false,
+                sa_max_mib: SA_WHOLE_MIB,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 64,
@@ -2328,6 +2365,7 @@ impl Config {
                 base_copy_edge: 256,
                 suffix_array: false,
                 text_suffix_array: false,
+                sa_max_mib: SA_WHOLE_MIB,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 128,
@@ -2433,6 +2471,7 @@ impl Config {
         c.target_edge = t("TEDGE", c.target_edge);
         c.base_copy_edge = t("BASE_EDGE", c.base_copy_edge);
         c.suffix_array = t("SA", usize::from(c.suffix_array)) == 1;
+        c.sa_max_mib = u16::try_from(t("SAMAX", c.sa_max()) >> 20).unwrap_or(u16::MAX);
         c.sa_side = t("SA_SIDE", c.sa_side);
         c.sa_steps = t("SA_STEPS", c.sa_steps);
         c.nice = t("NICE", c.nice).max(8);
@@ -4527,10 +4566,10 @@ impl Sa<'_> {
 
 /// The suffix array of `base` and `new`, from `cell` if given, without the new data's long
 /// unchanged stretches ([`crate::sa::unchanged`], from the common prefix and suffix `edges`).
-fn suffix_array<'a>(base: &[u8], new: &[u8], edges: (usize, usize), cell: Option<&'a SaCell>) -> Option<Sa<'a>> {
+fn suffix_array<'a>(base: &[u8], new: &[u8], edges: (usize, usize), cell: Option<&'a SaCell>, max_input: usize) -> Option<Sa<'a>> {
     let build = || {
-        let left = if crate::tune::get("SAHELD", 1) == 1 { crate::sa::unchanged(base, new, edges) } else { Vec::new() };
-        crate::sa::SaIndex::build(base, new, &left)
+        let left = if crate::tune::get("SAHELD", 1) == 1 { crate::sa::unchanged(base, new, edges, max_input) } else { Vec::new() };
+        crate::sa::SaIndex::build(base, new, &left, max_input)
     };
     match cell {
         Some(cell) => cell.get_or_init(build).as_ref().map(Sa::Lent),
@@ -4762,7 +4801,7 @@ impl<'a> Shared<'a> {
         let text_sa = cfg.text_suffix_array && textual == Some(true);
         let sa = new
             .filter(|_| cfg.suffix_array)
-            .and_then(|new| suffix_array(base, new, edges.unwrap_or((0, 0)), sa_cell));
+            .and_then(|new| suffix_array(base, new, edges.unwrap_or((0, 0)), sa_cell, cfg.sa_max()));
         let shared = Self {
             base,
             new_len,
@@ -4842,7 +4881,7 @@ impl<'a> Shared<'a> {
             && self.missing_reaches(new, TEXT_SA_UNMATCHED)
             && structured_share(new) < TEXT_SA_STRUCTURED
         {
-            self.sa = suffix_array(self.base, new, (self.prefix, self.suffix), cell);
+            self.sa = suffix_array(self.base, new, (self.prefix, self.suffix), cell, self.cfg.sa_max());
         }
         self
     }
@@ -8661,7 +8700,22 @@ pub mod stats {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use super::{BaseIndex, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, REPEAT_LEN, TargetIndex};
+    use super::{BaseIndex, Config, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, REPEAT_LEN, SA_BUDGET, TargetIndex};
+
+    /// Inside a layer that expanded its input, levels 4-6 (the configurations with the suffix
+    /// array) build it over at most the input and `SA_BUDGET` more; plain inputs and the text
+    /// array of levels 2 and 3 keep the whole limit.
+    #[test]
+    fn an_expansion_bounds_the_suffix_array() {
+        let whole = crate::sa::MAX_INPUT;
+        for level in [5, 6] {
+            assert_eq!(Config::level(level).with_expansion(0).sa_max(), whole);
+            assert_eq!(Config::level(level).with_expansion(1 << 20).sa_max(), (1 << 20) + SA_BUDGET);
+            assert_eq!(Config::level(level).with_expansion((3 << 20) - 1).sa_max(), (2 << 20) + SA_BUDGET);
+            assert_eq!(Config::level(level).with_expansion(whole).sa_max(), whole);
+        }
+        assert_eq!(Config::level(3).with_expansion(1 << 20).sa_max(), whole);
+    }
 
     /// `repeats_before` finds a sample's bytes copied to any earlier start, whatever its
     /// distance from the positions read, and nothing in data that does not repeat.

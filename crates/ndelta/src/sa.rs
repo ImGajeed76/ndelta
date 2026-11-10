@@ -10,13 +10,9 @@
 use crate::encode::prefetch;
 use crate::prelude::*;
 
-/// About 9 bytes of memory per input byte are needed; larger inputs use hashing only.
-const MAX_INPUT: usize = 1 << 28;
-
-/// [`MAX_INPUT`]; research: `NDT_SAMAX` (bytes).
-fn max_input() -> usize {
-    crate::tune::get("SAMAX", MAX_INPUT)
-}
+/// About 9 bytes of memory per input byte are needed; larger inputs use hashing only. The
+/// levels may hold the array to less (`Config::sa_max`).
+pub(crate) const MAX_INPUT: usize = 1 << 28;
 
 /// Inputs from this size on start loading a search's lines early ([`SaIndex::prefetch`]):
 /// below it the arrays stay in the near caches and the prefetches only cost.
@@ -158,7 +154,7 @@ impl Anchors {
 /// (start, end, base position of the start): the parse searches only near changes, and what
 /// such a stretch holds its base twin holds too. None unless they leave out at least half of
 /// `new`: where much changed, the array holds all of it.
-pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize)) -> Vec<(usize, usize, usize)> {
+pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize), max_input: usize) -> Vec<(usize, usize, usize)> {
     let mut found = Vec::new();
     if prefix > 0 {
         found.push((0, prefix, 0));
@@ -168,7 +164,7 @@ pub(crate) fn unchanged(base: &[u8], new: &[u8], (prefix, suffix): (usize, usize
     let (from, to) = (prefix, new.len() - suffix);
     let enough = |left_out: usize, rest: usize| 2 * (left_out + rest) >= new.len();
     // Larger inputs get no array (and base positions fit in 32 bits).
-    if base.len() + new.len() <= max_input() && to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
+    if base.len() + new.len() <= max_input && to - from > 2 * EDGE && base.len() >= 8 && enough(left_out, to - from) {
         let anchors = Anchors::new(base);
         let mut i = from;
         let mut last = from;
@@ -255,11 +251,11 @@ impl Drop for SaIndex {
 
 impl SaIndex {
     /// Builds the index over the base and the new data but the stretches `left` (as
-    /// [`unchanged`] finds them, in order), or returns `None` if the input is too large for
-    /// 32-bit positions.
+    /// [`unchanged`] finds them, in order), or returns `None` if the input is larger than
+    /// `max_input` (at most [`MAX_INPUT`]).
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)]) -> Option<Self> {
-        if base.len() + new.len() > max_input() {
+    pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)], max_input: usize) -> Option<Self> {
+        if base.len() + new.len() > max_input.min(MAX_INPUT) {
             return None;
         }
         let mut held = Vec::with_capacity(left.len() + 1);
@@ -674,8 +670,8 @@ mod tests {
         for (base, new) in &texts {
             let prefix = crate::encode::match_len(base, new);
             let suffix = crate::encode::common_suffix(&base[prefix..], &new[prefix..]);
-            for left in [Vec::new(), unchanged(base, new, (prefix, suffix))] {
-                let sa = SaIndex::build(base, new, &left).expect("a small input");
+            for left in [Vec::new(), unchanged(base, new, (prefix, suffix), MAX_INPUT)] {
+                let sa = SaIndex::build(base, new, &left, MAX_INPUT).expect("a small input");
                 // The text as the array holds it, and its prefix lengths.
                 let held: &[u8] = if left.is_empty() { new } else { &sa.held_text };
                 let text: Vec<u8> = base.iter().chain(held).copied().collect();
@@ -728,9 +724,9 @@ mod tests {
         }
         let prefix = crate::encode::match_len(&base, &new);
         let suffix = crate::encode::common_suffix(&base[prefix..], &new[prefix..]);
-        let left = unchanged(&base, &new, (prefix, suffix));
+        let left = unchanged(&base, &new, (prefix, suffix), MAX_INPUT);
         assert!(left.len() >= 3, "{left:?}");
-        let sa = SaIndex::build(&base, &new, &left).expect("a small input");
+        let sa = SaIndex::build(&base, &new, &left, MAX_INPUT).expect("a small input");
         let mut out = Vec::new();
         let mut targets = 0;
         for i in 0..new.len() {
