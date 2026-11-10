@@ -19,7 +19,7 @@ mod follow;
 #[path = "zlib_par.rs"]
 mod par;
 pub use follow::{Followed, Following, deflate_following, follow_tokens};
-pub use par::{Piece, deflate_parallel};
+pub use par::{Piece, deflate_parallel, write_tokens};
 
 /// zlib's strategies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -366,7 +366,7 @@ where
         }
         let Some(followed) = follow_tokens(&inflated.plain, s, base, Some(inflated), &[], &map) else { continue };
         budget = budget.saturating_sub(followed.deflated);
-        if par::write(&inflated.plain, s, &followed.tokens, &map) == stream {
+        if par::write(&inflated.plain, s, &followed.tokens, false, &map) == stream {
             return Some((s, followed));
         }
     }

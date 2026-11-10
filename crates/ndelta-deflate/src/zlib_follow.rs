@@ -661,11 +661,12 @@ where
 
 /// [`follow_tokens`]' stream (decoder side: no `check`), its pieces followed at most `width` at
 /// a time (the same bytes for any; twice the threads `map` runs on keeps them busy): blocks and
-/// their codings made by `map` as in [`deflate_parallel`](super::deflate_parallel).
-pub fn deflate_following<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, exceptions: &[u32], width: usize, map: M) -> Option<Vec<u8>>
+/// their codings made by `map` as in [`deflate_parallel`](super::deflate_parallel), or with
+/// `serial` (`map` runs on one thread) in one pass.
+pub fn deflate_following<'a, M>(plain: &'a [u8], s: Settings, base: &Following<'_>, exceptions: &[u32], width: usize, serial: bool, map: M) -> Option<Vec<u8>>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     let followed = follow_in_windows::<false, _>(plain, s, base, (None, exceptions), width, &map)?;
-    Some(write(plain, s, &followed.tokens, &map))
+    Some(write(plain, s, &followed.tokens, serial, &map))
 }

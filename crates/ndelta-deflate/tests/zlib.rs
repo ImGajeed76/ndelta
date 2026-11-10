@@ -308,10 +308,11 @@ fn following_a_base_gives_deflates_bytes() {
                 let following = Following::new(&base, inflate_packed(&base_stream, 1 << 23).unwrap()).unwrap();
                 let enc = follow_tokens(&new, s, &following, Some(&inflated), &[], |n, f| (0..n).map(f).collect()).unwrap_or_else(|| panic!("{s:?}: own parse"));
                 assert!(enc.deflated < new.len() * 3 / 4, "{s:?}: deflated {} of {}", enc.deflated, new.len());
-                // All pieces at once, and in windows of one and of three (10 pieces).
-                for width in [usize::MAX, 1, 3] {
-                    let got = deflate_following(&new, s, &following, &enc.exceptions, width, |n, f| (0..n).map(f).collect()).unwrap();
-                    assert!(got == want, "{s:?} {width}");
+                // All pieces at once, and in windows of one and of three (10 pieces); the blocks
+                // written in groups and in one pass.
+                for (width, serial) in [(usize::MAX, false), (1, true), (3, false), (3, true)] {
+                    let got = deflate_following(&new, s, &following, &enc.exceptions, width, serial, |n, f| (0..n).map(f).collect()).unwrap();
+                    assert!(got == want, "{s:?} {width} {serial}");
                 }
                 checked += 1;
             }

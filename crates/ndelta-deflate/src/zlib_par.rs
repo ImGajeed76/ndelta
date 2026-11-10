@@ -209,7 +209,7 @@ where
     if runner.match_available {
         tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
     }
-    (write(plain, settings, &tokens, &map), joins)
+    (write(plain, settings, &tokens, false, &map), joins)
 }
 
 /// The tokens a piece made so far, taken out of it.
@@ -298,20 +298,31 @@ fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
     out
 }
 
+/// The stream zlib's lazy matching writes for `tokens` of `plain` (see `write`; `serial`: in
+/// one pass): for research tools.
+pub fn write_tokens<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], serial: bool, map: M) -> Vec<u8>
+where
+    M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
+{
+    write(plain, s, tokens, serial, &map)
+}
+
 /// Blocks per group of [`write`]'s work (groups are at most [`GROUPS`]).
 const GROUPS: usize = 64;
 
 /// The stream of `tokens` of `plain` in the blocks [`plan`] finds: their codings in groups by
 /// `map`, then each group's bits from its offset (a stored block's padding depends on it), the
-/// groups joined where they share a byte.
-pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], map: &M) -> Vec<u8>
+/// groups joined where they share a byte. `serial` (the caller has one thread): one group,
+/// whose blocks are chosen and written in one pass (in groups each block's symbols are counted
+/// and its trees built twice: a third of the time of writing a 32 MB tar's stream).
+pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], serial: bool, map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
     let blocks = plan(plain, s, tokens);
     let lit_bufsize = 1usize << (s.mem_level + 6);
     let fixed = s.strategy == Strategy::Fixed;
-    let per = blocks.len().div_ceil(GROUPS).max(1);
+    let per = if serial { blocks.len() } else { blocks.len().div_ceil(GROUPS) }.max(1);
     let groups = blocks.len().div_ceil(per);
     let range = |b: usize| {
         let (t0, p0) = if b == 0 { (0, 0) } else { (blocks[b - 1].tokens, blocks[b - 1].plain) };
