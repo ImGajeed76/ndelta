@@ -4567,6 +4567,8 @@ pub(crate) struct Shared<'a> {
     alternatives: crate::sync::Lock<Vec<SetAside>>,
     /// Whether the codings are set aside at all ([`Shared::keeping_alternatives`]).
     keep_alternatives: bool,
+    /// The level 0 coding of the fastest level's parse ([`Shared::encode_whole`]): a whole delta.
+    raw_alternative: crate::sync::Lock<Option<Vec<u8>>>,
     /// Bytes at the start and at the end of the new data that equal those of the base (0 if
     /// unknown).
     prefix: usize,
@@ -4778,6 +4780,7 @@ impl<'a> Shared<'a> {
             over_cap: core::sync::atomic::AtomicBool::new(false),
             alternatives: crate::sync::Lock::new(Vec::new()),
             keep_alternatives: false,
+            raw_alternative: crate::sync::Lock::new(None),
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
@@ -5286,6 +5289,20 @@ impl<'a> Shared<'a> {
         }
         let priced = crate::tune::get("BODYCAP", 1) != 0;
         let (coding, timed) = self.code_ops_priced(new, &ops, 0, cfg, inline, (true, priced), self.threads);
+        // The fastest level's parse of binary data written as level 0 writes its own: the fast
+        // layout's static tables cost more than they save on small deltas and on literals that
+        // do not compress (fonts' small edits: 61 bytes where level 0 writes 27). Only where it
+        // can be smaller: its operations' lengths and literal bytes, a bound below its size,
+        // under this coding's (writing it compares every copied byte with the base). Not text:
+        // never smaller there (300 tuning pairs). Research (an option with an encode cost: fonts
+        // +2.7% at level 1): `NDT_KEEPRAW=1`.
+        if self.keep_alternatives && cfg.greedy && !self.looks_textual(new) && crate::tune::get("KEEPRAW", 0) == 1 {
+            let least: usize = 2 + ops.iter().map(|&(src, len)| crate::raw::op_len(len) + if src.is_none() { len } else { 0 }).sum::<usize>();
+            if least < coding.0.len() {
+                let raw = crate::raw::encode(self.base, new, &[(0, plain_ops(ops.clone()))], (self.prefix, self.suffix));
+                *self.raw_alternative.lock() = Some(raw);
+            }
+        }
         // The coding without its approximate copies (faster, larger) is a finished delta too:
         // the level chain keeps it where its cap refuses this one for a faster lower body.
         if let Some(Timed { without: Some(without), .. }) = &timed
@@ -6022,6 +6039,11 @@ impl<'a> Shared<'a> {
     pub(crate) fn keeping_alternatives(mut self) -> Self {
         self.keep_alternatives = true;
         self
+    }
+
+    /// The level 0 coding [`Shared::encode_whole`] set aside, if any (a whole delta).
+    pub(crate) fn take_raw_alternative(&self) -> Option<Vec<u8>> {
+        self.raw_alternative.lock().take()
     }
 
     /// The codings [`Shared::keep_alternative`] and [`Shared::encode_whole`] set aside.

@@ -2129,8 +2129,11 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     };
     let sa = encode::SaCell::new();
     let over_cap: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
-    // Set-aside codings only where the chain weighs times (above the default level).
-    let alternatives: Vec<Alternatives> = if level > DEFAULT_LEVEL { chain.iter().map(|_| sync::Lock::new(Vec::new())).collect() } else { Vec::new() };
+    // Set-aside codings only where the chain weighs times (above the default level), and, as a
+    // research option, for the fastest level's body (level 1's own, level 2's of binary data) its
+    // parse written as level 0's (`Shared::encode_whole`, `NDT_KEEPRAW=1`).
+    let raw_too = level <= 2 && tune::get("KEEPRAW", 0) == 1;
+    let alternatives: Vec<Alternatives> = if level > DEFAULT_LEVEL || raw_too { chain.iter().map(|_| sync::Lock::new(Vec::new())).collect() } else { Vec::new() };
     let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa, (&over_cap[k], alternatives.get(k))));
     // A level above the default that codes only its own body, where its cap refused a smaller
     // coding for its decoding time, also codes the default level's and weighs the two within its
@@ -2229,6 +2232,9 @@ type Alternatives = sync::Lock<Vec<(Vec<u8>, Option<u64>)>>;
 /// Adds the codings `shared` set aside to `alternatives` as deltas of `new`.
 fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives: Option<&Alternatives>) {
     let Some(alternatives) = alternatives else { return };
+    if let Some(raw) = shared.take_raw_alternative() {
+        alternatives.lock().push((raw, None));
+    }
     for ((body, layout), time) in shared.take_alternatives() {
         let mut delta = Vec::with_capacity(16 + body.len());
         coded_header(&mut delta, base, new, layout_code(layout));
