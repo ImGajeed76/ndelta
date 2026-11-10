@@ -1,11 +1,11 @@
-//! Decode speed against libzstd, in process: `zbench FILE.zst [rounds]`.
+//! Decode speed against libzstd, in process: `zstdbench FILE.zst [rounds]`.
 
 #![allow(clippy::print_stdout, clippy::cast_precision_loss)]
 
 use std::time::Instant;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: zbench FILE.zst [rounds]");
+    let path = std::env::args().nth(1).expect("usage: zstdbench FILE.zst [rounds]");
     let rounds: u32 = std::env::args().nth(2).and_then(|r| r.parse().ok()).unwrap_or(20);
     let data = std::fs::read(&path).expect("read");
     let reference = zstd::stream::decode_all(&data[..]).expect("libzstd");

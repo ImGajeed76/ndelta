@@ -1,4 +1,4 @@
-//! Research tool: `zbench FILE...` deflates each file at levels 1, 6 and 9 (best of three),
+//! Research tool: `deflatebench FILE...` deflates each file at levels 1, 6 and 9 (best of three),
 //! in MB/s of plain text.
 #![allow(clippy::unwrap_used, missing_docs, clippy::print_stdout, clippy::cast_precision_loss)]
 use std::fmt::Write as _;
