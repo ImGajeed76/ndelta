@@ -872,6 +872,28 @@ fn xz_deflate(_: &[u8], _: XzParams, _: usize) -> Option<Vec<u8>> {
     None
 }
 
+/// The LZMA2 dictionary size byte of a preset ([`XZ_PRESETS`]).
+#[cfg(feature = "xz")]
+fn xz_dict_byte(preset: u8) -> u8 {
+    ndelta_xz::preset_dict_byte(preset & 0x7f, preset & 0x80 != 0)
+}
+
+#[cfg(not(feature = "xz"))]
+fn xz_dict_byte(_: u8) -> u8 {
+    0
+}
+
+/// The dictionary size byte of the first block of the xz `stream`.
+#[cfg(feature = "xz")]
+fn xz_stream_dict_byte(stream: &[u8]) -> Option<u8> {
+    ndelta_xz::first_block_dict_byte(stream)
+}
+
+#[cfg(not(feature = "xz"))]
+fn xz_stream_dict_byte(_: &[u8]) -> Option<u8> {
+    None
+}
+
 /// Memory the multithreaded xz encoder may use for more threads.
 #[cfg(feature = "xz")]
 const XZ_THREADING_MEMORY: usize = 1 << 30;
@@ -915,12 +937,19 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
     let original = stream.get(xz_data_start(stream)?..)?;
     let probe_len = plain.len().min(XZ_PROBE);
     let probe = &plain[..probe_len];
+    let original_dict = xz_stream_dict_byte(stream);
     let found = XZ_PRESETS.into_iter().find(|&preset| {
         let params = XzParams {
             preset,
             check,
             block_size,
         };
+        // Research (`NDT_XZDICT=2`): only presets of the stream's dictionary size, which finds
+        // streams the search misses (gmp and findutils `.tar.xz`: deltas 43x and 5x smaller at
+        // level 4); `NDT_XZDICT=0` without the check after it.
+        if crate::tune::get("XZDICT", 1) == 2 && original_dict.is_some_and(|d| xz_dict_byte(preset) != d) {
+            return false;
+        }
         let Some(made) = xz_deflate(probe, params, 1) else {
             return false;
         };
@@ -933,6 +962,13 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize) -> Option<XzParams> {
         let n = XZ_PROBE_BYTES.min(data.len()).min(original.len());
         n > 0 && data[..n] == original[..n]
     })?;
+    // The probe compares the coded data, not the block header: a preset of another dictionary
+    // size codes the first 2.5 MiB alike but never makes the stream (its header names its own
+    // size): no rebuild of all of it to find out (coreutils, findutils and gmp `.tar.xz`, made
+    // at presets 7-9: 100-260G instructions per encode for nothing).
+    if original_dict.is_some_and(|d| xz_dict_byte(found) != d) && crate::tune::get("XZDICT", 1) >= 1 {
+        return None;
+    }
     let params = XzParams {
         preset: found,
         check,

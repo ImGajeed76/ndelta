@@ -279,6 +279,32 @@ pub fn encode_threads(plain: &[u8], params: Params, threads: usize, memory: usiz
     encode_with(plain, options, (params.check, params.block_size), threads)
 }
 
+/// The dictionary size byte of the LZMA2 filter [`encode`] writes at a preset.
+#[must_use]
+pub fn preset_dict_byte(level: u8, extreme: bool) -> u8 {
+    encode::Options::preset(level, extreme).dict_byte()
+}
+
+/// The dictionary size byte of the LZMA2 filter in the first block header of the xz `stream`.
+#[must_use]
+pub fn first_block_dict_byte(stream: &[u8]) -> Option<u8> {
+    let at = 12;
+    let header_len = (usize::from(*stream.get(at)?) + 1) * 4;
+    let header = stream.get(at..at + header_len.checked_sub(4)?)?;
+    let flags = *header.get(1)?;
+    let mut h = 2;
+    if flags & 0x40 != 0 {
+        read_varint(header, &mut h)?;
+    }
+    if flags & 0x80 != 0 {
+        read_varint(header, &mut h)?;
+    }
+    if read_varint(header, &mut h)? != LZMA2 || read_varint(header, &mut h)? != 1 {
+        return None;
+    }
+    header.get(h).copied()
+}
+
 /// [`encode`] with LZMA2 options of any preset.
 fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize) -> Option<Vec<u8>> {
     let params = Params { level: 0, extreme: false, check, block_size };

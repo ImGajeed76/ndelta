@@ -384,7 +384,7 @@ Levels 2 to 6 expand archives. Levels 2 and 3 keep an expanded stream only where
 slower decode, by a model of the decoder's time fitted on measured decodes. Level 1 leaves
 archives compressed, since recompressing costs more time than it saves on fast networks.
 
-At level 5, `.xz` streams are expanded too. The encoder finds the xz preset, check and block size
+From level 4, `.xz` streams are expanded too. The encoder finds the xz preset, check and block size
 that rebuild a stream exactly (Linux kernel tarballs are `xz -6e`), and the decoder compresses
 the changed streams again. That makes a kernel `.tar.xz` update 1,200 times smaller, but decoding
 takes about as long as running `xz -6e`: about a minute and a half on 8 cores.
