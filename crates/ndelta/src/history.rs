@@ -787,7 +787,7 @@ pub fn research_backs(window: &[&[u8]], new: &[u8]) -> (Vec<usize>, usize, usize
     let n = window.len();
     let Some(&before) = window.last() else { return (Vec::new(), 0, 0) };
     let Picks { mut others, missing, supplied } = if n > 1 { picks(window, before, new) } else { Picks { others: Vec::new(), missing: 0, supplied: 0 } };
-    others.sort_unstable_by(|a, b| b.cmp(a));
+    crate::sort_descending(&mut others);
     (core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect(), missing, supplied)
 }
 
@@ -855,7 +855,7 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
     if others.is_empty() {
         return encode_one(before, new, options);
     }
-    others.sort_unstable_by(|a, b| b.cmp(a));
+    crate::sort_descending(&mut others);
     let backs: Vec<usize> = core::iter::once(1).chain(others.iter().map(|&k| n - k)).collect();
     let joined = join(&versions, &backs, n);
     // Both at once, as the font and base64 layers do: each alone leaves threads idle on small
@@ -1273,7 +1273,7 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
     }
     if !others.is_empty() {
         let mut picked = others.to_vec();
-        picked.sort_unstable_by(|a, b| b.cmp(a));
+        crate::sort_descending(&mut picked);
         let backs: Vec<usize> = core::iter::once(1).chain(picked.iter().map(|&k| n - k)).collect();
         let delta = layered(&backs, &encode_joined(versions, &backs, new, options));
         if delta.len() < best.len() {

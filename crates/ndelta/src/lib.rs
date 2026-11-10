@@ -213,6 +213,33 @@ pub(crate) fn sort_ranges(v: &mut [(usize, usize)]) {
     }
 }
 
+/// The indices `0..n` in the order of `key`, ties in index order (as a stable sort leaves
+/// them), through the one `(u64, u32)` sort the crate's keyed sorts share: each element type
+/// or closure a sort is instantiated for costs 3-8 KB of code. `n` is below 2^32 (counts of
+/// streams, parts or symbols).
+pub(crate) fn order_by_key(n: usize, key: impl Fn(usize) -> u64) -> Vec<usize> {
+    debug_assert!(u32::try_from(n).is_ok());
+    #[allow(clippy::cast_possible_truncation)]
+    let mut keyed: Vec<(u64, u32)> = (0..n).map(|i| (key(i), i as u32)).collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, i)| i as usize).collect()
+}
+
+/// `v`'s items in the order of `order` (a permutation of its indices, [`order_by_key`]).
+pub(crate) fn in_order<T>(v: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = v.into_iter().map(Some).collect();
+    order.iter().filter_map(|&i| slots[i].take()).collect()
+}
+
+/// Sorts `v` largest first, through the `u64` sort (values: ties are alike).
+pub(crate) fn sort_descending(v: &mut [usize]) {
+    let mut keys: Vec<u64> = v.iter().map(|&k| !(k as u64)).collect();
+    keys.sort_unstable();
+    for (k, key) in v.iter_mut().zip(keys) {
+        *k = usize::try_from(!key).unwrap_or(usize::MAX);
+    }
+}
+
 /// The delta, if it is a core one.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
     let &first = delta.first().ok_or(Error::Truncated)?;

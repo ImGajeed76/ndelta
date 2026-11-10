@@ -1046,10 +1046,14 @@ fn class_pairs(
     new: (&[&[u8]], &[Option<&[u8]>]),
     threads: usize,
 ) -> Vec<(usize, Maps)> {
-    let by_name: BTreeMap<&[u8], usize> = (0..base.0.len())
-        .filter(|&k| crate::jclass::is_class(base.0[k]))
-        .filter_map(|k| Some((base.1[k]?, k)))
-        .collect();
+    // Inserted one by one (the last of a name wins, as collecting would keep it): collecting
+    // sorts them first, with a sort of its own (code size).
+    let mut by_name: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for k in (0..base.0.len()).filter(|&k| crate::jclass::is_class(base.0[k])) {
+        if let Some(name) = base.1[k] {
+            by_name.insert(name, k);
+        }
+    }
     let mut pairs: Vec<(usize, &[u8])> = (0..new.0.len())
         .filter(|&j| crate::jclass::is_class(new.0[j]))
         .filter_map(|j| Some((*by_name.get(new.1[j]?)?, new.0[j])))
@@ -1073,13 +1077,14 @@ fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPai
     let mut free: Vec<usize> = (0..base_plains.len())
         .filter(|&k| crate::dex::is_dex(base_plains[k]))
         .collect();
-    let mut wanted: Vec<&[u8]> = new
+    let wanted: Vec<&[u8]> = new
         .iter()
         .copied()
         .filter(|p| crate::dex::is_dex(p))
         .collect();
     // The largest first: they have the most to gain.
-    wanted.sort_by_key(|p| core::cmp::Reverse(p.len()));
+    let order = crate::order_by_key(wanted.len(), |k| !(wanted[k].len() as u64));
+    let wanted = crate::in_order(wanted, &order);
     let mut pairs = Vec::new();
     for plain in wanted {
         let Some(at) =
@@ -1092,13 +1097,14 @@ fn dex_pairs(base_plains: &[&[u8]], new: &[&[u8]], threads: usize) -> Vec<DexPai
     let maps = parallel_map(&pairs, threads, |&(k, plain)| {
         crate::dex::maps(base_plains[k], plain).filter(|m| !m.is_identity())
     });
-    let mut found: Vec<DexPair> = pairs
+    let found: Vec<DexPair> = pairs
         .iter()
         .zip(maps)
         .filter_map(|(&(k, _), maps)| Some((k, maps?)))
         .collect();
-    found.sort_unstable_by_key(|&(k, _)| k);
-    found
+    // Each base stream once: any sort gives this order.
+    let order = crate::order_by_key(found.len(), |j| found[j].0 as u64);
+    crate::in_order(found, &order)
 }
 
 /// The bytes and plain text of a known deflate stream that data starts with, if it has at most
@@ -1375,8 +1381,9 @@ fn jvm_pairs(base: (&[&[u8]], &[Option<&[u8]>]), new: (&[&[u8]], &[Option<&[u8]>
         .collect();
     let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
     pairs.extend(class_pairs(base, new, threads).into_iter().filter(|p| !taken.contains(&p.0)));
-    pairs.sort_unstable_by_key(|p| p.0);
-    pairs
+    // Each base stream once (class pairs are deduplicated and skip those taken).
+    let order = crate::order_by_key(pairs.len(), |j| pairs[j].0 as u64);
+    crate::in_order(pairs, &order)
 }
 
 /// The bytes `skips` add to a container delta's header.

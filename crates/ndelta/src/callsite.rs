@@ -233,7 +233,11 @@ pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
         return None;
     }
     let base_tables = tables(base);
-    let known: alloc::collections::BTreeSet<&[u8]> = base_tables.iter().map(|&(s, e)| &base[s..e]).collect();
+    // Inserted one by one: collecting sorts them first, with a sort of its own (code size).
+    let mut known = alloc::collections::BTreeSet::new();
+    for &(s, e) in &base_tables {
+        known.insert(&base[s..e]);
+    }
     let (mut taken, mut rows_new, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for (k, &(s, e)) in new_tables.iter().enumerate() {
         if s < e && !known.contains(&new[s..e]) && rows(&new[s..e], &mut rows_new) {

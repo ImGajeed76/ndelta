@@ -642,7 +642,7 @@ pub(crate) fn candidates<'a>(
         .filter(|&b| hot[b])
         .map(|b| u64::from(seen[0][b] + seen[1][b]))
         .sum();
-    let mut gains: Vec<(f64, usize)> = (0..256)
+    let gains: Vec<(f64, usize)> = (0..256)
         .filter(|&b| !hot[b] && changed[b] > 0)
         .map(|b| {
             let (n, c) = (f64::from(seen[0][b] + seen[1][b]), f64::from(changed[b]));
@@ -652,8 +652,12 @@ pub(crate) fn candidates<'a>(
         })
         .filter(|&(gain, _)| gain > 0.0)
         .collect();
-    gains.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, b) in gains {
+    // Largest gain first, ties in byte order (`f64::total_cmp`'s order as a `u64`, reversed).
+    let order = crate::order_by_key(gains.len(), |k| {
+        let bits = gains[k].0.to_bits();
+        !(if bits >> 63 == 1 { !bits } else { bits | 1 << 63 })
+    });
+    for (_, b) in crate::in_order(gains, &order) {
         let n = u64::from(seen[0][b] + seen[1][b]);
         if (checks + n) * CHECK_SHARE > positions {
             break;

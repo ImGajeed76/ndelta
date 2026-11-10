@@ -786,10 +786,12 @@ pub(crate) fn normalize(counts: &[u32]) -> Vec<u16> {
     let mut sum: i64 = freq.iter().map(|&f| i64::from(f)).sum();
     if let Ok(left) = usize::try_from(i64::from(SCALE) - sum) {
         // The units left go to the largest remainders.
-        let mut order: Vec<usize> = (0..freq.len()).filter(|&i| counts[i] > 0).collect();
-        order.sort_by_key(|&i| core::cmp::Reverse(scaled(counts[i]) % total));
-        for &i in order.iter().cycle().take(left) {
-            freq[i] += 1;
+        // Largest remainder first, ties by symbol (a stable sort's order), through the crate's
+        // one `(u64, u32)` sort.
+        let mut order: Vec<(u64, u32)> = (0..freq.len()).filter(|&i| counts[i] > 0).map(|i| (!(scaled(counts[i]) % total), i as u32)).collect();
+        order.sort_unstable();
+        for &(_, i) in order.iter().cycle().take(left) {
+            freq[i as usize] += 1;
         }
         sum = i64::from(SCALE);
     }

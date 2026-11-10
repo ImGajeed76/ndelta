@@ -214,15 +214,17 @@ fn apart(tables: &[Table]) -> bool {
 /// The slot bytes of `tables` in `new` whose hashes are not among the base's (theirs as
 /// [`tables`] reads them): about what the hashes would cost a delta.
 pub(crate) fn new_slot_bytes(base: &[u8], new: &[u8], tables: &[Table]) -> usize {
-    let mut known: Vec<&[u8]> = self::tables(base)
-        .into_iter()
-        .flat_map(|t| base[t.slot_bytes()].chunks(32))
-        .collect();
-    known.sort_unstable();
+    // A set inserted into one by one: a sort of these slices would be code of its own.
+    let mut known = alloc::collections::BTreeSet::new();
+    for t in self::tables(base) {
+        for h in base[t.slot_bytes()].chunks(32) {
+            known.insert(h);
+        }
+    }
     tables
         .iter()
         .flat_map(|t| new[t.slot_bytes()].chunks(32))
-        .filter(|h| known.binary_search(h).is_err())
+        .filter(|h| !known.contains(h))
         .count()
         * 32
 }

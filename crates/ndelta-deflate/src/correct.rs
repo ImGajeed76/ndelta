@@ -1661,7 +1661,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
         let lazy = if slow { 128 } else { 258 };
         rank(Params { good: 32, lazy, nice: 258, chain, slow, far_8k: true, probes: true, ..p }, &mut ranked);
     }
-    ranked.sort_by_key(|r| r.0);
+    sort_by_first(&mut ranked);
     let short_tokens = tokens_within(stream, &short);
     // In 64 bits (32-bit targets overflowed: a wrong guess count times the tokens).
     let estimate = ranked[0].0 as u64 * stream.tokens.len() as u64 / short_tokens.max(1) as u64 * EST_BYTES_PER_WRONG.0 as u64 / EST_BYTES_PER_WRONG.1 as u64;
@@ -1688,7 +1688,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
     if base.window_bits >= 15 {
         rank(Params { window_bits: 31 - base.window_bits, ..base }, &mut ranked);
     }
-    ranked.sort_by_key(|r| r.0);
+    sort_by_first(&mut ranked);
     let untuned: Vec<Params> = ranked.iter().take(2).map(|r| r.1).collect();
     // The table's lengths and chain set free, one at a time while that helps.
     let (mut score, mut cur) = ranked[0];
@@ -1726,7 +1726,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             break;
         }
     }
-    ranked.sort_by_key(|r| r.0);
+    sort_by_first(&mut ranked);
     // The best few on the short stretches, and the best before tuning (tuning can fit the
     // short stretches only), ranked on the long ones (a short stream's are all of it: they
     // are left to the full codings).
@@ -1738,7 +1738,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
             finalists.push((w, p));
         }
     }
-    finalists.sort_by_key(|f| f.0);
+    sort_by_first(&mut finalists);
     #[cfg(feature = "std")]
     if crate::research_switch("NDCHOOSE") {
         for f in &finalists {
@@ -2317,6 +2317,29 @@ fn write_header(w: &mut BitWriter, h: &Header) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Sorts `v` by its first fields, ties in their order (as `sort_by_key` would), through the
+/// `usize` sort the crate already has: index and key as one value (lists of fewer than 2^16
+/// and keys below 2^48), else by insertion. Each sort instantiated for another element type
+/// cost the encoder about 4 KB.
+fn sort_by_first<T: Copy>(v: &mut Vec<(usize, T)>) {
+    const INDEX_BITS: u32 = 16;
+    let packs = v.len() < 1 << INDEX_BITS && v.iter().all(|r| r.0.checked_shl(INDEX_BITS).is_some_and(|k| k >> INDEX_BITS == r.0));
+    if packs {
+        let mut keys: Vec<usize> = v.iter().enumerate().map(|(i, r)| r.0 << INDEX_BITS | i).collect();
+        keys.sort_unstable();
+        let old = core::mem::take(v);
+        v.extend(keys.iter().map(|&k| old[k & ((1 << INDEX_BITS) - 1)]));
+    } else {
+        for k in 1..v.len() {
+            let mut j = k;
+            while j > 0 && v[j - 1].0 > v[j].0 {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

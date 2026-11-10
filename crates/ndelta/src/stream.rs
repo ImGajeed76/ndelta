@@ -522,8 +522,10 @@ fn clear_workers(jobs: &mpsc::Sender<Work<'_>>, workers: usize) -> io::Result<()
 const ARCHIVE_SLACK: usize = 1 << 16;
 
 /// Writes the workers' segments in order; returns the bytes written.
-fn write_parts(out: &mut impl Write, mut parts: Vec<Done>) -> io::Result<u64> {
-    parts.sort_unstable_by_key(|p| p.0);
+fn write_parts(out: &mut impl Write, parts: Vec<Done>) -> io::Result<u64> {
+    // Each part's index once: any sort gives this order.
+    let order = crate::order_by_key(parts.len(), |k| parts[k].0 as u64);
+    let parts = crate::in_order(parts, &order);
     let mut written = 0;
     for (_, part) in parts {
         let (cursor, (body, layout)) = part.ok_or_else(|| io::Error::other("stream worker failed"))?;
