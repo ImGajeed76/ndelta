@@ -162,7 +162,22 @@ fn read_table(data: &[u8], pos: &mut usize) -> Result<[u32; 256], Error> {
     Ok(freqs)
 }
 
-fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+/// Where the `len` bytes of the block at `pos` in `data` are, if it stores them as they are
+/// (`pos` then moved past it; else left at the block).
+pub(crate) fn stored_block(data: &[u8], pos: &mut usize, len: usize) -> Result<Option<usize>, Error> {
+    if data.get(*pos) != Some(&MODE_STORED) {
+        return Ok(None);
+    }
+    let at = *pos + 1;
+    if data.len() < at.checked_add(len).ok_or(Error::Corrupt)? {
+        return Err(Error::Truncated);
+    }
+    *pos = at + len;
+    Ok(Some(at))
+}
+
+/// Appends the `len` bytes of the block at `pos` in `data` to `out`, `pos` moved past it.
+pub(crate) fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> Result<(), Error> {
     let mode = *data.get(*pos).ok_or(Error::Truncated)?;
     *pos += 1;
     match mode {

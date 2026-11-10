@@ -3010,9 +3010,20 @@ struct ApproxDecoder<'a> {
     probs: Vec<u32>,
     tables: Vec<Vec<Option<Table>>>,
     rc: crate::rc::Decoder<'a>,
-    /// All literals, and the next to be placed.
+    /// The literals' coding ([`crate::rans`] blocks), where the next block starts in it, and the
+    /// literals not decoded yet.
+    coded: &'a [u8],
+    coded_at: usize,
+    left: usize,
+    /// The block decoded last, and its next literal to be placed. One block at a time: decoded
+    /// all at once, the literals were a second copy of most of a heavily changed output (a
+    /// package's 2.2 of 4.0 MB at level 1, held with the output to the end of the decode).
     literals: Vec<u8>,
     next_literal: usize,
+    /// Where the current block is stored as it is: its place in `coded` (placed from there,
+    /// `literals` unused).
+    stored: Option<usize>,
+    block_len: usize,
 }
 
 /// After the table set `set`: the fitted tables and, in the approximate layout, its decoding
@@ -3041,14 +3052,58 @@ fn read_header<'a>(
 
 impl ApproxDecoder<'_> {
     /// Appends the next `run` literals to `out`.
+    #[inline(always)]
     fn place_literals(&mut self, out: &mut crate::codec::Buf<'_>, run: usize) -> Result<(), Error> {
         let from = self.next_literal;
-        let literals = self
-            .literals
-            .get(from..from.saturating_add(run))
-            .ok_or(Error::Corrupt)?;
-        out.extend_from_slice(literals);
-        self.next_literal += run;
+        let end = from + run;
+        if end <= self.block_len {
+            let source = match self.stored {
+                Some(at) => self.coded.get(at + from..at + end),
+                None => self.literals.get(from..end),
+            };
+            out.extend_from_slice(source.ok_or(Error::Corrupt)?);
+            self.next_literal = end;
+            return Ok(());
+        }
+        self.place_across(out, run)
+    }
+
+    /// [`ApproxDecoder::place_literals`] for a run that goes past the current block.
+    #[cold]
+    #[inline(never)]
+    fn place_across(&mut self, out: &mut crate::codec::Buf<'_>, mut run: usize) -> Result<(), Error> {
+        while run > 0 {
+            if self.next_literal == self.block_len {
+                self.next_block()?;
+            }
+            let from = self.next_literal;
+            let n = run.min(self.block_len - from);
+            let source = match self.stored {
+                Some(at) => &self.coded[at + from..at + from + n],
+                None => &self.literals[from..from + n],
+            };
+            out.extend_from_slice(source);
+            self.next_literal += n;
+            run -= n;
+        }
+        Ok(())
+    }
+
+    /// Makes the next block of literals the current one: stored ones placed from the coding,
+    /// others decoded into `literals`.
+    fn next_block(&mut self) -> Result<(), Error> {
+        if self.left == 0 {
+            return Err(Error::Corrupt);
+        }
+        let take = self.left.min(crate::rans::BLOCK);
+        self.stored = crate::rans::stored_block(self.coded, &mut self.coded_at, take)?;
+        if self.stored.is_none() {
+            self.literals.clear();
+            crate::rans::decode_block(self.coded, &mut self.coded_at, take, &mut self.literals)?;
+        }
+        self.left -= take;
+        self.block_len = take;
+        self.next_literal = 0;
         Ok(())
     }
 }
@@ -3178,21 +3233,24 @@ fn read_approx<'a>(
         .gaps(gaps);
     let front = r.split_front(decisions.checked_add(coded).ok_or(Error::Corrupt)?)?;
     let (decisions, coded) = front.split_at(decisions);
-    let mut pos = 0;
     // Each literal is a byte of the output. (Not "at least a bit each": rANS codes a run of
     // one byte in less, and pe-x64 dasel 3.11.0 -> 3.11.1 at -2 on 8 threads had a segment
     // with 481 literals in 40 bytes, which that bound refused.)
     if count > new_len {
         return Err(Error::Corrupt);
     }
-    let literals = crate::rans::decode(coded, &mut pos, count)?;
     Ok(ApproxDecoder {
         model,
         probs,
         tables,
         rc: crate::rc::Decoder::new(decisions),
-        literals,
+        coded,
+        coded_at: 0,
+        left: count,
+        literals: Vec::with_capacity(count.min(crate::rans::BLOCK)),
         next_literal: 0,
+        stored: None,
+        block_len: 0,
     })
 }
 
@@ -3419,6 +3477,39 @@ mod tests {
         let delta = encode_approx_in(&base, &new, &ops, 0, false);
         assert!(approx_literals(&delta).is_some_and(|(n, coded)| n == 4000 && coded < 4000));
         assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new));
+    }
+
+    /// Literals over several blocks of their coding, stored (noise) and range coded (few byte
+    /// values), in runs that cross the blocks' ends: placed block by block as decoded.
+    #[test]
+    fn approximate_literals_cross_their_blocks() {
+        let (base, _) = recompiled();
+        let block = crate::rans::BLOCK;
+        let mut state = 3u64;
+        let mut noise = |n: usize, values: u64| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    u8::try_from((state >> 33) % values).unwrap_or(0)
+                })
+                .collect()
+        };
+        for values in [256, 4] {
+            // Runs of 1.5 blocks and of 7 bytes between short copies: some end past a block's end.
+            let mut new = Vec::new();
+            let mut ops = Vec::new();
+            for (k, run) in [block + block / 2, 7, block, 7, 3 * block / 2 + 1].into_iter().enumerate() {
+                new.extend_from_slice(&noise(run, values));
+                ops.push((None, run));
+                let at = 1000 * (k + 1);
+                new.extend_from_slice(&base[at..at + 100]);
+                ops.push((Some(Src::Base(at)), 100));
+            }
+            let delta = encode_approx_in(&base, &new, &ops, 0, false);
+            assert!(approx_literals(&delta).is_some_and(|(n, _)| n > 3 * block), "{values}");
+            assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new.clone()), "{values}");
+            corrupt(&base, &delta, new.len());
+        }
     }
 
     /// Decodes damaged and cut copies of `delta`, which must not panic.
