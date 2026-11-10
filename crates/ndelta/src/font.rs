@@ -226,6 +226,8 @@ struct Outline {
     flags: (usize, usize),
     /// Where the glyph's data ends (before padding).
     end: usize,
+    /// The box of the points ([`bounds`]).
+    bounds: [i32; 4],
     /// Scratch of [`Outline::canonical`]: the points' flags and their runs.
     computed: Vec<u8>,
     runs: Vec<u8>,
@@ -233,7 +235,7 @@ struct Outline {
 
 impl Outline {
     fn new() -> Self {
-        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() }
+        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() }
     }
 
     /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
@@ -273,10 +275,14 @@ impl Outline {
             return None;
         }
         self.flags = (flags_at, p);
-        for (axis, short, same) in [(&mut self.dx, 2u8, 16u8), (&mut self.dy, 4, 32)] {
+        // The box of the points with them, axis by axis ([`bounds`]).
+        let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+        for (k, (axis, short, same)) in [(&mut self.dx, 2u8, 16u8), (&mut self.dy, 4, 32)].into_iter().enumerate() {
             axis.clear();
-            for &f in flags.iter() {
-                let v = if f & short != 0 {
+            axis.resize(points, 0);
+            let (mut at, mut low, mut high) = (0i32, i32::MAX, i32::MIN);
+            for (v, &f) in axis.iter_mut().zip(flags.iter()) {
+                *v = if f & short != 0 {
                     let b = i32::from(*g.get(p)?);
                     p += 1;
                     if f & same != 0 { b } else { -b }
@@ -287,9 +293,13 @@ impl Outline {
                     p += 2;
                     v
                 };
-                axis.push(v);
+                at += *v;
+                low = low.min(at);
+                high = high.max(at);
             }
+            (b[k], b[k + 2]) = (low, high);
         }
+        self.bounds = b;
         self.on.clear();
         self.on.extend(flags.iter().map(|f| f & 1 != 0));
         self.overlap = flags.first().is_some_and(|f| f & 0x40 != 0);
@@ -387,31 +397,31 @@ fn encode_points(o: &Outline, min_run: usize, out: &mut Vec<u8>, flags: &mut Vec
     }
 }
 
-/// A point delta as WOFF2 packs it: its flag byte (without the on-curve bit) and data.
-fn triplet(dx: i32, dy: i32, out: &mut Vec<u8>) -> u8 {
+/// A point delta as WOFF2 packs it: its flag byte (without the on-curve bit), and its data
+/// written at the start of `out` (room for 4 bytes), with how many bytes that took.
+fn triplet(dx: i32, dy: i32, out: &mut [u8]) -> (u8, usize) {
     let (ax, ay) = (dx.unsigned_abs(), dy.unsigned_abs());
     let xs = u8::from(dx >= 0);
     let ys = u8::from(dy >= 0);
     let signs = xs + 2 * ys;
     if dx == 0 && ay < 1280 {
-        out.push(ay as u8);
-        ((ay & 0xF00) >> 7) as u8 + ys
+        out[0] = ay as u8;
+        (((ay & 0xF00) >> 7) as u8 + ys, 1)
     } else if dy == 0 && ax < 1280 {
-        out.push(ax as u8);
-        10 + ((ax & 0xF00) >> 7) as u8 + xs
+        out[0] = ax as u8;
+        (10 + ((ax & 0xF00) >> 7) as u8 + xs, 1)
     } else if ax < 65 && ay < 65 {
-        out.push(((((ax - 1) & 0xF) << 4) | ((ay - 1) & 0xF)) as u8);
-        20 + ((ax - 1) & 0x30) as u8 + (((ay - 1) & 0x30) >> 2) as u8 + signs
+        out[0] = ((((ax - 1) & 0xF) << 4) | ((ay - 1) & 0xF)) as u8;
+        (20 + ((ax - 1) & 0x30) as u8 + (((ay - 1) & 0x30) >> 2) as u8 + signs, 1)
     } else if ax < 769 && ay < 769 {
-        out.push((ax - 1) as u8);
-        out.push((ay - 1) as u8);
-        84 + 12 * (((ax - 1) & 0x300) >> 8) as u8 + (((ay - 1) & 0x300) >> 6) as u8 + signs
+        out[..2].copy_from_slice(&[(ax - 1) as u8, (ay - 1) as u8]);
+        (84 + 12 * (((ax - 1) & 0x300) >> 8) as u8 + (((ay - 1) & 0x300) >> 6) as u8 + signs, 2)
     } else if ax < 4096 && ay < 4096 {
-        out.extend_from_slice(&[(ax >> 4) as u8, (((ax & 0xF) << 4) | (ay >> 8)) as u8, ay as u8]);
-        120 + signs
+        out[..3].copy_from_slice(&[(ax >> 4) as u8, (((ax & 0xF) << 4) | (ay >> 8)) as u8, ay as u8]);
+        (120 + signs, 3)
     } else {
-        out.extend_from_slice(&[(ax >> 8) as u8, ax as u8, (ay >> 8) as u8, ay as u8]);
-        124 + signs
+        out[..4].copy_from_slice(&[(ax >> 8) as u8, ax as u8, (ay >> 8) as u8, ay as u8]);
+        (124 + signs, 4)
     }
 }
 
@@ -439,7 +449,8 @@ fn untriplet(flag: u8, d: &[u8]) -> (i32, i32) {
     }
 }
 
-/// The bounding box of points given as deltas from 0.
+/// The bounding box of points given as deltas from 0 ([`Outline::parse`]'s reference).
+#[cfg(test)]
 fn bounds(dx: &[i32], dy: &[i32]) -> [i32; 4] {
     let (mut x, mut y) = (0, 0);
     let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
@@ -533,17 +544,27 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
         let (kind, end) = if n > 0 {
             match o.parse(g, n as usize, &mut scratch) {
                 Some(()) => {
-                    let b = bounds(&o.dx, &o.dy);
+                    let b = o.bounds;
                     let points_at = o.instructions.0 + o.instructions.1;
                     if o.canonical(g, min_run) && b.iter().all(|v| i16::try_from(*v).is_ok()) {
                         st.contours.extend_from_slice(&g[..2]);
                         for &c in &o.contours {
                             put_u255(&mut st.points, c);
                         }
-                        for k in 0..o.on.len() {
-                            let f = triplet(o.dx[k], o.dy[k], &mut st.triplets);
-                            st.flags.push(f | if o.on[k] { 0 } else { 128 });
+                        // Written by index into room made at once (a push per byte took a
+                        // tenth of a font-layer decode with the rebuild's).
+                        let n = o.on.len();
+                        let (t0, f0) = (st.triplets.len(), st.flags.len());
+                        st.triplets.resize(t0 + 4 * n, 0);
+                        st.flags.resize(f0 + n, 0);
+                        let (room, flags) = (&mut st.triplets[t0..], &mut st.flags[f0..]);
+                        let mut at = 0;
+                        for (k, flag) in flags.iter_mut().enumerate() {
+                            let (f, used) = triplet(o.dx[k], o.dy[k], &mut room[at..]);
+                            at += used;
+                            *flag = f | if o.on[k] { 0 } else { 128 };
                         }
+                        st.triplets.truncate(t0 + at);
                         let mut computed = [0u8; 8];
                         for (k, v) in b.iter().enumerate() {
                             computed[2 * k..2 * k + 2].copy_from_slice(&(*v as i16).to_be_bytes());
@@ -698,38 +719,9 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
                 }
                 let point_classes = point_flags.bytes(total)?;
                 let data_len = point_classes.iter().map(|&f| usize::from(TRIPLET_BYTES[usize::from(f & 0x7F)])).sum();
-                let mut data = triplets.bytes(data_len)?;
+                let data = triplets.bytes(data_len)?;
                 // One pass: each point's flag and coordinate bytes, and the box of the points.
-                flags.clear();
-                xs.clear();
-                ys.clear();
-                let (mut x, mut y, mut wide) = (0i32, 0i32, false);
-                let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
-                for (k, &f) in point_classes.iter().enumerate() {
-                    let class = f & 0x7F;
-                    let used = usize::from(TRIPLET_BYTES[usize::from(class)]);
-                    let (dx, dy) = untriplet(class, &data[..used]);
-                    data = &data[used..];
-                    wide |= i16::try_from(dx).is_err() || i16::try_from(dy).is_err();
-                    let mut flag = u8::from(f & 0x80 == 0) | if k == 0 && kind == 2 { 0x40 } else { 0 };
-                    for (v, out, short, same) in [(dx, &mut xs, 2u8, 16u8), (dy, &mut ys, 4, 32)] {
-                        match v {
-                            0 => flag |= same,
-                            -255..=-1 => {
-                                flag |= short;
-                                out.push(v.unsigned_abs() as u8);
-                            }
-                            1..=255 => {
-                                flag |= short | same;
-                                out.push(v as u8);
-                            }
-                            _ => out.extend_from_slice(&(v as i16).to_be_bytes()),
-                        }
-                    }
-                    flags.push(flag);
-                    (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
-                    b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
-                }
+                let (b, wide) = points_back(point_classes, data, kind == 2, (&mut flags, &mut xs, &mut ys));
                 if total > 0xFFFF || wide {
                     return Err(Error::Corrupt);
                 }
@@ -773,23 +765,93 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
     Ok(())
 }
 
+/// A simple glyph's points from their classes and triplet data (`overlap`: the first point's
+/// flag has the overlap bit): each point's flag, x and y bytes as a compiler writes them, the box
+/// of the points, and whether any delta does not fit 16 bits.
+fn points_back(point_classes: &[u8], mut data: &[u8], overlap: bool, (flags, xs, ys): (&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>)) -> ([i32; 4], bool) {
+    let total = point_classes.len();
+    // Written by index into room made at once, as `write_flags`.
+    flags.clear();
+    flags.resize(total, 0);
+    xs.clear();
+    xs.resize(2 * total, 0);
+    ys.clear();
+    ys.resize(2 * total, 0);
+    let (mut xn, mut yn) = (0, 0);
+    let (mut x, mut y, mut wide) = (0i32, 0i32, false);
+    let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for (k, &f) in point_classes.iter().enumerate() {
+        let class = f & 0x7F;
+        let used = usize::from(TRIPLET_BYTES[usize::from(class)]);
+        let (dx, dy) = untriplet(class, &data[..used]);
+        data = &data[used..];
+        wide |= i16::try_from(dx).is_err() || i16::try_from(dy).is_err();
+        let mut flag = u8::from(f & 0x80 == 0) | if k == 0 && overlap { 0x40 } else { 0 };
+        for (v, out, n, short, same) in [(dx, &mut *xs, &mut xn, 2u8, 16u8), (dy, &mut *ys, &mut yn, 4, 32)] {
+            match v {
+                0 => flag |= same,
+                -255..=-1 => {
+                    flag |= short;
+                    out[*n] = v.unsigned_abs() as u8;
+                    *n += 1;
+                }
+                1..=255 => {
+                    flag |= short | same;
+                    out[*n] = v as u8;
+                    *n += 1;
+                }
+                _ => {
+                    out[*n..*n + 2].copy_from_slice(&(v as i16).to_be_bytes());
+                    *n += 2;
+                }
+            }
+        }
+        flags[k] = flag;
+        (x, y) = (x.wrapping_add(dx), y.wrapping_add(dy));
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    xs.truncate(xn);
+    ys.truncate(yn);
+    (b, wide)
+}
+
 /// A simple glyph's point `flags`, runs of equal ones from `min_run` on folded with the repeat
-/// bit.
+/// bit. Written by index into room made at once (folded, they take at most as many bytes): a
+/// push per byte was a sixth of the function's instructions.
 fn write_flags(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
-    let mut k = 0;
+    let start = out.len();
+    out.resize(start + flags.len(), 0);
+    let room = &mut out[start..];
+    let (mut k, mut at) = (0, 0);
     while k < flags.len() {
+        // Eight flags none equal to the next: eight runs of one, written as they are (most of a
+        // glyph's runs are one flag long; runs from `min_run` on are at least two).
+        if let (Some(a), Some(b)) = (flags.get(k..k + 8), flags.get(k + 1..k + 9)) {
+            let word = |w: &[u8]| <[u8; 8]>::try_from(w).map_or(0, u64::from_le_bytes);
+            let x = word(a) ^ word(b);
+            if x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0 {
+                room[at..at + 8].copy_from_slice(a);
+                at += 8;
+                k += 8;
+                continue;
+            }
+        }
         let mut run = 1;
         while k + run < flags.len() && flags[k + run] == flags[k] && run < 256 {
             run += 1;
         }
         if run >= min_run {
-            out.extend_from_slice(&[flags[k] | 8, (run - 1) as u8]);
+            room[at] = flags[k] | 8;
+            room[at + 1] = (run - 1) as u8;
+            at += 2;
             k += run;
         } else {
-            out.push(flags[k]);
+            room[at] = flags[k];
+            at += 1;
             k += 1;
         }
     }
+    out.truncate(start + at);
 }
 
 /// Moves the streams `r` past one glyph, as [`glyphs_back`] reads it.
@@ -1149,7 +1211,7 @@ mod tests {
             sizes.push(1 + r.below(30) as usize);
         }
         let n: usize = sizes.iter().sum();
-        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() };
+        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() };
         for _ in 0..n {
             o.on.push(r.below(3) != 0);
             // Every size class: 0, short, medium, long.
@@ -1265,6 +1327,7 @@ mod tests {
             if n <= 0 || o.parse(&g, n as usize, &mut scratch).is_none() {
                 continue;
             }
+            assert_eq!(o.bounds, bounds(&o.dx, &o.dy));
             for min_run in [2, 3] {
                 let mut again = Vec::new();
                 encode_points(&o, min_run, &mut again, &mut scratch);
@@ -1274,6 +1337,49 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
+    }
+
+    /// `write_flags` (room made at once, eight runs of one copied at a time) writes what the
+    /// plain run loop writes: random flags with runs of 1-300 and stretches without any.
+    #[test]
+    fn flags_are_written_as_the_run_loop_writes_them() {
+        fn reference(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
+            let mut k = 0;
+            while k < flags.len() {
+                let mut run = 1;
+                while k + run < flags.len() && flags[k + run] == flags[k] && run < 256 {
+                    run += 1;
+                }
+                if run >= min_run {
+                    out.extend_from_slice(&[flags[k] | 8, (run - 1) as u8]);
+                    k += run;
+                } else {
+                    out.push(flags[k]);
+                    k += 1;
+                }
+            }
+        }
+        let mut seed = 0x2545_f491_u32;
+        let mut next = |m: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % m
+        };
+        for case in 0..3000 {
+            let mut flags = Vec::new();
+            while flags.len() < 1 + case % 700 {
+                let f = [0x01, 0x37, 0x11, 0x21, 0x31, 0x00, 0x36][next(7) as usize];
+                let run = [1, 1, 1, 2, 3, 4, 9, 255, 256, 257, 300][next(11) as usize];
+                flags.extend(core::iter::repeat_n(f, run));
+            }
+            for min_run in [2, 3] {
+                let (mut a, mut b) = (vec![7u8], vec![7u8]);
+                write_flags(&flags, min_run, &mut a);
+                reference(&flags, min_run, &mut b);
+                assert_eq!(a, b, "case {case}, runs from {min_run}");
+            }
+        }
     }
 
     #[test]
@@ -1343,7 +1449,7 @@ mod tests {
     #[test]
     fn fonts_transforming_too_large_are_coded_as_they_are() {
         let glyph = |n: usize, il: usize| {
-            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, computed: Vec::new(), runs: Vec::new() };
+            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() };
             let mut g = Vec::new();
             g.extend_from_slice(&1i16.to_be_bytes());
             g.extend_from_slice(&[0; 8]);
