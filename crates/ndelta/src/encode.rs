@@ -750,7 +750,9 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
     /// [`Index::new`] (`sparse`) or [`Index::with_tags`].
     fn made(span: usize, ways: usize, len: usize, tags: bool, sparse: bool) -> Self {
         const { assert!(TAG_MIN <= LEN && TAG_MIN <= 8) };
-        let cap = u32::try_from(crate::tune::get("SLOTSLOG2", MAX_SLOTS_LOG2 as usize)).unwrap_or(MAX_SLOTS_LOG2) - ways.next_power_of_two().ilog2();
+        // Research (`NDT_SLOTSLOG2`, 8-30): another largest size; at least 256 slots a way.
+        let slots_log2 = crate::tune::get("SLOTSLOG2", MAX_SLOTS_LOG2 as usize).clamp(8, 30);
+        let cap = u32::try_from(slots_log2).unwrap_or(MAX_SLOTS_LOG2).saturating_sub(ways.next_power_of_two().ilog2()).max(8);
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         let size = ways << bits;
         let (mut slots, used, used_mask) = with_spare(|spare| {
