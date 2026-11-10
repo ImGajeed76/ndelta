@@ -2752,8 +2752,12 @@ impl Buffers {
             .unwrap_or_default()
     }
 
+    /// Keeps `buffer` for a later [`Buffers::take`] (one without room is dropped: taken, it
+    /// would hide a buffer that has some).
     pub(crate) fn give(&self, buffer: Vec<u8>) {
-        self.0.lock().push(buffer);
+        if buffer.capacity() > 0 {
+            self.0.lock().push(buffer);
+        }
     }
 }
 

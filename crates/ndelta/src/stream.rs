@@ -1096,6 +1096,11 @@ fn undo_in_order(
                     out.write_all(&held[..done])?;
                     held.drain(..done);
                     held_at += done;
+                    // All written: its buffer goes back for the next segment (one buffer, not
+                    // two, cycles through a one-thread decode, as without a filter).
+                    if held.is_empty() {
+                        buffers.give(core::mem::take(&mut held));
+                    }
                 }
             }
         }

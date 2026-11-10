@@ -162,15 +162,55 @@ mod malloc {
     /// threads fault their parts of the output in parallel, and one thread populating it all
     /// was up to 7% slower (level 1, 15-41 MB). Kernels before 5.14 refuse the advice; the
     /// pages then fault in as before.
-    pub(crate) fn populate_small(total: u64) {
-        if total < POPULATE_MAX {
-            ndelta::set_output_pages(populate);
-        }
+    ///
+    /// Every decode's output rooms take transparent huge pages only in the 2 MiB blocks they
+    /// fill ([`edges`]).
+    pub(crate) fn output_pages(total: u64) {
+        ndelta::set_output_pages(if total < POPULATE_MAX { populate } else { edges });
     }
     const POPULATE_MAX: u64 = 4 << 20;
 
+    /// A transparent huge page's size (x86-64, ARM64 with 4 KiB pages).
+    const HUGE: usize = 2 << 20;
+    const MADV_NOHUGEPAGE: c_int = 15;
+
+    /// Keeps transparent huge pages out of the 2 MiB blocks an output room only partly covers
+    /// (at its start and end, or all of it when it fills none): a huge page there was resident
+    /// whole for the part written, up to 2 MiB more per room (where the system gives huge pages
+    /// to all memory). The blocks the room fills keep theirs (half the page faults: room for a
+    /// huge page in large output buffers, 2026-10-19). The advice only splits the mapping where
+    /// the room's blocks end; refused, the pages come as before.
+    #[allow(unsafe_code)]
+    fn edges(room: &mut [MaybeUninit<u8>]) {
+        // Research (`NDT_THPEDGE=0`): huge pages wherever the system puts them.
+        #[cfg(feature = "knobs")]
+        if std::env::var_os("NDT_THPEDGE").is_some_and(|v| v == "0") {
+            return;
+        }
+        let start = room.as_mut_ptr() as usize;
+        let end = start + room.len();
+        let (full_from, full_to) = (start.next_multiple_of(HUGE), end & !(HUGE - 1));
+        let advise = |from: usize, to: usize| {
+            let (from, to) = (from & !4095, to.next_multiple_of(4096));
+            if to > from {
+                // SAFETY: the advice covers whole pages this process has mapped (those `room`
+                // is in); it only says how to back them, which leaves their contents.
+                unsafe {
+                    madvise(from as *mut c_void, to - from, MADV_NOHUGEPAGE);
+                }
+            }
+        };
+        if full_to <= full_from {
+            advise(start, end);
+        } else {
+            advise(start, full_from);
+            advise(full_to, end);
+        }
+    }
+
     #[allow(unsafe_code)]
     fn populate(room: &mut [MaybeUninit<u8>]) {
+        edges(room);
         if room.len() < POPULATE_MIN {
             return;
         }
@@ -702,7 +742,7 @@ fn run(args: &[String]) -> Result<(), String> {
             {
                 let total = bytes(&mut base).len() as u64 + file.metadata().map_or(0, |m| m.len());
                 malloc::tune(total);
-                malloc::populate_small(total);
+                malloc::output_pages(total);
             }
             let sink = output(out)?;
             ndelta::decode_stream_mut_with_limit(bytes(&mut base), io::BufReader::new(file), sink, max_output)
