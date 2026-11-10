@@ -294,7 +294,7 @@ where
 /// the order of [`candidates`], that may have written it: zlib ends a block when it holds
 /// `lit_bufsize - 1` symbols (or at the end), GNU gzip also at multiples of 4096 and at its
 /// sync points, and the window must reach the farthest copy.
-fn plausible(inflated: &Stream) -> Option<(bool, impl Iterator<Item = Settings> + '_)> {
+fn plausible<'a>(inflated: &'a Stream<'_>) -> Option<(bool, impl Iterator<Item = Settings> + 'a)> {
     let blocks = &inflated.blocks;
     let first = blocks.first()?;
     let symbols = first.tokens.len();
@@ -549,7 +549,7 @@ where
     // dictionaries.
     let first_end = inflated.blocks.iter().position(|b| b.plain.start == size && b.plain.is_empty())?;
     let first = Stream {
-        plain: inflated.plain[..size].to_vec(),
+        plain: alloc::borrow::Cow::Borrowed(&inflated.plain[..size]),
         consumed: 0,
         tail_bits: 0,
         blocks: inflated.blocks[..=first_end].to_vec(),

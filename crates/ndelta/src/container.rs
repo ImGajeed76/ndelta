@@ -525,13 +525,14 @@ impl<'a> Signatures<'a> {
 /// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: what it is
 /// said to hold, a hint for the room to make).
 fn inflate(data: &[u8], limit: usize, stated: Option<usize>) -> Option<(usize, Vec<u8>)> {
-    let mut s = match stated {
+    let s = match stated {
         Some(size) => ndelta_deflate::inflate::inflate_sized(data, limit, size),
         None => ndelta_deflate::inflate::inflate(data, limit),
     }
     .ok()?;
-    s.plain.shrink_to_fit();
-    Some((s.consumed, s.plain))
+    let mut plain = s.plain.into_owned();
+    plain.shrink_to_fit();
+    Some((s.consumed, plain))
 }
 
 /// Plain text the deflate stream found at `i` may have, and what it is said to have: by its zip
@@ -1724,7 +1725,7 @@ fn follow_source<'p>(data: &[u8], (start, len, png, size): (usize, usize, bool, 
         p.into()
     } else {
         let raw = raw_deflate(data, start, len, png)?;
-        ndelta_deflate::inflate::inflate_sized(&raw, MAX_STREAM_PLAIN, size).ok()?.plain.into()
+        ndelta_deflate::inflate::inflate_sized(&raw, MAX_STREAM_PLAIN, size).ok()?.plain
     };
     Some((plain, tokens))
 }
@@ -1866,8 +1867,10 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
             None
         }
     };
-    let inflated = ndelta_deflate::inflate::inflate_tokens(deflate, plain.len()).ok()?;
-    if inflated.consumed != deflate.len() || inflated.plain != plain {
+    // The stream's tokens against the plain text the scan inflated (checked as they are taken,
+    // not inflated a second time).
+    let inflated = ndelta_deflate::inflate::inflate_tokens_of(deflate, plain).ok()?;
+    if inflated.consumed != deflate.len() {
         return None;
     }
     let piece = plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2);

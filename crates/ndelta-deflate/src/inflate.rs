@@ -2,6 +2,7 @@
 //! Huffman code lengths and header, and the literals and copies (tokens) they decode to.
 //! Rebuilding a stream exactly needs those, not only the plain text.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -89,9 +90,9 @@ pub struct Block {
 
 /// An inflated stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Stream {
-    /// The plain text.
-    pub plain: Vec<u8>,
+pub struct Stream<'p> {
+    /// The plain text (borrowed where it was given: [`inflate_tokens_of`]).
+    pub plain: Cow<'p, [u8]>,
     /// Bytes of the input the stream took (up to the end of its last block).
     pub consumed: usize,
     /// The bits of the last byte after the stream's end (zero in what encoders write).
@@ -110,7 +111,7 @@ pub struct Stream {
 /// # Errors
 /// [`Error::Truncated`] if the data ends inside the stream, [`Error::Corrupt`] if it is not
 /// deflate data, [`Error::Limit`] if the plain text would exceed `limit`.
-pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
+pub fn inflate(data: &[u8], limit: usize) -> Result<Stream<'static>, Error> {
     Inflater::<false, false>::new(data, limit, None).run().map(|r| r.0)
 }
 
@@ -121,7 +122,7 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Stream, Error> {
 ///
 /// # Errors
 /// As [`inflate`].
-pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream, Error> {
+pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream<'static>, Error> {
     Inflater::<false, false>::new(data, limit, Some(size)).run().map(|r| r.0)
 }
 
@@ -129,8 +130,21 @@ pub fn inflate_sized(data: &[u8], limit: usize, size: usize) -> Result<Stream, E
 ///
 /// # Errors
 /// As [`inflate`].
-pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream, Error> {
+pub fn inflate_tokens(data: &[u8], limit: usize) -> Result<Stream<'static>, Error> {
     Inflater::<true, false>::new(data, limit, None).run().map(|r| r.0)
+}
+
+/// As [`inflate_tokens`], for a stream known to inflate to `plain`: its blocks and tokens, with
+/// `plain` as its text, each symbol checked against it as it is decoded and none written again
+/// (a second copy of the text was as large as the text: 165 MB of a tar stream's analysis).
+///
+/// # Errors
+/// As [`inflate`]; [`Error::Corrupt`] where the stream does not make exactly `plain`.
+pub fn inflate_tokens_of<'p>(data: &[u8], plain: &'p [u8]) -> Result<Stream<'p>, Error> {
+    let mut inflater = Inflater::<true, true>::new(data, plain.len(), Some(plain.len()));
+    inflater.against = plain;
+    let (s, _) = inflater.run()?;
+    Ok(Stream { plain: Cow::Borrowed(plain), consumed: s.consumed, tail_bits: s.tail_bits, blocks: s.blocks, tokens: s.tokens, long_258: s.long_258 })
 }
 
 /// The tokens of the raw deflate stream at the start of `data` (of at most `limit` bytes of
@@ -538,6 +552,9 @@ struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
     tokens: Vec<Token>,
     packed: Vec<u32>,
     long_258: bool,
+    /// With `RECORD` and `PACKED`: the text the stream must make, checked instead of written
+    /// ([`inflate_tokens_of`]).
+    against: &'a [u8],
 }
 
 impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
@@ -560,12 +577,13 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             limit,
             blocks: Vec::new(),
             tokens: Vec::new(),
-            packed: Vec::with_capacity(if PACKED { data.len().saturating_mul(3).min(1 << 26).min(limit) / 4 } else { 0 }),
+            packed: Vec::with_capacity(if PACKED && !RECORD { data.len().saturating_mul(3).min(1 << 26).min(limit) / 4 } else { 0 }),
             long_258: false,
+            against: &[],
         }
     }
 
-    fn run(mut self) -> Result<(Stream, Vec<u32>), Error> {
+    fn run(mut self) -> Result<(Stream<'static>, Vec<u32>), Error> {
         let mut tables: Option<Box<Tables>> = None;
         loop {
             self.bits.refill();
@@ -603,10 +621,13 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         let tail = (8 - used % 8) % 8;
         #[allow(clippy::cast_possible_truncation)]
         let tail_bits = if tail == 0 { 0 } else { self.bits.take(tail as u32) as u8 };
+        if RECORD && PACKED && self.len != self.against.len() {
+            return Err(Error::Corrupt);
+        }
         self.out.truncate(self.len);
         Ok((
             Stream {
-                plain: self.out,
+                plain: Cow::Owned(self.out),
                 consumed: used.div_ceil(8),
                 tail_bits,
                 blocks: self.blocks,
@@ -636,7 +657,11 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         // The bytes left in the bit buffer come first, then the data itself.
         let at = self.bits.used() / 8;
         let bytes = self.bits.data.get(at..at + len).ok_or(Error::Truncated)?;
-        if PACKED {
+        if PACKED && RECORD {
+            if self.against.get(self.len..self.len + len) != Some(bytes) {
+                return Err(Error::Corrupt);
+            }
+        } else if PACKED {
             #[allow(clippy::cast_possible_truncation)]
             self.packed.push(STORED | len as u32);
         } else {
@@ -770,7 +795,12 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
             }
             #[allow(clippy::cast_possible_truncation)]
             let byte = (e >> 16) as u8;
-            if PACKED {
+            if PACKED && RECORD {
+                if self.against.get(*pos) != Some(&byte) {
+                    return Err(Error::Corrupt);
+                }
+                self.tokens.push(Token::Literal(byte));
+            } else if PACKED {
                 self.packed.push(u32::from(byte));
             } else {
                 out[*pos] = byte;
@@ -804,6 +834,18 @@ impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
         }
         if !SAFE && len > self.limit - *pos {
             return Err(Error::Limit);
+        }
+        if PACKED && RECORD {
+            // The copy's text is the text `d` back (the whole text compared, so overlapping
+            // copies check as they repeat).
+            let to = *pos + len;
+            if to > self.against.len() || self.against[*pos..to] != self.against[*pos - d..to - d] {
+                return Err(Error::Corrupt);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            self.tokens.push(Token::Copy { len: len as u16, dist: d as u16 });
+            *pos += len;
+            return Ok(false);
         }
         if PACKED {
             #[allow(clippy::cast_possible_truncation)]
@@ -907,12 +949,12 @@ mod tests {
         // Stored block "abc", last.
         let stored = [0x01, 3, 0, 0xfc, 0xff, b'a', b'b', b'c'];
         let s = inflate_tokens(&stored, 100).expect("stored");
-        assert_eq!(s.plain, b"abc");
+        assert_eq!(&*s.plain, b"abc");
         assert_eq!(s.consumed, stored.len());
         // Fixed codes: zlib's output for "a" at level 1 ("4b 04 00").
         let fixed = [0x4b, 0x04, 0x00];
         let s = inflate_tokens(&fixed, 100).expect("fixed");
-        assert_eq!(s.plain, b"a");
+        assert_eq!(&*s.plain, b"a");
         assert_eq!(s.tokens, [Token::Literal(b'a')]);
         assert!(matches!(s.blocks[0].coding, Coding::Fixed));
     }
@@ -968,13 +1010,41 @@ mod tests {
             }
             .expect("inflates");
             assert!(s.plain == plain && s.consumed == stream.len(), "{size:?}");
-            assert!(s.plain.capacity() <= data.len().saturating_mul(MAX_RATIO).saturating_add(SLACK), "{size:?}");
+            assert!((match &s.plain { Cow::Owned(v) => v.capacity(), Cow::Borrowed(b) => b.len() }) <= data.len().saturating_mul(MAX_RATIO).saturating_add(SLACK), "{size:?}");
         }
         // A short stream in long data: room for it, not for what the data could inflate to.
         let small = crate::zlib::deflate(&plain[..1000], crate::zlib::Settings::default());
         let mut data = small.clone();
         data.resize(small.len() + (8 << 20), 0x55);
         let s = inflate(&data, 1 << 30).expect("inflates");
-        assert!(s.plain == plain[..1000] && s.plain.capacity() <= FIRST_ROOM + SLACK);
+        assert!(*s.plain == plain[..1000] && (match &s.plain { Cow::Owned(v) => v.capacity(), Cow::Borrowed(b) => b.len() }) <= FIRST_ROOM + SLACK);
+    }
+
+    /// Tokens taken against a given text are those taken with it written (stored, fixed and
+    /// dynamic blocks, text and long runs), and a text one byte off, or one byte longer or
+    /// shorter, is refused.
+    #[test]
+    fn tokens_of_a_given_text() {
+        let mut state = 7u32;
+        let plain: Vec<u8> = (0..400_000u32)
+            .map(|i| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if i % 9000 < 6000 { b"the quick brown fox "[(i % 20) as usize] } else if i % 9000 < 7000 { b'z' } else { (state >> 24) as u8 }
+            })
+            .collect();
+        for level in [0, 1, 6, 9] {
+            let stream = crate::zlib::deflate(&plain, crate::zlib::Settings { level, ..crate::zlib::Settings::default() });
+            let whole = inflate_tokens(&stream, 1 << 30).expect("inflates");
+            let given = inflate_tokens_of(&stream, &plain).expect("makes the text");
+            assert!(given.tokens == whole.tokens && given.blocks == whole.blocks && given.consumed == whole.consumed && given.long_258 == whole.long_258, "level {level}");
+            assert_eq!(*given.plain, plain[..]);
+            let mut off = plain.clone();
+            off[123_457] ^= 1;
+            assert_eq!(inflate_tokens_of(&stream, &off).map(|s| s.consumed), Err(Error::Corrupt), "level {level}");
+            assert!(inflate_tokens_of(&stream, &plain[..plain.len() - 1]).is_err(), "level {level}");
+            let mut longer = plain.clone();
+            longer.push(0);
+            assert!(inflate_tokens_of(&stream, &longer).is_err(), "level {level}");
+        }
     }
 }

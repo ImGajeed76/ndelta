@@ -59,12 +59,12 @@ fn analyse(raw: &[u8]) -> (Option<Settings>, usize, String, Vec<u8>) {
         if let Some(c) = r.chunks {
             let _ = write!(note, "pieces of {} dictionary {}", c.size, c.dictionary);
         }
-        return (Some(r.settings), 1, note, s.plain);
+        return (Some(r.settings), 1, note, s.plain.into_owned());
     }
     let tried = 0;
     let _ = mems;
     let _ = write!(note, " blocks={} kinds={} maxdist={max_dist} first={first_syms}", blocks.len(), kinds.iter().take(4).copied().collect::<String>());
-    (None, tried, note, s.plain)
+    (None, tried, note, s.plain.into_owned())
 }
 
 fn preflate_size(raw: &[u8]) -> Option<usize> {

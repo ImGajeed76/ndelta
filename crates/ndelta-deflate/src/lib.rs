@@ -12,7 +12,7 @@
 //! use ndelta_deflate::zlib::{Settings, Strategy, deflate};
 //! let plain = b"one two three, one two three, one two three".repeat(20);
 //! let stream = deflate(&plain, Settings::default());
-//! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain), Ok(plain));
+//! assert_eq!(ndelta_deflate::inflate::inflate(&stream, 1 << 20).map(|s| s.plain.into_owned()), Ok(plain));
 //! ```
 //!
 //! The crate is `no_std` (it needs `alloc`); the `std` feature (on by default) only adds a
