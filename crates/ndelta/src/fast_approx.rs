@@ -108,12 +108,15 @@ pub(crate) const DIFF_CONTEXTS: usize = 7;
 pub(crate) struct Model {
     /// Decode work counted for [`crate::tune::work`]: inexact copies and their bytes.
     #[cfg(feature = "knobs")]
-    work: core::cell::Cell<[u64; 2]>,
+    work: core::cell::Cell<[u64; 4]>,
     hot: [bool; 256],
     /// Context index of each byte: its rank among the hot bytes, the number of hot bytes for
     /// the others.
     hot_index: [u16; 256],
     hot_count: usize,
+    /// The hot set by nibbles ([`hot_mask`]): per low nibble, the high nibbles 0-7 and 8-15
+    /// that are hot with it, as bits.
+    hot_nibbles: [[u8; 16]; 2],
     used_repeats: usize,
     /// The start and end of a cached window, and which of its bytes are hot.
     hot_window: core::cell::Cell<(usize, usize, u64)>,
@@ -148,9 +151,63 @@ pub(crate) struct Model {
     predicted: core::cell::Cell<(usize, u32, Option<u32>)>,
 }
 
-/// The hot-byte mask of a refill (at most 64 bytes), outside the candidate loop.
+/// The hot-byte mask of a refill (at most 64 bytes), outside the candidate loop: bit `j` set
+/// where `bytes[j]` is hot. Sixteen bytes at a time by their nibbles where the processor has
+/// SSSE3 (byte shuffles; detected once), else byte by byte: the refills were a fifth of an x86
+/// delta's decoding at levels 1 and 2 (4.7 instructions a byte).
 #[inline(never)]
-fn hot_mask(hot: &[bool; 256], bytes: &[u8]) -> u64 {
+fn hot_mask(hot: &[bool; 256], nibbles: &[[u8; 16]; 2], bytes: &[u8]) -> u64 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if std::is_x86_feature_detected!("ssse3") {
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        // SAFETY: SSSE3 was detected above.
+        #[allow(unsafe_code)]
+        let mask = unsafe { hot_mask_ssse3(nibbles, chunks) };
+        // A tail means fewer than four chunks: its shift stays below 64.
+        return if tail.is_empty() { mask } else { mask | hot_mask_looked_up(hot, tail) << (16 * chunks.len()) };
+    }
+    let _ = nibbles;
+    hot_mask_looked_up(hot, bytes)
+}
+
+/// The hot-byte mask of `chunks` (at most four): a byte is hot where the bit of its high
+/// nibble (mod 8) is set in `nibbles[high / 8][low]`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "ssse3")]
+fn hot_mask_ssse3(nibbles: &[[u8; 16]; 2], chunks: &[[u8; 16]]) -> u64 {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_movemask_epi8, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi8,
+        _mm_shuffle_epi8, _mm_srli_epi16,
+    };
+    let load = |b: &[u8; 16]| {
+        let word = |at: usize| b[at..].first_chunk::<8>().map_or(0, |w| i64::from_le_bytes(*w));
+        _mm_set_epi64x(word(8), word(0))
+    };
+    let (low_half, high_half) = (load(&nibbles[0]), load(&nibbles[1]));
+    // The bit of each high nibble (mod 8).
+    let bit = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+    let (fifteen, eight) = (_mm_set1_epi8(15), _mm_set1_epi8(8));
+    let mut mask = 0;
+    for (k, chunk) in chunks.iter().enumerate() {
+        let x: __m128i = load(chunk);
+        let low = _mm_and_si128(x, fifteen);
+        let high = _mm_and_si128(_mm_srli_epi16(x, 4), fifteen);
+        let upper = _mm_cmpeq_epi8(_mm_and_si128(high, eight), eight);
+        let row = _mm_or_si128(
+            _mm_and_si128(upper, _mm_shuffle_epi8(high_half, low)),
+            _mm_andnot_si128(upper, _mm_shuffle_epi8(low_half, low)),
+        );
+        let want = _mm_shuffle_epi8(bit, high);
+        let hit = _mm_cmpeq_epi8(_mm_and_si128(row, want), want);
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // sixteen bits
+        let bits = u64::from(_mm_movemask_epi8(hit) as u16);
+        mask |= bits << (16 * k);
+    }
+    mask
+}
+
+/// [`hot_mask`] by looking each byte up in `hot`.
+fn hot_mask_looked_up(hot: &[bool; 256], bytes: &[u8]) -> u64 {
     let mut mask = 0;
     let (chunks, tail) = bytes.as_chunks::<8>();
     for (k, chunk) in chunks.iter().enumerate() {
@@ -205,9 +262,9 @@ fn next_context(prev: u8, before: u8) -> usize {
 #[cfg(feature = "knobs")]
 impl Drop for Model {
     fn drop(&mut self) {
-        let [n, bytes] = self.work.get();
+        let [n, bytes, cands, fields] = self.work.get();
         if n > 0 {
-            crate::tune::work::add("fapx", &[("inexact", n), ("inexact_bytes", bytes)]);
+            crate::tune::work::add("fapx", &[("inexact", n), ("inexact_bytes", bytes), ("cands", cands), ("fields", fields)]);
         }
     }
 }
@@ -234,10 +291,15 @@ impl Model {
         }
         Self {
             #[cfg(feature = "knobs")]
-            work: core::cell::Cell::new([0; 2]),
+            work: core::cell::Cell::new([0; 4]),
             hot,
             hot_index,
             hot_count: usize::from(n),
+            hot_nibbles: core::array::from_fn(|half| {
+                core::array::from_fn(|low| {
+                    (0..8).filter(|&h| hot[(8 * half + h) << 4 | low]).fold(0, |bits, h| bits | 1 << h)
+                })
+            }),
             used_repeats: repeats,
             hot_window: core::cell::Cell::new((usize::MAX / 2, usize::MAX / 2, 0)),
             words: [[0; WORDS]; 2],
@@ -386,7 +448,7 @@ impl Model {
             let (start, end, mut mask) = self.hot_window.get();
             if p < start || p >= end {
                 let end = (p + 64).min(copy_end).min(base.len());
-                mask = hot_mask(&self.hot, &base[p..end]);
+                mask = hot_mask(&self.hot, &self.hot_nibbles, &base[p..end]);
                 self.hot_window.set((p, end, mask));
                 let found = p + mask.trailing_zeros() as usize;
                 if mask != 0 {
@@ -949,8 +1011,8 @@ impl Model {
         let len = out.len();
         #[cfg(feature = "knobs")]
         {
-            let [n, bytes] = self.work.get();
-            self.work.set([n + 1, bytes + len as u64]);
+            let [n, bytes, cands, fields] = self.work.get();
+            self.work.set([n + 1, bytes + len as u64, cands, fields]);
         }
         let shift = diagonal_shift(src, at);
         let mut pending: Option<usize> = None;
@@ -1015,6 +1077,11 @@ impl Model {
                     #[allow(clippy::cast_possible_truncation)]
                     break (from + u as usize, 0);
                 }
+                #[cfg(feature = "knobs")]
+                {
+                    let w = self.work.get();
+                    self.work.set([w[0], w[1], w[2] + 1, w[3]]);
+                }
                 let (ctx, predicted) = self.here_context(base, src, c, len, (repeats, shift));
                 if rc.static_bit(probs[ctx]) {
                     break (c, 1 + usize::from(predicted));
@@ -1058,6 +1125,11 @@ impl Model {
     ) -> Result<usize, Error> {
         let len = out.len();
         let shift = diagonal_shift(src, at);
+        #[cfg(feature = "knobs")]
+        {
+            let w = self.work.get();
+            self.work.set([w[0], w[1], w[2], w[3] + 1]);
+        }
         let symbol = fields.symbol(0, context)?;
         if symbol >= FIELD_SYMBOLS {
             return Err(Error::Corrupt);
@@ -1185,6 +1257,31 @@ pub(crate) fn best_code(zeros: u64, ones: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
+    /// The hot-byte masks by nibbles equal those looked up, for random hot sets (all sizes)
+    /// and every refill length.
+    #[test]
+    fn hot_masks_by_nibbles_equal_looked_up() {
+        use super::{hot_mask, hot_mask_looked_up};
+        let mut state = 5u64;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state.to_le_bytes()[7]
+        };
+        for count in [0usize, 1, 2, 5, 13, 24, 40, 128, 255, 300] {
+            let mut hot = [false; 256];
+            for _ in 0..count {
+                hot[usize::from(next())] = true;
+            }
+            let nibbles: [[u8; 16]; 2] = core::array::from_fn(|half| {
+                core::array::from_fn(|low| (0..8).filter(|&h| hot[(8 * half + h) << 4 | low]).fold(0, |bits, h| bits | 1 << h))
+            });
+            for len in 0..=64 {
+                let bytes: alloc::vec::Vec<u8> = (0..len).map(|_| next()).collect();
+                assert_eq!(hot_mask(&hot, &nibbles, &bytes), hot_mask_looked_up(&hot, &bytes), "{count} {len}");
+            }
+        }
+    }
     #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn cached_hot_search_matches_bytes() {
