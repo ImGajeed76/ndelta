@@ -4569,6 +4569,14 @@ impl Sa<'_> {
 /// The suffix array of `base` and `new`, from `cell` if given, without the new data's long
 /// unchanged stretches ([`crate::sa::unchanged`], from the common prefix and suffix `edges`).
 fn suffix_array<'a>(base: &[u8], new: &[u8], edges: (usize, usize), cell: Option<&'a SaCell>, max_input: usize) -> Option<Sa<'a>> {
+    // Each caller's own limit first: the array depends only on the data where a limit admits
+    // it, but the bodies of a level chain ask with different limits (level 3's text array the
+    // whole [`crate::sa::MAX_INPUT`], levels 4-6 the input and a budget,
+    // [`Config::with_expansion`]), so a caller whose limit refuses the data must neither get
+    // the array nor leave the cell empty for the others, whichever thread asks first.
+    if base.len() + new.len() > max_input.min(crate::sa::MAX_INPUT) {
+        return None;
+    }
     let build = || {
         let left = if crate::tune::get("SAHELD", 1) == 1 { crate::sa::unchanged(base, new, edges, max_input) } else { Vec::new() };
         crate::sa::SaIndex::build(base, new, &left, max_input)
