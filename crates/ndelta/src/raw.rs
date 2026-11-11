@@ -63,7 +63,7 @@ pub(crate) fn encode(
                 literals: 0..0,
                 single: parts.len() == 1,
             };
-            i = write_ops(&mut w, base, new, start, ops, *cursor, edges);
+            i = write_ops(&mut w, base, new, start, ops, *cursor, edges, true);
             w.flush(new);
             (i - start, w.out)
         })
@@ -83,8 +83,24 @@ pub(crate) fn encode(
     out
 }
 
+/// Research (exec round 64): `parts` as [`encode`] takes them, written as one stream
+/// ([`RAW_BYTE`]): the windows' operations one after the other, base copies against one cursor.
+pub(crate) fn encode_one(base: &[u8], new: &[u8], parts: &[(usize, Ops)], edges: (usize, usize)) -> Vec<u8> {
+    let mut w = Writer { out: Vec::new(), cursor: 0, literals: 0..0, single: true };
+    let mut i = 0;
+    for (k, (cursor, ops)) in parts.iter().enumerate() {
+        i = write_ops(&mut w, base, new, i, ops, *cursor, edges, k + 1 == parts.len());
+    }
+    w.flush(new);
+    let mut out = vec![RAW_BYTE];
+    write_varint(&mut out, crate::size_diff(base, new));
+    out.extend_from_slice(&w.out);
+    out
+}
+
 /// Writes `ops`, the parse from the base cursor `cursor` of `new` from `i` on, and returns
-/// where they end.
+/// where they end; `last_part`: they end the stream.
+#[allow(clippy::too_many_arguments)]
 fn write_ops(
     w: &mut Writer,
     base: &[u8],
@@ -93,6 +109,7 @@ fn write_ops(
     ops: &Ops,
     cursor: usize,
     (prefix, suffix): (usize, usize),
+    last_part: bool,
 ) -> usize {
     let mut st = State::at(cursor);
     let end = i + ops.iter().map(|op| op.1).sum::<usize>();
@@ -132,7 +149,7 @@ fn write_ops(
                                 same += exact(stop - i);
                             }
                         }
-                        let last = i + k + same == end;
+                        let last = last_part && i + k + same == end;
                         if same >= MIN_RAW_COPY || (same > 0 && k + same == len && (same > 1 || last || !w.single)) {
                             w.base_copy(new, from + k, same, last);
                             k += same;
@@ -143,7 +160,7 @@ fn write_ops(
                         }
                     }
                 } else if let Src::Target(dist) = src {
-                    w.target_copy(new, dist, len, i + len == end);
+                    w.target_copy(new, dist, len, last_part && i + len == end);
                 }
                 st.apply(src, len);
             }

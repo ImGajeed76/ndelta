@@ -2150,7 +2150,7 @@ const DEX_LAYER_WORK: u64 = 60;
 /// Everything of [`encode_with`] but the coding of filtered inputs.
 fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     if options.tuned().level == 0 {
-        return Unfiltered::Done((encode_raw(base, new, options), None));
+        return Unfiltered::Done((encode_raw(base, new, options, false), None));
     }
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps())
         // Level 4 (level 5's parse once) is for faster encodes: not the ARM64 code with the
@@ -2389,7 +2389,9 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
     if new.len() < RAW_PIECES_MIN || delta.len() * RAW_SHARE > new.len() {
         return delta;
     }
-    let raw = encode_raw(base, new, options);
+    // Research (exec round 64, `NDT_RAWPLAN`): the pieces check below reads only raw written as
+    // one stream, so the alternative is that one (no plan from the worker count).
+    let raw = encode_raw(base, new, options, tune::get("RAWPLAN", tune::get("PLAN", 0)) != 0);
     if raw.len() <= delta.len() + delta.len().checked_div(tune::get("RAWTIE", JOIN_MARGIN)).unwrap_or(0)
         && matches!(raw::pieces(base, &raw, usize::MAX), Ok(Some(_)))
     {
@@ -2402,6 +2404,12 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
 /// [`raw_if_faster`] applies from this size of new data, to deltas at most `1 / RAW_SHARE` of
 /// it.
 const RAW_PIECES_MIN: usize = 256 << 10;
+/// Research (exec round 64): the logical jobs of the data-defined raw plan (`NDT_RAWPLAN=2`).
+const RAW_PLAN_JOBS: usize = 8;
+/// Bytes a segment of segmented raw output adds at most against one stream: its two length
+/// varints (at most 10 bytes each for any slice) and its first base copy's offset from cursor 0
+/// rather than from the cursor before (at most 10).
+const RAW_SEGMENT_FRAMING: usize = 30;
 const RAW_SHARE: usize = 64;
 
 /// The places where `a` and `b` differ (runs of differing bytes, and their lengths), counted
@@ -2676,7 +2684,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, (
 
 /// Level 0: the fastest level's parse, written raw ([`raw`]); large inputs are parsed in
 /// windows on all threads, as level 1 parses them.
-fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool) -> Vec<u8> {
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     // One changed region of a few bytes: a splice, decoded with two copies (the raw operations
@@ -2696,17 +2704,26 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         threads,
     );
     let textual = shared.looks_textual(new);
-    let (threads, missing) = if textual { shared.work_threads(new, threads) } else { (threads, 0) };
+    // Research (exec round 64, `NDT_RAWPLAN`): the plan (segments, windows) from the data and a
+    // logical job count, the workers only running it: 1 the serial plan, 2 [`RAW_PLAN_JOBS`].
+    // It follows `NDT_PLAN` ([`plan_jobs`]) unless set: S = `NDT_PLAN=1`, D = `NDT_PLAN=2`.
+    let plan = match tune::get("RAWPLAN", tune::get("PLAN", 0)) {
+        _ if whole => 1,
+        1 => 1,
+        2..=4 => RAW_PLAN_JOBS,
+        _ => threads,
+    };
+    let (plan, missing) = if textual { shared.work_threads(new, plan) } else { (plan, 0) };
     let min_log = if textual { MIN_SEGMENT_LOG } else { MIN_BINARY_SEGMENT_LOG };
-    let segment = 1usize << (new.len() / (2 * threads).max(1)).max(1).ilog2().max(min_log);
-    let split = threads > 1 && new.len() >= 2 * segment;
+    let segment = 1usize << (new.len() / (2 * plan).max(1)).max(1).ilog2().max(min_log);
+    let split = plan > 1 && new.len() >= 2 * segment;
     // Text the level would parse as one stream, parsed instead in windows that also copy from
     // the new data before them, as level 1 does where that pays ([`prefixed_text`]), and
     // written as one stream.
     // (Where the level splits text in segments, prefixed windows were 0.7-10.8% smaller and
     // 1.0-1.38x slower: fair12-14 0->4 pairs of 4-22 MB on two threads.)
     let prefixed = (textual && !split)
-        .then(|| prefixed_starts(new, &shared, threads, missing))
+        .then(|| prefixed_starts(new, &shared, plan, missing))
         .flatten()
         .and_then(|(starts, cursors)| shared.prefixed_raw_ops(new, &starts, &cursors, threads));
     let parts = if let Some(ops) = prefixed {
@@ -2721,7 +2738,26 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     } else {
         vec![(0, shared.raw_ops(new, 0, 0))]
     };
-    let raw = raw::encode(base, new, &parts, (prefix, suffix));
+    // Research (`NDT_RAWPLAN=3`): windows written as one stream where that one decodes as
+    // pieces (the direct path), else segmented.
+    let raw = if parts.len() > 1 && tune::get("RAWPLAN", tune::get("PLAN", 0)) == 3 {
+        let one = raw::encode_one(base, new, &parts, (prefix, suffix));
+        if matches!(raw::pieces(base, &one, usize::MAX), Ok(Some(_))) { one } else { raw::encode(base, new, &parts, (prefix, suffix)) }
+    } else if parts.len() > 1 && tune::get("RAWPLAN", tune::get("PLAN", 0)) == 4 {
+        // Research (`NDT_RAWPLAN=4`): segmented, unless one stream is smaller by the near tie
+        // (`1/JOIN_MARGIN`). One stream saves at most the segments' framing and each first
+        // operation's base offset ([`RAW_SEGMENT_FRAMING`] each), so it is written only for
+        // deltas where that can be the margin.
+        let segmented = raw::encode(base, new, &parts, (prefix, suffix));
+        if segmented.len() <= RAW_SEGMENT_FRAMING * parts.len() * JOIN_MARGIN {
+            let one = raw::encode_one(base, new, &parts, (prefix, suffix));
+            if one.len() + one.len() / JOIN_MARGIN < segmented.len() { one } else { segmented }
+        } else {
+            segmented
+        }
+    } else {
+        raw::encode(base, new, &parts, (prefix, suffix))
+    };
     if inserted <= SPLICE_MAX {
         let simple = splice(base, new, prefix, suffix);
         if simple.len() <= raw.len() {
