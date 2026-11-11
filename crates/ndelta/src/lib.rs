@@ -1027,8 +1027,10 @@ impl Options {
         Self { expanded_from: if self.expanded_from == 0 { len } else { self.expanded_from }, ..self }
     }
 
-    /// Threads to use for large inputs; 0 (the default) uses every available core. Inputs
-    /// of 8 MiB or more are split into segments that are coded, and decoded, in parallel.
+    /// Threads to use; 0 (the default) uses every available core. Large inputs are split into
+    /// segments that are coded, and decoded, in parallel, and where that pays the split follows
+    /// the thread count: the delta can then differ with it (it decodes the same either way). For
+    /// deltas that are the same on every machine, give a count.
     #[must_use]
     pub const fn threads(self, threads: usize) -> Self {
         Self { threads, ..self }
@@ -2974,6 +2976,13 @@ pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error
 
 /// Like [`decode`], but refuses deltas that would produce more than `limit` bytes (this one,
 /// or one of a history it needs) before doing their work.
+///
+/// The limit bounds the output, not the time. Decoding takes about as long as the output is
+/// large, except where the delta has the decoder compress data again as the tool that made it
+/// did: zstd frames of that tool's high levels and xz streams at a few MB/s (deflate faster). So a
+/// delta near a limit of gigabytes can keep a decoder busy for minutes. The memory beyond the
+/// output is the decoder's tables (a few MB at levels 4-6) and, after a history, the versions
+/// it rebuilds (each within the limit).
 ///
 /// # Errors
 ///

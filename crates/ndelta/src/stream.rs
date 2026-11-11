@@ -721,7 +721,8 @@ fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 
 /// Encodes the `new_len` bytes read from `new` as a delta against `base`, writing it to
 /// `out`, with bounded memory. Returns the delta's size. Inputs small enough to be worth
-/// comparing as a whole are encoded in memory, exactly as [`crate::encode_with`] would.
+/// comparing as a whole are encoded in memory, exactly as [`crate::encode_with`] would; larger
+/// ones window by window, without the archive and executable layers.
 ///
 /// # Errors
 ///
@@ -1198,6 +1199,10 @@ fn undo_in_order(
 /// Decodes a delta read from `delta` against `base`, writing the rebuilt data to `out` with
 /// bounded memory for segmented (large) deltas. Returns the number of bytes written.
 ///
+/// It decodes every delta [`crate::decode`] decodes against one version, to the same bytes (a
+/// delta made after a history needs [`crate::decode`] with the history), and [`crate::decode`]
+/// decodes every delta [`encode_stream`] writes.
+///
 /// # Errors
 ///
 /// Returns reading or writing errors, and `InvalidData` if the delta is malformed or does
@@ -1207,7 +1212,8 @@ pub fn decode_stream(base: &[u8], delta: impl Read, out: impl Write) -> io::Resu
 }
 
 /// [`decode_stream`] that refuses deltas rebuilding more than `limit` bytes before decoding
-/// them, as [`crate::decode_with_limit`] does: a few bytes of delta can describe gigabytes.
+/// them, as [`crate::decode_with_limit`] does: a few bytes of delta can describe gigabytes. The
+/// limit bounds the output, not the time (see [`crate::decode_with_limit`]).
 ///
 /// # Errors
 ///

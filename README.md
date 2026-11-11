@@ -151,6 +151,14 @@ from untrusted sources, use a limit: `decode_with_limit` or `decode_stream_with_
 library, or `--max-output` on the command line (`ndelta decode --max-output 2G …`). These refuse
 an oversized delta before decoding it.
 
+The limit bounds the output, not the time. Decoding takes about as long as the output is large,
+except where the delta has the decoder compress data again as the tool that made it did: zstd
+frames of that tool's high levels and xz streams go at a few MB/s. A delta near a limit of
+gigabytes can keep a decoder busy for minutes, so a server should also bound the time it gives one.
+The format has no check of the base: a delta decoded against the wrong file usually fails (as
+truncated or corrupt), but one that only splices the base can decode to wrong data. Check the
+result where that matters.
+
 ### Features
 
 `std` is on by default. It adds threads, the streaming functions (`encode_stream`,
@@ -171,6 +179,7 @@ can build only what their files need:
 | `base64` | long base64 runs (notebook images, e-mail attachments) decoded first | 8 KB |
 | `fonts` | TrueType outlines split into streams by field (as WOFF2 does) before the delta | 43 KB |
 | `cm` | level 6's context-mixing literal coder (without it level 6 codes literals as level 5 does) | 17 KB |
+| `words` | text rewritten with the base's own vocabulary before the delta (levels 5 and 6) | about 9 KB |
 
 The core is always built: levels 0–6 and the filters for executables. It takes 0.52 MB of decoder
 with `std` and 0.42 MB without; the per-feature sizes are from 2026-10-29. With every feature, the
@@ -180,9 +189,9 @@ gzipped).
 
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`. To
 write deltas for such a decoder, switch the feature off in the encoder: `Options::containers`,
-`::corrections`, `::xz`, `::zstd`, `::jvm`, `::base64`, `::cm` and `::fonts`, or `--no-…` on
-the command line. `knobs`, off by default, reads research switches from `NDT_*` environment
-variables.
+`::corrections`, `::xz`, `::zstd`, `::jvm`, `::base64`, `::cm`, `::fonts` and `::words`, or
+`--no-…` on the command line (for all but `words`). `knobs`, off by default, reads research
+switches from `NDT_*` environment variables.
 
 ### Platforms
 
