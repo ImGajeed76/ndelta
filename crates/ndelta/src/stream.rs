@@ -417,12 +417,13 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// How many of the pending segments a round of up to `threads` may take: none from the
-    /// first one of a planned group, or from the one holding a header not yet read in full.
-    fn round_size(&self, pending: &VecDeque<(usize, Cow<'_, [u8]>)>, threads: usize) -> usize {
+    /// How many of the pending segments a round of up to `jobs` (logical, [`crate::plan_jobs`])
+    /// may take: none from the first one of a planned group, or from the one holding a header
+    /// not yet read in full.
+    fn round_size(&self, pending: &VecDeque<(usize, Cow<'_, [u8]>)>, jobs: usize) -> usize {
         let waiting = self.waiting.map_or(usize::MAX, |at| at / self.segment * self.segment);
         let limit = self.groups.front().map_or(usize::MAX, |g| g.start).min(waiting);
-        pending.iter().take(threads).take_while(|p| p.0 < limit).count()
+        pending.iter().take(jobs).take_while(|p| p.0 < limit).count()
     }
 
     /// The group for `entry` (local header at `at`, data ending at `data_end`), if it is a
@@ -763,8 +764,14 @@ fn encode_stream_from(
         return Ok(delta.len() as u64);
     }
     let threads = options.thread_count();
+    // Rounds (their segments, the base window they place and its size) are planned for the
+    // logical jobs ([`crate::plan_jobs`]), not the workers, which only code them.
+    let plan = crate::plan_jobs(threads).max(1);
     let cfg = options.tuned().config();
-    let span = BASE_WINDOW.max(ROUNDS_PER_WINDOW * threads.max(1) * segment);
+    // Research (core round 33): the window and the rounds a window holds can be made small
+    // (`NDT_STREAMWIN` bytes, `NDT_STREAMROUNDS`), so that a small base takes the located path.
+    let base_window = crate::tune::get("STREAMWIN", BASE_WINDOW);
+    let span = base_window.max(crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW) * plan * segment);
     let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);
@@ -794,7 +801,7 @@ fn encode_stream_from(
         let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
         let mut walker = Walker::new(base, options);
         loop {
-            reader.fill(threads.max(1))?;
+            reader.fill(plan)?;
             let Some(&(first, _)) = reader.pending.front() else { break };
             walker.walk(&reader.pending);
             // An archive entry that starts in the next segment is coded on its own; segments
@@ -819,7 +826,7 @@ fn encode_stream_from(
                 written += coded.len() as u64;
                 continue;
             }
-            let mut take = walker.round_size(&reader.pending, threads.max(1));
+            let mut take = walker.round_size(&reader.pending, plan);
             // The walker waits on a header the segments read so far end in the middle of: one
             // more segment, unless the stream ends here (then the header is not a zip's).
             if take == 0 {
@@ -841,7 +848,7 @@ fn encode_stream_from(
             }
             drop(shared);
             // The next round is read while this one is coded.
-            reader.fill(threads.max(1))?;
+            reader.fill(plan)?;
             if let Some(done) = &here {
                 work_queued(&job_queue, done);
             }

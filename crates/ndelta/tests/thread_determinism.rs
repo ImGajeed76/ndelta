@@ -138,3 +138,52 @@ fn container_probe() {
     let new = edits(&base, 8191);
     check("container probe", &pdf(&base), &pdf(&new));
 }
+
+/// Streamed encodes of a base larger than the stream's base window: the rounds (their segments,
+/// the window they place) come from the plan, not the workers (core round 33). Real windows are
+/// 2 GiB; with the knobs build's `NDT_STREAMWIN` / `NDT_STREAMROUNDS` small (16 MiB, 1), a 96 MiB
+/// base takes the same located, windowed path. Run with them set and `NDT_PLAN` 1 or 2.
+#[cfg(feature = "knobs")]
+#[test]
+#[ignore = "core r33: streaming rounds from the plan; set NDT_STREAMWIN=16777216 NDT_STREAMROUNDS=1"]
+fn streaming_rounds() {
+    let _case = CASE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = binary(96 << 20);
+    let mut new = Vec::with_capacity(40 << 20);
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    // Base slices out of order, edited every few KiB, with new bytes between them.
+    while new.len() < 40 << 20 {
+        let at = usize::try_from(next() % (90 << 20)).expect("fits");
+        let len = (1 << 20) + usize::try_from(next() % (3 << 20)).expect("fits");
+        let start = new.len();
+        new.extend_from_slice(&base[at..at + len]);
+        for k in (start..new.len()).step_by(4093) {
+            new[k] ^= 0x5a;
+        }
+        new.extend((0..512).flat_map(|_| next().to_le_bytes()));
+    }
+    new.truncate(40 << 20);
+    let mut differences = Vec::new();
+    for level in [1, 3] {
+        let encode = |threads| {
+            let mut delta = Vec::new();
+            ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut delta, ndelta::Options::level(level).threads(threads)).expect("encode");
+            delta
+        };
+        let reference = encode(1);
+        let parallel = encode(8);
+        if parallel != reference {
+            differences.push((level, reference.len(), parallel.len()));
+        }
+        let mut back = Vec::new();
+        ndelta::decode_stream(&base, &reference[..], &mut back, ndelta::DecodeOptions::default()).expect("decode");
+        assert!(back == new, "level {level}: round trip");
+    }
+    assert!(differences.is_empty(), "streaming_rounds: (level, one worker, eight) {differences:?}");
+}
