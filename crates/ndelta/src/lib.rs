@@ -2480,7 +2480,8 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     } else {
         1
     };
-    let sa = encode::SaCell::new();
+    // One suffix array for the chain, over its own level's limit ([`encode::SaCell`]).
+    let sa = encode::SaCell::new(options.config().sa_max());
     let over_cap: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
     // Set-aside codings only where the chain weighs times (above the default level), and, as a
     // research option, for the fastest level's body (level 1's own, level 2's of binary data) its

@@ -4548,8 +4548,22 @@ pub(crate) enum Layout {
 /// The suffix array of one base and new data, built by the first parse that asks for it and
 /// lent to the others: the levels above the default also code the levels below them, each
 /// with match structures of its own, and the array depends only on the data (level 5 on 2 KB
-/// of text built it twice, 53% of the encode).
-pub(crate) type SaCell = crate::sync::Once<Option<crate::sa::SaIndex>>;
+/// of text built it twice, 53% of the encode). Whether there is one is the chain's decision,
+/// made before any body runs (`limit`, its own level's input limit), not the first asker's:
+/// the bodies ask with different limits (level 3's text array the whole
+/// [`crate::sa::MAX_INPUT`], levels 4-6 the input and a budget, [`Config::with_expansion`]),
+/// and on several threads whichever asked first decided for all. The chain's level asks first
+/// on one thread, so this is that thread's array.
+pub(crate) struct SaCell {
+    cell: crate::sync::Once<Option<crate::sa::SaIndex>>,
+    limit: usize,
+}
+
+impl SaCell {
+    pub(crate) const fn new(limit: usize) -> Self {
+        Self { cell: crate::sync::Once::new(), limit }
+    }
+}
 
 /// A parse's suffix array: its own, or one lent from a [`SaCell`].
 enum Sa<'a> {
@@ -4568,21 +4582,15 @@ impl Sa<'_> {
 
 /// The suffix array of `base` and `new`, from `cell` if given, without the new data's long
 /// unchanged stretches ([`crate::sa::unchanged`], from the common prefix and suffix `edges`).
+/// From `cell`, it is built over the cell's limit, not the caller's `max_input`.
 fn suffix_array<'a>(base: &[u8], new: &[u8], edges: (usize, usize), cell: Option<&'a SaCell>, max_input: usize) -> Option<Sa<'a>> {
-    // Each caller's own limit first: the array depends only on the data where a limit admits
-    // it, but the bodies of a level chain ask with different limits (level 3's text array the
-    // whole [`crate::sa::MAX_INPUT`], levels 4-6 the input and a budget,
-    // [`Config::with_expansion`]), so a caller whose limit refuses the data must neither get
-    // the array nor leave the cell empty for the others, whichever thread asks first.
-    if base.len() + new.len() > max_input.min(crate::sa::MAX_INPUT) {
-        return None;
-    }
+    let max_input = cell.map_or(max_input, |c| c.limit);
     let build = || {
         let left = if crate::tune::get("SAHELD", 1) == 1 { crate::sa::unchanged(base, new, edges, max_input) } else { Vec::new() };
         crate::sa::SaIndex::build(base, new, &left, max_input)
     };
     match cell {
-        Some(cell) => cell.get_or_init(build).as_ref().map(Sa::Lent),
+        Some(cell) => cell.cell.get_or_init(build).as_ref().map(Sa::Lent),
         None => build().map(Sa::Own),
     }
 }
