@@ -33,7 +33,65 @@ fn invalid(e: Error) -> io::Error {
 
 /// A segment to decode: base cursor, layout, body, the length it rebuilds and the part of the
 /// base it is decoded against.
-type Segment = (usize, u64, Vec<u8>, usize, core::ops::Range<usize>);
+type Segment<'a> = (usize, u64, Cow<'a, [u8]>, usize, core::ops::Range<usize>);
+
+/// Where a stream decode reads its delta: a reader, or memory the program holds for this decode
+/// only (a file it mapped), whose segment bodies are decoded where they are, not copied, and
+/// whose parts read for the last time are given back ([`crate::set_input_release`]).
+enum Source<'a, 'r> {
+    Reader(&'r mut dyn Read),
+    Mapped { all: &'a [u8], at: usize },
+}
+
+impl Read for Source<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Reader(reader) => reader.read(buf),
+            Self::Mapped { all, at } => {
+                let n = (&all[*at..]).read(buf)?;
+                *at += n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl<'a> Source<'a, '_> {
+    /// Where the next byte is (of a mapped delta).
+    fn at(&self) -> usize {
+        match self {
+            Self::Reader(_) => 0,
+            Self::Mapped { at, .. } => *at,
+        }
+    }
+
+    /// The next `len` bytes, fewer only at the end ([`read_window`]).
+    fn window(&mut self, len: usize) -> io::Result<Cow<'a, [u8]>> {
+        match self {
+            Self::Reader(reader) => read_window(reader, len).map(Cow::Owned),
+            Self::Mapped { all, at } => {
+                let from = *at;
+                *at = all.len().min(from.saturating_add(len));
+                Ok(Cow::Borrowed(&all[from..*at]))
+            }
+        }
+    }
+
+    /// The delta from `mark` (an earlier [`Source::at`]) to its end; of a reader, `read` (the bytes
+    /// read since) and the rest.
+    fn rest(&mut self, mark: usize, mut read: Vec<u8>) -> io::Result<Cow<'a, [u8]>> {
+        match self {
+            Self::Reader(reader) => {
+                reader.read_to_end(&mut read)?;
+                Ok(Cow::Owned(read))
+            }
+            Self::Mapped { all, at } => {
+                *at = all.len();
+                Ok(Cow::Borrowed(&all[mark..]))
+            }
+        }
+    }
+}
 
 /// Bases up to this size are indexed whole; larger ones a window this large at a time, and at
 /// least `ROUNDS_PER_WINDOW` rounds of new data (in tests 8 MiB, so small inputs take that path).
@@ -858,7 +916,7 @@ pub fn decode_stream_mut(base: &mut [u8], delta: impl Read, out: impl Write) -> 
 pub fn decode_stream_mut_with_limit(
     base: &mut [u8],
     mut delta: impl Read,
-    mut out: impl Write,
+    out: impl Write,
     limit: usize,
 ) -> io::Result<u64> {
     let mut version = [0u8];
@@ -868,6 +926,11 @@ pub fn decode_stream_mut_with_limit(
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
+    decode_filtered_whole(base, &whole, out, limit)
+}
+
+/// [`decode_stream_mut_with_limit`] of the filtered delta `whole`, in memory.
+fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, limit: usize) -> io::Result<u64> {
     let (choice, inner) = filter::split(&whole[1..]).map_err(invalid)?;
     if choice.filter == filter::MACHO_SIGNATURE {
         let (tables, inner) = crate::signed_inner(inner).map_err(invalid)?;
@@ -880,7 +943,7 @@ pub fn decode_stream_mut_with_limit(
         if inner.first().is_some_and(|&b| b & 3 == 0b10)
             && crate::read_varint(inner).is_ok_and(|(head, _)| (head >> 2) & 3 == crate::LAYOUT_SEGMENTED)
         {
-            return decode_stream_signed(base, &mut &inner[..], &mut out, limit, Some(&signing));
+            return decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut out, limit, Some(&signing));
         }
         if inner.first() == Some(&filter::FILTER_BYTE)
             && let Some(written) = decode_filtered(base, inner, &mut out, limit, Some(&signing))?
@@ -891,10 +954,10 @@ pub fn decode_stream_mut_with_limit(
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
-    if let Some(written) = decode_filtered(base, &whole, &mut out, limit, None)? {
+    if let Some(written) = decode_filtered(base, whole, &mut out, limit, None)? {
         return Ok(written);
     }
-    let data = crate::decode_one_mut(base, &whole, limit).map_err(invalid)?;
+    let data = crate::decode_one_mut(base, whole, limit).map_err(invalid)?;
     out.write_all(&data)?;
     Ok(data.len() as u64)
 }
@@ -1142,26 +1205,41 @@ pub fn decode_stream(base: &[u8], delta: impl Read, out: impl Write) -> io::Resu
 ///
 /// As [`decode_stream`], with `InvalidData` carrying [`Error::TooLarge`] for such deltas.
 pub fn decode_stream_with_limit(base: &[u8], mut delta: impl Read, mut out: impl Write, limit: usize) -> io::Result<u64> {
-    decode_stream_signed(base, &mut delta, &mut out, limit, None)
+    decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, limit, None)
+}
+
+/// [`decode_stream_mut_with_limit`] for a delta the program holds in memory for this decode only,
+/// as a file it mapped: segments are decoded where they are in `delta` rather than copied, and
+/// the parts read for the last time go to the function [`crate::set_input_release`] set (the
+/// program may give their pages back: the decoder does not read them again).
+///
+/// # Errors
+///
+/// As [`decode_stream_with_limit`].
+pub fn decode_mapped_mut_with_limit(base: &mut [u8], delta: &[u8], mut out: impl Write, limit: usize) -> io::Result<u64> {
+    if delta.first() == Some(&filter::FILTER_BYTE) {
+        return decode_filtered_whole(base, delta, out, limit);
+    }
+    decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, &mut out, limit, None)
 }
 
 /// [`decode_stream_with_limit`], with the workers hashing the pages of `sign` in the segments
 /// they decode.
 fn decode_stream_signed(
     base: &[u8],
-    mut delta: &mut dyn Read,
+    delta: &mut Source<'_, '_>,
     mut out: &mut dyn Write,
     limit: usize,
     sign: Option<&Signing>,
 ) -> io::Result<u64> {
+    let mark = delta.at();
     let mut version = [0u8];
     delta.read_exact(&mut version)?;
     if version[0] == crate::raw::RAW_BYTE {
         // Level 0 without copies from the new data: written straight from base and delta, without
         // building the new data in memory (on small edits of MB-sized files, allocating and
         // zeroing that memory was most of the time).
-        let mut whole = version.to_vec();
-        delta.read_to_end(&mut whole)?;
+        let whole = delta.rest(mark, version.to_vec())?;
         if let Some(pieces) = crate::raw::pieces(base, &whole, limit).map_err(invalid)? {
             // One by one: pieces of 64 bytes and more on average, which the writer's buffer
             // gathers more cheaply than the system takes them as many (vectored).
@@ -1178,11 +1256,10 @@ fn decode_stream_signed(
     }
     if version[0] & 3 != 0b10 {
         // Layers, the history and splices (bit-packed headers) are decoded whole.
-        let mut whole = version.to_vec();
-        delta.read_to_end(&mut whole)?;
+        let whole = delta.rest(mark, version.to_vec())?;
         return write_holed(base, &whole, limit, out);
     }
-    let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut delta))?;
+    let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut *delta))?;
     let mut head_bytes = Vec::new();
     write_varint(&mut head_bytes, head);
     let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
@@ -1191,11 +1268,11 @@ fn decode_stream_signed(
     }
     let segmented = (head >> 2) & 3 == crate::LAYOUT_SEGMENTED;
     if !segmented {
-        let mut rest = head_bytes;
-        delta.read_to_end(&mut rest)?;
+        let rest = delta.rest(mark, head_bytes)?;
         return write_holed(base, &rest, limit, out);
     }
-    let log = read_varint_io(&mut delta)?;
+    let release = matches!(delta, Source::Mapped { .. });
+    let log = read_varint_io(&mut *delta)?;
     if !(16..=40).contains(&log) {
         return Err(invalid(Error::Corrupt));
     }
@@ -1215,17 +1292,17 @@ fn decode_stream_signed(
             return Ok(None);
         }
         // As the in-memory decoder: a segment cannot start past the end of the base.
-        let cursor = usize::try_from(read_varint_io(&mut delta)?)
+        let cursor = usize::try_from(read_varint_io(&mut *delta)?)
             .ok()
             .filter(|&c| c <= base.len())
             .ok_or_else(|| invalid(Error::Corrupt))?;
-        let word = read_varint_io(&mut delta)?;
+        let word = read_varint_io(&mut *delta)?;
         let (units, layout) = if word & 3 == crate::LAYOUT_SEGMENTED {
-            let units = usize::try_from(read_varint_io(&mut delta)?)
+            let units = usize::try_from(read_varint_io(&mut *delta)?)
                 .ok()
                 .filter(|&u| u <= (new_len - at).div_ceil(segment))
                 .ok_or_else(|| invalid(Error::Corrupt))?;
-            let layout = read_varint_io(&mut delta)?;
+            let layout = read_varint_io(&mut *delta)?;
             if !crate::group_valid(units, layout) {
                 return Err(invalid(Error::Corrupt));
             }
@@ -1236,24 +1313,28 @@ fn decode_stream_signed(
         if word >> 2 > max_body * units as u64 {
             return Err(invalid(Error::Corrupt));
         }
-        let body = read_window(
-            &mut delta,
-            usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?,
-        )?;
+        let body = delta.window(usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?)?;
         if body.len() as u64 != word >> 2 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let len = units.saturating_mul(segment).min(new_len - at);
         at += len;
-        if layout == crate::LAYOUT_SEGMENTED
-            && let Some((slice, parts)) = crate::archive_segments(base.len(), &body, len, cursor)
-        {
-            inner.extend(parts.into_iter().map(|(c, layout, body, n)| (c, layout, body.to_vec(), n, slice.clone())));
-            return Ok(inner.pop_front());
+        if layout == crate::LAYOUT_SEGMENTED {
+            // Parts of a mapped body stay where they are.
+            let parts = match &body {
+                Cow::Borrowed(whole) => crate::archive_segments(base.len(), whole, len, cursor)
+                    .map(|(slice, parts)| (slice, parts.into_iter().map(|(c, l, b, n)| (c, l, Cow::Borrowed(b), n)).collect::<Vec<_>>())),
+                Cow::Owned(whole) => crate::archive_segments(base.len(), whole, len, cursor)
+                    .map(|(slice, parts)| (slice, parts.into_iter().map(|(c, l, b, n)| (c, l, Cow::Owned(b.to_vec()), n)).collect())),
+            };
+            if let Some((slice, parts)) = parts {
+                inner.extend(parts.into_iter().map(|(c, layout, body, n)| (c, layout, body, n, slice.clone())));
+                return Ok(inner.pop_front());
+            }
         }
         Ok(Some((cursor, layout, body, len, 0..base.len())))
     };
-    decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign)?;
+    decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign, release)?;
     Ok(new_len as u64)
 }
 
@@ -1278,13 +1359,16 @@ fn decode_ahead(threads: usize, segment: usize) -> usize {
 }
 
 /// Decodes the segments `next` reads (`segments` of `segment` bytes), in parallel, writing them
-/// to `out` in order (the workers hashing the pages of `sign` in them).
-fn decode_in_order(
+/// to `out` in order (the workers hashing the pages of `sign` in them). With `release`, the
+/// bodies are a mapped delta's ([`Source::Mapped`]): each is given back once decoded, and the
+/// decoders give back the parts they have read for the last time as they go.
+fn decode_in_order<'a>(
     base: &[u8],
-    mut next: impl FnMut() -> io::Result<Option<Segment>>,
+    mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
     out: &mut dyn Write,
     (segments, segment): (usize, usize),
     sign: Option<&Signing>,
+    release: bool,
 ) -> io::Result<()> {
     // The first segments, read ahead, say how long a segment takes to decode.
     let cap = crate::decode_thread_cap(segments);
@@ -1301,9 +1385,13 @@ fn decode_in_order(
         None => next(),
     };
     if threads == 1 {
+        let _scope = release.then(crate::ReleaseScope::new);
         let mut buffer = Vec::new();
         while let Some((cursor, layout, body, len, slice)) = next()? {
             buffer = decode_segment(&base[slice], &body, layout, len, cursor, buffer).map_err(invalid)?;
+            if release {
+                crate::release_input(&body);
+            }
             out.write_all(&buffer)?;
         }
         return Ok(());
@@ -1313,7 +1401,7 @@ fn decode_in_order(
     // workers idle, took as long as decoding it (L1 to a file 0.17 s, to /dev/null 0.09).
     let ahead = decode_ahead(threads, segment);
     let buffers = crate::Buffers::default();
-    let (jobs, queue) = mpsc::channel::<(usize, usize, Segment)>();
+    let (jobs, queue) = mpsc::channel::<(usize, usize, Segment<'a>)>();
     let queue = Mutex::new(queue);
     std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
@@ -1333,6 +1421,7 @@ fn decode_in_order(
                             workers += 1;
                             let (queue, results) = (&queue, results.clone());
                             scope.spawn(move || {
+                                let _scope = release.then(crate::ReleaseScope::new);
                                 loop {
                                     let job = queue
                                         .lock()
@@ -1349,6 +1438,9 @@ fn decode_in_order(
                                         cursor,
                                         buffers.take(),
                                     );
+                                    if release {
+                                        crate::release_input(&body);
+                                    }
                                     if let (Some(sign), Ok(part)) = (sign, &part) {
                                         sign.hash_inside(at, part, false);
                                     }

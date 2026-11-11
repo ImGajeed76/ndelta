@@ -64,4 +64,25 @@ fn released_parts_are_not_read_again() {
         assert_eq!(RELEASED.load(Ordering::Relaxed), before, "level {level}");
     }
     assert!(RELEASED.load(Ordering::Relaxed) >= 256 << 10, "released {}", RELEASED.load(Ordering::Relaxed));
+    // A delta in memory decoded where it is (`decode_mapped_mut_with_limit`, as of a mapped
+    // file): one stream, and segmented (5 MiB, more than two level 1 segments), on one thread
+    // and several. Its pages are given back as it is decoded; it is not read after.
+    let mut big_base: Vec<u8> = (0..5 << 20).map(|_| rng.next() as u8).collect();
+    let mut big = big_base.clone();
+    for at in (0..big.len()).step_by(97) {
+        big[at] = big[at].wrapping_add(1);
+    }
+    let fresh: Vec<u8> = (0..1 << 20).map(|_| rng.next() as u8).collect();
+    big.splice(2 << 20..2 << 20, fresh);
+    for (base, new) in [(&mut base.clone(), &new), (&mut big_base, &big)] {
+        for (level, threads) in [(1, 1), (1, 4), (2, 1)] {
+            let delta = ndelta::encode_with(&base[..], new, ndelta::Options::level(level).threads(threads));
+            let before = RELEASED.load(Ordering::Relaxed);
+            let mut out = Vec::new();
+            ndelta::set_decode_threads(threads);
+            ndelta::decode_mapped_mut_with_limit(base, &delta, &mut out, usize::MAX).unwrap();
+            assert!(&out == new, "level {level}, {threads} threads, {} bytes", new.len());
+            assert!(RELEASED.load(Ordering::Relaxed) > before, "level {level}, {threads} threads, {} bytes", new.len());
+        }
+    }
 }

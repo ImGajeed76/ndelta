@@ -542,6 +542,27 @@ enum Input {
 #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
 const MAP_MIN: u64 = 64 << 10;
 
+/// Decodes the delta `file` (opened from `path`) against `base` into `sink`. A delta file of
+/// `MAP_MIN` bytes or more is mapped: decoded where it is, not read into memory, and its parts
+/// given back once read (`malloc::release`).
+fn decode_file(base: &mut [u8], file: fs::File, path: &str, sink: Box<dyn Write>, max_output: usize) -> Result<(), String> {
+    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+    {
+        let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+        if len >= MAP_MIN {
+            let mut mapped = Mapped::from_file(&file, len, path)?;
+            return ndelta::decode_mapped_mut_with_limit(base, mapped.bytes(), sink, max_output)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        }
+    }
+    #[cfg(not(any(all(unix, target_pointer_width = "64"), windows)))]
+    let _ = path;
+    ndelta::decode_stream_mut_with_limit(base, io::BufReader::new(file), sink, max_output)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// `path` opened, and its length from the open file (one path lookup: a separate stat walked
 /// the path again, a twentieth of a fresh 21-record history read's cycles).
 fn open_input(path: &str) -> Result<(fs::File, u64), String> {
@@ -770,9 +791,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 malloc::tune(total);
                 malloc::output_pages(total);
             }
-            let sink = output(out)?;
-            ndelta::decode_stream_mut_with_limit(bytes(&mut base), io::BufReader::new(file), sink, max_output)
-                .map_err(|e| e.to_string())?;
+            decode_file(bytes(&mut base), file, delta, output(out)?, max_output)?;
             #[cfg(feature = "knobs")]
             if std::env::var_os("NDT_DSTAT").is_some() {
                 eprintln!("NDTWORK {}", ndelta::research_decode_work());

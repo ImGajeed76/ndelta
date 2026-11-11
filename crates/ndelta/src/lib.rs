@@ -80,7 +80,7 @@ pub fn research_decode_work() -> String {
 pub use encode::stats;
 #[cfg(feature = "std")]
 pub use stream::{
-    decode_stream, decode_stream_mut, decode_stream_mut_with_limit, decode_stream_with_limit,
+    decode_mapped_mut_with_limit, decode_stream, decode_stream_mut, decode_stream_mut_with_limit, decode_stream_with_limit,
     encode_stream,
 };
 mod lit_prior;
@@ -718,7 +718,9 @@ std::thread_local! {
 /// call sets it, later ones change nothing. The memory is the decoder's and is dropped after the
 /// decode, so the program may give those pages back to the system at once (on Linux,
 /// `madvise(MADV_DONTNEED)`): a one-stream delta of compressed data is mostly literals, held
-/// with the whole output until the end. Deltas the program passes in memory are never given.
+/// with the whole output until the end. Deltas the program passes in memory are never given,
+/// but to [`decode_mapped_mut_with_limit`], which is told the memory is the program's to give
+/// back (a mapped file): there every segment once decoded, and the literal blocks as they go.
 #[cfg(feature = "std")]
 pub fn set_input_release(release: fn(&[u8])) {
     INPUT_RELEASE.get_or_init(|| release);
