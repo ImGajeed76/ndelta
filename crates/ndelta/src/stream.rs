@@ -31,6 +31,12 @@ fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
+/// A delta that ends early as [`Error::Truncated`], which the in-memory decoders return, rather
+/// than the reader's own "failed to fill whole buffer".
+fn truncated(result: io::Result<u64>) -> io::Result<u64> {
+    result.map_err(|e| if e.kind() == io::ErrorKind::UnexpectedEof { invalid(Error::Truncated) } else { e })
+}
+
 /// A segment to decode: base cursor, layout, body, the length it rebuilds and the part of the
 /// base it is decoded against.
 type Segment<'a> = (usize, u64, Cow<'a, [u8]>, usize, core::ops::Range<usize>);
@@ -920,7 +926,9 @@ pub fn decode_stream_mut_with_limit(
     limit: usize,
 ) -> io::Result<u64> {
     let mut version = [0u8];
-    delta.read_exact(&mut version)?;
+    if let Err(e) = delta.read_exact(&mut version) {
+        return truncated(Err(e));
+    }
     if version[0] != filter::FILTER_BYTE {
         return decode_stream_with_limit(base, io::Cursor::new(version).chain(delta), out, limit);
     }
@@ -1205,7 +1213,7 @@ pub fn decode_stream(base: &[u8], delta: impl Read, out: impl Write) -> io::Resu
 ///
 /// As [`decode_stream`], with `InvalidData` carrying [`Error::TooLarge`] for such deltas.
 pub fn decode_stream_with_limit(base: &[u8], mut delta: impl Read, mut out: impl Write, limit: usize) -> io::Result<u64> {
-    decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, limit, None)
+    truncated(decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, limit, None))
 }
 
 /// Not part of the public API (hidden): the command-line tool's, which maps a delta file and
@@ -1223,7 +1231,7 @@ pub fn decode_mapped_mut_with_limit(base: &mut [u8], delta: &[u8], mut out: impl
     if delta.first() == Some(&filter::FILTER_BYTE) {
         return decode_filtered_whole(base, delta, out, limit);
     }
-    decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, &mut out, limit, None)
+    truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, &mut out, limit, None))
 }
 
 /// [`decode_stream_with_limit`], with the workers hashing the pages of `sign` in the segments
@@ -1493,6 +1501,25 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect()
+    }
+
+    /// A delta that ends early reports `Error::Truncated` (or `Corrupt`), as the in-memory
+    /// decoders do, not the reader's own error.
+    #[test]
+    fn early_end_is_an_ndelta_error() {
+        let base = noise(100_000, 7);
+        let mut new = base.clone();
+        new.extend_from_slice(&noise(50_000, 8));
+        let delta = encode(&base[..], &new);
+        let kind = |e: &io::Error| e.get_ref().and_then(|e| e.downcast_ref::<Error>()).copied();
+        let e = decode_stream(&base, &[][..], io::sink()).unwrap_err();
+        assert_eq!(kind(&e), Some(Error::Truncated), "{e}");
+        let e = decode_stream_mut(&mut base.clone(), &[][..], io::sink()).unwrap_err();
+        assert_eq!(kind(&e), Some(Error::Truncated), "{e}");
+        for cut in [1, 2, delta.len() / 2, delta.len() - 1] {
+            let e = decode_stream(&base, &delta[..cut], io::sink()).unwrap_err();
+            assert!(matches!(kind(&e), Some(Error::Truncated | Error::Corrupt)), "cut {cut}: {e}");
+        }
     }
 
     /// A base larger than the window: the new data, the base with 100 KB inserted in the middle

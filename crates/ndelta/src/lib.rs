@@ -136,10 +136,16 @@ pub(crate) use sync::{parallel, threads_available};
 
 use core::fmt;
 
-/// Reasons a delta can fail to decode.
+/// Reasons a delta can fail to decode. More may come in later releases.
+///
+/// The decoder finds that a delta does not fit, not always why: a delta decoded against the
+/// wrong base may read past its end ([`Error::Truncated`]) or find values out of range
+/// ([`Error::Corrupt`]), and one that only splices the base can decode to wrong data, as the
+/// format holds no check of the base or output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
-    /// The delta ended before the output was complete.
+    /// The delta ended before the output was complete (or was made against a different base).
     Truncated,
     /// The delta is malformed or was made against a different base.
     Corrupt,
@@ -149,8 +155,10 @@ pub enum Error {
     /// version, or not an ndelta delta at all.
     UnsupportedVersion,
     /// The delta uses a layer this build of the library leaves out: the cargo feature named
-    /// (`containers`, `xz`, `base64` or `words`). Encoders for such decoders switch the layer
-    /// off ([`Options::containers`], [`Options::base64`], [`Options::words`]).
+    /// (`containers`, `corrections`, `xz`, `zstd`, `jvm`, `fonts`, `base64`, `words` or `cm`).
+    /// Encoders for such decoders switch the layer off: [`Options::containers`],
+    /// [`Options::corrections`], [`Options::xz`], [`Options::zstd`], [`Options::jvm`],
+    /// [`Options::fonts`], [`Options::base64`], [`Options::words`], [`Options::cm`].
     MissingFeature(&'static str),
     /// The delta was made after more earlier versions than were given (the count it needs):
     /// [`decode`].
@@ -160,9 +168,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Truncated => "delta is truncated",
+            Self::Truncated => "delta is truncated (or does not match the base)",
             Self::Corrupt => "delta is corrupt or does not match the base",
-            Self::TooLarge => "delta output exceeds the allowed size",
+            Self::TooLarge => "delta output exceeds the allowed size (the decode's output limit)",
             Self::UnsupportedVersion => {
                 "delta has an unknown format version (or is not an ndelta delta)"
             }
