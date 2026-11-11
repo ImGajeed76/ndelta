@@ -3095,11 +3095,18 @@ impl ApproxDecoder<'_> {
         if self.left == 0 {
             return Err(Error::Corrupt);
         }
+        // The block before this one is placed: if it was stored, its literals are not read again.
+        if let Some(part) = self.stored.and_then(|at| self.coded.get(at..at + self.block_len)) {
+            crate::release_input(part);
+        }
         let take = self.left.min(crate::rans::BLOCK);
+        let start = self.coded_at;
         self.stored = crate::rans::stored_block(self.coded, &mut self.coded_at, take)?;
         if self.stored.is_none() {
             self.literals.clear();
             crate::rans::decode_block(self.coded, &mut self.coded_at, take, &mut self.literals)?;
+            // Decoded into `literals`: its coding is not read again.
+            crate::release_input(&self.coded[start..self.coded_at]);
         }
         self.left -= take;
         self.block_len = take;

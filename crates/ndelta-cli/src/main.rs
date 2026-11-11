@@ -167,6 +167,32 @@ mod malloc {
     /// fill ([`edges`]).
     pub(crate) fn output_pages(total: u64) {
         ndelta::set_output_pages(if total < POPULATE_MAX { populate } else { edges });
+        ndelta::set_input_release(release);
+    }
+
+    const MADV_DONTNEED: c_int = 4;
+
+    /// Gives back the whole pages of `part`, a stretch of this decode's delta (read into memory
+    /// once, decoded once) the decoder has read for the last time: the literal blocks of a
+    /// one-stream delta were held with the whole output to the end (compressed data: as much
+    /// again as the output). Stretches under 16 KiB are left (a system call each; the decoder
+    /// gives back one literal block, at most 128 KiB, at a time).
+    #[allow(unsafe_code)]
+    fn release(part: &[u8]) {
+        // Research (`NDT_RELEASE=0`): nothing given back.
+        #[cfg(feature = "knobs")]
+        if std::env::var_os("NDT_RELEASE").is_some_and(|v| v == "0") {
+            return;
+        }
+        let from = (part.as_ptr() as usize).next_multiple_of(4096);
+        let to = (part.as_ptr() as usize + part.len()) & !4095;
+        if to >= from + (16 << 10) {
+            // SAFETY: whole pages inside `part`, memory this process owns that is not read again
+            // (`ndelta::set_input_release`); they read as zeros if it were.
+            unsafe {
+                madvise(from as *mut c_void, to - from, MADV_DONTNEED);
+            }
+        }
     }
     const POPULATE_MAX: u64 = 4 << 20;
 

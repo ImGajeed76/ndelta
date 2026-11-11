@@ -701,6 +701,63 @@ pub(crate) fn prepare_output(room: &mut [core::mem::MaybeUninit<u8>]) {
     }
 }
 
+/// See [`set_input_release`].
+#[cfg(feature = "std")]
+static INPUT_RELEASE: sync::Once<fn(&[u8])> = sync::Once::new();
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    // Set while this thread decodes a delta the stream decoder read into memory of its own
+    // ([`ReleaseScope`]).
+    static RELEASING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Sets a function the stream decoders ([`decode_stream`] and the others) call on parts of a
+/// delta they have read into memory of their own, once the decode has read them for the last
+/// time (the literal blocks of a one-stream fast-layout delta, as it is decoded); the first
+/// call sets it, later ones change nothing. The memory is the decoder's and is dropped after the
+/// decode, so the program may give those pages back to the system at once (on Linux,
+/// `madvise(MADV_DONTNEED)`): a one-stream delta of compressed data is mostly literals, held
+/// with the whole output until the end. Deltas the program passes in memory are never given.
+#[cfg(feature = "std")]
+pub fn set_input_release(release: fn(&[u8])) {
+    INPUT_RELEASE.get_or_init(|| release);
+}
+
+/// Calls the function [`set_input_release`] set, if any, on `part` (of the delta being decoded,
+/// read for the last time) within a [`ReleaseScope`] on this thread.
+pub(crate) fn release_input(part: &[u8]) {
+    #[cfg(feature = "std")]
+    if RELEASING.get()
+        && let Some(release) = INPUT_RELEASE.get()
+    {
+        release(part);
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = part;
+}
+
+/// While it lives, this thread's decodes give the parts of their delta they have read for the
+/// last time to [`release_input`]: for a delta in memory the stream decoder owns, decoded once
+/// and dropped after.
+#[cfg(feature = "std")]
+pub(crate) struct ReleaseScope(());
+
+#[cfg(feature = "std")]
+impl ReleaseScope {
+    pub(crate) fn new() -> Self {
+        RELEASING.set(true);
+        Self(())
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for ReleaseScope {
+    fn drop(&mut self) {
+        RELEASING.set(false);
+    }
+}
+
 /// The encoder's measure of how many segments decode on one thread: up to it, coding them as one
 /// stream is taken to give up no decoding thread. True of fast-layout segments; [`decode_threads`]
 /// gives slower ones (approximate copies) a thread each.

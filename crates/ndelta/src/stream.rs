@@ -794,8 +794,12 @@ fn encode_stream_from(
 
 /// Decodes `delta` (one that is not segmented) and writes what it rebuilds, its long base copies
 /// straight from `base` (see [`crate::codec::Output`]).
+/// `delta` is the decoder's own, read for this decode and dropped after it: its parts read for
+/// the last time may be given back ([`crate::set_input_release`]).
 fn write_holed(base: &[u8], delta: &[u8], limit: usize, out: impl Write) -> io::Result<u64> {
+    let scope = crate::ReleaseScope::new();
     let data = crate::decode_one_output(base, delta, limit, true).map_err(invalid)?;
+    drop(scope);
     write_pieces(out, &data.pieces(base))
 }
 
