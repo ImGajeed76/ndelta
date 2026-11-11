@@ -1323,6 +1323,119 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     core_len(base_len, versioned(delta)?)
 }
 
+/// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
+/// outermost layer first, the cargo features those layers need in a decoder (beyond the core),
+/// and how many earlier versions it reads (1: the base alone). The layers inside a font, word,
+/// base64, zstd or container layer are not looked into; a delta made from `base_len` bytes is
+/// described.
+///
+/// # Errors
+///
+/// As [`decoded_len`], for a malformed header.
+#[doc(hidden)]
+pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'static str>, usize), Error> {
+    fn need(features: &mut Vec<&'static str>, f: &'static str) {
+        if !features.contains(&f) {
+            features.push(f);
+        }
+    }
+    let (mut layers, mut features, mut back) = (Vec::new(), Vec::<&'static str>::new(), 1);
+    let mut d = delta;
+    loop {
+        let &first = d.first().ok_or(Error::Truncated)?;
+        let outer: Option<(&str, &'static str)> = match first {
+            font::FONT_BYTE => Some(("TrueType outlines", "fonts")),
+            words::WORDS_BYTE => Some(("word layer", "words")),
+            BASE64_BYTE => Some(("base64 runs", "base64")),
+            ZSTD_AFTER_BYTE => Some(("zstd frame", "zstd")),
+            _ if container_layer(d) => Some(("compressed containers", "containers")),
+            _ => None,
+        };
+        if let Some((name, feature)) = outer {
+            layers.push(name.into());
+            need(&mut features, feature);
+            break;
+        }
+        if first == filter::FILTER_BYTE {
+            let (choice, inner) = filter::split(&d[1..])?;
+            let f = choice.filter;
+            let name = match f & 15 {
+                filter::ARM64 => "ARM64 code",
+                filter::PE_PDATA => "PE exception table",
+                filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS => "DEX references",
+                filter::CONTAINER_DEX | filter::CONTAINER_REMAPS => "DEX and class files in containers",
+                filter::ELF_RELA => "ELF relocations",
+                filter::PE_TABLES => "PE tables",
+                filter::MACHO_SIGNATURE => "Mach-O code signature",
+                filter::ELF_TABLES => "ELF tables",
+                filter::MACHO_TABLES => "Mach-O unwind tables",
+                filter::PE_UNWIND => "PE tables and unwind data",
+                _ if f == callsite::CALL_SITES => "call sites",
+                _ => "executable tables",
+            };
+            let go = if f & filter::GO_FUNCS != 0 { " with Go's function table" } else { "" };
+            let arm = if f & filter::ARM64_CODE != 0 { " and ARM64 code" } else { "" };
+            layers.push(alloc::format!("filter: {name}{go}{arm}"));
+            if f == filter::CONTAINER_DEX || f == filter::CONTAINER_REMAPS {
+                need(&mut features, "containers");
+                need(&mut features, "jvm");
+                break;
+            }
+            d = if f == filter::DEX || f == filter::DEX_VALUES {
+                need(&mut features, "jvm");
+                let (len, used) = read_varint(inner)?;
+                let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
+                inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
+            } else if f == filter::MACHO_SIGNATURE {
+                codesign::read(inner)?.1
+            } else if f == callsite::CALL_SITES {
+                callsite::split(inner)?.1
+            } else {
+                if f == filter::DEX_OFFSETS {
+                    need(&mut features, "jvm");
+                }
+                inner
+            };
+            continue;
+        }
+        if history::is_layer(d) {
+            let (refs, inner) = history::refs(d)?;
+            back = back.max(refs.iter().copied().max().unwrap_or(1));
+            let refs: Vec<String> = refs.iter().map(|r| alloc::format!("{r}")).collect();
+            layers.push(alloc::format!("history (versions {} back)", refs.join(", ")));
+            d = inner;
+            continue;
+        }
+        if matches!(first, raw::RAW_BYTE | raw::SEGMENTED_BYTE) {
+            layers.push(if first == raw::RAW_BYTE { "level 0".into() } else { "level 0, segmented".into() });
+            break;
+        }
+        let d = versioned(d)?;
+        if first & 1 == 1 {
+            layers.push("splice".into());
+            break;
+        }
+        let (head, used) = read_varint(d)?;
+        let (layout, _) = parse_header(head);
+        let name = match layout {
+            LAYOUT_INLINE => "inline",
+            LAYOUT_SEPARATED => "separated",
+            LAYOUT_FAST => "fast",
+            _ => "",
+        };
+        if layout == LAYOUT_SEGMENTED {
+            let (log, _) = read_varint(&d[used..])?;
+            let segment = 1u64.checked_shl(u32::try_from(log).unwrap_or(64)).ok_or(Error::Corrupt)?;
+            let len = core_len(base_len, d).ok().and_then(|n| u64::try_from(n).ok()).unwrap_or(0);
+            layers.push(alloc::format!("segmented ({} segments of {} KiB)", len.div_ceil(segment), segment >> 10));
+        } else {
+            layers.push(alloc::format!("{name} layout"));
+        }
+        break;
+    }
+    Ok((layers, features, back))
+}
+
 /// [`decoded_len`] of a core delta.
 pub(crate) fn core_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if delta.first().is_some_and(|&b| b & 1 == 1) {
@@ -1541,8 +1654,7 @@ const BASE64_BYTE: u8 = 0x70;
 const ZSTD_AFTER_BYTE: u8 = 0x90;
 
 /// Whether `delta` starts with a container layer (versions 1–3), for decoders built without
-/// the `containers` feature.
-#[cfg(not(feature = "containers"))]
+/// the `containers` feature, and [`describe`].
 fn container_layer(delta: &[u8]) -> bool {
     matches!(delta.first(), Some(&(0x10 | 0x30 | 0x40)))
 }
@@ -3586,5 +3698,28 @@ mod tests {
             assert!(encoder.encode_into(&broken[..], &versions[2], options, &mut out).is_err());
             assert_eq!(out, b"");
         }
+    }
+
+    /// What the CLI's `info` says of a delta: its layers, the features they need, the versions
+    /// it reads.
+    #[test]
+    fn describe_names_layers_and_needs() {
+        let base = b"one two three four five six seven eight nine ten\n".repeat(40);
+        let mut new = base.clone();
+        new.extend_from_slice(b"eleven twelve\n");
+        let (layers, features, back) = describe(base.len(), &encode(&base[..], &new)).unwrap();
+        assert!(layers.len() == 1 && layers[0].ends_with("layout") && features.is_empty() && back == 1, "{layers:?}");
+        // After a history, reaching back to the first version.
+        let v0 = b"alpha beta gamma delta epsilon zeta eta theta\n".repeat(60);
+        let v1 = b"something else entirely, not like the first\n".repeat(60);
+        let mut v2 = v0.clone();
+        v2.extend_from_slice(b"iota\n");
+        let history = [Version::Data(&v0), Version::Data(&v1)];
+        let delta = encode(&history[..], &v2).unwrap();
+        let (layers, _, back) = describe(v1.len(), &delta).unwrap();
+        assert!(back == 2 && layers[0].starts_with("history"), "{layers:?} {back}");
+        let (layers, ..) = describe(base.len(), &encode_with(&base[..], &new, Options::level(0))).unwrap();
+        assert!(layers[0].starts_with("level 0") || layers[0] == "splice", "{layers:?}");
+        assert_eq!(describe(0, &[0xf0, 1]), Err(Error::UnsupportedVersion));
     }
 }

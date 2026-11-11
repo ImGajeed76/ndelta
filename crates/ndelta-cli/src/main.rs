@@ -13,7 +13,7 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 usage:
-  ndelta encode [-0|-1|-2|-3|-5|-6] [OPTIONS] BASE NEW [-o DELTA]
+  ndelta encode [-0|-1|-2|-3|-4|-5|-6] [OPTIONS] BASE NEW [-o DELTA]
                                                write a delta that turns BASE into NEW
   ndelta decode [--threads N] [--max-output SIZE] BASE DELTA [-o NEW]
                                                rebuild NEW from BASE and DELTA
@@ -22,7 +22,8 @@ usage:
                     (- for stdin) in one process: N workers (default one per core), each item
                     tried; failures reported as LINE: PATH: ERROR, their outputs not written,
                     and the exit status is non-zero if any item failed
-  ndelta info BASE DELTA                       show the size DELTA rebuilds
+  ndelta info BASE DELTA                       show the size DELTA rebuilds, its layers and what
+                    a decoder needs for it (cargo features, earlier versions)
   ndelta encode [OPTIONS] EARLIER... NEW, ndelta decode [OPTIONS] EARLIER... DELTA
                                                the same after a history: EARLIER are the
                     versions before, oldest first, each a file or -d DELTA (the delta that
@@ -50,6 +51,8 @@ Encoding options:
   --no-cm           level 6 without context mixing (for decoders built without cm)
   --no-fonts        leave TrueType outlines as they are (for decoders built without fonts)
   --no-base64       code base64 text as it is, not decoded
+  --no-words        at -5 and -6, code text as it is, not with the base's own vocabulary
+                    (for decoders built without words)
   -q                no summary line on stderr
 Decoding options:
   --threads N       use up to N threads (default: one per few milliseconds of decoding work,
@@ -616,19 +619,11 @@ fn output(path: Option<&str>) -> Result<Box<dyn Write>, String> {
 struct Parsed<'a> {
     positional: Vec<&'a str>,
     out: Option<&'a str>,
-    level: Option<u8>,
     stream: bool,
     threads: usize,
     max_output: usize,
-    containers: bool,
-    xz: bool,
-    zstd: bool,
-    zstd_high: bool,
-    jvm: bool,
-    corrections: bool,
-    cm: bool,
-    fonts: bool,
-    base64: bool,
+    /// The encoder's settings: level, threads and layer switches.
+    options: ndelta::Options,
     quiet: bool,
     /// Which positionals are deltas (`-d`): versions of a history given as deltas.
     deltas: Vec<usize>,
@@ -657,7 +652,7 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
     let mut list = None;
     let mut max_output = usize::MAX;
     let mut containers = true;
-    let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64) = (true, true, true, true, true, true, true);
+    let (mut xz, mut zstd, mut jvm, mut corrections, mut cm, mut fonts, mut base64, mut words) = (true, true, true, true, true, true, true, true);
     let mut quiet = false;
     let mut zstd_high = false;
     let mut deltas = Vec::new();
@@ -691,6 +686,8 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             fonts = false;
         } else if arg == "--no-base64" {
             base64 = false;
+        } else if arg == "--no-words" {
+            words = false;
         } else if arg == "-d" {
             deltas.push(positional.len());
             positional.push(it.next().ok_or("-d needs a delta's path")?.as_str());
@@ -708,7 +705,20 @@ fn parse(args: &[String]) -> Result<Parsed<'_>, String> {
             positional.push(arg.as_str());
         }
     }
-    Ok(Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas, list })
+    let options = ndelta::Options::level(level.unwrap_or(3))
+        .threads(threads)
+        .containers(containers)
+        .xz(xz)
+        .zstd(zstd)
+        .jvm(jvm)
+        .corrections(corrections)
+        .cm(cm)
+        .fonts(fonts)
+        .base64(base64);
+    // Switched on by level (6, and 5-6), only ever switched off here.
+    let options = if zstd_high { options.zstd_high(true) } else { options };
+    let options = if words { options } else { options.words(false) };
+    Ok(Parsed { positional, out, stream, threads, max_output, options, quiet, deltas, list })
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -724,7 +734,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {}
     }
-    let Parsed { positional, out, level, stream, threads, max_output, containers, xz, zstd, zstd_high, jvm, corrections, cm, fonts, base64, quiet, deltas, list } = parse(rest)?;
+    let Parsed { positional, out, stream, threads, max_output, options, quiet, deltas, list } = parse(rest)?;
     if let Some(list) = list {
         let alone = command == "decode" && positional.is_empty() && deltas.is_empty() && out.is_none() && !stream;
         return decode_list(list, alone, (threads, max_output));
@@ -733,7 +743,7 @@ fn run(args: &[String]) -> Result<(), String> {
         if stream {
             return Err("--stream takes one base, not a history".to_owned());
         }
-        return after_history(command, &positional, &deltas, out, level, threads, max_output, quiet);
+        return after_history(command, &positional, &deltas, out, options, threads, max_output, quiet);
     }
     match (command.as_str(), positional.as_slice()) {
         ("encode", [base, new]) => {
@@ -742,17 +752,6 @@ fn run(args: &[String]) -> Result<(), String> {
             let (file, new_len) = open_input(new)?;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             malloc::tune(base.len() as u64 + new_len);
-            let options = ndelta::Options::level(level.unwrap_or(3))
-                .threads(threads)
-                .containers(containers)
-                .xz(xz)
-                .zstd(zstd)
-                .jvm(jvm)
-                .corrections(corrections)
-                .cm(cm)
-                .fonts(fonts)
-                .base64(base64);
-            let options = if zstd_high { options.zstd_high(true) } else { options };
             let start = Instant::now();
             let size = if stream {
                 ndelta::encode_stream(
@@ -804,8 +803,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 .len();
             let delta = read(delta)?;
             let base_len = usize::try_from(base_len).map_err(|e| e.to_string())?;
-            let len = ndelta::decoded_len(base_len, &delta).map_err(|e| e.to_string())?;
-            println!("delta {} bytes, rebuilds {len} bytes", delta.len());
+            let (layers, features, back) = ndelta::describe(base_len, &delta).map_err(|e| e.to_string())?;
+            match ndelta::decoded_len(base_len, &delta) {
+                Ok(len) => println!("delta {} bytes, rebuilds {len} bytes", delta.len()),
+                Err(ndelta::Error::NeedsEarlier(_)) => println!("delta {} bytes", delta.len()),
+                Err(e) => return Err(e.to_string()),
+            }
+            println!("layers: {}", layers.join(" > "));
+            let features = if features.is_empty() { "none beyond the core".to_owned() } else { features.join(", ") };
+            let versions = if back == 1 { "the base alone".to_owned() } else { format!("the {back} versions before it") };
+            println!("decoding needs: features {features}; {versions}");
             Ok(())
         }
         _ => Err(USAGE.to_owned()),
@@ -820,7 +827,7 @@ fn after_history(
     positional: &[&str],
     deltas: &[usize],
     out: Option<&str>,
-    level: Option<u8>,
+    options: ndelta::Options,
     threads: usize,
     max_output: usize,
     quiet: bool,
@@ -829,7 +836,6 @@ fn after_history(
     if earlier.is_empty() || deltas.contains(&earlier.len()) {
         return Err(USAGE.to_owned());
     }
-    let options = ndelta::Options::level(level.unwrap_or(3)).threads(threads);
     // An encode after whole versions uses only the last few: older ones are not even opened
     // (a long history's encode read them all each time).
     let skipped = if command == "encode" && deltas.is_empty() {
