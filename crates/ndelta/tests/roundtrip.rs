@@ -708,11 +708,11 @@ fn output_limit_is_enforced() {
     let delta = ndelta::encode(base, &new);
     assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
     assert_eq!(
-        ndelta::decode_with_limit(base, &delta, 9_999),
+        ndelta::decode_with(base, &delta, ndelta::DecodeOptions::default().max_output(9_999)),
         Err(ndelta::Error::TooLarge)
     );
     assert_eq!(
-        ndelta::decode_with_limit(base, &delta, 10_000).unwrap(),
+        ndelta::decode_with(base, &delta, ndelta::DecodeOptions::default().max_output(10_000)).unwrap(),
         new
     );
 }
@@ -781,7 +781,7 @@ fn streaming_matches_in_memory_decoding() {
         .unwrap();
         assert_eq!(written, delta.len() as u64);
         let mut back = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut back).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut back, ndelta::DecodeOptions::default()).unwrap();
         assert!(back == new, "stream roundtrip {size}");
         assert!(
             ndelta::decode(&base, &delta).unwrap() == new,
@@ -807,9 +807,9 @@ fn deltas_carry_a_format_version() {
         );
         assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
         let mut out = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(out, new);
-        assert!(ndelta::decode_stream(&base, &future[..], &mut Vec::new()).is_err());
+        assert!(ndelta::decode_stream(&base, &future[..], &mut Vec::new(), ndelta::DecodeOptions::default()).is_err());
     }
     let mut streamed = Vec::new();
     ndelta::encode_stream(
@@ -935,7 +935,7 @@ fn stream_decoder_takes_container_deltas() {
     let delta = ndelta::encode(&base, &new);
     assert_eq!(delta[0], 0x40);
     let mut out = Vec::new();
-    ndelta::decode_stream(&base, delta.as_slice(), &mut out).unwrap();
+    ndelta::decode_stream(&base, delta.as_slice(), &mut out, ndelta::DecodeOptions::default()).unwrap();
     assert_eq!(out, new);
 }
 
@@ -1048,10 +1048,10 @@ fn level0_stream_decode_writes_pieces_or_falls_back() {
     for new in cases {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(0));
         let mut out = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert!(out == new, "stream decode differs");
         for cut in [1, delta.len() / 2, delta.len() - 1] {
-            assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new()).is_err());
+            assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new(), ndelta::DecodeOptions::default()).is_err());
         }
     }
 }
@@ -1107,11 +1107,11 @@ fn elf_relocation_tables_are_filtered() {
     #[cfg(feature = "std")]
     {
         let mut out = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(out, new);
         let mut owned = base.clone();
         out.clear();
-        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(out, new);
         assert_eq!(owned, base);
     }
@@ -1172,11 +1172,11 @@ fn pe_relocations_are_filtered() {
     #[cfg(feature = "std")]
     {
         let mut out = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(out, new);
         let mut owned = base.clone();
         out.clear();
-        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream_mut(&mut owned, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(out, new);
         assert_eq!(owned, base);
     }
@@ -1226,7 +1226,7 @@ fn segment_cursor_past_the_base_is_corrupt() {
     ];
     assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(3216));
     assert_eq!(ndelta::decode(&base, &delta), Err(ndelta::Error::Corrupt));
-    assert!(ndelta::decode_stream(&base, &delta[..], std::io::sink()).is_err());
+    assert!(ndelta::decode_stream(&base, &delta[..], std::io::sink(), ndelta::DecodeOptions::default()).is_err());
 }
 
 #[cfg(feature = "std")]
@@ -1245,17 +1245,17 @@ fn segmented_stream_decode_matches_and_fails_cleanly() {
     }
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(1).threads(4));
     let mut out = Vec::new();
-    ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+    ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
     assert!(out == new, "stream decode differs");
     for cut in [delta.len() / 3, delta.len() / 2, delta.len() - 1] {
-        assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new()).is_err());
+        assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new(), ndelta::DecodeOptions::default()).is_err());
     }
     for k in 1..8 {
         let mut damaged = delta.clone();
         let at = damaged.len() * k / 8;
         damaged[at] ^= 0x5a;
         let mut out = Vec::new();
-        let back = ndelta::decode_stream(&base, &damaged[..], &mut out);
+        let back = ndelta::decode_stream(&base, &damaged[..], &mut out, ndelta::DecodeOptions::default());
         assert!(back.is_err() || out != new || damaged == delta);
     }
 }

@@ -25,7 +25,7 @@ fn main() {
             let t = Instant::now();
             let mut reader = ndelta::Chain::new(options);
             for d in &deltas {
-                std::hint::black_box(reader.read(d).unwrap());
+                std::hint::black_box(reader.read(d, ndelta::DecodeOptions::default()).unwrap());
             }
             best = best.min(t.elapsed().as_secs_f64());
         }

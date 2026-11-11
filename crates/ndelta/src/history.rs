@@ -887,7 +887,7 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
 /// let deltas: Vec<Vec<u8>> = ["Hello", "Hello World", "Hello"].iter().map(|v| writer.push(v.as_bytes())).collect();
 /// let mut reader = ndelta::Chain::new(ndelta::Options::default());
 /// for (delta, v) in deltas.iter().zip(["Hello", "Hello World", "Hello"]) {
-///     assert_eq!(reader.read(delta).unwrap(), v.as_bytes());
+///     assert_eq!(reader.read(delta, ndelta::DecodeOptions::default()).unwrap(), v.as_bytes());
 /// }
 /// ```
 #[derive(Debug, Clone)]
@@ -908,7 +908,9 @@ impl Chain {
         Self { options, versions: alloc::collections::VecDeque::new(), prints: None, spare: Spare::default() }
     }
 
-    /// The history `history` continued: its last versions are rebuilt once.
+    /// The history `history` continued: its last versions are rebuilt once, the deltas among
+    /// them decoded with `decode` (for histories from untrusted sources:
+    /// [`crate::DecodeOptions::max_output`]).
     ///
     /// # Panics
     ///
@@ -916,12 +918,12 @@ impl Chain {
     ///
     /// # Errors
     ///
-    /// As [`crate::decode`], for the deltas in `history`.
-    pub fn after(history: &[Version], options: Options) -> Result<Self, Error> {
+    /// As [`crate::decode_with`], for the deltas in `history`.
+    pub fn after(history: &[Version], options: Options, decode: crate::DecodeOptions) -> Result<Self, Error> {
         let n = history.len();
         let start = lengths(history).map_or(n.saturating_sub(LOOK_BACK + 1), |len| look_from(n, |k| len[k]));
         let wanted: Vec<usize> = (start..n).collect();
-        let versions = rebuild(history, &wanted, usize::MAX, &mut Spare::default())?;
+        let versions = decode.run(|| rebuild(history, &wanted, decode.limit(), &mut Spare::default()))?;
         let mut chain = Self::new(options);
         for k in wanted {
             chain.remember(versions[k].as_deref().expect("rebuilt").to_vec());
@@ -959,25 +961,18 @@ impl Chain {
         delta
     }
 
-    /// The version `delta` (made after the versions so far) rebuilds; it becomes the latest.
+    /// The version `delta` (made after the versions so far) rebuilds, decoded with `options`
+    /// (for deltas from untrusted sources: [`crate::DecodeOptions::max_output`]); it becomes the
+    /// latest.
     ///
     /// # Errors
     ///
-    /// As [`crate::decode`]; [`Error::NeedsEarlier`] for a delta reaching back past the
+    /// As [`crate::decode_with`]; [`Error::NeedsEarlier`] for a delta reaching back past the
     /// versions kept.
-    pub fn read(&mut self, delta: &[u8]) -> Result<Vec<u8>, Error> {
-        self.read_with_limit(delta, usize::MAX)
-    }
-
-    /// [`Chain::read`] refusing output over `limit` bytes.
-    ///
-    /// # Errors
-    ///
-    /// As [`Chain::read`], and [`Error::TooLarge`].
-    pub fn read_with_limit(&mut self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    pub fn read(&mut self, delta: &[u8], options: crate::DecodeOptions) -> Result<Vec<u8>, Error> {
         let history: Vec<Version> = self.versions.iter().map(|v| Version::Data(v)).collect();
         let mut out = Output::plain(Vec::new());
-        decode_into(&history, delta, limit, &mut out, &mut self.spare)?;
+        options.run(|| decode_into(&history, delta, options.limit(), &mut out, &mut self.spare))?;
         let data = out.buf;
         self.prints = None;
         self.remember(data.clone());
@@ -1678,7 +1673,7 @@ mod tests {
             let whole = encode(&history, &versions[k], Options::default()).unwrap();
             let delta = writer.push(&versions[k]);
             assert_eq!(delta, whole, "version {k}");
-            assert_eq!(reader.read(&delta).unwrap(), versions[k], "version {k}");
+            assert_eq!(reader.read(&delta, crate::DecodeOptions::default()).unwrap(), versions[k], "version {k}");
             assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), versions[k]);
         }
         // Continued after a history given as deltas.
@@ -1688,7 +1683,7 @@ mod tests {
             deltas.push(again.push(v));
         }
         let history: Vec<Version> = deltas.iter().map(|d| Version::Delta(d)).collect();
-        let mut after = Chain::after(&history, Options::default()).unwrap();
+        let mut after = Chain::after(&history, Options::default(), crate::DecodeOptions::default()).unwrap();
         assert_eq!(after.push(&versions[20]), again.push(&versions[20]));
     }
 

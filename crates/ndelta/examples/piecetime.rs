@@ -10,7 +10,6 @@ use std::time::Instant;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rounds: usize = args.get(2).and_then(|r| r.parse().ok()).unwrap_or(3);
-    ndelta::set_decode_threads(1);
     for line in std::fs::read_to_string(&args[1]).unwrap().lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() < 2 {
@@ -24,7 +23,7 @@ fn main() {
         for r in 0..rounds {
             let _ = ndelta::research_pieces();
             let s = Instant::now();
-            let out = ndelta::decode(&base, &delta).unwrap();
+            let out = ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::default().threads(1)).unwrap();
             best = best.min(s.elapsed().as_nanos());
             if r == 0 && new.as_ref().is_some_and(|n| *n != out) {
                 println!("MISMATCH {}", f[1]);

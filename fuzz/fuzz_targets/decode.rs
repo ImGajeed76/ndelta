@@ -656,10 +656,10 @@ fn prose_base() -> &'static [u8] {
 /// Decoding against a base the decoder may change must agree with decoding against a copy,
 /// and leave the base as it was.
 fn check_in_place(base: &[u8], data: &[u8]) {
-    if let Ok(whole) = ndelta::decode_with_limit(base, data, 1 << 24) {
+    if let Ok(whole) = ndelta::decode_with(base, data, ndelta::DecodeOptions::default().max_output(1 << 24)) {
         let mut owned = base.to_vec();
         let mut out = Vec::new();
-        ndelta::decode_stream_mut(&mut owned, data, &mut out).unwrap();
+        ndelta::decode_stream_mut(&mut owned, data, &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert!(out == whole, "decode_stream_mut differs");
         assert!(owned == base, "decode_stream_mut changed the base");
     }
@@ -675,20 +675,20 @@ fuzz_target!(|data: &[u8]| {
     // The streaming decoder (the CLI's path) must agree with the in-memory one, under the same
     // limit: unlimited, a delta of a few bytes may ask for gigabytes of room (by design; 68 bytes
     // asked for 9.6 GB, regress/decode/oom-f01feff7...).
-    match ndelta::decode_with_limit(&base, data, 1 << 24) {
+    match ndelta::decode_with(&base, data, ndelta::DecodeOptions::default().max_output(1 << 24)) {
         Ok(whole) => {
             let mut streamed = Vec::new();
-            ndelta::decode_stream_with_limit(&base, data, &mut streamed, 1 << 24).unwrap();
+            ndelta::decode_stream(&base, data, &mut streamed, ndelta::DecodeOptions::default().max_output(1 << 24)).unwrap();
             assert!(streamed == whole, "decode_stream differs");
         }
         Err(ndelta::Error::TooLarge) => {}
-        Err(_) => assert!(ndelta::decode_stream_with_limit(&base, data, std::io::sink(), 1 << 24).is_err()),
+        Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink(), ndelta::DecodeOptions::default().max_output(1 << 24)).is_err()),
     }
-    let _ = ndelta::decode_with_limit(b"", data, 1 << 24);
-    let _ = ndelta::decode_with_limit(gzip_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(png_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(xz_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(arm64_base(), data, 1 << 24);
+    let _ = ndelta::decode_with(b"", data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(gzip_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(png_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(xz_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(arm64_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
     check_in_place(arm64_exec_base(), data);
     check_in_place(pe_base(), data);
     check_in_place(rela_base(), data);
@@ -700,7 +700,7 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(macho_call_sites_base(), data);
     check_in_place(macho_unwind_base(), data);
     check_in_place(pe_unwind_base(), data);
-    let _ = ndelta::decode_with_limit(dex_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(zip_dex_base(), data, 1 << 24);
-    let _ = ndelta::decode_with_limit(prose_base(), data, 1 << 24);
+    let _ = ndelta::decode_with(dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(zip_dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(prose_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
 });

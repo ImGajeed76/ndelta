@@ -42,5 +42,5 @@ fuzz_target!(|data: &[u8]| {
         .chain(deltas.iter().map(|d| Version::Delta(d)))
         .collect();
     assert_eq!(&ndelta::decode(&mixed, &delta).expect("own deltas must decode"), last);
-    let _ = ndelta::decode_with_limit(&mixed, rest, 1 << 24);
+    let _ = ndelta::decode_with(&mixed, rest, ndelta::DecodeOptions::default().max_output(1 << 24));
 });

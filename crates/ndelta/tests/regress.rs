@@ -46,7 +46,7 @@ fn overflowing_literal_run() {
     let pattern = b"fn main() { let x = 1; }\n";
     let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
     for base in [&base[..], &[]] {
-        assert!(ndelta::decode_with_limit(base, &delta, 1 << 24).is_err());
+        assert!(ndelta::decode_with(base, &delta, ndelta::DecodeOptions::default().max_output(1 << 24)).is_err());
     }
 }
 

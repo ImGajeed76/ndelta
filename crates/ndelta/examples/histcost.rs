@@ -49,7 +49,7 @@ fn main() {
     if mode == "read" {
         let mut reader = ndelta::Chain::new(options);
         for (k, delta) in deltas.iter().enumerate() {
-            assert_eq!(reader.read(delta).unwrap(), versions[k], "version {k}");
+            assert_eq!(reader.read(delta, ndelta::DecodeOptions::default()).unwrap(), versions[k], "version {k}");
         }
     }
     println!("{total} {sum:016x}");

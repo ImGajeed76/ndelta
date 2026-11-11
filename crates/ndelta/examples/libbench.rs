@@ -93,15 +93,16 @@ fn time<T>(run: &Run, mut f: impl FnMut() -> T) -> (f64, T) {
 fn bench(run: &Run, base: &[u8], new: &[u8], rows: &mut Vec<Row>) {
     for &level in &run.levels {
         let options = ndelta::Options::level(level).threads(run.threads);
+        let decode = ndelta::DecodeOptions::default().threads(run.threads);
         let (enc, delta) = if matches!(run.steps, Steps::Encode | Steps::Both) {
             time(run, || ndelta::encode_with(base, new, options))
         } else {
             (0.0, ndelta::encode_with(base, new, options))
         };
         let (dec, back) = if matches!(run.steps, Steps::Decode | Steps::Both) {
-            time(run, || ndelta::decode(base, &delta).unwrap())
+            time(run, || ndelta::decode_with(base, &delta, decode).unwrap())
         } else {
-            (0.0, ndelta::decode(base, &delta).unwrap())
+            (0.0, ndelta::decode_with(base, &delta, decode).unwrap())
         };
         assert!(back == new, "round trip failed at level {level}");
         // FNV-1a, to compare builds' deltas byte for byte.
@@ -194,7 +195,6 @@ fn main() {
         }
     }
     assert!(!sources.is_empty(), "usage: libbench [options] fair:<dir> | chains:<dir> | list:<file> ...");
-    ndelta::set_decode_threads(run.threads);
     let pairs: Vec<(PathBuf, PathBuf)> = sources
         .iter()
         .flat_map(|s| pairs_of(s))

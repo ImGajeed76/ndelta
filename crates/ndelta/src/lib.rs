@@ -81,13 +81,12 @@ pub fn research_decode_work() -> String {
 pub use encode::stats;
 #[cfg(feature = "std")]
 pub use stream::{
-    decode_stream, decode_stream_mut, decode_stream_mut_with_limit, decode_stream_with_limit,
-    encode_stream,
+    decode_stream, decode_stream_mut, encode_stream,
 };
 /// Not part of the public API: the command-line tool's decode of a delta file it mapped.
 #[cfg(feature = "std")]
 #[doc(hidden)]
-pub use stream::decode_mapped_mut_with_limit;
+pub use stream::decode_mapped_mut;
 mod lit_prior;
 mod model;
 mod history;
@@ -472,8 +471,8 @@ const fn parse_header(head: u64) -> (u64, u64) {
 }
 
 /// Threads decoding `segments` segments, of which the first `read` take about `work`
-/// nanoseconds of one core to decode ([`segment_work`]): as many as [`set_decode_threads`] asked
-/// for, else one per [`THREAD_WORK`] of the work all are likely to take, at most one per segment
+/// nanoseconds of one core to decode ([`segment_work`]): as many as [`DecodeOptions::threads`]
+/// asked for, else one per [`THREAD_WORK`] of the work all are likely to take, at most one per segment
 /// and per core (`NDT_DTHREADS` sets the count, research). Each thread costs CPU time: its own
 /// output buffers and maps (page faults) and cold caches.
 #[inline(never)]
@@ -482,7 +481,7 @@ pub(crate) fn decode_threads(segments: usize, (read, work): (usize, u64)) -> usi
     if !sync::THREADS {
         return 1;
     }
-    let threads = match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+    let threads = match asked_threads() {
         0 => {
             let likely = work.saturating_mul(segments as u64) / read.max(1) as u64;
             usize::try_from(likely.div_ceil(tune::get("TWORK", THREAD_WORK) as u64))
@@ -494,10 +493,10 @@ pub(crate) fn decode_threads(segments: usize, (read, work): (usize, u64)) -> usi
     tune::get("DTHREADS", threads).max(1)
 }
 
-/// The most threads decoding `segments` segments may use: as many as [`set_decode_threads`]
+/// The most threads decoding `segments` segments may use: as many as [`DecodeOptions::threads`]
 /// asked for, else one per core, at most one per segment.
 pub(crate) fn decode_thread_cap(segments: usize) -> usize {
-    match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+    match asked_threads() {
         0 => threads_available(),
         asked => asked,
     }
@@ -674,26 +673,113 @@ fn layout_work(delta: &[u8], base_len: usize, new_len: usize) -> u64 {
 }
 
 /// Threads a decoding step that splits its work by core may use: as many as
-/// [`set_decode_threads`] asked for, else one per core.
+/// [`DecodeOptions::threads`] asked for, else one per core.
 pub(crate) fn decode_cores() -> usize {
-    match DECODE_THREADS.load(core::sync::atomic::Ordering::Relaxed) {
+    match asked_threads() {
         0 => threads_available(),
         asked => asked,
     }
 }
 
-/// See [`set_decode_threads`].
-static DECODE_THREADS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(feature = "std")]
+std::thread_local! {
+    // The decode threads asked for ([`DecodeOptions::threads`]) by the decode this thread runs
+    // or works for ([`ThreadsScope`]); 0: by the work.
+    static DECODE_THREADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
-/// Sets how many threads every decode in this process may use from now on. 0, the default:
-/// one per few milliseconds of decoding work (estimated from the delta's segments: a large
-/// delta of the fast layout gets a thread per several segments, one of approximate copies a
-/// thread per segment), at most one per core, which saves CPU time (for servers decoding many
-/// deltas at once) where threads would gain little; a count: up to that many (one per core: the
-/// shortest wall time). Deltas are the same either way. Without the `std` feature decoding uses
-/// one thread.
-pub fn set_decode_threads(threads: usize) {
-    DECODE_THREADS.store(threads, core::sync::atomic::Ordering::Relaxed);
+/// The decode threads asked for by the decode this thread runs or works for (0: by the work).
+pub(crate) fn asked_threads() -> usize {
+    #[cfg(feature = "std")]
+    return DECODE_THREADS.get();
+    #[cfg(not(feature = "std"))]
+    0
+}
+
+/// While it lives, this thread's decodes use the threads `threads` asks for
+/// ([`DecodeOptions::threads`]); a decode sets it, and the threads it starts set it to the same.
+pub(crate) struct ThreadsScope(#[cfg_attr(not(feature = "std"), allow(dead_code))] usize);
+
+impl ThreadsScope {
+    pub(crate) fn new(threads: usize) -> Self {
+        #[cfg(feature = "std")]
+        return Self(DECODE_THREADS.replace(threads));
+        #[cfg(not(feature = "std"))]
+        Self(threads)
+    }
+}
+
+impl Drop for ThreadsScope {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        DECODE_THREADS.set(self.0);
+    }
+}
+
+/// Decoder settings: the most output to accept and the threads to use. The default accepts any
+/// size and picks the threads by the work.
+///
+/// ```
+/// let base = b"hello";
+/// let delta = ndelta::encode(base, b"hello, world");
+/// let options = ndelta::DecodeOptions::default().max_output(1 << 20).threads(1);
+/// assert_eq!(ndelta::decode_with(base, &delta, options).unwrap(), b"hello, world");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeOptions {
+    max_output: usize,
+    threads: usize,
+}
+
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodeOptions {
+    /// Any size, threads by the work.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { max_output: usize::MAX, threads: 0 }
+    }
+
+    /// Refuse deltas that would rebuild more than `bytes` (the delta's own output, or a version
+    /// of a history it needs) with [`Error::TooLarge`], before doing their work: for deltas from
+    /// untrusted sources, as a few bytes of delta can describe gigabytes.
+    ///
+    /// The limit bounds the output, not the time. Decoding takes about as long as the output is
+    /// large, except where the delta has the decoder compress data again as the tool that made
+    /// it did: zstd frames of that tool's high levels and xz streams at a few MB/s (deflate
+    /// faster). So a delta near a limit of gigabytes can keep a decoder busy for minutes. The
+    /// memory beyond the output is the decoder's tables (a few MB at levels 4-6) and, after a
+    /// history, the versions it rebuilds (each within the limit).
+    #[must_use]
+    pub const fn max_output(self, bytes: usize) -> Self {
+        Self { max_output: bytes, ..self }
+    }
+
+    /// Threads a decode may use. 0, the default: one per few milliseconds of decoding work
+    /// (estimated from the delta's segments: a large delta of the fast layout gets a thread
+    /// per several segments, one of approximate copies a thread per segment), at most one per
+    /// core, which saves CPU time (for servers decoding many deltas at once) where threads
+    /// would gain little; a count: up to that many (one per core: the shortest wall time). The
+    /// output is the same either way. Without the `std` feature decoding uses one thread.
+    #[must_use]
+    pub const fn threads(self, threads: usize) -> Self {
+        Self { threads, ..self }
+    }
+
+    /// The most output to accept.
+    pub(crate) const fn limit(self) -> usize {
+        self.max_output
+    }
+
+    /// Runs `f` with this thread's decodes using the threads asked for.
+    pub(crate) fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        let _scope = ThreadsScope::new(self.threads);
+        f()
+    }
 }
 
 /// See [`set_output_pages`].
@@ -2964,7 +3050,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
 /// Every delta made against one version also decodes after a history ending with it.
 ///
 /// A few bytes of delta can describe gigabytes of output, as any compressed format can. For
-/// deltas from untrusted sources use [`decode_with_limit`].
+/// deltas from untrusted sources use [`decode_with`] with [`DecodeOptions::max_output`].
 ///
 /// # Errors
 ///
@@ -2974,28 +3060,21 @@ pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error
     base.decode_after(delta, usize::MAX, history::Token(()))
 }
 
-/// Like [`decode`], but refuses deltas that would produce more than `limit` bytes (this one,
-/// or one of a history it needs) before doing their work.
-///
-/// The limit bounds the output, not the time. Decoding takes about as long as the output is
-/// large, except where the delta has the decoder compress data again as the tool that made it
-/// did: zstd frames of that tool's high levels and xz streams at a few MB/s (deflate faster). So a
-/// delta near a limit of gigabytes can keep a decoder busy for minutes. The memory beyond the
-/// output is the decoder's tables (a few MB at levels 4-6) and, after a history, the versions
-/// it rebuilds (each within the limit).
+/// Like [`decode`], with decoder settings: the most output to accept (for deltas from untrusted
+/// sources: [`DecodeOptions::max_output`]) and the threads to use.
 ///
 /// # Errors
 ///
-/// Returns [`Error::TooLarge`] if an output would exceed `limit`, or another error as
+/// Returns [`Error::TooLarge`] if an output would exceed the limit, or another error as
 /// [`decode`] does.
-pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    base.decode_after(delta, limit, history::Token(()))
+pub fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error> {
+    options.run(|| base.decode_after(delta, options.limit(), history::Token(())))
 }
 
 /// A decoder for many deltas, one after another: what a decode sets up (the models of
 /// level 4-6 deltas, their literal tables reserved for megabytes, a history's rebuilt versions)
 /// stays with it for the next, so a store that reads many small deltas does not allocate, map
-/// and fill that memory each time. Results are those of [`decode_with_limit`].
+/// and fill that memory each time. Results are those of [`decode_with`].
 ///
 /// Keep one per thread (decodes take `&mut self`). It holds on to the memory of the largest
 /// decodes it did until it is dropped.
@@ -3006,13 +3085,13 @@ pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize)
 /// let mut decoder = ndelta::Decoder::new();
 /// let mut out = Vec::new();
 /// for (k, delta) in deltas.iter().enumerate() {
-///     decoder.decode_into(versions[k], delta, usize::MAX, &mut out).unwrap();
+///     decoder.decode_into(versions[k], delta, ndelta::DecodeOptions::default(), &mut out).unwrap();
 ///     assert_eq!(out, versions[k + 1]);
 /// }
 /// // A history works the same way: here the last version from the deltas alone.
 /// let mut history = vec![ndelta::Version::Data(versions[0])];
 /// history.push(ndelta::Version::Delta(&deltas[0]));
-/// decoder.decode_into(&history, &deltas[1], usize::MAX, &mut out).unwrap();
+/// decoder.decode_into(&history, &deltas[1], ndelta::DecodeOptions::default(), &mut out).unwrap();
 /// assert_eq!(out, versions[2]);
 /// ```
 #[derive(Debug, Default)]
@@ -3027,15 +3106,15 @@ impl Decoder {
         Self::default()
     }
 
-    /// [`decode_with_limit`] into `out`: what it held is replaced by the rebuilt data, in its
-    /// memory where it is large enough (it grows only as needed).
+    /// [`decode_with`] into `out`: what it held is replaced by the rebuilt data, in its memory
+    /// where it is large enough (it grows only as needed).
     ///
     /// # Errors
     ///
-    /// As [`decode_with_limit`]; `out` is then empty.
-    pub fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+    /// As [`decode_with`]; `out` is then empty.
+    pub fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], options: DecodeOptions, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut output = codec::Output::plain(core::mem::take(out));
-        let done = base.decode_reusing(delta, limit, &mut output, &mut self.spare, history::Token(()));
+        let done = options.run(|| base.decode_reusing(delta, options.limit(), &mut output, &mut self.spare, history::Token(())));
         *out = output.buf;
         if done.is_err() {
             out.clear();
@@ -3374,14 +3453,14 @@ mod tests {
         let segmented = grouped(&base, &new, 16, 1);
         for delta in [encode_one(&base, &new, Options::level(0)), encode(&base, &new), segmented] {
             let mut out = Vec::new();
-            let err = decode_stream_with_limit(&base, &delta[..], &mut out, new.len() - 1).unwrap_err();
+            let err = decode_stream(&base, &delta[..], &mut out, DecodeOptions::default().max_output(new.len() - 1)).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(out.len(), 0);
-            decode_stream_with_limit(&base, &delta[..], &mut out, new.len()).unwrap();
+            decode_stream(&base, &delta[..], &mut out, DecodeOptions::default().max_output(new.len())).unwrap();
             assert_eq!(out, new);
             let mut copy = base.clone();
             let mut out = Vec::new();
-            assert!(decode_stream_mut_with_limit(&mut copy, &delta[..], &mut out, new.len() - 1).is_err());
+            assert!(decode_stream_mut(&mut copy, &delta[..], &mut out, DecodeOptions::default().max_output(new.len() - 1)).is_err());
         }
     }
 
@@ -3400,7 +3479,7 @@ mod tests {
             #[cfg(feature = "std")]
             {
                 let mut out = Vec::new();
-                decode_stream(&base, &delta[..], &mut out).unwrap();
+                decode_stream(&base, &delta[..], &mut out, DecodeOptions::default()).unwrap();
                 assert_eq!(out, new, "{joined}");
             }
         }
@@ -3449,22 +3528,22 @@ mod tests {
         let order: Vec<usize> = (0..cases.len()).chain((0..cases.len()).rev()).collect();
         for k in order {
             let (base, delta, new) = &cases[k];
-            decoder.decode_into(&base[..], delta, usize::MAX, &mut out).unwrap();
+            decoder.decode_into(&base[..], delta, DecodeOptions::default(), &mut out).unwrap();
             assert_eq!(out, *new, "case {k}");
             assert_eq!(decode(&base[..], delta).unwrap(), *new);
             // A failed or cut-short decode in between.
-            let _ = decoder.decode_into(&base[..], &delta[..delta.len() / 2], usize::MAX, &mut out);
+            let _ = decoder.decode_into(&base[..], &delta[..delta.len() / 2], DecodeOptions::default(), &mut out);
         }
         // Histories, given whole or as deltas.
         let mut chain = Chain::new(Options::default());
         let deltas: Vec<Vec<u8>> = versions.iter().map(|v| chain.push(v)).collect();
         for n in 1..deltas.len() {
             let history: Vec<Version> = deltas[..n].iter().map(|d| Version::Delta(d)).collect();
-            decoder.decode_into(&history, &deltas[n], usize::MAX, &mut out).unwrap();
+            decoder.decode_into(&history, &deltas[n], DecodeOptions::default(), &mut out).unwrap();
             assert_eq!(out, versions[n]);
             assert_eq!(decode(&history, &deltas[n]).unwrap(), versions[n]);
         }
-        assert!(decoder.decode_into(&versions[0][..], &deltas[2], 10, &mut out).is_err());
+        assert!(decoder.decode_into(&versions[0][..], &deltas[2], DecodeOptions::default().max_output(10), &mut out).is_err());
         assert_eq!(out, b"");
     }
 

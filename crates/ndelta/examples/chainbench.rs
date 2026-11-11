@@ -39,7 +39,7 @@ fn main() {
     let t = Instant::now();
     let mut reader = ndelta::Chain::new(options);
     for (d, v) in pushed.iter().zip(&versions) {
-        assert_eq!(reader.read(d).unwrap(), *v);
+        assert_eq!(reader.read(d, ndelta::DecodeOptions::default()).unwrap(), *v);
     }
     println!(
         "{n} versions of {kib} KiB: encode after the history as deltas {:.2?}, Chain::push {:.2?}; Chain::read all {:.2?}; deltas {} B",

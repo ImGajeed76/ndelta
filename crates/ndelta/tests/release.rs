@@ -56,7 +56,7 @@ fn released_parts_are_not_read_again() {
     for level in 0..=3 {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         let mut out = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut out).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
         assert!(out == new, "level {level}");
         // Deltas passed in memory are never given back.
         let before = RELEASED.load(Ordering::Relaxed);
@@ -64,7 +64,7 @@ fn released_parts_are_not_read_again() {
         assert_eq!(RELEASED.load(Ordering::Relaxed), before, "level {level}");
     }
     assert!(RELEASED.load(Ordering::Relaxed) >= 256 << 10, "released {}", RELEASED.load(Ordering::Relaxed));
-    // A delta in memory decoded where it is (`decode_mapped_mut_with_limit`, as of a mapped
+    // A delta in memory decoded where it is (`decode_mapped_mut`, as of a mapped
     // file): one stream, and segmented (5 MiB, more than two level 1 segments), on one thread
     // and several. Its pages are given back as it is decoded; it is not read after.
     let mut big_base: Vec<u8> = (0..5 << 20).map(|_| rng.next() as u8).collect();
@@ -79,8 +79,7 @@ fn released_parts_are_not_read_again() {
             let delta = ndelta::encode_with(&base[..], new, ndelta::Options::level(level).threads(threads));
             let before = RELEASED.load(Ordering::Relaxed);
             let mut out = Vec::new();
-            ndelta::set_decode_threads(threads);
-            ndelta::decode_mapped_mut_with_limit(base, &delta, &mut out, usize::MAX).unwrap();
+            ndelta::decode_mapped_mut(base, &delta, &mut out, ndelta::DecodeOptions::default().threads(threads)).unwrap();
             assert!(&out == new, "level {level}, {threads} threads, {} bytes", new.len());
             assert!(RELEASED.load(Ordering::Relaxed) > before, "level {level}, {threads} threads, {} bytes", new.len());
         }

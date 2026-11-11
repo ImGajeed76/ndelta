@@ -40,7 +40,7 @@ fn main() {
         let enc = t.elapsed();
         let t = Instant::now();
         let mut back = Vec::new();
-        ndelta::decode_stream(&base, &delta[..], &mut back).unwrap();
+        ndelta::decode_stream(&base, &delta[..], &mut back, ndelta::DecodeOptions::default()).unwrap();
         let dec = t.elapsed();
         assert!(back == std::fs::read(new_path).unwrap(), "roundtrip failed");
         println!(

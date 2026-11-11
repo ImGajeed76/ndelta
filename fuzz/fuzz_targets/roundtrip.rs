@@ -30,11 +30,11 @@ fuzz_target!(|data: &[u8]| {
     let mut delta = Vec::new();
     ndelta::encode_stream(base, new, new.len() as u64, &mut delta, ndelta::Options::level(level)).expect("encodes in memory");
     let mut back = Vec::new();
-    ndelta::decode_stream(base, &delta[..], &mut back).expect("own stream delta must decode");
+    ndelta::decode_stream(base, &delta[..], &mut back, ndelta::DecodeOptions::default()).expect("own stream delta must decode");
     assert_eq!(back, new, "stream, level {level}");
     let mut filtered = base.to_vec();
     back.clear();
-    ndelta::decode_stream_mut(&mut filtered, &delta[..], &mut back).expect("own stream delta must decode in place");
+    ndelta::decode_stream_mut(&mut filtered, &delta[..], &mut back, ndelta::DecodeOptions::default()).expect("own stream delta must decode in place");
     assert_eq!(back, new, "stream in place, level {level}");
     assert_eq!(filtered, base, "base given back, level {level}");
 });

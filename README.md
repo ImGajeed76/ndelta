@@ -111,7 +111,7 @@ takes 22 ms.
 let mut writer = ndelta::Chain::new(ndelta::Options::default());
 let deltas: Vec<Vec<u8>> = versions.iter().map(|v| writer.push(v)).collect();
 let mut reader = ndelta::Chain::new(ndelta::Options::default());
-for d in &deltas { let version = reader.read(d)?; }
+for d in &deltas { let version = reader.read(d, ndelta::DecodeOptions::default())?; }
 ```
 
 ### Reusing a decoder or encoder
@@ -126,7 +126,7 @@ the page faults), 0.73x at level 1 and 0.97x at level 3 (0.84x for pairs under 4
 let mut decoder = ndelta::Decoder::new();
 let mut out = Vec::new();
 for (base, delta) in &pairs {
-    decoder.decode_into(base, delta, usize::MAX, &mut out)?;   // or a history, as `decode`
+    decoder.decode_into(base, delta, ndelta::DecodeOptions::default(), &mut out)?;   // or a history, as `decode`
 }
 ```
 
@@ -147,9 +147,18 @@ for (base, new) in &pairs {
 ### Untrusted deltas
 
 A few bytes of delta can describe gigabytes of output, as with any compressed format. For deltas
-from untrusted sources, use a limit: `decode_with_limit` or `decode_stream_with_limit` in the
-library, or `--max-output` on the command line (`ndelta decode --max-output 2G …`). These refuse
-an oversized delta before decoding it.
+from untrusted sources, set a limit: `DecodeOptions::default().max_output(bytes)` for `decode_with`,
+`decode_stream` and the others in the library, or `--max-output` on the command line (`ndelta
+decode --max-output 2G …`). These refuse an oversized delta before decoding it.
+
+```rust
+let options = ndelta::DecodeOptions::default().max_output(256 << 20);
+match ndelta::decode_with(&base, &received, options) {
+    Ok(data) => install(data),
+    Err(ndelta::Error::TooLarge) => reject("too large"),
+    Err(e) => reject(&e.to_string()),   // truncated, corrupt, wrong base, a newer format, ...
+}
+```
 
 The limit bounds the output, not the time. Decoding takes about as long as the output is large,
 except where the delta has the decoder compress data again as the tool that made it did: zstd

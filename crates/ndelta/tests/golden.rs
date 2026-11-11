@@ -1017,7 +1017,7 @@ fn stored_deltas_decode_and_are_written_again() {
             // Decoding with a base it may change (filters in place) leaves the base as it was.
             let mut changeable = base.clone();
             let mut decoded = Vec::new();
-            ndelta::decode_stream_mut(&mut changeable, &stored[..], &mut decoded).unwrap();
+            ndelta::decode_stream_mut(&mut changeable, &stored[..], &mut decoded, ndelta::DecodeOptions::default()).unwrap();
             assert_eq!(decoded, new, "{name} level {level}");
             assert!(changeable == base, "{name} level {level}: base changed");
         }

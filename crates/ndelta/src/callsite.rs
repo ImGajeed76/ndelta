@@ -528,10 +528,10 @@ pub(crate) mod tests {
         #[cfg(feature = "std")]
         {
             let mut out = Vec::new();
-            crate::decode_stream(&base, &delta[..], &mut out).unwrap();
+            crate::decode_stream(&base, &delta[..], &mut out, crate::DecodeOptions::default()).unwrap();
             assert_eq!(out, new);
             let (mut owned, mut out) = (base.clone(), Vec::new());
-            crate::decode_stream_mut(&mut owned, &delta[..], &mut out).unwrap();
+            crate::decode_stream_mut(&mut owned, &delta[..], &mut out, crate::DecodeOptions::default()).unwrap();
             assert!(out == new && owned == base);
         }
         for cut in [delta.len() - 1, 6, 4] {

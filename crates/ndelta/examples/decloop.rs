@@ -38,7 +38,7 @@ fn main() {
             for [base, delta, new] in &cases {
                 match mode {
                     "plain" => out = ndelta::decode(&base[..], delta).unwrap(),
-                    "reuse" => decoder.decode_into(&base[..], delta, usize::MAX, &mut out).unwrap(),
+                    "reuse" => decoder.decode_into(&base[..], delta, ndelta::DecodeOptions::default(), &mut out).unwrap(),
                     _ => continue,
                 }
                 assert!(out == *new, "wrong output");
@@ -64,7 +64,7 @@ fn main() {
                 let history: Vec<ndelta::Version> = before.iter().map(|d| ndelta::Version::Delta(d)).collect();
                 match mode {
                     "plain" => out = ndelta::decode(&history[..], delta).unwrap(),
-                    "reuse" => decoder.decode_into(&history[..], delta, usize::MAX, &mut out).unwrap(),
+                    "reuse" => decoder.decode_into(&history[..], delta, ndelta::DecodeOptions::default(), &mut out).unwrap(),
                     _ => continue,
                 }
                 assert!(out == *last, "wrong output");

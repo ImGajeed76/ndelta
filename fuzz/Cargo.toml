@@ -86,3 +86,10 @@ path = "fuzz_targets/history.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "chain"
+path = "fuzz_targets/chain.rs"
+test = false
+doc = false
+bench = false

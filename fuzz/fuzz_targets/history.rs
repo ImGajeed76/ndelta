@@ -20,6 +20,6 @@ fuzz_target!(|data: &[u8]| {
     let d2 = ndelta::encode_with(&whole[..2], v[2], options).expect("whole");
     let mixed = [Version::Data(v[0]), Version::Delta(&d1), Version::Delta(&d2)];
     assert_eq!(ndelta::decode(&mixed, &delta).expect("own deltas must decode"), v[3]);
-    let _ = ndelta::decode_with_limit(&whole, data, 1 << 24);
-    let _ = ndelta::decode_with_limit(&[Version::Data(v[0]), Version::Delta(data)], &delta, 1 << 24);
+    let _ = ndelta::decode_with(&whole, data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(&[Version::Data(v[0]), Version::Delta(data)], &delta, ndelta::DecodeOptions::default().max_output(1 << 24));
 });

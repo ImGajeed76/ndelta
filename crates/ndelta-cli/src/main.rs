@@ -545,20 +545,20 @@ const MAP_MIN: u64 = 64 << 10;
 /// Decodes the delta `file` (opened from `path`) against `base` into `sink`. A delta file of
 /// `MAP_MIN` bytes or more is mapped: decoded where it is, not read into memory, and its parts
 /// given back once read (`malloc::release`).
-fn decode_file(base: &mut [u8], file: fs::File, path: &str, sink: Box<dyn Write>, max_output: usize) -> Result<(), String> {
+fn decode_file(base: &mut [u8], file: fs::File, path: &str, sink: Box<dyn Write>, options: ndelta::DecodeOptions) -> Result<(), String> {
     #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
     {
         let len = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
         if len >= MAP_MIN {
             let mut mapped = Mapped::from_file(&file, len, path)?;
-            return ndelta::decode_mapped_mut_with_limit(base, mapped.bytes(), sink, max_output)
+            return ndelta::decode_mapped_mut(base, mapped.bytes(), sink, options)
                 .map(|_| ())
                 .map_err(|e| e.to_string());
         }
     }
     #[cfg(not(any(all(unix, target_pointer_width = "64"), windows)))]
     let _ = path;
-    ndelta::decode_stream_mut_with_limit(base, io::BufReader::new(file), sink, max_output)
+    ndelta::decode_stream_mut(base, io::BufReader::new(file), sink, options)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -782,7 +782,6 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         ("decode", [base, delta]) => {
-            ndelta::set_decode_threads(threads);
             let mut base = input(base)?;
             let file = fs::File::open(delta).map_err(|e| format!("{delta}: {e}"))?;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -791,7 +790,8 @@ fn run(args: &[String]) -> Result<(), String> {
                 malloc::tune(total);
                 malloc::output_pages(total);
             }
-            decode_file(bytes(&mut base), file, delta, output(out)?, max_output)?;
+            let options = ndelta::DecodeOptions::default().threads(threads).max_output(max_output);
+            decode_file(bytes(&mut base), file, delta, output(out)?, options)?;
             #[cfg(feature = "knobs")]
             if std::env::var_os("NDT_DSTAT").is_some() {
                 eprintln!("NDTWORK {}", ndelta::research_decode_work());
@@ -872,9 +872,9 @@ fn after_history(
             Ok(())
         }
         "decode" | "info" => {
-            ndelta::set_decode_threads(threads);
             let delta = read_from(&last_file, last_len, last)?;
-            let data = ndelta::decode_with_limit(&history[..], &delta, max_output).map_err(|e| e.to_string())?;
+            let options = ndelta::DecodeOptions::default().threads(threads).max_output(max_output);
+            let data = ndelta::decode_with(&history[..], &delta, options).map_err(|e| e.to_string())?;
             if command == "info" {
                 println!("delta {} bytes, rebuilds {} bytes", delta.len(), data.len());
                 return Ok(());
@@ -906,8 +906,8 @@ fn decode_list(list: &str, alone: bool, (threads, max_output): (usize, usize)) -
         .collect();
     let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let workers = if threads == 0 { cores() } else { threads }.min(items.len()).max(1);
-    // Several items at once: one thread each (the decoders' thread count is the process's).
-    ndelta::set_decode_threads(if workers > 1 { 1 } else { threads });
+    // Several items at once: one thread each.
+    let options = ndelta::DecodeOptions::default().threads(if workers > 1 { 1 } else { threads }).max_output(max_output);
     let next = AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -916,7 +916,7 @@ fn decode_list(list: &str, alone: bool, (threads, max_output): (usize, usize)) -
                 let mut decoder = ndelta::Decoder::new();
                 let mut data = Vec::new();
                 while let Some(&(line, item)) = items.get(next.fetch_add(1, Relaxed)) {
-                    if let Err(e) = decode_item(list, item, &mut decoder, &mut data, max_output) {
+                    if let Err(e) = decode_item(list, item, &mut decoder, &mut data, options) {
                         failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((line, e));
                     }
                 }
@@ -933,7 +933,7 @@ fn decode_list(list: &str, alone: bool, (threads, max_output): (usize, usize)) -
 
 /// One `BASE<TAB>DELTA<TAB>OUT` item of `list`, decoded with `decoder` into `data` and written:
 /// the output only once decoded whole, removed if writing it fails.
-fn decode_item(list: &str, item: &str, decoder: &mut ndelta::Decoder, data: &mut Vec<u8>, max_output: usize) -> Result<(), String> {
+fn decode_item(list: &str, item: &str, decoder: &mut ndelta::Decoder, data: &mut Vec<u8>, options: ndelta::DecodeOptions) -> Result<(), String> {
     let [base, delta, out] = item.split('\t').collect::<Vec<_>>()[..] else {
         return Err(format!("{list}: not BASE<TAB>DELTA<TAB>OUT"));
     };
@@ -941,7 +941,7 @@ fn decode_item(list: &str, item: &str, decoder: &mut ndelta::Decoder, data: &mut
     let (file, len) = open_input(delta)?;
     let delta_bytes = read_from(&file, len, delta)?;
     decoder
-        .decode_into(&bytes(&mut base_file)[..], &delta_bytes, max_output, data)
+        .decode_into(&bytes(&mut base_file)[..], &delta_bytes, options, data)
         .map_err(|e| format!("{delta}: {e}"))?;
     fs::write(out, &*data).map_err(|e| {
         let _ = fs::remove_file(out);
