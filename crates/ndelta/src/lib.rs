@@ -1265,46 +1265,46 @@ pub trait Base: history::Sealed {
     /// in it may not decode.
     type Encoded;
     #[doc(hidden)]
-    fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded;
+    fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded;
     #[doc(hidden)]
-    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error>;
+    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error>;
     #[doc(hidden)]
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error>;
+    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error>;
     #[doc(hidden)]
-    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error>;
+    fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error>;
 }
 
 impl Base for [u8] {
     type Encoded = Vec<u8>;
-    fn encode_after(&self, new: &[u8], options: Options) -> Vec<u8> {
+    fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Vec<u8> {
         encode_one(self, new, options)
     }
-    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
         decode_one(self, delta, limit)
     }
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
+    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
         decode_one_into(self, delta, limit, out, spare)
     }
-    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+    fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
         Ok(encode_one(self, new, options))
     }
 }
 
 impl Base for [Version<'_>] {
     type Encoded = Result<Vec<u8>, Error>;
-    fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded {
+    fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded {
         history::encode(self, new, options)
     }
-    fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
         history::decode(self, delta, limit)
     }
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
+    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
         history::decode_into(self, delta, limit, out, spare)
     }
-    fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
+    fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
         history::encode(self, new, options)
     }
 }
@@ -1314,18 +1314,18 @@ macro_rules! base_as_slice {
     ($([$($generics:tt)*] $owner:ty => $slice:ty),*) => {$(
         impl<$($generics)*> Base for $owner {
             type Encoded = <$slice as Base>::Encoded;
-            fn encode_after(&self, new: &[u8], options: Options) -> Self::Encoded {
-                self[..].encode_after(new, options)
+            fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded {
+                self[..].encode_after(new, options, history::Token(()))
             }
-            fn decode_after(&self, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-                self[..].decode_after(delta, limit)
+            fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
+                self[..].decode_after(delta, limit, history::Token(()))
             }
             #[allow(private_interfaces)]
-            fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
-                self[..].decode_reusing(delta, limit, out, spare)
+            fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
+                self[..].decode_reusing(delta, limit, out, spare, history::Token(()))
             }
-            fn encode_reusing(&self, new: &[u8], options: Options) -> Result<Vec<u8>, Error> {
-                self[..].encode_reusing(new, options)
+            fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
+                self[..].encode_reusing(new, options, history::Token(()))
             }
         }
         impl<$($generics)*> history::Sealed for $owner {}
@@ -1347,7 +1347,7 @@ base_as_slice! {
 /// assert_eq!(ndelta::decode(b"hello", &delta).unwrap(), b"hello, world");
 /// ```
 pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
-    base.encode_after(new, Options::default())
+    base.encode_after(new, Options::default(), history::Token(()))
 }
 
 /// How many of the most recent earlier versions an encode after a history ([`encode_with`])
@@ -1386,7 +1386,7 @@ pub const fn history_window(options: Options) -> usize {
 ///
 /// For a history, as [`decode`] for the deltas in it.
 pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> B::Encoded {
-    base.encode_after(new, options)
+    base.encode_after(new, options, history::Token(()))
 }
 
 
@@ -1432,7 +1432,7 @@ impl Encoder {
     ///
     /// For a history, as [`encode_with`] (never for one base); `out` is then empty.
     pub fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error> {
-        match encode::lending(&mut self.kept, || base.encode_reusing(new, options)) {
+        match encode::lending(&mut self.kept, || base.encode_reusing(new, options, history::Token(()))) {
             Ok(delta) => {
                 *out = delta;
                 Ok(())
@@ -2969,7 +2969,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
 /// Returns [`Error::NeedsEarlier`] if the delta, or a delta it needs, reaches back further
 /// than `base` does, or another error if the delta is malformed or does not belong to `base`.
 pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error> {
-    base.decode_after(delta, usize::MAX)
+    base.decode_after(delta, usize::MAX, history::Token(()))
 }
 
 /// Like [`decode`], but refuses deltas that would produce more than `limit` bytes (this one,
@@ -2980,7 +2980,7 @@ pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error
 /// Returns [`Error::TooLarge`] if an output would exceed `limit`, or another error as
 /// [`decode`] does.
 pub fn decode_with_limit<B: Base + ?Sized>(base: &B, delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    base.decode_after(delta, limit)
+    base.decode_after(delta, limit, history::Token(()))
 }
 
 /// A decoder for many deltas, one after another: what a decode sets up (the models of
@@ -3026,7 +3026,7 @@ impl Decoder {
     /// As [`decode_with_limit`]; `out` is then empty.
     pub fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut output = codec::Output::plain(core::mem::take(out));
-        let done = base.decode_reusing(delta, limit, &mut output, &mut self.spare);
+        let done = base.decode_reusing(delta, limit, &mut output, &mut self.spare, history::Token(()));
         *out = output.buf;
         if done.is_err() {
             out.clear();

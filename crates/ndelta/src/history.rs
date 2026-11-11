@@ -34,6 +34,11 @@ const fn ref_byte(back: usize) -> u8 {
 
 /// Keeps [`crate::Base`] to the types implemented here.
 pub trait Sealed {}
+
+/// Keeps [`crate::Base`]'s methods to this crate: only it can make one, so callers outside cannot
+/// call them (a sealed trait's methods are still callable through a `B: Base` bound).
+#[derive(Clone, Copy, Debug)]
+pub struct Token(pub(crate) ());
 impl Sealed for [u8] {}
 impl Sealed for [Version<'_>] {}
 
