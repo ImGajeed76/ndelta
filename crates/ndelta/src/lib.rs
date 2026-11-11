@@ -60,6 +60,7 @@ mod fast_tables;
 mod filter;
 mod fse;
 #[cfg(feature = "research")]
+#[doc(hidden)]
 pub use approx::stats as approx_stats;
 /// The container pieces rebuilt so far (`kind plain these ns`, research builds), then cleared.
 #[cfg(all(feature = "knobs", feature = "containers"))]
@@ -92,6 +93,7 @@ mod model;
 mod history;
 pub use history::{Chain, Version};
 #[cfg(feature = "research")]
+#[doc(hidden)]
 pub use history::research_backs;
 mod raw;
 mod priors;
@@ -697,11 +699,13 @@ pub fn set_decode_threads(threads: usize) {
 /// See [`set_output_pages`].
 static OUTPUT_PAGES: sync::Once<fn(&mut [core::mem::MaybeUninit<u8>])> = sync::Once::new();
 
-/// Sets a function that decodes in this process call on the room they reserve for decoded
-/// output, before writing it; the first call sets it, later ones change nothing. A program
+/// Not part of the public API (hidden): the command-line tool's memory hook, process-wide. Sets
+/// a function that decodes in this process call on the room they reserve for decoded output,
+/// before writing it; the first call sets it, later ones change nothing. A program
 /// can have the system back that room with memory at once (on Linux,
 /// `madvise(MADV_POPULATE_WRITE)`) rather than page by page as it is written. Output and
 /// deltas are the same either way.
+#[doc(hidden)]
 pub fn set_output_pages(prepare: fn(&mut [core::mem::MaybeUninit<u8>])) {
     OUTPUT_PAGES.get_or_init(|| prepare);
 }
@@ -724,7 +728,8 @@ std::thread_local! {
     static RELEASING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-/// Sets a function the stream decoders ([`decode_stream`] and the others) call on parts of a
+/// Not part of the public API (hidden): the command-line tool's memory hook, process-wide. Sets
+/// a function the stream decoders ([`decode_stream`] and the others) call on parts of a
 /// delta they have read into memory of their own, once the decode has read them for the last
 /// time (the literal blocks of a one-stream fast-layout delta, as it is decoded); the first
 /// call sets it, later ones change nothing. The memory is the decoder's and is dropped after the
@@ -732,6 +737,7 @@ std::thread_local! {
 /// `madvise(MADV_DONTNEED)`): a one-stream delta of compressed data is mostly literals, held
 /// with the whole output until the end. Deltas the program passes in memory are never given.
 #[cfg(feature = "std")]
+#[doc(hidden)]
 pub fn set_input_release(release: fn(&[u8])) {
     INPUT_RELEASE.get_or_init(|| release);
 }
