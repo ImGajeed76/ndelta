@@ -2740,9 +2740,11 @@ fn code(
     (prefix, suffix): (usize, usize),
 ) -> (Vec<u8>, Option<u64>) {
     let inserted = new.len() - prefix - suffix;
-    // About two segments per thread, each at least the level's smallest segment.
+    // About two segments per logical job ([`plan_jobs`]: the plan's, not the workers'), each at
+    // least the level's smallest segment; `threads` only runs the jobs.
     let textual = shared.looks_textual(new);
-    let (threads, missing) = if textual { shared.work_threads(new, threads) } else { (threads, 0) };
+    let plan = plan_jobs(threads);
+    let (plan, missing) = if textual { shared.work_threads(new, plan) } else { (plan, 0) };
     // New text mostly not in the base copies from itself, also across segments: parsed
     // apart, they lost that (a 4 MB YAML from a 71 KB one: 307 → 368 KB in 1 MiB segments).
     let min_log = if textual && base.len() * 2 >= new.len() {
@@ -2752,7 +2754,7 @@ fn code(
     } else {
         shared.min_binary_segment_log(MIN_BINARY_SEGMENT_LOG)
     };
-    let mut segment_log = (new.len() / (2 * threads).max(1))
+    let mut segment_log = (new.len() / (2 * plan).max(1))
         .max(1)
         .ilog2()
         .max(min_log);
@@ -2768,13 +2770,13 @@ fn code(
     // where each window's parse pays for that (not light edits: 22 MB of JSON at level 3,
     // 3,588 bytes as one stream, 4,220 so).
     let prefixed = (textual && !one_stream && new.len().div_ceil(segment) <= SEGMENTS_PER_THREAD)
-        .then(|| prefixed_text(new, shared, threads, missing))
+        .then(|| prefixed_text(new, shared, (plan, threads), missing))
         .flatten();
     if let Some(((body, layout), prefixed_time)) = prefixed {
         coded_header(&mut coded, base, new, layout_code(layout));
         coded.extend_from_slice(&body);
         time = prefixed_time;
-    } else if threads > 1 && new.len() >= 2 * segment && textual && !one_stream {
+    } else if plan > 1 && new.len() >= 2 * segment && textual && !one_stream {
         // Text is parsed in windows on all threads, then coded both ways: as independent
         // segments (decoded in parallel) and as one stream, whose model keeps learning across
         // the windows. One stream must be clearly smaller to give up parallel decoding.
@@ -2800,7 +2802,7 @@ fn code(
         // The segments would decode on one thread per `SEGMENTS_PER_THREAD` of them: below
         // that, joining gives up no decoding thread and keeps whatever it saves, less what the
         // level prices its decoding more slowly (`Shared::join_weights`).
-        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
+        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(plan).max(1);
         let margin = if parallel == 1 { 0 } else { body.len() / JOIN_MARGIN };
         let (wj, ws) = shared.join_weights(new, windows.times.0, windows.times.1, parallel > 1);
         // Windows that copy from the ones before have only the joined stream.
@@ -2812,11 +2814,11 @@ fn code(
             coded = segmented;
             time = windows.times.1;
         }
-    } else if ((threads > 1 && (!one_stream || !textual))
+    } else if ((plan > 1 && (!one_stream || !textual))
         || (shared.small_binary_segments() && !textual))
         && new.len() >= 2 * segment
     {
-        (coded, time) = binary_segments(base, new, shared, threads, segment_log, one_stream);
+        (coded, time) = binary_segments(base, new, shared, (plan, threads), segment_log, one_stream);
     } else {
         let ((body, layout), whole_time) = shared.encode_whole(new);
         coded_header(&mut coded, base, new, layout_code(layout));
@@ -2847,20 +2849,20 @@ fn code(
 /// size giving two. The windows are about two per thread, at least the level's `parse_window`
 /// bytes, larger where those do not pay: each indexes what is before it, and 1 MiB windows of
 /// 22 MB of JSON on two threads took twice as long as two per thread at level 3.
-fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<encode::Coding> {
-    let (starts, cursors) = prefixed_starts(new, shared, threads, missing)?;
+fn prefixed_text(new: &[u8], shared: &encode::Shared<'_>, (plan, threads): (usize, usize), missing: usize) -> Option<encode::Coding> {
+    let (starts, cursors) = prefixed_starts(new, shared, plan, missing)?;
     shared.prefixed_windows(new, &starts, &cursors, threads, &[])
 }
 
 /// The starts and base cursors of [`prefixed_text`]'s windows, if it has them.
-fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, threads: usize, missing: usize) -> Option<(Vec<usize>, Vec<usize>)> {
+fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, jobs: usize, missing: usize) -> Option<(Vec<usize>, Vec<usize>)> {
     let least = shared.parse_window();
-    if least == 0 || new.len() < 2 * least || threads < 2 {
+    if least == 0 || new.len() < 2 * least || jobs < 2 {
         return None;
     }
-    // About two per thread, at least the floor; at levels 2-3 larger while a window's parse
-    // does not pay for its prefill, as long as there are two.
-    let mut window = 1usize << (new.len() / (2 * threads)).max(1).ilog2().max(least.ilog2());
+    // About two per logical job, at least the floor; at levels 2-3 larger while a window's
+    // parse does not pay for its prefill, as long as there are two.
+    let mut window = 1usize << (new.len() / (2 * jobs)).max(1).ilog2().max(least.ilog2());
     while !shared.prefix_pays(new.len(), window, missing) {
         if !shared.windows_grow() {
             return None;
@@ -2876,13 +2878,29 @@ fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, threads: usize, miss
     Some((starts, cursors))
 }
 
+/// The logical jobs a coding's plan is made for (its windows, segments and starts, and the
+/// decoding threads its joins assume), from the data and the level rather than the workers,
+/// so that the delta does not depend on the thread count. Research (core round 32,
+/// `NDT_PLAN`): 0 the workers (as before), 1 one job (the one-thread plan on any number of
+/// workers), 2 [`PLAN_JOBS`] (the size floors of segments and windows bound them by the data).
+fn plan_jobs(threads: usize) -> usize {
+    match tune::get("PLAN", 0) {
+        1 => 1,
+        2 => PLAN_JOBS,
+        _ => threads,
+    }
+}
+
+/// Research (core round 32): the logical jobs of the data-defined plan (`NDT_PLAN=2`).
+const PLAN_JOBS: usize = 8;
+
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as
 /// one stream (`one_stream`), also so, kept where smaller by `1/JOIN_MARGIN`.
 fn binary_segments(
     base: &[u8],
     new: &[u8],
     shared: &encode::Shared<'_>,
-    threads: usize,
+    (plan, threads): (usize, usize),
     segment_log: u32,
     one_stream: bool,
 ) -> (Vec<u8>, Option<u64>) {
@@ -2955,7 +2973,7 @@ fn binary_segments(
         // by `1/JOIN_MARGIN` when it gives up decoding on several threads (and priced by its
         // decoding time at level 3).
         let ((body, layout), time) = shared.encode_segment_timed(new, 0, 0);
-        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(threads).max(1);
+        let parallel = count.div_ceil(SEGMENTS_PER_THREAD).min(plan).max(1);
         let margin = if parallel == 1 { 0 } else { body.len() / JOIN_MARGIN };
         let (wj, ws) = shared.join_weights(new, time, segments_time, parallel > 1);
         if (body.len() + margin) as u128 * wj < coded.len() as u128 * ws {
