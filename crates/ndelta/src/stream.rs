@@ -1016,8 +1016,9 @@ fn decode_filtered(
     }
     let (segment, parts) = crate::segment_parts(base.len(), &inner[used..], size).map_err(invalid)?;
     choice.apply(base, 0, true);
-    let written = undo_in_order(base, choice, &parts, (segment, size), out, sign);
-    choice.apply(base, 0, false);
+    let filtered = crate::InPlace::new(base, |base| choice.apply(base, 0, false));
+    let written = undo_in_order(&filtered, choice, &parts, (segment, size), out, sign);
+    drop(filtered);
     written.map(Some)
 }
 

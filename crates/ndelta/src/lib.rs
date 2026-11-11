@@ -187,6 +187,40 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// Data of the caller's changed in place for a while (filtered, tables zeroed): `undo` puts it
+/// back when the guard drops, also when a panic unwinds through it, so that what a `_mut`
+/// function took is as it was after any return.
+pub(crate) struct InPlace<'a, U: FnMut(&mut [u8])> {
+    data: &'a mut [u8],
+    undo: U,
+}
+
+impl<'a, U: FnMut(&mut [u8])> InPlace<'a, U> {
+    /// `data`, already changed, and how to put it back.
+    pub(crate) fn new(data: &'a mut [u8], undo: U) -> Self {
+        Self { data, undo }
+    }
+}
+
+impl<U: FnMut(&mut [u8])> core::ops::Deref for InPlace<'_, U> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.data
+    }
+}
+
+impl<U: FnMut(&mut [u8])> core::ops::DerefMut for InPlace<'_, U> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.data
+    }
+}
+
+impl<U: FnMut(&mut [u8])> Drop for InPlace<'_, U> {
+    fn drop(&mut self) {
+        (self.undo)(self.data);
+    }
+}
+
 /// Whether a delta is a core one (no layer): its first byte starts the header, a splice's
 /// (lowest bit set) or a coded delta's (lowest bits `10`). Layers and the history have first
 /// bytes with the lowest two bits clear.
@@ -1918,10 +1952,13 @@ fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed 
         for &(s, e) in &plan.2 {
             new[s..e].fill(0);
         }
-        let inner = encode_rest_mut(base, new, options);
-        for (&(s, e), kept) in plan.2.iter().zip(kept) {
-            new[s..e].copy_from_slice(&kept);
-        }
+        let mut zeroed = InPlace::new(&mut *new, |new| {
+            for (&(s, e), kept) in plan.2.iter().zip(&kept) {
+                new[s..e].copy_from_slice(kept);
+            }
+        });
+        let inner = encode_rest_mut(base, &mut zeroed, options);
+        drop(zeroed);
         let plain = call_sites_trial(options).then(|| encode_rest_mut(base, new, options));
         return with_call_sites(plan, inner, plain, (base.len(), options));
     }
@@ -1945,12 +1982,14 @@ fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
         Unfiltered::Filter(choice, delta, priced) if filter::in_place(choice.filter) => {
+            let lens = (base.len(), new.len(), options);
             choice.apply(base, 0, true);
+            let base = InPlace::new(base, |base| choice.apply(base, 0, false));
             choice.apply(new, 1, true);
-            let inner = encode_at_least_as_small_timed(base, new, options.tuned());
-            choice.apply(base, 0, false);
-            choice.apply(new, 1, false);
-            with_filtered((delta, priced), choice, inner, (base.len(), new.len(), options))
+            let new = InPlace::new(new, |new| choice.apply(new, 1, false));
+            let inner = encode_at_least_as_small_timed(&base, &new, options.tuned());
+            drop((new, base));
+            with_filtered((delta, priced), choice, inner, lens)
         }
         Unfiltered::Filter(choice, delta, priced) => {
             let (base, new) = (choice.filtered(base, 0), choice.filtered(new, 1));
@@ -2017,8 +2056,9 @@ impl Signed {
     fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Timed) -> Option<Vec<u8>> {
         let price = Self::price(options.tuned().level)?;
         let kept = codesign::zero(new, &self.tables);
-        let (inner, inner_time) = encode(new);
-        codesign::restore(new, &self.tables, &kept);
+        let mut zeroed = InPlace::new(&mut *new, |new| codesign::restore(new, &self.tables, &kept));
+        let (inner, inner_time) = encode(&mut zeroed);
+        drop(zeroed);
         let mut delta = vec![filter::FILTER_BYTE];
         write_varint(&mut delta, filter::MACHO_SIGNATURE);
         codesign::write(&self.tables, &mut delta);
@@ -3253,13 +3293,16 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
             return Ok(out);
         }
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
+            #[cfg(feature = "knobs")]
+            let base_len = base.len();
             choice.apply(base, 0, true);
-            let out = decode_one(base, inner, limit);
-            choice.apply(base, 0, false);
+            let filtered = InPlace::new(base, |base| choice.apply(base, 0, false));
+            let out = decode_one(&filtered, inner, limit);
+            drop(filtered);
             let mut out = out?;
             choice.apply(&mut out, 1, false);
             #[cfg(feature = "knobs")]
-            tune::work::add("filter", &[("bytes", (2 * base.len() + out.len()) as u64)]);
+            tune::work::add("filter", &[("bytes", (2 * base_len + out.len()) as u64)]);
             return Ok(out);
         }
     }
@@ -3698,6 +3741,24 @@ mod tests {
             assert!(encoder.encode_into(&broken[..], &versions[2], options, &mut out).is_err());
             assert_eq!(out, b"");
         }
+    }
+
+    /// What a `_mut` function changes in place is put back when a panic unwinds through it.
+    #[cfg(feature = "std")]
+    #[test]
+    fn in_place_changes_are_undone_on_panic() {
+        let mut data = b"the caller's data".to_vec();
+        let before = data.clone();
+        let caught = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            for b in &mut data {
+                *b ^= 0x55;
+            }
+            let changed = InPlace::new(&mut data, |d| d.iter_mut().for_each(|b| *b ^= 0x55));
+            assert_ne!(changed[0], before[0]);
+            panic!("in the middle of a decode");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(data, before);
     }
 
     /// What the CLI's `info` says of a delta: its layers, the features they need, the versions
