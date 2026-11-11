@@ -2274,6 +2274,32 @@ pub(crate) fn copy_from(
 /// Copies up to this long are made as one fixed-size move.
 const SHORT_COPY: usize = 64;
 
+/// Appends `bytes`, the start of `from` (which goes on after them): a short run as one
+/// fixed-size move where `from` holds that many bytes, as [`copy_from`] makes its copies.
+#[inline(always)]
+pub(crate) fn append_from(out: &mut Buf<'_>, bytes: &[u8], from: &[u8]) {
+    if bytes.len() <= SHORT_COPY
+        && let Some(chunk) = from.first_chunk::<SHORT_COPY>()
+    {
+        out.extend_short(chunk, bytes.len());
+    } else {
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// [`copy_back`], a short copy from at least [`SHORT_COPY`] back as one fixed-size move.
+#[inline(always)]
+pub(crate) fn copy_back_short(out: &mut Buf<'_>, dist: usize, len: usize) {
+    if len <= SHORT_COPY && dist >= SHORT_COPY {
+        let start = out.len() - dist;
+        let mut chunk = [0u8; SHORT_COPY];
+        chunk.copy_from_slice(&out[start..start + SHORT_COPY]);
+        out.extend_short(&chunk, len);
+    } else {
+        copy_back(out, dist, len);
+    }
+}
+
 /// A stretch of base bytes an [`Output`] leaves out: where in its `buf` it goes, how much the
 /// holes before it leave out, and where in the base it is.
 #[derive(Clone, Copy)]

@@ -306,7 +306,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
         match tag & 3 {
             LITERALS => {
                 let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
-                append(out, delta.get(pos..end).ok_or(Error::Truncated)?);
+                crate::codec::append_from(out, delta.get(pos..end).ok_or(Error::Truncated)?, &delta[pos..]);
                 pos = end;
             }
             AT_CURSOR | BASE => {
@@ -317,7 +317,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
                 }
                 let end = cursor.checked_add(len).ok_or(Error::Corrupt)?;
-                append(out, base.get(cursor..end).ok_or(Error::Corrupt)?);
+                crate::codec::append_from(out, base.get(cursor..end).ok_or(Error::Corrupt)?, &base[cursor..]);
                 cursor = end;
             }
             _ => {
@@ -325,7 +325,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                 if dist == 0 || dist > out.len() {
                     return Err(Error::Corrupt);
                 }
-                crate::codec::copy_back(out, dist, len);
+                crate::codec::copy_back_short(out, dist, len);
             }
         }
     }
