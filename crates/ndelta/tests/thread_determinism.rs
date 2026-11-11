@@ -67,21 +67,13 @@ fn text_windows() {
 }
 
 // core r32; L3 uses 1 MiB segments, higher levels also try whole bodies.
+// At L0 this also guards exec r64's raw whole/segmented framing.
 #[test]
 #[ignore = "core r32 and exec r64: canonical binary and raw plans"]
 fn binary_segments() {
     let base = binary((2 << 20) + 257);
     let new = edits(&base, 8191);
     check("binary segments", &base, &new);
-}
-
-// exec r64: raw whole/segmented framing at L0, also exercised at every other level.
-#[test]
-#[ignore = "exec r64: canonical raw framing"]
-fn raw_path() {
-    let base = binary((2 << 20) + 257);
-    let new = edits(&base, 65521);
-    check("raw path", &base, &new);
 }
 
 // exec r64: a few operations compete with the coded body at L2. Two distant edits
@@ -97,12 +89,16 @@ fn raw_alternative() {
     check("L2 raw alternative", &base, &new);
 }
 
-// core r32: non-random text makes L5/L6 execute their lower-body chains too.
+// core r32: L4's own body is stable, but its cap-triggered L3 fallback uses
+// different windows with several workers (codex-speed r10). Keep it above 2 MiB.
 #[test]
 #[ignore = "core r32: canonical lower-body fallbacks"]
 fn lower_body_fallbacks() {
-    let base = text(64 << 10);
-    let new = edits(&base, 997);
+    let mut base = binary((2 << 20) + 257);
+    for (at, byte) in base.iter_mut().enumerate() {
+        *byte = if at % 64 == 63 { b'\n' } else { b'a' + *byte % 26 };
+    }
+    let new = edits(&base, 257);
     check("lower-body fallbacks", &base, &new);
 }
 
