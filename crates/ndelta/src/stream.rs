@@ -1208,14 +1208,17 @@ pub fn decode_stream_with_limit(base: &[u8], mut delta: impl Read, mut out: impl
     decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, limit, None)
 }
 
-/// [`decode_stream_mut_with_limit`] for a delta the program holds in memory for this decode only,
-/// as a file it mapped: segments are decoded where they are in `delta` rather than copied, and
-/// the parts read for the last time go to the function [`crate::set_input_release`] set (the
-/// program may give their pages back: the decoder does not read them again).
+/// Not part of the public API (hidden): the command-line tool's, which maps a delta file and
+/// catches the SIGBUS of one that shrinks meanwhile, as a library cannot. As
+/// [`decode_stream_mut_with_limit`], for a delta the program holds in memory for this decode
+/// only, as a file it mapped: segments are decoded where they are in `delta` rather than
+/// copied, and the parts read for the last time go to the function [`crate::set_input_release`]
+/// set (the program may give their pages back: the decoder does not read them again).
 ///
 /// # Errors
 ///
 /// As [`decode_stream_with_limit`].
+#[doc(hidden)]
 pub fn decode_mapped_mut_with_limit(base: &mut [u8], delta: &[u8], mut out: impl Write, limit: usize) -> io::Result<u64> {
     if delta.first() == Some(&filter::FILTER_BYTE) {
         return decode_filtered_whole(base, delta, out, limit);
