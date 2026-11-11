@@ -8,12 +8,13 @@ use crate::prelude::*;
 /// row 16 groups of 16 counts, each in the bits of its group's largest (at most 12), least
 /// significant first, after an 8-byte header of the 16 widths (a nibble each); 8 bytes of
 /// padding at the end. A third of the table's 131,584 bytes in the decoder; each row expanded
-/// when first used.
-static PACKED: &[u8] = include_bytes!("lit_prior.pack");
+/// when first used. A static array, not a reference to anonymous bytes, so that the dist build's
+/// symbol order can place it with the other tables a decode reads (research/tools/textorder).
+static PACKED: [u8; include_bytes!("lit_prior.pack").len()] = *include_bytes!("lit_prior.pack");
 
 /// Where each row starts in [`PACKED`], found at compile time (45 KB: the casts fit).
 #[allow(clippy::cast_possible_truncation)]
-const STARTS: [u32; 256] = {
+static STARTS: [u32; 256] = {
     const PACKED: &[u8] = include_bytes!("lit_prior.pack");
     let mut starts = [0u32; 256];
     let (mut at, mut ctx) = (0, 0);
@@ -45,7 +46,7 @@ pub(crate) fn row(ctx: usize) -> &'static [u8; 514] {
             expand(ctx, &mut row);
             row
         }),
-        None => &[0; 514],
+        None => &ZERO_ROW,
     }
 }
 
@@ -89,13 +90,16 @@ fn expand(ctx: usize, row: &mut [u8; 514]) {
     }
 }
 
+/// A row of no observations.
+static ZERO_ROW: [u8; 514] = [0; 514];
+
 /// How many of the 4096 observations in `row` were bytes below `x`.
 #[inline]
 pub(crate) fn below(row: &[u8; 514], x: usize) -> u16 {
     u16::from_le_bytes([row[2 * x], row[2 * x + 1]])
 }
 
-static COMMON: &[u8; 8192] = include_bytes!("lit_prior_common.bin");
+static COMMON: [u8; 8192] = *include_bytes!("lit_prior_common.bin");
 
 /// Whether some context of the prior gives `byte` after `before` at least 16/4096.
 #[inline]

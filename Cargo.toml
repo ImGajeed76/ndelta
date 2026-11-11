@@ -51,10 +51,13 @@ lto = "thin"
 # the binary 89 KB smaller and save ~4% of the kernel's work at start (a few page faults); the
 # code short runs execute placed first (research/tools/textorder: lld, Rust's default linker
 # there) spans fewer of the 64 KiB windows a process faults its code in by: 10-20 fewer faults,
-# 1-5% of the cycles of a small encode or decode:
+# 1-5% of the cycles of a small encode or decode. The tables a decode reads are ordered the same
+# way, and sections.ld keeps .rodata before .gcc_except_table, which the linker would otherwise
+# order by the first function the compiler emits (an unrelated change moved every table by
+# 50 KB: +56 KB peak memory on every decode, lib round 46):
 #   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
 #     -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
-#     -C link-arg=-Wl,--no-warn-symbol-ordering" \
+#     -C link-arg=-Wl,--no-warn-symbol-ordering -C link-arg=-Wl,-T,research/tools/textorder/sections.ld" \
 #     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 [profile.dist]
 inherits = "release"

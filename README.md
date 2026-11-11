@@ -212,15 +212,15 @@ its deltas match threaded encodes.
 
 ### A binary to distribute
 
-This build is static and stripped, with packed relocations and the code that short runs use
-placed together. It starts about 0.3 ms sooner and faults in less code, which matters on small
+This build is static and stripped, with packed relocations and the code and tables that short runs
+use placed together. It starts about 0.3 ms sooner and faults in less code, which matters on small
 files. The packing needs binutils 2.38 or lld 15, and the symbol ordering needs lld, Rust's
 default linker on this target.
 
 ```
 RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
   -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
-  -C link-arg=-Wl,--no-warn-symbol-ordering" \
+  -C link-arg=-Wl,--no-warn-symbol-ordering -C link-arg=-Wl,-T,research/tools/textorder/sections.ld" \
   cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 ```
 
