@@ -13,14 +13,14 @@ fuzz_target!(|data: &[u8]| {
     let mut out = vec![0u8; LIMIT];
     let theirs = decompress_slice_iter_to_slice(&mut out, std::iter::once(data), false, true);
     match (&ours, theirs) {
-        (Ok(s), Ok(n)) => assert_eq!(s.plain, out[..n], "plain text"),
+        (Ok(s), Ok(n)) => assert_eq!(&s.plain[..], &out[..n], "plain text"),
         (Ok(_), Err(e)) => panic!("only ours inflates: {e:?}"),
         (Err(ndelta_deflate::Error::Limit), Err(TINFLStatus::HasMoreOutput)) | (Err(_), Err(_)) => {}
         (Err(e), Ok(_)) => panic!("only miniz_oxide inflates: {e:?}"),
     }
     let Ok(s) = ours else { return };
     let t = inflate_tokens(data, LIMIT).expect("same result with tokens");
-    assert_eq!((t.plain.as_slice(), t.consumed), (s.plain.as_slice(), s.consumed));
+    assert_eq!((&t.plain[..], t.consumed), (&s.plain[..], s.consumed));
     let mut rebuilt = Vec::new();
     for b in &t.blocks {
         if b.tokens.is_empty() {
@@ -38,5 +38,5 @@ fuzz_target!(|data: &[u8]| {
         }
         assert_eq!(rebuilt.len(), b.plain.end);
     }
-    assert_eq!(rebuilt, t.plain);
+    assert_eq!(&rebuilt[..], &t.plain[..]);
 });

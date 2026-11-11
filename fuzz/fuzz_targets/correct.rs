@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
     };
     damage(&c, None);
     let tokens = inflate_tokens(raw, 1 << 20).expect("inflates again");
-    let mut changed = s.plain.clone();
+    let mut changed = s.plain.to_vec();
     if let Some(b) = changed.get_mut(usize::from(flip) * 7 % s.plain.len().max(1)) {
         *b ^= flip | 1;
     }
