@@ -59,6 +59,8 @@ lto = "thin"
 #     -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
 #     -C link-arg=-Wl,--no-warn-symbol-ordering -C link-arg=-Wl,-T,research/tools/textorder/sections.ld" \
 #     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
+# order.txt is a profile of the code as it was when research/tools/textorder/regen.sh ran: merge checks
+# warn when it has gone stale (textorder/check.py) or one-thread peak memory rose (textorder/rss.py).
 [profile.dist]
 inherits = "release"
 debug = 0
