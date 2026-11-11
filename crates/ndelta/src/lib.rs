@@ -2920,7 +2920,7 @@ fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, jobs: usize, missing
 /// so that the delta does not depend on the thread count. Research (core round 32,
 /// `NDT_PLAN`): 0 the workers (as before), 1 one job (the one-thread plan on any number of
 /// workers), 2 [`PLAN_JOBS`] (the size floors of segments and windows bound them by the data).
-fn plan_jobs(threads: usize) -> usize {
+pub(crate) fn plan_jobs(threads: usize) -> usize {
     match tune::get("PLAN", 0) {
         1 => 1,
         2 => PLAN_JOBS,
