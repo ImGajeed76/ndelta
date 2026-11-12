@@ -710,6 +710,10 @@ least 2, no more than are left) and the body's layout (0, 1 or 3), then the body
 cover the segments in order. Entries are independent (target copies stay within their
 entry), so they can be decoded in parallel or streamed.
 
+The format leaves the split to the encoder. ndelta's encoder cuts segments, windows and stream
+rounds for a fixed number of logical jobs (8), never for its worker count, so a delta does not
+depend on the thread count or the machine that wrote it (from 2026-11-12).
+
 **Archive entries.** A group whose inner layout is `2` (at least one segment) holds a changed
 archive entry: its cursor is the start of a base slice, its body a varint, the slice's length,
 then a complete delta (from its version byte on) of the group's bytes against that slice. It is
@@ -1603,7 +1607,7 @@ one after another. The `len`s add up to `new_len` and the `size`s to the rest of
 Each segment's operations are as above for its own `len` bytes, all of them (no copy goes on
 past the operations), with its own cursor starting at 0, and copies from the output reach only within the segment, so segments decode independently
 (in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
-windows on several threads.
+windows (cut for the encoder's logical jobs, not its threads; see the segmented layout).
 
 
 ## zstd frame after the base (`0x90`)

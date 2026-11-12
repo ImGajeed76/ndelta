@@ -1059,7 +1059,9 @@ fn stored_filter3_and_9_dex_deltas_decode() {
     }
 }
 
-/// Large binary data in segments (four threads) and through the stream encoder.
+/// Large binary data in segments and through the stream encoder, and large text parsed in
+/// windows: the same stored bytes from 1, 2, 4, 8 and 16 threads (the plan is cut for logical
+/// jobs, not for the threads), on every platform the tests run on.
 #[test]
 fn stored_large_deltas_decode_and_are_written_again() {
     let base = binary(51, 3 << 20);
@@ -1067,14 +1069,24 @@ fn stored_large_deltas_decode_and_are_written_again() {
     for at in (10_000..base.len() - 100).step_by(70_000) {
         new.splice(at..at + 10, b"a changed run of bytes".iter().copied());
     }
-    let options = ndelta::Options::level(3).threads(4);
-    let delta = ndelta::encode_with(&base, &new, options);
-    let stored = check("large-segmented-3.delta", &delta);
-    assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
-    let mut streamed = Vec::new();
-    ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut streamed, options).unwrap();
-    let stored = check("large-stream-3.delta", &streamed);
-    assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+    let text_base = text(52, 80_000);
+    let mut text_new = text_base.clone();
+    for at in (5_000..text_base.len() - 100).step_by(40_009) {
+        text_new.splice(at..at + 4, b"an edited line\n".iter().copied());
+    }
+    for threads in [1, 2, 4, 8, 16] {
+        let options = ndelta::Options::level(3).threads(threads);
+        let delta = ndelta::encode_with(&base, &new, options);
+        let stored = check("large-segmented-3.delta", &delta);
+        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+        let mut streamed = Vec::new();
+        ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut streamed, options).unwrap();
+        let stored = check("large-stream-3.delta", &streamed);
+        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+        let delta = ndelta::encode_with(&text_base, &text_new, options);
+        let stored = check("large-text-3.delta", &delta);
+        assert_eq!(ndelta::decode(&text_base, &stored).unwrap(), text_new, "{threads} threads");
+    }
 }
 
 /// The word layer (levels 5 and 6): new paragraphs of the base's words, alone (many) or tried

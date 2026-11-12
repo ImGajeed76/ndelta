@@ -1,8 +1,10 @@
-//! Encode worker counts must not change delta bytes.
+//! Encode worker counts must not change delta bytes: the plan is cut for a fixed number of
+//! logical jobs (thread policy D, core round 36), so 1 to 16 workers write the same delta, and it
+//! decodes back.
 
 #![cfg(feature = "std")]
 
-const THREADS: [usize; 4] = [1, 2, 3, 8];
+const THREADS: [usize; 6] = [1, 2, 3, 4, 8, 16];
 // Bound memory even when several guards are enabled under a parallel test harness.
 static CASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -13,6 +15,7 @@ fn check(name: &str, base: &[u8], new: &[u8]) {
     for level in 0..=6 {
         let options = ndelta::Options::level(level).threads(THREADS[0]);
         let reference = ndelta::encode_with(base, new, options);
+        assert!(ndelta::decode(base, &reference).expect("decode") == new, "{name}: level {level} round trip");
         for threads in THREADS.into_iter().skip(1) {
             let delta = ndelta::encode_with(base, new, options.threads(threads));
             if delta != reference {
@@ -59,7 +62,6 @@ fn edits(base: &[u8], stride: usize) -> Vec<u8> {
 
 // core r32 (windows/joins); keep the input above two 1 MiB parse windows.
 #[test]
-#[ignore = "core r32: canonical text windows and joins"]
 fn text_windows() {
     let base = text((2 << 20) + 257);
     let new = edits(&base, 257);
@@ -69,7 +71,6 @@ fn text_windows() {
 // core r32; L3 uses 1 MiB segments, higher levels also try whole bodies.
 // At L0 this also guards exec r64's raw whole/segmented framing.
 #[test]
-#[ignore = "core r32 and exec r64: canonical binary and raw plans"]
 fn binary_segments() {
     let base = binary((2 << 20) + 257);
     let new = edits(&base, 8191);
@@ -79,7 +80,6 @@ fn binary_segments() {
 // exec r64: a few operations compete with the coded body at L2. Two distant edits
 // avoid the small-splice shortcut without adding a large literal workload.
 #[test]
-#[ignore = "exec r64: canonical L2 raw alternative"]
 fn raw_alternative() {
     let base = binary((2 << 20) + 257);
     let mut new = base.clone();
@@ -92,7 +92,6 @@ fn raw_alternative() {
 // core r32: L4's own body is stable, but its cap-triggered L3 fallback uses
 // different windows with several workers (codex-speed r10). Keep it above 2 MiB.
 #[test]
-#[ignore = "core r32: canonical lower-body fallbacks"]
 fn lower_body_fallbacks() {
     let mut base = binary((2 << 20) + 257);
     for (at, byte) in base.iter_mut().enumerate() {
@@ -131,7 +130,6 @@ fn pdf(plain: &[u8]) -> Vec<u8> {
 // recognizes it and the recipe finder can reproduce the stream exactly.
 #[cfg(feature = "containers")]
 #[test]
-#[ignore = "hist: canonical container probe, budget and model work (codex-speed r8)"]
 fn container_probe() {
     let mut base = text((1 << 20) + 257);
     base[..512 << 10].fill(b'a');
@@ -142,7 +140,7 @@ fn container_probe() {
 /// Streamed encodes of a base larger than the stream's base window: the rounds (their segments,
 /// the window they place) come from the plan, not the workers (core round 33). Real windows are
 /// 2 GiB; with the knobs build's `NDT_STREAMWIN` / `NDT_STREAMROUNDS` small (16 MiB, 1), a 96 MiB
-/// base takes the same located, windowed path. Run with them set and `NDT_PLAN` 1 or 2.
+/// base takes the same located, windowed path. Run with them set.
 #[cfg(feature = "knobs")]
 #[test]
 #[ignore = "core r33: streaming rounds from the plan; set NDT_STREAMWIN=16777216 NDT_STREAMROUNDS=1"]

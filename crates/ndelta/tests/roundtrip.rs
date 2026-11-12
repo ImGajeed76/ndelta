@@ -1015,11 +1015,13 @@ fn large_raw_deltas_decode_in_parallel() {
             _ => new.extend(bytes(&mut rng, len.min(64))),
         }
     }
-    // Encoded on several threads the delta is segmented, on one it is a single stream.
-    for threads in [4, 1] {
+    // Segmented for the plan's logical jobs, so the same delta on any number of threads.
+    let reference = ndelta::encode_with(&base, &new, ndelta::Options::level(0).threads(1));
+    for threads in [1, 4, 8] {
         let options = ndelta::Options::level(0).threads(threads);
         let delta = ndelta::encode_with(&base, &new, options);
-        assert_eq!(delta[0], if threads > 1 { 0x60 } else { 0x50 });
+        assert_eq!(delta[0], 0x60);
+        assert!(delta == reference, "{threads} threads: other bytes than one thread's");
         let back = ndelta::decode(&base, &delta).unwrap();
         assert!(back == new, "parallel decode differs");
         for cut in [1, delta.len() / 3, delta.len() - 1] {

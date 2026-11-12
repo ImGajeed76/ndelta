@@ -1149,9 +1149,9 @@ impl Options {
     }
 
     /// Threads to use; 0 (the default) uses every available core. Large inputs are split into
-    /// segments that are coded, and decoded, in parallel, and where that pays the split follows
-    /// the thread count: the delta can then differ with it (it decodes the same either way). For
-    /// deltas that are the same on every machine, give a count.
+    /// segments that are coded, and decoded, in parallel. The split is made for a fixed number
+    /// of jobs, not for the threads, so the delta is the same at every thread count and on every
+    /// machine; the threads only change how fast it is written.
     #[must_use]
     pub const fn threads(self, threads: usize) -> Self {
         Self { threads, ..self }
@@ -2418,9 +2418,9 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
     if new.len() < RAW_PIECES_MIN || delta.len() * RAW_SHARE > new.len() {
         return delta;
     }
-    // Research (exec round 64, `NDT_RAWPLAN`): the pieces check below reads only raw written as
-    // one stream, so the alternative is that one (no plan from the worker count).
-    let raw = encode_raw(base, new, options, tune::get("RAWPLAN", tune::get("PLAN", 0)) != 0);
+    // The pieces check below reads only raw written as one stream, so the alternative is that
+    // one (exec round 64; a knobs build with `NDT_RAWPLAN=0` codes it from the workers' plan).
+    let raw = encode_raw(base, new, options, raw_plan_mode() != 0);
     if raw.len() <= delta.len() + delta.len().checked_div(tune::get("RAWTIE", JOIN_MARGIN)).unwrap_or(0)
         && matches!(raw::pieces(base, &raw, usize::MAX), Ok(Some(_)))
     {
@@ -2433,7 +2433,7 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
 /// [`raw_if_faster`] applies from this size of new data, to deltas at most `1 / RAW_SHARE` of
 /// it.
 const RAW_PIECES_MIN: usize = 256 << 10;
-/// Research (exec round 64): the logical jobs of the data-defined raw plan (`NDT_RAWPLAN=2`).
+/// The logical jobs of level 0's raw plan ([`raw_plan_mode`] 2, the default; exec round 64).
 const RAW_PLAN_JOBS: usize = 8;
 /// Bytes a segment of segmented raw output adds at most against one stream: its two length
 /// varints (at most 10 bytes each for any slice) and its first base copy's offset from cursor 0
@@ -2841,10 +2841,10 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool) -> Vec<u8>
         threads,
     );
     let textual = shared.looks_textual(new);
-    // Research (exec round 64, `NDT_RAWPLAN`): the plan (segments, windows) from the data and a
-    // logical job count, the workers only running it: 1 the serial plan, 2 [`RAW_PLAN_JOBS`].
-    // It follows `NDT_PLAN` ([`plan_jobs`]) unless set: S = `NDT_PLAN=1`, D = `NDT_PLAN=2`.
-    let plan = match tune::get("RAWPLAN", tune::get("PLAN", 0)) {
+    // The plan (segments, windows) from the data and [`RAW_PLAN_JOBS`] logical jobs, the
+    // workers only running it (exec round 64; the default since core round 36). Research
+    // (knobs builds, [`raw_plan_mode`]): 1 the serial plan, 0 the workers.
+    let plan = match raw_plan_mode() {
         _ if whole => 1,
         1 => 1,
         2..=4 => RAW_PLAN_JOBS,
@@ -2877,10 +2877,10 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool) -> Vec<u8>
     };
     // Research (`NDT_RAWPLAN=3`): windows written as one stream where that one decodes as
     // pieces (the direct path), else segmented.
-    let raw = if parts.len() > 1 && tune::get("RAWPLAN", tune::get("PLAN", 0)) == 3 {
+    let raw = if parts.len() > 1 && raw_plan_mode() == 3 {
         let one = raw::encode_one(base, new, &parts, (prefix, suffix));
         if matches!(raw::pieces(base, &one, usize::MAX), Ok(Some(_))) { one } else { raw::encode(base, new, &parts, (prefix, suffix)) }
-    } else if parts.len() > 1 && tune::get("RAWPLAN", tune::get("PLAN", 0)) == 4 {
+    } else if parts.len() > 1 && raw_plan_mode() == 4 {
         // Research (`NDT_RAWPLAN=4`): segmented, unless one stream is smaller by the near tie
         // (`1/JOIN_MARGIN`). One stream saves at most the segments' framing and each first
         // operation's base offset ([`RAW_SEGMENT_FRAMING`] each), so it is written only for
@@ -3053,19 +3053,32 @@ fn prefixed_starts(new: &[u8], shared: &encode::Shared<'_>, jobs: usize, missing
 }
 
 /// The logical jobs a coding's plan is made for (its windows, segments and starts, and the
-/// decoding threads its joins assume), from the data and the level rather than the workers,
-/// so that the delta does not depend on the thread count. Research (core round 32,
-/// `NDT_PLAN`): 0 the workers (as before), 1 one job (the one-thread plan on any number of
-/// workers), 2 [`PLAN_JOBS`] (the size floors of segments and windows bound them by the data).
+/// decoding threads its joins assume): [`PLAN_JOBS`], whatever the worker count, so that the
+/// delta's bytes do not depend on the thread count or the machine (user's decision 2026-11-12,
+/// thread policy D). The size floors of segments and windows bound the jobs by the data;
+/// `threads` only runs them. Research (knobs builds, `NDT_PLAN`): 0 the workers (before core
+/// round 36), 1 one job (the one-thread plan on any number of workers), 2 the default.
 pub(crate) fn plan_jobs(threads: usize) -> usize {
-    match tune::get("PLAN", 0) {
+    match plan_mode() {
         1 => 1,
         2 => PLAN_JOBS,
         _ => threads,
     }
 }
 
-/// Research (core round 32): the logical jobs of the data-defined plan (`NDT_PLAN=2`).
+/// The plan's mode ([`plan_jobs`]): 2 in every build but a knobs build that sets `NDT_PLAN`.
+fn plan_mode() -> usize {
+    tune::get("PLAN", 2)
+}
+
+/// Level 0's raw plan ([`encode_raw`]): it follows the coded plan ([`plan_mode`]); a knobs build
+/// may set it apart (`NDT_RAWPLAN`, research values 3 and 4 included).
+fn raw_plan_mode() -> usize {
+    tune::get("RAWPLAN", plan_mode())
+}
+
+/// The logical jobs of every plan: segments, windows, streamed rounds and the container probe's
+/// pieces are cut for 8 jobs on any number of workers (core rounds 32-33 and 36, exec round 64).
 const PLAN_JOBS: usize = 8;
 
 /// Binary data coded in segments of `1 << segment_log` bytes; where the level would code it as

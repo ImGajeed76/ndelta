@@ -207,8 +207,12 @@ switches from `NDT_*` environment variables.
 64-bit, 32-bit (i686) and wasm32 builds all write the same deltas and decode each other's. On
 32-bit targets, a version must fit the address space (about 1.3 GB at level 1, 0.9 GB at
 level 3, 0.2 GB at level 5). Larger inputs are refused with `Error::TooLarge` instead of being
-truncated. wasm32 without threads does the work of the threads in turn, split the same way, so
-its deltas match threaded encodes.
+truncated.
+
+Deltas are reproducible: the same base, new file, level and options give the same bytes at every
+thread count and on every machine. Large inputs are split into segments for a fixed number of jobs
+(8), and the threads only run them, so `--threads 1` and `--threads 16` write the same delta; a
+wasm32 build without threads runs the same jobs in turn.
 
 ### A binary to distribute
 

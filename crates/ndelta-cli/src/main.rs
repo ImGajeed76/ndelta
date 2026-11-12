@@ -39,8 +39,7 @@ zstd frames of the tool's high levels, see --zstd-high).
 Encoding options:
   --stream          read NEW window by window (bounded memory for huge files), without the
                     archive and executable layers
-  --threads N       use N threads (default: every core); large inputs are split into segments
-                    by thread count, so the delta can differ with N
+  --threads N       use N threads (default: every core); the delta is the same for every N
   --no-containers   code gzip, zip, PNG, PDF, xz and zstd contents as they are, not expanded
   --no-xz           code xz streams as they are (for decoders built without xz)
   --no-zstd         code zstd frames as they are (for decoders built without zstd)
