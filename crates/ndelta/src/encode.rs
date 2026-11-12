@@ -3601,15 +3601,18 @@ impl Parser<'_> {
         Some(k)
     }
 
-    /// Notes one literal in the operation record, merging runs.
     /// Where position `i` is in a block the optimal parse cannot improve on literals, that block's
     /// end (research `NDT_STRETCH=1`, hist round 47): a block whose order-0 entropy is that of
-    /// random bytes ([`random_block_bits`]: its literals cannot be coded
-    /// smaller, so the parse could only add copies) and in which no sampled position (every
-    /// [`UNMATCHED_LEN`]th) starts an [`UNMATCHED_LEN`]-byte match in the base (by chance about one
-    /// in 2^64 per base position, so a match there is structure; with none, every base copy the
-    /// parse could take is shorter than two samples' span, too short to pay for its own entry
-    /// among random literals). Each block is judged once, when the parse first reaches it.
+    /// random bytes ([`random_block_bits`]: its literals cannot be coded smaller, so the parse
+    /// could only add copies) and in which no sampled position (every [`UNMATCHED_LEN`]th) starts
+    /// an [`UNMATCHED_LEN`]-byte match in the base or in the new data before it (the target index:
+    /// an archive member stored twice, a resource duplicated). By chance such a match is about
+    /// one in 2^64 per position, so a hit is structure. With none, a match the samples miss is
+    /// shorter than `2 * UNMATCHED_LEN - 1` = 15 bytes (a longer one covers a sample and the 8
+    /// bytes after it). Among random literals such a copy saves at most its length less its own
+    /// entry and the break in the literal run (4-6 bytes for a far offset): under 10 bytes, and
+    /// a random-looking block holds one only by structure that a longer match at a sample would
+    /// show. Each block is judged once, when the parse first reaches it.
     fn dead_end(&mut self, i: usize) -> Option<usize> {
         let (step, size) = (self.dead.0, self.dead.1);
         if step == 0 {
@@ -3623,11 +3626,13 @@ impl Parser<'_> {
             let from = b * size;
             let block = self.new.get(from..from + size);
             let last = self.new.len().saturating_sub(UNMATCHED_LEN + step);
-            let (new, base, index) = (self.new, self.base, self.base_index);
+            let (new, base, index, targets) = (self.new, self.base, self.base_index, &self.target_index);
+            let sample = crate::tune::get("STRETCHSTEP", UNMATCHED_LEN).max(1);
             let matched = || {
-                (from..(from + size).min(last)).step_by(UNMATCHED_LEN).any(|i| {
+                (from..(from + size).min(last)).step_by(sample).any(|i| {
                     let want = &new[i..i + UNMATCHED_LEN];
                     (0..step).any(|j| index.bucket(new, i + j).any(|p| p >= j && match_len(&base[p - j..], want) == UNMATCHED_LEN))
+                        || targets.bucket(new, i).any(|q| q < i && match_len(&new[q..], want) == UNMATCHED_LEN)
                 })
             };
             let dead = block.is_some_and(|block| order0_bits(block) >= random_block_bits(size)) && !matched();
@@ -3648,6 +3653,7 @@ impl Parser<'_> {
         }
     }
 
+    /// Notes one literal in the operation record, merging runs.
     fn record_literal(&mut self) {
         match self.ops.last_mut() {
             Some((None, run)) => *run += 1,
@@ -5363,14 +5369,14 @@ impl<'a> Shared<'a> {
         indexed.min(self.changed + TARGET_SPAN_SLACK)
     }
 
-    /// The optimal or greedy parser for the segment `new`, which begins at `start` in the new
-    /// data, with the base cursor starting at `cursor`.
     /// Research (`NDT_STRETCH=1`): the base index's step for [`Parser::dead_end`], 0 where the
     /// level parses greedily or scans, or the switch is off.
     fn stretch_step(&self, cfg: Config) -> usize {
         if cfg.greedy || cfg.scan || crate::tune::get("STRETCH", 0) == 0 { 0 } else { self.index_step.max(1) }
     }
 
+    /// The optimal or greedy parser for the segment `new`, which begins at `start` in the new
+    /// data, with the base cursor starting at `cursor`.
     fn parser<'s>(&'s self, new: &'s [u8], start: usize, cursor: usize, cfg: Config) -> Parser<'s> {
         let base = self.base;
         let target_span = self.target_span(cfg, new.len());
