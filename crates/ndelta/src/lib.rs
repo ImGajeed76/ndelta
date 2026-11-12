@@ -2544,7 +2544,10 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // parse written as level 0's (`Shared::encode_whole`, `NDT_KEEPRAW=1`).
     let raw_too = level <= 2 && tune::get("KEEPRAW", 0) == 1;
     let alternatives: Vec<Alternatives> = if level > DEFAULT_LEVEL || raw_too { chain.iter().map(|_| sync::Lock::new(Vec::new())).collect() } else { Vec::new() };
-    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], (sa, memo), (&over_cap[k], alternatives.get(k))));
+    // Parses are kept only from bodies whose parse level 4's could be (level 5 and below): level
+    // 6's settings are never level 4's, and its parses would only take memory.
+    let memo_of = |o: Options| memo.filter(|_| o.level <= 5);
+    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], (sa, memo_of(chain[k])), (&over_cap[k], alternatives.get(k))));
     // A level above the default that codes only its own body, where its cap refused a smaller
     // coding for its decoding time, also codes the default level's and weighs the two within its
     // cap (an x86 PE fzf build at level 4: its own coding without approximate copies 4x the size
