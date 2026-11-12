@@ -5169,6 +5169,21 @@ impl<'a> Shared<'a> {
         share(still.len() - repeated)
     }
 
+    /// Windows, at most `threads`, that parsing the binary data `new` at the level pays for: one per
+    /// [`crate::THREAD_WORK`] of its modelled one-thread work ([`Config::parse_work`]'s per-byte
+    /// part), as text's ([`Shared::work_threads`]). Level 0 parses 0.17 ns a byte, so data up to
+    /// about 47 MB is one window: the plan's 8 cut executables and fonts into windows 0.9-1.1%
+    /// larger that saved a few milliseconds on 8 threads (core round 36). Research:
+    /// `NDT_BINWORK=0` takes `threads`.
+    pub(crate) fn binary_work_threads(&self, new: &[u8], threads: usize) -> usize {
+        let (fixed, _) = self.cfg.parse_work;
+        if threads < 2 || fixed == 0 || crate::tune::get("BINWORK", 1) == 0 {
+            return threads;
+        }
+        let work = new.len() as u64 * fixed / 1000;
+        usize::try_from(work / crate::THREAD_WORK as u64).unwrap_or(usize::MAX).clamp(1, threads)
+    }
+
     /// Threads, at most `threads`, that parsing the text `new` at the level pays for: one per
     /// [`crate::THREAD_WORK`] of its modelled one-thread work ([`Config::parse_work`]). Each
     /// thread parses its windows apart, at a cost in size that light edits of large data do not

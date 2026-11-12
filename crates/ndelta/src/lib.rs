@@ -2866,7 +2866,7 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool) -> Vec<u8>
         2..=4 => RAW_PLAN_JOBS,
         _ => threads,
     };
-    let (plan, missing) = if textual { shared.work_threads(new, plan) } else { (plan, 0) };
+    let (plan, missing) = if textual { shared.work_threads(new, plan) } else { (shared.binary_work_threads(new, plan), 0) };
     let min_log = if textual { MIN_SEGMENT_LOG } else { MIN_BINARY_SEGMENT_LOG };
     let segment = 1usize << (new.len() / (2 * plan).max(1)).max(1).ilog2().max(min_log);
     let split = plan > 1 && new.len() >= 2 * segment;
