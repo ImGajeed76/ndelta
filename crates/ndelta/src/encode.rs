@@ -1853,7 +1853,8 @@ const JOIN_GROUPS: usize = 16;
 const JOINED_ENTRY: usize = 4;
 
 /// Binary segments that look random and where at least this percentage of samples is
-/// unmatched get the fastest level's scan: no tuning-set segment comes close.
+/// unmatched get the fastest level's scan: no tuning-set segment comes close. Research
+/// (`NDT_UNMATCHEDGREEDY`, hist round 45): another percentage.
 const UNMATCHED_GREEDY: usize = 99;
 
 /// [`Config::binary_one_stream`] from level 4 on (`NDT_BINJOIN=0` off, `=1` on at every
@@ -5509,7 +5510,7 @@ impl<'a> Shared<'a> {
             && !cfg.scan
             && (!cfg.mixes_literals() || new.len() > RANDOM_PARSED_MAX)
             && !self.looks_textual(new)
-            && self.unmatched_reaches(new, UNMATCHED_GREEDY)
+            && self.unmatched_reaches(new, crate::tune::get("UNMATCHEDGREEDY", UNMATCHED_GREEDY))
             && looks_random(new)
         {
             cfg.scan = true;

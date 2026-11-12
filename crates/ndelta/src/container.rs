@@ -1318,8 +1318,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
     let threads = options.thread_count();
-    let wanted = Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big, skips: false };
-    let (mut found, mut base_streams, mut scan) = crate::phases::during("scan", crate::phases::key(&[], &[u64::from(png), u64::from(xz), u64::from(zstd)]), || scan_both(base, new, wanted, threads));
+    let (mut found, mut base_streams, mut scan) = crate::phases::during("scan", crate::phases::key(&[], &[u64::from(png), u64::from(xz), u64::from(zstd)]), || scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big, skips: false }, threads));
     if found.is_empty() {
         return Err(Failed::Png(false));
     }
@@ -1337,8 +1336,9 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let (skips, skipped_work) = if skips { crate::phases::during("skips", 0, || skipped((base, &mut base_streams), (new, &found), &changed, scan)) } else { (Vec::new(), 0) };
     scan.skips = !skips.is_empty();
     let budget = budget.filter(|_| options.tuned().level == 2);
-    let probed = crate::phases::key(&[], &[changed.len() as u64, changed.first().map_or(0, |&k| found[k].start as u64), changed.last().map_or(0, |&k| found[k].start as u64)]);
-    let Ok((changed, least)) = crate::phases::during("probes", probed, || weigh_early(budget, (base, &base_streams), (new, &found, changed), options)) else { return Err(Failed::Png(scan.png)) };
+    let Ok((changed, least)) = crate::phases::during("probes", crate::phases::key(&[], &[changed.len() as u64, changed.first().map_or(0, |&k| found[k].start as u64)]), || weigh_early(budget, (base, &base_streams), (new, &found, changed), options)) else { return Err(Failed::Png(scan.png)) };
+    #[cfg(feature = "knobs")]
+    let residual: usize = changed.iter().map(|&k| found[k].len).sum();
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -1367,7 +1367,6 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         raw_from = s.start + s.len;
     }
     drop(found);
-    let expanding = crate::phases::enter("expand", 0);
     if manifest.is_empty() {
         return Err(Failed::Png(false));
     }
@@ -1395,7 +1394,6 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
-    drop(expanding);
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(Failed::Png(scan.png));
     }
@@ -1407,6 +1405,8 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     }
     let time = layer / 1000 + crate::delta_work(&inner, base_plain.len(), body.len());
     write_header(&mut out, new.len(), &manifest, scan, &skips);
+    #[cfg(feature = "knobs")]
+    research::print_residual((png, scan.skips), (residual, changed.len()), (out.len(), inner.len()));
     out.extend_from_slice(&inner);
     if let Some((_, plain_time)) = budget.filter(|_| scan.skips)
         && !skips_pay((out.len(), ranges_len(new.len(), &manifest, scan, &skips)), (crate::decode_time(time), plain_time), skipped_work)
@@ -1547,8 +1547,8 @@ fn png_cannot_pay(s: &Stream, new: &[u8], budget: Option<(usize, u64)>) -> bool 
 }
 
 /// Where level 2 weighs a container against its plain delta (`budget`): the changed streams
-/// but PNG images that cannot pay ([`png_cannot_pay`]), and the container's inner delta's least
-/// size ([`least_inner`]); `Err` where none are left or it cannot pay with its least decoding
+/// but PNG images that cannot pay ([`png_cannot_pay`]), and the container's least size (the
+/// larger of [`least_inner`] and [`residual`]); `Err` where none are left or it cannot pay with its least decoding
 /// time before its streams are analysed ([`least_layer_work`]), so that they are not.
 fn weigh_early(budget: Option<(usize, u64)>, base: (&[u8], &[Stream]), (new, found, changed): (&[u8], &[Stream], Vec<usize>), options: Options) -> Result<(Vec<usize>, Option<usize>), ()> {
     let Some(budget) = budget else { return Ok((changed, None)) };
@@ -1564,11 +1564,26 @@ fn weigh_early(budget: Option<(usize, u64)>, base: (&[u8], &[Stream]), (new, fou
     if changed.is_empty() {
         return Err(());
     }
-    let least = least_inner(base, (new, found, &changed), options);
+    let least = least_inner(base, (new, found, &changed), options).max(residual(budget.0, found, &changed));
     if cannot_pay(least, least_layer_work((base.1, found, &changed), new.len()), budget, new.len()) {
         return Err(());
     }
     Ok((changed, Some(least)))
+}
+
+/// Level 2's bound from below on a container delta from the plain one (`plain` bytes), before
+/// the streams are analysed: expanding the `changed` streams of `found` replaces only their
+/// compressed bytes by their plain text; every other byte of the new data is the same in the
+/// inner delta as in the plain one, and the expanded base holds the raw base too, so the
+/// container can save at most what the plain delta spends on those streams, at most about their
+/// compressed length (sent as they are). Checked on every coded pass of the 228 guarded container
+/// tuning pairs with one (350 passes): none below it, the least 0.7% of the plain delta above
+/// (hist round 45). Research (`NDT_RESIDUAL=0`): not used.
+fn residual(plain: usize, found: &[Stream], changed: &[usize]) -> usize {
+    if crate::tune::get("RESIDUAL", 1) == 0 {
+        return 0;
+    }
+    plain.saturating_sub(changed.iter().map(|&k| found[k].len).sum())
 }
 
 /// Level 2's bound from below on a container's inner delta, before its streams are analysed:
@@ -2997,6 +3012,16 @@ mod tests {
 #[cfg(feature = "knobs")]
 pub(crate) mod research {
     use super::{Deflating, Kind};
+
+    /// Research (`NDT_RESIDPRINT=1`, hist round 45): a coded container pass's residual check:
+    /// whether it expanded PNG images and kept skip ranges, the compressed bytes and count of the
+    /// changed streams it could expand (before their analysis), and its delta's size (the layer's
+    /// header and the inner delta, then the inner delta alone).
+    pub(crate) fn print_residual((png, skips): (bool, bool), (compressed, streams): (usize, usize), (header, inner): (usize, usize)) {
+        if crate::tune::get("RESIDPRINT", 0) == 1 {
+            std::eprintln!("NDTRESID {} {} {compressed} {streams} {} {inner}", u8::from(png), u8::from(skips), header + inner);
+        }
+    }
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec::Vec;
