@@ -2442,6 +2442,41 @@ fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8
 /// [`encode_at_least_as_small`] and the kept body's modelled decoding time, where known (cycles
 /// beyond the start, [`encode::Config::chosen_body`]).
 fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> (Vec<u8>, Option<u64>) {
+    encode_chain(base, new, options, None)
+}
+
+/// How level 5 or 6 (`level`, coding its own chain, [`encode_chain`]) holds level 4's delta for
+/// `new`: 1, level 4's own delta (kept where smaller) instead of a body of the internal level 4;
+/// 0, the internal level 4's body as before. Text takes 1: its level 4 parse is level 5's own, so
+/// the delta costs its coding only, and level 5 and 6 are never larger than level 4 (core rounds
+/// 34-35, 860 text tuning pairs: level 5 encodes in 0.83 of the time per pair, level 6 in 0.92,
+/// total size unchanged). Other data takes 0: there level 4's delta needs a parse of its own
+/// (level 5 prices binary literals for the mixed models: executables' level 5 encode +20%, fonts'
+/// +7%, for the same sizes). With `knobs`, `NDT_L5L4` / `NDT_L6L4` choose: 0, 1, 2 (level 4's own
+/// delta beside the internal level 4 body), 3 (the rule above, the default), 4 (as 2 for text, as
+/// 0 for other data).
+fn level4_inside(new: &[u8], level: u8, own: bool) -> usize {
+    let knob = match level {
+        5 if own => tune::get("L5L4", 3),
+        6 if own => tune::get("L6L4", 3),
+        _ => 0,
+    };
+    match knob {
+        3 => usize::from(encode::looks_textual(new)),
+        4 => 2 * usize::from(encode::looks_textual(new)),
+        mode => mode,
+    }
+}
+
+/// Level 4's options ([`Options::level`]) with the caller's (level 5's or 6's) other settings:
+/// from level 6 also without its order-2 text model and zstd's high levels.
+const fn level4_options(options: Options) -> Options {
+    Options { level: 5, single: true, order2: false, zstd_high: false, word_parts: true, ..options }
+}
+
+/// [`encode_at_least_as_small_timed`] with the suffix array and the parses of a level that
+/// codes this one too (`lent`).
+fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode::SaCell, &encode::ParseMemo)>) -> (Vec<u8>, Option<u64>) {
     let level = options.level.min(Options::MAX_LEVEL);
     // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
     // level 4 does: its own body and the lower levels' came within 0.07% of level 4's at 2.5x
@@ -2464,9 +2499,17 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     }
     // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
     // straight to level 3.
+    // Levels 5 and 6 of text hold level 4's own delta (coded below, from their parses) instead of
+    // the internal level 4's body: level 5's chain is 5, 3, level 6's 6, 5, 3 ([`level4_inside`]).
+    let mode = level4_inside(new, level, !options.single);
+    let four = mode > 0;
     if !options.single {
         loop {
             let last = chain[chain.len() - 1].level.min(Options::MAX_LEVEL);
+            if mode == 1 && last == 5 {
+                chain.push(options.lower(DEFAULT_LEVEL));
+                break;
+            }
             let fallback = tune::get("FALLBACK", usize::from(last) - 1);
             if last <= 2 || last == DEFAULT_LEVEL || fallback == 0 {
                 break;
@@ -2488,15 +2531,18 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     } else {
         1
     };
-    // One suffix array for the chain, over its own level's limit ([`encode::SaCell`]).
-    let sa = encode::SaCell::new(options.config().sa_max());
+    // One suffix array for the chain, over its own level's limit ([`encode::SaCell`]); level 4's
+    // own delta inside level 5 borrows it (the same limit: level 4 is level 5's table, once).
+    let own = (encode::SaCell::new(options.config().sa_max()), encode::ParseMemo::new());
+    let (sa, memo) = lent.unwrap_or((&own.0, &own.1));
+    let memo = (four || lent.is_some()).then_some(memo);
     let over_cap: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
     // Set-aside codings only where the chain weighs times (above the default level), and, as a
     // research option, for the fastest level's body (level 1's own, level 2's of binary data) its
     // parse written as level 0's (`Shared::encode_whole`, `NDT_KEEPRAW=1`).
     let raw_too = level <= 2 && tune::get("KEEPRAW", 0) == 1;
     let alternatives: Vec<Alternatives> = if level > DEFAULT_LEVEL || raw_too { chain.iter().map(|_| sync::Lock::new(Vec::new())).collect() } else { Vec::new() };
-    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], &sa, (&over_cap[k], alternatives.get(k))));
+    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], (sa, memo), (&over_cap[k], alternatives.get(k))));
     // A level above the default that codes only its own body, where its cap refused a smaller
     // coding for its decoding time, also codes the default level's and weighs the two within its
     // cap (an x86 PE fzf build at level 4: its own coding without approximate copies 4x the size
@@ -2511,7 +2557,7 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
             std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
         }
         let lower = Options { single: false, ..options.lower(DEFAULT_LEVEL) };
-        let body = encode_body(base, new, lower, &sa, (&core::sync::atomic::AtomicBool::new(false), None));
+        let body = encode_body(base, new, lower, (sa, memo), (&core::sync::atomic::AtomicBool::new(false), None));
         if body.1.is_some() {
             bodies.push(body);
         }
@@ -2545,14 +2591,36 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
         let all: Vec<String> = bodies.iter().map(|(b, t)| alloc::format!("{}:{}", b.len(), t.map_or(-1, i128::from))).collect();
         std::eprintln!("NDTBODY {level} {} {} {chosen:?} {}", base.len(), new.len(), all.join(","));
     }
-    if let Some(k) = chosen {
-        return bodies.into_iter().nth(k).unwrap_or_default();
+    let kept = if let Some(k) = chosen {
+        bodies.into_iter().nth(k).unwrap_or_default()
+    } else {
+        bodies
+            .into_iter()
+            .rev()
+            .reduce(|below, body| if below.0.len() <= body.0.len() { below } else { body })
+            .unwrap_or_default()
+    };
+    // Level 4's own delta, kept where smaller, so that level 5 is never larger than level 4:
+    // its body codes level 5's parse where that is its parse too ([`encode::ParseMemo`]), and
+    // its level 3 body is level 5's.
+    if four {
+        let level4 = encode_chain(base, new, level4_options(options), Some((sa, memo.unwrap_or(&own.1))));
+        #[cfg(feature = "knobs")]
+        {
+            if tune::get("LAYERPRINT", 0) == 1 {
+                std::eprintln!("NDTL5L4 {} {}", kept.0.len(), level4.0.len());
+            }
+            // Research check: the same delta as level 4 coded on its own.
+            if tune::get("L5L4CHECK", 0) == 1 {
+                let alone = encode_at_least_as_small_timed(base, new, level4_options(options));
+                assert!(alone.0 == level4.0 && alone.1 == level4.1, "level 4 inside level 5 differs: {} vs {}", level4.0.len(), alone.0.len());
+            }
+        }
+        if level4.0.len() < kept.0.len() {
+            return level4;
+        }
     }
-    bodies
-        .into_iter()
-        .rev()
-        .reduce(|below, body| if below.0.len() <= body.0.len() { below } else { body })
-        .unwrap_or_default()
+    kept
 }
 
 /// [`encode_one`] of text, with the delta's modelled decoding time where it is the kept body of
@@ -2608,7 +2676,7 @@ fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives:
 /// A delta without its version byte, with its modelled decoding time where known (cycles
 /// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
 /// `new` comes from `sa`.
-fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, (over_cap, alternatives): (&core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
+fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::SaCell, Option<&encode::ParseMemo>), (over_cap, alternatives): (&core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
@@ -2632,7 +2700,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, (
         && inserted <= LAZY_INDEX_MAX_INSERTED
     {
         let index =
-            encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon();
+            encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon().sharing_parses(memo);
         let index = if alternatives.is_some() { index.keeping_alternatives() } else { index };
         let coded = code(
             base,
@@ -2653,7 +2721,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, sa: &encode::SaCell, (
             near = Some(coded);
         }
     }
-    let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa);
+    let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa).sharing_parses(memo);
     let shared = if alternatives.is_some() { shared.keeping_alternatives() } else { shared };
     let coded = code(
         base,

@@ -1520,7 +1520,7 @@ const LONG_TARGET_LEN: usize = 12;
 const LONG_TARGET_WAYS: usize = 2;
 
 /// Encoder effort settings derived from a compression level.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Config {
     dense_stride: usize,
@@ -1887,23 +1887,23 @@ const ONE_STREAM_SELF: usize = 10;
 /// every position it may be found from), and the kept ones count from the start.
 fn misses_reach(
     last: usize,
-    percent: usize,
+    (share, of): (usize, usize),
     kept: impl Fn(usize) -> bool,
     mut found: impl FnMut(usize) -> bool,
 ) -> bool {
     let samples = (0..last).step_by((last / UNMATCHED_SAMPLES).max(1));
-    // `missed * 100 / tried >= percent`, in whole numbers.
-    let need = percent * samples.len();
+    // `missed * of / tried >= share`, in whole numbers.
+    let need = share * samples.len();
     let asked = samples.filter(|&i| !kept(i));
     let (mut left, mut missed) = (asked.clone().count(), 0);
     for i in asked {
-        if missed * 100 >= need || (missed + left) * 100 < need {
+        if missed * of >= need || (missed + left) * of < need {
             break;
         }
         left -= 1;
         missed += usize::from(!found(i));
     }
-    missed * 100 >= need && (last > 0 || percent == 0)
+    missed * of >= need && (last > 0 || share == 0)
 }
 
 /// How many of `samples` (ascending positions of `new`, each followed by at least `len` bytes,
@@ -2043,6 +2043,19 @@ fn self_share(new: &[u8], segment: usize) -> usize {
 /// 4,400 level-2 text pairs of the matrix, the array saved by missing share: 0–19% 0.05–0.15%,
 /// 20–29% 0.35%, 30–39% 1.2%, 40–49% 5.4% (godot uk.po 0→4, 49%: 1,627,204 → 1,474,366).
 const TEXT_SA_UNMATCHED: usize = 30;
+/// Per mille of sampled places of the new data that the base must miss for levels 4-6 to build
+/// the suffix array ([`Shared::with_missing_sa`]; `NDT_SAMISS` with `knobs`, 0: always). The
+/// array costs time by the bytes between the common prefix and suffix, however little changed
+/// there, and finds more only where the hashed index leaves much unmatched: on 144 text pairs at
+/// level 4, where the parse visited under 0.5% of the new bytes the array saved nothing for 20
+/// times level 3's whole encode; above 6%, 2% for 0.45 of one. At 100 (core round 34, 860 text
+/// tuning pairs) level 4 of text encodes in 0.79 of the time for +0.01% total size, and fonts,
+/// images, pdf, office, executables and packages keep their bytes up to 200.
+const SA_MISSING_PER_MILLE: usize = 100;
+/// The match a sample of [`SA_MISSING_PER_MILLE`] needs to count as found (`NDT_SAMISSLEN`): in
+/// repetitive binary data eight bytes ([`UNMATCHED_LEN`]) match somewhere by chance, where the
+/// array still finds the longer copy (at 8 bytes, images and text tables lost 1% at level 4).
+const SA_MISSING_LEN: usize = 32;
 /// The shortest match the suffix array adds for text: shorter ones it finds far away cost
 /// more than they save (owid co2 csv 0->4 at level 2: 3,323,271 bytes without the suffix
 /// array, 3,403,418 with all its matches from 3 bytes, 3,328,409 from 12; ru.po 0->4
@@ -4626,6 +4639,8 @@ pub(crate) struct Shared<'a> {
     keep_alternatives: bool,
     /// The level 0 coding of the fastest level's parse ([`Shared::encode_whole`]): a whole delta.
     raw_alternative: crate::sync::Lock<Option<Vec<u8>>>,
+    /// Parses another body of the same encode may reuse ([`ParseMemo`]).
+    memo: Option<&'a ParseMemo>,
     /// Bytes at the start and at the end of the new data that equal those of the base (0 if
     /// unknown).
     prefix: usize,
@@ -4817,8 +4832,10 @@ impl<'a> Shared<'a> {
             });
         // Levels 2 and 3 search text with the suffix array too (`Config::text_suffix_array`).
         let text_sa = cfg.text_suffix_array && textual == Some(true);
+        // Levels 4-6: the array only where enough of the new data is missing from the base.
+        let missing_sa = crate::tune::get("SAMISS", SA_MISSING_PER_MILLE);
         let sa = new
-            .filter(|_| cfg.suffix_array)
+            .filter(|_| cfg.suffix_array && missing_sa == 0)
             .and_then(|new| suffix_array(base, new, edges.unwrap_or((0, 0)), sa_cell, cfg.sa_max()));
         let shared = Self {
             base,
@@ -4838,6 +4855,7 @@ impl<'a> Shared<'a> {
             alternatives: crate::sync::Lock::new(Vec::new()),
             keep_alternatives: false,
             raw_alternative: crate::sync::Lock::new(None),
+            memo: None,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
             suffix: edges.map_or(0, |(_, suffix)| suffix),
             x86: crate::filter::x86_code_ranges(base),
@@ -4848,6 +4866,7 @@ impl<'a> Shared<'a> {
         };
         match new {
             Some(new) if text_sa => shared.with_text_sa(new, sa_cell),
+            Some(new) if cfg.suffix_array && missing_sa > 0 => shared.with_missing_sa(new, sa_cell, missing_sa),
             _ => shared,
         }
     }
@@ -4889,6 +4908,34 @@ impl<'a> Shared<'a> {
     #[cfg_attr(not(feature = "std"), allow(dead_code))] // streams (std) only
     pub(crate) fn window(&self) -> Option<(usize, usize)> {
         self.slide.map(|s| (s.lo, s.hi))
+    }
+
+    /// With the suffix array of levels 4-6 only where at least `per_mille` of the new data's
+    /// samples are missing from the base ([`SA_MISSING_PER_MILLE`]), a sample found where the
+    /// index holds a match of [`SA_MISSING_LEN`] bytes. Read as level 3's text array is decided
+    /// ([`misses_reach`], which stops once the answer is known; [`Shared::missing_share`]'s
+    /// reading, refined for repeats within the new data, took 3 M instructions on 4 KB of
+    /// incompressible data, half its encode again). `NDT_SHAREPRINT=4` prints the decision.
+    fn with_missing_sa(mut self, new: &[u8], cell: Option<&'a SaCell>, per_mille: usize) -> Self {
+        let len = crate::tune::get("SAMISSLEN", SA_MISSING_LEN).max(UNMATCHED_LEN);
+        let reaches = if len == UNMATCHED_LEN {
+            self.missing_reaches_of(new, (per_mille, 1000))
+        } else {
+            let last = new.len().saturating_sub(len + self.index_step);
+            let kept = |i| i + len <= self.prefix || i >= new.len() - self.suffix.min(new.len());
+            misses_reach(last, (per_mille, 1000), kept, |i| {
+                let want = &new[i..i + len];
+                (0..self.index_step).any(|j| self.base_index.bucket(new, i + j).any(|p| p >= j && match_len(&self.base[p - j..], want) == len))
+            })
+        };
+        if reaches {
+            self.sa = suffix_array(self.base, new, (self.prefix, self.suffix), cell, self.cfg.sa_max());
+        }
+        #[cfg(feature = "knobs")]
+        if crate::tune::get("SHAREPRINT", 0) == 4 {
+            std::eprintln!("NDTSAMISS {} {}", new.len(), self.sa.is_some());
+        }
+        self
     }
 
     /// With level 2's suffix array of text, only where much of the new text is new (the base
@@ -4968,7 +5015,7 @@ impl<'a> Shared<'a> {
     /// +0.13/+0.36% geo).
     fn unmatched_reaches(&self, new: &[u8], percent: usize) -> bool {
         let last = new.len().saturating_sub(UNMATCHED_LEN);
-        misses_reach(last, percent, |_| false, |i| {
+        misses_reach(last, (percent, 100), |_| false, |i| {
             self.base_index
                 .bucket(new, i)
                 .any(|p| match_len(&self.base[p..], &new[i..i + UNMATCHED_LEN]) == UNMATCHED_LEN)
@@ -4984,9 +5031,14 @@ impl<'a> Shared<'a> {
     /// of only the base around the edits, reported 11 MB of YAML with a 61-byte edit as 62–87%
     /// unmatched, and level 2 built the suffix array over all of it: 17 ms became 0.68 s.)
     fn missing_reaches(&self, new: &[u8], percent: usize) -> bool {
+        self.missing_reaches_of(new, (percent, 100))
+    }
+
+    /// [`Shared::missing_reaches`] for `share` of every `of` samples.
+    fn missing_reaches_of(&self, new: &[u8], share: (usize, usize)) -> bool {
         let last = new.len().saturating_sub(UNMATCHED_LEN + self.index_step);
         let kept = |i| i + UNMATCHED_LEN <= self.prefix || i >= new.len() - self.suffix.min(new.len());
-        misses_reach(last, percent, kept, |i| {
+        misses_reach(last, share, kept, |i| {
             let want = &new[i..i + UNMATCHED_LEN];
             (0..self.index_step).any(|j| {
                 self.base_index.bucket(new, i + j).any(|p| {
@@ -5562,7 +5614,21 @@ impl<'a> Shared<'a> {
     }
 
     fn parse(&self, new: &[u8], start: usize, cursor: usize) -> (Ops, Config, Option<Vec<u8>>) {
-        let mut cfg = self.config_for(new);
+        let cfg = self.config_for(new);
+        let Some(memo) = self.memo else { return self.parse_with(new, start, cursor, cfg) };
+        let key = ParseKey::of(self, cfg, new, start, cursor);
+        if let Some((ops, (inexact, followed), inline)) = memo.find(&key) {
+            return (ops, Config { approx_parse: inexact, approx_copies: followed, ..cfg }, inline);
+        }
+        let parsed = self.parse_with(new, start, cursor, cfg);
+        if !self.abandoned() {
+            memo.keep(&key, &parsed);
+        }
+        parsed
+    }
+
+    /// [`Shared::parse`] itself, at `cfg` ([`Shared::config_for`]).
+    fn parse_with(&self, new: &[u8], start: usize, cursor: usize, mut cfg: Config) -> (Ops, Config, Option<Vec<u8>>) {
         let mut parser = self.parser(new, start, cursor, cfg);
         if self.approximate_runs(new, cfg) {
             parser.approx_min = cfg.approximate_runs;
@@ -6106,6 +6172,12 @@ impl<'a> Shared<'a> {
         }
     }
 
+    /// The same, with parses another body of the encode made or may reuse ([`ParseMemo`]).
+    pub(crate) fn sharing_parses(mut self, memo: Option<&'a ParseMemo>) -> Self {
+        self.memo = memo;
+        self
+    }
+
     /// The same, setting codings aside ([`Shared::alternatives`]): where the level chain weighs
     /// them (above the default level; below it they would only cost encode time).
     pub(crate) fn keeping_alternatives(mut self) -> Self {
@@ -6373,6 +6445,65 @@ const QUICK_CHAINED_SHARE: usize = 12;
 const EXTEND_SLACK: i64 = 512;
 
 pub(crate) type Ops = Vec<(Option<Src>, usize)>;
+
+/// The parses of one encode, kept for the other bodies of its level chain that parse alike:
+/// level 5 codes level 4's body ([`Config::single`]) from its own parse where that is the
+/// same parse. A parse depends on the settings [`ParseKey`] holds and on the shared indexes,
+/// which those settings and the data determine, so a body finds only what it would parse
+/// itself (exact). At most [`PARSE_MEMO_BYTES`] of operations are kept.
+pub(crate) struct ParseMemo(crate::sync::Lock<(usize, Vec<MemoEntry>)>);
+
+type MemoEntry = (ParseKey, Ops, (bool, bool), Option<Vec<u8>>);
+
+/// A parse a [`ParseMemo`] gives back: operations, the parse's (inexact, followed) flags, and its
+/// inline coding.
+type Remembered = (Ops, (bool, bool), Option<Vec<u8>>);
+
+/// Operations a [`ParseMemo`] keeps at most (bytes).
+const PARSE_MEMO_BYTES: usize = 64 << 20;
+
+/// What a parse depends on: the settings of [`Shared::config_for`] without the three that no
+/// parse reads (the decoding-time cap, the fast trial, and mixed literals, which enter only
+/// through [`Shared::parses_mixed`] and the greedy setting of random data, both held), whether
+/// it may give up early, and the segment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParseKey {
+    cfg: Config,
+    mixed: bool,
+    abandons: bool,
+    span: (usize, usize, usize),
+}
+
+impl ParseKey {
+    fn of(shared: &Shared<'_>, cfg: Config, new: &[u8], start: usize, cursor: usize) -> Self {
+        Self {
+            cfg: Config { slowdown_cap: 0, fast_trial: false, mixed_literals: false, ..cfg },
+            mixed: shared.parses_mixed(cfg, new),
+            abandons: shared.abandon.is_some(),
+            span: (start, cursor, new.len()),
+        }
+    }
+}
+
+impl ParseMemo {
+    pub(crate) const fn new() -> Self {
+        Self(crate::sync::Lock::new((0, Vec::new())))
+    }
+
+    fn find(&self, key: &ParseKey) -> Option<Remembered> {
+        let kept = self.0.lock();
+        kept.1.iter().find(|e| e.0 == *key).map(|e| (e.1.clone(), e.2, e.3.clone()))
+    }
+
+    fn keep(&self, key: &ParseKey, (ops, cfg, inline): &(Ops, Config, Option<Vec<u8>>)) {
+        let bytes = ops.len() * size_of::<(Option<Src>, usize)>() + inline.as_ref().map_or(0, Vec::len);
+        let mut kept = self.0.lock();
+        if kept.0 + bytes <= PARSE_MEMO_BYTES && !kept.1.iter().any(|e| e.0 == *key) {
+            kept.0 += bytes;
+            kept.1.push((*key, ops.clone(), (cfg.approx_parse, cfg.approx_copies), inline.clone()));
+        }
+    }
+}
 
 /// The two codings of windows parsed separately.
 pub(crate) struct Windows {
