@@ -369,6 +369,119 @@ const O2_SEED_WEIGHT: u32 = 1;
 /// Most updates an order-2 seed counts as.
 const O2_SEED_COUNT: u32 = 2;
 
+/// The tables of a [`Mix`] by context, numbered in the order of their first visit: an open
+/// addressed hash table (linear probing) of `(context + 1, number)`, `(0, _)` empty, kept at
+/// most half full (expected probes 1.5 for a hit, 2.5 for a miss). A direct directory of
+/// 2^16 order-2 contexts is 256 KiB touched in key order, of which a delta visits hundreds;
+/// this one is 16 bytes per visited context. The numbers are what the directory held, so the
+/// tables, their order and every probability are the same.
+#[derive(Clone, Debug)]
+struct Tables {
+    cells: Vec<(u32, u32)>,
+    len: u32,
+}
+
+impl Tables {
+    /// Cells of a new table: one page's worth, the least the first visit touches anyway.
+    const FIRST: usize = 4096 / size_of::<(u32, u32)>();
+
+    /// Empty, in `cells`' memory if it holds as many as a new table.
+    fn renew(cells: Vec<(u32, u32)>) -> Self {
+        Self { cells: zeroed(cells, Self::FIRST), len: 0 }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn home(key: u32, mask: usize) -> usize {
+        // The top bits of a multiplicative hash: `mask + 1` is a power of two from `FIRST`
+        // to 2^17 cells (2^16 contexts, at most half full), so the shift is 15 to 23.
+        let bits = (mask + 1).trailing_zeros();
+        (key.wrapping_mul(0x9e37_79b1) >> (32 - bits)) as usize
+    }
+
+    /// The number of `ctx`'s table, and whether this is its first visit (it then gets the
+    /// next number).
+    #[inline]
+    fn number(&mut self, ctx: usize) -> (usize, bool) {
+        #[allow(clippy::cast_possible_truncation)]
+        let key = ctx as u32 + 1;
+        let mask = self.cells.len() - 1;
+        let mut at = Self::home(key, mask);
+        loop {
+            let (k, n) = self.cells[at];
+            if k == key {
+                return (n as usize, false);
+            }
+            if k == 0 {
+                break;
+            }
+            at = (at + 1) & mask;
+        }
+        let n = self.len;
+        self.len += 1;
+        self.cells[at] = (key, n);
+        if 2 * self.len as usize > self.cells.len() {
+            self.grow();
+        }
+        (n as usize, true)
+    }
+
+    /// Twice the cells, each entry moved to its place there.
+    #[cold]
+    fn grow(&mut self) {
+        let cells = vec![(0, 0); 2 * self.cells.len()];
+        let old = core::mem::replace(&mut self.cells, cells);
+        let mask = self.cells.len() - 1;
+        for (k, n) in old.into_iter().filter(|&(k, _)| k != 0) {
+            let mut at = Self::home(k, mask);
+            while self.cells[at].0 != 0 {
+                at = (at + 1) & mask;
+            }
+            self.cells[at] = (k, n);
+        }
+    }
+}
+
+/// What followed each order-2 table's byte pair in the base sample, which its nodes start
+/// from: the followers sorted, table after table (`ends`: where each table's end). Per
+/// table, a list of n followers takes n bytes where the cumulative counts took 514; and
+/// summed over tables the lists need no bound of their own: every triple of the sample
+/// follows exactly one pair, so all lists together hold at most the sample's triples
+/// (`O1_WIDE_SAMPLE`), whichever pairs a delta visits. A node's counts are then two binary
+/// searches instead of two reads, once per node and table (its first visit).
+#[derive(Clone, Debug, Default)]
+struct Seeds {
+    followers: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl Seeds {
+    /// The followers of table `n`, sorted (`None` without seeds).
+    #[inline(always)]
+    fn of(&self, n: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(n)? as usize;
+        let start = n.checked_sub(1).map_or(0, |p| self.ends[p] as usize);
+        Some(&self.followers[start..end])
+    }
+
+    /// Appends the next table's followers, `counts` of each byte.
+    #[allow(clippy::cast_possible_truncation)]
+    fn push(&mut self, counts: &[u16; 256]) {
+        for (b, &n) in (0..=u8::MAX).zip(counts) {
+            if n != 0 {
+                self.followers.resize(self.followers.len() + usize::from(n), b);
+            }
+        }
+        // At most `O1_WIDE_SAMPLE` bytes in all (above).
+        self.ends.push(self.followers.len() as u32);
+    }
+
+    fn clear(&mut self) {
+        self.followers.clear();
+        self.ends.clear();
+    }
+}
+
 /// Second model for literals of machine code and other binary data: bit trees in the context
 /// of the byte two before and the class of the byte before, whose nodes start from the
 /// order-1 model's probability when first visited. Each bit's probability is half the average
@@ -380,7 +493,7 @@ const O2_SEED_COUNT: u32 = 2;
 /// (fair3 tuning, all text mixed at level 5: −1.9% against −0.9% unseeded).
 #[derive(Clone, Debug)]
 struct Mix {
-    slot: Vec<u32>,
+    slot: Tables,
     /// Contexts of both bytes before (text) instead.
     order2: bool,
     /// Cells per table and the mask of a cell's index: with order-2 contexts only the plain
@@ -412,9 +525,9 @@ struct Mix {
     sample3: Vec<u32>,
     bucket3_start: Vec<u32>,
     bucket_start: Vec<u32>,
-    /// Per table, cumulative counts of the followers of its pair in the sample, which its
-    /// nodes start from; empty without a sample.
-    seeds: Vec<[u16; 257]>,
+    /// Per table, the followers of its pair in the sample, which its nodes start from; empty
+    /// without a sample.
+    seeds: Seeds,
     /// The context-mixing model of level 6 text, which replaces the mixing table.
     cm: Option<Box<crate::cm::Cm>>,
 }
@@ -514,7 +627,7 @@ impl SampleIndex {
 /// The buffers of a [`Mix`], for a new one to reuse.
 #[derive(Default)]
 struct MixBuffers {
-    slot: Vec<u32>,
+    slot: Vec<(u32, u32)>,
     probs: Vec<Prob>,
     table: Vec<u16>,
     thirds: Vec<u8>,
@@ -524,7 +637,7 @@ struct MixBuffers {
     sample3: Vec<u32>,
     bucket3_start: Vec<u32>,
     bucket_start: Vec<u32>,
-    seeds: Vec<[u16; 257]>,
+    seeds: Seeds,
 }
 
 impl Mix {
@@ -536,7 +649,7 @@ impl Mix {
     fn renew(&mut self, order2: bool, cm: bool, len: usize) {
         use core::mem::take;
         let buffers = MixBuffers {
-            slot: take(&mut self.slot),
+            slot: take(&mut self.slot.cells),
             probs: take(&mut self.probs),
             table: take(&mut self.table),
             thirds: take(&mut self.thirds),
@@ -563,7 +676,6 @@ impl Mix {
             let b = ((b as u32) << MIX_SHIFT) + half;
             (u32::midpoint(a, b) << (16 - crate::rc::PROB_BITS)) as u16
         }));
-        b.slot = zeroed(b.slot, if order2 { 1 << 16 } else { 256 * MIX_CLASSES });
         // All tables there can be, as for the order-1 model.
         b.probs.clear();
         b.probs.reserve(LIT_TABLE * 256 * MIX_CLASSES);
@@ -576,7 +688,7 @@ impl Mix {
         b.runs.clear();
         b.seeds.clear();
         Self {
-            slot: b.slot,
+            slot: Tables::renew(b.slot),
             order2,
             width: if order2 { 0x100 } else { LIT_TABLE },
             mask: if order2 { 0xff } else { 0x3ff },
@@ -717,39 +829,37 @@ impl Mix {
         } else {
             usize::from(earlier) * MIX_CLASSES + usize::from(MIX_CLASS[usize::from(before)])
         };
-        let slot = self.slot[ctx] as usize;
-        if slot != 0 {
-            return (slot - 1) * self.width;
+        let (n, new) = self.slot.number(ctx);
+        if !new {
+            return n * self.width;
         }
         let start = self.probs.len();
+        // Tables are added only here, numbered in order: the number is the old directory's.
+        debug_assert_eq!(start, n * self.width);
         self.probs.resize(start + self.width, 0);
-        self.slot[ctx] = (start / self.width + 1) as u32;
         if self.seeded {
-            let cum = if self.bucket_start.is_empty() {
+            let counts = if self.bucket_start.is_empty() {
                 self.seed_counts(before, earlier, followers)
             } else {
                 let pair = u32::from(before) << 8 | u32::from(earlier);
                 let b = Self::bucket(pair);
-                let mut cum = [0u16; 257];
+                let mut counts = [0u16; 256];
                 for &e in &self.sample[self.bucket_start[b] as usize..self.bucket_start[b + 1] as usize] {
                     if e >> 8 == pair {
-                        cum[(e & 0xff) as usize + 1] += 1;
+                        counts[(e & 0xff) as usize] += 1;
                     }
                 }
-                for i in 1..257 {
-                    cum[i] += cum[i - 1];
-                }
-                cum
+                counts
             };
-            self.seeds.push(cum);
+            self.seeds.push(&counts);
         }
         start
     }
 
-    /// Cumulative counts of what followed the bytes `earlier`, `before` in the sample.
+    /// Counts of each byte that followed the bytes `earlier`, `before` in the sample.
     #[cold]
     #[allow(clippy::cast_possible_truncation)]
-    fn seed_counts(&mut self, before: u8, earlier: u8, followers: &[u8]) -> [u16; 257] {
+    fn seed_counts(&mut self, before: u8, earlier: u8, followers: &[u8]) -> [u16; 256] {
         let e = usize::from(earlier);
         let from = usize::from(self.group_start[e]);
         if self.run_slot[e] == 0 {
@@ -769,14 +879,11 @@ impl Mix {
         }
         let runs = &self.runs[usize::from(self.run_slot[e]) - 1];
         let b = usize::from(before);
-        let mut cum = [0u16; 257];
+        let mut counts = [0u16; 256];
         for &third in &self.sorted[from + usize::from(runs[b])..from + usize::from(runs[b + 1])] {
-            cum[usize::from(third) + 1] += 1;
+            counts[usize::from(third)] += 1;
         }
-        for i in 1..257 {
-            cum[i] += cum[i - 1];
-        }
-        cum
+        counts
     }
 
     /// Sorts the bytes after the pairs of a group, `thirds`, by the pairs' second bytes, `group`,
@@ -832,12 +939,12 @@ impl Mix {
         out.extend(self.sample3[range].iter().filter(|&&e| e >> 8 == ctx).map(|&e| e as u8));
     }
 
-    /// A node's first value: from the sample's counts `cum` of its pair where there are
-    /// some, else the order-1 node's probability `p1`, as if never updated.
+    /// A node's first value: from the sample's `followers` of its pair (sorted) where there
+    /// are some, else the order-1 node's probability `p1`, as if never updated.
     #[inline(always)]
     #[allow(clippy::cast_possible_truncation)]
-    fn seed(cum: Option<&[u16; 257]>, index: usize, p1: u32) -> Prob {
-        let Some(cum) = cum else {
+    fn seed(followers: Option<&[u8]>, index: usize, p1: u32) -> Prob {
+        let Some(followers) = followers else {
             return mix_seed(p1);
         };
         let node = index & 0xff;
@@ -848,20 +955,23 @@ impl Mix {
         let depth = (node as u32).ilog2();
         let width = 256usize >> depth;
         let lo = (node - (1 << depth)) * width;
-        let total = u32::from(cum[lo + width] - cum[lo]);
+        // Followers below `x`: at most `O1_WIDE_SAMPLE`, which fits u32.
+        let below = |x: usize| followers.partition_point(|&f| usize::from(f) < x) as u32;
+        let first = below(lo);
+        let total = below(lo + width) - first;
         if total == 0 {
             return mix_seed(p1);
         }
-        let zeros = u32::from(cum[lo + width / 2] - cum[lo]);
+        let zeros = below(lo + width / 2) - first;
         let p = ((zeros << crate::rc::PROB_BITS) + O2_SEED_WEIGHT * p1) / (total + O2_SEED_WEIGHT);
         let one = 1u32 << crate::rc::PROB_BITS;
         crate::rc::make_prob(p.clamp(one / 128, one - one / 128) as u16, total.min(O2_SEED_COUNT) as u16)
     }
 
-    /// The seed counts of the table at `t` (an index into `probs`).
+    /// The seed followers of the table at `t` (an index into `probs`).
     #[inline(always)]
-    fn seeds_of(&self, t: usize) -> Option<&[u16; 257]> {
-        self.seeds.get(t / self.width)
+    fn seeds_of(&self, t: usize) -> Option<&[u8]> {
+        self.seeds.of(t / self.width)
     }
 
     /// The cell of the table for the two quantized probabilities `p1`, `p2` (out of
@@ -1175,8 +1285,10 @@ impl LitCoder {
         }
         if let Some(mix) = self.mix.as_deref_mut().filter(|m| wide && m.order2) {
             mix.seeded = true;
-            // Room for the seeds of as many tables as `probs` has (only those in use are touched).
-            mix.seeds.reserve(mix.probs.capacity() / mix.width);
+            // Room for the seeds of as many tables as `probs` has, and for the most followers
+            // there are (only those in use are touched).
+            mix.seeds.ends.reserve(mix.probs.capacity() / mix.width);
+            mix.seeds.followers.reserve(O1_WIDE_SAMPLE);
             if order2 {
                 mix.group_start = *start;
                 mix.group_end = core::array::from_fn(|b| fill[b]);
@@ -1514,7 +1626,7 @@ impl LitCoder {
             return 0;
         };
         let table = &mut mix.table;
-        let cum = mix.seeds.get(t2 / mix.width);
+        let seeds = mix.seeds.of(t2 / mix.width);
         let mask = mix.mask;
         let mut node = 1usize;
         if let Some(m) = matched.map(usize::from) {
@@ -1528,7 +1640,7 @@ impl LitCoder {
                 let p1 = crate::rc::get(first);
                 let mut second = probs2[index & mask];
                 if second == 0 {
-                    second = Mix::seed(cum, index, p1);
+                    second = Mix::seed(seeds, index, p1);
                 }
                 let p2 = crate::rc::get(second);
                 let cell = Mix::cell(true, p1, p2);
@@ -1561,7 +1673,7 @@ impl LitCoder {
             }
             let p1 = crate::rc::get(first);
             if second == 0 {
-                second = Mix::seed(cum, node, p1);
+                second = Mix::seed(seeds, node, p1);
             }
             let p2 = crate::rc::get(second);
             let cell = Mix::cell(false, p1, p2);
@@ -1905,6 +2017,37 @@ mod tests {
         }
     }
 
+    /// The hashed table numbers contexts as a direct directory would: in first-visit order,
+    /// the same number on every later visit, through each growth up to all 2^16 contexts.
+    #[test]
+    fn tables_number_contexts_in_first_visit_order() {
+        let mut tables = Tables::renew(Vec::new());
+        let mut direct = vec![0u32; 1 << 16];
+        let mut next = 0;
+        let mut x = 1u64;
+        for i in 0..1_500_000usize {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Few contexts first, then all of them (and 0 and 0xffff, the ends).
+            let ctx = match i % 7 {
+                0 => 0,
+                1 => 0xffff,
+                _ if i < 50_000 => (x % 300) as usize,
+                _ => (x & 0xffff) as usize,
+            };
+            let (n, new) = tables.number(ctx);
+            assert_eq!(new, direct[ctx] == 0, "{i}");
+            if new {
+                next += 1;
+                direct[ctx] = next;
+            }
+            assert_eq!(n + 1, direct[ctx] as usize, "{i}");
+        }
+        assert_eq!(next, 1 << 16);
+        assert_eq!(tables.cells.len(), 1 << 17);
+    }
+
     /// The seeds of every order-2 context against counts of the triples of the base sample's
     /// pieces (each piece's last two bytes start none; no more than `O1_WIDE_SAMPLE`).
     #[test]
@@ -1938,12 +2081,15 @@ mod tests {
                 #[allow(clippy::cast_possible_truncation)]
                 let (earlier, before) = ((ctx >> 8) as u8, ctx as u8);
                 let t = mix.table_index(before, earlier, &coder.o1_next);
-                let Some(cum) = mix.seeds_of(t) else {
+                let Some(seeds) = mix.seeds_of(t) else {
                     panic!("no seeds");
                 };
-                for (x, &n) in counts.iter().enumerate() {
-                    assert_eq!(cum[x + 1] - cum[x], n, "len {len} context {ctx:04x} byte {x}");
+                assert!(seeds.is_sorted(), "len {len} context {ctx:04x}");
+                let mut seen = [0u16; 256];
+                for &f in seeds {
+                    seen[usize::from(f)] += 1;
                 }
+                assert_eq!(&seen, counts, "len {len} context {ctx:04x}");
             }
         }
     }
