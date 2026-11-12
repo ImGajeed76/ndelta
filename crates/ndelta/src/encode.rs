@@ -4631,6 +4631,9 @@ pub(crate) struct Shared<'a> {
     /// Whether the level's cap refused an approximate candidate smaller than the coding it kept
     /// ([`Shared::over_cap`]).
     over_cap: core::sync::atomic::AtomicBool,
+    /// Whether a lower level's body coded for a higher level ([`Config::fallback`]) kept the
+    /// adaptive layout where its level's price would have refused it ([`Shared::unpriced`]).
+    unpriced: core::sync::atomic::AtomicBool,
     /// Finished codings of the whole new data that the encoder set aside for another (the level
     /// 5 parse coded without the mixed literal models where the mixed coding was kept; the
     /// coding without approximate copies where those were kept): the level chain weighs them
@@ -4853,6 +4856,7 @@ impl<'a> Shared<'a> {
             touch: touch.then_some((dense, far)),
             abandon: None,
             over_cap: core::sync::atomic::AtomicBool::new(false),
+            unpriced: core::sync::atomic::AtomicBool::new(false),
             alternatives: crate::sync::Lock::new(Vec::new()),
             keep_alternatives: false,
             raw_alternative: crate::sync::Lock::new(None),
@@ -5449,6 +5453,13 @@ impl<'a> Shared<'a> {
     /// coded too (`encode_at_least_as_small`).
     pub(crate) fn over_cap(&self) -> bool {
         self.over_cap.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this body, coded for a higher level ([`Config::fallback`]), kept a layout its own
+    /// level's price refuses: then it is not the delta its level keeps, which a higher level
+    /// never refuses for its decoding time ([`Config::chosen_body_with`]).
+    pub(crate) fn unpriced(&self) -> bool {
+        self.unpriced.load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether a parse gave up (see [`Shared::with_abandon`]).
@@ -6356,12 +6367,17 @@ impl<'a> Shared<'a> {
             // sample, chains, containers, executables, DEX) go fast: per-file median 1.0000 in every
             // category, those 6.1% larger (text totals +2.2..+3.6%), decoded in 0.65x the cycles
             // (none slower). Not in a lower level's body for a higher level, which keeps the
-            // smallest. Research: `NDT_LAYOUTPRICE=0` (size alone).
-            if crate::tune::get("LAYOUTPRICE", 1) == 1 && cfg.slowdown_price > 0 && !cfg.fallback {
+            // smallest (where the price would have refused it there, the body is not the one its
+            // level keeps: [`Shared::unpriced`]). Research: `NDT_LAYOUTPRICE=0` (size alone).
+            if crate::tune::get("LAYOUTPRICE", 1) == 1 && cfg.slowdown_price > 0 {
                 let time = |len: usize, work: &Work| (if whole { work.cost(len) } else { work.segment_cost(len) }) + outer;
                 let fast_time = time(fast_len, &fast_work);
                 let pays = |len: usize, work: &Work| pays_for_time(cfg.slowdown_price, (len, time(len, work)), (fast_len, fast_time));
-                if !pays(adaptive.0.len(), &adaptive_work) {
+                if cfg.fallback {
+                    if !pays(adaptive.0.len(), &adaptive_work) {
+                        self.unpriced.store(true, core::sync::atomic::Ordering::Relaxed);
+                    }
+                } else if !pays(adaptive.0.len(), &adaptive_work) {
                     // Without approximate copies, the adaptive coding may still pay.
                     let (coding, work) = passed
                         .filter(|(other, work)| !wins(other.0.len()) && pays(other.0.len(), work))
@@ -7778,6 +7794,16 @@ impl Config {
     /// 2026-11-07 core round 20). Research: `NDT_BODYCAP=0` by size alone, `NDT_BODYPRICE=1`
     /// priced at every level.
     pub(crate) fn chosen_body(self, bodies: &[(usize, u64)], base_len: usize) -> Option<usize> {
+        self.chosen_body_with(bodies, base_len, None)
+    }
+
+    /// [`Config::chosen_body`], where body `default` (the default level's, coded under that
+    /// level's own cap and price) is never refused for its decoding time: a level above the
+    /// default decodes no slower than it where the user accepts its decode. The level's cap of a
+    /// faster own body had refused it (level 4 of Go programs, which drop approximate copies for
+    /// that cap: lazydocker x64 290 KB against level 3's 91 KB; lever panel proposal 3, exec
+    /// round 76). Research: `NDT_DEFAULTFREE=0` capped as the others.
+    pub(crate) fn chosen_body_with(self, bodies: &[(usize, u64)], base_len: usize, default: Option<usize>) -> Option<usize> {
         if crate::tune::get("BODYCAP", 1) == 0 {
             return None;
         }
@@ -7793,7 +7819,7 @@ impl Config {
             .iter()
             .enumerate()
             .rev()
-            .filter(|&(_, &(_, time))| price.capped(10, time + start, fastest))
+            .filter(|&(k, &(_, time))| default == Some(k) && crate::tune::get("DEFAULTFREE", 1) == 1 || price.capped(10, time + start, fastest))
             .min_by_key(|&(_, &(size, time))| price.weighed(size, time + start))
             .map(|(k, _)| k)
     }
@@ -8889,6 +8915,18 @@ mod tests {
             assert_eq!(Config::level(level).with_expansion(whole).sa_max(), whole);
         }
         assert_eq!(Config::level(3).with_expansion(1 << 20).sa_max(), whole);
+    }
+
+    /// Level 4 refuses a smaller body beyond its cap of the fastest, unless it is the default
+    /// level's (`chosen_body_with`): lazydocker x64's level 3 body at 1.66x level 4's own.
+    #[test]
+    fn the_default_levels_body_is_never_refused_for_its_time() {
+        let cfg = Config::level(5).single();
+        let bodies = [(290_267, 107_620_341), (98_098, 178_522_814)];
+        assert_eq!(cfg.chosen_body(&bodies, 0), Some(0));
+        assert_eq!(cfg.chosen_body_with(&bodies, 0, Some(1)), Some(1));
+        // A smaller body that is not the default level's stays refused.
+        assert_eq!(cfg.chosen_body_with(&bodies, 0, Some(0)), Some(0));
     }
 
     /// `repeats_before` finds a sample's bytes copied to any earlier start, whatever its

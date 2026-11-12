@@ -2559,7 +2559,8 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // Parses are kept only from bodies whose parse level 4's could be (level 5 and below): level
     // 6's settings are never level 4's, and its parses would only take memory.
     let memo_of = |o: Options| memo.filter(|_| o.level <= 5);
-    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], (sa, memo_of(chain[k])), (&over_cap[k], alternatives.get(k))));
+    let unpriced: Vec<core::sync::atomic::AtomicBool> = chain.iter().map(|_| core::sync::atomic::AtomicBool::new(false)).collect();
+    let mut bodies = parallel(chain.len(), threads, |k| encode_body(base, new, chain[k], (sa, memo_of(chain[k])), (&over_cap[k], &unpriced[k], alternatives.get(k))));
     // A level above the default that codes only its own body, where its cap refused a smaller
     // coding for its decoding time, also codes the default level's and weighs the two within its
     // cap (an x86 PE fzf build at level 4: its own coding without approximate copies 4x the size
@@ -2567,6 +2568,8 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // only, kept where its time is modelled.
     // Research (an option with an encode cost): `NDT_L4LOWER=N` also where its own body is at
     // most N bytes (level 3's parse beat level 5's by a few bytes on small text deltas).
+    // Which bodies are the default level's ([`encode::Config::chosen_body_with`]).
+    let mut default: Vec<bool> = chain.iter().zip(&unpriced).map(|(o, u)| o.level == DEFAULT_LEVEL && !u.load(core::sync::atomic::Ordering::Relaxed)).collect();
     let small = bodies[0].0.len() <= tune::get("L4LOWER", 0);
     if chain.len() == 1 && level > DEFAULT_LEVEL && (over_cap[0].load(core::sync::atomic::Ordering::Relaxed) || small) {
         #[cfg(feature = "knobs")]
@@ -2574,9 +2577,11 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
             std::eprintln!("NDTLOWER {} {}", new.len(), bodies[0].0.len());
         }
         let lower = Options { single: false, ..options.lower(DEFAULT_LEVEL) };
-        let body = encode_body(base, new, lower, (sa, memo), (&core::sync::atomic::AtomicBool::new(false), None));
+        let lower_unpriced = core::sync::atomic::AtomicBool::new(false);
+        let body = encode_body(base, new, lower, (sa, memo), (&core::sync::atomic::AtomicBool::new(false), &lower_unpriced, None));
         if body.1.is_some() {
             bodies.push(body);
+            default.push(!lower_unpriced.load(core::sync::atomic::Ordering::Relaxed));
         }
     }
     // The codings the bodies' encoders set aside (level 5's parse without the mixed literal
@@ -2599,15 +2604,11 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
         }
         let at = chain.iter().position(|o| o.level <= DEFAULT_LEVEL).unwrap_or(chain.len());
         bodies.insert(at, level4);
+        default.insert(at, false);
         set_aside.insert(at.min(set_aside.len()), Vec::new());
     }
     if set_aside.iter().any(|a| !a.is_empty()) {
-        let mut all = Vec::with_capacity(bodies.len() + set_aside.len());
-        for (k, body) in bodies.into_iter().enumerate() {
-            all.push(body);
-            all.extend(set_aside.get_mut(k).map(core::mem::take).unwrap_or_default());
-        }
-        bodies = all;
+        (bodies, default) = with_set_aside(bodies, set_aside, &default);
     }
     // Above the default level, where every body's decoding time is modelled, the level's cap
     // between them ([`encode::Config::chosen_body`]); else the smallest. Not level 2's binaries
@@ -2617,7 +2618,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     let times: Option<Vec<(usize, u64)>> = bodies.iter().map(|(body, time)| time.map(|t| (body.len(), t))).collect();
     let chosen = times
         .filter(|_| level > DEFAULT_LEVEL)
-        .and_then(|times| options.tuned().config().chosen_body(&times, base.len()));
+        .and_then(|times| options.tuned().config().chosen_body_with(&times, base.len(), default.iter().position(|&d| d)));
     #[cfg(feature = "knobs")]
     if tune::get("LAYERPRINT", 0) == 1 {
         let all: Vec<String> = bodies.iter().map(|(b, t)| alloc::format!("{}:{}", b.len(), t.map_or(-1, i128::from))).collect();
@@ -2632,6 +2633,21 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
             .reduce(|below, body| if below.0.len() <= body.0.len() { below } else { body })
             .unwrap_or_default()
     }
+}
+
+/// `bodies` (each the default level's where `default` says so) with the codings their encoders
+/// set aside (`set_aside`), each right after its body; those are never the default level's.
+fn with_set_aside(bodies: Vec<Timed>, mut set_aside: Vec<Vec<Timed>>, default: &[bool]) -> (Vec<Timed>, Vec<bool>) {
+    let mut all = Vec::with_capacity(bodies.len() + set_aside.len());
+    let mut flags = Vec::with_capacity(all.capacity());
+    for (k, body) in bodies.into_iter().enumerate() {
+        all.push(body);
+        flags.push(default.get(k).copied().unwrap_or(false));
+        let aside = set_aside.get_mut(k).map(core::mem::take).unwrap_or_default();
+        flags.extend(aside.iter().map(|_| false));
+        all.extend(aside);
+    }
+    (all, flags)
 }
 
 /// [`encode_one`] of text, with the delta's modelled decoding time where it is the kept body of
@@ -2687,7 +2703,7 @@ fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives:
 /// A delta without its version byte, with its modelled decoding time where known (cycles
 /// beyond the delta's start, [`encode::Shared::encode_whole`]); a suffix array of `base` and
 /// `new` comes from `sa`.
-fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::SaCell, Option<&encode::ParseMemo>), (over_cap, alternatives): (&core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
+fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::SaCell, Option<&encode::ParseMemo>), (over_cap, unpriced, alternatives): (&core::sync::atomic::AtomicBool, &core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
@@ -2724,6 +2740,9 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::
         if index.over_cap() {
             over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
         }
+        if index.unpriced() {
+            unpriced.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         set_aside(base, new, &index, alternatives);
         if !index.abandoned() {
             if coded.0.len() <= LAZY_INDEX_ACCEPT {
@@ -2744,6 +2763,9 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::
     );
     if shared.over_cap() {
         over_cap.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    if shared.unpriced() {
+        unpriced.store(true, core::sync::atomic::Ordering::Relaxed);
     }
     set_aside(base, new, &shared, alternatives);
     // Distant candidates can also mislead the parse: keep whichever came out smaller, where
