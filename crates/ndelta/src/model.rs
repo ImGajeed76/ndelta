@@ -370,54 +370,33 @@ const O2_SEED_WEIGHT: u32 = 1;
 const O2_SEED_COUNT: u32 = 2;
 
 /// The tables of a [`Mix`] by context, numbered in the order of their first visit, as a
-/// directory of all contexts would number them (so the tables, their order and every
-/// probability are the same), in the smaller of two forms. A direct directory of 2^16
-/// order-2 contexts is 256 KiB touched in key order, of which a delta visits hundreds; an
-/// open-addressed hash table (linear probing, at most half full: expected probes 1.5 for a
-/// hit, 2.5 for a miss) of `(context + 1, number)` takes 16 to 32 bytes per visited context,
-/// from one page. It is kept while it is smaller than the directory: a growth that would
-/// make it as large moves its numbers into the directory instead, so neither form ever
-/// takes more than the directory (the binary model's 1,280 contexts: 5 KiB) would.
+/// directory of all contexts numbers them (so the tables, their order and every probability
+/// are the same). A directory of the 2^16 order-2 contexts is 256 KiB, touched in key order
+/// (a 1 KiB row per byte before), of which a delta visits hundreds of contexts: here only the
+/// rows of the bytes before that occur are kept, one after another in the order of their first
+/// visit, in room reserved once for all 256 (so they are not copied as they grow; never more
+/// than the directory and its 512-byte index; the room is only untouched address space). The
+/// binary model's 1,280 contexts (5 KiB) keep a plain directory.
 #[derive(Clone, Debug)]
 struct Tables {
-    /// The hash table's cells, `(0, _)` empty; none once direct.
-    cells: Vec<(u32, u32)>,
-    /// The directory, one plus each context's number (0: not visited), once direct.
-    direct: Vec<u32>,
-    contexts: usize,
+    /// Order 2: one plus the row of each byte before (0: none yet).
+    rows: [u16; 256],
+    /// The rows (order 2) or the directory: one plus each context's number (0: unvisited).
+    numbers: Vec<u32>,
+    order2: bool,
     len: u32,
 }
 
 impl Tables {
-    /// Cells of a new hash table: one page's worth, the least the first visit touches anyway.
-    const FIRST: usize = 4096 / size_of::<(u32, u32)>();
-
-    /// Empty, for `contexts` contexts, in the memory of `cells` and `direct`.
-    fn renew((cells, direct): (Vec<(u32, u32)>, Vec<u32>), contexts: usize) -> Self {
-        let mut tables = Self { cells, direct, contexts, len: 0 };
-        if Self::FIRST * size_of::<(u32, u32)>() < contexts * size_of::<u32>() {
-            tables.cells = zeroed(tables.cells, Self::FIRST);
-            tables.direct.clear();
+    /// Empty, in the memory of `numbers`.
+    fn renew(mut numbers: Vec<u32>, order2: bool) -> Self {
+        if order2 {
+            numbers.clear();
+            numbers.reserve(1 << 16);
         } else {
-            tables.cells.clear();
-            tables.direct = zeroed(tables.direct, contexts);
+            numbers = zeroed(numbers, 256 * MIX_CLASSES);
         }
-        tables
-    }
-
-    /// Both forms' memory, for a new model.
-    fn take(&mut self) -> (Vec<(u32, u32)>, Vec<u32>) {
-        (core::mem::take(&mut self.cells), core::mem::take(&mut self.direct))
-    }
-
-    #[inline(always)]
-    #[allow(clippy::cast_possible_truncation)]
-    fn home(key: u32, mask: usize) -> usize {
-        // The top bits of a multiplicative hash: `mask + 1` is a power of two from `FIRST`
-        // (2^9) to 2^14 (half the directory's bytes for 2^16 contexts), so the shift is 18
-        // to 23.
-        let bits = (mask + 1).trailing_zeros();
-        (key.wrapping_mul(0x9e37_79b1) >> (32 - bits)) as usize
+        Self { rows: [0; 256], numbers, order2, len: 0 }
     }
 
     /// The number of `ctx`'s table, and whether this is its first visit (it then gets the
@@ -425,58 +404,25 @@ impl Tables {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn number(&mut self, ctx: usize) -> (usize, bool) {
-        if self.cells.is_empty() {
-            let slot = &mut self.direct[ctx];
-            if *slot != 0 {
-                return (*slot as usize - 1, false);
+        let at = if self.order2 {
+            let row = &mut self.rows[ctx >> 8];
+            if *row == 0 {
+                let start = self.numbers.len();
+                // Within the room reserved: at most 256 rows.
+                self.numbers.resize(start + 256, 0);
+                *row = (start / 256 + 1) as u16;
             }
-            self.len += 1;
-            *slot = self.len;
-            return (self.len as usize - 1, true);
+            (usize::from(*row) - 1) << 8 | (ctx & 0xff)
+        } else {
+            ctx
+        };
+        let slot = &mut self.numbers[at];
+        if *slot != 0 {
+            return (*slot as usize - 1, false);
         }
-        let key = ctx as u32 + 1;
-        let mask = self.cells.len() - 1;
-        let mut at = Self::home(key, mask);
-        loop {
-            let (k, n) = self.cells[at];
-            if k == key {
-                return (n as usize, false);
-            }
-            if k == 0 {
-                break;
-            }
-            at = (at + 1) & mask;
-        }
-        let n = self.len;
         self.len += 1;
-        self.cells[at] = (key, n);
-        if 2 * self.len as usize > self.cells.len() {
-            self.grow();
-        }
-        (n as usize, true)
-    }
-
-    /// Twice the cells, each entry moved to its place there; or, if those would take as
-    /// much as the directory, the directory.
-    #[cold]
-    fn grow(&mut self) {
-        let old = core::mem::take(&mut self.cells);
-        if 2 * old.len() * size_of::<(u32, u32)>() >= self.contexts * size_of::<u32>() {
-            self.direct = zeroed(core::mem::take(&mut self.direct), self.contexts);
-            for (k, n) in old.into_iter().filter(|&(k, _)| k != 0) {
-                self.direct[k as usize - 1] = n + 1;
-            }
-            return;
-        }
-        self.cells = vec![(0, 0); 2 * old.len()];
-        let mask = self.cells.len() - 1;
-        for (k, n) in old.into_iter().filter(|&(k, _)| k != 0) {
-            let mut at = Self::home(k, mask);
-            while self.cells[at].0 != 0 {
-                at = (at + 1) & mask;
-            }
-            self.cells[at] = (k, n);
-        }
+        *slot = self.len;
+        (self.len as usize - 1, true)
     }
 }
 
@@ -674,7 +620,7 @@ impl SampleIndex {
 /// The buffers of a [`Mix`], for a new one to reuse.
 #[derive(Default)]
 struct MixBuffers {
-    slot: (Vec<(u32, u32)>, Vec<u32>),
+    slot: Vec<u32>,
     probs: Vec<Prob>,
     table: Vec<u16>,
     thirds: Vec<u8>,
@@ -696,7 +642,7 @@ impl Mix {
     fn renew(&mut self, order2: bool, cm: bool, len: usize) {
         use core::mem::take;
         let buffers = MixBuffers {
-            slot: self.slot.take(),
+            slot: take(&mut self.slot.numbers),
             probs: take(&mut self.probs),
             table: take(&mut self.table),
             thirds: take(&mut self.thirds),
@@ -735,7 +681,7 @@ impl Mix {
         b.runs.clear();
         b.seeds.clear();
         Self {
-            slot: Tables::renew(b.slot, if order2 { 1 << 16 } else { 256 * MIX_CLASSES }),
+            slot: Tables::renew(b.slot, order2),
             order2,
             width: if order2 { 0x100 } else { LIT_TABLE },
             mask: if order2 { 0xff } else { 0x3ff },
@@ -2055,13 +2001,13 @@ mod tests {
     }
 
     /// The table numbers contexts as a direct directory would: in first-visit order, the same
-    /// number on every later visit, through each growth and the move into the directory, for
-    /// both models' contexts; and never takes more memory than the directory.
+    /// number on every later visit, for both models' contexts, the rows in the room reserved.
     #[test]
     #[allow(clippy::cast_possible_truncation)]
     fn tables_number_contexts_in_first_visit_order() {
-        for contexts in [256 * MIX_CLASSES, 1 << 16] {
-            let mut tables = Tables::renew(Default::default(), contexts);
+        for (order2, contexts) in [(false, 256 * MIX_CLASSES), (true, 1 << 16)] {
+            let mut tables = Tables::renew(Vec::new(), order2);
+            let room = tables.numbers.as_ptr();
             let mut direct = vec![0u32; contexts];
             let mut next = 0;
             let mut x = 1u64;
@@ -2083,11 +2029,10 @@ mod tests {
                     direct[ctx] = next;
                 }
                 assert_eq!(n + 1, direct[ctx] as usize, "{contexts} {i}");
-                // Never more memory than the directory.
-                assert!(tables.cells.len() * 8 < contexts * 4 || tables.cells.is_empty(), "{contexts} {i}");
             }
             assert_eq!(next as usize, contexts);
-            assert!(tables.cells.is_empty() && tables.direct.len() == contexts);
+            assert_eq!(tables.numbers.len(), contexts);
+            assert!(core::ptr::eq(room, tables.numbers.as_ptr()), "the rows never moved");
         }
     }
 
