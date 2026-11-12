@@ -2032,7 +2032,8 @@ const fn following_work(deflated: usize, plain: usize) -> usize {
     deflated + plain / 8
 }
 
-/// The least plain bytes per thread of `Following::followable`.
+/// The plain bytes of each part `Following::followable` is counted in, on the workers (a fixed
+/// size, so that the count does not depend on them).
 const FOLLOWABLE_PART: usize = 4 << 20;
 
 /// Plain bytes not deflated that pay for a byte of exceptions ([`deflate_rebuild`]).
@@ -2068,11 +2069,12 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 /// What rebuilds the raw deflate stream `deflate` from `plain`: zlib's settings following the
 /// base stream `source` where `follow` allows that, else zlib's settings alone, else
 /// corrections, which may guess from that base stream (then its index). The parts the
-/// followable text is counted in, and the piece the recipe search probes first and scales its
-/// modelled work from, come from the logical jobs ([`crate::plan_jobs`]), not the workers:
+/// followable text is counted in ([`FOLLOWABLE_PART`]) and the bytes the recipe search scales
+/// its modelled work from (`ndelta_deflate`'s steps probe) are fixed sizes, not the workers':
 /// they decide whether the layer pays (a PDF's stream with its first 512 KiB one byte repeated
 /// at level 2: 9,639 B on one or two workers, 301 B on three to eight; hist round 40). The
-/// workers only run them.
+/// pieces the workers deflate in change only how fast (core round 36: by the job count, one
+/// thread deflated a first piece and then the whole again).
 fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, follow: Option<(Follow, &dyn Fn(u64) -> bool)>) -> Option<Rebuilt> {
     if plain.len() > MAX_STREAM_PLAIN {
         return direct_recipe(deflate, plain, threads).map(|recipe| Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, None)));
@@ -2089,7 +2091,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     let following = match (follow, tokens.take()) {
         (Some((_, charged)), Some((base_plain, base_tokens))) => match ndelta_deflate::zlib::Following::try_new(base_plain, base_tokens) {
             Ok(f) => {
-                let part = plain.len().div_ceil(crate::plan_jobs(threads)).max(FOLLOWABLE_PART);
+                let part = FOLLOWABLE_PART;
                 let takes: usize = crate::sync::parallel(plain.len().div_ceil(part), threads, |i| f.followable(plain, i * part, (i + 1) * part)).into_iter().sum();
                 let least = following_work(plain.len() - takes.min(plain.len()), plain.len());
                 if least < plain.len() && !charged(FOLLOW_PIECE_WORK[0] + FOLLOW_BYTE_WORK * plain.len() as u64) {
@@ -2118,7 +2120,9 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     if inflated.consumed != deflate.len() {
         return None;
     }
-    let piece = plain.len().div_ceil(crate::plan_jobs(threads)).max(PARALLEL_DEFLATE / 2);
+    // Pieces for the workers: what the checks find does not depend on them (core round 36), so one
+    // thread deflates a stream once, not a first piece and then all of it in pieces.
+    let piece = if threads < 2 { usize::MAX } else { plain.len().div_ceil(threads).max(PARALLEL_DEFLATE / 2) };
     // Following that pays but is slower than deflating all: taken only if zlib's settings alone
     // do not give the stream.
     let mut slower = None;

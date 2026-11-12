@@ -241,8 +241,8 @@ where
 }
 
 /// [`find_inflated_with`] and about the match candidates ([`chain_steps`]) deflating the stream
-/// with the settings tries: those of the check, of a stream checked in pieces those of the
-/// first, scaled to the whole.
+/// with the settings tries: those of the check, of lazy settings on a long stream those of the
+/// first [`STEPS_PROBE`] bytes, scaled to the whole (the same for any `piece`).
 pub fn find_inflated_counted<'a, M>(inflated: &'a Stream, stream: &[u8], piece: usize, map: M) -> Option<(Settings, u64)>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
@@ -268,16 +268,31 @@ where
         if !any_stored {
             d.tokens = Some(&inflated.tokens);
         }
-        if par::splits(s, inflated.plain.len(), piece) {
-            d.stop = piece;
+        // Lazy settings on at least two probes of plain text: the steps counted on the first
+        // `STEPS_PROBE` bytes and scaled, and the budget charged for the probe and then the
+        // whole, however the rest is checked (in pieces of `piece` with `map`, or on in one
+        // deflate), so that what is found does not depend on the pieces.
+        let len = inflated.plain.len();
+        if par::lazy(s) && len / 2 >= STEPS_PROBE.max(1 << s.window_bits) {
+            d.stop = STEPS_PROBE;
             d.slow_until_counting::<true>();
             budget = budget.saturating_sub(d.read.max(1 << 12));
             if d.differs {
                 continue;
             }
-            budget = budget.saturating_sub(inflated.plain.len());
-            if deflate_parallel(&inflated.plain, s, piece, &map) == stream {
-                return Some((s, scaled(d.steps, inflated.plain.len(), d.read)));
+            budget = budget.saturating_sub(len);
+            let steps = scaled(d.steps, len, d.read);
+            let same = if par::splits(s, len, piece) {
+                deflate_parallel(&inflated.plain, s, piece, &map) == stream
+            } else {
+                d.stop = usize::MAX;
+                if d.slow_until_counting::<true>() {
+                    d.slow_end();
+                }
+                !d.differs && (any_stored || d.made == inflated.tokens.len()) && d.blocks.bits.out.len() == stream.len()
+            };
+            if same {
+                return Some((s, steps));
             }
             continue;
         }
@@ -320,6 +335,11 @@ fn plausible<'a>(inflated: &'a Stream<'_>) -> Option<(bool, impl Iterator<Item =
         .unwrap_or(0);
     Some((any_stored, candidates().filter(move |s| s.level > 0 && fits(s) && (1usize << s.window_bits) - MIN_LOOKAHEAD >= far)))
 }
+
+/// Plain bytes on which [`find_inflated_counted`] counts the steps of lazy settings on a long
+/// stream (scaled to the whole): sixteen windows of the largest, the least piece the encoder
+/// checks in parallel, whatever the number of pieces.
+const STEPS_PROBE: usize = 1 << 19;
 
 /// Plain bytes on which [`find_following`] checks the settings, of the stream and of the base.
 const FOLLOW_PROBE: usize = 1 << 16;
