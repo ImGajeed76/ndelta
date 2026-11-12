@@ -539,6 +539,22 @@ pub(crate) fn decode_thread_cap(segments: usize) -> usize {
     .max(1)
 }
 
+/// Whether segments of binary data `new` would decode on one thread anyway, so that coding it as
+/// one stream gives up no decoding thread: its decoding work is at most one thread's
+/// ([`THREAD_WORK`], what [`decode_threads`] gives a thread at least), counting what its rebuilt
+/// bytes cost at the least ([`segment_work`]'s per-byte rate of the separated layout, in which
+/// levels 4-6 code binary data and executables: 0.204 ns a byte, so up to about 39 MB). A
+/// property of the data and the decoder, not of how many jobs the encoder plans (core round 36;
+/// before, at most [`SEGMENTS_PER_THREAD`] of the plan's segments, which with 8 jobs cut a 13.5 MB
+/// font into 13 segments, 3.5% larger and through the font layer 6x slower to decode).
+/// Research: `NDT_ONEWORK=0` counts the plan's segments as before.
+pub(crate) fn decodes_on_one_thread(new: &[u8], segment: usize) -> bool {
+    if tune::get("ONEWORK", 1) == 0 {
+        return new.len().div_ceil(segment.max(1)) <= SEGMENTS_PER_THREAD;
+    }
+    SEPARATED_WORK.saturating_mul(new.len() as u64) / 1000 <= THREAD_WORK as u64
+}
+
 /// The work a decoding thread is given at least, in nanoseconds of one core: about three times
 /// what a thread costs (its first segment faults in its own output buffer and model tables,
 /// about 900 pages: 2.5 ms of CPU, 2026-11-05), so that a thread adds at most about a third

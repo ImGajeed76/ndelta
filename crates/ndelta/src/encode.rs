@@ -5299,7 +5299,7 @@ impl<'a> Shared<'a> {
             _ => self.cfg.binary_self_stream,
         };
         new.len() <= ONE_STREAM_MAX
-            && (joined && new.len().div_ceil(segment) <= crate::SEGMENTS_PER_THREAD
+            && (joined && crate::decodes_on_one_thread(new, segment)
                 || repeats
                     && new.len() <= SELF_STREAM_MAX
                     && !crate::filter::executable(new)
