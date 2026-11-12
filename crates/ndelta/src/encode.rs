@@ -1852,7 +1852,7 @@ const JOIN_GROUPS: usize = 16;
 /// Bytes a joined group's entry is assumed to take beyond a segment's.
 const JOINED_ENTRY: usize = 4;
 
-/// Research (`NDT_STRETCH=1`): the log2 size of the blocks [`Parser::dead_end`] judges (research
+/// The log2 size of the blocks [`Parser::dead_end`] judges (research
 /// `NDT_STRETCHLOG`).
 const STRETCH_LOG: usize = 12;
 
@@ -2827,7 +2827,7 @@ struct Parser<'a> {
     /// (level 2 keeps text in the fast layout, level 3 codes both layouts from the operations);
     /// starting a model they never read took ~10,000 instructions (56 KB) per parse.
     coder: Option<Box<Coder>>,
-    /// Research (`NDT_STRETCH=1`): the base index's step where blocks of `new` may be coded as
+    /// The base index's step where blocks of `new` may be coded as
     /// literals without being parsed ([`Parser::dead_end`]; 0: never), their size, and what is
     /// known of each (0 not yet judged, 1 dead, 2 parsed).
     dead: (usize, usize, Vec<u8>),
@@ -3602,17 +3602,17 @@ impl Parser<'_> {
     }
 
     /// Where position `i` is in a block the optimal parse cannot improve on literals, that block's
-    /// end (research `NDT_STRETCH=1`, hist round 47): a block whose order-0 entropy is that of
-    /// random bytes ([`random_block_bits`]: its literals cannot be coded smaller, so the parse
-    /// could only add copies) and in which no sampled position (every [`UNMATCHED_LEN`]th) starts
-    /// an [`UNMATCHED_LEN`]-byte match in the base or in the new data before it (the target index:
-    /// an archive member stored twice, a resource duplicated). By chance such a match is about
-    /// one in 2^64 per position, so a hit is structure. With none, a match the samples miss is
-    /// shorter than `2 * UNMATCHED_LEN - 1` = 15 bytes (a longer one covers a sample and the 8
-    /// bytes after it). Among random literals such a copy saves at most its length less its own
-    /// entry and the break in the literal run (4-6 bytes for a far offset): under 10 bytes, and
-    /// a random-looking block holds one only by structure that a longer match at a sample would
-    /// show. Each block is judged once, when the parse first reaches it.
+    /// end (hist rounds 47 and 54; research `NDT_STRETCH=0` turns it off): a block whose order-0
+    /// entropy is that of random bytes ([`random_block_bits`]: its literals cannot be coded
+    /// smaller, so the parse could only add copies) and in which no sampled position (every
+    /// [`UNMATCHED_LEN`]th) starts an [`UNMATCHED_LEN`]-byte match in the base or in the new data
+    /// before it (the target index: an archive member stored twice, a resource duplicated). By
+    /// chance such a match is about one in 2^64 per position, so a hit is structure. With none, a
+    /// match the samples miss is shorter than `2 * UNMATCHED_LEN - 1` = 15 bytes (a longer one
+    /// covers a sample and the 8 bytes after it). Among random literals such a copy saves at most
+    /// its length less its own entry and the break in the literal run (4-6 bytes for a far offset):
+    /// under 10 bytes, and a random-looking block holds one only by structure that a longer match
+    /// at a sample would show. Each block is judged once, when the parse first reaches it.
     fn dead_end(&mut self, i: usize) -> Option<usize> {
         let (step, size) = (self.dead.0, self.dead.1);
         if step == 0 {
@@ -5369,10 +5369,10 @@ impl<'a> Shared<'a> {
         indexed.min(self.changed + TARGET_SPAN_SLACK)
     }
 
-    /// Research (`NDT_STRETCH=1`): the base index's step for [`Parser::dead_end`], 0 where the
-    /// level parses greedily or scans, or the switch is off.
+    /// The base index's step for [`Parser::dead_end`], 0 where the level parses greedily or scans
+    /// (research `NDT_STRETCH=0`: always 0).
     fn stretch_step(&self, cfg: Config) -> usize {
-        if cfg.greedy || cfg.scan || crate::tune::get("STRETCH", 0) == 0 { 0 } else { self.index_step.max(1) }
+        if cfg.greedy || cfg.scan || crate::tune::get("STRETCH", 1) == 0 { 0 } else { self.index_step.max(1) }
     }
 
     /// The optimal or greedy parser for the segment `new`, which begins at `start` in the new
