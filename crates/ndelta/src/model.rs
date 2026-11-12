@@ -1003,6 +1003,16 @@ impl LitCoder {
         });
     }
 
+    /// The existing mixed model with decoder-only packed CM storage. Construct the
+    /// ordinary model without CM first, so every non-CM constructor remains shared.
+    pub(crate) fn mix_binary_decoding(&mut self, order2: bool, len: usize) {
+        self.mix_binary(order2, false, len);
+        #[cfg(feature = "cm")]
+        if let Some(mix) = self.mix.as_deref_mut() {
+            mix.cm = Some(Box::new(crate::cm::Cm::decoding(len)));
+        }
+    }
+
     /// Whether the second model has order-2 contexts (text).
     pub(crate) fn mixes_order2(&self) -> bool {
         self.mix.as_ref().is_some_and(|m| m.order2)
@@ -1424,7 +1434,7 @@ impl LitCoder {
         };
         let t2 = mix.table_index(before, earlier, &self.o1_next);
         if mix.cm.is_some() {
-            self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, i| {
+            self.code_cm::<false>(&mut mix, (t, t2), (before, earlier, older), matched, |p, i| {
                 let bit = (byte >> i) & 1 == 1;
                 enc.bit_at(p, bit);
                 bit
@@ -1477,7 +1487,7 @@ impl LitCoder {
         let t = self.table_index(key);
         if let Some(mut mix) = self.mix.take_if(|m| m.cm.is_some()) {
             let t2 = mix.table_index(before, earlier, &self.o1_next);
-            let byte = self.code_cm(&mut mix, (t, t2), (before, earlier, older), matched, |p, _| {
+            let byte = self.code_cm::<true>(&mut mix, (t, t2), (before, earlier, older), matched, |p, _| {
                 dec.bit_at(p)
             });
             self.mix = Some(mix);
@@ -1619,7 +1629,7 @@ impl LitCoder {
     /// `t2` (order 2) of the bytes before `ctx3`: `code` codes or decodes bit `i` (from the
     /// top) at its probability of a zero and returns it. Returns the byte.
     #[allow(clippy::cast_possible_truncation)]
-    fn code_cm(
+    fn code_cm<const DECODING: bool>(
         &mut self,
         mix: &mut Mix,
         (t, t2): (usize, usize),
@@ -1644,7 +1654,7 @@ impl LitCoder {
             if second == 0 {
                 second = Mix::seed(mix.seeds_of(t2), index, p1);
             }
-            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
+            let prediction = cm.predict::<DECODING>(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
             let bit = code(prediction.p, i);
             cm.update(&prediction, bit);
             crate::rc::update(self.prob(t, index), bit);
@@ -1690,7 +1700,7 @@ impl LitCoder {
             let p1 = crate::rc::get(*self.prob(t, index));
             let second = mix.probs[t2 + (index & mix.mask)];
             let second = if second == 0 { Mix::seed(mix.seeds_of(t2), index, p1) } else { second };
-            let prediction = cm.predict(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
+            let prediction = cm.predict::<false>(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
             total += crate::rc::price_of(prediction.p, bit != 0);
             node = (node << 1) | bit;
         }

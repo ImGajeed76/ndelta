@@ -933,6 +933,16 @@ impl Model {
         }
     }
 
+    /// Decoder setup keeps the encoder's model choices and uses packed CM storage.
+    fn set_up_decoding(&mut self, models: InlineModels, base: &[u8], len: usize) {
+        if models.cm && models.mixed {
+            self.set_up(InlineModels { mixed: false, ..models }, base, len);
+            self.lit.mix_binary_decoding(models.order2, len);
+        } else {
+            self.set_up(models, base, len);
+        }
+    }
+
     /// Whether base copies have predicted lengths (see `Model::predicting`).
     pub(crate) fn predict_lengths(&mut self, on: bool) {
         self.predicting = on;
@@ -2855,7 +2865,7 @@ fn decode_inline_with<const BINARY: bool>(
     (out, model): (&mut Out<'_>, &mut Model),
 ) -> Result<(), Error> {
     let mut dec = Decoder::new(stream);
-    model.set_up(models, base, new_len);
+    model.set_up_decoding(models, base, new_len);
     // Soft distances and binary contexts read the output far back.
     out.start(base, stream.len(), new_len, approx.is_none() && !BINARY && model.soft.is_none());
     model.predict_lengths(approx.is_none());

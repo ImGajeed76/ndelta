@@ -118,6 +118,10 @@ pub(crate) struct Cm {
     o3_bits: u32,
     word_bits: u32,
     o3: Vec<Prob>,
+    /// Decoder-only logical nibble-slot to packed-slot maps. An empty map keeps the
+    /// encoder's direct indexing; zero in a map denotes an as-yet unused slot.
+    o3_slots: Vec<u32>,
+    word_slots: Vec<u32>,
     /// Bit trees in the context of the word before (hashed): its letters and digits, lower
     /// case, up to ten bytes back; after another byte, the context of none.
     words: Vec<Prob>,
@@ -153,14 +157,29 @@ impl Cm {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
     /// A mixer for `len` bytes of input: its hashed tables have `2^table_bits(len)` cells.
     pub(crate) fn new(len: usize) -> Self {
+        Self::with_storage(len, false)
+    }
+
+    /// The same logical tables, with visited 16-cell slots stored in a dense prefix.
+    /// Hash widths and collisions remain exactly those of `new`: they belong to the
+    /// format. A slot has sixteen cells because the format hashes trees in nibbles.
+    pub(crate) fn decoding(len: usize) -> Self {
+        Self::with_storage(len, true)
+    }
+
+    fn with_storage(len: usize, packed: bool) -> Self {
         let bits = table_bits(len);
         let mut weights = vec![0; SETS * INPUTS];
         for set in weights.chunks_mut(INPUTS) {
             set[..3].fill(WEIGHT_START);
         }
         Self {
-            o3: vec![0; 1 << bits.min(O3_BITS)],
-            words: vec![0; 1 << bits.min(WORD_BITS)],
+            // Reserve the full logical bound, without touching it. Slots append zeros
+            // only when visited; reserving once avoids copying live cells on growth.
+            o3: if packed { Vec::with_capacity(1 << bits.min(O3_BITS)) } else { vec![0; 1 << bits.min(O3_BITS)] },
+            words: if packed { Vec::with_capacity(1 << bits.min(WORD_BITS)) } else { vec![0; 1 << bits.min(WORD_BITS)] },
+            o3_slots: if packed { vec![0; 1 << (bits.min(O3_BITS) - 4)] } else { Vec::new() },
+            word_slots: if packed { vec![0; 1 << (bits.min(WORD_BITS) - 4)] } else { Vec::new() },
             o3_bits: bits.min(O3_BITS),
             word_bits: bits.min(WORD_BITS),
             weights,
@@ -193,7 +212,7 @@ impl Cm {
     /// `followers` lists what followed the byte's order-3 context in the sample, looked up
     /// when an order-3 cell starts.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    pub(crate) fn predict(
+    pub(crate) fn predict<const DECODING: bool>(
         &mut self,
         p1: u32,
         p2: u32,
@@ -210,6 +229,7 @@ impl Cm {
         };
         let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.o3_bits - 4));
         let o3_at = (slot as usize) << 4 | id;
+        let o3_at = if DECODING { packed_at(&mut self.o3, &mut self.o3_slots, o3_at) } else { o3_at };
         let mut o3 = self.o3[o3_at];
         if o3 == 0 {
             // The order-1 node knows a literal almost never equals the match byte.
@@ -229,6 +249,7 @@ impl Cm {
         let word_slot =
             (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.word_bits - 4));
         let word_at = (word_slot as usize) << 4 | id;
+        let word_at = if DECODING { packed_at(&mut self.words, &mut self.word_slots, word_at) } else { word_at };
         let word = match self.words[word_at] {
             // A new cell starts from the order-3 probability.
             0 => crate::rc::make_prob(p3 as u16, 0),
@@ -291,6 +312,25 @@ impl Cm {
     }
 }
 
+/// Maps a logical slot without changing its sixteen cells or any hash collision.
+/// Both maps and their packed tables are bounded by the original logical table.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn packed_at(probs: &mut Vec<Prob>, slots: &mut [u32], at: usize) -> usize {
+    // Dense models also remain usable by the decoder (including model tests).
+    if slots.is_empty() {
+        return at;
+    }
+    let slot = &mut slots[at >> 4];
+    if *slot == 0 {
+        let start = probs.len();
+        probs.resize(start + 16, 0);
+        // At most 2^22 cells: every physical offset fits in u32, including its sentinel.
+        *slot = (start + 1) as u32;
+    }
+    (*slot as usize - 1) | (at & 15)
+}
+
 impl Cm {
     /// The current context's followers in the byte range of tree node `node`: those in its
     /// lower half and all.
@@ -345,6 +385,51 @@ fn seed(zeros: u32, total: u32, p: u32) -> Prob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_decoder_preserves_logical_cells() {
+        // Exercise the format's smallest and largest hash widths, repeated slots,
+        // hash collisions, matched nodes, and independent state after a clone.
+        for len in [1, 2049, 131_073] {
+            let mut dense = Cm::new(len);
+            let mut packed = Cm::decoding(len);
+            let mut random = 0x243f_6a88_85a3_08d3u64;
+            for byte in 0..1024 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                #[allow(clippy::cast_possible_truncation)]
+                let ctx = (random as u8, (random >> 8) as u8, random.rotate_left(16));
+                dense.begin(ctx);
+                packed.begin(ctx);
+                let mut node = 1;
+                for bit in 0..8 {
+                    let index = if byte % 3 == 0 { 0x100 + ((byte & 1) << 8) + node } else { node };
+                    let followers = |out: &mut Vec<u8>| out.extend_from_slice(b"some sample followers, some repeated");
+                    let a = dense.predict::<false>(2048, 1536, index, followers);
+                    let b = packed.predict::<true>(2048, 1536, index, followers);
+                    assert_eq!(a.p, b.p, "len={len}, byte={byte}, bit={bit}");
+                    let one = (random >> bit) & 1 != 0;
+                    dense.update(&a, one);
+                    packed.update(&b, one);
+                    node = (node << 1) | usize::from(one);
+                }
+                if byte == 511 {
+                    packed = packed.clone();
+                }
+            }
+            for (dense, values, slots) in [
+                (&dense.o3, &packed.o3, &packed.o3_slots),
+                (&dense.words, &packed.words, &packed.word_slots),
+            ] {
+                for (logical, &slot) in slots.iter().enumerate().filter(|(_, slot)| **slot != 0) {
+                    let start = slot as usize - 1;
+                    assert_eq!(&dense[logical * 16..logical * 16 + 16], &values[start..start + 16]);
+                }
+                assert!(values.len() <= dense.len());
+            }
+        }
+    }
 
     #[test]
     fn stretch_inverts_squash() {

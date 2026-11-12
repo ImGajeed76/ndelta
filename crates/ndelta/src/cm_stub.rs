@@ -15,7 +15,7 @@ impl Cm {
         match *self {}
     }
 
-    pub(crate) fn predict(&mut self, _: u32, _: u32, _: usize, _: impl FnOnce(&mut alloc::vec::Vec<u8>)) -> Prediction {
+    pub(crate) fn predict<const DECODING: bool>(&mut self, _: u32, _: u32, _: usize, _: impl FnOnce(&mut alloc::vec::Vec<u8>)) -> Prediction {
         match *self {}
     }
 
