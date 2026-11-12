@@ -107,6 +107,7 @@ mod stream;
 mod math;
 mod sync;
 mod tune;
+mod phases;
 // Also with `std` alone: the stream encoder walks zip headers (and does nothing with them
 // without the `containers` feature).
 #[cfg(any(feature = "containers", feature = "std"))]
@@ -1803,6 +1804,7 @@ fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 
 /// The delta of `new` against one earlier version.
 pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
+    let _phase = phases::enter("encode", 0);
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
@@ -2214,7 +2216,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // charge for decoding more slowly (`container::encode`; office documents' level 2 encode
         // 22x level 1's for containers that then lost).
         let level2 = options.tuned().level == 2;
-        let plain = (expand && level2).then(|| plain_delta(base, new, options));
+        let plain = (expand && level2).then(|| phases::during("plain", 0, || plain_delta(base, new, options)));
         #[cfg(feature = "containers")]
         let budget = plain.as_ref().map(|(plain, _)| (plain.len(), decode_time(delta_work(plain, base.len(), new.len()))));
         #[cfg(feature = "containers")]
@@ -2254,7 +2256,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             None if never_lost && without_png.is_none() => ((Vec::new(), None), None),
             Some((expanded, time)) if never_lost && !level2 => ((expanded, None), priced(time)),
             expanded => {
-                let (delta, delta_time) = plain.unwrap_or_else(|| fallback_delta(base, new, choice, options));
+                let (delta, delta_time) = plain.unwrap_or_else(|| phases::during("plain", 0, || fallback_delta(base, new, choice, options)));
                 let plain_time = decode_time(delta_work(&delta, base.len(), new.len()));
                 let charged = |(expanded, time): &(Vec<u8>, u64)| {
                     expanded.len() + price.map_or(0, |price| slowdown_charge(expanded.len(), *time, plain_time, price))
@@ -2323,6 +2325,7 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// 10 ms against 774,000 in 4 ms; a 15.7 MB CJK font 0→4: 5.10 MB against 4.59 MB).
 #[cfg(feature = "zstd")]
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
+    let _phase = phases::enter("zstd_after", 0);
     if !options.zstd
         || tune::get("ZSTDAFTER", 1) == 0
         || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
@@ -2391,6 +2394,7 @@ const ZSTD_AFTER_LEVEL: i32 = 18;
 /// copy of the new data in memory, whose page faults decided such decodes (a 1 MB translation
 /// catalog: 45 bytes in 2.90 ms against level 0's 65 in 2.42).
 fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> Vec<u8> {
+    let _phase = phases::enter("raw_if_faster", 0);
     if new.len() < RAW_PIECES_MIN || delta.len() * RAW_SHARE > new.len() {
         return delta;
     }

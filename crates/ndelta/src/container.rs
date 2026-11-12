@@ -1288,6 +1288,7 @@ fn write_remaps(
 /// (coordinator's decision 2026-11-08): the delta coded twice where they did not pay took office
 /// documents' encode to 1.6-1.9x; it needs a decision before the encode.
 pub(crate) fn encode(base: &[u8], new: &[u8], options: Options, png: bool, budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), bool> {
+    let _phase = crate::phases::enter("container", crate::phases::key(&[], &[u64::from(png)]));
     let skips = options.tuned().level == 2 && budget.is_some() && crate::tune::get("SKIPS", 1) != 0;
     let failed = |e| match e {
         Failed::Png(png) => png,
@@ -1308,6 +1309,7 @@ enum Failed {
 
 /// [`encode`], with skipped base streams if `skips`.
 fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
+    let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
     // from level 4, where encoding is slow anyway.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
@@ -1316,7 +1318,8 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
     let threads = options.thread_count();
-    let (mut found, mut base_streams, mut scan) = scan_both(base, new, Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big, skips: false }, threads);
+    let wanted = Scan { xz, pdf: true, png, zlib: false, correct: false, follow: false, zstd, big, skips: false };
+    let (mut found, mut base_streams, mut scan) = crate::phases::during("scan", crate::phases::key(&[], &[u64::from(png), u64::from(xz), u64::from(zstd)]), || scan_both(base, new, wanted, threads));
     if found.is_empty() {
         return Err(Failed::Png(false));
     }
@@ -1331,10 +1334,11 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
             !by_len.get(&s.len).is_some_and(|same| same.contains(&&new[s.start..s.start + s.len]))
         })
         .collect();
-    let (skips, skipped_work) = if skips { skipped((base, &mut base_streams), (new, &found), &changed, scan) } else { (Vec::new(), 0) };
+    let (skips, skipped_work) = if skips { crate::phases::during("skips", 0, || skipped((base, &mut base_streams), (new, &found), &changed, scan)) } else { (Vec::new(), 0) };
     scan.skips = !skips.is_empty();
     let budget = budget.filter(|_| options.tuned().level == 2);
-    let Ok((changed, least)) = weigh_early(budget, (base, &base_streams), (new, &found, changed), options) else { return Err(Failed::Png(scan.png)) };
+    let probed = crate::phases::key(&[], &[changed.len() as u64, changed.first().map_or(0, |&k| found[k].start as u64), changed.last().map_or(0, |&k| found[k].start as u64)]);
+    let Ok((changed, least)) = crate::phases::during("probes", probed, || weigh_early(budget, (base, &base_streams), (new, &found, changed), options)) else { return Err(Failed::Png(scan.png)) };
     let analysed = parallel_map(&changed, threads, |&k| analyse(&found[k], (base, &base_streams), new, (options, budget), threads));
     let mut body = Vec::with_capacity(new.len());
     let mut corrections = Vec::new();
@@ -1363,6 +1367,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
         raw_from = s.start + s.len;
     }
     drop(found);
+    let expanding = crate::phases::enter("expand", 0);
     if manifest.is_empty() {
         return Err(Failed::Png(false));
     }
@@ -1390,11 +1395,12 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     };
     let mut out = Vec::new();
     write_remaps(&mut out, &pairs, &mut base_plain, &ranges);
+    drop(expanding);
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(Failed::Png(scan.png));
     }
     let options = options.containers(false).outer_work(layer * 9 / 2000).expanded_from(base.len() + new.len());
-    let inner = crate::encode_with_mut(&mut base_plain, &mut body, options);
+    let inner = crate::phases::during("inner", crate::phases::key(&[&base_plain, &body], &[]), || crate::encode_with_mut(&mut base_plain, &mut body, options));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());
@@ -1652,6 +1658,7 @@ fn cannot_pay(least: usize, layer: u64, (budget, plain_time): (usize, u64), new_
 /// compressed (looked at early, from an estimate, and again).
 fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (options, budget): (Options, Option<(usize, u64)>), threads: usize) -> Option<(Kind, Vec<u8>, u64)> {
     let (raw, other) = (&new[s.start..s.start + s.len], counterpart(s, new, base_streams, base));
+    let _phase = crate::phases::enter("analyse", crate::phases::key(&[raw], &[s.start as u64]));
     // A PNG image's rebuild is charged again with its time once known ([`png_cannot_pay`]).
     let budget = budget.filter(|_| options.tuned().level == 2 && s.kind.png());
     let charged = |time: u64| budget.is_some_and(|(len, plain_time)| crate::rebuild_charge(len, time / 1000, plain_time) >= raw.len());
@@ -1735,6 +1742,7 @@ fn follow_source<'p>(data: &[u8], (start, len, png, size): (usize, usize, bool, 
 /// its plain text against `other`'s, and of one of its compressed bytes against `other`'s
 /// (both at the level asked for). It pays where the first plus the corrections is smaller.
 fn expansion_sizes(options: Options, base: &[u8], other: Option<&Stream>, s: &Stream, raw: &[u8]) -> (usize, usize) {
+    let _phase = crate::phases::enter("pays_l1", 0);
     let quick = options.containers(false).threads(1);
     let (base_plain, base_raw): (&[u8], &[u8]) = match other {
         Some(b) => (&b.plain, &base[b.start..b.start + b.len]),
@@ -1850,6 +1858,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     let follow = follow.filter(|_| crate::tune::get("FOLLOWRULE", 0) != 1);
     // The base's tokens are moved into the following and taken back for the corrections where
     // they are needed after (a copy of them was 134 MB of a 165 MB tar stream's analysis).
+    let following_phase = crate::phases::enter("follow", 0);
     let following = match (follow, tokens.take()) {
         (Some((_, charged)), Some((base_plain, base_tokens))) => match ndelta_deflate::zlib::Following::try_new(base_plain, base_tokens) {
             Ok(f) => {
@@ -1873,9 +1882,12 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
             None
         }
     };
+    drop(following_phase);
     // The stream's tokens against the plain text the scan inflated (checked as they are taken,
     // not inflated a second time).
+    let tokens_phase = crate::phases::enter("tokens", 0);
     let inflated = ndelta_deflate::inflate::inflate_tokens_of(deflate, plain).ok()?;
+    drop(tokens_phase);
     if inflated.consumed != deflate.len() {
         return None;
     }
@@ -1883,6 +1895,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     // Following that pays but is slower than deflating all: taken only if zlib's settings alone
     // do not give the stream.
     let mut slower = None;
+    let follow_find = crate::phases::enter("follow", 0);
     if let (Some((follow, _)), Some((k, ..)), Some(following)) = (follow, source, following.as_ref().map(|f| &f.1))
         && let Some((settings, followed)) = ndelta_deflate::zlib::find_following(&inflated, deflate, following, piece, |n, f| crate::parallel(n, threads, f))
     {
@@ -1920,12 +1933,16 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
             slower = Some(rebuilt);
         }
     }
+    drop(follow_find);
+    let recipe_phase = crate::phases::enter("recipe", 0);
     if let Some((recipe, steps)) = ndelta_deflate::zlib::find_recipe_counted(&inflated, deflate, piece, |n, f| crate::parallel(n, threads, f)) {
         return Some(Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, Some(steps))));
     }
     if slower.is_some() {
         return slower;
     }
+    drop(recipe_phase);
+    let _correct = crate::phases::enter("correct", 0);
     let tokens = tokens.or_else(|| following.map(|(p, f)| (p, f.into_tokens())));
     let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
     let data = correct::corrections_if(&inflated, deflate, base.as_ref(), pays)?;
