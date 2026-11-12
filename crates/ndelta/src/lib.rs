@@ -1851,12 +1851,15 @@ fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Pla
 /// on the others, so no estimate short of the trial tells it. Not at level 4, which codes level
 /// 5's parse once for a faster encode: there the trial was half the encode of the ELF and Mach-O
 /// programs that have the tables, for the same delta on 40 of 41 exec tuning pairs (+0.5% on
-/// one; exec round 74). Research: `NDT_CSTRIAL` 0 never, 1 at every level.
+/// one; exec round 74). Nor at level 5: the same delta on 46 of 47 ELF/Mach-O pairs (+0.53% on
+/// one) for half the encode of those with the tables (exec round 75). Level 6, the smallest
+/// deltas, keeps it: there the delta without the layer was 3.5% smaller on one (duckdb x64).
+/// Research: `NDT_CSTRIAL` 0 never, 1 at every level.
 fn call_sites_trial(options: Options) -> bool {
     match tune::get("CSTRIAL", 2) {
         0 => false,
         1 => true,
-        _ => options.tuned().level > DEFAULT_LEVEL && !options.single,
+        _ => options.tuned().level > 5 && !options.single,
     }
 }
 
