@@ -2446,11 +2446,13 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
 }
 
 /// How level 5 or 6 (`level`, coding its own chain, [`encode_chain`]) holds level 4's delta for
-/// `new`: 1, level 4's own delta (kept where smaller) instead of a body of the internal level 4;
-/// 0, the internal level 4's body as before. Text takes 1: its level 4 parse is level 5's own, so
-/// the delta costs its coding only, and level 5 and 6 are never larger than level 4 (core rounds
-/// 34-35, 860 text tuning pairs: level 5 encodes in 0.83 of the time per pair, level 6 in 0.92,
-/// total size unchanged). Other data takes 0: there level 4's delta needs a parse of its own
+/// `new`: 1, level 4's own delta, weighed with the chain's bodies at the level's cap
+/// ([`encode::Config::chosen_body`]), instead of a body of the internal level 4; 0, the internal
+/// level 4's body as before. Text takes 1: its level 4 parse is level 5's own, so the delta costs
+/// its coding only (core rounds 34-35, 860 text tuning pairs: level 5 encodes in 0.83 of the time
+/// per pair, level 6 in 0.92, total size unchanged). Where the bodies' times are modelled the cap
+/// may keep a faster, larger body, as between the chain's own bodies; layers above the chain
+/// (words, containers) choose apart, so a public level 5 can still be larger than level 4. Other data takes 0: there level 4's delta needs a parse of its own
 /// (level 5 prices binary literals for the mixed models: executables' level 5 encode +20%, fonts'
 /// +7%, for the same sizes). With `knobs`, `NDT_L5L4` / `NDT_L6L4` choose: 0, 1, 2 (level 4's own
 /// delta beside the internal level 4 body), 3 (the rule above, the default), 4 (as 2 for text, as
@@ -2499,7 +2501,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     }
     // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
     // straight to level 3.
-    // Levels 5 and 6 of text hold level 4's own delta (coded below, from their parses) instead of
+    // Levels 5 and 6 of text weigh level 4's own delta (coded below, from their parses) instead of
     // the internal level 4's body: level 5's chain is 5, 3, level 6's 6, 5, 3 ([`level4_inside`]).
     let mode = level4_inside(new, level, !options.single);
     let four = mode > 0;
@@ -2569,6 +2571,21 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // Each right after its body: on ties the lower level's body wins, as it decodes at least
     // as fast.
     let mut set_aside: Vec<Vec<(Vec<u8>, Option<u64>)>> = alternatives.iter().map(|a| core::mem::take(&mut *a.lock())).collect();
+    // Level 4's own delta, weighed with the bodies like one of them, just above the chain's
+    // level 3 body: it codes level 5's parse where that is its parse too ([`encode::ParseMemo`]),
+    // and its level 3 body is level 5's.
+    if four {
+        let level4 = encode_chain(base, new, level4_options(options), Some((sa, memo.unwrap_or(&own.1))));
+        #[cfg(feature = "knobs")]
+        if tune::get("L5L4CHECK", 0) == 1 {
+            // Research check: the same delta as level 4 coded on its own.
+            let alone = encode_at_least_as_small_timed(base, new, level4_options(options));
+            assert!(alone.0 == level4.0 && alone.1 == level4.1, "level 4 inside level 5 differs: {} vs {}", level4.0.len(), alone.0.len());
+        }
+        let at = chain.iter().position(|o| o.level <= DEFAULT_LEVEL).unwrap_or(chain.len());
+        bodies.insert(at, level4);
+        set_aside.insert(at.min(set_aside.len()), Vec::new());
+    }
     if set_aside.iter().any(|a| !a.is_empty()) {
         let mut all = Vec::with_capacity(bodies.len() + set_aside.len());
         for (k, body) in bodies.into_iter().enumerate() {
@@ -2591,7 +2608,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
         let all: Vec<String> = bodies.iter().map(|(b, t)| alloc::format!("{}:{}", b.len(), t.map_or(-1, i128::from))).collect();
         std::eprintln!("NDTBODY {level} {} {} {chosen:?} {}", base.len(), new.len(), all.join(","));
     }
-    let kept = if let Some(k) = chosen {
+    if let Some(k) = chosen {
         bodies.into_iter().nth(k).unwrap_or_default()
     } else {
         bodies
@@ -2599,28 +2616,7 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
             .rev()
             .reduce(|below, body| if below.0.len() <= body.0.len() { below } else { body })
             .unwrap_or_default()
-    };
-    // Level 4's own delta, kept where smaller, so that level 5 is never larger than level 4:
-    // its body codes level 5's parse where that is its parse too ([`encode::ParseMemo`]), and
-    // its level 3 body is level 5's.
-    if four {
-        let level4 = encode_chain(base, new, level4_options(options), Some((sa, memo.unwrap_or(&own.1))));
-        #[cfg(feature = "knobs")]
-        {
-            if tune::get("LAYERPRINT", 0) == 1 {
-                std::eprintln!("NDTL5L4 {} {}", kept.0.len(), level4.0.len());
-            }
-            // Research check: the same delta as level 4 coded on its own.
-            if tune::get("L5L4CHECK", 0) == 1 {
-                let alone = encode_at_least_as_small_timed(base, new, level4_options(options));
-                assert!(alone.0 == level4.0 && alone.1 == level4.1, "level 4 inside level 5 differs: {} vs {}", level4.0.len(), alone.0.len());
-            }
-        }
-        if level4.0.len() < kept.0.len() {
-            return level4;
-        }
     }
-    kept
 }
 
 /// [`encode_one`] of text, with the delta's modelled decoding time where it is the kept body of

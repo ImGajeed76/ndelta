@@ -6450,7 +6450,8 @@ pub(crate) type Ops = Vec<(Option<Src>, usize)>;
 /// level 5 codes level 4's body ([`Config::single`]) from its own parse where that is the
 /// same parse. A parse depends on the settings [`ParseKey`] holds and on the shared indexes,
 /// which those settings and the data determine, so a body finds only what it would parse
-/// itself (exact). At most [`PARSE_MEMO_BYTES`] of operations are kept.
+/// itself (exact). At most [`PARSE_MEMO_BYTES`] of operations are kept, each until a body
+/// finds it: it is moved out then, not copied (a body that parses it again parses it itself).
 pub(crate) struct ParseMemo(crate::sync::Lock<(usize, Vec<MemoEntry>)>);
 
 type MemoEntry = (ParseKey, Ops, (bool, bool), Option<Vec<u8>>);
@@ -6491,18 +6492,26 @@ impl ParseMemo {
     }
 
     fn find(&self, key: &ParseKey) -> Option<Remembered> {
-        let kept = self.0.lock();
-        kept.1.iter().find(|e| e.0 == *key).map(|e| (e.1.clone(), e.2, e.3.clone()))
+        let mut kept = self.0.lock();
+        let at = kept.1.iter().position(|e| e.0 == *key)?;
+        let (_, ops, flags, inline) = kept.1.swap_remove(at);
+        kept.0 -= memo_bytes(&ops, inline.as_ref());
+        Some((ops, flags, inline))
     }
 
     fn keep(&self, key: &ParseKey, (ops, cfg, inline): &(Ops, Config, Option<Vec<u8>>)) {
-        let bytes = ops.len() * size_of::<(Option<Src>, usize)>() + inline.as_ref().map_or(0, Vec::len);
+        let bytes = memo_bytes(ops, inline.as_ref());
         let mut kept = self.0.lock();
         if kept.0 + bytes <= PARSE_MEMO_BYTES && !kept.1.iter().any(|e| e.0 == *key) {
             kept.0 += bytes;
             kept.1.push((*key, ops.clone(), (cfg.approx_parse, cfg.approx_copies), inline.clone()));
         }
     }
+}
+
+/// The bytes a [`ParseMemo`] counts for a parse's operations and inline coding.
+fn memo_bytes(ops: &Ops, inline: Option<&Vec<u8>>) -> usize {
+    ops.len() * size_of::<(Option<Src>, usize)>() + inline.map_or(0, Vec::len)
 }
 
 /// The two codings of windows parsed separately.
