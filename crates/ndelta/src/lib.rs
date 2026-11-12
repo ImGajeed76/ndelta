@@ -2937,6 +2937,12 @@ fn code(
     }
     let segment = 1usize << segment_log;
     let one_stream = new.len() >= 2 * segment && shared.one_stream(new, textual, segment);
+    // Binary data the level would code as one stream is coded so only, not also in the plan's
+    // segments to keep the smaller: with 8 logical jobs one thread coded both, and the stream
+    // won on most pairs (tuning executables at levels 4-6: 1.51-1.69x the encode instructions
+    // of a one-job plan; coded so only, 1.000x, the bytes the same on 88 of 99 pair-levels and
+    // 0.04-0.56% larger in total; core round 36). Research: `NDT_BINPLAN=0` codes both.
+    let plan = if !textual && one_stream && tune::get("BINPLAN", 1) == 1 { 1 } else { plan };
     let mut coded = Vec::with_capacity(16 + new.len() / 8);
     let time;
     // Text whose segments would decode on one thread anyway: parsed in windows on the threads
