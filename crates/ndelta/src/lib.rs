@@ -1846,13 +1846,15 @@ fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Pla
 /// not change gets none), where the trial doubled the encode. On 40 Rust/C++ ELF pairs one came
 /// out larger, by 0.42% (duckdb x64, light update): its changed tables cost the plain delta
 /// 0.6x what they cost a delta of their section alone, the estimate that is within a few percent
-/// on the others, so no estimate short of the trial tells it. Research: `NDT_CSTRIAL` 0 never,
-/// 1 at every level.
+/// on the others, so no estimate short of the trial tells it. Not at level 4, which codes level
+/// 5's parse once for a faster encode: there the trial was half the encode of the ELF and Mach-O
+/// programs that have the tables, for the same delta on 40 of 41 exec tuning pairs (+0.5% on
+/// one; exec round 74). Research: `NDT_CSTRIAL` 0 never, 1 at every level.
 fn call_sites_trial(options: Options) -> bool {
     match tune::get("CSTRIAL", 2) {
         0 => false,
         1 => true,
-        _ => options.tuned().level > DEFAULT_LEVEL,
+        _ => options.tuned().level > DEFAULT_LEVEL && !options.single,
     }
 }
 
@@ -2154,8 +2156,11 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     }
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps())
         // Level 4 (level 5's parse once) is for faster encodes: not the ARM64 code with the
-        // table filters, which costs an encode more.
-        .map(|c| if options.single { filter::Choice { filter: c.filter & !filter::ARM64_CODE, ..c } } else { c });
+        // table filters, which costs an encode more; and of an ARM64 image's two filters, the
+        // ARM64 one and its fallback (the unwind tables', which never lost), only the fallback,
+        // not both to compare (14 ARM64 tuning pairs at level 4: the same size at the median,
+        // +1.5% at most, for 0.56-0.78x the encode; exec round 74).
+        .map(|c| if options.single { filter::fallback(c, base, new).unwrap_or(filter::Choice { filter: c.filter & !filter::ARM64_CODE, ..c }) } else { c });
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice.is_some_and(|c| c.filter == filter::DEX)
         && let Some((maps, remapped)) = dex::maps(base, new)
