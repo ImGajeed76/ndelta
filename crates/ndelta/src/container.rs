@@ -1611,7 +1611,12 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     if least.zip(budget).is_some_and(|(least, budget)| cannot_pay(least, layer, budget, new.len())) {
         return Err(Failed::Png(scan.png));
     }
-    let options = options.containers(false).outer_work(layer * 9 / 2000).expanded_from(base.len() + new.len());
+    // The cap on the inner coding's decoding time counts the layer's work on both sides: also the
+    // work the skipped streams would have taken, so that it is the decode skipping replaces that
+    // anchors the cap (hist r60; research `NDT_SKIPCAP=0`: the layer's own). Without it a layer made
+    // cheap by skipping refused approximate copies over a zip's headers that were within the cap
+    // before (a slide deck's delta came to 1,108 bytes instead of 582).
+    let options = options.containers(false).outer_work((layer + skipped_work * u64::from(crate::tune::get("SKIPCAP", 1) == 1)) * 9 / 2000).expanded_from(base.len() + new.len());
     let inner = crate::phases::during("inner", crate::phases::key(&[&base_plain, &body], &[]), || crate::encode_with_mut(&mut base_plain, &mut body, options));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
