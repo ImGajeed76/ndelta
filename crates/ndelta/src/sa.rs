@@ -18,6 +18,10 @@ pub(crate) const MAX_INPUT: usize = 1 << 28;
 /// below it the arrays stay in the near caches and the prefetches only cost.
 const PREFETCH_FROM: usize = 1 << 17;
 
+/// Steps ahead that [`prefix_lengths`] starts loading a neighbour's text (and twice that, its
+/// array slot and length).
+const LCP_AHEAD: usize = 16;
+
 pub(crate) struct SaIndex {
     sa: Vec<u32>,
     /// Where the array holds all of the new data: common prefix lengths, saturated (callers
@@ -215,7 +219,24 @@ fn prefix_lengths(sa: &[u32], rank: &[u32], (a, b): (&[u8], &[u8])) -> Vec<u16> 
     let byte = |i: usize| if i < a.len() { a[i] } else { b[i - a.len()] };
     let mut lcp = crate::encode::filled(n, 0u16);
     let mut h = 0usize;
+    // Each step reads the array and the text at a neighbour's position, both random: on large
+    // inputs started early, two levels deep (the neighbour's slot and its length's further
+    // ahead, its text once that slot is likely in). The lengths are the same (core round 39:
+    // 1.4-1.6x faster on executables of 11-33 MB at level 4).
+    let ahead = n >= PREFETCH_FROM;
+    let text_at = |q: usize| if q < a.len() { prefetch(a, q) } else { prefetch(b, q - a.len()) };
     for (p, &r) in rank.iter().enumerate() {
+        if ahead {
+            if let Some(&r2) = rank.get(p + 2 * LCP_AHEAD) {
+                prefetch(sa, (r2 as usize).wrapping_sub(1));
+                prefetch(&lcp, r2 as usize);
+            }
+            if let Some(&r1) = rank.get(p + LCP_AHEAD)
+                && let Some(&q1) = sa.get((r1 as usize).wrapping_sub(1))
+            {
+                text_at(q1 as usize);
+            }
+        }
         let r = r as usize;
         if r == 0 {
             h = 0;
