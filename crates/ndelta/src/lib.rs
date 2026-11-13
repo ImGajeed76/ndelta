@@ -1850,8 +1850,7 @@ fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Timed {
         }
         let inner = encode_rest(base, &zeroed, options);
         drop(zeroed);
-        let plain = call_sites_trial(options).then(|| encode_rest(base, new, options));
-        return with_call_sites(plan, inner, plain, (base.len(), options));
+        return with_call_sites(plan, inner, options);
     }
     encode_rest(base, new, options)
 }
@@ -1864,33 +1863,14 @@ fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Pla
         .flatten()
 }
 
-/// Whether the call-site layer is compared with the delta without it (a second encode): above
-/// the default level, which put size first. At the default level, speed first, the layer is
-/// taken where any table changed (unchanged ones are never taken, so a version whose tables did
-/// not change gets none), where the trial doubled the encode. On 40 Rust/C++ ELF pairs one came
-/// out larger, by 0.42% (duckdb x64, light update): its changed tables cost the plain delta
-/// 0.6x what they cost a delta of their section alone, the estimate that is within a few percent
-/// on the others, so no estimate short of the trial tells it. Not at level 4, which codes level
-/// 5's parse once for a faster encode: there the trial was half the encode of the ELF and Mach-O
-/// programs that have the tables, for the same delta on 40 of 41 exec tuning pairs (+0.5% on
-/// one; exec round 74). Nor at level 5: the same delta on 46 of 47 ELF/Mach-O pairs (+0.53% on
-/// one) for half the encode of those with the tables (exec round 75). Level 6, the smallest
-/// deltas, keeps it: there the delta without the layer was 3.5% smaller on one (duckdb x64).
-/// Research: `NDT_CSTRIAL` 0 never, 1 at every level.
-fn call_sites_trial(options: Options) -> bool {
-    match tune::get("CSTRIAL", 2) {
-        0 => false,
-        1 => true,
-        _ => options.tuned().level > 5 && !options.single,
-    }
-}
-
 /// The call-site layer's delta ([`callsite::CALL_SITES`]): its header from `plan`, the taken
 /// records' rows coded against the base's, then `inner` (the delta of the new data with their
-/// tables zeroed), unless `plain`, the delta without the layer where coded, is as small; where
-/// both decoding times are modelled, the smaller within the level's cap of the faster
-/// ([`encode::Config::chosen_body`], as the level's bodies), the delta without the layer on ties.
-fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Timed, plain: Option<Timed>, (base_len, options): (usize, Options)) -> Timed {
+/// tables zeroed). Taken wherever planned (unchanged tables never are), at every level: a second
+/// encode without the layer, kept where smaller, gave the same delta on all but a few pairs for
+/// twice the encode of the programs that have the tables (level 3: +0.42% on 1 of 40 ELF pairs,
+/// duckdb x64; level 4: 1 of 41, +0.5%, exec round 74; level 5: 1 of 47, +0.53%, exec round 75;
+/// level 6: 2 of 85, worst +0.75%, helix Mach-O ARM64, consolidation E1).
+fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Timed, options: Options) -> Timed {
     // Above the default level at least level 5: the rows are a few percent of the delta and of
     // its decoding time (40 Rust/C++ pairs at level 3: -0.5% median for +0.1% decode
     // instructions, but +14% encode, which the default level does not pay).
@@ -1906,13 +1886,9 @@ fn with_call_sites((base_rows, side, _): callsite::Plan, (inner, inner_time): Ti
     let time = inner_time.zip(rows_time).map(|(a, b)| a + b);
     #[cfg(feature = "knobs")]
     if tune::get("LAYERPRINT", 0) == 1 {
-        let plain_len = plain.as_ref().map_or(-1, |p| i128::from(u64::try_from(p.0.len()).unwrap_or(u64::MAX)));
-        std::eprintln!("NDTCS {} {} {} {plain_len}", side.len(), rows.len(), delta.len());
+        std::eprintln!("NDTCS {} {} {}", side.len(), rows.len(), delta.len());
     }
-    match plain {
-        Some(plain) if !takes_layer((delta.len(), time), (plain.0.len(), plain.1), (base_len, options)).unwrap_or(plain.0.len() > delta.len()) => plain,
-        _ => (delta, time),
-    }
+    (delta, time)
 }
 
 /// A delta and its modelled decoding time (cycles beyond the start, as
@@ -1988,8 +1964,7 @@ fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed 
         });
         let inner = encode_rest_mut(base, &mut zeroed, options);
         drop(zeroed);
-        let plain = call_sites_trial(options).then(|| encode_rest_mut(base, new, options));
-        return with_call_sites(plan, inner, plain, (base.len(), options));
+        return with_call_sites(plan, inner, options);
     }
     encode_rest_mut(base, new, options)
 }
