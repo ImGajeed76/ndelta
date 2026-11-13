@@ -986,6 +986,10 @@ pub struct Options {
     cm: bool,
     /// Level 4: level 5's parse, once (no lower level tried), without mixed literals.
     single: bool,
+    /// Levels 4 and 5: the stretch rule (`encode::Shared::stretch_high`) in every body this
+    /// level codes (its own parse and the lower levels' bodies), with the long indexes and the
+    /// suffix array consulted; not under level 6, where a lost copy grew a package's delta 2.7%.
+    stretch_high: bool,
     /// A lower level's body coded for a higher one, which keeps the smallest body: its choices
     /// that only the level's own decoding speed asks for are left out ([`encode::Config::fallback`]).
     fallback: bool,
@@ -1020,6 +1024,7 @@ impl Options {
     /// The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
+        let stretch_high = matches!(level, 4 | 5);
         let (level, single) = match level {
             0..=3 => (level, false),
             4 => (5, true),
@@ -1029,6 +1034,7 @@ impl Options {
         Self {
             level,
             single,
+            stretch_high,
             fallback: false,
             threads: 0,
             big_streams: false,
@@ -2779,7 +2785,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::
         && inserted <= LAZY_INDEX_MAX_INSERTED
     {
         let index =
-            encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon().sharing_parses(memo);
+            encode::Shared::build_sharing(base, new, (prefix, suffix), cfg.near_only(), threads, sa).with_abandon().sharing_parses(memo).stretching_high(options.stretch_high);
         let index = if alternatives.is_some() { index.keeping_alternatives() } else { index };
         let coded = code(
             base,
@@ -2803,7 +2809,7 @@ fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::
             near = Some(coded);
         }
     }
-    let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa).sharing_parses(memo);
+    let shared = encode::Shared::build_sharing(base, new, (prefix, suffix), cfg, threads, sa).sharing_parses(memo).stretching_high(options.stretch_high);
     let shared = if alternatives.is_some() { shared.keeping_alternatives() } else { shared };
     let coded = code(
         base,

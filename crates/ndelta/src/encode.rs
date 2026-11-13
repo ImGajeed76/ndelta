@@ -2829,8 +2829,9 @@ struct Parser<'a> {
     coder: Option<Box<Coder>>,
     /// The base index's step where blocks of `new` may be coded as
     /// literals without being parsed ([`Parser::dead_end`]; 0: never), their size, and what is
-    /// known of each (0 not yet judged, 1 dead, 2 parsed).
-    dead: (usize, usize, Vec<u8>),
+    /// known of each (0 not yet judged, 1 dead, 2 parsed), and whether the check also consults the
+    /// long indexes and the suffix array ([`Shared::stretch_high`]).
+    dead: (usize, usize, Vec<u8>, bool),
     st: State,
     base_index: &'a BaseIndex,
     long_index: Option<&'a LongIndex>,
@@ -3628,11 +3629,33 @@ impl Parser<'_> {
             let last = self.new.len().saturating_sub(UNMATCHED_LEN + step);
             let (new, base, index, targets) = (self.new, self.base, self.base_index, &self.target_index);
             let sample = crate::tune::get("STRETCHSTEP", UNMATCHED_LEN).max(1);
-            let matched = || {
+            // At levels 4 and 5 ([`Shared::stretch_high`]; research `NDT_STRETCHALL`), also the
+            // indexes their parse searches, where the short buckets dropped what they hold: the
+            // long base index at every position of the block (it holds every `long_stride`th base
+            // position, so the parse finds a copy only where it reaches that alignment), the long
+            // target index and the suffix array at the samples.
+            let all = self.dead.3;
+            let (long, long_target, sa, offset, cfg) = (self.long_index, self.long_target.as_ref(), self.sa, self.offset, self.cfg);
+            let mut found = Vec::new();
+            let mut matched = || {
                 (from..(from + size).min(last)).step_by(sample).any(|i| {
                     let want = &new[i..i + UNMATCHED_LEN];
                     (0..step).any(|j| index.bucket(new, i + j).any(|p| p >= j && match_len(&base[p - j..], want) == UNMATCHED_LEN))
                         || targets.bucket(new, i).any(|q| q < i && match_len(&new[q..], want) == UNMATCHED_LEN)
+                        || all
+                            && (long.is_some_and(|l| {
+                                (i..i + sample).filter(|&k| k + LONG_HASH_LEN <= new.len()).any(|k| {
+                                    l.bucket_tagged(new, k).any(|p| match_len(&base[p..], &new[k..]) >= UNMATCHED_LEN)
+                                })
+                            }) || long_target.is_some_and(|t| {
+                                i + LONG_TARGET_LEN <= new.len() && t.bucket(new, i).any(|q| q < i && match_len(&new[q..], want) == UNMATCHED_LEN)
+                            }) || sa.is_some_and(|sa| {
+                                found.clear();
+                                sa.matches((base, new), i + offset, offset, (UNMATCHED_LEN, UNMATCHED_LEN), cfg.sa_side, cfg.sa_steps, &mut found);
+                                found.iter().any(|&(p, len)| {
+                                    len >= UNMATCHED_LEN && (p < base.len() || (p - base.len()).checked_sub(offset).is_some_and(|q| q < i))
+                                })
+                            }))
                 })
             };
             let dead = block.is_some_and(|block| order0_bits(block) >= random_block_bits(size)) && !matched();
@@ -4714,6 +4737,9 @@ pub(crate) struct Shared<'a> {
     alternatives: crate::sync::Lock<Vec<SetAside>>,
     /// Whether the codings are set aside at all ([`Shared::keeping_alternatives`]).
     keep_alternatives: bool,
+    /// Levels 4 and 5 (`Options::stretch_high`, hist H3): the stretch rule ([`Parser::dead_end`])
+    /// in every body, with the long indexes and the suffix array consulted.
+    stretch_high: bool,
     /// The level 0 coding of the fastest level's parse ([`Shared::encode_whole`]): a whole delta.
     raw_alternative: crate::sync::Lock<Option<Vec<u8>>>,
     /// Parses another body of the same encode may reuse ([`ParseMemo`]).
@@ -4932,6 +4958,7 @@ impl<'a> Shared<'a> {
             unpriced: core::sync::atomic::AtomicBool::new(false),
             alternatives: crate::sync::Lock::new(Vec::new()),
             keep_alternatives: false,
+            stretch_high: false,
             raw_alternative: crate::sync::Lock::new(None),
             memo: None,
             prefix: edges.map_or(0, |(prefix, _)| prefix),
@@ -5385,14 +5412,16 @@ impl<'a> Shared<'a> {
     }
 
     /// The base index's step for [`Parser::dead_end`], 0 where the level parses greedily or scans,
-    /// and at levels 4-6: their parse ([`Config::approx_priced`]) also finds copies through the
-    /// suffix array and the long indexes, which the check does not consult, and the lower levels'
-    /// bodies they code ([`Config::fallback`]) were never measured with it (research
-    /// `NDT_STRETCH=0`: never; `2`: at levels 4-6 too).
+    /// and under level 6 ([`Config::approx_priced`] or [`Config::fallback`] without
+    /// [`Shared::stretch_high`]): there its own trials made a lost copy cost a package's delta
+    /// 2.7%. At levels 4 and 5 the rule runs in every body, consulting the indexes their parse
+    /// also searches (hist H3: 57 packages encode 0.80x for +0.014% size at the median, +0.19%
+    /// at worst; text, fonts and Office identical). Research `NDT_STRETCH=0`: never; `2`:
+    /// everywhere, level 6 too.
     fn stretch_step(&self, cfg: Config) -> usize {
         let on = match crate::tune::get("STRETCH", 1) {
             0 => false,
-            1 => !cfg.approx_priced && !cfg.fallback,
+            1 => self.stretch_high || !cfg.approx_priced && !cfg.fallback,
             _ => true,
         };
         if cfg.greedy || cfg.scan || !on { 0 } else { self.index_step.max(1) }
@@ -5419,7 +5448,7 @@ impl<'a> Shared<'a> {
             base,
             new,
             coder,
-            dead: (self.stretch_step(cfg), 1 << crate::tune::get("STRETCHLOG", STRETCH_LOG), Vec::new()),
+            dead: (self.stretch_step(cfg), 1 << crate::tune::get("STRETCHLOG", STRETCH_LOG), Vec::new(), crate::tune::get("STRETCHALL", usize::from(self.stretch_high)) == 1),
             st: State::at(cursor),
             base_index: &self.base_index,
             long_index: self.long_index.as_ref(),
@@ -6295,6 +6324,12 @@ impl<'a> Shared<'a> {
 
     /// The same, setting codings aside ([`Shared::alternatives`]): where the level chain weighs
     /// them (above the default level; below it they would only cost encode time).
+    /// The same at levels 4 and 5 ([`Shared::stretch_high`]).
+    pub(crate) fn stretching_high(mut self, on: bool) -> Self {
+        self.stretch_high = on;
+        self
+    }
+
     pub(crate) fn keeping_alternatives(mut self) -> Self {
         self.keep_alternatives = true;
         self
