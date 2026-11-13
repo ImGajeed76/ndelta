@@ -23,7 +23,7 @@ version, or not an ndelta delta); `0x00` is kept for a longer tag in later versi
 | `0x50` | level 0, raw operations (below) |
 | `0x60` | level 0, raw operations in segments (below) |
 | `0x70` | base64 layer, version 1 (below) |
-| `0x80` | font layer, version 1: TrueType outlines (below) |
+| `0x80` | font layer, versions 1 and 2: TrueType outlines (below) |
 | `0x90` | zstd frame after the base (below) |
 | `0xA0` | word layer, version 1: text rewritten with the base's vocabulary (below) |
 
@@ -1646,7 +1646,7 @@ version 1 back. The fingerprints are the encoder's choice, not part of the forma
 
 `0x80`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
 transformed too, with that repeat threshold; 1: transformed too, its threshold chosen as the
-encoder chooses it, below; other values invalid), then a delta (version byte first) of the
+encoder chooses it, below; 4 or 5: version 2, below; other values invalid), then a delta (version byte first) of the
 transformed new data against the transformed base (or the base as it is). The decoder
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
 to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3.
@@ -1691,3 +1691,32 @@ glyph's offset is the sum of the lengths before it (halved for short offsets). T
 chooses the threshold with fewer raw glyphs among the first 256 glyphs, and writes the layer
 only where the transform gives the font back exactly and the delta comes out smaller (from
 level 3).
+
+### Font layer, version 2 (base varint 4 or 5)
+
+Version 2 copies the glyphs the new font shares with the base and transforms only the others.
+After the base varint (4 + the base's repeat threshold − 2):
+
+1. a varint: the new font's glyph count (at most 65,535);
+2. a varint: the number of runs (at most the glyph count); per run, in order: a varint gap (its
+   first new glyph minus the end of the run before, 0 for the first from glyph 0), a varint of
+   its base glyph minus its new glyph, zigzag-coded (`(d << 1) ^ (d >> 63)`), and a varint
+   length (at least 1). A run's glyphs are the base's glyphs `base .. base + length` byte for
+   byte (their `glyf` bytes as `loca` delimits them). Runs end inside both fonts;
+3. a delta (version byte first) of the new font's reduced transformed form against the base's.
+
+The **reduced transformed form** of a font for a set of its glyphs is the transformed form above
+with the glyph count field set to the number of glyphs in the set, `loca` rebuilt (flag bit 1
+set), and the 13 streams of the set's glyphs only, in glyph order. The new font's set is the
+glyphs outside every run; the base's set is the base glyphs no run copies (none of these is
+written: both follow from the map). The decoder transforms the base's set with the base's
+repeat threshold, decodes the inner delta to the new font's reduced form, then writes the new
+`glyf`: glyph by glyph in order, a run's glyphs copied from the base, the others rebuilt from
+the reduced form's streams; `loca` follows from the glyphs' lengths (halved for short offsets,
+which must be even). The reduced form's glyph count plus the runs' lengths must be the glyph
+count, its `loca` length (glyph count + 1) entries, every stream read to its end, `glyf` its
+declared length and the font its declared length; anything else is corrupt.
+
+Encoders write version 2 where it comes out smaller than version 1 and the new font's `loca`
+is rebuilt; runs are found greedily (from each new glyph the longest run among at most 64
+base glyphs with its bytes).

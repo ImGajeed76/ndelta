@@ -707,4 +707,6 @@ fuzz_target!(|data: &[u8]| {
     // made against it).
     let _ = ndelta::decode_with(include_bytes!("../bases/skips.zip"), data, ndelta::DecodeOptions::default().max_output(1 << 24));
     let _ = ndelta::decode_with(prose_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    // A TrueType font (the font layer's v2 glyph maps: seeds fuzz/corpus/decode/font-v2-*).
+    let _ = ndelta::decode_with(include_bytes!("../../crates/ndelta/tests/data/golden/font-v2-base.ttf"), data, ndelta::DecodeOptions::default().max_output(1 << 24));
 });
