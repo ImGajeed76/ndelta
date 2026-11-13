@@ -11,7 +11,7 @@ pub(crate) struct Prediction {
 }
 
 impl Cm {
-    pub(crate) fn begin(&mut self, _: (u8, u8, u64)) {
+    pub(crate) fn begin(&mut self, _: (u8, u8, u64), _: bool) {
         match *self {}
     }
 

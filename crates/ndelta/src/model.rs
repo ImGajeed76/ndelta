@@ -1735,7 +1735,7 @@ impl LitCoder {
         let Some(mut cm) = mix.cm.take() else {
             return 0;
         };
-        cm.begin(ctx);
+        cm.begin(ctx, mix.sample3.is_empty());
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         for i in (0..8).rev() {
@@ -1743,7 +1743,8 @@ impl LitCoder {
                 Some(m) => 0x100 + (((m >> i) & 1) << 8) + node,
                 None => node,
             };
-            let p1 = crate::rc::get(*self.prob(t, index));
+            let mut first = *self.prob(t, index);
+            let p1 = crate::rc::get(first);
             let at = t2 + (index & mix.mask);
             let mut second = mix.probs[at];
             if second == 0 {
@@ -1752,7 +1753,8 @@ impl LitCoder {
             let prediction = cm.predict::<DECODING>(p1, crate::rc::get(second), index, |out| mix.order3_followers(ctx, out));
             let bit = code(prediction.p, i);
             cm.update(&prediction, bit);
-            crate::rc::update(self.prob(t, index), bit);
+            crate::rc::update(&mut first, bit);
+            self.probs[t * LIT_TABLE + index] = first;
             crate::rc::update(&mut second, bit);
             mix.probs[at] = second;
             if matching.is_some_and(|m| (m >> i) & 1 != usize::from(bit)) {
@@ -1776,7 +1778,7 @@ impl LitCoder {
         let Some(mut cm) = mix.cm.take() else {
             return 0;
         };
-        cm.begin(ctx);
+        cm.begin(ctx, mix.sample3.is_empty());
         let mut node = 1usize;
         let mut matching = matched.map(usize::from);
         let mut total = 0;

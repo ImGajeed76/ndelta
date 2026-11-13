@@ -132,6 +132,14 @@ pub(crate) struct Cm {
     /// bytes once looked up (and their cumulative counts when there are many).
     o3_context: u32,
     word_context: u32,
+    /// Whether the order-3 context has no sample ([`Cm::begin`]): every lookup of its
+    /// followers finds none.
+    sampleless: bool,
+    /// The current half byte's first cells in `o3` and `words`, and its key (the bits of the
+    /// byte above the half byte; `u32::MAX` before the byte's first bit).
+    o3_base: usize,
+    word_base: usize,
+    base_half: u32,
     followers: Vec<u8>,
     looked_up: bool,
     cumulative: Option<Box<[u16; 257]>>,
@@ -186,6 +194,10 @@ impl Cm {
             apm: vec![0; APM_CELLS],
             o3_context: 0,
             word_context: 0,
+            sampleless: false,
+            o3_base: 0,
+            word_base: 0,
+            base_half: u32::MAX,
             followers: Vec::new(),
             looked_up: false,
             cumulative: None,
@@ -194,9 +206,11 @@ impl Cm {
     }
 
     /// Starts a byte after `before`, `earlier` and `older` (the bytes one and two back, and
-    /// the eight before those, nearest lowest).
+    /// the eight before those, nearest lowest); `sampleless` where the order-3 context has no
+    /// sample (binary data: no followers to look up).
     #[allow(clippy::cast_possible_truncation)]
-    pub(crate) fn begin(&mut self, (before, earlier, older): (u8, u8, u64)) {
+    pub(crate) fn begin(&mut self, (before, earlier, older): (u8, u8, u64), sampleless: bool) {
+        self.sampleless = sampleless;
         let ctx = u32::from(before) | u32::from(earlier) << 8 | (older as u32 & 0xff) << 16;
         self.o3_context = ctx.wrapping_add(1).wrapping_mul(0x2545_f491);
         let history = [before, earlier].into_iter().chain((0..8).map(|k| (older >> (8 * k)) as u8));
@@ -206,6 +220,7 @@ impl Cm {
         self.word_context = word.wrapping_add(0x9e37_79b9).wrapping_mul(0x2545_f491);
         self.looked_up = false;
         self.cumulative = None;
+        self.base_half = u32::MAX;
     }
 
     /// Predicts the bit at tree cell `index` from the order-1 and order-2 probabilities;
@@ -227,11 +242,26 @@ impl Cm {
             let low = depth - 4;
             (node >> low, (node & ((1 << low) - 1)) | 1 << low)
         };
-        let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.o3_bits - 4));
-        let o3_at = (slot as usize) << 4 | id;
-        let o3_at = if DECODING { packed_at(&mut self.o3, &mut self.o3_slots, o3_at) } else { o3_at };
+        // A half byte's sixteen cells share one slot of each table: looked up at its first bit
+        // (once per half byte and context, `begin` forgetting the last).
+        if half as u32 != self.base_half {
+            self.base_half = half as u32;
+            let slot = (self.o3_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.o3_bits - 4));
+            let o3_at = (slot as usize) << 4;
+            self.o3_base = if DECODING { packed_at(&mut self.o3, &mut self.o3_slots, o3_at) } else { o3_at };
+            let word_slot =
+                (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.word_bits - 4));
+            let word_at = (word_slot as usize) << 4;
+            self.word_base = if DECODING { packed_at(&mut self.words, &mut self.word_slots, word_at) } else { word_at };
+        }
+        let o3_at = self.o3_base | id;
         let mut o3 = self.o3[o3_at];
-        if o3 == 0 {
+        // Without a sample (binary data) a new cell always starts from the order-2 probability:
+        // what `seed` gives for no followers, chosen without a branch.
+        if self.sampleless {
+            let start = crate::rc::make_prob(p2 as u16, 0);
+            o3 = if o3 == 0 { start } else { o3 };
+        } else if o3 == 0 {
             // The order-1 node knows a literal almost never equals the match byte.
             o3 = if index >= 0x100 && node >= 0x80 {
                 crate::rc::make_prob(p2 as u16, 0)
@@ -246,10 +276,7 @@ impl Cm {
             };
         }
         let p3 = crate::rc::get(o3);
-        let word_slot =
-            (self.word_context ^ half as u32).wrapping_mul(0x9e37_79b1) >> (32 - (self.word_bits - 4));
-        let word_at = (word_slot as usize) << 4 | id;
-        let word_at = if DECODING { packed_at(&mut self.words, &mut self.word_slots, word_at) } else { word_at };
+        let word_at = self.word_base | id;
         let word = match self.words[word_at] {
             // A new cell starts from the order-3 probability.
             0 => crate::rc::make_prob(p3 as u16, 0),
@@ -266,7 +293,12 @@ impl Cm {
         };
         let set = (node.ilog2() as usize) | usize::from(index >= 0x100) << 3 | confidence << 4;
         let w = &self.weights[set * INPUTS..set * INPUTS + INPUTS];
-        let dot: i64 = st.iter().zip(w).map(|(&s, &w)| i64::from(s) * i64::from(w)).sum();
+        // Five scalar products: the sum is the same in any order (no overflow in i64).
+        let dot = i64::from(st[0]) * i64::from(w[0])
+            + i64::from(st[1]) * i64::from(w[1])
+            + i64::from(st[2]) * i64::from(w[2])
+            + i64::from(st[3]) * i64::from(w[3])
+            + i64::from(st[4]) * i64::from(w[4]);
         let mixed = squash((dot >> 16).clamp(-2047, 2047) as i32);
         // The map interpolates between the two points around the mixed probability.
         let s = (stretch(t, mixed as u32) + 2048) * 32;
@@ -291,6 +323,7 @@ impl Cm {
 
     /// Learns `bit` (true for one) after `prediction`.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[inline(always)]
     pub(crate) fn update(&mut self, prediction: &Prediction, bit: bool) {
         let mut o3 = prediction.o3;
         crate::rc::update(&mut o3, bit);
@@ -301,9 +334,12 @@ impl Cm {
         let zero = i32::from(!bit);
         let err = (zero << PROB_BITS) - prediction.mixed;
         let w = &mut self.weights[prediction.set * INPUTS..prediction.set * INPUTS + INPUTS];
-        for (w, &s) in w.iter_mut().zip(&prediction.st) {
-            *w += (s * err) >> LEARNING_SHIFT;
-        }
+        let st = &prediction.st;
+        w[0] += (st[0] * err) >> LEARNING_SHIFT;
+        w[1] += (st[1] * err) >> LEARNING_SHIFT;
+        w[2] += (st[2] * err) >> LEARNING_SHIFT;
+        w[3] += (st[3] * err) >> LEARNING_SHIFT;
+        w[4] += (st[4] * err) >> LEARNING_SHIFT;
         let target = (zero << 16) + (zero << APM_RATE) - zero - zero;
         let start = APM_START[prediction.apm_point];
         let cell = &mut self.apm[prediction.apm_at];
@@ -400,8 +436,8 @@ mod tests {
                 random ^= random << 17;
                 #[allow(clippy::cast_possible_truncation)]
                 let ctx = (random as u8, (random >> 8) as u8, random.rotate_left(16));
-                dense.begin(ctx);
-                packed.begin(ctx);
+                dense.begin(ctx, false);
+                packed.begin(ctx, false);
                 let mut node = 1;
                 for bit in 0..8 {
                     let index = if byte % 3 == 0 { 0x100 + ((byte & 1) << 8) + node } else { node };
