@@ -702,5 +702,9 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(pe_unwind_base(), data);
     let _ = ndelta::decode_with(dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
     let _ = ndelta::decode_with(zip_dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    // A zip of eight deflated entries and a stored one full of gzip signatures whose names end
+    // only after it: skip lists (container scan flag 256) name its candidates (seeds `skips-*`,
+    // made against it).
+    let _ = ndelta::decode_with(include_bytes!("../bases/skips.zip"), data, ndelta::DecodeOptions::default().max_output(1 << 24));
     let _ = ndelta::decode_with(prose_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
 });

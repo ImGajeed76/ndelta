@@ -693,6 +693,225 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
     deflate_start(data, i).is_some()
 }
 
+/// The candidates of `data` in order (scan flag 256): the signatures where a stream may start
+/// ([`may_start`]), found without inflating. A gzip header's name and comment end at the NULs
+/// a memo of those found so far gives ([`Nuls`]), so that data of many gzip headers without one
+/// is walked in linear time, not searched to its end at each.
+struct Candidates<'a> {
+    data: &'a [u8],
+    scan: Scan,
+    signatures: Signatures<'a>,
+    from: usize,
+    nuls: Nuls,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(data: &'a [u8], scan: Scan) -> Self {
+        Self { data, scan, signatures: Signatures::new(data, scan), from: 0, nuls: Nuls::default() }
+    }
+
+    /// Whether the gzip header at `i` ends before the data does ([`deflate_start`]).
+    fn gzip(&mut self, i: usize) -> bool {
+        let rest = &self.data[i..];
+        if rest.len() < 18 || rest[3] & 0xe0 != 0 {
+            return false;
+        }
+        let flags = rest[3];
+        let mut p = i + 10;
+        if flags & 4 != 0 {
+            p += 2 + u16_at(rest, 10);
+        }
+        for name in [8u8, 16] {
+            if flags & name != 0 {
+                let Some(nul) = self.nuls.at_or_after(self.data, p) else {
+                    return false;
+                };
+                p = nul + 1;
+            }
+        }
+        if flags & 2 != 0 {
+            p += 2;
+        }
+        p < self.data.len()
+    }
+}
+
+impl Iterator for Candidates<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            let i = self.signatures.at_or_after(self.from)?;
+            self.from = i + 1;
+            self.nuls.forget_before(i);
+            let candidate = if self.data[i..].starts_with(&[0x1f, 0x8b, 8]) { self.gzip(i) } else { may_start(self.data, i, self.scan) };
+            if candidate {
+                return Some(i);
+            }
+        }
+    }
+}
+
+/// The NULs of some data found so far, from the current candidate on ([`Candidates::gzip`]):
+/// each byte is searched once. At most those within a gzip header's extra field (64 KiB) of
+/// the candidate are held.
+#[derive(Default)]
+struct Nuls {
+    /// Their positions, in order.
+    found: alloc::collections::VecDeque<usize>,
+    /// The data before this was searched: its NULs not in `found` are before the candidate.
+    searched: usize,
+}
+
+impl Nuls {
+    /// The first NUL of `data` at or after `p`.
+    fn at_or_after(&mut self, data: &[u8], p: usize) -> Option<usize> {
+        let k = self.found.partition_point(|&nul| nul < p);
+        if let Some(&nul) = self.found.get(k) {
+            return Some(nul);
+        }
+        loop {
+            let Some(at) = data.get(self.searched..).and_then(|rest| ndelta_memmem::find_byte(rest, 0)) else {
+                self.searched = self.searched.max(data.len());
+                return None;
+            };
+            let nul = self.searched + at;
+            self.found.push_back(nul);
+            self.searched = nul + 1;
+            if nul >= p {
+                return Some(nul);
+            }
+        }
+    }
+
+    /// Forgets the NULs before `i`: the gzip headers asked about later start at `i` or after.
+    fn forget_before(&mut self, i: usize) {
+        while self.found.front().is_some_and(|&nul| nul < i) {
+            self.found.pop_front();
+        }
+    }
+}
+
+/// The skip list (scan flag 256) of `base`, whose scan without one takes `streams`, for those
+/// `skip` marks: each skipped stream's candidates are skipped and each other stream's first one
+/// is kept; the rest (the scan tries them and finds none, or they are inside a stream it takes)
+/// take whichever mark codes shorter, and the shorter form is written (form 0 on a tie).
+/// Empty where nothing is skipped.
+fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Vec<u8> {
+    if !skip.contains(&true) {
+        return Vec::new();
+    }
+    // The candidates whose mark matters, by index, with it (true: skipped).
+    let mut marks: Vec<(usize, bool)> = Vec::new();
+    let mut k = 0;
+    for (j, c) in Candidates::new(base, scan).enumerate() {
+        while streams.get(k).is_some_and(|s| s.scanned.end <= c) {
+            k += 1;
+        }
+        let Some(s) = streams.get(k) else {
+            break;
+        };
+        if if skip[k] { c >= s.scanned.start } else { c == s.scanned.start } {
+            marks.push((j, skip[k]));
+        }
+    }
+    debug_assert_eq!(marks.iter().filter(|m| !m.1).count(), skip.iter().filter(|&&s| !s).count(), "every kept stream starts at a candidate");
+    // Form 0: the kept candidates (the rest skipped).
+    let kept: Vec<usize> = marks.iter().filter(|m| !m.1).map(|m| m.0).collect();
+    let mut list = Vec::new();
+    write_varint(&mut list, (kept.len() as u64) << 1);
+    let mut next = 0;
+    for &j in &kept {
+        write_varint(&mut list, (j - next) as u64);
+        next = j + 1;
+    }
+    // Form 1: runs, alternately kept and skipped, each changing at a candidate whose mark matters.
+    let mut flips = Vec::new();
+    let mut skipping = false;
+    for &(j, skipped) in &marks {
+        if skipped != skipping {
+            flips.push(j);
+            skipping = skipped;
+        }
+    }
+    let mut runs = Vec::new();
+    write_varint(&mut runs, (flips.len() as u64) << 1 | 1);
+    let mut from = 0;
+    for &j in &flips {
+        write_varint(&mut runs, (j - from) as u64);
+        from = j;
+    }
+    if runs.len() < list.len() { runs } else { list }
+}
+
+/// The skip list of a container header (scan flag 256) as the ranges of `base` its scan passes
+/// over: from each run of skipped candidates to the next kept one, or to the base's end. The
+/// candidates are walked up to the one after the last the list names; the memory taken is in
+/// proportion to the list.
+fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<Vec<core::ops::Range<usize>>, Error> {
+    let head = read_varint_at(delta, pos)?;
+    let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
+    // Each entry takes a byte at least.
+    if count > delta.len().saturating_sub(*pos) {
+        return Err(Error::Truncated);
+    }
+    // The candidate indexes where the mark changes, from kept at the first.
+    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1));
+    if head & 1 == 0 {
+        // Kept candidates: skipped from the first, kept at each listed one (a flip at an index
+        // flipped at already cancels it).
+        let flip = |flips: &mut Vec<usize>, at: usize| {
+            if flips.last() == Some(&at) {
+                flips.pop();
+            } else {
+                flips.push(at);
+            }
+        };
+        flip(&mut flips, 0);
+        let mut next = 0usize;
+        for _ in 0..count {
+            let at = next.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
+            next = at.checked_add(1).ok_or(Error::Corrupt)?;
+            flip(&mut flips, at);
+            flip(&mut flips, next);
+        }
+    } else {
+        let mut at = 0usize;
+        for e in 0..count {
+            let run = read_usize(delta, pos)?;
+            if e > 0 && run == 0 {
+                return Err(Error::Corrupt);
+            }
+            at = at.checked_add(run).ok_or(Error::Corrupt)?;
+            flips.push(at);
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut candidates = Candidates::new(base, scan);
+    let (mut f, mut j, mut start) = (0, 0, None);
+    while f < flips.len() {
+        let Some(c) = candidates.next() else {
+            // Past the last candidate: only a flip at the count of candidates is valid.
+            if flips[f..].iter().any(|&at| at != j) {
+                return Err(Error::Corrupt);
+            }
+            break;
+        };
+        if flips[f] == j {
+            match start.take() {
+                Some(from) => ranges.push(from..c),
+                None => start = Some(c),
+            }
+            f += 1;
+        }
+        j += 1;
+    }
+    if let Some(from) = start {
+        ranges.push(from..base.len());
+    }
+    Ok(ranges)
+}
+
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
 /// and where the scan goes on after it. Any larger `left` finds the same stream.
 fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, known: Option<Known<'_>>) -> Option<(Stream, usize)> {
@@ -1215,7 +1434,7 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stre
 /// the length of what rebuilds it.
 type Expanded = (usize, Kind, usize, usize);
 
-fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[core::ops::Range<usize>]) {
+fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[u8]) {
     let version2 = scan != Scan::default();
     match scan.flags() {
         0 => out.push(CONTAINER_BYTE),
@@ -1236,13 +1455,7 @@ fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: 
         write_varint(out, corrections as u64);
     }
     if scan.skips {
-        write_varint(out, skips.len() as u64);
-        let mut last = 0;
-        for r in skips {
-            write_varint(out, (r.start - last) as u64);
-            write_varint(out, r.len() as u64);
-            last = r.end;
-        }
+        out.extend_from_slice(skips);
     }
 }
 
@@ -1430,8 +1643,8 @@ fn jvm_pairs(base: (&[&[u8]], &[Option<&[u8]>]), new: (&[&[u8]], &[Option<&[u8]>
     crate::in_order(pairs, &order)
 }
 
-/// The bytes `skips` add to a container delta's header.
-fn ranges_len(new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[core::ops::Range<usize>]) -> usize {
+/// The bytes the skip list `skips` adds to a container delta's header (its flag too).
+fn ranges_len(new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[u8]) -> usize {
     let (mut with, mut without) = (Vec::new(), Vec::new());
     write_header(&mut with, new_len, manifest, scan, skips);
     write_header(&mut without, new_len, manifest, Scan { skips: false, ..scan }, &[]);
@@ -1457,16 +1670,15 @@ fn skips_pay((len, ranges): (usize, usize), (time, plain_time): (u64, u64), save
 }
 
 /// Base streams the new data holds byte for byte, taken out of `base_streams` (but those the
-/// new data's other streams take as their counterparts): the ranges of the base, from each run
-/// of them in the scan's order, that the decoder's scan passes over, so it does not inflate
-/// them. Unchanged entries of a zip are copied from the base's compressed bytes; their plain
+/// new data's other streams take as their counterparts), named in a skip list ([`skip_list`])
+/// so that the decoder's scan does not try them and does not inflate them. Unchanged entries of a zip are copied from the base's compressed bytes; their plain
 /// texts were inflated only as a source of rare copies (a jar's decode spent 62% of its
 /// instructions inflating the base). Only where the scan's plain text budget never ran short:
 /// then with less of it taken, the decoder's scan finds the same streams at every other place.
-/// Returns the ranges and the decoding work (thousandths of a nanosecond) skipping saves:
-/// inflating the skipped streams and their expanded memory ([`PACKED_WORK`],
+/// Returns the list (empty: none skipped) and the decoding work (thousandths of a nanosecond)
+/// skipping saves: inflating the skipped streams and their expanded memory ([`PACKED_WORK`],
 /// [`KERNEL_BASE_PLAIN_WORK`]).
-fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, found): (&[u8], &[Stream]), changed: &[usize], scan: Scan) -> (Vec<core::ops::Range<usize>>, u64) {
+fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, found): (&[u8], &[Stream]), changed: &[usize], scan: Scan) -> (Vec<u8>, u64) {
     let (stream_max, max_plain) = limits(scan);
     let widest = if scan.xz || scan.zstd { stream_max.max(MAX_XZ_PLAIN) } else { stream_max };
     let total = base_streams.iter().fold(0usize, |n, s| n.saturating_add(s.plain.len()));
@@ -1484,25 +1696,19 @@ fn skipped((base, base_streams): (&[u8], &mut Vec<Stream>), (new, found): (&[u8]
         .enumerate()
         .map(|(k, b)| !partners.contains(&k) && by_len.get(&b.len).is_some_and(|same| same.contains(&&base[b.start..b.start + b.len])))
         .collect();
-    let mut ranges: Vec<core::ops::Range<usize>> = Vec::new();
-    let mut work = 0;
-    let mut after_skipped = false;
-    for (b, &skipped) in base_streams.iter().zip(&skip) {
-        if skipped {
-            work += PACKED_WORK * b.len as u64 + KERNEL_BASE_PLAIN_WORK * b.plain.len() as u64;
-            match ranges.last_mut() {
-                Some(r) if after_skipped => r.end = b.scanned.end,
-                _ => ranges.push(b.scanned.clone()),
-            }
-        }
-        after_skipped = skipped;
-    }
+    let list = skip_list(base, scan, base_streams, &skip);
+    let work = base_streams
+        .iter()
+        .zip(&skip)
+        .filter(|s| *s.1)
+        .map(|(b, _)| PACKED_WORK * b.len as u64 + KERNEL_BASE_PLAIN_WORK * b.plain.len() as u64)
+        .sum();
     let mut k = 0;
     base_streams.retain(|_| {
         k += 1;
         !skip[k - 1]
     });
-    (ranges, work)
+    (list, work)
 }
 
 /// The layer's own decoding work (thousandths of a nanosecond, [`DECODE_WORK`]) for base streams
@@ -2352,7 +2558,7 @@ pub(crate) fn decode(
             return Err(Error::Truncated);
         }
     }
-    let skips = if scan.skips { read_skips(delta, &mut pos, base.len())? } else { Vec::new() };
+    let skips = if scan.skips { read_skips(delta, &mut pos, base, scan)? } else { Vec::new() };
     let threads = crate::decode_cores();
     let mut base_streams = streams(base, scan, threads, None, &skips);
     // Where the base's streams are, for those the corrections guess from.
@@ -2435,23 +2641,6 @@ fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (ba
 fn time_piece(kind: Kind, plain: &[u8], these: &[u8], start: std::time::Instant) {
     let ns = start.elapsed().as_nanos();
     research::PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(alloc::format!("{kind:?} {} {} {ns}", plain.len(), these.len()));
-}
-
-/// The skipped ranges of a container header (scan flag 256), each within a base of `base_len`
-/// bytes.
-fn read_skips(delta: &[u8], pos: &mut usize, base_len: usize) -> Result<Vec<core::ops::Range<usize>>, Error> {
-    let mut skips = Vec::new();
-    let mut last = 0usize;
-    for _ in 0..read_usize(delta, pos)? {
-        let start = last.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
-        let end = start.checked_add(read_usize(delta, pos)?).ok_or(Error::Corrupt)?;
-        if end <= start || end > base_len {
-            return Err(Error::Corrupt);
-        }
-        skips.push(start..end);
-        last = end;
-    }
-    Ok(skips)
 }
 
 /// Research (`NDT_DSTAT`): plain bytes deflated again by zlib's method at `level`, as `how`
@@ -2694,7 +2883,7 @@ mod tests {
     #[cfg(feature = "corrections")]
     #[test]
     fn skipped_streams_leave_the_others_found() {
-        use super::{Scan, Stream, scan_both, skipped, streams};
+        use super::{Scan, Stream, read_skips, scan_both, skipped, streams};
         let parts: Vec<Vec<u8>> = (0..16).map(|k| text(k, 9_000 + 700 * k as usize)).collect();
         let build = |changed: &[usize]| {
             let mut data = Vec::new();
@@ -2719,7 +2908,8 @@ mod tests {
             let all = base_streams.len();
             let changed: Vec<usize> = (0..found.len()).filter(|&k| base_streams.iter().all(|b| base[b.start..b.start + b.len] != new[found[k].start..found[k].start + found[k].len])).collect();
             assert_eq!(changed.len(), 4);
-            let (skips, ..) = skipped((&base, &mut base_streams), (&new, &found), &changed, scan);
+            let (list, ..) = skipped((&base, &mut base_streams), (&new, &found), &changed, scan);
+            let skips = read_skips(&list, &mut 0, &base, scan).unwrap();
             // The changed entries' counterparts are kept, the rest skipped in runs between them.
             assert!(skips.len() >= 3 && base_streams.len() < all, "{skips:?} {}", base_streams.len());
             for scan_threads in [1, 3] {
@@ -2727,6 +2917,93 @@ mod tests {
                 assert_eq!(again.iter().map(key).collect::<Vec<_>>(), base_streams.iter().map(key).collect::<Vec<_>>());
             }
         }
+    }
+
+    // The candidates are the signatures `may_start` accepts, gzip headers with names, comments
+    // and extra fields included, at every kind of scan and near the data's end.
+    #[test]
+    fn candidates_are_where_streams_may_start() {
+        use super::{Candidates, Scan, Signatures, may_start};
+        let mut data = Vec::new();
+        for (k, flags) in [0u8, 4, 8, 16, 24, 28, 2, 0x20, 30].into_iter().enumerate() {
+            data.extend_from_slice(&[0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3]);
+            data.extend_from_slice(&[(k * 7) as u8, 0, b'n', b'a', b'm', b'e', 0, b'c', 0, 1, 2, 3, 4, 5]);
+        }
+        data.extend_from_slice(&zip_entry(b"a.txt", &text(1, 500)));
+        data.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00");
+        data.extend_from_slice(b"stream\r\n\x78\x9c..stream\n\x78\x01..stream\n\x00\x00 IDAT\x78\x9c IDAT\x00\x01");
+        data.extend_from_slice(super::XZ_MAGIC);
+        data.extend_from_slice(super::ZSTD_MAGIC);
+        data.extend_from_slice(&[0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3, b'x']);
+        let scans = [Scan::default(), Scan { pdf: true, png: true, xz: true, zstd: true, ..Scan::default() }, Scan { png: true, ..Scan::default() }];
+        for scan in scans {
+            for cut in [data.len(), data.len() - 3, data.len() - 20, 40, 17] {
+                let data = &data[..cut];
+                let mut signatures = Signatures::new(data, scan);
+                let mut want = Vec::new();
+                let mut from = 0;
+                while let Some(i) = signatures.at_or_after(from) {
+                    if may_start(data, i, scan) {
+                        want.push(i);
+                    }
+                    from = i + 1;
+                }
+                assert_eq!(Candidates::new(data, scan).collect::<Vec<_>>(), want, "{} {cut}", scan.flags());
+            }
+        }
+    }
+
+    // A base of nothing but gzip signatures with names that never end, and one of NULs between
+    // names: the candidates are found in time and memory linear in the base (searched to its end
+    // at each, the first would take about 10^12 steps), and a skip list over them reads back.
+    #[test]
+    fn candidates_of_a_hostile_base() {
+        use super::{Candidates, Scan, read_skips};
+        let named = [0x1f, 0x8b, 8, 8].repeat(1 << 19);
+        assert_eq!(Candidates::new(&named, Scan::default()).count(), 0);
+        // Extra fields of 64 KiB, then a name: NULs held for each candidate, at most 64 KiB's.
+        let ended = [0x1f, 0x8b, 8, 12, 0, 0, 0, 0, 0, 3, 0xff, 0xff, 0].repeat(1 << 17);
+        let want = (0..ended.len()).filter(|&i| ended[i..].starts_with(&[0x1f, 0x8b, 8]) && super::may_start(&ended, i, Scan::default())).count();
+        assert!(want > 120_000, "{want}");
+        assert_eq!(Candidates::new(&ended, Scan::default()).count(), want);
+        // Every other candidate kept and the rest skipped from the 2,000th on (form 0); the first 1,000
+        // skipped (form 1).
+        let mut list = Vec::new();
+        crate::write_varint(&mut list, 1000 << 1);
+        list.extend_from_slice(&[1u8; 1000]);
+        let ranges = read_skips(&list, &mut 0, &ended, Scan::default()).unwrap();
+        assert_eq!(ranges.len(), 1001);
+        assert_eq!(ranges.last().unwrap(), &(2000 * 13..ended.len()));
+        let ranges = read_skips(&[2 << 1 | 1, 0, 0xe8, 7], &mut 0, &ended, Scan::default()).unwrap();
+        assert_eq!(ranges, Vec::from_iter(core::iter::once(0..1000 * 13)));
+    }
+
+    // Damaged or hostile skip lists fail cleanly, and the empty ones are all kept or all skipped.
+    #[test]
+    fn skip_lists_read_back_or_fail() {
+        use super::{Scan, read_skips};
+        use crate::Error;
+        let base = [zip_entry(b"a", &text(1, 300)), zip_entry(b"b", &text(2, 300)), zip_entry(b"c", &text(3, 300))].concat();
+        let starts: Vec<usize> = super::Candidates::new(&base, Scan::default()).collect();
+        assert_eq!(starts.len(), 3);
+        let read = |list: &[u8]| read_skips(list, &mut 0, &base, Scan::default());
+        let one = |r: core::ops::Range<usize>| Vec::from_iter(core::iter::once(r));
+        // Form 0: none kept (all skipped); the middle one kept; an index past the last.
+        assert_eq!(read(&[0]).unwrap(), one(starts[0]..base.len()));
+        assert_eq!(read(&[1 << 1, 1]).unwrap(), [starts[0]..starts[1], starts[2]..base.len()]);
+        assert_eq!(read(&[1 << 1, 2]).unwrap(), one(starts[0]..starts[2]));
+        assert!(matches!(read(&[1 << 1, 3]), Err(Error::Corrupt)));
+        assert!(matches!(read(&[2 << 1, 1, 1]), Err(Error::Corrupt)));
+        // Form 1: none (all kept); skipped from the first; runs to the end; past it; a later empty run.
+        assert_eq!(read(&[1]).unwrap(), []);
+        assert_eq!(read(&[1 << 1 | 1, 0]).unwrap(), one(starts[0]..base.len()));
+        assert_eq!(read(&[2 << 1 | 1, 1, 2]).unwrap(), one(starts[1]..base.len()));
+        assert!(matches!(read(&[2 << 1 | 1, 1, 3]), Err(Error::Corrupt)));
+        assert!(matches!(read(&[3 << 1 | 1, 1, 0, 1]), Err(Error::Corrupt)));
+        // A count past the bytes left, and a count beyond any delta, allocate nothing.
+        assert!(matches!(read(&[9 << 1, 1, 1]), Err(Error::Truncated)));
+        assert!(read(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]).is_err());
+        assert!(read(&[1 << 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]).is_err());
     }
 
     #[test]

@@ -1284,17 +1284,39 @@ manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain
 all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
 may then have as much plain text as its local header states (the 32-bit size, or the ZIP64
 extra field's when that is `0xffffffff`), at most 4 GiB, and other streams 256 MiB as before.
-Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds skipped
-ranges of the base: after the manifest, a varint `count`, then `count` pairs of varints (gap from
-the previous range's end, the first from 0; length, at least 1), each range within the base. The
-scan of the base (not of the new data) does not look inside them: a signature it finds in a range
-goes on at the range's end (also when streams are found ahead on several threads), so the
-streams there are neither inflated nor in the expanded base, and stream indexes (filters 4 and
-5, kinds 7, 8 and 10) count the streams found. Encoders list base streams the new data holds byte
-for byte, those found in a row as one range (from the first one's signature to where the scan
-went on after the last), never one a changed stream takes as its counterpart, and only where
-the scan's plain text limits did not bind, so that it finds the same streams elsewhere. Level 2
-writes them where its rule weighs the decoding time saved above the ranges' bytes.
+Encoders set it for a stream's archive entries (segmented layout). Bit 8 (256) adds a skip
+list: base streams the scan of the base (not of the new data) passes over without inflating
+them. It names them among the base's *candidates*: the positions where the scan would try a
+stream and its tests before inflating pass, numbered 0 to `n - 1` in order of position. They
+are `1f 8b 08` at least 18 bytes before the base's end, with flag bits 5-7 clear and a gzip
+header (as in version 1) that ends before the base does; `PK 03 04` at least 30 bytes before
+the base's end, with method 8 and a local header that ends before the base does; with bit 0
+the xz magic; with bit 6 the zstd magic; with bit 1 `stream`, an optional `\r`, `\n` and a
+zlib header; with bit 2 `IDAT` followed by a zlib header (the first two bytes of that chunk's
+data). Listing them takes no inflating. After the manifest comes a varint `(count << 1) | form`, then `count`
+varints:
+
+- form 0, the kept candidates: the first one's index, then each next one's index less the
+  previous one's, less 1; every other candidate is skipped.
+- form 1, runs: the lengths of runs of candidates, alternately kept and skipped, starting with
+  kept; the first run may be empty, the others are not. The candidates after the runs
+  written take the mark the next run would have.
+
+A kept index of `n` or more, runs adding up to more than `n`, or an empty run after the first
+are invalid. The scan of the base (not of the new data) tries a stream only at its kept
+candidates. A position that is not a candidate never starts a stream (its tests come before
+any inflating), so the skipped streams are neither inflated nor in the expanded base, and
+stream indexes (filters 4 and 5, kinds 7, 8 and 10) count the streams found. (A decoder may pass
+over each run of skipped candidates as one range of the base, up to the next kept candidate,
+and need not list the candidates after the one past the last the list names.)
+
+Encoders skip base streams the new data holds byte for byte, never one a changed stream takes
+as its counterpart, and only where the scan's plain text limits did not bind, so that it finds
+the same streams elsewhere. A candidate inside a skipped stream is skipped. A candidate whose
+mark changes no stream found (the scan tries it and finds none, or it is inside a stream the
+scan takes) takes whichever mark codes shorter, and encoders write the form with fewer bytes
+(form 0 on a tie). Level 2 writes a skip list where its rule weighs the decoding time saved
+above the list's bytes.
 Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
