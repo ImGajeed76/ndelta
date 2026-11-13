@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use crate::codesign::Signing;
 use crate::{
-    DecodeOptions, Error, Options, decode_segment, encode, filter, layout_code, parallel, segmented_header,
+    DecodeOptions, Error, Options, encode, filter, layout_code, parallel, segmented_header,
     write_varint,
 };
 
@@ -1094,7 +1094,7 @@ fn undo_in_order(
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
         let len = units.saturating_mul(segment).min(size - starts[k]);
-        let part = decode_segment(base, body, layout, len, cursor, buffers.take());
+        let part = crate::decode_segment_output(base, body, (layout, len, cursor), buffers.take(), false).map(|p| p.buf);
         if let (Some(sign), Ok(part)) = (sign, &part) {
             sign.hash_inside(starts[k], part, false);
         }
@@ -1403,15 +1403,20 @@ fn decode_in_order<'a>(
         Some(job) => Ok(Some(job)),
         None => next(),
     };
+    // Long base copies are left out of the decoded segments and written from the base, as
+    // level 0's pieces (unless the workers hash the pages: they need the bytes).
+    let holes = sign.is_none();
     if threads == 1 {
         let _scope = release.then(crate::ReleaseScope::new);
         let mut buffer = Vec::new();
         while let Some((cursor, layout, body, len, slice)) = next()? {
-            buffer = decode_segment(&base[slice], &body, layout, len, cursor, buffer).map_err(invalid)?;
+            let part = crate::decode_segment_output(&base[slice.clone()], &body, (layout, len, cursor), buffer, holes)
+                .map_err(invalid)?;
             if release {
                 crate::release_input(&body);
             }
-            out.write_all(&buffer)?;
+            write_pieces(&mut *out, &part.pieces(&base[slice]))?;
+            buffer = part.buf;
         }
         return Ok(());
     }
@@ -1451,21 +1456,20 @@ fn decode_in_order<'a>(
                                     let Ok((k, at, (cursor, layout, body, len, slice))) = job else {
                                         break;
                                     };
-                                    let part = decode_segment(
-                                        &base[slice],
+                                    let part = crate::decode_segment_output(
+                                        &base[slice.clone()],
                                         &body,
-                                        layout,
-                                        len,
-                                        cursor,
+                                        (layout, len, cursor),
                                         buffers.take(),
+                                        holes,
                                     );
                                     if release {
                                         crate::release_input(&body);
                                     }
                                     if let (Some(sign), Ok(part)) = (sign, &part) {
-                                        sign.hash_inside(at, part, false);
+                                        sign.hash_inside(at, &part.buf, false);
                                     }
-                                    if results.send((k, part)).is_err() {
+                                    if results.send((k, part.map(|p| (p, slice)))).is_err() {
                                         break;
                                     }
                                 }
@@ -1488,9 +1492,9 @@ fn decode_in_order<'a>(
                 ready.insert(k, part);
             }
             let part = ready.remove(&written).unwrap_or(Err(Error::Corrupt));
-            let part = part.map_err(invalid)?;
-            out.write_all(&part)?;
-            buffers.give(part);
+            let (part, slice) = part.map_err(invalid)?;
+            write_pieces(&mut *out, &part.pieces(&base[slice]))?;
+            buffers.give(part.buf);
             written += 1;
         }
         Ok(())

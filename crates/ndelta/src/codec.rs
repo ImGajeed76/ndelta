@@ -2348,7 +2348,12 @@ impl Output {
 
     /// Output that leaves long base copies out if `holing`.
     pub(crate) const fn new(holing: bool) -> Self {
-        Self { buf: Vec::new(), holes: Vec::new(), skipped: 0, holing }
+        Self::reusing(Vec::new(), holing)
+    }
+
+    /// [`Output::new`] in the memory of `buf`.
+    pub(crate) const fn reusing(buf: Vec<u8>, holing: bool) -> Self {
+        Self { buf, holes: Vec::new(), skipped: 0, holing }
     }
 
     /// The output's length, holes included.
@@ -2455,6 +2460,18 @@ impl<'a> Out<'a> {
         } else {
             self.copy_over_holes(base, dist, len);
         }
+    }
+
+    /// [`copy_from`] of a base copy (`offset` given) into `buf` even where it could be a hole:
+    /// for a copy that is changed once in place.
+    #[inline]
+    pub(crate) fn copy_from_plain(&mut self, base: &[u8], offset: Option<usize>, src: Src, len: usize) -> Result<(), Error> {
+        copy_from(&mut self.buf, base, offset, src, len)
+    }
+
+    /// The output's length so far, holes included, if `buf` is sound ([`Buf::written`]).
+    pub(crate) fn written(&self) -> Result<usize, Error> {
+        Ok(self.buf.written()? + self.skipped)
     }
 
     /// [`copy_from`] into this output.
@@ -2744,20 +2761,7 @@ fn decode_copy(
     Ok(Some(offset))
 }
 
-/// Decodes a delta whose literals are coded inline with the operations, into `out` (cleared;
-/// its memory reused).
-#[cfg(feature = "std")]
-pub(crate) fn decode(
-    base: &[u8],
-    stream: &[u8],
-    new_len: usize,
-    cursor: usize,
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    decode_plain(out, new_len, |out| decode_output(base, stream, new_len, cursor, out, &mut Spare::default()))
-}
-
-/// [`decode`] into an [`Output`].
+/// Decodes a delta whose literals are coded inline with the operations into `out`.
 pub(crate) fn decode_output(
     base: &[u8],
     stream: &[u8],
@@ -3117,20 +3121,8 @@ impl LiteralMode {
     }
 }
 
-/// Decodes a delta whose literals are a separate block-coded stream: the operations only
-/// say how many of them come before each copy.
-#[cfg(feature = "std")]
-pub(crate) fn decode_separated(
-    base: &[u8],
-    data: &[u8],
-    new_len: usize,
-    cursor: usize,
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    decode_plain(out, new_len, |out| decode_separated_output(base, data, new_len, cursor, out, &mut Spare::default()))
-}
-
-/// [`decode_separated`] into an [`Output`].
+/// Decodes a delta whose literals are a separate block-coded stream (the operations only say
+/// how many of them come before each copy) into `out`.
 pub(crate) fn decode_separated_output(
     base: &[u8],
     data: &[u8],

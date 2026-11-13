@@ -2760,23 +2760,10 @@ pub(crate) fn decode(
     new_len: usize,
     cursor: usize,
 ) -> Result<Vec<u8>, Error> {
-    decode_into(base, data, new_len, cursor, Vec::new())
+    crate::codec::decode_plain(Vec::new(), new_len, |out| decode_output(base, data, new_len, cursor, out))
 }
 
-/// [`decode`] into `out`'s memory (its contents are dropped): a buffer the caller reuses is
-/// memory the process has touched already, where a new one takes a page fault every 4 KB.
-#[cfg(feature = "std")]
-pub(crate) fn decode_into(
-    base: &[u8],
-    data: &[u8],
-    new_len: usize,
-    cursor: usize,
-    out: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    crate::codec::decode_plain(out, new_len, |out| decode_output(base, data, new_len, cursor, out))
-}
-
-/// [`decode_into`] an [`crate::codec::Out`].
+/// Decodes a delta written by [`encode`] into an [`crate::codec::Out`].
 #[allow(clippy::too_many_lines)] // one loop over the operations, with its slots in locals
 pub(crate) fn decode_output(
     base: &[u8],
@@ -2815,7 +2802,9 @@ pub(crate) fn decode_output(
     let mut literals = Literals { context: t.literal_context, slots: [Slot::none(); CONTEXTS[LITERALS_GROUP]] };
     fill_slots(&mut literals.slots, &fitted, t, LITERALS_GROUP, left);
     let mut word_slots = words.then(|| WordLiterals::new(set, &fitted, left));
-    out.start(base, data.len(), new_len, approx.is_none());
+    // Approximate copies too: an exact one may be a hole, one with differences is placed in
+    // `buf` (below).
+    out.start(base, data.len(), new_len, true);
     let mut st = FastState::at(cursor);
     // Bytes still to decode (the output's length may count holes).
     let mut left = new_len;
@@ -2859,24 +2848,31 @@ pub(crate) fn decode_output(
         if len > left {
             return Err(Error::Corrupt);
         }
-        // Approximate copies make no holes: `buf` is all of the output.
-        let at = out.buf.len();
-        out.copy_from(base, st.base_offset(src), src, len)?;
-        if let Some(a) = approx.as_mut()
-            && let Some(offset) = st.base_offset(src)
-        {
-            let mut fields = FieldReader {
-                r: &mut r,
-                slots: &mut field_slots,
-            };
-            a.model.decode(
-                base,
-                offset,
-                &mut out.buf[at..],
-                at,
-                (&a.probs, &mut a.rc),
-                &mut fields,
-            )?;
+        // A base copy with differences is placed in `buf`, where they are applied; an exact one
+        // (its first decision says so, read first: nothing is read between) as any base copy.
+        let offset = st.base_offset(src);
+        let changed = match (approx.as_mut(), offset) {
+            (Some(a), Some(_)) => !a.model.exact(&a.probs, &mut a.rc),
+            _ => false,
+        };
+        match (approx.as_mut(), offset) {
+            (Some(a), Some(offset)) if changed => {
+                let (at, position) = (out.buf.len(), out.len());
+                out.copy_from_plain(base, Some(offset), src, len)?;
+                let mut fields = FieldReader {
+                    r: &mut r,
+                    slots: &mut field_slots,
+                };
+                a.model.decode(
+                    base,
+                    offset,
+                    &mut out.buf[at..],
+                    position,
+                    (&a.probs, &mut a.rc),
+                    &mut fields,
+                )?;
+            }
+            (_, offset) => out.copy_from(base, offset, src, len)?,
         }
         st.apply(src, len);
         left -= len;
@@ -3467,6 +3463,38 @@ mod tests {
         }
         let both = encode_approx(&base, &new, &ops, 0, true);
         assert_eq!(decode(&base, &both, new.len(), 0).ok(), Some(new));
+    }
+
+    /// Decoded with holes (for a writer), approximate copies give what decoding in memory gives:
+    /// a copy with differences is placed whole, exact ones are left out as holes, and a copy from
+    /// the new data reads back over them.
+    #[test]
+    #[allow(clippy::manual_assert_eq)] // hundreds of KB
+    fn approximate_layout_leaves_exact_copies_out() {
+        let (base, recompiled) = recompiled();
+        let rest = base.len() - 30_000;
+        let mut new = recompiled[..30_100].to_vec();
+        let mut ops = vec![(Some(Src::Rep(0)), 30_000), (None, 100)];
+        for k in 0..8 {
+            new.extend_from_slice(&base[30_000..]);
+            ops.push((Some(if k == 0 { Src::Rep(0) } else { Src::Base(30_000) }), rest));
+        }
+        // From inside the first exact copy, which is a hole.
+        let from = 40_100;
+        ops.push((Some(Src::Target(new.len() - from)), 5000));
+        new.extend_from_within(from..from + 5000);
+        new.extend_from_slice(&recompiled[..60]);
+        ops.push((None, 60));
+        for gaps in [false, true] {
+            let delta = encode_approx_in(&base, &new, &ops, 0, gaps);
+            assert_eq!(decode(&base, &delta, new.len(), 0).ok().as_ref(), Some(&new), "{gaps}");
+            let mut output = crate::codec::Output::new(true);
+            crate::codec::decode_in(&mut output, new.len(), |out| decode_output(&base, &delta, new.len(), 0, out))
+                .unwrap_or_else(|e| panic!("{gaps}: {e:?}"));
+            // The eight exact copies are holes but for their last 64 bytes; the first is not.
+            assert!(output.buf.len() <= 30_100 + 8 * 64 + 5000 + 60, "{gaps}: {}", output.buf.len());
+            assert!(output.pieces(&base).concat() == new, "{gaps}");
+        }
     }
 
     /// Literals coded in less than a bit each (a run of one byte) decode.

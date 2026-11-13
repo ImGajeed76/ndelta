@@ -990,9 +990,20 @@ pub(crate) trait Symbols {
 }
 
 impl Model {
-    /// Applies the differences to `out`, which holds the copied `base[src..]`, at output
-    /// position `at` (`out` is the copy alone). Not inlined into the fast layout's decoding
-    /// loop: inlined, it made the loop's other work slower (0.6% of light level 1 deltas).
+    /// Whether the next copy is exact: the first decision of its differences (none follow if
+    /// it is). Read before the copy is placed, so that an exact copy can be placed as any base
+    /// copy (a writer's hole); [`Model::decode`] then follows for one that is not.
+    #[inline]
+    pub(crate) fn exact(&mut self, probs: &[u32], rc: &mut crate::rc::Decoder<'_>) -> bool {
+        let exact = !rc.static_bit(probs[EXACT + usize::from(self.last_exact)]);
+        self.last_exact = exact;
+        exact
+    }
+
+    /// Applies the differences of a copy that is not exact ([`Model::exact`] said so) to `out`,
+    /// which holds the copied `base[src..]`, at output position `at` (`out` is the copy alone).
+    /// Not inlined into the fast layout's decoding loop: inlined, it made the loop's other work
+    /// slower (0.6% of light level 1 deltas).
     #[inline(never)]
     pub(crate) fn decode(
         &mut self,
@@ -1003,11 +1014,6 @@ impl Model {
         (probs, rc): (&[u32], &mut crate::rc::Decoder<'_>),
         fields: &mut impl Symbols,
     ) -> Result<(), Error> {
-        let exact = !rc.static_bit(probs[EXACT + usize::from(self.last_exact)]);
-        self.last_exact = exact;
-        if exact {
-            return Ok(());
-        }
         let len = out.len();
         #[cfg(feature = "knobs")]
         {

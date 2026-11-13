@@ -3149,40 +3149,6 @@ fn layout_code(layout: encode::Layout) -> u64 {
     }
 }
 
-#[cfg(feature = "std")]
-/// Decodes one segment of `len` bytes coded in `layout`.
-fn decode_segment(
-    base: &[u8],
-    body: &[u8],
-    layout: u64,
-    len: usize,
-    cursor: usize,
-    buffer: Vec<u8>,
-) -> Result<Vec<u8>, Error> {
-    #[cfg(feature = "knobs")]
-    let t0 = std::time::Instant::now();
-    let part = match layout {
-        LAYOUT_INLINE => codec::decode(base, body, len, cursor, buffer),
-        LAYOUT_SEPARATED => codec::decode_separated(base, body, len, cursor, buffer),
-        LAYOUT_FAST => fast::decode_into(base, body, len, cursor, buffer),
-        LAYOUT_SEGMENTED => archive_entry(base, body, len, cursor),
-        _ => Err(Error::Corrupt),
-    }?;
-    // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
-    // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to, and with
-    // `NDT_DSTAT=1` its decode counters (on one thread).
-    #[cfg(feature = "knobs")]
-    if tune::get("SEGTIME", 0) == 1 {
-        let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
-        std::eprintln!("SEGTIME {layout} {} {len} {} {mode} {}", body.len(), t0.elapsed().as_nanos(), tune::work::take());
-    }
-    // Both decoders (in memory and streaming) rely on this.
-    if part.len() != len {
-        return Err(Error::Corrupt);
-    }
-    Ok(part)
-}
-
 /// A group of segments holding a changed archive entry (inner layout `LAYOUT_SEGMENTED`): the
 /// base slice's length, then a delta of the group's bytes against `base[cursor..]` of that
 /// length, a container-layer delta wherever the entry was expanded.
@@ -3325,7 +3291,34 @@ fn decode_segment_into(base: &[u8], body: &[u8], layout: u64, len: usize, cursor
         }
         _ => Err(Error::Corrupt),
     }?;
-    if out.buf.written()? == len { Ok(()) } else { Err(Error::Corrupt) }
+    if out.written()? == len { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+/// Decodes one segment of `len` bytes coded in `layout` into a [`codec::Output`] in the memory
+/// of `buffer`, its long base copies left out as holes if `holes` (for a writer, which fills them
+/// from `base`). Not inlined: each of its callers would take a copy of all the layouts' decoders.
+#[cfg(feature = "std")]
+#[inline(never)]
+pub(crate) fn decode_segment_output(
+    base: &[u8],
+    body: &[u8],
+    (layout, len, cursor): (u64, usize, usize),
+    buffer: Vec<u8>,
+    holes: bool,
+) -> Result<codec::Output, Error> {
+    #[cfg(feature = "knobs")]
+    let t0 = std::time::Instant::now();
+    let mut output = codec::Output::reusing(buffer, holes);
+    codec::decode_in(&mut output, len, |out| decode_segment_into(base, body, layout, len, cursor, out))?;
+    // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
+    // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to, and with
+    // `NDT_DSTAT=1` its decode counters (on one thread).
+    #[cfg(feature = "knobs")]
+    if tune::get("SEGTIME", 0) == 1 {
+        let mode = if layout == LAYOUT_SEPARATED { read_varint(body).map_or(9, |(h, _)| h & 7) } else { 8 };
+        std::eprintln!("SEGTIME {layout} {} {len} {} {mode} {}", body.len(), t0.elapsed().as_nanos(), tune::work::take());
+    }
+    if output.len() == len { Ok(output) } else { Err(Error::Corrupt) }
 }
 
 /// Decodes the independent segments of a large delta in parallel, each straight into its place
@@ -3634,7 +3627,7 @@ pub(crate) fn decode_one_into(
             _ => Err(Error::Corrupt),
         }),
     };
-    // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment` prints its
+    // Research (`NDT_SEGTIME=1`): a delta coded as one stream, as `decode_segment_output` prints its
     // segments (`SEGTIME1`).
     #[cfg(feature = "knobs")]
     if tune::get("SEGTIME", 0) == 1 && layout != LAYOUT_SEGMENTED {
