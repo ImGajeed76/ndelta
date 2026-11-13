@@ -1316,7 +1316,7 @@ the same streams elsewhere. A candidate inside a skipped stream is skipped. A ca
 mark changes no stream found (the scan tries it and finds none, or it is inside a stream the
 scan takes) takes whichever mark codes shorter, and encoders write the form with fewer bytes
 (form 0 on a tie). Level 2 writes a skip list where its rule weighs the decoding time saved
-above the list's bytes.
+above the list's bytes, level 3 wherever there are such streams.
 Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no

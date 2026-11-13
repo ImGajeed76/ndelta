@@ -1497,12 +1497,13 @@ fn write_remaps(
 ///
 /// At level 2 the base streams the new data holds byte for byte are left compressed
 /// ([`skipped`]) where the level's rule says the decoding time that saves is worth the bytes of
-/// their ranges ([`skips_pay`]); else the delta is coded again without them. Not at level 3
-/// (coordinator's decision 2026-11-08): the delta coded twice where they did not pay took office
-/// documents' encode to 1.6-1.9x; it needs a decision before the encode.
+/// their ranges ([`skips_pay`]); else the delta is coded again without them. Level 3 skips them
+/// always, without weighing and so without a second coding ([`skipped`] decides before the inner
+/// coding; research `NDT_L3SKIP=0`: not at level 3).
 pub(crate) fn encode(base: &[u8], new: &[u8], options: Options, png: bool, budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), bool> {
     let _phase = crate::phases::enter("container", crate::phases::key(&[], &[u64::from(png)]));
-    let skips = options.tuned().level == 2 && budget.is_some() && crate::tune::get("SKIPS", 1) != 0;
+    let level = options.tuned().level;
+    let skips = (level == 2 && budget.is_some() || level == 3 && crate::tune::get("L3SKIP", 1) == 1) && crate::tune::get("SKIPS", 1) != 0;
     let failed = |e| match e {
         Failed::Png(png) => png,
         Failed::Retry => false,
@@ -3020,7 +3021,9 @@ mod tests {
         ]
         .concat();
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 16 | 32]);
+        // The unchanged entry is left compressed (level 3 skips: scan flag 256).
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        assert_eq!(crate::read_varint(&delta[1..]).unwrap().0, 16 | 32 | super::Scan::SKIPS);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
     }
 
@@ -3040,11 +3043,12 @@ mod tests {
         let (flags, _) = crate::read_varint(&delta[1..]).unwrap();
         assert!(flags & super::Scan::SKIPS != 0, "{flags}");
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
-        // Levels 3 and 5 write no ranges.
-        for level in [3, 5] {
-            let other = crate::encode_with(&base, &new, crate::Options::level(level));
-            assert_eq!(crate::read_varint(&other[1..]).unwrap().0 & super::Scan::SKIPS, 0, "level {level}");
-        }
+        // Level 3 writes them too, without weighing them; level 5 writes none.
+        let other = crate::encode_with(&base, &new, crate::Options::level(3));
+        assert!(crate::read_varint(&other[1..]).unwrap().0 & super::Scan::SKIPS != 0);
+        assert_eq!(crate::decode(&base, &other).unwrap(), new);
+        let other = crate::encode_with(&base, &new, crate::Options::level(5));
+        assert_eq!(crate::read_varint(&other[1..]).unwrap().0 & super::Scan::SKIPS, 0);
         for i in 1..delta.len().min(48) {
             for flip in [1u8, 0x80, 0xff] {
                 let mut bad = delta.clone();
@@ -3205,7 +3209,9 @@ mod tests {
         changed[2].splice(500..500, b"a new sentence ".iter().copied());
         let (base, new) = (pdf(&pages), pdf(&changed));
         let delta = crate::encode(&base, &new);
-        assert_eq!(&delta[..2], &[super::CONTAINER_SCAN_BYTE, 2 | 16]);
+        // The unchanged pages' streams are left compressed (level 3 skips: scan flag 256).
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        assert_eq!(crate::read_varint(&delta[1..]).unwrap().0, 2 | 16 | super::Scan::SKIPS);
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
         let plain = crate::encode_one(&base, &new, crate::Options::default().containers(false));
