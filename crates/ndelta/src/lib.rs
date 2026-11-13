@@ -1712,10 +1712,11 @@ const BASE64_BYTE: u8 = 0x70;
 /// (its matches reach into the base, as `zstd --patch-from` writes; see [`zstd_after`]).
 const ZSTD_AFTER_BYTE: u8 = 0x90;
 
-/// Whether `delta` starts with a container layer (versions 1–3), for decoders built without
-/// the `containers` feature, and [`describe`].
+/// Whether `delta` starts with a container layer (version 3; versions 1 and 2, `0x10` and
+/// `0x30`, are retired and refused as unsupported), for decoders built without the
+/// `containers` feature, and [`describe`].
 fn container_layer(delta: &[u8]) -> bool {
-    matches!(delta.first(), Some(&(0x10 | 0x30 | 0x40)))
+    delta.first() == Some(&0x40)
 }
 
 /// The data of a delta of a layer that transforms its inputs (fonts, base64), if it is one.

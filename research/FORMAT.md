@@ -16,9 +16,9 @@ version, or not an ndelta delta); `0x00` is kept for a longer tag in later versi
 | `xxxxxx10` | core delta, coded: the byte starts its varint header (below) |
 | `xxxxx100` | history reference: one version `2 + (byte >> 3)` back (2-33), then any delta, or nothing (below) |
 | `0x08` | history layer: several earlier versions (below) |
-| `0x10` | container layer, version 1 (below) |
+| `0x10` | retired (container layer, version 1): refused as an unsupported version, never reused |
 | `0x20` | filter layer, version 1 (below) |
-| `0x30` | container layer, version 2: with xz streams (below) |
+| `0x30` | retired (container layer, version 2): refused as an unsupported version, never reused |
 | `0x40` | container layer, version 3: scan named by flags (below) |
 | `0x50` | level 0, raw operations (below) |
 | `0x60` | level 0, raw operations in segments (below) |
@@ -720,10 +720,14 @@ then a complete delta (from its version byte on) of the group's bytes against th
 decoded as a delta of its own against `base[cursor..cursor + length]`; encoders use it for a
 deflated zip entry whose counterpart lies in that slice, with a container-layer delta inside.
 
-## Container layer (`0x10`)
+## Container layer (`0x40`; versions 1 and 2, `0x10` and `0x30`, retired)
+
+Encoders write version 3 (`0x40`, below) with its flags, `0` included; decoders refuse a delta
+starting with `0x10` or `0x30` as an unsupported version. Versions 1 and 2 stay described here
+because version 3 is defined by its differences from them.
 
 Deltas of the contents of compressed containers: gzip members and zip entries (as in `.tar.gz`,
-`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x10`.
+`.jar`, `.apk`, `.docx`, `.whl`). Optional: decoders built without it refuse `0x40`.
 
 **Deflate streams of a byte string.** Scanning from position 0, at each position `i` holding
 `1f 8b 08` with flag bits 5–7 clear (gzip), or `PK 03 04` with compression method 8 (zip local
@@ -1321,7 +1325,7 @@ mark changes no stream found (the scan tries it and finds none, or it is inside 
 scan takes) takes whichever mark codes shorter, and encoders write the form with fewer bytes
 (form 0 on a tie). Level 2 writes a skip list where its rule weighs the decoding time saved
 above the list's bytes, level 3 wherever there are such streams.
-Other bits are invalid. Encoders write version 1 or 2 when their flags (0, or xz only) suffice.
+Other bits are invalid. Encoders write version 3 whatever the flags (versions 1 and 2 are retired).
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
 dictionary, window at most 2 GiB) that decodes completely within the plain-text limits (at

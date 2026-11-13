@@ -30,22 +30,14 @@ use ndelta_deflate::correct;
 #[cfg(not(feature = "corrections"))]
 use crate::correct_stub as correct;
 
-/// First byte of a container delta (version 1 of this layer: deflate streams); an ordinary
-/// delta follows its header.
-pub(crate) const CONTAINER_BYTE: u8 = 0x10;
-/// First byte of a container delta whose scan also expands xz streams (version 2).
-pub(crate) const CONTAINER_XZ_BYTE: u8 = 0x30;
-
-/// First byte of a container delta whose scan is named by a varint of flags after it
-/// (version 3): [`Scan::XZ`], [`Scan::PDF`], [`Scan::PNG`].
+/// First byte of a container delta, its scan named by a varint of flags after it (version 3):
+/// [`Scan::XZ`], [`Scan::PDF`], [`Scan::PNG`]. Versions 1 (`0x10`, flags 0) and 2 (`0x30`, xz
+/// only) are retired: decoders refuse them as an unsupported version, and the bytes stay unused.
 pub(crate) const CONTAINER_SCAN_BYTE: u8 = 0x40;
 
 /// Whether `delta` starts with a container layer.
 pub(crate) fn is_layer(delta: &[u8]) -> bool {
-    matches!(
-        delta.first(),
-        Some(&(CONTAINER_BYTE | CONTAINER_XZ_BYTE | CONTAINER_SCAN_BYTE))
-    )
+    delta.first() == Some(&CONTAINER_SCAN_BYTE)
 }
 
 /// What the scan for streams includes besides gzip members and zip entries.
@@ -1435,22 +1427,13 @@ fn scan_both(base: &[u8], new: &[u8], wanted: Scan, threads: usize) -> (Vec<Stre
 type Expanded = (usize, Kind, usize, usize);
 
 fn write_header(out: &mut Vec<u8>, new_len: usize, manifest: &[Expanded], scan: Scan, skips: &[u8]) {
-    let version2 = scan != Scan::default();
-    match scan.flags() {
-        0 => out.push(CONTAINER_BYTE),
-        Scan::XZ => out.push(CONTAINER_XZ_BYTE),
-        flags => {
-            out.push(CONTAINER_SCAN_BYTE);
-            write_varint(out, flags);
-        }
-    }
+    out.push(CONTAINER_SCAN_BYTE);
+    write_varint(out, scan.flags());
     write_varint(out, new_len as u64);
     write_varint(out, manifest.len() as u64);
     for &(gap, kind, plain, corrections) in manifest {
         write_varint(out, gap as u64);
-        if version2 {
-            out.push(kind as u8);
-        }
+        out.push(kind as u8);
         write_varint(out, plain as u64);
         write_varint(out, corrections as u64);
     }
@@ -2454,22 +2437,10 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
 /// The scan a container delta names, and where its header goes on.
 fn read_scan(delta: &[u8]) -> Result<(Scan, usize), Error> {
     let mut pos = 1;
-    let scan = match delta.first() {
-        Some(&CONTAINER_BYTE) => Scan::default(),
-        Some(&CONTAINER_XZ_BYTE) => Scan {
-            xz: true,
-            pdf: false,
-            png: false,
-            zlib: false,
-            correct: false,
-            follow: false,
-            zstd: false,
-            big: false,
-            skips: false,
-        },
-        Some(&CONTAINER_SCAN_BYTE) => Scan::from_flags(read_varint_at(delta, &mut pos)?)?,
-        _ => return Err(Error::Corrupt),
-    };
+    if delta.first() != Some(&CONTAINER_SCAN_BYTE) {
+        return Err(Error::Corrupt);
+    }
+    let scan = Scan::from_flags(read_varint_at(delta, &mut pos)?)?;
     if scan.xz && !cfg!(feature = "xz") {
         return Err(Error::MissingFeature("xz"));
     }
@@ -2531,7 +2502,6 @@ pub(crate) fn decode(
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
     let (scan, mut pos) = read_scan(delta)?;
-    let version2 = scan != Scan::default();
     let new_len = read_usize(delta, &mut pos)?;
     if new_len > limit {
         return Err(Error::TooLarge);
@@ -2540,7 +2510,7 @@ pub(crate) fn decode(
     let mut manifest = Vec::new();
     for _ in 0..count {
         let gap = read_usize(delta, &mut pos)?;
-        let kind = if version2 {
+        let kind = {
             let kind = *delta.get(pos).ok_or(Error::Truncated)?;
             pos += 1;
             match kind {
@@ -2557,9 +2527,6 @@ pub(crate) fn decode(
                 10 if scan.zlib => Kind::ZlibFollowed,
                 _ => return Err(Error::Corrupt),
             }
-        } else {
-            // Version 1: every stream with preflate's corrections.
-            return Err(Error::UnsupportedVersion);
         };
         let plain = read_usize(delta, &mut pos)?;
         let corrections = read_usize(delta, &mut pos)?;
@@ -2929,6 +2896,25 @@ mod tests {
         }
     }
 
+    // Versions 1 and 2 of the container layer (0x10, 0x30) are retired: the encoder writes 0x40
+    // with flags, and a delta starting with either old tag is refused as unsupported, never
+    // decoded.
+    #[test]
+    fn retired_container_tags_are_refused() {
+        let base = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &text(2, 4_000))].concat();
+        let mut changed = text(2, 4_000);
+        changed[100] ^= 1;
+        let new = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &changed)].concat();
+        let delta = crate::encode(&base, &new);
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        for tag in [0x10u8, 0x30] {
+            let mut old = delta.clone();
+            old[0] = tag;
+            assert!(matches!(crate::decode(&base, &old), Err(crate::Error::UnsupportedVersion)), "{tag:#x}");
+            assert!(crate::decoded_len(base.len(), &old).is_err(), "{tag:#x}");
+        }
+    }
+
     // The candidates are the signatures `may_start` accepts, gzip headers with names, comments
     // and extra fields included, at every kind of scan and near the data's end.
     #[test]
@@ -3169,7 +3155,8 @@ mod tests {
             let base = xz_deflate(&old, params, 2).unwrap();
             let target = xz_deflate(&new, params, 2).unwrap();
             let delta = crate::encode_one(&base, &target, crate::Options::level(4));
-            assert_eq!(delta[0], super::CONTAINER_XZ_BYTE, "{params:?}");
+            let xz = |d: &[u8]| d[0] == super::CONTAINER_SCAN_BYTE && crate::read_varint(&d[1..]).unwrap().0 & super::Scan::XZ != 0;
+            assert!(xz(&delta), "{params:?}");
             assert!(delta.len() < 2_000, "{params:?}: {}", delta.len());
             assert_eq!(crate::decode(&base, &delta).unwrap(), target);
             assert_eq!(
@@ -3178,11 +3165,11 @@ mod tests {
             );
             // The default level leaves xz streams alone.
             let quick = crate::encode(&base, &target);
-            assert_ne!(quick[0], super::CONTAINER_XZ_BYTE);
+            assert!(!xz(&quick));
             assert_eq!(crate::decode(&base, &quick).unwrap(), target);
             // So does `Options::xz(false)`, for receivers without the `xz` feature.
             let without = crate::encode_one(&base, &target, crate::Options::level(5).xz(false));
-            assert!(!matches!(without[0], super::CONTAINER_XZ_BYTE | super::CONTAINER_SCAN_BYTE));
+            assert_ne!(without[0], super::CONTAINER_SCAN_BYTE);
             assert_eq!(crate::decode(&base, &without).unwrap(), target);
             for i in (1..delta.len()).step_by(7) {
                 let mut bad = delta.clone();
