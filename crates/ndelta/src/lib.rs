@@ -2154,11 +2154,9 @@ const ARM64_FILTER_WORK: usize = 41;
 /// (antennapod classes3: measured 1.11x).
 const DEX_LAYER_WORK: u64 = 60;
 
-/// Everything of [`encode_with`] but the coding of filtered inputs.
-fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
-    if options.tuned().level == 0 {
-        return Unfiltered::Done((encode_raw(base, new, options, false), None));
-    }
+/// The filter [`unfiltered`] tries at `options`' level ([`filter::choice`]), with level 4's rules
+/// and Go's function table above the default level.
+fn filter_choice(base: &[u8], new: &[u8], options: Options) -> Option<filter::Choice> {
     let choice = filter::choice(base, new, options.tuned().level, options.jvm_maps())
         // Level 4 (level 5's parse once) is for faster encodes: not the ARM64 code with the
         // table filters, which costs an encode more; and of an ARM64 image's two filters, the
@@ -2166,6 +2164,25 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // not both to compare (14 ARM64 tuning pairs at level 4: the same size at the median,
         // +1.5% at most, for 0.56-0.78x the encode; exec round 74).
         .map(|c| if options.single { filter::fallback(c, base, new).unwrap_or(filter::Choice { filter: c.filter & !filter::ARM64_CODE, ..c }) } else { c });
+    // Go's function table from level 4 up too ([`filter::with_go`]), without the ARM64 code
+    // filter, which the format does not pair with it. Research: `NDT_GOABOVE=0` up to the default
+    // level only.
+    if options.tuned().level > DEFAULT_LEVEL && tune::get("GOABOVE", 1) == 1 {
+        let tables = choice.map(|c| filter::Choice { filter: c.filter & !filter::ARM64_CODE, ..c });
+        let go = filter::with_go(tables, base, new);
+        if go.is_some_and(|g| g.filter & filter::GO_FUNCS != 0) {
+            return go;
+        }
+    }
+    choice
+}
+
+/// Everything of [`encode_with`] but the coding of filtered inputs.
+fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
+    if options.tuned().level == 0 {
+        return Unfiltered::Done((encode_raw(base, new, options, false), None));
+    }
+    let choice = filter_choice(base, new, options);
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
     if choice.is_some_and(|c| c.filter == filter::DEX)
         && let Some((maps, remapped)) = dex::maps(base, new)

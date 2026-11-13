@@ -1038,6 +1038,15 @@ fn stored_layer_deltas_decode_and_are_written_again() {
     }
 }
 
+/// A Go program's level 5 delta without Go's function table (no filter), written before levels
+/// above the default took the table too (exec round 77), still decodes.
+#[test]
+fn stored_go_level5_delta_without_the_table_decodes() {
+    let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "go-functab").unwrap();
+    let stored = std::fs::read(golden("go-functab-plain-5.delta")).unwrap();
+    assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+}
+
 /// DEX deltas of filter 3, written before filter 9 rewrote annotations too, and of filter 9,
 /// written before filter 10 moved offsets too, still decode.
 #[test]

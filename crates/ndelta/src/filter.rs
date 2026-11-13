@@ -2010,8 +2010,10 @@ impl Choice {
 
 /// The filter that may help `base` and `new` at `level`, if any: the DEX one for DEX files
 /// (if `jvm`), else a table filter, with Go's function table if both are Go binaries, up to
-/// the default level (above it the approximate copies predict moved offsets better: 3 of 15
-/// Go pairs larger at level 5, up to 4.8%, against the table filter alone).
+/// the default level; above it the encoder adds Go's table after its own rules ([`with_go`]).
+/// It was left out there when the approximate copies predicted moved offsets better (3 of 15
+/// Go pairs larger at level 5, up to 4.8%, against the table filter alone); on today's codec
+/// it is smaller at levels 4-6 on every Go tuning program (47 pairs, exec round 77).
 pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Choice> {
     // Research: `NDT_NOFILTER=1` no filter (the deltas filters are weighed against).
     if crate::tune::get("NOFILTER", 0) == 1 {
@@ -2073,6 +2075,20 @@ fn addend_bits(base: &[u8], new: &[u8], rela: bool) -> u64 {
     (u64::from(holds_addends(base)) * ADDENDS) | (u64::from(holds_addends(new)) * (ADDENDS << 1))
 }
 
+/// `choice` with Go's function table added where both inputs are Go binaries and the format
+/// allows the combination: above the default level, where [`choice`] leaves it out
+/// ([`crate::Options`] levels 4-6, exec round 77).
+pub(crate) fn with_go(choice: Option<Choice>, base: &[u8], new: &[u8]) -> Option<Choice> {
+    if choice.is_some_and(|c| c.filter & GO_FUNCS != 0 || c.filter == DEX) || !(executable(base) && executable(new)) {
+        return choice;
+    }
+    let Some(go) = go_header(base).zip(go_header(new)).map(|(a, b)| [a, b]) else { return choice };
+    let c = Choice { filter: choice.map_or(0, |c| c.filter) | GO_FUNCS, go };
+    let mut v = Vec::new();
+    write(c, &mut v);
+    if split(&v).is_ok() { Some(c) } else { choice }
+}
+
 /// The filter whose delta `choice`'s must beat where it can lose, if not the plain delta: the
 /// unwind tables' for ARM64 images that have them. The ARM64 filter wins after large code
 /// changes, the unwind tables after small ones (zellij 0.45.1 at level 5: heavy update +1.8%
@@ -2080,6 +2096,13 @@ fn addend_bits(base: &[u8], new: &[u8], rela: bool) -> u64 {
 pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice> {
     if choice.filter & ARM64_CODE != 0 {
         return Some(Choice { filter: choice.filter & !ARM64_CODE, go: [0; 2] });
+    }
+    // Go's function table with the ARM64 filter (which can lose), against that filter alone
+    // rather than the plain delta: where the approximate copies predict the moved offsets,
+    // the ARM64 filter alone won (fzf ARM64 0.74.4 -> 0.74.5 at level 4: 64,667 bytes against
+    // 73,813 plain and 76,043 with the Go table). Research: `NDT_GOFB=0` against the plain delta.
+    if choice.filter & GO_FUNCS != 0 && table_filter(choice.filter) == ARM64 && crate::tune::get("GOFB", 1) == 1 {
+        return Some(Choice { filter: choice.filter & !GO_FUNCS, go: [0; 2] });
     }
     if choice.filter != ARM64 || crate::tune::get("UNWIND", 1) != 1 {
         None
