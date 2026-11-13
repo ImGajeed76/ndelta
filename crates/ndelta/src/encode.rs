@@ -5370,13 +5370,14 @@ impl<'a> Shared<'a> {
     }
 
     /// The base index's step for [`Parser::dead_end`], 0 where the level parses greedily or scans,
-    /// and at levels 4-6 ([`Config::approx_priced`]), whose parse also finds copies through the
-    /// suffix array and the long indexes, which the check does not consult (research
+    /// and at levels 4-6: their parse ([`Config::approx_priced`]) also finds copies through the
+    /// suffix array and the long indexes, which the check does not consult, and the lower levels'
+    /// bodies they code ([`Config::fallback`]) were never measured with it (research
     /// `NDT_STRETCH=0`: never; `2`: at levels 4-6 too).
     fn stretch_step(&self, cfg: Config) -> usize {
         let on = match crate::tune::get("STRETCH", 1) {
             0 => false,
-            1 => !cfg.approx_priced,
+            1 => !cfg.approx_priced && !cfg.fallback,
             _ => true,
         };
         if cfg.greedy || cfg.scan || !on { 0 } else { self.index_step.max(1) }
