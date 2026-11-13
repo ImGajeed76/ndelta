@@ -2460,10 +2460,10 @@ fn changed_places(a: &[u8], b: &[u8], limit: usize) -> usize {
 }
 
 /// A delta without its version byte, no larger than the next lower level's: the levels above
-/// the default parse differently, not strictly better, so each also tries the one below, but
-/// level 4, level 5's parse once (`Options::single`). The default does not, to keep its speed,
-/// nor level 2, whose deltas are for fast decoding (level 1's of a CSV were smaller but decoded
-/// half as fast).
+/// the default parse differently, not strictly better, so each also tries the ones below (levels 5
+/// and 6 not level 4's parse, [`level4_inside`]), but level 4, level 5's parse once
+/// (`Options::single`). The default does not, to keep its speed, nor level 2, whose deltas are
+/// for fast decoding (level 1's of a CSV were smaller but decoded half as fast).
 fn encode_at_least_as_small(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     encode_at_least_as_small_timed(base, new, options).0
 }
@@ -2474,28 +2474,47 @@ fn encode_at_least_as_small_timed(base: &[u8], new: &[u8], options: Options) -> 
     encode_chain(base, new, options, None)
 }
 
-/// How level 5 or 6 (`level`, coding its own chain, [`encode_chain`]) holds level 4's delta for
-/// `new`: 1, level 4's own delta, weighed with the chain's bodies at the level's cap
-/// ([`encode::Config::chosen_body`]), instead of a body of the internal level 4; 0, the internal
-/// level 4's body as before. Text takes 1: its level 4 parse is level 5's own, so the delta costs
-/// its coding only (core rounds 34-35, 860 text tuning pairs: level 5 encodes in 0.83 of the time
-/// per pair, level 6 in 0.92, total size unchanged). Where the bodies' times are modelled the cap
-/// may keep a faster, larger body, as between the chain's own bodies; layers above the chain
-/// (words, containers) choose apart, so a public level 5 can still be larger than level 4. Other data takes 0: there level 4's delta needs a parse of its own
-/// (level 5 prices binary literals for the mixed models: executables' level 5 encode +20%, fonts'
-/// +7%, for the same sizes). With `knobs`, `NDT_L5L4` / `NDT_L6L4` choose: 0, 1, 2 (level 4's own
-/// delta beside the internal level 4 body), 3 (the rule above, the default), 4 (as 2 for text, as
-/// 0 for other data).
-fn level4_inside(new: &[u8], level: u8, own: bool) -> usize {
+/// How level 5 or 6 (coding its own chain, [`encode_chain`]) holds level 4's delta.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level4 {
+    /// Not at all: the chain goes from level 5 straight to the default level.
+    Neither,
+    /// Level 4's own delta, weighed with the chain's bodies at the level's cap
+    /// ([`encode::Config::chosen_body`]).
+    Own,
+    /// A body of the internal level 4 in the chain, as a level of its own.
+    Body,
+    /// Both (research).
+    Both,
+}
+
+/// How level 5 or 6 (`level`) holds level 4's delta for `new` ([`Level4`]). Text: level 4's own
+/// delta ([`Level4::Own`]), as its level 4 parse is level 5's own, so the delta costs its coding
+/// only (core rounds 34-35, 860 text tuning pairs: level 5 encodes in 0.83 of the time per pair,
+/// level 6 in 0.92, total size unchanged). Where the bodies' times are modelled the cap may keep a
+/// faster, larger body, as between the chain's own bodies; layers above the chain (words,
+/// containers) choose apart, so a public level 5 can still be larger than level 4. Other data:
+/// not at all ([`Level4::Neither`]), as there level 4's delta needs a parse of its own (level 5
+/// prices binary literals for the mixed models) and it rarely won, by little (core round 41:
+/// executables' level 5 encodes in 0.74 of the time, fonts' in 0.83, the median size unchanged;
+/// of 172 tuning fonts at level 5, 6 larger, 3 by over 2%, one CJK font by 16.5%). With `knobs`, `NDT_L5L4` / `NDT_L6L4`
+/// choose: 0 [`Level4::Body`], 1 [`Level4::Own`], 2 [`Level4::Both`], 3 (the rule above, the
+/// default), 4 (as 2 for text, as 0 for other data), 5 (as 1 for text, as 0 for other data: the
+/// rule before round 41), 6 [`Level4::Neither`].
+fn level4_inside(new: &[u8], level: u8, own: bool) -> Level4 {
     let knob = match level {
         5 if own => tune::get("L5L4", 3),
         6 if own => tune::get("L6L4", 3),
         _ => 0,
     };
+    let text = || encode::looks_textual(new);
     match knob {
-        3 => usize::from(encode::looks_textual(new)),
-        4 => 2 * usize::from(encode::looks_textual(new)),
-        mode => mode,
+        1 => Level4::Own,
+        2 => Level4::Both,
+        3 | 5 if text() => Level4::Own,
+        3 | 6 => Level4::Neither,
+        4 if text() => Level4::Both,
+        _ => Level4::Body,
     }
 }
 
@@ -2530,14 +2549,14 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     }
     // Research (level 4 trial): `NDT_FALLBACK=0` tries no lower level, `NDT_FALLBACK=3` goes
     // straight to level 3.
-    // Levels 5 and 6 of text weigh level 4's own delta (coded below, from their parses) instead of
-    // the internal level 4's body: level 5's chain is 5, 3, level 6's 6, 5, 3 ([`level4_inside`]).
+    // Levels 5 and 6 code no body of the internal level 4: level 5's chain is 5, 3, level 6's
+    // 6, 5, 3; text weighs level 4's own delta (coded below, from their parses) ([`level4_inside`]).
     let mode = level4_inside(new, level, !options.single);
-    let four = mode > 0;
+    let four = matches!(mode, Level4::Own | Level4::Both);
     if !options.single {
         loop {
             let last = chain[chain.len() - 1].level.min(Options::MAX_LEVEL);
-            if mode == 1 && last == 5 {
+            if matches!(mode, Level4::Own | Level4::Neither) && last == 5 {
                 chain.push(options.lower(DEFAULT_LEVEL));
                 break;
             }
