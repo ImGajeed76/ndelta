@@ -5369,10 +5369,17 @@ impl<'a> Shared<'a> {
         indexed.min(self.changed + TARGET_SPAN_SLACK)
     }
 
-    /// The base index's step for [`Parser::dead_end`], 0 where the level parses greedily or scans
-    /// (research `NDT_STRETCH=0`: always 0).
+    /// The base index's step for [`Parser::dead_end`], 0 where the level parses greedily or scans,
+    /// and at levels 4-6 ([`Config::approx_priced`]), whose parse also finds copies through the
+    /// suffix array and the long indexes, which the check does not consult (research
+    /// `NDT_STRETCH=0`: never; `2`: at levels 4-6 too).
     fn stretch_step(&self, cfg: Config) -> usize {
-        if cfg.greedy || cfg.scan || crate::tune::get("STRETCH", 1) == 0 { 0 } else { self.index_step.max(1) }
+        let on = match crate::tune::get("STRETCH", 1) {
+            0 => false,
+            1 => !cfg.approx_priced,
+            _ => true,
+        };
+        if cfg.greedy || cfg.scan || !on { 0 } else { self.index_step.max(1) }
     }
 
     /// The optimal or greedy parser for the segment `new`, which begins at `start` in the new
