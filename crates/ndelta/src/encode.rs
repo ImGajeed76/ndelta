@@ -7488,6 +7488,9 @@ pub(crate) struct Work {
     predicted: bool,
     /// Entries of the context-mixing model's tables (level 6 text, [`crate::cm`]); 0 without it.
     cm_tables: u64,
+    /// Literals in the mixed models without order-2 contexts (binary data, levels 5-6), and
+    /// whether by context mixing ([`MIXED_BINARY_COSTS`]).
+    binary_mixed: (bool, bool),
     approx: crate::approx::Work,
     /// The fast layout's tables.
     tables: crate::fast::TableWork,
@@ -7513,6 +7516,7 @@ impl Work {
             clusters: false,
             predicted: false,
             cm_tables: 0,
+            binary_mixed: (false, false),
             approx: crate::approx::Work::default(),
             tables: crate::fast::TableWork::default(),
         }
@@ -7540,7 +7544,18 @@ impl Work {
         let cm_tables = if models.cm && layout == CostLayout::InlineModels { 1 << crate::cm::table_bits(new.len()) } else { 0 };
         #[cfg(not(feature = "cm"))]
         let cm_tables = 0;
-        Self { cm_tables, ..Self::of(ops, base.len(), new.len()).with_layout(layout) }
+        Self { cm_tables, ..Self::of(ops, base.len(), new.len()).with_layout(layout) }.mixing(models)
+    }
+
+    /// The same, its literals coded as `models` code them: the mixed models without order-2
+    /// contexts where its layout codes literals inline.
+    fn mixing(self, models: InlineModels) -> Self {
+        let inline = matches!(
+            self.layout,
+            CostLayout::Inline | CostLayout::InlineApprox | CostLayout::InlineBinary | CostLayout::InlineBinaryApprox
+        );
+        let mixed = inline && models.mixed && !models.order2;
+        Self { binary_mixed: (mixed, mixed && models.cm), ..self }
     }
 
     /// [`Work::cost`] but for the start of the decoding and its base: a segment's share.
@@ -7592,6 +7607,11 @@ impl Work {
                 0
             }
             + if self.cm_tables > 0 { CM_COSTS[0] * self.literals + CM_COSTS[1] * self.cm_tables + CM_COSTS[2] } else { 0 }
+            + match self.binary_mixed {
+                (true, false) => MIXED_BINARY_COSTS[0] * self.literals,
+                (true, true) => MIXED_BINARY_COSTS[1] * self.literals + MIXED_BINARY_COSTS[2],
+                (false, _) => 0,
+            }
             + dot(&approx, &units)
             + dot(&TABLE_COSTS, &tables))
             / COST_SCALE
@@ -7724,6 +7744,18 @@ const WORDS_COSTS: [u64; 2] = [85, 45];
 /// and per segment. Context-mixing deltas predicted 0.15x -> 0.91x of their measured time
 /// (core round 16), 0.83x median, p10-p90 0.51-1.33 (round 19, out of fold).
 const CM_COSTS: [u64; 3] = [34_668, 5, 7_522_014];
+/// The mixed models' costs on binary data (no order-2 contexts) beyond its row's: per literal
+/// without context mixing, per literal with it, and per segment with it (the tables, sized to
+/// the output but stored packed as touched, cost nothing measurable per entry). Fitted with the
+/// rest of the model kept to one-thread decoding cycles (least of 3) of 511 level 5 and 6 deltas
+/// (with and without context mixing) of 76 executable pairs of 41 programs, 153 font pairs of 82
+/// families and 2 DEX pairs of the tuning sets, out of fold by program (LOG 2026-11-14 hist
+/// consolidation C3): executables predicted/measured
+/// at level 6 0.49x -> 1.02x (median; |log| 0.76 -> 0.10), fonts 0.94x -> 0.99x (0.73 -> 0.41);
+/// context mixing's own cost (level 6 against level 6 without it, 27 Android apps' DEX files, not
+/// fitted) 1.13x. Before, binary data's literals were priced as without the mixed models, or
+/// with text's order-2 seeding (64 KB of sample: small font deltas 4x their time).
+const MIXED_BINARY_COSTS: [u64; 3] = [4_956, 28_942, 5_266_272];
 /// The mixed models' seeding per base byte they learn from (at most
 /// [`crate::codec::O2_SAMPLE`]): their order-2 contexts start from what followed each byte pair
 /// there: 1.6 M cycles with a 64 KB sample (with the row's seeding), where a 40-byte delta's
@@ -8109,7 +8141,9 @@ fn cost_layout(coded: &[u8], layout: Layout, models: InlineModels) -> CostLayout
                 // The decoder's loop: binary contexts, mixed literals, else the plain one (also
                 // for exact target distances or dictionary words alone).
                 Some(mode) if mode.inline() && models.binary => CostLayout::InlineBinary,
-                Some(mode) if mode.inline() && models.mixed => CostLayout::InlineModels,
+                // Text's mixed models (order-2 contexts); binary data's are priced apart
+                // ([`Work::mixing`]).
+                Some(mode) if mode.inline() && models.mixed && models.order2 => CostLayout::InlineModels,
                 Some(mode) if mode.inline() => CostLayout::Inline,
                 Some(LiteralMode::Diffs) if models.exact_targets => CostLayout::SeparatedDiffs,
                 _ => CostLayout::Separated,
@@ -8780,7 +8814,8 @@ fn encode_approximate(
         // As `Approx::predicting` sets it.
         predicted: models.predicted && mode != LiteralMode::ApproximateClusters,
         ..Work::of(ops, base.len(), new.len())
-    };
+    }
+    .mixing(models);
     let limits = Limits { size: limit, time: stop.map(|stop| (work, stop)) };
     let (coded, approx) = write_separated(base, new, ops, &bytes, mode, cursor, limits, models)?;
     Some(Approximate { coded, work: Work { approx, ..work } })
