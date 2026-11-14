@@ -1059,6 +1059,20 @@ fn stored_filter3_and_9_dex_deltas_decode() {
     }
 }
 
+/// A DEX delta (filter 10, the one encoders write) gives its size and layers without decoding:
+/// both skip its maps (they had read them as the inner delta: `ndelta info` called it corrupt).
+#[test]
+fn dex_deltas_tell_their_size_and_layers() {
+    let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
+    assert_eq!(delta[..2], [0x20, 10]);
+    assert_eq!(ndelta::decoded_len(base.len(), &delta).unwrap(), new.len());
+    let (layers, features, back) = ndelta::describe(base.len(), &delta).unwrap();
+    assert_eq!(back, 1);
+    assert!(layers.iter().any(|l| l.contains("DEX references")), "{layers:?}");
+    assert!(features.contains(&"jvm"), "{features:?}");
+}
+
 /// Large binary data in segments and through the stream encoder, and large text parsed in
 /// windows: the same stored bytes from 1, 2, 4, 8 and 16 threads (the plan is cut for logical
 /// jobs, not for the threads), on every platform the tests run on.

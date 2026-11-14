@@ -1351,7 +1351,7 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
             #[cfg(not(feature = "containers"))]
             return Err(Error::MissingFeature("containers"));
         }
-        let inner = if choice == filter::DEX || choice == filter::DEX_VALUES {
+        let inner = if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
             let (len, used) = read_varint(inner)?;
             let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
             inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
@@ -1443,7 +1443,7 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
                 need(&mut features, "jvm");
                 break;
             }
-            d = if f == filter::DEX || f == filter::DEX_VALUES {
+            d = if matches!(f, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
                 need(&mut features, "jvm");
                 let (len, used) = read_varint(inner)?;
                 let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
@@ -1453,9 +1453,6 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             } else if f == callsite::CALL_SITES {
                 callsite::split(inner)?.1
             } else {
-                if f == filter::DEX_OFFSETS {
-                    need(&mut features, "jvm");
-                }
                 inner
             };
             continue;
