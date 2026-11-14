@@ -655,8 +655,9 @@ fn header(base_len: usize, new_len: usize) -> Vec<u8> {
 }
 
 /// The word layer's delta, if the options allow it, the new data looks like text and the
-/// layer is worth trying ([`trial`]); against the plain delta where that is not clear.
-pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
+/// layer is worth trying ([`trial`]); against the plain delta where that is not clear. With its
+/// modelled decoding time where known.
+pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<(Vec<u8>, Option<u64>)> {
     if !options.words || options.text || too_long(new.len()) || !crate::encode::looks_textual(new) {
         return None;
     }
@@ -683,7 +684,7 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Ve
         })
     };
     if trial == Trial::Alone {
-        return layered().map(|(delta, _)| delta);
+        return layered();
     }
     let plain = Options { words: false, ..options };
     let level = options.tuned().level;
@@ -693,7 +694,7 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Ve
     });
     let plain = both.pop()??;
     let Some(layered) = both.pop()? else {
-        return Some(plain.0);
+        return Some(plain);
     };
     // Where both decoding times are modelled, the level's cap between them, as between the
     // bodies of its levels ([`crate::encode::Config::chosen_body`]); else the smaller.
@@ -702,7 +703,7 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<Ve
         _ => None,
     };
     let layered_kept = chosen.map_or(layered.0.len() < plain.0.len(), |k| k == 0);
-    Some(if layered_kept { layered.0 } else { plain.0 })
+    Some(if layered_kept { layered } else { plain })
 }
 
 /// How the layer is tried.
@@ -934,7 +935,7 @@ mod tests {
         new.splice(300..300, line.iter().copied());
         let (dict, _) = Dict::new(&base).unwrap();
         assert_ne!(trial(&dict, &new), Trial::Skip);
-        let delta = with_words(&base, &new, Options::level(5)).unwrap();
+        let delta = with_words(&base, &new, Options::level(5)).unwrap().0;
         assert_eq!(delta[0], WORDS_BYTE);
         assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());

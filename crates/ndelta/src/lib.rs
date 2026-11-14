@@ -1007,6 +1007,10 @@ pub struct Options {
     /// The bytes of the caller's input a layer expanded into this delta's data (0: none),
     /// whose size bounds the index ([`encode::Config::with_expansion`]).
     expanded_from: usize,
+    /// Nonzero where this encode is one side of [`encode_inner`]'s weighing of level 6's own
+    /// delta against level 5's ([`level_below_own`]): the layers inside it do not weigh again, and
+    /// level 6's own side codes as [`Weigh`] says.
+    weighed: u8,
 }
 
 impl Options {
@@ -1053,6 +1057,7 @@ impl Options {
             text: false,
             outer_work: 0,
             expanded_from: 0,
+            weighed: 0,
         }
     }
 
@@ -1843,6 +1848,73 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
 /// [`encode_one`] after the code signature filter: with the call-site layer where it is smaller
 /// ([`with_call_sites`]), with its modelled decoding time where known ([`Timed`]).
 fn encode_inner(base: &[u8], new: &[u8], options: Options) -> Timed {
+    let Some((below, options)) = level_below_own(options, new) else { return encode_inner_at(base, new, options) };
+    let sides = [options, below];
+    let deltas = parallel(2, options.job_threads(new.len(), &[options.level, below.level]), |k| encode_inner_at(base, new, sides[k]));
+    own_or_below(deltas, (base.len(), options))
+}
+
+/// How level 6 weighs level 5's own delta ([`level_below_own`]): the flags of
+/// [`Options::weighed`].
+struct Weigh;
+
+impl Weigh {
+    /// A side of the weighing.
+    const SIDE: u8 = 1;
+    /// Level 6's own side codes only its own body and the default level's (the anchor of its
+    /// cap, as in its chain), level 5's delta holding the other lower levels'.
+    const OWN_ONLY: u8 = 2;
+    /// Level 6's own body is level 5's parse in level 6's coding: no parse of its own.
+    const NO_OWN_PARSE: u8 = 4;
+    /// Research (`NDT_L6L5=2`): its own side without the default level's body.
+    const NO_DEFAULT: u8 = 8;
+}
+
+/// The options of level 5 and of level 6 for weighing level 6's own delta against level 5's own
+/// (the one `-5` writes) once, at the top (design decision 7 = B), if this encode does: level 6 of
+/// text. Level 6's chain coded level 5 only as a fallback body in its own literal contexts, and
+/// its layers chose in two stages, so level 5's own delta was never a candidate: level 6 was
+/// larger than level 5 on 9 of 382 frontier pairs (consolidation C1). Its own side then codes
+/// level 5's parse in its own coding, with the default level's body as the cap's anchor: level
+/// 6's own parse won on few files for a third of its encode (core round 43). Binary data keeps
+/// its chain (weighing it gained nothing: fonts encoded 1.15x, images 1.48x). Research (knobs):
+/// `NDT_L6L5` 0 never weighs; 1 weighs beside level 6's whole chain; 2 its own body only; 3 as 2
+/// with the default level's body; 4 the rule above (the default); `NDT_L6OWN=1` keeps level 6's
+/// own parse.
+fn level_below_own(options: Options, new: &[u8]) -> Option<(Options, Options)> {
+    if options.tuned().level != Options::MAX_LEVEL || options.fallback || options.text || options.weighed != 0 {
+        return None;
+    }
+    let (mode, own_parse) = match tune::get("L6L5", 4) {
+        4 if encode::looks_textual(new) => (3, tune::get("L6OWN", 0) == 1),
+        4 | 0 => return None,
+        mode => (mode, tune::get("L6OWN", 1) == 1),
+    };
+    let flags = Weigh::SIDE | if mode >= 2 { Weigh::OWN_ONLY } else { 0 } | if own_parse { 0 } else { Weigh::NO_OWN_PARSE };
+    let flags = flags | if mode == 2 { Weigh::NO_DEFAULT } else { 0 };
+    let below = Options { level: 5, order2: false, zstd_high: false, word_parts: true, weighed: Weigh::SIDE, ..options };
+    Some((below, Options { weighed: flags, ..options }))
+}
+
+/// Of level 6's own delta and level 5's own ([`level_below_own`]), the one level 6 keeps: where
+/// both times are modelled, within its cap the smaller ([`encode::Config::chosen_body`]), level
+/// 5's on ties; else the smaller.
+fn own_or_below(deltas: Vec<Timed>, (base_len, options): (usize, Options)) -> Timed {
+    let times: Option<Vec<(usize, u64)>> = deltas.iter().map(|(d, t)| t.map(|t| (d.len(), t))).collect();
+    let chosen = times.as_ref().and_then(|times| options.tuned().config().chosen_body(times, base_len));
+    #[cfg(feature = "knobs")]
+    if tune::get("WEIGHPRINT", 0) == 1 {
+        let all: Vec<String> = deltas.iter().map(|(d, t)| alloc::format!("{}:{}", d.len(), t.map_or(-1, i128::from))).collect();
+        std::eprintln!("NDTWEIGH {chosen:?} {}", all.join(","));
+    }
+    match chosen {
+        Some(k) => deltas.into_iter().nth(k).unwrap_or_default(),
+        None => deltas.into_iter().rev().reduce(|lower, d| if lower.0.len() <= d.0.len() { lower } else { d }).unwrap_or_default(),
+    }
+}
+
+/// [`encode_inner`] at the options' own level.
+fn encode_inner_at(base: &[u8], new: &[u8], options: Options) -> Timed {
     if let Some(plan) = call_sites(base, new, options) {
         let mut zeroed = new.to_vec();
         for &(s, e) in &plan.2 {
@@ -1920,7 +1992,8 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
     }
     #[cfg(feature = "words")]
     if let Some(delta) = words::with_words(base, new, options) {
-        return (delta, None);
+        // Its modelled time only to the weighing of level 6 against level 5 (C1 research).
+        return if options.weighed != 0 { delta } else { (delta.0, None) };
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
@@ -1952,6 +2025,13 @@ pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec
 /// [`encode_with_mut`] after the code signature filter, as [`encode_inner`] (the taken tables
 /// zeroed in place, and restored).
 fn encode_inner_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
+    let Some((below, options)) = level_below_own(options, new) else { return encode_inner_mut_at(base, new, options) };
+    let deltas = vec![encode_inner_mut_at(base, new, options), encode_inner_mut_at(base, new, below)];
+    own_or_below(deltas, (base.len(), options))
+}
+
+/// [`encode_inner_mut`] at the options' own level.
+fn encode_inner_mut_at(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     if let Some(plan) = call_sites(base, new, options) {
         let kept: Vec<Vec<u8>> = plan.2.iter().map(|&(s, e)| new[s..e].to_vec()).collect();
         for &(s, e) in &plan.2 {
@@ -1981,7 +2061,8 @@ fn encode_rest_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Timed {
     }
     #[cfg(feature = "words")]
     if let Some(delta) = words::with_words(base, new, options) {
-        return (delta, None);
+        // Its modelled time only to the weighing of level 6 against level 5 (C1 research).
+        return if options.weighed != 0 { delta } else { (delta.0, None) };
     }
     match unfiltered(base, new, options) {
         Unfiltered::Done(delta) => delta,
@@ -2521,22 +2602,11 @@ const fn level4_options(options: Options) -> Options {
     Options { level: 5, single: true, order2: false, zstd_high: false, word_parts: true, ..options }
 }
 
-/// [`encode_at_least_as_small_timed`] with the suffix array and the parses of a level that
-/// codes this one too (`lent`).
-fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode::SaCell, &encode::ParseMemo)>) -> (Vec<u8>, Option<u64>) {
-    let level = options.level.min(Options::MAX_LEVEL);
-    // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
-    // level 4 does: its own body and the lower levels' came within 0.07% of level 4's at 2.5x
-    // the time (72 package pairs: CPU 1,244 -> 504 s, +0.07%, nftables +0.33%; 432 images
-    // 0.94x, +0.01%; fonts unchanged). Level 6 keeps all three.
-    let options = if level == 5 && !options.single && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
-        Options { single: true, ..options }
-    } else {
-        options
-    };
-    // The levels coded, highest first; the smallest delta wins, the lower level on ties: it
-    // decodes at least as fast (level 6's mixed models took 5x level 3's fast layout's cycles
-    // for the same 40 bytes of a 54 KB source file).
+/// The levels [`encode_chain`] codes for `options` at `level`, highest first (the smallest delta
+/// wins, the lower level on ties: it decodes at least as fast; level 6's mixed models took 5x level
+/// 3's fast layout's cycles for the same 40 bytes of a 54 KB source file), and whether level 4's
+/// own delta is weighed with them ([`level4_inside`]).
+fn chain_of(new: &[u8], options: Options, level: u8) -> (Vec<Options>, bool) {
     let mut chain = vec![options];
     // Level 2 codes binaries in level 1's layout, which decodes as fast from level 1's own
     // parse, sometimes smaller (fonts: 12,433 against 14,224 bytes); on text level 1 decoded
@@ -2550,7 +2620,18 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
     // 6, 5, 3; text weighs level 4's own delta (coded below, from their parses) ([`level4_inside`]).
     let mode = level4_inside(new, level, !options.single);
     let four = matches!(mode, Level4::Own | Level4::Both);
-    if !options.single {
+    // Level 6 weighing level 5's own delta ([`level_below_own`]) codes only its own body (or
+    // level 5's parse in its coding) and the default level's, the anchor of its cap.
+    let own_only = level == Options::MAX_LEVEL && options.weighed & Weigh::OWN_ONLY != 0;
+    if own_only && options.weighed & Weigh::NO_OWN_PARSE != 0 {
+        chain[0] = options.lower(5);
+    }
+    // Research `NDT_L6L5=2`: without the default level's body.
+    if own_only && options.weighed & Weigh::NO_DEFAULT == 0 {
+        chain.push(options.lower(DEFAULT_LEVEL));
+    }
+    let four = four && !own_only;
+    if !options.single && !own_only {
         loop {
             let last = chain[chain.len() - 1].level.min(Options::MAX_LEVEL);
             if matches!(mode, Level4::Own | Level4::Neither) && last == 5 {
@@ -2570,6 +2651,23 @@ fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode
             chain.push(options.lower(lower));
         }
     }
+    (chain, four)
+}
+
+/// [`encode_at_least_as_small_timed`] with the suffix array and the parses of a level that
+/// codes this one too (`lent`).
+fn encode_chain(base: &[u8], new: &[u8], options: Options, lent: Option<(&encode::SaCell, &encode::ParseMemo)>) -> (Vec<u8>, Option<u64>) {
+    let level = options.level.min(Options::MAX_LEVEL);
+    // Level 5 codes data that looks random throughout (compressed packages kept compressed) as
+    // level 4 does: its own body and the lower levels' came within 0.07% of level 4's at 2.5x
+    // the time (72 package pairs: CPU 1,244 -> 504 s, +0.07%, nftables +0.33%; 432 images
+    // 0.94x, +0.01%; fonts unchanged). Level 6 keeps all three.
+    let options = if level == 5 && !options.single && tune::get("RANDL4", 1) == 1 && encode::looks_random(new) {
+        Options { single: true, ..options }
+    } else {
+        options
+    };
+    let (chain, four) = chain_of(new, options, level);
     // Small inputs are one or a few segments, so each body alone leaves threads idle: they are
     // coded at once (larger ones fill every thread on their own).
     let threads = if new.len() < PARALLEL_BODIES_BELOW {
