@@ -8061,10 +8061,13 @@ fn pays_for_time(price: usize, (size, time): (usize, u64), (other, other_time): 
     size < other as u128 * u128::from(price * other_time)
 }
 
-/// At levels 1-3 a coding is taken over another only where its modelled decoding time
-/// ([`Work::cost`]) is at most `SLOWDOWN_CAP` percent of the other's, however
-/// much smaller it is; within that the level's price ([`Config::slowdown_price`]) weighs size
-/// and time as before. The price alone is linear in the slowdown: level 3's `1 + (s - 1) / 20`
+/// At levels 1-3 a coding is taken over the coding it replaces only where its modelled decoding
+/// time ([`Work::cost`]) is at most `SLOWDOWN_CAP` percent of that one's ([`capped_at`]'s sites),
+/// however much smaller it is; within that the level's price ([`Config::slowdown_price`]) weighs
+/// size and time as before. Not capped (priced only, or untimed), as main applies it
+/// (consolidation C7; every enforcement measured worse: exec round 53, rule 2, branch
+/// exec-held-cap): x86 approximate field runs and `--stream` frames; the font layer
+/// (`NDT_FONTCAP`, 0); level 3's containers; the base64 layer (unpriced); the xz layer. The price alone is linear in the slowdown: level 3's `1 + (s - 1) / 20`
 /// took a 3.5 MB script 15% smaller at 4-4.85x the decode cycles. At levels 0-3 decoding speed
 /// comes first (user, 2026-11-06). Encoder only. The other is the coding the choice replaces
 /// (approximate copies, difference literals: the adaptive coding; a joined stream: the
