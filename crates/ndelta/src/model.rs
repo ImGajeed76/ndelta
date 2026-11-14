@@ -556,6 +556,8 @@ impl Drop for SampleScope {
                 SAMPLES.with_borrow_mut(|s| *s = None);
             }
             CACHING_SAMPLES.set(false);
+            #[cfg(feature = "cm")]
+            crate::cm::Cm::drop_spare();
         }
         #[cfg(not(feature = "std"))]
         let _ = self.0;
@@ -633,6 +635,17 @@ struct MixBuffers {
     seeds: Seeds,
 }
 
+/// A finished model's context-mixing tables go to the next coding of the encode
+/// ([`crate::cm::Cm::give`]).
+#[cfg(feature = "cm")]
+impl Drop for Mix {
+    fn drop(&mut self) {
+        if let Some(cm) = self.cm.take() {
+            crate::cm::Cm::give(cm);
+        }
+    }
+}
+
 impl Mix {
     fn new(order2: bool, cm: bool, len: usize) -> Self {
         Self::in_buffers(MixBuffers::default(), order2, cm, len)
@@ -641,6 +654,10 @@ impl Mix {
     /// Makes this model as [`Mix::new`] makes it, keeping the memory of its tables.
     fn renew(&mut self, order2: bool, cm: bool, len: usize) {
         use core::mem::take;
+        #[cfg(feature = "cm")]
+        if let Some(old) = self.cm.take() {
+            crate::cm::Cm::give(old);
+        }
         let buffers = MixBuffers {
             slot: take(&mut self.slot.numbers),
             probs: take(&mut self.probs),
@@ -700,7 +717,7 @@ impl Mix {
             bucket_start: b.bucket_start,
             seeds: b.seeds,
             #[cfg(feature = "cm")]
-            cm: cm.then(|| Box::new(crate::cm::Cm::new(len))),
+            cm: cm.then(|| crate::cm::Cm::encoding(len)),
             // Never asked for without the feature (`InlineModels`).
             #[cfg(not(feature = "cm"))]
             cm: {
@@ -1846,13 +1863,13 @@ mod tests {
             let expected: Vec<_> = pieces.iter().map(|chunks| {
                 let mut mix = Mix::new(true, cm, 2048);
                 mix.index_sample(chunks.iter().copied());
-                (mix.sample, mix.sample3, mix.bucket_start, mix.bucket3_start)
+                (core::mem::take(&mut mix.sample), core::mem::take(&mut mix.sample3), core::mem::take(&mut mix.bucket_start), core::mem::take(&mut mix.bucket3_start))
             }).collect();
             let scope = cache_samples(true);
             for k in [0, 0, 1, 1, 2, 2, 0] {
                 let mut mix = Mix::new(true, cm, 2048);
                 mix.cached_index_sample(pieces[k].iter().copied());
-                assert_eq!((mix.sample, mix.sample3, mix.bucket_start, mix.bucket3_start), expected[k]);
+                assert_eq!((&mix.sample, &mix.sample3, &mix.bucket_start, &mix.bucket3_start), (&expected[k].0, &expected[k].1, &expected[k].2, &expected[k].3));
             }
             drop(cache_samples(true));
             assert!(CACHING_SAMPLES.get());

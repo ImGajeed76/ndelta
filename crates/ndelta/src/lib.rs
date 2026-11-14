@@ -1830,6 +1830,8 @@ fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
     let _phase = phases::enter("encode", 0);
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
+    #[cfg(feature = "cm")]
+    let _spare = cm::keep_spare(options.level >= Options::MAX_LEVEL && options.cm && encode::looks_textual(new));
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
@@ -2007,6 +2009,8 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
+    #[cfg(feature = "cm")]
+    let _spare = cm::keep_spare(options.level >= Options::MAX_LEVEL && options.cm && encode::looks_textual(new));
     #[cfg(feature = "std")]
     if let Some(delta) = as_stream(base, new, options) {
         return delta;
@@ -2833,6 +2837,8 @@ fn set_aside(base: &[u8], new: &[u8], shared: &encode::Shared<'_>, alternatives:
 /// `new` comes from `sa`.
 fn encode_body(base: &[u8], new: &[u8], options: Options, (sa, memo): (&encode::SaCell, Option<&encode::ParseMemo>), (over_cap, unpriced, alternatives): (&core::sync::atomic::AtomicBool, &core::sync::atomic::AtomicBool, Option<&Alternatives>)) -> (Vec<u8>, Option<u64>) {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
+    #[cfg(feature = "cm")]
+    let _spare = cm::keep_spare(options.level >= Options::MAX_LEVEL && options.cm && encode::looks_textual(new));
     let prefix = encode::match_len(base, new);
     let suffix = encode::common_suffix(&base[prefix..], &new[prefix..]);
     let inserted = new.len() - prefix - suffix;
