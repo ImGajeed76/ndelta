@@ -767,18 +767,21 @@ Base and new rewritten by a reversible filter that makes them diff better. Filte
 ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
 moved functions match their old bytes; the encoder of the levels above the default tries it
 when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smaller.
-Filter 2: the exception table of x86-64 Windows images; the encoder uses it at every level
-when both base and new have one. Filter 3: DEX files, at every level when both are DEX
-files and their ID tables do not all keep their indices (and, below 4096 bytes, only if
-smaller than the delta without it). Filter 9: filter 3 rewriting the references of
-annotations and encoded arrays too (below). Filter 10: filter 9 with an offset map that moves
-the base's offsets into its data section too (below); encoders write it where they wrote filter
-9, and also where only offsets changed. Filter 4: DEX files inside compressed containers (see
-"Filter 4" below); decoders built without the container layer refuse it. Filter 6: the
+Filters 2, 3, 4 and 9 are retired: decoders refuse them as corrupt, encoders do not write
+them, and their numbers are not reused. Their rewritings, described below under their numbers,
+remain parts of filters 7 (filter 2's), 10 (filters 3's and 9's) and 5 (filter 4's layout).
+Filter 15 is reserved (decoders refuse it) for a filter of the pointers x86-64 PE images list
+in their base relocations: zeroed in both versions, they were 2.3-2.8% of the delta at the
+median of 100 PE pairs and 5.9-6.6% on Go's (levels 3 and 5, 2026-11-14).
+Filter 10: DEX files, at every level when both are DEX files and their ID tables do not all
+keep their indices or only their offsets moved (and, below 4096 bytes, only if smaller than
+the delta without it): filter 3's rewriting, then filter 9's (the references of annotations
+and encoded arrays), with an offset map that moves the base's offsets into its data section
+too (below). Filter 6: the
 relocation tables of ELF64 files (below), at every level from 1 when both base and new have
-at least 64 entries in them. Filter 7: filter 2 and then the base relocations of PE32+
-images (below), at every level when both base and new have an exception table or a base
-relocation directory; encoders no longer write filter 2. Filter 11: filter 6 and then the
+at least 64 entries in them. Filter 7: filter 2's rewriting and then the base relocations of
+PE32+ images (below), at every level when both base and new have an exception table or a base
+relocation directory. Filter 11: filter 6 and then the
 unwind tables of ELF64 files (below), at every level from 1 when both base and new have an
 unwind table index of at least 64 entries (above the default level ARM64 images without
 relocation tables get filter 1 instead where smaller); encoders write filter 6 only where they
@@ -1090,7 +1093,7 @@ to the last entry's, 8-byte entries whose second u32 is the LSDA's offset from `
 and by `__eh_frame`'s FDEs as in ELF files, at their address (low 32 bits) minus the section's in
 `__gcc_except_tab`; then taken and read as in ELF files.
 
-**Filter 3 (DEX)** changes only the base: both sides rewrite the base's references into the
+**Filter 3's rewriting (DEX; retired as a filter, part of filter 10)** changes only the base: both sides rewrite the base's references into the
 new file's numbering, given maps, and the inner delta is of the new file against that base;
 nothing is undone after decoding. A DEX file starts with `dex\n`, three ASCII digits and a 0
 byte, and is at least 0x70 bytes long. Its ID tables, as (count, offset) u32 pairs from
@@ -1125,7 +1128,7 @@ file.
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
 
-**Filter 9 (DEX with values)**: as filter 3, and after its rewriting the sections the map list
+**Filter 9's rewriting (DEX with values; retired as a filter, part of filter 10)**: as filter 3's, and after its rewriting the sections the map list
 names (its offset a u32 at 0x34: a u32 count, then 12-byte entries of a u16 type, two unused
 bytes, a u32 count and a u32 offset; at most 64 entries read) are walked, each from its offset,
 its items one after another, reading the base and rewriting the copy:
@@ -1147,7 +1150,7 @@ Any other type, or an item reaching past the file, ends its section. An index in
 value is replaced if the new one needs exactly `a + 1` bytes, a ULEB128 one if the new one has
 as many bytes, a fixed one if the new one fits.
 
-**Filter 10 (DEX with offsets)**: as filter 9; the maps' bytes go on after the five tables
+**Filter 10 (DEX with offsets)**: as filter 9's rewriting; the maps' bytes go on after the five tables
 with the offset map: a varint count of runs, then per run a varint gap (its start minus the
 previous run's start; the first's is its start) and a varint `z`, the zigzagged difference of
 its shift from the previous run's (the first's from 0): the shift is the previous one plus
@@ -1176,7 +1179,7 @@ new offset paired with it most often (the smallest of a tie: d8 shares one debug
 among many code items), and starts a run at each base offset, in increasing order, whose shift
 differs from the run before.
 
-**Filter 4 (DEX in containers)**: `0x20`, varint 4, varint `count`, then per remapped base
+**Filter 4 (DEX in containers; retired, refused: the layout filter 5 extends)**: `0x20`, varint 4, varint `count`, then per remapped base
 stream a varint gap (its index among the base's deflate streams, as the container layer
 finds them, minus the previous one's index plus one; the first's is its index), a varint
 length and that many bytes of maps (as for filter 3, read against that stream's plain
@@ -1191,8 +1194,8 @@ the pairs whose maps are not all identity.
 naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class, 2
 DEX rewritten as filter 9, 3 DEX rewritten as filter 10, its maps as filter 10's (encoders
 write 3 for DEX). The
-container delta may start with `0x10` or `0x30`. Encoders write filter 5; filter 4 still
-decodes.
+container delta may start with `0x10` or `0x30`. Encoders write filter 5; filter 4 is
+retired.
 
 *Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
 class file (`ca fe ba be`): a varint count of runs, then per run a varint length and a varint
@@ -1219,7 +1222,7 @@ as in filter 4. Entries are matched by content: UTF-8 strings by bytes, numbers 
 other kinds by their tag and the contents of the entries they name.
 
 
-**Filter 2 (`.pdata`)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
+**Filter 2's rewriting (`.pdata`; retired as a filter, part of filter 7)**, for data that is an x86-64 PE32+ image (`MZ`, the PE header at the
 u32 at 0x3c reads `PE\0\0` with machine `0x8664`, the optional header magic `0x20b`, and
 at least 4 data directories, the count a u32 at optional header + 108): the exception
 table is data directory 3 (RVA and size, u32 at optional header + 136 and + 140). Its file

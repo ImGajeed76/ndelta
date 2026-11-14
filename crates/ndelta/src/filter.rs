@@ -19,12 +19,10 @@ use crate::Error;
 pub(crate) const FILTER_BYTE: u8 = 0x20;
 /// The ARM64 filter.
 pub(crate) const ARM64: u64 = 1;
-/// The filter of the exception table of x86-64 Windows images.
-pub(crate) const PE_PDATA: u64 = 2;
-/// DEX files: the base's references in the new file's numbering ([`crate::dex`]).
-pub(crate) const DEX: u64 = 3;
-/// DEX files inside compressed containers ([`crate::container`]): maps, then a container delta.
-pub(crate) const CONTAINER_DEX: u64 = 4;
+/// Retired filters, refused by decoders and never written again (FORMAT.md, filter layer): 2
+/// (the PE exception table alone; filter 7 took it), 3 and 9 (DEX without the offset map,
+/// superseded by 10) and 4 (DEX in containers, superseded by 5). No encoder wrote them after.
+const RETIRED: [u64; 4] = [2, 3, 4, 9];
 /// DEX and Java class files inside compressed containers: maps of several kinds, then a
 /// container delta.
 pub(crate) const CONTAINER_REMAPS: u64 = 5;
@@ -35,11 +33,9 @@ pub(crate) const PE_TABLES: u64 = 7;
 /// Signed Mach-O images: the page hashes of their code signatures left to the decoder
 /// ([`crate::codesign`]), around any other delta.
 pub(crate) const MACHO_SIGNATURE: u64 = 8;
-/// DEX files as [`DEX`], the references in annotations and encoded arrays rewritten too
+/// DEX files: the base's references in the new file's numbering, those in annotations and
+/// encoded arrays too, and its offsets into its data section moved by an offset map
 /// ([`crate::dex::remap`]).
-pub(crate) const DEX_VALUES: u64 = 9;
-/// DEX files as [`DEX_VALUES`], the base's offsets into its data section moved by an offset map
-/// too ([`crate::dex::remap`]).
 pub(crate) const DEX_OFFSETS: u64 = 10;
 /// The relocation tables of ELF64 files as [`ELF_RELA`], and their unwind tables ([`unwind`]).
 pub(crate) const ELF_TABLES: u64 = 11;
@@ -2020,7 +2016,7 @@ pub(crate) fn choice(base: &[u8], new: &[u8], level: u8, jvm: bool) -> Option<Ch
         return None;
     }
     if jvm && crate::dex::is_dex(base) && crate::dex::is_dex(new) {
-        return Some(Choice { filter: DEX, go: [0; 2] });
+        return Some(Choice { filter: DEX_OFFSETS, go: [0; 2] });
     }
     let tables = table_choice(base, new, level);
     let go = (level <= crate::DEFAULT_LEVEL
@@ -2079,7 +2075,7 @@ fn addend_bits(base: &[u8], new: &[u8], rela: bool) -> u64 {
 /// allows the combination: above the default level, where [`choice`] leaves it out
 /// ([`crate::Options`] levels 4-6, exec round 77).
 pub(crate) fn with_go(choice: Option<Choice>, base: &[u8], new: &[u8]) -> Option<Choice> {
-    if choice.is_some_and(|c| c.filter & GO_FUNCS != 0 || c.filter == DEX) || !(executable(base) && executable(new)) {
+    if choice.is_some_and(|c| c.filter & GO_FUNCS != 0 || c.filter == DEX_OFFSETS) || !(executable(base) && executable(new)) {
         return choice;
     }
     let Some(go) = go_header(base).zip(go_header(new)).map(|(a, b)| [a, b]) else { return choice };
@@ -2117,7 +2113,7 @@ pub(crate) fn fallback(choice: Choice, base: &[u8], new: &[u8]) -> Option<Choice
 
 /// Whether filter `filter` rewrites data that it can restore exactly (forward, then back).
 pub(crate) const fn in_place(filter: u64) -> bool {
-    matches!(table_filter(filter), ARM64 | PE_PDATA | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
+    matches!(table_filter(filter), ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND) || filter == GO_FUNCS
 }
 
 /// Whether filter `filter` never lost to the plain delta, so that none is coded to compare.
@@ -2141,7 +2137,6 @@ fn apply(filter: u64, go: usize, with_addends: bool, data: &mut [u8], forward: b
     }
     match table_filter(filter) {
         ARM64 => arm64(data, forward),
-        PE_PDATA => pdata(data, forward),
         ELF_RELA => rela(data, forward),
         PE_TABLES => pe_tables(data, forward),
         PE_UNWIND => pe_all(data, forward),
@@ -2166,7 +2161,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
     let (filter, mut used) = crate::read_varint(delta)?;
     let with_go = filter & GO_FUNCS != 0;
     let valid = match filter & FLAGS {
-        0 => (ARM64..=crate::callsite::CALL_SITES).contains(&filter),
+        0 => (ARM64..=crate::callsite::CALL_SITES).contains(&filter) && !RETIRED.contains(&filter),
         GO_FUNCS => matches!(table_filter(filter), 0 | ARM64 | ELF_RELA | PE_TABLES | ELF_TABLES | MACHO_TABLES | PE_UNWIND),
         _ => (filter & ARM64_CODE == 0 || filter & GO_FUNCS == 0) && matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
     };

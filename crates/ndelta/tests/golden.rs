@@ -1047,20 +1047,24 @@ fn stored_go_level5_delta_without_the_table_decodes() {
     assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
 }
 
-/// DEX deltas of filter 3, written before filter 9 rewrote annotations too, and of filter 9,
-/// written before filter 10 moved offsets too, still decode.
+/// Filters 3 and 9 (DEX before the offset map) are retired: their stored deltas are refused as
+/// corrupt, as filters 2 and 4 are (FORMAT.md, filter layer).
 #[test]
-fn stored_filter3_and_9_dex_deltas_decode() {
-    let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
-    for (filter, level) in [3, 9].into_iter().flat_map(|f| [1, 3, 5].map(|l| (f, l))) {
-        let stored = std::fs::read(golden(&format!("dex-filter{filter}-{level}.delta"))).unwrap();
+fn retired_filters_are_refused() {
+    let (_, base, _) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
+    for filter in [3u8, 9] {
+        let stored = std::fs::read(golden(&format!("dex-filter{filter}-3.delta"))).unwrap();
         assert_eq!(stored[..2], [0x20, filter]);
-        assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "filter {filter} level {level}");
+        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::Corrupt), "filter {filter}");
+    }
+    for filter in [2u8, 4] {
+        let mut stored = std::fs::read(golden("dex-filter3-3.delta")).unwrap();
+        stored[1] = filter;
+        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::Corrupt), "filter {filter}");
     }
 }
 
-/// A DEX delta (filter 10, the one encoders write) gives its size and layers without decoding:
-/// both skip its maps (they had read them as the inner delta: `ndelta info` called it corrupt).
+/// A DEX delta (filter 10) gives its size and layers without decoding: both skip the maps.
 #[test]
 fn dex_deltas_tell_their_size_and_layers() {
     let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();

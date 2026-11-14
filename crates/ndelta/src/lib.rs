@@ -1343,15 +1343,13 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
         let choice = choice.filter;
-        if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
+        if choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
-            return container::decoded_len(
-                container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?.1,
-            );
+            return container::decoded_len(container::split_remaps(inner)?.1);
             #[cfg(not(feature = "containers"))]
             return Err(Error::MissingFeature("containers"));
         }
-        let inner = if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
+        let inner = if choice == filter::DEX_OFFSETS {
             let (len, used) = read_varint(inner)?;
             let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
             inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
@@ -1423,9 +1421,8 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             let f = choice.filter;
             let name = match f & 15 {
                 filter::ARM64 => "ARM64 code",
-                filter::PE_PDATA => "PE exception table",
-                filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS => "DEX references",
-                filter::CONTAINER_DEX | filter::CONTAINER_REMAPS => "DEX and class files in containers",
+                filter::DEX_OFFSETS => "DEX references",
+                filter::CONTAINER_REMAPS => "DEX and class files in containers",
                 filter::ELF_RELA => "ELF relocations",
                 filter::PE_TABLES => "PE tables",
                 filter::MACHO_SIGNATURE => "Mach-O code signature",
@@ -1438,12 +1435,12 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             let go = if f & filter::GO_FUNCS != 0 { " with Go's function table" } else { "" };
             let arm = if f & filter::ARM64_CODE != 0 { " and ARM64 code" } else { "" };
             layers.push(alloc::format!("filter: {name}{go}{arm}"));
-            if f == filter::CONTAINER_DEX || f == filter::CONTAINER_REMAPS {
+            if f == filter::CONTAINER_REMAPS {
                 need(&mut features, "containers");
                 need(&mut features, "jvm");
                 break;
             }
-            d = if matches!(f, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
+            d = if f == filter::DEX_OFFSETS {
                 need(&mut features, "jvm");
                 let (len, used) = read_varint(inner)?;
                 let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
@@ -2264,7 +2261,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     }
     let choice = filter_choice(base, new, options);
     // The DEX and PE filters never lost: no unfiltered delta to compare with.
-    if choice.is_some_and(|c| c.filter == filter::DEX)
+    if choice.is_some_and(|c| c.filter == filter::DEX_OFFSETS)
         && let Some((maps, remapped)) = dex::maps(base, new)
             .filter(|maps| !maps.is_identity())
             .map(|maps| {
@@ -2295,7 +2292,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         }
         return Unfiltered::Done((delta, None));
     }
-    let choice = choice.filter(|c| c.filter != filter::DEX);
+    let choice = choice.filter(|c| c.filter != filter::DEX_OFFSETS);
     let never_lost = choice.is_some_and(|c| filter::never_lost(c.filter));
     let ((delta, delta_time), priced) = {
         #[cfg(feature = "containers")]
@@ -3684,11 +3681,10 @@ pub(crate) fn decode_one_into(
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (filtering, inner) = filter::split(rest)?;
         let choice = filtering.filter;
-        if choice == filter::CONTAINER_DEX || choice == filter::CONTAINER_REMAPS {
+        if choice == filter::CONTAINER_REMAPS {
             #[cfg(feature = "containers")]
             {
-                let (remaps, inner) =
-                    container::split_remaps(inner, choice == filter::CONTAINER_REMAPS)?;
+                let (remaps, inner) = container::split_remaps(inner)?;
                 return container::decode(base, inner, limit, &remaps).map(|data| *out = codec::Output::plain(data));
             }
             #[cfg(not(feature = "containers"))]
@@ -3704,18 +3700,18 @@ pub(crate) fn decode_one_into(
         if choice == callsite::CALL_SITES {
             return decode_call_sites(base, inner, limit, out, spare);
         }
-        if matches!(choice, filter::DEX | filter::DEX_VALUES | filter::DEX_OFFSETS) {
+        if choice == filter::DEX_OFFSETS {
             let (len, used) = read_varint(inner)?;
             let end = usize::try_from(len)
                 .ok()
                 .and_then(|len| used.checked_add(len))
                 .ok_or(Error::Corrupt)?;
-            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base, choice == filter::DEX_OFFSETS)?;
+            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base, true)?;
             let inner = &inner[end..];
             if !inner.first().is_some_and(|&b| is_core(b)) {
                 return Err(Error::Corrupt);
             }
-            let data = decode_one_with(&dex::remap(base, &maps, choice != filter::DEX), inner, limit, spare)?;
+            let data = decode_one_with(&dex::remap(base, &maps, true), inner, limit, spare)?;
             *out = codec::Output::plain(data);
             return Ok(());
         }

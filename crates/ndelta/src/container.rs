@@ -17,7 +17,7 @@
 //!
 //! DEX files among the streams (the code of an `.apk`): each expanded new one is paired with a
 //! base one, whose plain text in the expanded base is rewritten into the new one's numbering
-//! ([`crate::dex`]); the maps go in front, in the filter layer (filter 4).
+//! ([`crate::dex`]); the maps go in front, in the filter layer (filter 5).
 
 use crate::prelude::*;
 
@@ -1237,8 +1237,8 @@ pub(crate) type RemapTable<'a> = (usize, u8, &'a [u8]);
 /// Kinds of maps.
 const DEX_MAPS: u8 = 0;
 const CLASS_MAPS: u8 = 1;
-/// DEX maps rewriting the references of annotations and encoded arrays too (as filter
-/// [`crate::filter::DEX_VALUES`]).
+/// DEX maps rewriting the references of annotations and encoded arrays too (as retired filter
+/// 9, FORMAT.md).
 const DEX_VALUE_MAPS: u8 = 2;
 /// DEX maps with an offset map (as filter [`crate::filter::DEX_OFFSETS`]).
 const DEX_OFFSET_MAPS: u8 = 3;
@@ -2459,13 +2459,10 @@ fn read_varint_at(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
     Ok(value)
 }
 
-/// The maps of filter 4 (DEX maps only) or 5 (`kinds`: each with its kind), after the filter
-/// number: the base streams they remap, by index among the base's streams, with the kind
-/// and bytes of their maps; and the container delta after them.
-pub(crate) fn split_remaps(
-    delta: &[u8],
-    kinds: bool,
-) -> Result<(Vec<RemapTable<'_>>, &[u8]), Error> {
+/// The maps of filter 5, after the filter number: the base streams they remap, by index among
+/// the base's streams, with the kind and bytes of their maps; and the container delta after
+/// them.
+pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]), Error> {
     let mut pos = 0;
     let count = read_usize(delta, &mut pos)?;
     let mut pairs = Vec::new();
@@ -2474,13 +2471,8 @@ pub(crate) fn split_remaps(
         let k = next
             .checked_add(read_usize(delta, &mut pos)?)
             .ok_or(Error::Corrupt)?;
-        let kind = if kinds {
-            let kind = *delta.get(pos).ok_or(Error::Truncated)?;
-            pos += 1;
-            kind
-        } else {
-            DEX_MAPS
-        };
+        let kind = *delta.get(pos).ok_or(Error::Truncated)?;
+        pos += 1;
         let len = read_usize(delta, &mut pos)?;
         let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
         pairs.push((k, kind, delta.get(pos..end).ok_or(Error::Truncated)?));
