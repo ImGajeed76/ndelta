@@ -2788,8 +2788,12 @@ fn with_set_aside(bodies: Vec<Timed>, mut set_aside: Vec<Vec<Timed>>, default: &
 #[cfg(feature = "words")]
 pub(crate) fn encode_text_timed(base: &[u8], new: &[u8], options: Options) -> (Vec<u8>, Option<u64>) {
     let level = options.tuned().level;
+    // The word layer's inner text (`Options::text`) is never a container: its control bytes are
+    // the layer's word codes. Taken as one, every word-layer delta came back untimed, and the
+    // caps it is weighed under could not apply (a lockfile kept at 5.8x the decoding time for
+    // 0.5%; consolidation C9).
     #[cfg(feature = "containers")]
-    let containers = options.containers && (container::has_control_bytes(new) || container::has_control_bytes(base));
+    let containers = options.containers && !options.text && (container::has_control_bytes(new) || container::has_control_bytes(base));
     #[cfg(not(feature = "containers"))]
     let containers = false;
     if level < DEFAULT_LEVEL || containers || filter::choice(base, new, level, options.jvm_maps()).is_some() {
