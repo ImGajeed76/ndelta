@@ -55,10 +55,11 @@ lto = "thin"
 # way, and sections.ld keeps .rodata before .gcc_except_table, which the linker would otherwise
 # order by the first function the compiler emits (an unrelated change moved every table by
 # 50 KB: +56 KB peak memory on every decode, lib round 46):
-#   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
-#     -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
-#     -C link-arg=-Wl,--no-warn-symbol-ordering -C link-arg=-Wl,-T,research/tools/textorder/sections.ld" \
+#   RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
 #     cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
+# The order and sections.ld are added by crates/ndelta-cli/build.rs to every dist build for this target (RUSTFLAGS
+# that name them are not repeated; NDELTA_NO_ORDER=1 leaves them out): the final benchmark of 2026-11-16 built
+# with the two flags above only, and its small decodes peaked 0.9-1.1 MB higher (lib round L6).
 # order.txt is a profile of the code as it was when research/tools/textorder/regen.sh ran: merge checks
 # warn when it has gone stale (textorder/check.py) or one-thread peak memory rose (textorder/rss.py).
 [profile.dist]

@@ -219,12 +219,12 @@ wasm32 build without threads runs the same jobs in turn.
 This build is static and stripped, with packed relocations and the code and tables that short runs
 use placed together. It starts about 0.3 ms sooner and faults in less code, which matters on small
 files. The packing needs binutils 2.38 or lld 15, and the symbol ordering needs lld, Rust's
-default linker on this target.
+default linker on this target. The command-line tool's build script adds the ordering itself
+(`--symbol-ordering-file` and `sections.ld` from `research/tools/textorder`) to every `dist` build
+for this target, so the flags below are all a build needs:
 
 ```
-RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs \
-  -C link-arg=-Wl,--symbol-ordering-file=research/tools/textorder/order.txt \
-  -C link-arg=-Wl,--no-warn-symbol-ordering -C link-arg=-Wl,-T,research/tools/textorder/sections.ld" \
+RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,pack-relative-relocs" \
   cargo build --profile dist --bin ndelta --target x86_64-unknown-linux-gnu
 ```
 
