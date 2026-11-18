@@ -66,12 +66,17 @@ The decoder does not need to know the level.
 
 - **Outputs are written whole, then put in place.** `-o FILE` writes a temporary file beside it
   and renames it over FILE only once complete. A failed or interrupted run (Ctrl+C, SIGTERM)
-  leaves no file, or the old one as it was, and an output may be one of the inputs: `ndelta
-  decode a.txt patch -o a.txt` updates `a.txt` in place safely. This is interrupt-safe, not
-  crash-safe: nothing is synced to disk (a power loss right after a run may lose the new file).
-  A read-only FILE is refused; in a folder that takes no new files, FILE is written in place
-  unless it is one of the inputs. Without `-o` the output goes to stdout, which is refused when stdout is
-  a terminal; `-o -` writes to stdout anyway.
+  leaves no file, or the old one as it was. This is interrupt-safe, not crash-safe: nothing is
+  synced to disk (a power loss right after a run may lose the new file). A read-only FILE is
+  refused; in a folder that takes no new files, FILE is written in place unless it is one of the
+  inputs. Without `-o` the output goes to stdout, which is refused when stdout is a terminal;
+  `-o -` writes to stdout anyway.
+- **An existing file is not replaced silently** (since 2026-11, as gzip and zstd do). At a
+  terminal the tool asks (`'x' exists; overwrite? [y/N]`); elsewhere it refuses with exit status
+  1 and the hint to add `-f`. `-f`/`--force` replaces without asking, also an input: `ndelta
+  decode -f a.txt patch -o a.txt` updates `a.txt` in place safely. **Scripts that overwrite their
+  outputs need `-f`** (or remove the file first). `--list` items and `-o -` are unaffected. Nothing
+  ever prompts when stdin is not a terminal.
 - **stdin and stdout.** DELTA (decode) or NEW (encode) may be `-` to read it from stdin; BASE is
   always a file. A reader that closes stdout early (`| head`) ends the run quietly.
 - **Exit status:** 0 done, 1 failed (an input, the delta or the output), 2 usage error. Usage
@@ -79,10 +84,223 @@ The decoder does not need to know the level.
   are one line naming the problem, with the nearest option or command if it looks like a slip.
   Another command's option (`decode -3`) is accepted and ignored, as before, with a note.
 - **Messages.** One summary line on stderr (`wrote patch: 1,288,897 -> 3 bytes (0.00023% of new)
-  in 12 ms`) where stderr is a terminal, or with `-v`; `-q` silences it. Errors say what failed
-  and what to try next. `ndelta info --json` prints one JSON object (`delta_bytes`,
-  `rebuilds_bytes`, `layers`, `features`, `versions_needed`), and errors as JSON too.
-- `--` ends the options, value options also take `--name=value`, and paths need not be UTF-8.
+  in 12 ms`) where stderr is a terminal, or with `-v`; `-q` silences it and the notes. Errors say
+  what failed and what to run next, and a missing file's name is matched to the nearest one in
+  its folder. On a terminal, errors start `error:` and wrap at word boundaries to its width; in
+  pipes and logs each message is one line starting `ndelta:`. Runs longer than half a second show
+  a progress line on a terminal's stderr, cleared when done. `-vv` (or `NDELTA_LOG=debug`) also
+  prints what the tool does and why: inputs and how they were read, the settings in effect, the
+  delta's layers, and the time of each step.
+- **JSON.** `--json` prints one JSON object on stdout, errors too: `ndelta info --json`
+  (`delta_bytes`, `rebuilds_bytes`, `layers`, `features`, `versions_needed`), and for encode and
+  decode a summary (`output`, the sizes, `ratio`, `seconds`, `level`), which needs the output in
+  a file (`-o PATH`).
+- **Color** only where a person reads it: `--color=always|never|auto` (default auto), else
+  `NO_COLOR` (none) or `CLICOLOR_FORCE` (color), else color where the stream is a terminal and
+  `TERM` is not `dumb`. Never in JSON. Help is 79 columns wide.
+- **Environment:** `NDELTA_COLOR` (as `--color`), `NDELTA_THREADS` (as `--threads`),
+  `NDELTA_LOG=debug` (as `-vv`); options win. There is no config file: what a command does never
+  depends on hidden per-user settings.
+- `--` ends the options, value options also take `--name=value`, short flags combine (`-qf`), and
+  paths need not be UTF-8. Hidden `ndelta completions bash|zsh|fish` and `ndelta manpage` print a
+  completion script and a man page, made from the same table as the help.
+
+<details><summary>Command reference (the tool's own help, checked by a test)</summary>
+
+<!-- help help -->
+```text
+ndelta: delta compression built for text, usable for anything. Given an old
+version of a file (the base) and a new one, it writes a small delta that
+rebuilds the new version from the base.
+
+Usage: ndelta <command> [options] ...
+
+Commands:
+  encode BASE NEW -o DELTA   write a delta that turns BASE into NEW
+  decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
+  info BASE DELTA            show what DELTA rebuilds and what it needs
+
+Examples:
+  ndelta encode old.txt new.txt -o patch   level 3, the default (-0 to -6)
+  ndelta decode old.txt patch -o new.txt
+  ndelta decode --list items.txt           many deltas in one process
+
+Each command also takes a history (EARLIER... before NEW or DELTA); 'ndelta
+<command> --help' lists its options, 'ndelta --version' prints the version.
+
+Environment: NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (as --color,
+--threads, -vv; options win). No config file: nothing depends on hidden
+settings.
+
+Exit status: 0 done, 1 failed, 2 usage error.
+```
+<!-- /help -->
+
+<!-- help encode -->
+```text
+Usage: ndelta encode [options] BASE NEW [-o DELTA]
+       ndelta encode [options] EARLIER... NEW [-o DELTA]
+
+Writes a delta that turns BASE into NEW, or that rebuilds NEW after a history.
+
+Examples:
+  ndelta encode old.txt new.txt -o patch
+  ndelta encode -5 v1.tar v2.tar -o v2.nd          smaller, slower to encode
+  ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4   after a history
+  ndelta encode old.bin - -o patch < new.bin       NEW from stdin
+
+Levels (the decoder does not need to know the level):
+  -0  fastest decoding (raw)
+  -1  fastest of the compressed levels
+  -2  as -3, with text coded for fast decoding
+  -3  the default
+  -4  between -3 and -5: faster to encode than -5, faster to decode on fonts
+      and images
+  -5  small
+  -6  smallest, slower to decode; also expands xz streams and the zstd tool's
+      high levels (see --xz-high, --zstd-high)
+
+History: EARLIER are the versions before NEW, oldest first, each a file or -d
+DELTA (the delta that rebuilds it from those before). The delta may copy from
+any of the last 16 (the other parent of a merge: list it before the parent
+merged into). NEW may be - (stdin).
+
+Options:
+  -o PATH           write the output to PATH (- for stdout). Default: stdout,
+                    but not to a terminal. The file is written whole, then put
+                    in place: a failed or interrupted run leaves no file, or
+                    the old one as it was
+  -f                replace an existing output file without asking (also
+                    --force). Outside a terminal an existing file is refused
+                    without it
+  -d DELTA          an earlier version of a history, given as the delta that
+                    rebuilds it
+  --threads N       use up to N threads (default: every core); the delta is the
+                    same for any N
+  --level N         the same as -N
+  --stream          read NEW window by window: bounded memory for huge files,
+                    without the archive and executable layers. NEW must be a
+                    file
+  --xz-high         also expand xz streams (.tar.xz) at -4 and -5, as -6 does:
+                    deltas about a tenth of the size, decoded as slowly as xz
+                    compresses
+  --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
+                    below -6, as -6 does: deltas about a third of the size,
+                    decoded at a few MB/s
+  --json            print a summary as one JSON object on stdout, errors too
+                    (the output must then be a file: -o PATH)
+  -q                no summary line and no notes
+  -v                the summary line also when stderr is not a terminal; -vv
+                    also what the tool does and why (as NDELTA_LOG=debug)
+  --color WHEN      always, never or auto (the default: color on a terminal,
+                    unless NO_COLOR is set)
+  -h                this help (also --help)
+
+For decoders built without a part (--no-PART; ndelta info names the parts):
+  --no-containers   archives and compressed streams left as they are
+  --no-xz           xz streams left compressed
+  --no-zstd         zstd frames left compressed
+  --no-jvm          DEX and Java class files not renumbered
+  --no-corrections  only deflate streams zlib wrote are expanded
+  --no-cm           -6 without context mixing
+  --no-fonts        TrueType outlines left as they are
+  --no-base64       base64 text left encoded
+  --no-words        -5 and -6 without the base's own vocabulary
+
+Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
+error.
+```
+<!-- /help -->
+
+<!-- help decode -->
+```text
+Usage: ndelta decode [options] BASE DELTA [-o NEW]
+       ndelta decode [options] EARLIER... DELTA [-o NEW]
+       ndelta decode [options] --list FILE
+
+Rebuilds NEW from BASE and DELTA, or after a history.
+
+Examples:
+  ndelta decode old.txt patch -o new.txt
+  ndelta decode v1.txt -d d2 v3.txt d4 -o v4.txt     after a history
+  ndelta decode --list items.txt                     many deltas in one process
+  curl -s URL | ndelta decode old.bin - -o new.bin   DELTA from stdin
+
+History: EARLIER are the versions before, oldest first, each a file or -d
+DELTA. The history must end with the versions the encoder had; only those
+needed are rebuilt, and an error says how many are missing ('ndelta info'
+tells). DELTA may be - (stdin).
+
+Options:
+  -o PATH           write the output to PATH (- for stdout). Default: stdout,
+                    but not to a terminal. The file is written whole, then put
+                    in place: a failed or interrupted run leaves no file, or
+                    the old one as it was
+  -f                replace an existing output file without asking (also
+                    --force). Outside a terminal an existing file is refused
+                    without it
+  -d DELTA          an earlier version of a history, given as the delta that
+                    rebuilds it
+  --threads N       use up to N threads (default: one per few milliseconds of
+                    decoding work, up to every core)
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
+                    for KiB, MiB, GiB) before decoding it: for deltas from
+                    untrusted sources. Default: no limit
+  --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
+                    stdin) in one process, on --threads workers. Every item is
+                    tried; a failure is reported as LINE: PATH: ERROR, its
+                    output is not written, and the exit status is 1. Outputs
+                    are replaced without asking
+  --json            print a summary as one JSON object on stdout, errors too
+                    (the output must then be a file: -o PATH)
+  -q                no summary line and no notes
+  -v                the summary line also when stderr is not a terminal; -vv
+                    also what the tool does and why (as NDELTA_LOG=debug)
+  --color WHEN      always, never or auto (the default: color on a terminal,
+                    unless NO_COLOR is set)
+  -h                this help (also --help)
+
+Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
+error.
+```
+<!-- /help -->
+
+<!-- help info -->
+```text
+Usage: ndelta info [options] BASE DELTA
+       ndelta info [options] EARLIER... DELTA
+
+Shows the size DELTA rebuilds, how it is coded, and what a decoder needs for
+it: optional parts (cargo features) and earlier versions. After a history it
+decodes the delta to tell its size.
+
+Examples:
+  ndelta info old.txt patch
+  ndelta info --json old.txt patch   one JSON object, for scripts
+
+Options:
+  -d DELTA          an earlier version of a history, given as the delta that
+                    rebuilds it
+  --threads N       use up to N threads to decode after a history (default as
+                    for decode)
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
+                    for KiB, MiB, GiB) before decoding it: for deltas from
+                    untrusted sources. Default: no limit
+  --json            print one JSON object, errors too: delta_bytes,
+                    rebuilds_bytes (null where earlier versions are needed),
+                    layers, features, versions_needed
+  -v                repeated (-vv): what the tool does and why, on stderr (as
+                    NDELTA_LOG=debug)
+  --color WHEN      always, never or auto (the default: color on a terminal,
+                    unless NO_COLOR is set)
+  -h                this help (also --help)
+
+Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
+error.
+```
+<!-- /help -->
+
+</details>
 
 ### Many deltas in one process
 

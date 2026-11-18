@@ -1,0 +1,173 @@
+.TH NDELTA 1 "" "ndelta 0.1.0" "User Commands"
+.SH NAME
+ndelta \- delta compression built for text, usable for anything
+.SH SYNOPSIS
+.B ndelta encode
+[\fIoptions\fR] \fIBASE\fR \fINEW\fR
+.br
+.B ndelta decode
+[\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
+.br
+.B ndelta info
+[\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
+.br
+.SH DESCRIPTION
+Given an old version of a file (the base) and a new one, ndelta writes a small delta that rebuilds the new version from the base.
+.SH COMMANDS
+.TP
+.B encode BASE NEW \-o DELTA
+write a delta that turns BASE into NEW
+.TP
+.B decode BASE DELTA \-o NEW
+rebuild NEW from BASE and DELTA
+.TP
+.B info BASE DELTA
+show what DELTA rebuilds and what it needs
+.SH OPTIONS OF ENCODE
+.TP
+.B \-0
+fastest decoding (raw)
+.TP
+.B \-1
+fastest of the compressed levels
+.TP
+.B \-2
+as \-3, with text coded for fast decoding
+.TP
+.B \-3
+the default
+.TP
+.B \-4
+between \-3 and \-5: faster to encode than \-5, faster to decode on fonts and images
+.TP
+.B \-5
+small
+.TP
+.B \-6
+smallest, slower to decode; also expands xz streams and the zstd tool's high levels (see \-\-xz\-high, \-\-zstd\-high)
+.TP
+.BI \-o " PATH"
+write the output to PATH (\- for stdout). Default: stdout, but not to a terminal. The file is written whole, then put in place: a failed or interrupted run leaves no file, or the old one as it was
+.TP
+.B \-f
+replace an existing output file without asking (also \-\-force). Outside a terminal an existing file is refused without it
+.TP
+.BI \-d " DELTA"
+an earlier version of a history, given as the delta that rebuilds it
+.TP
+.BI \-\-threads " N"
+use up to N threads (default: every core); the delta is the same for any N
+.TP
+.BI \-\-level " N"
+the same as \-N
+.TP
+.B \-\-stream
+read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file
+.TP
+.B \-\-xz\-high
+also expand xz streams (.tar.xz) at \-4 and \-5, as \-6 does: deltas about a tenth of the size, decoded as slowly as xz compresses
+.TP
+.B \-\-zstd\-high
+also expand the zstd tool's levels 16\-21 (.pkg.tar.zst) below \-6, as \-6 does: deltas about a third of the size, decoded at a few MB/s
+.TP
+.B \-\-json
+print a summary as one JSON object on stdout, errors too (the output must then be a file: \-o PATH)
+.TP
+.B \-q
+no summary line and no notes
+.TP
+.B \-v
+the summary line also when stderr is not a terminal; \-vv also what the tool does and why (as NDELTA_LOG=debug)
+.TP
+.BI \-\-color " WHEN"
+always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+.TP
+.B \-h
+this help (also \-\-help)
+.TP
+.B \-\-no\-containers
+archives and compressed streams left as they are
+.TP
+.B \-\-no\-xz
+xz streams left compressed
+.TP
+.B \-\-no\-zstd
+zstd frames left compressed
+.TP
+.B \-\-no\-jvm
+DEX and Java class files not renumbered
+.TP
+.B \-\-no\-corrections
+only deflate streams zlib wrote are expanded
+.TP
+.B \-\-no\-cm
+\-6 without context mixing
+.TP
+.B \-\-no\-fonts
+TrueType outlines left as they are
+.TP
+.B \-\-no\-base64
+base64 text left encoded
+.TP
+.B \-\-no\-words
+\-5 and \-6 without the base's own vocabulary
+.SH OPTIONS OF DECODE
+.TP
+.BI \-o " PATH"
+write the output to PATH (\- for stdout). Default: stdout, but not to a terminal. The file is written whole, then put in place: a failed or interrupted run leaves no file, or the old one as it was
+.TP
+.B \-f
+replace an existing output file without asking (also \-\-force). Outside a terminal an existing file is refused without it
+.TP
+.BI \-d " DELTA"
+an earlier version of a history, given as the delta that rebuilds it
+.TP
+.BI \-\-threads " N"
+use up to N threads (default: one per few milliseconds of decoding work, up to every core)
+.TP
+.BI \-\-max\-output " SIZE"
+refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit
+.TP
+.BI \-\-list " FILE"
+decode each line BASE<TAB>DELTA<TAB>OUT of FILE (\- for stdin) in one process, on \-\-threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking
+.TP
+.B \-\-json
+print a summary as one JSON object on stdout, errors too (the output must then be a file: \-o PATH)
+.TP
+.B \-q
+no summary line and no notes
+.TP
+.B \-v
+the summary line also when stderr is not a terminal; \-vv also what the tool does and why (as NDELTA_LOG=debug)
+.TP
+.BI \-\-color " WHEN"
+always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+.TP
+.B \-h
+this help (also \-\-help)
+.SH OPTIONS OF INFO
+.TP
+.BI \-d " DELTA"
+an earlier version of a history, given as the delta that rebuilds it
+.TP
+.BI \-\-threads " N"
+use up to N threads to decode after a history (default as for decode)
+.TP
+.BI \-\-max\-output " SIZE"
+refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit
+.TP
+.B \-\-json
+print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), layers, features, versions_needed
+.TP
+.B \-v
+repeated (\-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)
+.TP
+.BI \-\-color " WHEN"
+always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
+.TP
+.B \-h
+this help (also \-\-help)
+.SH ENVIRONMENT
+NDELTA_COLOR (as \-\-color), NDELTA_THREADS (as \-\-threads), NDELTA_LOG=debug (as \-vv), NO_COLOR, CLICOLOR_FORCE. Options win over the environment. There is no config file: what a command does never depends on hidden per\-user settings.
+.SH EXIT STATUS
+0 done, 1 failed (an input, the delta or the output), 2 usage error.

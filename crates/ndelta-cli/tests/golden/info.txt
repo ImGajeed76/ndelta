@@ -1,0 +1,30 @@
+Usage: ndelta info [options] BASE DELTA
+       ndelta info [options] EARLIER... DELTA
+
+Shows the size DELTA rebuilds, how it is coded, and what a decoder needs for
+it: optional parts (cargo features) and earlier versions. After a history it
+decodes the delta to tell its size.
+
+Examples:
+  ndelta info old.txt patch
+  ndelta info --json old.txt patch   one JSON object, for scripts
+
+Options:
+  -d DELTA          an earlier version of a history, given as the delta that
+                    rebuilds it
+  --threads N       use up to N threads to decode after a history (default as
+                    for decode)
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
+                    for KiB, MiB, GiB) before decoding it: for deltas from
+                    untrusted sources. Default: no limit
+  --json            print one JSON object, errors too: delta_bytes,
+                    rebuilds_bytes (null where earlier versions are needed),
+                    layers, features, versions_needed
+  -v                repeated (-vv): what the tool does and why, on stderr (as
+                    NDELTA_LOG=debug)
+  --color WHEN      always, never or auto (the default: color on a terminal,
+                    unless NO_COLOR is set)
+  -h                this help (also --help)
+
+Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
+error.

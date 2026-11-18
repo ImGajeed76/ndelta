@@ -481,6 +481,15 @@ pub(crate) enum Input {
 }
 
 impl Input {
+    /// How it was taken in (for `-vv`).
+    pub(crate) const fn how(&self) -> &'static str {
+        match self {
+            Self::Read(_) => "read",
+            #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+            Self::Mapped(_) => "mapped",
+        }
+    }
+
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         match self {
             Self::Read(data) => data,
@@ -708,4 +717,70 @@ pub(crate) mod temps {
         None
     }
     pub(crate) const fn remove(_: Option<usize>) {}
+}
+
+/// The width of the terminal stderr (else stdout) is on, if either is one: Unix `TIOCGWINSZ`.
+#[cfg(unix)]
+pub(crate) fn terminal_width() -> Option<usize> {
+    use std::ffi::{c_int, c_ulong};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Winsize {
+        rows: u16,
+        cols: u16,
+        x: u16,
+        y: u16,
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const TIOCGWINSZ: c_ulong = 0x5413;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const TIOCGWINSZ: c_ulong = 0x4008_7468;
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+    [2, 1].into_iter().find_map(|fd| {
+        let mut size = Winsize::default();
+        // SAFETY: TIOCGWINSZ writes one `winsize` to the pointer given.
+        #[allow(unsafe_code)]
+        let done = unsafe { ioctl(fd, TIOCGWINSZ, &raw mut size) };
+        (done == 0 && size.cols > 0).then_some(usize::from(size.cols))
+    })
+}
+
+/// The width of the console stderr is on: Windows' screen buffer window.
+#[cfg(windows)]
+pub(crate) fn terminal_width() -> Option<usize> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        size: [i16; 2],
+        cursor: [i16; 2],
+        attributes: u16,
+        window: [i16; 4],
+        max: [i16; 2],
+    }
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetConsoleScreenBufferInfo(console: *mut c_void, info: *mut Info) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = (-12i32).cast_unsigned();
+    let mut info = Info::default();
+    // SAFETY: asks for the process's own standard error handle.
+    #[allow(unsafe_code)]
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    // SAFETY: the call writes one `Info` (an invalid handle makes it fail).
+    #[allow(unsafe_code)]
+    let done = unsafe { GetConsoleScreenBufferInfo(handle, &raw mut info) };
+    let cols = i32::from(info.window[2]) - i32::from(info.window[0]) + 1;
+    (done != 0 && cols > 0).then(|| usize::try_from(cols).unwrap_or(80))
+}
+
+/// Elsewhere: unknown.
+#[cfg(not(any(unix, windows)))]
+pub(crate) const fn terminal_width() -> Option<usize> {
+    None
 }

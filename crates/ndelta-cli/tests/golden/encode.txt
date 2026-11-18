@@ -1,0 +1,71 @@
+Usage: ndelta encode [options] BASE NEW [-o DELTA]
+       ndelta encode [options] EARLIER... NEW [-o DELTA]
+
+Writes a delta that turns BASE into NEW, or that rebuilds NEW after a history.
+
+Examples:
+  ndelta encode old.txt new.txt -o patch
+  ndelta encode -5 v1.tar v2.tar -o v2.nd          smaller, slower to encode
+  ndelta encode v1.txt -d d2 v3.txt v4.txt -o d4   after a history
+  ndelta encode old.bin - -o patch < new.bin       NEW from stdin
+
+Levels (the decoder does not need to know the level):
+  -0  fastest decoding (raw)
+  -1  fastest of the compressed levels
+  -2  as -3, with text coded for fast decoding
+  -3  the default
+  -4  between -3 and -5: faster to encode than -5, faster to decode on fonts
+      and images
+  -5  small
+  -6  smallest, slower to decode; also expands xz streams and the zstd tool's
+      high levels (see --xz-high, --zstd-high)
+
+History: EARLIER are the versions before NEW, oldest first, each a file or -d
+DELTA (the delta that rebuilds it from those before). The delta may copy from
+any of the last 16 (the other parent of a merge: list it before the parent
+merged into). NEW may be - (stdin).
+
+Options:
+  -o PATH           write the output to PATH (- for stdout). Default: stdout,
+                    but not to a terminal. The file is written whole, then put
+                    in place: a failed or interrupted run leaves no file, or
+                    the old one as it was
+  -f                replace an existing output file without asking (also
+                    --force). Outside a terminal an existing file is refused
+                    without it
+  -d DELTA          an earlier version of a history, given as the delta that
+                    rebuilds it
+  --threads N       use up to N threads (default: every core); the delta is the
+                    same for any N
+  --level N         the same as -N
+  --stream          read NEW window by window: bounded memory for huge files,
+                    without the archive and executable layers. NEW must be a
+                    file
+  --xz-high         also expand xz streams (.tar.xz) at -4 and -5, as -6 does:
+                    deltas about a tenth of the size, decoded as slowly as xz
+                    compresses
+  --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
+                    below -6, as -6 does: deltas about a third of the size,
+                    decoded at a few MB/s
+  --json            print a summary as one JSON object on stdout, errors too
+                    (the output must then be a file: -o PATH)
+  -q                no summary line and no notes
+  -v                the summary line also when stderr is not a terminal; -vv
+                    also what the tool does and why (as NDELTA_LOG=debug)
+  --color WHEN      always, never or auto (the default: color on a terminal,
+                    unless NO_COLOR is set)
+  -h                this help (also --help)
+
+For decoders built without a part (--no-PART; ndelta info names the parts):
+  --no-containers   archives and compressed streams left as they are
+  --no-xz           xz streams left compressed
+  --no-zstd         zstd frames left compressed
+  --no-jvm          DEX and Java class files not renumbered
+  --no-corrections  only deflate streams zlib wrote are expanded
+  --no-cm           -6 without context mixing
+  --no-fonts        TrueType outlines left as they are
+  --no-base64       base64 text left encoded
+  --no-words        -5 and -6 without the base's own vocabulary
+
+Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
+error.

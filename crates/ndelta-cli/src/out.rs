@@ -58,7 +58,22 @@ pub(crate) fn cannot_read(role: &str, path: &Path, e: &io::Error) -> Failure {
     if is_dir(path) {
         return Failure::Failed(format!("cannot read {role} {}: is a directory", quoted(path)));
     }
-    Failure::Failed(format!("cannot read {role} {}: {}", quoted(path), why(e)))
+    let hint = if e.kind() == io::ErrorKind::NotFound { similar_name(path).map_or_else(String::new, |n| format!(" (did you mean {}?)", quoted(&n))) } else { String::new() };
+    Failure::Failed(format!("cannot read {role} {}: {}{hint}", quoted(path), why(e)))
+}
+
+/// The name in `path`'s folder nearest to its own (a slip of the keyboard or of case), if one
+/// is near enough.
+#[cold]
+#[inline(never)]
+fn similar_name(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let names: Vec<String> = fs::read_dir(dir.unwrap_or(Path::new("."))).ok()?.filter_map(|e| e.ok()?.file_name().into_string().ok()).take(10_000).collect();
+    let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    let best = crate::cli::nearest(&name, lower.iter().map(String::as_str))?;
+    let k = lower.iter().position(|n| n == best)?;
+    Some(dir.map_or_else(|| PathBuf::from(&names[k]), |d| d.join(&names[k])))
 }
 
 fn is_dir(path: &Path) -> bool {
@@ -85,14 +100,19 @@ fn switch_for(feature: &str) -> &'static str {
 /// delta rebuilds where known (for an output over `--max-output`, `limit`).
 #[cold]
 #[inline(never)]
-pub(crate) fn decode_error(e: &ndelta::Error, delta: &Path, rebuilds: Option<usize>, limit: usize) -> String {
+pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Path), rebuilds: Option<usize>, limit: usize) -> String {
     let d = quoted(delta);
     match e {
-        ndelta::Error::NeedsEarlier(n) => format!(
-            "{d} needs the {n} versions before it: give them before DELTA, oldest first (files, or -d DELTA); 'ndelta info' tells what a delta needs"
-        ),
-        ndelta::Error::Truncated => format!("{d} is truncated or does not match the base: check that BASE is the file the delta was made from"),
-        ndelta::Error::Corrupt => format!("{d} is damaged or does not match the base: check that BASE is the file the delta was made from"),
+        ndelta::Error::NeedsEarlier(n) => {
+            let earlier = match n {
+                2 => "V1".to_owned(),
+                _ => format!("V1 ... V{n}", n = n - 1),
+            };
+            let base = base.map_or_else(|| "BASE".to_owned(), quoted);
+            format!("{d} needs the {n} versions before it, oldest first: ndelta decode {earlier} {base} {d} -o NEW (a version may be -d DELTA)")
+        }
+        ndelta::Error::Truncated => format!("{d} is cut short, or was made from another base: decode it against the file it was made from"),
+        ndelta::Error::Corrupt => format!("{d} is damaged, or was made from another base: decode it against the file it was made from"),
         ndelta::Error::TooLarge => match rebuilds {
             Some(n) => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(limit as u64)),
             None => format!("{d} rebuilds more than --max-output {} bytes", thousands(limit as u64)),
@@ -135,6 +155,8 @@ pub(crate) struct Output {
     closed: bool,
     /// A write failed (as opposed to a read of an input).
     write_failed: bool,
+    /// Where the bytes written are counted (progress).
+    counted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 enum Sink {
@@ -186,12 +208,52 @@ pub(crate) enum Prepared {
     Direct(fs::File),
 }
 
+/// Whether an existing output file is replaced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replace {
+    /// Yes (`-f`, `--list` items).
+    Yes,
+    /// After a yes at the terminal.
+    Ask,
+    /// No: refused (no one at a terminal to ask).
+    No,
+}
+
+impl Replace {
+    /// `-f`, else ask where a person can answer: stdin and stderr terminals, no input read from
+    /// stdin.
+    pub(crate) fn of(force: bool, inputs: &[&Path]) -> Self {
+        if force {
+            Self::Yes
+        } else if io::stdin().is_terminal() && io::stderr().is_terminal() && !inputs.iter().any(|p| p.as_os_str() == "-") {
+            Self::Ask
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// Asks on the terminal whether to replace `path`: a yes (`y`, `yes`) replaces it.
+#[cold]
+#[inline(never)]
+fn confirm(path: &Path) -> bool {
+    let st = crate::style::err();
+    let mut stderr = io::stderr();
+    let _ = write!(stderr, "{} exists; overwrite? [y/N] ", st.bold(&quoted(path)));
+    let _ = stderr.flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 /// Prepares to write the file `path`, before any work, so that a path that cannot be written
 /// fails at once: its links followed (the file a link names is written, the link kept, as
 /// before; a dangling link's target is created), a read-only file refused. `inputs`: the files
 /// read, which may not be written in place. The error is why it cannot be written.
 #[inline(never)]
-pub(crate) fn prepare(path: &Path, inputs: &[&Path]) -> Result<Prepared, String> {
+pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prepared, String> {
     let fail = |why: &str| why.to_owned();
     let text = path.as_os_str();
     if text.is_empty() {
@@ -217,11 +279,17 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path]) -> Result<Prepared, String>
                 fail(&why(&e))
             });
         }
+        // An existing file is replaced only where asked to (-f) or allowed at the terminal.
+        // (Whether a person can be asked only where it matters: not on every run.)
+        match Replace::of(force, inputs) {
+            Replace::Yes => {}
+            Replace::Ask if confirm(path) => {}
+            Replace::Ask => return Err(fail("it exists, and was left as it was")),
+            Replace::No => return Err(fail("it exists (add -f to overwrite it)")),
+        }
     }
-    let dir = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    // The target's folder ("" for the current one: the temporary file's name has no "./").
+    let dir = target.parent().unwrap_or(Path::new(""));
     match temp_in(dir) {
         Ok((file, temp)) => {
             if let Some(m) = &existing {
@@ -290,19 +358,33 @@ fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf)> {
 
 impl Output {
     /// The output `out` of `command`, which reads `inputs` (see [`prepare`]).
-    pub(crate) fn open(out: &Out, command: Command, inputs: &[&Path]) -> Result<Self, Failure> {
+    pub(crate) fn open(out: &Out, command: Command, inputs: &[&Path], force: bool) -> Result<Self, Failure> {
         let path = match out {
             Out::Default if io::stdout().is_terminal() => return Err(terminal(command)),
             Out::Default | Out::Stdout => {
-                return Ok(Self { sink: Sink::Stdout(io::BufWriter::new(io::stdout().lock())), name: "stdout".to_owned(), closed: false, write_failed: false });
+                return Ok(Self { sink: Sink::Stdout(io::BufWriter::new(io::stdout().lock())), name: "stdout".to_owned(), closed: false, write_failed: false, counted: None });
             }
             Out::File(path) => path,
         };
-        let sink = match prepare(path, inputs).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
+        let sink = match prepare(path, inputs, force).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
             Prepared::Temp(file, temp) => Sink::Temp { file: Some(io::BufWriter::new(file)), temp },
             Prepared::Direct(file) => Sink::Direct(io::BufWriter::new(file)),
         };
-        Ok(Self { sink, name: path.display().to_string(), closed: false, write_failed: false })
+        Ok(Self { sink, name: path.display().to_string(), closed: false, write_failed: false, counted: None })
+    }
+
+    /// Counts the bytes written into `counter` (for progress).
+    pub(crate) fn count_into(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        self.counted = Some(counter);
+    }
+
+    /// How the output is written, in words (for `-vv`).
+    pub(crate) fn how(&self) -> String {
+        match &self.sink {
+            Sink::Stdout(_) => "stdout".to_owned(),
+            Sink::Direct(_) => format!("{} in place", quoted(Path::new(&self.name))),
+            Sink::Temp { temp, .. } => format!("{} through {}, renamed into place when complete", quoted(Path::new(&self.name)), quoted(&temp.path)),
+        }
     }
 
     /// Whether this output's reader went away: the run then ends quietly with success.
@@ -361,6 +443,9 @@ impl Write for Output {
             Sink::Direct(w) => w.write(buf),
             Sink::Temp { file, .. } => file.as_mut().map_or(Ok(0), |w| w.write(buf)),
         };
+        if let (Ok(n), Some(c)) = (&r, &self.counted) {
+            c.fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         self.note(r)
     }
 
@@ -370,6 +455,9 @@ impl Write for Output {
             Sink::Direct(w) => w.write_all(buf),
             Sink::Temp { file, .. } => file.as_mut().map_or(Ok(()), |w| w.write_all(buf)),
         };
+        if let (Ok(()), Some(c)) = (&r, &self.counted) {
+            c.fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         self.note(r)
     }
 
@@ -399,7 +487,7 @@ impl Output {
 /// as for [`prepare`]). The error is why it could not.
 pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path]) -> Result<(), String> {
     let fail = |e: &io::Error| why(e);
-    match prepare(path, inputs)? {
+    match prepare(path, inputs, true)? {
         Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
         Prepared::Temp(mut file, mut temp) => {
             file.write_all(data).map_err(|e| fail(&e))?;
@@ -418,6 +506,93 @@ pub(crate) fn summary_wanted(quiet: bool, verbose: bool) -> bool {
 /// A line on stderr (a closed stderr is no reason to fail).
 pub(crate) fn say(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// A message on stderr: on a terminal `label` (styled) and the message wrapped at words to its
+/// width; elsewhere one line, `ndelta: message`, as scripts and logs grep it.
+fn message(label: &str, paint: fn(crate::style::Style, &str) -> String, text: &str) {
+    if io::stderr().is_terminal() {
+        let st = crate::style::err();
+        let width = label.len() + 1;
+        let text = bold_suggestion(st, &crate::style::wrap(text, width, width, crate::style::columns().saturating_sub(1)));
+        say(&format!("{} {text}", paint(st, label)));
+    } else {
+        say(&format!("ndelta: {text}"));
+    }
+}
+
+/// "(did you mean X?)" with X in bold.
+fn bold_suggestion(st: crate::style::Style, text: &str) -> String {
+    let Some(at) = text.find("(did you mean ") else { return text.to_owned() };
+    let from = at + "(did you mean ".len();
+    let Some(len) = text[from..].find("?)") else { return text.to_owned() };
+    format!("{}{}{}", &text[..from], st.bold(&text[from..from + len]), &text[from + len..])
+}
+
+/// An error.
+#[cold]
+#[inline(never)]
+pub(crate) fn error(text: &str) {
+    message("error:", crate::style::Style::error, text);
+}
+
+/// A note (an option without effect, a setting ignored).
+#[cold]
+#[inline(never)]
+pub(crate) fn note(text: &str) {
+    message("note:", crate::style::Style::note, text);
+}
+
+/// Where help is, after a usage error (dim on a terminal).
+#[cold]
+#[inline(never)]
+pub(crate) fn try_help(command: Option<Command>) {
+    let text = match command {
+        Some(c) => format!("Try 'ndelta {} --help'.", c.name()),
+        None => "Try 'ndelta --help'.".to_owned(),
+    };
+    say(&crate::style::err().dim(&text));
+}
+
+/// Debug lines on (`-vv`, `NDELTA_LOG=debug`), and when the run started.
+static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Starts the clock debug lines show; turns them on where `on`.
+pub(crate) fn debug_from(on: bool) {
+    START.get_or_init(std::time::Instant::now);
+    DEBUG.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether debug lines are on.
+pub(crate) fn debugging() -> bool {
+    DEBUG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A debug line: what the tool does and why, with the time since it started.
+pub(crate) fn debug(text: impl FnOnce() -> String) {
+    if debugging() {
+        let st = crate::style::err();
+        let t = START.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let label = format!("debug {t:7.3} s:");
+        let text = text();
+        // Wrapped at words on a terminal, one line elsewhere.
+        let text = if io::stderr().is_terminal() { crate::style::wrap(&text, label.len() + 1, label.len() + 1, crate::style::columns().saturating_sub(1)) } else { text };
+        say(&format!("{} {text}", st.dim(&label)));
+    }
+}
+
+/// The summary line: "wrote NAME: MIDDLE TAIL" (wrote green, the name bold, the tail dim),
+/// wrapped at words on a terminal.
+pub(crate) fn wrote(verb: &str, name: &str, middle: &str, tail: &str) {
+    let st = crate::style::err();
+    let sep = if middle.is_empty() { " " } else { ": " };
+    let plain = format!("{verb} {name}{sep}{middle}{tail}");
+    if io::stderr().is_terminal() && plain.chars().count() >= crate::style::columns() {
+        say(&crate::style::wrap(&plain, 0, 2, crate::style::columns().saturating_sub(1)));
+        return;
+    }
+    say(&format!("{} {}{sep}{middle}{}", st.done(verb), st.bold(name), st.dim(tail)));
 }
 
 /// `n` with thousands separators.

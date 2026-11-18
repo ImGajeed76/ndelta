@@ -1,0 +1,7 @@
+ndelta: small patches that rebuild a new version of a file from an old one.
+
+  ndelta encode BASE NEW -o DELTA   write a delta that turns BASE into NEW
+  ndelta decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
+  ndelta info BASE DELTA            show what DELTA rebuilds and what it needs
+
+Try 'ndelta --help' for more, or 'ndelta <command> --help'.

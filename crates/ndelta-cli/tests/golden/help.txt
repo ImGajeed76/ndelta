@@ -1,0 +1,24 @@
+ndelta: delta compression built for text, usable for anything. Given an old
+version of a file (the base) and a new one, it writes a small delta that
+rebuilds the new version from the base.
+
+Usage: ndelta <command> [options] ...
+
+Commands:
+  encode BASE NEW -o DELTA   write a delta that turns BASE into NEW
+  decode BASE DELTA -o NEW   rebuild NEW from BASE and DELTA
+  info BASE DELTA            show what DELTA rebuilds and what it needs
+
+Examples:
+  ndelta encode old.txt new.txt -o patch   level 3, the default (-0 to -6)
+  ndelta decode old.txt patch -o new.txt
+  ndelta decode --list items.txt           many deltas in one process
+
+Each command also takes a history (EARLIER... before NEW or DELTA); 'ndelta
+<command> --help' lists its options, 'ndelta --version' prints the version.
+
+Environment: NDELTA_COLOR, NDELTA_THREADS, NDELTA_LOG=debug (as --color,
+--threads, -vv; options win). No config file: nothing depends on hidden
+settings.
+
+Exit status: 0 done, 1 failed, 2 usage error.

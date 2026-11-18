@@ -67,6 +67,19 @@ fn p(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+/// `n` with thousands separators, as the tool prints sizes.
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 mod usage {
     use super::*;
 
@@ -183,13 +196,19 @@ mod safety {
     fn an_output_that_is_the_base_is_safe() {
         let dir = scratch("output-is-base");
         let (base, new, delta) = pair(&dir);
+        // An existing file (here the base itself) is replaced only with -f outside a terminal.
+        let before = fs::read(&base).unwrap();
         let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&base)]);
+        assert_eq!(o.status.code(), Some(1));
+        assert_eq!(stderr(&o), format!("ndelta: cannot write '{}': it exists (add -f to overwrite it)\n", base.display()));
+        assert_eq!(fs::read(&base).unwrap(), before);
+        let o = ndelta(&["decode", "-f", p(&base), p(&delta), "-o", p(&base)]);
         ok(&o);
         assert_eq!(fs::read(&base).unwrap(), fs::read(&new).unwrap(), "the base is replaced by NEW only once it is whole");
         // Encoding over the new file, too.
         let (base, new, _) = pair(&scratch("output-is-new"));
         let expected = ndelta::encode(&fs::read(&base).unwrap()[..], &fs::read(&new).unwrap());
-        ok(&ndelta(&["encode", p(&base), p(&new), "-o", p(&new)]));
+        ok(&ndelta(&["encode", "--force", p(&base), p(&new), "-o", p(&new)]));
         assert_eq!(fs::read(&new).unwrap(), expected);
     }
 
@@ -205,12 +224,12 @@ mod safety {
         let o = ndelta(&["decode", p(&base), p(&cut), "-o", p(&out)]);
         assert_eq!(o.status.code(), Some(1));
         assert_eq!(stdout(&o), "");
-        assert!(stderr(&o).contains("check that BASE is the file the delta was made from"), "{}", stderr(&o));
+        assert!(stderr(&o).contains("decode it against the file it was made from"), "{}", stderr(&o));
         assert!(!out.exists(), "no output file");
         fs::write(&out, b"kept").unwrap();
-        assert_eq!(ndelta(&["decode", p(&base), p(&cut), "-o", p(&out)]).status.code(), Some(1));
+        assert_eq!(ndelta(&["decode", "-f", p(&base), p(&cut), "-o", p(&out)]).status.code(), Some(1));
         assert_eq!(fs::read(&out).unwrap(), b"kept");
-        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().ends_with(".ndelta")).collect();
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with(".ndelta-")).collect();
         assert!(left.is_empty(), "temporary files left: {left:?}");
     }
 
@@ -288,10 +307,10 @@ mod streams {
         // `--` ends the options: a path that starts with -.
         let dashed = dir.join("-d1");
         fs::copy(&delta, &dashed).unwrap();
-        ok(&ndelta(&["decode", "-o", p(&out), p(&base), "--", p(&dashed)]));
+        ok(&ndelta(&["decode", "-f", "-o", p(&out), p(&base), "--", p(&dashed)]));
         assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
         // --flag=value.
-        ok(&ndelta(&["decode", "--threads=2", "--max-output=1M", p(&base), p(&delta), "-o", p(&out)]));
+        ok(&ndelta(&["decode", "-f", "--threads=2", "--max-output=1M", p(&base), p(&delta), "-o", p(&out)]));
         // --stream needs NEW as a file.
         let o = ndelta(&["encode", "--stream", p(&base), "-"]);
         assert_eq!(o.status.code(), Some(2));
@@ -310,8 +329,8 @@ mod streams {
         let o = ndelta(&["decode", "-v", p(&base), p(&delta), "-o", p(&dir.join("o"))]);
         let line = stderr(&o);
         assert!(line.starts_with(&format!("wrote {}: {new_len} bytes from a ", dir.join("o").display())) && line.contains("-byte delta in "), "{line}");
-        ok(&ndelta(&["encode", "-v", "-q", p(&base), p(&new), "-o", p(&dir.join("d"))]));
-        ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(&dir.join("o"))]));
+        ok(&ndelta(&["encode", "-v", "-q", "-f", p(&base), p(&new), "-o", p(&dir.join("d"))]));
+        ok(&ndelta(&["decode", "-qf", p(&base), p(&delta), "-o", p(&dir.join("o"))]));
     }
 
     fn format_thousands(n: u64) -> String {
@@ -343,16 +362,16 @@ mod streams {
         let (base, new, _) = pair(&dir);
         let d = dir.join("d");
         for switch in ["--no-containers", "--no-xz", "--no-zstd", "--no-jvm", "--no-corrections", "--no-cm", "--no-fonts", "--no-base64", "--no-words", "--xz-high", "--zstd-high", "--stream"] {
-            ok(&ndelta(&["encode", "-q", switch, p(&base), p(&new), "-o", p(&d)]));
+            ok(&ndelta(&["encode", "-qf", switch, p(&base), p(&new), "-o", p(&d)]));
             assert_eq!(ndelta::decode(&fs::read(&base).unwrap()[..], &fs::read(&d).unwrap()).unwrap(), fs::read(&new).unwrap(), "{switch}");
         }
         for level in ["-0", "-1", "-2", "-3", "-4", "-5", "-6"] {
-            ok(&ndelta(&["encode", level, p(&base), p(&new), "-o", p(&d)]));
+            ok(&ndelta(&["encode", "-f", level, p(&base), p(&new), "-o", p(&d)]));
             let expected = ndelta::encode_with(&fs::read(&base).unwrap()[..], &fs::read(&new).unwrap(), ndelta::Options::level(level[1..].parse().unwrap()));
             assert_eq!(fs::read(&d).unwrap(), expected, "{level}");
         }
-        ok(&ndelta(&["encode", "--level", "5", p(&base), p(&new), "-o", p(&d)]));
-        ok(&ndelta(&["encode", "--level=5", p(&base), p(&new), "-o", p(&d)]));
+        ok(&ndelta(&["encode", "-f", "--level", "5", p(&base), p(&new), "-o", p(&d)]));
+        ok(&ndelta(&["encode", "-f", "--level=5", p(&base), p(&new), "-o", p(&d)]));
     }
 
     #[test]
@@ -367,7 +386,7 @@ mod streams {
         fs::write(&base, &b).unwrap();
         fs::write(&new, &n).unwrap();
         let size = |args: &[&str]| {
-            ok(&ndelta(&[&["encode", "-q"], args, &[p(&base), p(&new), "-o", p(&d)]].concat()));
+            ok(&ndelta(&[&["encode", "-qf"], args, &[p(&base), p(&new), "-o", p(&d)]].concat()));
             let delta = fs::read(&d).unwrap();
             assert_eq!(ndelta::decode(&b[..], &delta).unwrap(), n, "{args:?}");
             delta
@@ -393,16 +412,16 @@ mod info {
         let (base, new, delta) = pair(&dir);
         let size = fs::metadata(&new).unwrap().len();
         for (level, extra) in [("-3", None), ("-5", Some("--no-words"))] {
-            let mut args = vec!["encode", "-q", level];
+            let mut args = vec!["encode", "-qf", level];
             args.extend(extra);
             args.extend([p(&base), p(&new), "-o", p(&delta)]);
             ok(&ndelta(&args));
             let o = ndelta(&["info", p(&base), p(&delta)]);
             ok(&o);
             let out = stdout(&o);
-            assert!(out.contains(&format!("rebuilds {size} bytes")), "{out}");
-            assert!(out.contains("\nlayers: "), "{out}");
-            assert!(out.contains("decoding needs: features ") && out.contains("the base alone"), "{out}");
+            assert!(out.contains(&format!("rebuilds  {} bytes", thousands(size))), "{out}");
+            assert!(out.contains("\ncoded as  "), "{out}");
+            assert!(out.contains("needs     the base alone; "), "{out}");
             if extra.is_some() {
                 assert!(!out.contains("words"), "{out}");
             }
@@ -434,9 +453,9 @@ mod info {
     }
 
     /// A small JSON reader: enough to check that the output parses and has its fields.
-    mod json {
+    pub(crate) mod json {
         #[derive(Debug, PartialEq)]
-        pub(super) enum Value {
+        pub(crate) enum Value {
             Null,
             Bool(bool),
             Number(f64),
@@ -446,7 +465,7 @@ mod info {
         }
 
         impl Value {
-            pub(super) fn get(&self, key: &str) -> Option<&Value> {
+            pub(crate) fn get(&self, key: &str) -> Option<&Value> {
                 match self {
                     Self::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
                     _ => None,
@@ -454,7 +473,7 @@ mod info {
             }
         }
 
-        pub(super) fn parse(text: &str) -> Option<Value> {
+        pub(crate) fn parse(text: &str) -> Option<Value> {
             let mut chars: Vec<char> = text.trim_end().chars().collect();
             chars.reverse();
             let v = value(&mut chars)?;
@@ -581,7 +600,7 @@ mod history {
         assert_eq!(fs::read(&out).unwrap(), versions[2]);
         let o = ndelta(&["info", p(&v[0]), "-d", p(&d1), p(&d2)]);
         ok(&o);
-        assert!(stdout(&o).starts_with(&format!("delta {} bytes, rebuilds {} bytes", fs::metadata(&d2).unwrap().len(), versions[2].len())), "{}", stdout(&o));
+        assert!(stdout(&o).starts_with(&format!("delta     {} bytes\nrebuilds  {} bytes\n", thousands(fs::metadata(&d2).unwrap().len()), thousands(versions[2].len() as u64))), "{}", stdout(&o));
         let o = ndelta(&["decode", p(&v[0]), p(&d1), "-d", p(&d2)]);
         assert_eq!(o.status.code(), Some(2), "the last path cannot be a -d delta");
     }
@@ -610,7 +629,7 @@ mod history {
         let o = ndelta(&["decode", p(&bp), p(&dp), "-o", p(&dir.join("o"))]);
         assert_eq!(o.status.code(), Some(1));
         let err = stderr(&o);
-        assert!(err.contains("needs the 2 versions before it") && err.contains("'ndelta info'"), "{err}");
+        assert!(err.contains("needs the 2 versions before it") && err.contains(&format!("ndelta decode V1 '{}' '{}' -o NEW", bp.display(), dp.display())), "{err}");
         let o = ndelta(&["info", "--json", p(&bp), p(&dp)]);
         ok(&o);
         assert!(stdout(&o).contains("\"rebuilds_bytes\":null") && stdout(&o).contains("\"versions_needed\":2"), "{}", stdout(&o));
@@ -732,6 +751,7 @@ mod review {
             let mut args = vec!["decode"];
             args.extend(extra);
             args.extend([p(&base), p(&delta), "-o", p(&out)]);
+            let _ = fs::remove_file(&out);
             let o = ndelta(&args);
             assert_eq!(o.status.code(), Some(0), "{args:?}");
             assert_eq!(stderr(&o), format!("ndelta: {note}\n"));
@@ -740,9 +760,9 @@ mod review {
         let o = ndelta(&["info", p(&base), p(&delta), "-o", p(&dir.join("x"))]);
         assert_eq!(o.status.code(), Some(0));
         assert_eq!(stderr(&o), "ndelta: -o has no effect on info\n");
-        assert!(stdout(&o).contains("layers: ") && !dir.join("x").exists());
+        assert!(stdout(&o).contains("coded as  ") && !dir.join("x").exists());
         // -q silences the notes too; unknown options stay usage errors.
-        ok(&ndelta(&["decode", "-q", "-3", p(&base), p(&delta), "-o", p(&out)]));
+        ok(&ndelta(&["decode", "-q", "-3", "-f", p(&base), p(&delta), "-o", p(&out)]));
         assert_eq!(ndelta(&["decode", "--frob", p(&base), p(&delta)]).status.code(), Some(2));
     }
 
@@ -819,7 +839,7 @@ mod review {
         let o = ndelta(&["info", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
         let out = stdout(&o);
-        assert!(out.contains(&format!("rebuilds {} bytes", v[2].len())) && out.contains("\nlayers: ") && out.contains("decoding needs: features "), "{out}");
+        assert!(out.contains(&format!("rebuilds  {} bytes", thousands(v[2].len() as u64))) && out.contains("\ncoded as  ") && out.contains("\nneeds     "), "{out}");
         assert!(!out.contains("the 0 versions"), "{out}");
         let o = ndelta(&["info", "--json", p(&v0), "-d", p(&d1), p(&d2)]);
         ok(&o);
@@ -915,7 +935,7 @@ mod review {
             symlink("real", &link).unwrap();
             symlink("not-yet", &dangling).unwrap();
             for l in [&link, &dangling] {
-                ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(l)]));
+                ok(&ndelta(&["decode", "-f", p(&base), p(&delta), "-o", p(l)]));
                 assert!(fs::symlink_metadata(l).unwrap().file_type().is_symlink(), "the link is kept");
                 assert_eq!(fs::read(l).unwrap(), fs::read(&new).unwrap());
             }
@@ -935,8 +955,8 @@ mod review {
             fs::write(&out, b"old").unwrap();
             fs::copy(&base, &inner_base).unwrap();
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
-            let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]);
-            let o2 = ndelta(&["decode", p(&inner_base), p(&delta), "-o", p(&inner_base)]);
+            let o = ndelta(&["decode", "-f", p(&base), p(&delta), "-o", p(&out)]);
+            let o2 = ndelta(&["decode", "-f", p(&inner_base), p(&delta), "-o", p(&inner_base)]);
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
             ok(&o);
             assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
@@ -944,5 +964,201 @@ mod review {
             assert!(stderr(&o2).contains("it is also an input"), "{}", stderr(&o2));
             assert_eq!(fs::read(&inner_base).unwrap(), fs::read(&base).unwrap(), "the input is intact");
         }
+    }
+}
+
+/// Help, color and the documents made from the one table.
+mod docs {
+    use super::*;
+    use super::info::json;
+
+    /// Every help screen: name, arguments.
+    const SCREENS: [(&str, &[&str]); 5] = [
+        ("overview", &[]),
+        ("help", &["--help"]),
+        ("encode", &["encode", "--help"]),
+        ("decode", &["decode", "--help"]),
+        ("info", &["info", "--help"]),
+    ];
+
+    /// A screen's text (the overview is on stderr).
+    fn screen(args: &[&str]) -> String {
+        let o = ndelta(args);
+        if args.is_empty() { stderr(&o) } else { stdout(&o) }
+    }
+
+    #[test]
+    fn help_fits_80_columns() {
+        for (name, args) in SCREENS {
+            for line in screen(args).lines() {
+                assert!(line.chars().count() <= 79, "{name}: {} columns: {line}", line.chars().count());
+            }
+        }
+    }
+
+    fn golden(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name)
+    }
+
+    /// `text` against the stored `name` (written instead with `NDELTA_BLESS=1`).
+    fn check(name: &str, text: &str) {
+        let path = golden(name);
+        if std::env::var_os("NDELTA_BLESS").is_some() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        }
+        let stored = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e} (bless with NDELTA_BLESS=1)"));
+        assert!(stored == text, "{name} changed (if intended: NDELTA_BLESS=1 cargo test -p ndelta-cli docs)\n{text}");
+    }
+
+    #[test]
+    fn help_screens_and_the_man_page_match_their_golden_files() {
+        for (name, args) in SCREENS {
+            check(&format!("{name}.txt"), &screen(args));
+        }
+        let man = ndelta(&["manpage"]);
+        ok(&man);
+        check("ndelta.1", &stdout(&man));
+    }
+
+    #[test]
+    fn the_man_page_lists_every_command_and_option() {
+        let man = stdout(&ndelta(&["manpage"]));
+        assert!(man.starts_with(".TH NDELTA 1 "), "{man}");
+        for name in ["encode", "decode", "info", "\\-\\-threads", "\\-\\-max\\-output", "\\-\\-list", "\\-\\-no\\-words", "\\-\\-color", "\\-f", "ENVIRONMENT", "EXIT STATUS"] {
+            assert!(man.contains(name), "{name}");
+        }
+    }
+
+    /// The README's command reference: each `<!-- help NAME -->` block holds the screen.
+    #[test]
+    fn the_readme_reference_is_the_help_the_tool_prints() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let mut readme = fs::read_to_string(&path).unwrap();
+        for (name, args) in SCREENS.iter().skip(1) {
+            let open = format!("<!-- help {name} -->\n```text\n");
+            let start = readme.find(&open).unwrap_or_else(|| panic!("README has no {open:?} block")) + open.len();
+            let end = start + readme[start..].find("```\n<!-- /help -->").unwrap();
+            let text = screen(args);
+            if std::env::var_os("NDELTA_BLESS").is_some() {
+                readme.replace_range(start..end, &text);
+                fs::write(&path, &readme).unwrap();
+                continue;
+            }
+            assert!(readme[start..end] == text, "README's {name} reference differs from the tool's (NDELTA_BLESS=1 rewrites it)");
+        }
+    }
+
+    fn has_escapes(o: &Output) -> bool {
+        o.stdout.contains(&0x1b) || o.stderr.contains(&0x1b)
+    }
+
+    /// Runs with `vars` set (the rest of the environment cleared).
+    fn with_env(args: &[&str], vars: &[(&str, &str)]) -> Output {
+        command().args(args).envs(vars.iter().copied()).stdin(Stdio::null()).output().unwrap()
+    }
+
+    #[test]
+    fn no_color_when_piped() {
+        assert!(!has_escapes(&ndelta(&["--help"])));
+        assert!(!has_escapes(&ndelta(&["encode", "--levle", "a", "b"])));
+    }
+
+    #[test]
+    fn no_color_with_no_color_set() {
+        assert!(!has_escapes(&with_env(&["--help"], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")])));
+    }
+
+    #[test]
+    fn no_color_with_color_never() {
+        assert!(!has_escapes(&with_env(&["--help", "--color=never"], &[("CLICOLOR_FORCE", "1")])));
+        assert!(!has_escapes(&with_env(&["--color", "never", "encode", "--help"], &[("NDELTA_COLOR", "always")])), "the option wins over the environment");
+    }
+
+    #[test]
+    fn color_when_asked() {
+        for o in [
+            ndelta(&["--help", "--color=always"]),
+            ndelta(&["--color", "always", "decode", "--help"]),
+            with_env(&["info", "--help"], &[("NDELTA_COLOR", "always")]),
+            with_env(&["--help"], &[("CLICOLOR_FORCE", "1")]),
+        ] {
+            ok(&o);
+            assert!(o.stdout.contains(&0x1b), "{}", stdout(&o));
+            // Escapes only: the text is the same.
+            let plain = String::from_utf8_lossy(&o.stdout).split('\x1b').map(|part| part.split_once('m').map_or(part, |(_, rest)| rest)).collect::<String>();
+            assert!(plain.contains("Usage:") || plain.contains("Commands:"), "{plain}");
+        }
+        let o = ndelta(&["--color=sometimes", "--help"]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(stderr(&o).contains("--color takes always, never or auto"), "{}", stderr(&o));
+    }
+
+    #[test]
+    fn json_summaries_for_encode_and_decode() {
+        let dir = scratch("json-summary");
+        let (base, new, _) = pair(&dir);
+        let (delta, out) = (dir.join("d"), dir.join("o"));
+        let (d, o) = (&delta, &out);
+        let encoded = ndelta(&["encode", "--json", "-5", p(&base), p(&new), "-o", p(d)]);
+        ok(&encoded);
+        let v = json::parse(&stdout(&encoded)).unwrap();
+        assert_eq!(v.get("delta_bytes"), Some(&json::Value::Number(fs::metadata(d).unwrap().len() as f64)));
+        assert_eq!(v.get("new_bytes"), Some(&json::Value::Number(fs::metadata(&new).unwrap().len() as f64)));
+        assert_eq!(v.get("level"), Some(&json::Value::Number(5.0)));
+        let decoded = ndelta(&["decode", "--json", p(&base), p(d), "-o", p(o)]);
+        ok(&decoded);
+        let v = json::parse(&stdout(&decoded)).unwrap();
+        assert_eq!(v.get("new_bytes"), Some(&json::Value::Number(fs::metadata(&new).unwrap().len() as f64)));
+        // Data on stdout and a summary there too: a usage error, in JSON.
+        let usage = ndelta(&["encode", "--json", p(&base), p(&new)]);
+        assert_eq!(usage.status.code(), Some(2));
+        assert!(json::parse(&stdout(&usage)).unwrap().get("usage").is_some(), "{}", stdout(&usage));
+        // A failure in JSON too.
+        let failed = ndelta(&["decode", "--json", p(&base), p(&dir.join("none")), "-o", p(&dir.join("o2"))]);
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(json::parse(&stdout(&failed)).unwrap().get("error").is_some());
+    }
+
+    #[test]
+    fn debug_lines_with_vv_or_ndelta_log() {
+        let dir = scratch("debug");
+        let (base, new, _) = pair(&dir);
+        let d = dir.join("d");
+        for o in [
+            ndelta(&["encode", "-vv", p(&base), p(&new), "-o", p(&d)]),
+            with_env(&["encode", "-f", p(&base), p(&new), "-o", p(&d)], &[("NDELTA_LOG", "debug")]),
+        ] {
+            assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+            let err = stderr(&o);
+            assert!(err.lines().any(|l| l.starts_with("debug ") && l.contains("encode at level 3, threads: ")), "{err}");
+            assert!(err.contains("BASE '") && err.contains("output: '"), "{err}");
+        }
+        let o = with_env(&["encode", "-f", p(&base), p(&new), "-o", p(&d)], &[("NDELTA_THREADS", "two")]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(stderr(&o).contains("NDELTA_THREADS: not a number: two"), "{}", stderr(&o));
+        ok(&with_env(&["encode", "-f", "--threads", "1", p(&base), p(&new), "-o", p(&d)], &[("NDELTA_THREADS", "two")]));
+    }
+
+    #[test]
+    fn a_missing_file_suggests_the_nearest_name() {
+        let dir = scratch("names");
+        let (base, _, delta) = pair(&dir);
+        fs::copy(&delta, dir.join("README.nd")).unwrap();
+        let o = ndelta(&["decode", p(&base), p(&dir.join("raedme.nd")), "-o", p(&dir.join("o"))]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains(&format!("(did you mean '{}'?)", dir.join("README.nd").display())), "{}", stderr(&o));
+    }
+
+    #[test]
+    fn combined_short_flags() {
+        let dir = scratch("combined");
+        let (base, new, _) = pair(&dir);
+        let d = dir.join("d");
+        ok(&ndelta(&["encode", p(&base), p(&new), "-o", p(&d)]));
+        ok(&ndelta(&["encode", "-qf", p(&base), p(&new), "-o", p(&d)]));
+        let o = ndelta(&["encode", "-vf", p(&base), p(&new), "-o", p(&d)]);
+        assert!(stderr(&o).starts_with("wrote "), "{}", stderr(&o));
+        assert_eq!(ndelta(&["encode", "-qx", p(&base), p(&new)]).status.code(), Some(2));
     }
 }
