@@ -1030,7 +1030,9 @@ fn stored_layer_deltas_decode_and_are_written_again() {
         // Skipped base streams: level 2 only.
         let levels: &[u8] = if name == "zip-skipped" { &[1, 2, 3, 5] } else { &[1, 3, 5] };
         for &level in levels {
-            let options = ndelta::Options::level(level).threads(1);
+            // The xz layer's level 5 delta, as level 5 writes it where asked (`Options::xz_high`;
+            // without, levels 4 and 5 leave xz streams compressed).
+            let options = ndelta::Options::level(level).threads(1).xz_high(name == "xz");
             let delta = ndelta::encode_with(&base, &new, options);
             let stored = check(&format!("{name}-{level}.delta"), &delta);
             assert_eq!(ndelta::decode(&base, &stored).unwrap(), new, "{name} level {level}");

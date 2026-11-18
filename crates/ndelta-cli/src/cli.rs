@@ -56,6 +56,7 @@ enum Key {
     Stream,
     Layer(Layer),
     ZstdHigh,
+    XzHigh,
     Json,
     Quiet,
     Verbose,
@@ -99,6 +100,7 @@ const OPTS: &[Opt] = &[
     Opt { name: "--no-containers", value: None, on: E, key: Key::Layer(Layer::Containers), help: "code gzip, zip, PNG, PDF, xz and zstd contents as they are, not expanded (for decoders built without containers)" },
     Opt { name: "--no-xz", value: None, on: E, key: Key::Layer(Layer::Xz), help: "code xz streams as they are (for decoders built without xz)" },
     Opt { name: "--no-zstd", value: None, on: E, key: Key::Layer(Layer::Zstd), help: "code zstd frames as they are (for decoders built without zstd)" },
+    Opt { name: "--xz-high", value: None, on: E, key: Key::XzHigh, help: "also expand xz streams (.tar.xz) at -4 and -5, as -6 does: about a tenth of the size, decoded as slowly as xz compresses (40 .tar.xz updates at -4: 196 s against 0.2 s)" },
     Opt { name: "--zstd-high", value: None, on: E, key: Key::ZstdHigh, help: "also expand zstd frames of the tool's levels 16-21 (.pkg.tar.zst) below -6: about a third of the size, decoded at 1-6 MB/s" },
     Opt { name: "--no-jvm", value: None, on: E, key: Key::Layer(Layer::Jvm), help: "leave DEX and class files unrenumbered (for decoders built without jvm)" },
     Opt { name: "--no-corrections", value: None, on: E, key: Key::Layer(Layer::Corrections), help: "expand only deflate streams zlib wrote (for decoders built without corrections)" },
@@ -141,6 +143,7 @@ pub(crate) struct Args {
     pub(crate) list: Option<PathBuf>,
     pub(crate) layers_off: Vec<Layer>,
     pub(crate) zstd_high: bool,
+    pub(crate) xz_high: bool,
     pub(crate) json: bool,
     pub(crate) quiet: bool,
     pub(crate) verbose: bool,
@@ -166,6 +169,7 @@ impl Args {
             };
         }
         // Switched on by level (6), only ever switched on here.
+        let options = if self.xz_high { options.xz_high(true) } else { options };
         if self.zstd_high { options.zstd_high(true) } else { options }
     }
 
@@ -259,6 +263,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         list: None,
         layers_off: Vec::new(),
         zstd_high: false,
+        xz_high: false,
         json: false,
         quiet: false,
         verbose: false,
@@ -342,6 +347,7 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             Key::Stream => a.stream = true,
             Key::Layer(layer) => a.layers_off.push(layer),
             Key::ZstdHigh => a.zstd_high = true,
+            Key::XzHigh => a.xz_high = true,
             Key::Json => a.json = true,
             Key::Quiet => a.quiet = true,
             Key::Verbose => a.verbose = true,
@@ -499,7 +505,8 @@ pub(crate) fn command_help(command: Command) -> String {
              \x20 -3  the default\n\
              \x20 -4  between -3 and -5 (faster to encode than -5, faster to decode on fonts and images)\n\
              \x20 -5  small\n\
-             \x20 -6  smallest (slower to decode; also expands zstd frames of the tool's high levels, see --zstd-high)\n\n\
+             \x20 -6  smallest (slower to decode; also expands xz streams and zstd frames of the tool's high\n\
+             \x20     levels, see --xz-high and --zstd-high)\n\n\
              A history: EARLIER are the versions before NEW, oldest first, each a file or -d DELTA (the\n\
              delta that rebuilds it from those before). The delta may copy from any of the last 16 (the\n\
              other parent of a merge: list it before the parent merged into). NEW may be - (stdin).\n",

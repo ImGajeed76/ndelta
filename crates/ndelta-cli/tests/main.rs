@@ -91,7 +91,7 @@ mod usage {
             assert!(stdout(&o).contains(form), "{args:?}: {}", stdout(&o));
         }
         let encode = stdout(&ndelta(&["encode", "--help"]));
-        for fact in ["-4  between -3 and -5", "--no-words", "--zstd-high", "-d DELTA", "last 16", "--stream", "--threads N", "Exit status"] {
+        for fact in ["-4  between -3 and -5", "--no-words", "--xz-high", "--zstd-high", "-d DELTA", "last 16", "--stream", "--threads N", "Exit status"] {
             assert!(encode.contains(fact), "{fact}: {encode}");
         }
         let decode = stdout(&ndelta(&["decode", "--help"]));
@@ -342,7 +342,7 @@ mod streams {
         let dir = scratch("switches");
         let (base, new, _) = pair(&dir);
         let d = dir.join("d");
-        for switch in ["--no-containers", "--no-xz", "--no-zstd", "--no-jvm", "--no-corrections", "--no-cm", "--no-fonts", "--no-base64", "--no-words", "--zstd-high", "--stream"] {
+        for switch in ["--no-containers", "--no-xz", "--no-zstd", "--no-jvm", "--no-corrections", "--no-cm", "--no-fonts", "--no-base64", "--no-words", "--xz-high", "--zstd-high", "--stream"] {
             ok(&ndelta(&["encode", "-q", switch, p(&base), p(&new), "-o", p(&d)]));
             assert_eq!(ndelta::decode(&fs::read(&base).unwrap()[..], &fs::read(&d).unwrap()).unwrap(), fs::read(&new).unwrap(), "{switch}");
         }
@@ -353,6 +353,34 @@ mod streams {
         }
         ok(&ndelta(&["encode", "--level", "5", p(&base), p(&new), "-o", p(&d)]));
         ok(&ndelta(&["encode", "--level=5", p(&base), p(&new), "-o", p(&d)]));
+    }
+
+    #[test]
+    fn xz_high_expands_xz_streams_at_levels_4_and_5() {
+        let dir = scratch("xz-high");
+        let old = text(3, 4000);
+        let mut changed = old.clone();
+        changed.splice(9000..9000, text(4, 30));
+        let params = ndelta_xz::Params { level: 6, extreme: false, check: 4, block_size: 0 };
+        let (b, n) = (ndelta_xz::encode(&old, params).unwrap(), ndelta_xz::encode(&changed, params).unwrap());
+        let (base, new, d) = (dir.join("base.xz"), dir.join("new.xz"), dir.join("d"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        let size = |args: &[&str]| {
+            ok(&ndelta(&[&["encode", "-q"], args, &[p(&base), p(&new), "-o", p(&d)]].concat()));
+            let delta = fs::read(&d).unwrap();
+            assert_eq!(ndelta::decode(&b[..], &delta).unwrap(), n, "{args:?}");
+            delta
+        };
+        let six = size(&["-6"]);
+        for level in ["-4", "-5"] {
+            // Without the flag the stream stays compressed: a delta of its bytes, many times larger.
+            let plain = size(&[level]);
+            assert_eq!(plain, ndelta::encode_with(&b[..], &n, ndelta::Options::level(level[1..].parse().unwrap())), "{level}");
+            let high = size(&[level, "--xz-high"]);
+            assert_eq!(high, ndelta::encode_with(&b[..], &n, ndelta::Options::level(level[1..].parse().unwrap()).xz_high(true)), "{level}");
+            assert!(plain.len() > 5 * high.len() && plain.len() > 5 * six.len(), "{level}: {} {} {}", plain.len(), high.len(), six.len());
+        }
     }
 }
 

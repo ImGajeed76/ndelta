@@ -18,6 +18,10 @@ path = "src/main.rs"
 [dependencies]
 ndelta = { path = "../ndelta", version = "0.1.0" }
 
+[dev-dependencies]
+# Tests only: xz streams for --xz-high (the workspace's own crate, which ndelta already uses).
+ndelta-xz = { path = "../ndelta-xz" }
+
 [features]
 # The library's `NDT_*` research switches (experiment builds only).
 knobs = ["ndelta/knobs"]

@@ -1507,10 +1507,11 @@ enum Failed {
 /// [`encode`], with skipped base streams if `skips`.
 fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
     let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
-    // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: only
-    // from level 4, where encoding is slow anyway.
+    // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: at
+    // level 6, and at levels 4 and 5 only where asked (`Options::xz_high`), as the zstd tool's
+    // high levels; never below, where encoding is fast.
     let slow = options.tuned().level > crate::DEFAULT_LEVEL;
-    let xz = cfg!(feature = "xz") && options.xz && slow;
+    let xz = cfg!(feature = "xz") && options.xz && options.xz_high && slow;
     // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
@@ -3126,7 +3127,7 @@ mod tests {
 
     #[cfg(feature = "xz")]
     #[test]
-    fn xz_contents_are_delta_coded_from_level_4() {
+    fn xz_contents_are_delta_coded_at_level_6_or_from_level_4_when_asked() {
         use super::{XzParams, xz_deflate};
         let old = text(7, 300_000);
         let mut new = old.clone();
@@ -3146,9 +3147,21 @@ mod tests {
         ] {
             let base = xz_deflate(&old, params, 2).unwrap();
             let target = xz_deflate(&new, params, 2).unwrap();
-            let delta = crate::encode_one(&base, &target, crate::Options::level(4));
+            let delta = crate::encode_one(&base, &target, crate::Options::level(4).xz_high(true));
             let xz = |d: &[u8]| d[0] == super::CONTAINER_SCAN_BYTE && crate::read_varint(&d[1..]).unwrap().0 & super::Scan::XZ != 0;
             assert!(xz(&delta), "{params:?}");
+            assert!(xz(&crate::encode_one(&base, &target, crate::Options::level(5).xz_high(true))), "{params:?}");
+            let six = crate::encode_one(&base, &target, crate::Options::level(6));
+            assert!(xz(&six), "{params:?}");
+            assert_eq!(crate::decode(&base, &six).unwrap(), target);
+            // Levels 4 and 5 leave them alone unless asked (the stream unexpanded: a delta of
+            // the compressed bytes, many times larger).
+            for level in [4, 5] {
+                let plain = crate::encode_one(&base, &target, crate::Options::level(level));
+                assert!(!xz(&plain), "level {level} {params:?}");
+                assert!(plain.len() > 5 * delta.len(), "level {level} {params:?}: {}", plain.len());
+                assert_eq!(crate::decode(&base, &plain).unwrap(), target);
+            }
             assert!(delta.len() < 2_000, "{params:?}: {}", delta.len());
             assert_eq!(crate::decode(&base, &delta).unwrap(), target);
             assert_eq!(
@@ -3160,7 +3173,7 @@ mod tests {
             assert!(!xz(&quick));
             assert_eq!(crate::decode(&base, &quick).unwrap(), target);
             // So does `Options::xz(false)`, for receivers without the `xz` feature.
-            let without = crate::encode_one(&base, &target, crate::Options::level(5).xz(false));
+            let without = crate::encode_one(&base, &target, crate::Options::level(5).xz_high(true).xz(false));
             assert_ne!(without[0], super::CONTAINER_SCAN_BYTE);
             assert_eq!(crate::decode(&base, &without).unwrap(), target);
             for i in (1..delta.len()).step_by(7) {

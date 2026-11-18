@@ -969,8 +969,10 @@ pub struct Options {
     order2: bool,
     /// Whether long base64 runs are decoded before the delta (the `base64` feature).
     base64: bool,
-    /// Whether xz streams are expanded (the `xz` feature, from level 4).
+    /// Whether xz streams are expanded (the `xz` feature, from level 4: see `xz_high`).
     xz: bool,
+    /// Whether xz streams are expanded at levels 4 and 5 too (level 6, or asked for).
+    xz_high: bool,
     /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
     /// Whether zstd frames of the tool's high levels are expanded too (level 6, or asked for).
@@ -1022,9 +1024,10 @@ impl Options {
     /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
     /// default, 4 parses as 5 once and codes literals as 3 does (text as small as level 5's
     /// at about 1.5 times its encoding speed; fonts and images 1–2% larger, decoded about 1.5
-    /// times as fast), 5 makes small deltas (it also expands xz archives and rewrites ARM64
-    /// branches) and 6 the smallest, coding text literals by context mixing (deltas of
-    /// changed text about 4% smaller, decoded two to six times as slowly). Above 6 means 6.
+    /// times as fast), 5 makes small deltas (it also rewrites ARM64 branches) and 6 the smallest,
+    /// coding text literals by context mixing (deltas of changed text about 4% smaller, decoded
+    /// two to six times as slowly) and expanding xz archives and the zstd tool's high levels
+    /// (levels 4 and 5 with [`Options::xz_high`] and [`Options::zstd_high`]). Above 6 means 6.
     /// The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
@@ -1046,6 +1049,7 @@ impl Options {
             order2: level > 5,
             base64: true,
             xz: true,
+            xz_high: level >= Self::MAX_LEVEL,
             zstd: true,
             zstd_high: level >= Self::MAX_LEVEL,
             jvm: true,
@@ -1070,7 +1074,8 @@ impl Options {
     }
 
     /// Whether xz streams are delta-coded by their contents (on by default with the `xz`
-    /// feature, above the default level). Off for receivers built with `containers` but without `xz`.
+    /// feature: at level 6, and at levels 4 and 5 with [`Options::xz_high`]). Off for receivers
+    /// built with `containers` but without `xz`.
     #[must_use]
     pub const fn xz(self, xz: bool) -> Self {
         Self { xz, ..self }
@@ -1094,6 +1099,15 @@ impl Options {
     #[must_use]
     pub const fn zstd_high(self, zstd_high: bool) -> Self {
         Self { zstd_high, ..self }
+    }
+
+    /// Whether xz streams are delta-coded by their contents at levels 4 and 5 too: on at level
+    /// 6, off below unless asked for (levels 1 to 3 never expand them). As with the zstd tool's
+    /// high levels ([`Options::zstd_high`]), the decoder compresses the streams again as the xz
+    /// tools did, at their slow presets, which pays only on slow links. Needs [`Options::xz`].
+    #[must_use]
+    pub const fn xz_high(self, xz_high: bool) -> Self {
+        Self { xz_high, ..self }
     }
 
     /// Whether DEX files (Android) and Java class files (in jars and apks) have the base's

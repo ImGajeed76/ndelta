@@ -57,8 +57,8 @@ The decoder does not need to know the level.
 | 2 | parses as level 3 but codes for fast decoding: deltas 5–20% larger than level 3's, decoded about three times as fast |
 | 3 | the default |
 | 4 | level 5's parse, once, with literals coded as at level 3: text as small as level 5's at about 1.5 times its encoding speed |
-| 5 | small deltas; also expands `.xz` archives and rewrites ARM64 branches |
-| 6 | smallest: text literals by context mixing (about 4% smaller, decoded two to six times as slowly) and zstd frames rebuilt exactly |
+| 5 | small deltas; also rewrites ARM64 branches |
+| 6 | smallest: text literals by context mixing (about 4% smaller, decoded two to six times as slowly), and `.xz` streams and zstd frames of the tool's high levels rebuilt exactly |
 
 ## Usage
 
@@ -428,10 +428,12 @@ Levels 2 to 6 expand archives. Levels 2 and 3 keep an expanded stream only where
 slower decode, by a model of the decoder's time fitted on measured decodes. Level 1 leaves
 archives compressed, since recompressing costs more time than it saves on fast networks.
 
-From level 4, `.xz` streams are expanded too. The encoder finds the xz preset, check and block size
-that rebuild a stream exactly (Linux kernel tarballs are `xz -6e`), and the decoder compresses
-the changed streams again. That makes a kernel `.tar.xz` update 1,200 times smaller, but decoding
-takes about as long as running `xz -6e`: about a minute and a half on 8 cores.
+At level 6, `.xz` streams are expanded too, and at levels 4 and 5 with `--xz-high`
+(`Options::xz_high`). The encoder finds the xz preset, check and block size that rebuild a stream
+exactly (Linux kernel tarballs are `xz -6e`), and the decoder compresses the changed streams
+again. That makes a kernel `.tar.xz` update 1,200 times smaller, but decoding takes about as long
+as running `xz -6e`: about a minute and a half on 8 cores. On 40 `.tar.xz` updates at level 4 the
+deltas are a tenth of the size (median per pair 0.09x), decoded in 196 s instead of 0.2 s.
 
 zstd frames that the zstd tool wrote at levels 16 to 21 are expanded the same way at level 6, or
 with `--zstd-high` (`Options::zstd_high`). Arch Linux packages are `zstd -T0 --ultra -20`.
