@@ -43,7 +43,7 @@ cargo install --path crates/ndelta-cli
 ndelta encode old.txt new.txt -o patch     # -0 … -6, default -3
 ndelta decode old.txt patch -o new.txt
 ndelta info old.txt patch
-ndelta --help
+ndelta --help                              # and ndelta <command> --help
 ```
 
 ### Levels
@@ -62,6 +62,25 @@ The decoder does not need to know the level.
 
 ## Usage
 
+### Command line
+
+- **Outputs are written whole, then put in place.** `-o FILE` writes a temporary file beside it
+  and renames it over FILE only once complete. A failed run leaves no file (or the old one as it
+  was), and an output may be one of the inputs: `ndelta decode a.txt patch -o a.txt` updates
+  `a.txt` in place safely. Without `-o` the output goes to stdout, which is refused when stdout is
+  a terminal; `-o -` writes to stdout anyway.
+- **stdin and stdout.** DELTA (decode) or NEW (encode) may be `-` to read it from stdin; BASE is
+  always a file. A reader that closes stdout early (`| head`) ends the run quietly.
+- **Exit status:** 0 done, 1 failed (an input, the delta or the output), 2 usage error. Usage
+  errors (an unknown option or command, a missing path, an option of another command) were exit
+  status 1 before 2026-11; they are one line naming the problem, with the nearest option or
+  command if it looks like a slip.
+- **Messages.** One summary line on stderr (`wrote patch: 1,288,897 -> 3 bytes (0.00023% of new)
+  in 12 ms`) where stderr is a terminal, or with `-v`; `-q` silences it. Errors say what failed
+  and what to try next. `ndelta info --json` prints one JSON object (`delta_bytes`,
+  `rebuilds_bytes`, `layers`, `features`, `versions_needed`), and errors as JSON too.
+- `--` ends the options, value options also take `--name=value`, and paths need not be UTF-8.
+
 ### Many deltas in one process
 
 ```
@@ -72,7 +91,7 @@ For small files, most of a process's time goes on starting it. `--list` decodes 
 `--threads N` workers (default: one per core), and each worker reuses one decoder. An updater or
 sync tool applying many per-file deltas saves most of that cost: for 50 deltas of 10–50 KB text,
 each item takes a sixth of the cycles. Every item is tried. Each failure is reported on stderr as
-`LINE: PATH: ERROR` and that item's output is not written. The exit status is non-zero if any item
+`LINE: PATH: ERROR` and that item's output is not written. The exit status is 1 if any item
 failed.
 
 ### Histories

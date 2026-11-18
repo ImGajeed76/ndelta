@@ -1,4 +1,4 @@
-//! The dist profile's link order on x86-64 Linux (research/tools/textorder, see the workspace's Cargo.toml): the code
+//! `--version`'s commit (below), and the dist profile's link order on x86-64 Linux (research/tools/textorder, see the workspace's Cargo.toml): the code
 //! and tables short runs use placed first, so a process faults in fewer 64 KiB windows of its binary. Linked without
 //! it (RUSTFLAGS without the order, as the final benchmark of 2026-11-16 built every build) a small decode peaked 932
 //! KiB higher and main looked 252 KiB above M16, which only its unordered layout was. Added here, it no longer depends
@@ -6,6 +6,7 @@
 //! crate), and with `NDELTA_NO_ORDER` set (textorder/regen.sh profiles the linker's own order).
 
 fn main() {
+    commit();
     println!("cargo::rerun-if-env-changed=NDELTA_NO_ORDER");
     let out = std::env::var("OUT_DIR").unwrap_or_default();
     let dist = std::path::Path::new(&out).components().any(|c| c.as_os_str() == "dist");
@@ -23,6 +24,39 @@ fn main() {
         println!("cargo::rustc-link-arg-bins=-Wl,{args}{}", path.display());
         if file == "order.txt" {
             println!("cargo::rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
+        }
+    }
+}
+
+/// `--version`'s commit: its short hash and date (the commit's, not the build's: two builds of
+/// one commit stay byte for byte the same), from git where the tree is a checkout; a packaged
+/// crate shows the version alone.
+fn commit() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let (Some(hash), Some(date)) = (git(&["rev-parse", "--short=8", "HEAD"]), git(&["log", "-1", "--format=%cs"])) else {
+        return;
+    };
+    println!("cargo::rustc-env=NDELTA_COMMIT={hash} {date}");
+    // Built again when HEAD moves: HEAD itself, the branch it names, packed refs.
+    let mut watched = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
+    watched.extend(git(&["symbolic-ref", "-q", "HEAD"]));
+    for name in watched {
+        if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+            let path = std::path::Path::new(dir).join(path);
+            if path.exists() {
+                println!("cargo::rerun-if-changed={}", path.display());
+            }
         }
     }
 }
