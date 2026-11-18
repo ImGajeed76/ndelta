@@ -66,3 +66,8 @@ lto = "thin"
 inherits = "release"
 debug = 0
 strip = true
+# The command-line tool aborts on a panic (a bug): its hook prints one line and removes the temporary
+# outputs, as the signal handlers do, so nothing needs to unwind. No landing pads or unwind tables in
+# the code: the binary 276 KB smaller, and fewer pages of it touched (lib round CLI-4). Library users
+# choose for themselves (release keeps unwinding).
+panic = "abort"

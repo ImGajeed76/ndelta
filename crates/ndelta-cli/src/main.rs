@@ -253,6 +253,14 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     sys::malloc::tune(base.len() as u64 + new_input.as_ref().map_or(0, |n| n.1));
     let mut out = Output::open(&a.out, Command::Encode, &[base_path, new_path], a.force)?;
     debug(|| format!("output: {}", out.how()));
+    // Research (knobs builds): a panic with the temporary output open and partly written, to check that
+    // the panic hook removes it (under the dist profile's panic = "abort", nothing unwinds).
+    #[cfg(feature = "knobs")]
+    if std::env::var_os("NDT_CLI_PANIC").is_some() {
+        let _ = out.write_all(b"partial");
+        let _ = out.flush();
+        panic!("NDT_CLI_PANIC");
+    }
     let mut progress = Progress::start(!a.quiet, format!("encoding at level {}", a.level.unwrap_or(3)), Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
     let start = Instant::now();
     let (new_len, size) = match new_input {
