@@ -89,7 +89,7 @@ struct Opt {
 /// Every option, in the order help lists them. The levels `-0` … `-6` are also options (of
 /// encode): help shows them apart.
 const OPTS: &[Opt] = &[
-    Opt { name: "-o", value: Some("PATH"), on: E | D, key: Key::Out, help: "write the output to PATH (- for stdout). Default: stdout, refused when it is a terminal. A file is written whole and only then put in place: an output that is also an input, or a failed run, leaves the file as it was" },
+    Opt { name: "-o", value: Some("PATH"), on: E | D, key: Key::Out, help: "write the output to PATH (- for stdout). Default: stdout, refused when it is a terminal. A file is written whole and only then put in place (interrupt-safe; not synced to disk): an output that is also an input, or a failed or interrupted run, leaves the file as it was" },
     Opt { name: "-d", value: Some("DELTA"), on: E | D | I, key: Key::Delta, help: "the next earlier version of a history, given as the delta that rebuilds it from those before" },
     Opt { name: "--threads", value: Some("N"), on: E | D | I, key: Key::Threads, help: "use up to N threads. Encoding: default every core; the delta is the same for every N. Decoding: default one per few milliseconds of decoding work, at most every core (less CPU time; every core decodes large deltas soonest)" },
     Opt { name: "--max-output", value: Some("SIZE"), on: D | I, key: Key::MaxOutput, help: "refuse deltas that rebuild more than SIZE bytes (suffix K, M or G for KiB, MiB, GiB), before decoding them: for deltas from untrusted sources. Default: no limit" },
@@ -144,6 +144,8 @@ pub(crate) struct Args {
     pub(crate) json: bool,
     pub(crate) quiet: bool,
     pub(crate) verbose: bool,
+    /// Options of another command, accepted as before and ignored: a note each.
+    pub(crate) notes: Vec<String>,
 }
 
 impl Args {
@@ -191,15 +193,33 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn new(message: impl Into<String>, command: Option<Command>) -> Self {
         Self { message: message.into(), command }
     }
 }
 
-/// Whether the arguments ask for JSON (`--json` before any `--`): usage errors are then JSON
-/// too.
+/// Whether the arguments ask for JSON (`--json` where an option may be): usage errors are then
+/// JSON too.
 pub(crate) fn wants_json(args: &[OsString]) -> bool {
-    args.iter().take_while(|a| *a != "--").any(|a| a == "--json")
+    option_places(args).any(|a| a == "--json")
+}
+
+/// The arguments in an option's place: not the value of an option that takes one (`-o -h`
+/// writes a file named -h), nothing after `--`.
+fn option_places(args: &[OsString]) -> impl Iterator<Item = &str> {
+    let mut value_next = false;
+    args.iter().map(|a| a.to_str().unwrap_or("")).take_while(|&a| a != "--").filter(move |&a| {
+        if std::mem::take(&mut value_next) {
+            return false;
+        }
+        if !a.starts_with('-') || a == "-" {
+            return false;
+        }
+        value_next = !a.contains('=') && OPTS.iter().any(|o| o.name == a && o.value.is_some());
+        true
+    })
 }
 
 /// Parses the arguments (without the program name).
@@ -207,8 +227,8 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
     let Some(first) = args.first() else { return Ok(Parsed::Overview) };
     let first = first.to_str().unwrap_or("");
     let command = COMMANDS.iter().find(|c| c.0 == first).map(|c| c.1);
-    // Help anywhere before `--` wins, whatever else is there.
-    if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
+    // Help in any option's place wins, whatever else is there.
+    if option_places(&args).any(|a| a == "-h" || a == "--help") {
         return Ok(Parsed::Help(command));
     }
     let Some(command) = command else {
@@ -242,6 +262,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         json: false,
         quiet: false,
         verbose: false,
+        notes: Vec::new(),
     };
     let mut it = args.into_iter().skip(1);
     let mut options_end = false;
@@ -261,7 +282,11 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         }
         // -0 … -9: levels (of encode).
         if let Some(digit) = text.strip_prefix('-').filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) {
-            set_level(&mut a, digit, command)?;
+            if command == Command::Encode {
+                set_level(&mut a, digit, command)?;
+            } else {
+                a.notes.push(no_effect(text, command));
+            }
             continue;
         }
         let (name, inline) = match text.split_once('=') {
@@ -271,16 +296,17 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         let Some(opt) = OPTS.iter().find(|o| o.name == name) else {
             return Err(unknown_option(name, Some(command)));
         };
-        if opt.on & command.bit() == 0 {
-            let owners: Vec<&str> = COMMANDS.iter().filter(|c| opt.on & c.1.bit() != 0).map(|c| c.0).collect();
-            return Err(Usage::new(format!("{name} is an option of {}, not of {}", owners.join(" and "), command.name()), Some(command)));
-        }
         let value = match (opt.value, inline) {
             (None, Some(_)) => return Err(Usage::new(format!("{name} takes no value"), Some(command))),
             (None, None) => None,
             (Some(_), Some(v)) => Some(v),
             (Some(what), None) => Some(it.next().ok_or_else(|| Usage::new(format!("{name} needs {}", article(what)), Some(command)))?),
         };
+        // Another command's option: accepted and ignored, as before, with a note.
+        if opt.on & command.bit() == 0 {
+            a.notes.push(no_effect(name, command));
+            continue;
+        }
         set(&mut a, opt.key, name, value)?;
     }
     Ok(Parsed::Run(a))
@@ -325,10 +351,13 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn no_effect(name: &str, command: Command) -> String {
+    format!("{name} has no effect on {}", command.name())
+}
+
 fn set_level(a: &mut Args, digits: &str, command: Command) -> Result<(), Usage> {
-    if command != Command::Encode {
-        return Err(Usage::new(format!("-{digits} (a level) is an option of encode, not of {}", command.name()), Some(command)));
-    }
     match digits.parse::<u8>() {
         Ok(level @ 0..=6) => {
             a.level = Some(level);
@@ -338,6 +367,8 @@ fn set_level(a: &mut Args, digits: &str, command: Command) -> Result<(), Usage> 
     }
 }
 
+#[cold]
+#[inline(never)]
 fn article(what: &str) -> String {
     match what {
         "N" => "a number".to_owned(),
@@ -358,12 +389,16 @@ fn size(s: &str) -> Option<usize> {
     digits.parse::<usize>().ok()?.checked_mul(1 << shift)
 }
 
+#[cold]
+#[inline(never)]
 fn unknown_option(name: &str, command: Option<Command>) -> Usage {
     let known = OPTS.iter().filter(|o| command.is_none_or(|c| o.on & c.bit() != 0)).map(|o| o.name).chain(GLOBAL);
     let hint = nearest(name, known).map_or_else(String::new, |n| format!(" (did you mean {n}?)"));
     Usage::new(format!("unknown option {name}{hint}"), command)
 }
 
+#[cold]
+#[inline(never)]
 fn unknown_command(name: &str) -> Usage {
     let hint = nearest(name, COMMANDS.iter().map(|c| c.0).chain(["help"])).map_or_else(String::new, |n| format!(" (did you mean {n}?)"));
     Usage::new(format!("unknown command '{name}'{hint}"), None)
@@ -371,12 +406,16 @@ fn unknown_command(name: &str) -> Usage {
 
 /// The known name nearest to `name` by edit distance, if near enough to be a slip (at most a
 /// third of its length, and at least one edit).
+#[cold]
+#[inline(never)]
 fn nearest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let limit = (name.chars().count() / 3).max(1);
     known.map(|k| (distance(name, k), k)).filter(|&(d, _)| d <= limit).min_by_key(|&(d, _)| d).map(|(_, k)| k)
 }
 
 /// Levenshtein distance, with a swap of two neighbours as one edit.
+#[cold]
+#[inline(never)]
 fn distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
@@ -402,6 +441,8 @@ fn distance(a: &str, b: &str) -> usize {
 const EXIT: &str = "Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage error.";
 
 /// `ndelta` alone: a few lines, then exit status 2.
+#[cold]
+#[inline(never)]
 pub(crate) fn overview() -> String {
     let mut s = String::from("ndelta: small patches that rebuild a new version of a file from an old one.\n\n");
     for (_, _, form, what) in COMMANDS {
@@ -412,6 +453,8 @@ pub(crate) fn overview() -> String {
 }
 
 /// `ndelta --help`: one screen.
+#[cold]
+#[inline(never)]
 pub(crate) fn help() -> String {
     let mut s = String::from(
         "ndelta: delta compression built for text, usable for anything. Given an old version of a file\n\
@@ -435,6 +478,8 @@ pub(crate) fn help() -> String {
 }
 
 /// A command's help: forms, examples, then its options with their defaults.
+#[cold]
+#[inline(never)]
 pub(crate) fn command_help(command: Command) -> String {
     let mut s = String::new();
     match command {
@@ -498,6 +543,8 @@ pub(crate) fn command_help(command: Command) -> String {
 }
 
 /// `text` wrapped at `width` columns, continuation lines indented by `indent`.
+#[cold]
+#[inline(never)]
 fn wrap(text: &str, indent: usize, width: usize) -> String {
     let mut out = String::new();
     let mut col = indent;
@@ -517,6 +564,8 @@ fn wrap(text: &str, indent: usize, width: usize) -> String {
 }
 
 /// Hidden `ndelta completions bash|zsh|fish`: completions from the same table.
+#[cold]
+#[inline(never)]
 pub(crate) fn completions(shell: &str) -> Option<String> {
     let commands: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
     let opts = |c: Command| OPTS.iter().filter(move |o| o.on & c.bit() != 0);
@@ -569,6 +618,8 @@ pub(crate) fn completions(shell: &str) -> Option<String> {
 
 /// An option's help up to its first full stop, comma or parenthesis, without quotes (for
 /// completions).
+#[cold]
+#[inline(never)]
 fn first_clause(help: &str) -> String {
     help.split(['.', '(', ':', ';']).next().unwrap_or(help).trim().replace(['\'', '[', ']'], "")
 }

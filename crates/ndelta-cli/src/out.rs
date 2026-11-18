@@ -31,6 +31,8 @@ pub(crate) fn quoted(path: &Path) -> String {
 }
 
 /// An I/O error in words, without the OS's error number.
+#[cold]
+#[inline(never)]
 pub(crate) fn why(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound => "no such file".to_owned(),
@@ -50,6 +52,8 @@ pub(crate) fn why(e: &io::Error) -> String {
 }
 
 /// "cannot read BASE 'x': no such file".
+#[cold]
+#[inline(never)]
 pub(crate) fn cannot_read(role: &str, path: &Path, e: &io::Error) -> Failure {
     if is_dir(path) {
         return Failure::Failed(format!("cannot read {role} {}: is a directory", quoted(path)));
@@ -79,6 +83,8 @@ fn switch_for(feature: &str) -> &'static str {
 
 /// A library error on decoding `delta` in words, with what to do next. `rebuilds`: the size the
 /// delta rebuilds where known (for an output over `--max-output`, `limit`).
+#[cold]
+#[inline(never)]
 pub(crate) fn decode_error(e: &ndelta::Error, delta: &Path, rebuilds: Option<usize>, limit: usize) -> String {
     let d = quoted(delta);
     match e {
@@ -101,6 +107,8 @@ pub(crate) fn decode_error(e: &ndelta::Error, delta: &Path, rebuilds: Option<usi
 }
 
 /// A library error from rebuilding the earlier versions of a history, in words.
+#[cold]
+#[inline(never)]
 pub(crate) fn history_error(e: &ndelta::Error) -> String {
     match e {
         ndelta::Error::NeedsEarlier(n) => format!("an earlier delta needs the {n} versions before it"),
@@ -116,9 +124,9 @@ pub(crate) fn library_error(e: &io::Error) -> Option<&ndelta::Error> {
 /// Where a binary output goes: stdout (refused when it is a terminal, unless asked for by
 /// `-o -`), or a file. A file is written to a temporary file in its folder and renamed over it
 /// only once complete ([`Output::finish`], after the inputs are unmapped: Windows refuses to
-/// rename over a mapped file); on any failure the temporary file is removed and the target is
-/// left as it was. Targets that are not regular files (`/dev/null`, a pipe) are written
-/// directly.
+/// rename over a mapped file); on any failure, and on SIGINT, SIGTERM or SIGHUP, the temporary
+/// file is removed and the target is left as it was (interrupt-safe; nothing is synced to disk,
+/// so a power loss may still lose either). See [`prepare`] for targets written in place.
 pub(crate) struct Output {
     sink: Sink,
     /// The name the summary uses.
@@ -132,45 +140,169 @@ pub(crate) struct Output {
 enum Sink {
     Stdout(io::BufWriter<io::StdoutLock<'static>>),
     Direct(io::BufWriter<fs::File>),
-    Temp { file: Option<io::BufWriter<fs::File>>, temp: PathBuf, target: PathBuf },
+    Temp { file: Option<io::BufWriter<fs::File>>, temp: Temp },
+}
+
+/// A temporary file being written beside its target, recorded for the signal handlers until it
+/// is renamed into place or removed (also when dropped unfinished).
+pub(crate) struct Temp {
+    path: PathBuf,
+    target: PathBuf,
+    slot: Option<usize>,
+    live: bool,
+}
+
+impl Temp {
+    /// Renames the temporary file over its target; removes it if that fails.
+    fn commit(&mut self) -> io::Result<()> {
+        let done = fs::rename(&self.path, &self.target);
+        self.discard(done.is_err());
+        done
+    }
+
+    fn discard(&mut self, remove: bool) {
+        if self.live {
+            if remove {
+                let _ = fs::remove_file(&self.path);
+            }
+            crate::sys::temps::remove(self.slot);
+            self.live = false;
+        }
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        self.discard(true);
+    }
+}
+
+/// How an output file is written.
+pub(crate) enum Prepared {
+    /// To a temporary file, then renamed over the target.
+    Temp(fs::File, Temp),
+    /// In place: a target that is not a regular file (`/dev/null`, a pipe), or one in a folder
+    /// that takes no new files (the target then is not an input).
+    Direct(fs::File),
+}
+
+/// Prepares to write the file `path`, before any work, so that a path that cannot be written
+/// fails at once: its links followed (the file a link names is written, the link kept, as
+/// before; a dangling link's target is created), a read-only file refused. `inputs`: the files
+/// read, which may not be written in place. The error is why it cannot be written.
+#[inline(never)]
+pub(crate) fn prepare(path: &Path, inputs: &[&Path]) -> Result<Prepared, String> {
+    let fail = |why: &str| why.to_owned();
+    let text = path.as_os_str();
+    if text.is_empty() {
+        return Err(fail("no file name given"));
+    }
+    if path.file_name().is_none() || text.to_string_lossy().ends_with(std::path::is_separator) {
+        return Err(fail("that names a folder, not a file"));
+    }
+    let target = follow_links(path);
+    let existing = fs::metadata(&target).ok();
+    if let Some(m) = &existing {
+        if m.is_dir() {
+            return Err(fail("is a directory"));
+        }
+        if !m.is_file() {
+            return fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)));
+        }
+        // Writable? (A read-only file was refused by the open that truncated it.)
+        if let Err(e) = fs::OpenOptions::new().write(true).open(&target) {
+            return Err(if m.permissions().readonly() {
+                fail("the file is read-only (make it writable, or write elsewhere)")
+            } else {
+                fail(&why(&e))
+            });
+        }
+    }
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match temp_in(dir) {
+        Ok((file, temp)) => {
+            if let Some(m) = &existing {
+                // The replaced file's permissions (a decoded executable stays executable).
+                let _ = fs::set_permissions(&temp, m.permissions());
+            }
+            let slot = crate::sys::temps::add(&temp);
+            Ok(Prepared::Temp(file, Temp { path: temp, target, slot, live: true }))
+        }
+        // A writable file in a folder that takes no new file: written in place, as before,
+        // unless it is one of the inputs (it would be destroyed while it is read).
+        Err(e) if existing.is_some() && e.kind() == io::ErrorKind::PermissionDenied => {
+            if inputs.iter().any(|input| same_file(input, &target)) {
+                return Err(fail("it is also an input, and its folder takes no temporary file to write it safely: write to another path"));
+            }
+            fs::OpenOptions::new().write(true).truncate(true).open(&target).map(Prepared::Direct).map_err(|e| fail(&why(&e)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(fail("its folder does not exist")),
+        Err(e) => Err(fail(&why(&e))),
+    }
+}
+
+/// `path` with its symbolic links followed, also a dangling one (its target is then created,
+/// as writing through the link did).
+fn follow_links(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(to) = fs::read_link(&p) else { break };
+                p = if to.is_absolute() { to } else { p.parent().unwrap_or(Path::new("")).join(to) };
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
+/// Whether `a` and `b` are the same file (device and inode on Unix; elsewhere the same
+/// canonical path).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
+/// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
+/// the target's name (a name near the file system's limit still has room).
+fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf)> {
+    let mut k = 0u32;
+    loop {
+        let temp = dir.join(format!(".ndelta-{}-{k}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((file, temp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 impl Output {
-    pub(crate) fn open(out: &Out, command: Command) -> Result<Self, Failure> {
+    /// The output `out` of `command`, which reads `inputs` (see [`prepare`]).
+    pub(crate) fn open(out: &Out, command: Command, inputs: &[&Path]) -> Result<Self, Failure> {
         let path = match out {
-            Out::Default if io::stdout().is_terminal() => {
-                let what = if command == Command::Encode { "a delta" } else { "binary data" };
-                return Err(Failure::Usage(
-                    format!("refusing to write {what} to a terminal: give -o FILE or redirect stdout (-o - writes it anyway)"),
-                    Some(command),
-                ));
-            }
+            Out::Default if io::stdout().is_terminal() => return Err(terminal(command)),
             Out::Default | Out::Stdout => {
                 return Ok(Self { sink: Sink::Stdout(io::BufWriter::new(io::stdout().lock())), name: "stdout".to_owned(), closed: false, write_failed: false });
             }
             Out::File(path) => path,
         };
-        let name = path.display().to_string();
-        let fail = |e: &io::Error| Failure::Failed(format!("cannot write {}: {}", quoted(path), why(e)));
-        // A symbolic link is followed: the file it names is replaced, the link kept.
-        let target = match fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
-            _ => path.clone(),
+        let sink = match prepare(path, inputs).map_err(|why| Failure::Failed(format!("cannot write {}: {why}", quoted(path))))? {
+            Prepared::Temp(file, temp) => Sink::Temp { file: Some(io::BufWriter::new(file)), temp },
+            Prepared::Direct(file) => Sink::Direct(io::BufWriter::new(file)),
         };
-        let existing = fs::metadata(&target).ok();
-        if existing.as_ref().is_some_and(fs::Metadata::is_dir) {
-            return Err(Failure::Failed(format!("cannot write {}: is a directory", quoted(path))));
-        }
-        if existing.as_ref().is_some_and(|m| !m.is_file()) {
-            let file = fs::OpenOptions::new().write(true).truncate(true).open(&target).map_err(|e| fail(&e))?;
-            return Ok(Self { sink: Sink::Direct(io::BufWriter::new(file)), name, closed: false, write_failed: false });
-        }
-        let (file, temp) = temp_beside(&target).map_err(|e| fail(&e))?;
-        if let Some(m) = existing {
-            // The replaced file's permissions (a decoded executable stays executable).
-            let _ = fs::set_permissions(&temp, m.permissions());
-        }
-        Ok(Self { sink: Sink::Temp { file: Some(io::BufWriter::new(file)), temp, target }, name, closed: false, write_failed: false })
+        Ok(Self { sink, name: path.display().to_string(), closed: false, write_failed: false })
     }
 
     /// Whether this output's reader went away: the run then ends quietly with success.
@@ -183,14 +315,15 @@ impl Output {
         self.write_failed
     }
 
-    /// Flushes the output and puts a file in place. Call it after every input is dropped.
+    /// Flushes the output and puts a file in place (its temporary file removed if either
+    /// fails). Call it after every input is dropped.
     pub(crate) fn finish(mut self) -> Result<(), Failure> {
         let result = match &mut self.sink {
             Sink::Stdout(w) => w.flush(),
             Sink::Direct(w) => w.flush(),
-            Sink::Temp { file, temp, target } => {
-                let done = file.take().map_or(Ok(()), |w| w.into_inner().map(drop).map_err(io::IntoInnerError::into_error));
-                done.and_then(|()| fs::rename(&*temp, &*target))
+            Sink::Temp { file, temp } => {
+                let flushed = file.take().map_or(Ok(()), |w| w.into_inner().map(drop).map_err(io::IntoInnerError::into_error));
+                flushed.and_then(|()| temp.commit())
             }
         };
         result.map_err(|e| {
@@ -203,6 +336,7 @@ impl Output {
     }
 
     /// A write error on this output as a failure.
+    #[cold]
     pub(crate) fn failure(&self, e: &io::Error) -> Failure {
         if self.closed {
             Failure::Closed
@@ -210,6 +344,14 @@ impl Output {
             Failure::Failed(format!("cannot write {}: {}", quoted(Path::new(&self.name)), why(e)))
         }
     }
+}
+
+/// Refusing binary output to a terminal.
+#[cold]
+#[inline(never)]
+fn terminal(command: Command) -> Failure {
+    let what = if command == Command::Encode { "a delta" } else { "binary data" };
+    Failure::Usage(format!("refusing to write {what} to a terminal: give -o FILE or redirect stdout (-o - writes it anyway)"), Some(command))
 }
 
 impl Write for Output {
@@ -253,56 +395,18 @@ impl Output {
     }
 }
 
-impl Drop for Output {
-    fn drop(&mut self) {
-        if let Sink::Temp { file, temp, .. } = &mut self.sink
-            && file.take().is_some()
-        {
-            let _ = fs::remove_file(&*temp);
+/// Writes `data` to the file `path` whole, then puts it in place (the `--list` items; `inputs`
+/// as for [`prepare`]). The error is why it could not.
+pub(crate) fn write_whole(path: &Path, data: &[u8], inputs: &[&Path]) -> Result<(), String> {
+    let fail = |e: &io::Error| why(e);
+    match prepare(path, inputs)? {
+        Prepared::Direct(mut file) => file.write_all(data).map_err(|e| fail(&e)),
+        Prepared::Temp(mut file, mut temp) => {
+            file.write_all(data).map_err(|e| fail(&e))?;
+            drop(file);
+            temp.commit().map_err(|e| fail(&e))
         }
     }
-}
-
-/// A new file beside `target` (same folder, so a rename puts it in place): `.NAME.PID-K.ndelta`.
-fn temp_beside(target: &Path) -> io::Result<(fs::File, PathBuf)> {
-    let dir = match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let name = target.file_name().map_or_else(|| "out".into(), |n| n.to_string_lossy().into_owned());
-    let mut k = 0u32;
-    loop {
-        let temp = dir.join(format!(".{name}.{}-{k}.ndelta", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => return Ok((file, temp)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && k < 100 => k += 1,
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Writes `data` to the file `path` whole, then puts it in place (the `--list` items).
-pub(crate) fn write_whole(path: &Path, data: &[u8]) -> io::Result<()> {
-    let target = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
-    };
-    let existing = fs::metadata(&target).ok();
-    if existing.as_ref().is_some_and(|m| !m.is_file() && !m.is_dir()) {
-        return fs::write(&target, data);
-    }
-    let (mut file, temp) = temp_beside(&target)?;
-    if let Some(m) = existing {
-        let _ = fs::set_permissions(&temp, m.permissions());
-    }
-    let done = file.write_all(data).and_then(|()| {
-        drop(file);
-        fs::rename(&temp, &target)
-    });
-    if done.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    done
 }
 
 /// Whether the summary line is shown: with `-v`, or by default where stderr is a terminal;
@@ -353,6 +457,8 @@ pub(crate) fn elapsed(d: Duration) -> String {
 }
 
 /// A JSON string literal.
+#[cold]
+#[inline(never)]
 pub(crate) fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -374,6 +480,8 @@ pub(crate) fn json_string(s: &str) -> String {
 }
 
 /// A JSON array of strings.
+#[cold]
+#[inline(never)]
 pub(crate) fn json_strings<'a>(items: impl Iterator<Item = &'a str>) -> String {
     let items: Vec<String> = items.map(json_string).collect();
     format!("[{}]", items.join(","))

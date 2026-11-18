@@ -65,16 +65,19 @@ The decoder does not need to know the level.
 ### Command line
 
 - **Outputs are written whole, then put in place.** `-o FILE` writes a temporary file beside it
-  and renames it over FILE only once complete. A failed run leaves no file (or the old one as it
-  was), and an output may be one of the inputs: `ndelta decode a.txt patch -o a.txt` updates
-  `a.txt` in place safely. Without `-o` the output goes to stdout, which is refused when stdout is
+  and renames it over FILE only once complete. A failed or interrupted run (Ctrl+C, SIGTERM)
+  leaves no file, or the old one as it was, and an output may be one of the inputs: `ndelta
+  decode a.txt patch -o a.txt` updates `a.txt` in place safely. This is interrupt-safe, not
+  crash-safe: nothing is synced to disk (a power loss right after a run may lose the new file).
+  A read-only FILE is refused; in a folder that takes no new files, FILE is written in place
+  unless it is one of the inputs. Without `-o` the output goes to stdout, which is refused when stdout is
   a terminal; `-o -` writes to stdout anyway.
 - **stdin and stdout.** DELTA (decode) or NEW (encode) may be `-` to read it from stdin; BASE is
   always a file. A reader that closes stdout early (`| head`) ends the run quietly.
 - **Exit status:** 0 done, 1 failed (an input, the delta or the output), 2 usage error. Usage
-  errors (an unknown option or command, a missing path, an option of another command) were exit
-  status 1 before 2026-11; they are one line naming the problem, with the nearest option or
-  command if it looks like a slip.
+  errors (an unknown option or command, a missing path) were exit status 1 before 2026-11; they
+  are one line naming the problem, with the nearest option or command if it looks like a slip.
+  Another command's option (`decode -3`) is accepted and ignored, as before, with a note.
 - **Messages.** One summary line on stderr (`wrote patch: 1,288,897 -> 3 bytes (0.00023% of new)
   in 12 ms`) where stderr is a terminal, or with `-v`; `-q` silences it. Errors say what failed
   and what to try next. `ndelta info --json` prints one JSON object (`delta_bytes`,

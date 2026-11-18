@@ -134,8 +134,6 @@ mod usage {
         usage_error(&["decode", "--threds", "2", "a", "b"], "unknown option --threds (did you mean --threads?)", "ndelta decode --help");
         usage_error(&["--verison"], "unknown option --verison (did you mean --version?)", "ndelta --help");
         usage_error(&["frobnicate"], "unknown command 'frobnicate'", "ndelta --help");
-        usage_error(&["decode", "--no-xz", "a", "b"], "--no-xz is an option of encode, not of decode", "ndelta decode --help");
-        usage_error(&["decode", "-3", "a", "b"], "-3 (a level) is an option of encode, not of decode", "ndelta decode --help");
         usage_error(&["encode", "-7", "a", "b"], "no level 7: the levels are -0 to -6", "ndelta encode --help");
         usage_error(&["encode", "--level", "9", "a", "b"], "no level 9: the levels are -0 to -6", "ndelta encode --help");
         usage_error(&["encode", "a"], "encode needs BASE and NEW (or a history: EARLIER... NEW); given: 'a'", "ndelta encode --help");
@@ -680,5 +678,243 @@ mod list {
         let list = format!("{}\t{}\t{}\n", items[0][0].display(), items[0][1].display(), items[0][0].display());
         ok(&run(&["decode", "--list", "-"], list.as_bytes()));
         assert_eq!(fs::read(&items[0][0]).unwrap(), fs::read(&items[0][3]).unwrap());
+    }
+}
+
+mod review {
+    //! The fixes of the CLI-2 review.
+    use super::*;
+
+    /// Temporary files left in `dir`.
+    fn temps(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".ndelta-")).collect()
+    }
+
+    #[test]
+    fn another_commands_options_are_ignored_with_a_note() {
+        let dir = scratch("compat");
+        let (base, new, delta) = pair(&dir);
+        let out = dir.join("out");
+        for (extra, note) in [
+            (&["-3"][..], "-3 has no effect on decode"),
+            (&["--no-xz"], "--no-xz has no effect on decode"),
+            (&["--stream"], "--stream has no effect on decode"),
+            (&["--level", "5"], "--level has no effect on decode"),
+        ] {
+            let mut args = vec!["decode"];
+            args.extend(extra);
+            args.extend([p(&base), p(&delta), "-o", p(&out)]);
+            let o = ndelta(&args);
+            assert_eq!(o.status.code(), Some(0), "{args:?}");
+            assert_eq!(stderr(&o), format!("ndelta: {note}\n"));
+            assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
+        }
+        let o = ndelta(&["info", p(&base), p(&delta), "-o", p(&dir.join("x"))]);
+        assert_eq!(o.status.code(), Some(0));
+        assert_eq!(stderr(&o), "ndelta: -o has no effect on info\n");
+        assert!(stdout(&o).contains("layers: ") && !dir.join("x").exists());
+        // -q silences the notes too; unknown options stay usage errors.
+        ok(&ndelta(&["decode", "-q", "-3", p(&base), p(&delta), "-o", p(&out)]));
+        assert_eq!(ndelta(&["decode", "--frob", p(&base), p(&delta)]).status.code(), Some(2));
+    }
+
+    #[test]
+    fn stream_with_a_history_is_refused() {
+        let dir = scratch("stream-history");
+        let (base, new, delta) = pair(&dir);
+        let o = ndelta(&["encode", "--stream", p(&base), "-d", p(&delta), p(&new), "-o", p(&dir.join("d2"))]);
+        assert_eq!(o.status.code(), Some(2));
+        assert_eq!(stderr(&o), "ndelta: --stream takes one base, not a history\nTry 'ndelta encode --help'.\n");
+    }
+
+    #[test]
+    fn option_values_that_look_like_options_are_values() {
+        let dir = scratch("dash-values");
+        let (base, new, delta) = pair(&dir);
+        for name in ["-h", "--json", "--help"] {
+            let o = command().current_dir(&dir).args(["decode", p(&base), p(&delta), "-o", name]).output().unwrap();
+            ok(&o);
+            assert_eq!(stdout(&o), "");
+            assert_eq!(fs::read(dir.join(name)).unwrap(), fs::read(&new).unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bad_output_paths_fail_before_any_work_and_leave_nothing() {
+        let dir = scratch("bad-paths");
+        let (base, new, _) = pair(&dir);
+        for (target, why) in [("", "no file name given"), ("nothere/", "that names a folder, not a file"), ("nothere/x", "its folder does not exist")] {
+            let o = command().current_dir(&dir).args(["encode", p(&base), p(&new), "-o", target]).output().unwrap();
+            assert_eq!(o.status.code(), Some(1), "{target:?}");
+            assert_eq!(stderr(&o), format!("ndelta: cannot write '{target}': {why}\n"));
+            assert!(temps(&dir).is_empty(), "{target:?}: {:?}", temps(&dir));
+        }
+    }
+
+    #[test]
+    fn json_errors_with_stdout_gone_do_not_panic() {
+        let dir = scratch("json-closed");
+        let (base, _, _) = pair(&dir);
+        for args in [vec!["info", "--json", p(&base), "nope"], vec!["encode", "--bogus", "--json"]] {
+            let mut child = command().args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            drop(child.stdout.take());
+            let o = child.wait_with_output().unwrap();
+            assert!(matches!(o.status.code(), Some(1 | 2)), "{args:?}: {:?} {}", o.status, stderr(&o));
+            assert!(!stderr(&o).contains("panicked") && !stderr(&o).contains("internal error"), "{}", stderr(&o));
+        }
+    }
+
+    #[test]
+    fn a_long_file_name_can_be_written() {
+        let dir = scratch("long-name");
+        let (base, new, delta) = pair(&dir);
+        let out = dir.join("n".repeat(250));
+        ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]));
+        assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
+    }
+
+    #[test]
+    fn info_after_a_history_ending_in_a_delta() {
+        let dir = scratch("info-history-delta");
+        let v: Vec<Vec<u8>> = (0..3u32).map(|k| {
+            let mut v = text(1, 3000);
+            v.splice(1000..1000, text(20 + k, 30));
+            v
+        }).collect();
+        let v0 = dir.join("v0");
+        fs::write(&v0, &v[0]).unwrap();
+        let d1 = dir.join("d1");
+        fs::write(&d1, ndelta::encode(&v[0][..], &v[1])).unwrap();
+        let history = [ndelta::Version::Data(&v[0][..]), ndelta::Version::Delta(&fs::read(&d1).unwrap()[..])];
+        let d2 = dir.join("d2");
+        fs::write(&d2, ndelta::encode(&history[..], &v[2]).unwrap()).unwrap();
+        let o = ndelta(&["info", p(&v0), "-d", p(&d1), p(&d2)]);
+        ok(&o);
+        let out = stdout(&o);
+        assert!(out.contains(&format!("rebuilds {} bytes", v[2].len())) && out.contains("\nlayers: ") && out.contains("decoding needs: features "), "{out}");
+        assert!(!out.contains("the 0 versions"), "{out}");
+        let o = ndelta(&["info", "--json", p(&v0), "-d", p(&d1), p(&d2)]);
+        ok(&o);
+        assert!(stdout(&o).contains(&format!("\"rebuilds_bytes\":{}", v[2].len())), "{}", stdout(&o));
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        /// Whether permissions bind this process (not root).
+        fn bound(dir: &Path) -> bool {
+            let probe = dir.join("probe");
+            fs::write(&probe, b"x").unwrap();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o444)).unwrap();
+            let bound = fs::OpenOptions::new().write(true).open(&probe).is_err();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(&probe).unwrap();
+            bound
+        }
+
+        #[test]
+        fn a_failed_final_flush_leaves_no_temporary_file() {
+            let dir = scratch("flush-fails");
+            let noise = |seed: u64| -> Vec<u8> {
+                let mut x = seed;
+                (0..3000).map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                }).collect()
+            };
+            fs::write(dir.join("r1"), noise(3)).unwrap();
+            fs::write(dir.join("r2"), noise(5)).unwrap();
+            let o = Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" encode -0 r1 r2 -o tgt", env!("CARGO_BIN_EXE_ndelta")])
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+            assert!(stderr(&o).starts_with("ndelta: cannot write 'tgt': "), "{}", stderr(&o));
+            assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+            assert!(!dir.join("tgt").exists());
+        }
+
+        #[test]
+        fn sigterm_removes_the_temporary_file() {
+            let dir = scratch("sigterm");
+            let big: Vec<u8> = (0..400_000u32).flat_map(|i| format!("{i} {} line\n", i.wrapping_mul(2_654_435_761) % 1_000_003).into_bytes()).collect();
+            let mut new = big.clone();
+            new.iter_mut().step_by(97).for_each(|b| *b = b'#');
+            fs::write(dir.join("a"), &big).unwrap();
+            fs::write(dir.join("b"), &new).unwrap();
+            let child = command().current_dir(&dir).args(["encode", "-6", "--threads", "1", "a", "b", "-o", "out"]).stderr(Stdio::piped()).spawn().unwrap();
+            let start = std::time::Instant::now();
+            while temps(&dir).is_empty() && start.elapsed().as_secs() < 30 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!temps(&dir).is_empty(), "the encode wrote its temporary file");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+            let o = child.wait_with_output().unwrap();
+            assert_eq!(o.status.code(), Some(128 + 15), "{:?}", o.status);
+            assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+            assert!(!dir.join("out").exists());
+        }
+
+        #[test]
+        fn a_read_only_target_is_refused() {
+            let dir = scratch("read-only");
+            if !bound(&dir) {
+                return;
+            }
+            let (base, _, delta) = pair(&dir);
+            let out = dir.join("out");
+            fs::write(&out, b"kept").unwrap();
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o444)).unwrap();
+            let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]);
+            assert_eq!(o.status.code(), Some(1));
+            assert_eq!(stderr(&o), format!("ndelta: cannot write '{}': the file is read-only (make it writable, or write elsewhere)\n", out.display()));
+            assert_eq!(fs::read(&out).unwrap(), b"kept");
+        }
+
+        #[test]
+        fn links_are_followed_also_dangling_ones() {
+            let dir = scratch("links");
+            let (base, new, delta) = pair(&dir);
+            let (link, dangling) = (dir.join("link"), dir.join("dangling"));
+            fs::write(dir.join("real"), b"old").unwrap();
+            symlink("real", &link).unwrap();
+            symlink("not-yet", &dangling).unwrap();
+            for l in [&link, &dangling] {
+                ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(l)]));
+                assert!(fs::symlink_metadata(l).unwrap().file_type().is_symlink(), "the link is kept");
+                assert_eq!(fs::read(l).unwrap(), fs::read(&new).unwrap());
+            }
+            assert_eq!(fs::read(dir.join("not-yet")).unwrap(), fs::read(&new).unwrap());
+        }
+
+        #[test]
+        fn a_folder_without_room_for_a_temporary_file_is_written_in_place_unless_an_input() {
+            let dir = scratch("read-only-folder");
+            if !bound(&dir) {
+                return;
+            }
+            let (base, new, delta) = pair(&dir);
+            let locked = dir.join("locked");
+            fs::create_dir(&locked).unwrap();
+            let (out, inner_base) = (locked.join("out"), locked.join("base"));
+            fs::write(&out, b"old").unwrap();
+            fs::copy(&base, &inner_base).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            let o = ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]);
+            let o2 = ndelta(&["decode", p(&inner_base), p(&delta), "-o", p(&inner_base)]);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            ok(&o);
+            assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
+            assert_eq!(o2.status.code(), Some(1));
+            assert!(stderr(&o2).contains("it is also an input"), "{}", stderr(&o2));
+            assert_eq!(fs::read(&inner_base).unwrap(), fs::read(&base).unwrap(), "the input is intact");
+        }
     }
 }

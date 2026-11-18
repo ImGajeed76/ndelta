@@ -26,7 +26,7 @@ fn main() -> ExitCode {
         Err(Failure::Closed) => ExitCode::SUCCESS,
         Err(Failure::Usage(message, command)) => {
             if json {
-                println!("{{\"error\":{},\"usage\":true}}", out::json_string(&message));
+                let _ = print_stdout(&format!("{{\"error\":{},\"usage\":true}}\n", out::json_string(&message)));
             } else {
                 say(&format!("ndelta: {message}"));
                 say(&match command {
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
         }
         Err(Failure::Failed(message)) => {
             if json {
-                println!("{{\"error\":{}}}", out::json_string(&message));
+                let _ = print_stdout(&format!("{{\"error\":{}}}\n", out::json_string(&message)));
             } else {
                 say(&format!("ndelta: {message}"));
             }
@@ -48,6 +48,8 @@ fn main() -> ExitCode {
 }
 
 /// A panic is a bug: one line saying so, not a backtrace.
+#[cold]
+#[inline(never)]
 fn panic_line(info: &std::panic::PanicHookInfo<'_>) {
     let payload = info.payload();
     let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("a panic");
@@ -80,7 +82,12 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
         }
         Parsed::Run(a) => a,
     };
-    if a.list.is_some() {
+    if !a.quiet {
+        for note in &a.notes {
+            say(&format!("ndelta: {note}"));
+        }
+    }
+    if a.list.is_some() && a.command == Command::Decode {
         return decode_list(&a);
     }
     if a.paths.len() > 2 || !a.deltas.is_empty() {
@@ -146,7 +153,7 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     sys::malloc::tune(base.len() as u64 + new_input.as_ref().map_or(0, |n| n.1));
-    let mut out = Output::open(&a.out, Command::Encode)?;
+    let mut out = Output::open(&a.out, Command::Encode, &[base_path, new_path])?;
     let start = Instant::now();
     let (new_len, size) = match new_input {
         Some((file, new_len)) if a.stream => {
@@ -198,7 +205,7 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
         sys::malloc::tune(total);
         sys::malloc::output_pages(total);
     }
-    let mut out = Output::open(&a.out, Command::Decode)?;
+    let mut out = Output::open(&a.out, Command::Decode, &[base_path, delta_path])?;
     let start = Instant::now();
     let base_len = base.bytes().len();
     let done = match &delta_file {
@@ -272,6 +279,9 @@ fn after_history(a: &Args) -> Result<(), Failure> {
     if earlier.is_empty() || a.deltas.contains(&earlier.len()) {
         return Err(Failure::Usage(format!("the last path is {last_role}: give the earlier versions before it (files, or -d DELTA)"), Some(a.command)));
     }
+    if a.stream && a.command == Command::Encode {
+        return Err(Failure::Usage("--stream takes one base, not a history".to_owned(), Some(a.command)));
+    }
     if earlier.iter().any(|p| is_stdin(p)) {
         return Err(Failure::Usage(format!("earlier versions must be files; only {last_role} may be - (stdin)"), Some(a.command)));
     }
@@ -299,7 +309,7 @@ fn after_history(a: &Args) -> Result<(), Failure> {
     // most of the time was page faults).
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     sys::malloc::tune(files.iter_mut().map(|file| file.bytes().len() as u64).sum::<u64>() + last_data.len() as u64);
-    let previous_len = files.last_mut().map_or(0, |f| f.bytes().len());
+    let inputs: Vec<&Path> = a.paths.iter().map(PathBuf::as_path).collect();
     let history: Vec<ndelta::Version> = files
         .iter_mut()
         .enumerate()
@@ -310,7 +320,7 @@ fn after_history(a: &Args) -> Result<(), Failure> {
         .collect();
     match a.command {
         Command::Encode => {
-            let mut out = Output::open(&a.out, Command::Encode)?;
+            let mut out = Output::open(&a.out, Command::Encode, &inputs)?;
             let start = Instant::now();
             let delta = ndelta::encode_with(&history[..], &last_data, options)
                 .map_err(|e| Failure::Failed(format!("cannot rebuild the earlier versions: {}", out::history_error(&e))))?;
@@ -327,15 +337,24 @@ fn after_history(a: &Args) -> Result<(), Failure> {
             Ok(())
         }
         Command::Decode | Command::Info => {
-            let mut out = if a.command == Command::Decode { Some(Output::open(&a.out, Command::Decode)?) } else { None };
+            let mut out = if a.command == Command::Decode { Some(Output::open(&a.out, Command::Decode, &inputs)?) } else { None };
             let start = Instant::now();
             let data = ndelta::decode_with(&history[..], &last_data, a.decode_options()).map_err(|e| Failure::Failed(decode_error(&e, last, None, a.max_output)))?;
-            drop(history);
-            drop(files);
             let Some(mut out) = out.take() else {
-                let (layers, features, back) = ndelta::describe(previous_len, &last_data).unwrap_or_default();
+                // The version before DELTA: its length describes the delta (a segmented one's
+                // segments); given as a delta, it is rebuilt.
+                let previous_len = match history.split_last() {
+                    Some((ndelta::Version::Delta(delta), previous)) => ndelta::decode_with(previous, delta, a.decode_options())
+                        .map_err(|e| Failure::Failed(format!("cannot rebuild the earlier versions: {}", out::history_error(&e))))?
+                        .len(),
+                    Some((ndelta::Version::Data(data), _)) => data.len(),
+                    _ => 0,
+                };
+                let (layers, features, back) = ndelta::describe(previous_len, &last_data).map_err(|e| Failure::Failed(decode_error(&e, last, None, usize::MAX)))?;
                 return print_info(a.json, last_data.len(), Some(data.len()), &layers, &features, back);
             };
+            drop(history);
+            drop(files);
             out.write_all(&data).map_err(|e| out.failure(&e))?;
             let name = out.name.clone();
             out.finish()?;
@@ -431,5 +450,5 @@ fn decode_item(list: &Path, item: &[u8], decoder: &mut ndelta::Decoder, data: &m
     let delta_bytes = sys::open_input(&delta).and_then(|(f, len)| sys::read_from(&f, len)).map_err(|e| format!("{}: {}", delta.display(), out::why(&e)))?;
     decoder.decode_into(&base_file.bytes()[..], &delta_bytes, options, data).map_err(|e| format!("{}: {e}", delta.display()))?;
     drop(base_file);
-    out::write_whole(&out, data).map_err(|e| format!("{}: {}", out.display(), out::why(&e)))
+    out::write_whole(&out, data, &[&base, &delta]).map_err(|why| format!("{}: {why}", out.display()))
 }

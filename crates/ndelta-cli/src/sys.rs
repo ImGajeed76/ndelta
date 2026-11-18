@@ -45,6 +45,7 @@ pub(crate) mod unix {
     /// async-signal-safe calls (`write`, `_exit`).
     extern "C" fn on_sigbus(_: c_int) {
         const MESSAGE: &[u8] = b"ndelta: an input file changed size while it was read\n";
+        super::temps::remove_all();
         // SAFETY: writes a static buffer to stderr (async-signal-safe).
         #[allow(unsafe_code)]
         unsafe {
@@ -542,4 +543,169 @@ pub(crate) fn read_from(mut file: &fs::File, len: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.read_to_end(&mut data)?;
     Ok(data)
+}
+
+/// The temporary outputs now being written, removed when the process is ended by a signal
+/// (SIGINT, SIGTERM, SIGHUP; SIGBUS from a shrinking input) so that none is left beside the
+/// target. Each is held as a C string in a fixed slot, which the handler reads without
+/// allocating or locking (`unlink` is async-signal-safe). The handlers are installed when the
+/// first temporary file is, so runs that write no file pay nothing.
+#[cfg(unix)]
+pub(crate) mod temps {
+    use std::cell::UnsafeCell;
+    use std::ffi::{c_char, c_int};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// Slots (outputs written at once: one, or one per `--list` worker beyond these goes
+    /// unrecorded and is only removed on a normal error), and their length (`PATH_MAX`).
+    const SLOTS: usize = 16;
+    const LEN: usize = 4096;
+    const FREE: u8 = 0;
+    const WRITING: u8 = 1;
+    const LIVE: u8 = 2;
+
+    struct Paths([UnsafeCell<[u8; LEN]>; SLOTS]);
+    // SAFETY: a slot's bytes are written only by the thread that claimed it (FREE -> WRITING)
+    // and read (by a signal handler) only while it is LIVE.
+    #[allow(unsafe_code)]
+    unsafe impl Sync for Paths {}
+
+    static STATE: [AtomicU8; SLOTS] = [const { AtomicU8::new(FREE) }; SLOTS];
+    static PATHS: Paths = Paths([const { UnsafeCell::new([0; LEN]) }; SLOTS]);
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn signal(signum: c_int, handler: usize) -> usize;
+        fn unlink(path: *const c_char) -> c_int;
+        fn _exit(status: c_int) -> !;
+    }
+
+    const SIGHUP: c_int = 1;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+
+    /// Records `path` (absolute or relative to the working directory, which the tool never
+    /// changes): its slot, if one is free and the path fits.
+    pub(crate) fn add(path: &Path) -> Option<usize> {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() >= LEN || bytes.contains(&0) {
+            return None;
+        }
+        let slot = (0..SLOTS).find(|&k| STATE[k].compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok())?;
+        // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and the
+        // handler reads it only once it is LIVE.
+        #[allow(unsafe_code)]
+        let buf = unsafe { &mut *PATHS.0[slot].get() };
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()] = 0;
+        STATE[slot].store(LIVE, Ordering::Release);
+        install();
+        Some(slot)
+    }
+
+    /// Forgets the path in `slot` (its file was renamed into place or removed).
+    pub(crate) fn remove(slot: Option<usize>) {
+        if let Some(k) = slot {
+            STATE[k].store(FREE, Ordering::Release);
+        }
+    }
+
+    /// Removes every recorded file (from a signal handler: no allocation, no locks).
+    pub(crate) fn remove_all() {
+        for (k, state) in STATE.iter().enumerate() {
+            if state.load(Ordering::Acquire) == LIVE {
+                // SAFETY: a LIVE slot holds a NUL-terminated path; unlink only reads it.
+                #[allow(unsafe_code)]
+                unsafe {
+                    unlink(PATHS.0[k].get().cast::<c_char>());
+                }
+            }
+        }
+    }
+
+    /// Ends the process for `sig` as the shell reports a signal (128 + its number), its
+    /// temporary files removed.
+    extern "C" fn on_signal(sig: c_int) {
+        remove_all();
+        // SAFETY: ends the process at once (async-signal-safe).
+        #[allow(unsafe_code)]
+        unsafe {
+            _exit(128 + sig);
+        }
+    }
+
+    fn install() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for sig in [SIGHUP, SIGINT, SIGTERM] {
+                // SAFETY: `on_signal` has the signature a signal handler needs.
+                #[allow(unsafe_code)]
+                unsafe {
+                    signal(sig, on_signal as extern "C" fn(c_int) as usize);
+                }
+            }
+        });
+    }
+}
+
+/// Windows: the temporary outputs now being written, removed by a console control handler
+/// (Ctrl+C, Ctrl+Break, the console closed), which Windows runs on a thread of its own.
+#[cfg(windows)]
+pub(crate) mod temps {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static LIVE: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[allow(unsafe_code)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    /// Records `path`: always an id here (the same signature as on Unix, where slots may run out).
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn add(path: &Path) -> Option<usize> {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, path.to_path_buf()));
+        ONCE.call_once(|| {
+            // SAFETY: registers a handler with the signature Windows calls.
+            #[allow(unsafe_code)]
+            unsafe {
+                SetConsoleCtrlHandler(Some(on_ctrl), 1);
+            }
+        });
+        Some(id)
+    }
+
+    pub(crate) fn remove(id: Option<usize>) {
+        if let Some(id) = id {
+            LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(k, _)| *k != id);
+        }
+    }
+
+    pub(crate) fn remove_all() {
+        for (_, path) in LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Removes the temporary files and ends the process (status 130, as for Ctrl+C on Unix).
+    extern "system" fn on_ctrl(_: u32) -> i32 {
+        remove_all();
+        std::process::exit(130)
+    }
+}
+
+/// Elsewhere (WebAssembly): no signals to catch.
+#[cfg(not(any(unix, windows)))]
+pub(crate) mod temps {
+    pub(crate) const fn add(_: &std::path::Path) -> Option<usize> {
+        None
+    }
+    pub(crate) const fn remove(_: Option<usize>) {}
 }

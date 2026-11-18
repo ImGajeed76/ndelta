@@ -29,8 +29,10 @@ fn main() {
 }
 
 /// `--version`'s commit: its short hash and date (the commit's, not the build's: two builds of
-/// one commit stay byte for byte the same), from git where the tree is a checkout; a packaged
-/// crate shows the version alone.
+/// one commit stay byte for byte the same), from git where this workspace is the top of a
+/// checkout (a copy vendored into another repository does not report that one's commit); a
+/// packaged crate shows the version alone. No "-dirty" mark: a build script runs again only
+/// when what it watches changes, not on every edit, so the mark would go stale.
 fn commit() {
     let dir = env!("CARGO_MANIFEST_DIR");
     let git = |args: &[&str]| {
@@ -44,11 +46,18 @@ fn commit() {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
     };
+    let workspace = std::path::Path::new(dir).join("../..").canonicalize().ok();
+    let top = git(&["rev-parse", "--show-toplevel"]).and_then(|t| std::path::Path::new(&t).canonicalize().ok());
+    if workspace.is_none() || top != workspace {
+        return;
+    }
     let (Some(hash), Some(date)) = (git(&["rev-parse", "--short=8", "HEAD"]), git(&["log", "-1", "--format=%cs"])) else {
         return;
     };
     println!("cargo::rustc-env=NDELTA_COMMIT={hash} {date}");
-    // Built again when HEAD moves: HEAD itself, the branch it names, packed refs.
+    // Built again when HEAD moves: HEAD itself, the branch it names, and the packed refs (a
+    // branch's commit is there after `git pack-refs`; watched only where the file exists, as a
+    // missing file would make every build run this again).
     let mut watched = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
     watched.extend(git(&["symbolic-ref", "-q", "HEAD"]));
     for name in watched {
