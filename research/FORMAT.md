@@ -1194,8 +1194,8 @@ the pairs whose maps are not all identity.
 naming the kind of maps: 0 DEX (filter 3's maps, against a DEX plain text), 1 Java class, 2
 DEX rewritten as filter 9, 3 DEX rewritten as filter 10, its maps as filter 10's (encoders
 write 3 for DEX). The
-container delta may start with `0x10` or `0x30`. Encoders write filter 5; filter 4 is
-retired.
+container delta starts with `0x40` (`0x10` and `0x30` are retired). Encoders write filter 5;
+filter 4 is retired.
 
 *Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
 class file (`ca fe ba be`): a varint count of runs, then per run a varint length and a varint
