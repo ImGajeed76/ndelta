@@ -5103,7 +5103,8 @@ impl<'a> Shared<'a> {
                 && cfg.text_order2
                 && cfg.cm
                 // Binary too (level 6: fonts −1.0…−1.8%, small executables −0.85%, images
-                // −0.2%).
+                // −0.2%), wherever smaller: where the parse prices the mixed models it is not
+                // weighed against its decoding time ([`Shared::code_ops_mixed`]).
                 && (textual || crate::tune::get("CMBIN", 1) == 1)
                 && crate::tune::get("CM", 1) == 1,
             words: cfg.words && textual,
@@ -6228,7 +6229,11 @@ impl<'a> Shared<'a> {
     ) -> Coded {
         // A parse priced with the mixed model codes smaller with it (L5: same sizes, 3–5% less
         // encode time without the race). Text is also coded without it: mixing decodes more
-        // slowly, and keeps only where smaller and within the level's cap.
+        // slowly, and keeps only where smaller and within the level's cap. Binary data parsed
+        // for the mixed models (much of it new, [`Shared::parses_mixed`]) is not: its mixed
+        // coding, at level 6 with context mixing, is taken as coded, neither capped nor weighed
+        // against the plain one, whatever its decoding time (level 6 is the smallest level, user
+        // decision D9 2026-11-19; weighing it costs 15-29% more encode, LOG 2026-11-19 L6-PRICE).
         let textual = self.looks_textual(new);
         if self.parses_mixed(cfg, new) && !textual {
             return self.code_ops_with(new, ops, cursor, cfg, inline, (try_approximate, threads), models);
@@ -7754,7 +7759,10 @@ const CM_COSTS: [u64; 3] = [34_668, 5, 7_522_014];
 /// at level 6 0.49x -> 1.02x (median; |log| 0.76 -> 0.10), fonts 0.94x -> 0.99x (0.73 -> 0.41);
 /// context mixing's own cost (level 6 against level 6 without it, 27 Android apps' DEX files, not
 /// fitted) 1.13x. Before, binary data's literals were priced as without the mixed models, or
-/// with text's order-2 seeding (64 KB of sample: small font deltas 4x their time).
+/// with text's order-2 seeding (64 KB of sample: small font deltas 4x their time). Where the
+/// parse prices the mixed models, the choice of the mixed coding itself is not weighed
+/// ([`Shared::code_ops_mixed`]); these costs reach the choices around it (approximate copies,
+/// the level chain's bodies, the layers).
 const MIXED_BINARY_COSTS: [u64; 3] = [4_956, 28_942, 5_266_272];
 /// The mixed models' seeding per base byte they learn from (at most
 /// [`crate::codec::O2_SAMPLE`]): their order-2 contexts start from what followed each byte pair
@@ -8110,7 +8118,12 @@ const SIZE_SLOWDOWN_CAP: u16 = 400;
 /// Level 6's [`Config::slowdown_cap`]: the smallest deltas, slower to decode, ten times the
 /// fastest candidate's time. Context mixing, which makes them the smallest, decodes about 2.4 K
 /// cycles a literal: under level 5's 4x cap it was refused on two thirds of the tuning text
-/// pairs and level 6 came within 1.1% of level 5 (LOG 2026-11-06 core round 17).
+/// pairs and level 6 came within 1.1% of level 5 (LOG 2026-11-06 core round 17). Level 6 is the
+/// smallest level within this cap (user decision D9, 2026-11-19: for faster decoding, level 5),
+/// but some of its choices are made by size alone, whatever their decoding time: context
+/// mixing and the mixed models on binary data parsed for them ([`Shared::code_ops_mixed`]), the
+/// font layer (`NDT_FONTCAP`), the container layer ([`crate::container_price`]) and the call-site
+/// layer (no plain alternative is coded).
 const SMALLEST_SLOWDOWN_CAP: u16 = 1000;
 
 /// [`Shared::parse_window`]'s floor, log2: 128 KiB, and at levels 0-1 1 MiB.

@@ -58,7 +58,7 @@ The decoder does not need to know the level.
 | 3 | the default |
 | 4 | level 5's parse, once, with literals coded as at level 3: text as small as level 5's at about 1.5 times its encoding speed |
 | 5 | small deltas; also rewrites ARM64 branches |
-| 6 | smallest: text literals by context mixing (about 4% smaller, decoded two to six times as slowly), and `.xz` streams and zstd frames of the tool's high levels rebuilt exactly |
+| 6 | smallest: most choices decode within ten times the fastest candidate's time, but context mixing on binary data that changed a lot, the font layer and unpacking compressed streams (archives, office documents, PNG images) are used wherever they make the delta smaller, whatever their decoding time; text literals by context mixing (about 4% smaller, decoded two to six times as slowly), binary ones too (0.4–0.8% smaller, 1.5–2 times as slowly); `.xz` streams and zstd frames of the tool's high levels rebuilt exactly. For faster decoding, use level 5 |
 
 ## Usage
 
