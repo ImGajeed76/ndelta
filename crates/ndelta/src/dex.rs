@@ -500,9 +500,9 @@ fn next_varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
     Ok(v)
 }
 
-/// Reads maps for `base`'s tables from `data`, with an offset map after them if `offsets`; their
-/// lengths must match the base's tables.
-pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps, Error> {
+/// Reads maps for `base`'s tables from `data`, with an offset map after them; their lengths must
+/// match the base's tables.
+pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
     let t = Tables::read(base).ok_or(Error::Corrupt)?;
     let mut pos = 0;
     let next = |pos: &mut usize| next_varint(data, pos);
@@ -533,15 +533,13 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8], offsets: bool) -> Result<Maps,
         }
     }
     let mut runs = Vec::new();
-    if offsets {
-        let (mut start, mut shift) = (0u32, 0u32);
-        for _ in 0..next(&mut pos)? {
-            let gap = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
-            let z = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
-            start = start.checked_add(gap).ok_or(Error::Corrupt)?;
-            shift = shift.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
-            runs.push((start, shift));
-        }
+    let (mut start, mut shift) = (0u32, 0u32);
+    for _ in 0..next(&mut pos)? {
+        let gap = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+        let z = u32::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
+        start = start.checked_add(gap).ok_or(Error::Corrupt)?;
+        shift = shift.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+        runs.push((start, shift));
     }
     if pos != data.len() {
         return Err(Error::Corrupt);
@@ -636,10 +634,10 @@ const OPCODES: [u8; 256] = {
 
 /// The base with its references rewritten into the new file's numbering, where the maps
 /// know them: instruction operands, the ID tables' own references, class definitions and
-/// type lists; with `values` also those of annotations, encoded arrays, annotation
-/// directories and method handles ([`Values`]); and its offsets into the data section moved by
-/// the offset map. Indices in class data and debug info stay.
-pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
+/// type lists, annotations, encoded arrays, annotation directories and method handles
+/// ([`Values`]); and its offsets into the data section moved by the offset map. Indices in class
+/// data and debug info stay.
+pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
     let mut out = base.to_vec();
     let Some(t) = Tables::read(base) else {
         return out;
@@ -723,9 +721,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps, values: bool) -> Vec<u8> {
     if !offsets.0.is_empty() {
         offsets.move_tables(base, &mut out, &t, &codes, &ulebs);
     }
-    if values {
-        Values { base, maps, out: &mut out }.walk();
-    }
+    Values { base, maps, out: &mut out }.walk();
     out
 }
 
@@ -1030,8 +1026,7 @@ mod tests {
             shift(10, |i| if i == 4 { 70_000 } else { i + 1 }),
             shift(0x1300, |i| if i == 0x1234 { 0x12ff } else { i }),
         ], Offsets::default());
-        let out = remap(&d, &maps, true);
-        assert_eq!(remap(&d, &maps, false), d);
+        let out = remap(&d, &maps);
         let changed = [1, 6, 3, 8, 0x17, 0x11, 0xc9, 0x01, 0x1c, 2, 0x18, 3, 0x3a, 0xff, 0x12, 0x7f, 0x17, 0x80];
         assert_eq!(out[0x100..0x100 + annotation.len()], changed);
         assert_eq!(out[0x140..0x145], [2, 0x19, 10, 0x1b, 4]);
@@ -1115,10 +1110,9 @@ mod tests {
         let maps = Maps(ids, Offsets(runs, Cell::new(0)));
         table.clear();
         write_maps(&maps, &mut table);
-        let read = read_maps(&table, &d, true).unwrap();
+        let read = read_maps(&table, &d).unwrap();
         assert_eq!(read.1.0, maps.1.0);
-        assert!(read_maps(&table, &d, false).is_err());
-        let out = remap(&d, &read, true);
+        let out = remap(&d, &read);
         let u32s = |at: usize| u32_at(&out, at).unwrap();
         assert_eq!([u32s(0x70), u32s(0x74)], [0x190, 0x1ec]);
         assert_eq!([u32s(0x78 + 12), u32s(0x78 + 20), u32s(0x78 + 24)], [0, 0x1fc, 0x200]);
@@ -1132,7 +1126,7 @@ mod tests {
         for bad in bad {
             let mut t = table[..ids_only].to_vec();
             t.extend_from_slice(&bad);
-            assert!(read_maps(&t, &d, true).is_err());
+            assert!(read_maps(&t, &d).is_err());
         }
     }
 }

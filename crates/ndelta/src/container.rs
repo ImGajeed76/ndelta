@@ -1234,49 +1234,42 @@ fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
 /// The maps of one base stream in filters 4 and 5: its index, their kind and their bytes.
 pub(crate) type RemapTable<'a> = (usize, u8, &'a [u8]);
 
-/// Kinds of maps.
-const DEX_MAPS: u8 = 0;
+/// Kinds of maps (0 and 2, DEX maps without an offset map, are retired: FORMAT.md).
 const CLASS_MAPS: u8 = 1;
-/// DEX maps rewriting the references of annotations and encoded arrays too (as retired filter
-/// 9, FORMAT.md).
-const DEX_VALUE_MAPS: u8 = 2;
 /// DEX maps with an offset map (as filter [`crate::filter::DEX_OFFSETS`]).
 const DEX_OFFSET_MAPS: u8 = 3;
 
 /// Maps of a base stream's references into the numbering of the new stream paired with it.
 enum Maps {
-    /// DEX maps, and whether they reach annotations and encoded arrays.
-    Dex(crate::dex::Maps, bool),
+    Dex(crate::dex::Maps),
     Class(crate::jclass::Maps),
 }
 
 impl Maps {
     fn kind(&self) -> u8 {
         match self {
-            Self::Dex(..) => DEX_OFFSET_MAPS,
+            Self::Dex(_) => DEX_OFFSET_MAPS,
             Self::Class(_) => CLASS_MAPS,
         }
     }
 
     fn write(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Dex(maps, _) => crate::dex::write_maps(maps, out),
+            Self::Dex(maps) => crate::dex::write_maps(maps, out),
             Self::Class(maps) => crate::jclass::write_maps(maps, out),
         }
     }
 
     fn remap(&self, base: &[u8]) -> Vec<u8> {
         match self {
-            Self::Dex(maps, values) => crate::dex::remap(base, maps, *values),
+            Self::Dex(maps) => crate::dex::remap(base, maps),
             Self::Class(maps) => crate::jclass::remap(base, maps),
         }
     }
 
     fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
         match kind {
-            DEX_MAPS | DEX_VALUE_MAPS | DEX_OFFSET_MAPS => {
-                Ok(Self::Dex(crate::dex::read_maps(table, base, kind == DEX_OFFSET_MAPS)?, kind != DEX_MAPS))
-            }
+            DEX_OFFSET_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?)),
             CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
             _ => Err(Error::Corrupt),
         }
@@ -1624,7 +1617,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
 fn jvm_pairs(base: (&[&[u8]], &[Option<&[u8]>]), new: (&[&[u8]], &[Option<&[u8]>]), threads: usize) -> Vec<(usize, Maps)> {
     let mut pairs: Vec<(usize, Maps)> = dex_pairs(base.0, new.0, threads)
         .into_iter()
-        .map(|(k, maps)| (k, Maps::Dex(maps, true)))
+        .map(|(k, maps)| (k, Maps::Dex(maps)))
         .collect();
     let taken: alloc::collections::BTreeSet<usize> = pairs.iter().map(|p| p.0).collect();
     pairs.extend(class_pairs(base, new, threads).into_iter().filter(|p| !taken.contains(&p.0)));

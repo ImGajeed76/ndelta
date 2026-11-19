@@ -645,13 +645,9 @@ fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Zip archives (an APK) of two DEX files that swapped places, with names inserted into
-/// both: the container layer pairs them by size and remaps the base's (filter 4). Levels 4 and
-/// 5 keep the smaller delta; level 3 weighs the container's slower decoding, which these few
-/// kilobytes do not pay for.
+/// Zip archives (APKs) of two DEX files that swapped places, with names inserted into both.
 #[cfg(all(feature = "corrections", feature = "jvm"))]
-#[test]
-fn dex_files_in_zip_archives_are_remapped() {
+fn dex_apks() -> (Vec<u8>, Vec<u8>) {
     let names: Vec<String> = (0..700).map(|i| format!("name{i:05}")).collect();
     let others: Vec<String> = (0..300).map(|i| format!("other{i:04}")).collect();
     let insert = |list: &[String], at: &[usize]| {
@@ -671,6 +667,16 @@ fn dex_files_in_zip_archives_are_remapped() {
         b"tail".to_vec(),
     ]
     .concat();
+    (base, new)
+}
+
+/// [`dex_apks`]: the container layer pairs the DEX files by size and remaps the base's (filter
+/// 5). Levels 4 and 5 keep the smaller delta; level 3 weighs the container's slower decoding,
+/// which these few kilobytes do not pay for.
+#[cfg(all(feature = "corrections", feature = "jvm"))]
+#[test]
+fn dex_files_in_zip_archives_are_remapped() {
+    let (base, new) = dex_apks();
     // The fastest level leaves archives compressed.
     let quick = ndelta::encode_with(&base, &new, ndelta::Options::level(1));
     assert!(quick[0] & 3 != 0, "a core delta");
@@ -698,6 +704,46 @@ fn dex_files_in_zip_archives_are_remapped() {
         let _ = ndelta::decode(&base, &bad);
         let _ = ndelta::decoded_len(base.len(), &bad);
         let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+    }
+}
+
+/// Filter 5's retired map kinds 0 and 2 (DEX maps without an offset map) are refused as
+/// corrupt. The delta: identity maps of the base's first DEX file in front of a container delta
+/// made without maps, which decoders before the retirement rebuilt the new data from under
+/// all three DEX kinds.
+#[cfg(all(feature = "corrections", feature = "jvm"))]
+#[test]
+fn retired_dex_map_kinds_are_refused() {
+    let (base, new) = dex_apks();
+    let inner = ndelta::encode_with(&base, &new, ndelta::Options::level(5).jvm(false));
+    assert_eq!(inner[0], 0x40, "a container delta");
+    let names: Vec<String> = (0..700).map(|i| format!("name{i:05}")).collect();
+    let first = dex(&names, 7);
+    // Per ID table (sizes in the header): one run of shift 0 (zigzagged plus one), or none.
+    let mut ids = Vec::new();
+    for k in 0..5 {
+        let count = u32::from_le_bytes(first[0x38 + 8 * k..0x3c + 8 * k].try_into().unwrap());
+        assert!(count < 0x4000);
+        if count == 0 {
+            ids.push(0);
+        } else {
+            ids.extend_from_slice(&[1, u8::try_from(count & 0x7f).unwrap() | 0x80, u8::try_from(count >> 7).unwrap(), 1]);
+        }
+    }
+    // Filter 5 remapping stream 0: its kind, then the maps' length and bytes.
+    let filtered = |kind: u8, maps: &[u8]| {
+        let mut delta = vec![0x20, 5, 1, 0, kind, u8::try_from(maps.len()).unwrap()];
+        delta.extend_from_slice(maps);
+        delta.extend_from_slice(&inner);
+        delta
+    };
+    // With an empty offset map after them, the same maps are kind 3's.
+    let with_offsets = [&ids[..], &[0]].concat();
+    assert_eq!(ndelta::decode(&base, &filtered(3, &with_offsets)).unwrap(), new);
+    for kind in [0, 2] {
+        for maps in [&ids[..], &with_offsets] {
+            assert_eq!(ndelta::decode(&base, &filtered(kind, maps)), Err(ndelta::Error::Corrupt), "kind {kind}");
+        }
     }
 }
 

@@ -30,19 +30,9 @@ pub(crate) fn remap(_: &[u8], maps: &Maps) -> Vec<u8> {
 }
 
 pub(crate) mod dex {
-    use super::Error;
-    use crate::prelude::*;
     // `Maps` is named by the container layer only.
     #[allow(unused_imports)]
-    pub(crate) use super::{Maps, maps, write_maps};
-
-    pub(crate) fn read_maps(data: &[u8], base: &[u8], _: bool) -> Result<Maps, Error> {
-        super::read_maps(data, base)
-    }
-
-    pub(crate) fn remap(base: &[u8], maps: &Maps, _: bool) -> Vec<u8> {
-        super::remap(base, maps)
-    }
+    pub(crate) use super::{Maps, maps, read_maps, remap, write_maps};
 
     pub(crate) fn is_dex(_: &[u8]) -> bool {
         false

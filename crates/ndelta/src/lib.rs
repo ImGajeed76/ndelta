@@ -2279,7 +2279,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         && let Some((maps, remapped)) = dex::maps(base, new)
             .filter(|maps| !maps.is_identity())
             .map(|maps| {
-                let remapped = dex::remap(base, &maps, true);
+                let remapped = dex::remap(base, &maps);
                 (maps, remapped)
             })
             .filter(|(_, remapped)| remapped != base)
@@ -3720,12 +3720,12 @@ pub(crate) fn decode_one_into(
                 .ok()
                 .and_then(|len| used.checked_add(len))
                 .ok_or(Error::Corrupt)?;
-            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base, true)?;
+            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
             let inner = &inner[end..];
             if !inner.first().is_some_and(|&b| is_core(b)) {
                 return Err(Error::Corrupt);
             }
-            let data = decode_one_with(&dex::remap(base, &maps, true), inner, limit, spare)?;
+            let data = decode_one_with(&dex::remap(base, &maps), inner, limit, spare)?;
             *out = codec::Output::plain(data);
             return Ok(());
         }
