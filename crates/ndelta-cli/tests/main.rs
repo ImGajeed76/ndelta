@@ -255,12 +255,26 @@ mod safety {
     #[cfg(unix)]
     #[test]
     fn paths_need_not_be_utf8() {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        const EILSEQ: i32 = 92;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        const EILSEQ: i32 = 84;
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let dir = scratch("not-utf8");
         let (base, new, _) = pair(&dir);
         let odd = dir.join(OsStr::from_bytes(b"new \xff"));
-        fs::copy(&new, &odd).unwrap();
+        // Some file systems refuse names that are not UTF-8 (macOS's APFS: EILSEQ): there no
+        // such path can reach the tool, so there is nothing to test.
+        match fs::copy(&new, &odd) {
+            Err(e) if e.raw_os_error() == Some(EILSEQ) => {
+                eprintln!("skipped: this file system refuses names that are not UTF-8");
+                return;
+            }
+            r => {
+                r.unwrap();
+            }
+        }
         let delta = dir.join(OsStr::from_bytes(b"delta \xfe"));
         let out = dir.join(OsStr::from_bytes(b"out \xfd"));
         ok(&ndelta(&[OsStr::new("encode"), base.as_os_str(), odd.as_os_str(), OsStr::new("-o"), delta.as_os_str()]));
