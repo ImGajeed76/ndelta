@@ -1335,7 +1335,7 @@ impl GlyphMap {
         for _ in 0..count {
             let n = end.checked_add(r.varint()?).ok_or(Error::Corrupt)?;
             let z = r.varint()? as u64;
-            let b = usize::try_from(n as i64 + ((z >> 1) as i64 ^ -((z & 1) as i64))).map_err(|_| Error::Corrupt)?;
+            let b = usize::try_from(n as i128 + (i128::from(z >> 1) ^ -i128::from(z & 1))).map_err(|_| Error::Corrupt)?;
             let run = r.varint()?;
             if run == 0 || n + run > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
                 return Err(Error::Corrupt);
@@ -1377,12 +1377,14 @@ fn min_run_of(t: &[u8]) -> Option<usize> {
 /// and with which repeat threshold), the inner delta.
 fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
     let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
-    let len = r.varint()?;
+    let len = r.raw()?;
     // Checked as read, so that a value kept for later versions is that on any target.
     let base = r.raw()?;
     if base == 1 || base > V2_MODE as u64 + 1 {
         return Err(Error::UnsupportedVersion);
     }
+    // Past the address space (32-bit targets): too large here.
+    let len = usize::try_from(len).map_err(|_| Error::TooLarge)?;
     Ok((len, base as usize, &r.data[r.at..]))
 }
 

@@ -2,7 +2,9 @@
 
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
-high bit = more follows).
+high bit = more follows), at most 10 bytes and below 2^64 (a 10th byte of 0 or 1); data that
+ends inside one is truncated, a longer one or one past 64 bits is corrupt. (Varints of the
+literals' rANS blocks are read as 32 bits: at most 5 bytes, a 5th byte of at most 15.)
 
 ## First byte
 

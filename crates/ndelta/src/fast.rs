@@ -2195,11 +2195,12 @@ fn read_table(r: &mut crate::fse::Reader<'_>, alphabet: usize) -> Result<Table, 
         return Err(Error::Corrupt);
     }
     let mut pairs = Vec::with_capacity(entries);
-    let mut next = 0;
+    let mut next = 0usize;
     let mut sum = 0usize;
     for _ in 0..entries {
-        let symbol = next + read_number(r)?;
-        let f = read_number(r)? + 1;
+        // Checked: on 32-bit targets a number may be up to 2^32 - 1 (it wrapped: a frequency of 0).
+        let symbol = next.checked_add(read_number(r)?).ok_or(Error::Corrupt)?;
+        let f = read_number(r)?.checked_add(1).ok_or(Error::Corrupt)?;
         if symbol >= alphabet || f > SCALE as usize {
             return Err(Error::Corrupt);
         }
@@ -2972,10 +2973,10 @@ pub(crate) fn read_compact_entries(r: &mut crate::fse::Reader<'_>, alphabet: usi
         return Err(Error::Corrupt);
     }
     let mut pairs = Vec::with_capacity(entries);
-    let mut next = 0;
+    let mut next = 0usize;
     let mut sum = 0usize;
     for k in 0..entries {
-        let symbol = next + read_gamma(r)? - 1;
+        let symbol = next.checked_add(read_gamma(r)? - 1).ok_or(Error::Corrupt)?;
         if symbol >= alphabet {
             return Err(Error::Corrupt);
         }
@@ -2984,7 +2985,7 @@ pub(crate) fn read_compact_entries(r: &mut crate::fse::Reader<'_>, alphabet: usi
         } else {
             (SCALE as usize).checked_sub(sum).ok_or(Error::Corrupt)?
         };
-        if f == 0 || sum + f > SCALE as usize {
+        if f == 0 || f > SCALE as usize - sum {
             return Err(Error::Corrupt);
         }
         pairs.push((symbol as u16, f as u16));
@@ -3146,9 +3147,9 @@ fn read_approx_header(r: &mut crate::fse::Reader<'_>) -> Result<ApproxHeader, Er
     let repeats = repeats.min(crate::fast_approx::REPEATS);
     let mut hot = [false; 256];
     let count = read_gamma(r)? - 1;
-    let mut next = 0;
+    let mut next = 0usize;
     for _ in 0..count {
-        let b = next + read_gamma(r)? - 1;
+        let b = next.checked_add(read_gamma(r)? - 1).ok_or(Error::Corrupt)?;
         *hot.get_mut(b).ok_or(Error::Corrupt)? = true;
         next = b + 1;
     }
@@ -3289,6 +3290,39 @@ impl crate::fast_approx::Symbols for FieldReader<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fitted table's numbers do not wrap on 32-bit targets (review 2, finding 8): a frequency
+    /// of 2^32 (one more than the number read) and a symbol gap of 2^32 - 1 are refused, as on
+    /// 64-bit targets, not read as a frequency of 0 or a symbol listed twice.
+    #[test]
+    fn table_numbers_do_not_wrap() {
+        let number = |mut v: u64| {
+            let mut groups = Vec::new();
+            while v >= 0x80 {
+                groups.push(v & 0x7f | 0x80);
+                v >>= 7;
+            }
+            groups.push(v);
+            groups
+        };
+        let max = u64::from(u32::MAX);
+        for entries in [[(0, max), (0, 1023)], [(0, 511), (max, 511)]] {
+            // Read in this order: the entry count, then per entry the symbol gap and frequency - 1.
+            let mut groups = number(2);
+            for (gap, f) in entries {
+                groups.extend(number(gap));
+                groups.extend(number(f));
+            }
+            let mut e = crate::fse::Encoder::new();
+            for &g in groups.iter().rev() {
+                e.bits(g, 8);
+            }
+            let mut data = Vec::new();
+            e.finish(&mut data);
+            let Ok(mut r) = crate::fse::Reader::new(&data) else { panic!("no stream") };
+            assert!(matches!(read_table(&mut r, 256), Err(Error::Corrupt)), "{entries:?}");
+        }
+    }
 
     #[test]
     fn compact_bits_counts_the_description() {

@@ -288,9 +288,9 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error
     let mut indices = Vec::new();
     let mut k = 0usize;
     for _ in 0..next()? {
-        k = k.checked_add(next()?).ok_or(Error::Corrupt)?;
-        indices.push(k);
-        k += 1;
+        let index = k.checked_add(next()?).ok_or(Error::Corrupt)?;
+        indices.push(index);
+        k = index.checked_add(1).ok_or(Error::Corrupt)?;
     }
     let (words, rest) = stream[used..].as_chunks::<4>();
     let mut words = words.iter().map(|w| u32::from_le_bytes(*w));

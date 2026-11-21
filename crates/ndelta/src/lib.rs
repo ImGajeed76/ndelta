@@ -319,15 +319,17 @@ pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
+/// A varint (FORMAT.md, "Varints"): data ending inside one is truncated; one of more than 10
+/// bytes, or past 64 bits (a 10th byte above 1), corrupt.
 pub(crate) fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
     let mut value = 0u64;
     for (i, &byte) in data.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
-            return Ok((value, i + 1));
+            return if i == 9 && byte > 1 { Err(Error::Corrupt) } else { Ok((value, i + 1)) };
         }
     }
-    Err(Error::Truncated)
+    Err(if data.len() < 10 { Error::Truncated } else { Error::Corrupt })
 }
 
 /// Low bits of a coded delta's header.
@@ -399,7 +401,9 @@ impl BitReader<'_> {
             }
         }
         let q = (1u64 << n) | self.get(n)?;
-        Ok(((q - 1) << k) | self.get(k)?)
+        // A value past 64 bits is corrupt (it wrapped: a count of 0).
+        let high = (q - 1).checked_mul(1 << k).ok_or(Error::Corrupt)?;
+        Ok(high | self.get(k)?)
     }
 
     /// Bytes read, the last one partly.

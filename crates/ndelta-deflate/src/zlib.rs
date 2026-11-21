@@ -443,13 +443,16 @@ impl Recipe {
         if rest[0] > 1 || rest.len() > 6 {
             return None;
         }
-        let mut size = 0usize;
+        let mut size = 0u64;
         for (k, &b) in rest[1..].iter().enumerate() {
-            size |= usize::from(b & 0x7f) << (7 * k);
+            size |= u64::from(b & 0x7f) << (7 * k);
             if b & 0x80 == 0 {
-                if k + 2 != rest.len() || size < MIN_CHUNK {
+                if k + 2 != rest.len() || size < MIN_CHUNK as u64 {
                     return None;
                 }
+                // Chunks past the address space (32-bit targets) are longer than any stream
+                // here: one chunk, as on 64-bit.
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
                 return Some(Self { settings, chunks: Some(Chunks { size, dictionary: rest[0] == 1 }) });
             }
         }
@@ -500,7 +503,7 @@ where
 
 /// The deflate of the piece of `plain` at `at`.
 fn piece<'a>(plain: &'a [u8], at: usize, chunks: Chunks, s: Settings, target: Option<&'a [u8]>) -> Deflater<'a> {
-    let end = (at + chunks.size).min(plain.len());
+    let end = at.saturating_add(chunks.size).min(plain.len());
     let mut d = Deflater::new(&plain[at..end], s, target);
     d.sync = end < plain.len();
     if chunks.dictionary && at > 0 {

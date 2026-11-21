@@ -1034,9 +1034,10 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
     for shift in (0..70).step_by(7) {
         let mut byte = [0u8];
         reader.read_exact(&mut byte)?;
-        value |= u64::from(byte[0] & 0x7f).checked_shl(shift).unwrap_or(0);
+        value |= u64::from(byte[0] & 0x7f) << shift;
         if byte[0] & 0x80 == 0 {
-            return Ok(value);
+            // As read_varint: past 64 bits is corrupt.
+            return if shift == 63 && byte[0] > 1 { Err(invalid(Error::Corrupt)) } else { Ok(value) };
         }
     }
     Err(invalid(Error::Corrupt))

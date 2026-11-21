@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::many_single_char_names, clippy::doc_markdown, missing_docs)]
 
 use ndelta_deflate::inflate::{inflate, inflate_tokens};
-use ndelta_deflate::zlib::{Settings, Strategy, Tool, deflate, deflate_parallel, find, reproduces};
+use ndelta_deflate::zlib::{Chunks, Recipe, Settings, Strategy, Tool, deflate, deflate_parallel, deflate_recipe, find, reproduces};
 
 fn xorshift(seed: u64) -> impl FnMut() -> u64 {
     let mut x = seed;
@@ -319,4 +319,17 @@ fn following_a_base_gives_deflates_bytes() {
         }
     }
     assert_eq!(checked, 30);
+}
+
+/// A piece size of 2^32 or more is one piece on every target (review 2, finding 8: on 32-bit
+/// targets its fifth varint byte lost its top bits and the size wrapped to 0).
+#[test]
+fn piece_sizes_past_32_bits_are_one_piece() {
+    let settings = Settings::default();
+    let mut bytes = settings.to_bytes().to_vec();
+    bytes.extend_from_slice(&[0, 0x80, 0x80, 0x80, 0x80, 0x10]);
+    let recipe = Recipe::from_bytes(&bytes).unwrap();
+    let plain: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let whole = Recipe { settings, chunks: Some(Chunks { size: plain.len(), dictionary: false }) };
+    assert_eq!(deflate_recipe(&plain, recipe), deflate_recipe(&plain, whole));
 }

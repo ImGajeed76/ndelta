@@ -35,7 +35,8 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<u32, Error> {
         *pos += 1;
         value |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
-            return Ok(value);
+            // Past 32 bits is corrupt, as past 64 for other varints.
+            return if shift == 28 && byte > 15 { Err(Error::Corrupt) } else { Ok(value) };
         }
     }
     Err(Error::Corrupt)

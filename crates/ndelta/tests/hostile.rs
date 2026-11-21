@@ -368,3 +368,57 @@ fn describe_refuses_what_decoded_len_refuses() {
     }
     let _ = checked;
 }
+
+/// Bytes from bits, least significant first.
+fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
+    bits.chunks(8).map(|c| c.iter().enumerate().fold(0, |b, (k, &bit)| b | bit << k)).collect()
+}
+
+/// Numbers read from a delta never wrap or drop bits (findings 10, 13): a splice whose inserted
+/// count's Exp-Golomb code is past 64 bits (it wrapped to 0), varints of more than 10 bytes or
+/// past 64 bits are corrupt to every entry point; data ending inside a varint is truncated.
+#[test]
+fn numbers_past_64_bits_are_corrupt() {
+    // Splice at the end, nothing removed; the inserted count: 62 zeros, a one, 62 bits (2^62 + 1
+    // with the leading one), 2 low bits: ((2^62 + 1) - 1) << 2 = 2^64.
+    let mut bits = vec![1, 0, 1, 0];
+    bits.extend([0; 62]);
+    bits.push(1);
+    bits.push(1);
+    bits.extend([0; 61]);
+    bits.extend([0, 0]);
+    refused(b"", &bits_to_bytes(&bits), ndelta::Error::Corrupt);
+    // A core header: 12 bytes with the high bit, and 10 bytes whose last is 2.
+    refused(b"", &[0x82; 12], ndelta::Error::Corrupt);
+    refused(b"", &[&[0x82; 9][..], &[2]].concat(), ndelta::Error::Corrupt);
+    refused(b"", &[0x82; 9], ndelta::Error::Truncated);
+}
+
+/// A font delta's declared length past the address space is too large on 32-bit targets, and a
+/// reserved base version is that on any target, whatever the length (finding 15).
+#[cfg(feature = "fonts")]
+#[test]
+fn font_lengths_and_versions_read_alike_on_every_target() {
+    let core = core();
+    for (base, expected) in [(0u8, ndelta::Error::TooLarge), (9, ndelta::Error::UnsupportedVersion)] {
+        let mut delta = vec![0x80];
+        varint(&mut delta, 1 << 40);
+        delta.push(base);
+        delta.extend_from_slice(&core);
+        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default().max_output(1 << 20)), Err(expected));
+    }
+}
+
+/// A font v2 glyph map whose base glyph is past 63 bits is corrupt, not an overflow (finding 16:
+/// it panicked in debug builds).
+#[cfg(feature = "fonts")]
+#[test]
+fn glyph_map_positions_do_not_overflow() {
+    // Version 2 (base field 4), 10 glyphs, one run: one glyph on, base glyph 1 + (2^63 - 1).
+    let mut delta = vec![0x80, 10, 4, 10, 1, 1];
+    varint(&mut delta, u64::MAX - 1);
+    delta.push(1);
+    delta.extend_from_slice(&core());
+    assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+}
+
