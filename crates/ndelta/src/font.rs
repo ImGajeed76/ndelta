@@ -24,9 +24,8 @@ use crate::{Error, read_varint, write_varint};
 
 /// First byte of a delta whose new data (and base, if it is a TrueType font too) went through
 /// this transform; then the new data's length, a varint for the base (0: not transformed; 2 or
-/// 3: transformed with that repeat threshold; 1: transformed, its threshold found by probing,
-/// as earlier encoders wrote; 4 or 5: version 2, glyph runs copied from the base, [`V2_MODE`])
-/// and the inner delta.
+/// 3: transformed with that repeat threshold; 4 or 5: version 2, glyph runs copied from the
+/// base, [`V2_MODE`]; 1, the threshold found by probing, is retired) and the inner delta.
 pub(crate) const FONT_BYTE: u8 = 0x80;
 
 /// Glyphs tried with each repeat threshold before the font's is chosen.
@@ -1374,8 +1373,8 @@ fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
     let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
     let len = r.varint()?;
     let base = r.varint()?;
-    if base > V2_MODE + 1 {
-        return Err(Error::Corrupt);
+    if base == 1 || base > V2_MODE + 1 {
+        return Err(Error::UnsupportedVersion);
     }
     Ok((len, base, &r.data[r.at..]))
 }
@@ -1403,7 +1402,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
         let base = if base_run == 0 {
             base
         } else {
-            t_base = transform_with(base, (base_run > 1).then_some(base_run)).ok_or(Error::Corrupt)?;
+            t_base = transform_with(base, Some(base_run)).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
         (crate::decode_one_with(base, inner, transformed_limit(len), spare)?, base.len())
@@ -1444,6 +1443,21 @@ fn transformed_limit(len: usize) -> usize {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// The base varint's retired value 1 and the values above version 2's are refused as an
+    /// unsupported version.
+    #[test]
+    fn retired_and_later_base_values_are_unsupported() {
+        for (base, ok) in [(0, true), (1, false), (2, true), (3, true), (4, true), (5, true), (6, false), (200, false)] {
+            let mut delta = vec![FONT_BYTE, 10];
+            write_varint(&mut delta, base);
+            let header = header(&delta);
+            assert_eq!(header.is_ok(), ok, "{base}");
+            if !ok {
+                assert_eq!(header, Err(Error::UnsupportedVersion), "{base}");
+            }
+        }
+    }
+
     use super::*;
 
     /// Declared lengths a font cannot have are refused before anything is reserved (with no

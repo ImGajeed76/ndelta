@@ -90,7 +90,7 @@ impl Separator {
             1 => Self::Lf,
             2 => Self::CrLf,
             3 => Self::Escaped,
-            _ => return Err(Error::Corrupt),
+            _ => return Err(Error::UnsupportedVersion),
         })
     }
 }
@@ -586,6 +586,13 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// Separator codes above 3 are kept for later versions.
+    #[test]
+    fn later_separators_are_unsupported() {
+        assert!(Separator::from_code(3).is_ok());
+        assert!(matches!(Separator::from_code(4), Err(Error::UnsupportedVersion)));
+    }
+
     use super::*;
 
     fn b64(plain: &[u8]) -> Vec<u8> {

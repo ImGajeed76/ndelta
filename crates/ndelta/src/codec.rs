@@ -3135,8 +3135,9 @@ pub(crate) fn decode_separated_output(
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
     let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
     if mode.inline() {
-        // Inline modes code no separate literals; their count says which models they use.
-        let models = InlineModels::from_bits(count).ok_or(Error::Corrupt)?;
+        // Inline modes code no separate literals; their count says which models they use (from
+        // 128 on: kept for later versions; the pairs `from_bits` refuses are invalid).
+        let models = InlineModels::from_bits(count).ok_or(if count > 127 { Error::UnsupportedVersion } else { Error::Corrupt })?;
         if models.cm && !cfg!(feature = "cm") {
             return Err(Error::MissingFeature("cm"));
         }

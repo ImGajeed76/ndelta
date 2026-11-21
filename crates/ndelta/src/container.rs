@@ -90,7 +90,7 @@ impl Scan {
 
     fn from_flags(flags: u64) -> Result<Self, Error> {
         if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD | Self::BIG | Self::SKIPS) != 0 {
-            return Err(Error::Corrupt);
+            return Err(Error::UnsupportedVersion);
         }
         Ok(Self {
             xz: flags & Self::XZ != 0,
@@ -964,7 +964,7 @@ fn zstd_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
 
 /// The libzstd releases whose frames are rebuilt, by the byte that names them.
 #[cfg(feature = "zstd")]
-const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; 2] = [ndelta_zstd::Libzstd::V1_5_7, ndelta_zstd::Libzstd::V1_5_6];
+const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; ZSTD_RELEASES as usize] = [ndelta_zstd::Libzstd::V1_5_7, ndelta_zstd::Libzstd::V1_5_6];
 
 /// The zstd frame of `plain` the zstd tool writes at `params`: level and libzstd release (on
 /// up to `threads` threads, one per job of the tool's; the frame is the same).
@@ -1271,7 +1271,8 @@ impl Maps {
         match kind {
             DEX_OFFSET_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?)),
             CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
-            _ => Err(Error::Corrupt),
+            // 0 and 2 retired, the others kept for later versions.
+            _ => Err(Error::UnsupportedVersion),
         }
     }
 }
@@ -2500,8 +2501,9 @@ pub(crate) fn decode(
             let kind = *delta.get(pos).ok_or(Error::Truncated)?;
             pos += 1;
             match kind {
-                // preflate's corrections, which older encoders wrote: not rebuilt any more.
-                0 | 2 => return Err(Error::UnsupportedVersion),
+                // preflate's corrections, which older encoders wrote: not rebuilt any more; and
+                // kinds kept for later versions.
+                0 | 2 | 11.. => return Err(Error::UnsupportedVersion),
                 1 => Kind::Xz,
                 3 if scan.zlib => Kind::Zlib,
                 4 if scan.zlib => Kind::ZlibPng,
@@ -2564,6 +2566,9 @@ pub(crate) fn decode(
     }
     #[cfg(feature = "knobs")]
     count_decode((base.len(), new_len), &places, (&ranges, remaps), &pieces);
+    if pieces.iter().any(|p| reserved(p.1, &body[p.3.clone()], new_len)) {
+        return Err(Error::UnsupportedVersion);
+    }
     let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
@@ -2582,6 +2587,34 @@ pub(crate) fn decode(
         return Err(Error::Corrupt);
     }
     Ok(assemble(body, &pieces, &streams, at..split, new_len))
+}
+
+/// libzstd releases a zstd piece may name ([`ZSTD_VERSIONS`]).
+const ZSTD_RELEASES: u8 = 2;
+
+/// Whether a piece's own bytes `these` (in new data of `new_len` bytes) name a value kept for
+/// later versions (FORMAT.md): a libzstd release, a corrections version or way of following, a
+/// zlib tool or recipe flag this decoder does not know. Damaged bytes are left to the rebuild.
+fn reserved(kind: Kind, these: &[u8], new_len: usize) -> bool {
+    // The base stream followed, and a PNG's chunk sizes and zlib header, come first.
+    let mut pos = 0;
+    let skipped = (!matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) || read_varint_at(these, &mut pos).is_ok())
+        && (!kind.png() || read_idat_sizes(these, &mut pos, new_len / 12).is_ok());
+    let Some(rest) = these.get(pos + if kind.png() { 2 } else { 0 }..).filter(|_| skipped) else {
+        return false;
+    };
+    match kind {
+        Kind::Zstd => these.get(1).is_some_and(|&r| r >= ZSTD_RELEASES),
+        Kind::Corrected | Kind::CorrectedPng | Kind::Followed | Kind::FollowedPng => match *rest {
+            [2, way, ..] => way > 1,
+            [version, ..] => version > 2,
+            [] => false,
+        },
+        Kind::Zlib | Kind::ZlibPng | Kind::ZlibFollowed => {
+            rest.get(1).is_some_and(|&b| b & 15 >= 14) || (kind != Kind::ZlibFollowed && rest.get(2).is_some_and(|&flags| flags > 1))
+        }
+        _ => false,
+    }
 }
 
 /// The stream of a piece of kind `kind` rebuilt from its plain text and its own bytes (in new
@@ -2898,6 +2931,56 @@ mod tests {
             old[0] = tag;
             assert!(matches!(crate::decode(&base, &old), Err(crate::Error::UnsupportedVersion)), "{tag:#x}");
             assert!(crate::decoded_len(base.len(), &old).is_err(), "{tag:#x}");
+        }
+    }
+
+    /// Manifest kinds and scan flags kept for later versions are refused as an unsupported
+    /// version; a kind its scan flag does not allow stays corrupt.
+    #[test]
+    fn values_kept_for_later_versions_are_unsupported() {
+        use super::{Kind, Scan, read_scan, read_usize, reserved};
+        let base = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &text(2, 4_000))].concat();
+        let mut changed = text(2, 4_000);
+        changed[100] ^= 1;
+        let new = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &changed)].concat();
+        let delta = crate::encode(&base, &new);
+        let (scan, mut pos) = read_scan(&delta).unwrap();
+        assert!(!scan.zstd);
+        for _ in 0..3 {
+            read_usize(&delta, &mut pos).unwrap();
+        }
+        for (kind, error) in [(11, crate::Error::UnsupportedVersion), (255, crate::Error::UnsupportedVersion), (9, crate::Error::Corrupt)] {
+            let mut bad = delta.clone();
+            bad[pos] = kind;
+            assert_eq!(crate::decode(&base, &bad), Err(error), "kind {kind}");
+        }
+        assert!(matches!(Scan::from_flags(512), Err(crate::Error::UnsupportedVersion)));
+        assert!(Scan::from_flags(256).is_ok());
+        // A piece's own bytes: libzstd release; corrections version and way (after the base
+        // stream followed, and a PNG's one chunk size and zlib header); zlib tool and recipe flag.
+        for (case, (kind, these, kept)) in [
+            (Kind::Zstd, &[3, 1][..], false),
+            (Kind::Zstd, &[3, 2], true),
+            (Kind::Corrected, &[1, 0], false),
+            (Kind::Corrected, &[3, 0], true),
+            (Kind::Followed, &[5, 2, 1], false),
+            (Kind::Followed, &[5, 2, 2], true),
+            (Kind::CorrectedPng, &[2, 40, 0x78, 0x9c, 1], false),
+            (Kind::CorrectedPng, &[2, 40, 0x78, 0x9c, 3], true),
+            (Kind::FollowedPng, &[0, 2, 40, 0x78, 0x9c, 2, 2], true),
+            (Kind::Zlib, &[6, 7], false),
+            (Kind::Zlib, &[6, 14], true),
+            (Kind::Zlib, &[6, 7, 1, 0x80, 0x80, 4], false),
+            (Kind::Zlib, &[6, 7, 2, 0x80, 0x80, 4], true),
+            (Kind::ZlibPng, &[2, 40, 0x78, 0x9c, 6, 15], true),
+            (Kind::ZlibFollowed, &[0, 6, 7, 2], false),
+            (Kind::ZlibFollowed, &[0, 6, 13], false),
+            (Kind::ZlibFollowed, &[0, 6, 14], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(reserved(kind, these, 1000), kept, "case {case}: {these:?}");
         }
     }
 

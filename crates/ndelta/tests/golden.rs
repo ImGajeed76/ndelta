@@ -1057,12 +1057,13 @@ fn retired_filters_are_refused() {
     for filter in [3u8, 9] {
         let stored = std::fs::read(golden(&format!("dex-filter{filter}-3.delta"))).unwrap();
         assert_eq!(stored[..2], [0x20, filter]);
-        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::Corrupt), "filter {filter}");
+        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::UnsupportedVersion), "filter {filter}");
     }
-    for filter in [2u8, 4] {
+    // Retired ones, and free ones (0, 15) kept for later versions.
+    for filter in [2u8, 4, 0, 15] {
         let mut stored = std::fs::read(golden("dex-filter3-3.delta")).unwrap();
         stored[1] = filter;
-        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::Corrupt), "filter {filter}");
+        assert_eq!(ndelta::decode(&base, &stored), Err(ndelta::Error::UnsupportedVersion), "filter {filter}");
     }
 }
 

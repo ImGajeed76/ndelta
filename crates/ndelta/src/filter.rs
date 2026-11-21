@@ -2166,7 +2166,8 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
         _ => (filter & ARM64_CODE == 0 || filter & GO_FUNCS == 0) && matches!(table_filter(filter), ELF_RELA | ELF_TABLES),
     };
     if !valid {
-        return Err(Error::Corrupt);
+        // Retired, or kept for a later version (FORMAT.md, filter layer).
+        return Err(Error::UnsupportedVersion);
     }
     let mut go = [0; 2];
     if with_go {

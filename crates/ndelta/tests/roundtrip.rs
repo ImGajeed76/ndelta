@@ -707,10 +707,10 @@ fn dex_files_in_zip_archives_are_remapped() {
     }
 }
 
-/// Filter 5's retired map kinds 0 and 2 (DEX maps without an offset map) are refused as
-/// corrupt. The delta: identity maps of the base's first DEX file in front of a container delta
-/// made without maps, which decoders before the retirement rebuilt the new data from under
-/// all three DEX kinds.
+/// Filter 5's retired map kinds 0 and 2 (DEX maps without an offset map) are refused as an
+/// unsupported version. The delta: identity maps of the base's first DEX file in front of a
+/// container delta made without maps, which decoders before the retirement rebuilt the new data
+/// from under all three DEX kinds.
 #[cfg(all(feature = "corrections", feature = "jvm"))]
 #[test]
 fn retired_dex_map_kinds_are_refused() {
@@ -742,7 +742,7 @@ fn retired_dex_map_kinds_are_refused() {
     assert_eq!(ndelta::decode(&base, &filtered(3, &with_offsets)).unwrap(), new);
     for kind in [0, 2] {
         for maps in [&ids[..], &with_offsets] {
-            assert_eq!(ndelta::decode(&base, &filtered(kind, maps)), Err(ndelta::Error::Corrupt), "kind {kind}");
+            assert_eq!(ndelta::decode(&base, &filtered(kind, maps)), Err(ndelta::Error::UnsupportedVersion), "kind {kind}");
         }
     }
 }
