@@ -72,6 +72,14 @@ impl<'a> Source<'a, '_> {
         }
     }
 
+    /// Whether the delta has no more bytes (a reader's next byte, if any, is lost).
+    fn at_end(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Reader(reader) => Ok(read_byte(*reader)?.is_none()),
+            Self::Mapped { all, at } => Ok(*at == all.len()),
+        }
+    }
+
     /// The next `len` bytes, fewer only at the end ([`read_window`]).
     fn window(&mut self, len: usize) -> io::Result<Cow<'a, [u8]>> {
         match self {
@@ -1008,6 +1016,19 @@ fn write_pieces(mut out: impl Write, pieces: &[&[u8]]) -> io::Result<u64> {
     Ok(pieces.iter().map(|p| p.len() as u64).sum())
 }
 
+/// The next byte of `reader`, `None` at its end (reads interrupted by a signal are retried).
+fn read_byte(reader: &mut (impl Read + ?Sized)) -> io::Result<Option<u8>> {
+    let mut byte = [0u8];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
@@ -1481,6 +1502,10 @@ fn decode_stream_signed(
         Ok(Some((cursor, layout, body, len, 0..base.len())))
     };
     decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign, release)?;
+    // The delta ends with its last segment, as in memory.
+    if !delta.at_end()? {
+        return Err(invalid(Error::Corrupt));
+    }
     Ok(new_len as u64)
 }
 

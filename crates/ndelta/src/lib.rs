@@ -3463,6 +3463,10 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
         parts.push((cursor, layout, body, units));
         covered += units;
     }
+    // The delta ends with its last segment.
+    if pos != data.len() {
+        return Err(Error::Corrupt);
+    }
     Ok((segment, parts))
 }
 

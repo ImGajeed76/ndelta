@@ -791,6 +791,72 @@ fn check_values_only_where_asked() {
     assert_ne!(streamed[0], 0xb0);
 }
 
+/// A reader giving at most `chunk` bytes a call, as pipes and sockets may.
+#[cfg(feature = "std")]
+struct Chunked<'a> {
+    data: &'a [u8],
+    chunk: usize,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Read for Chunked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.chunk).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+/// What every decoder entry point makes of `delta` against `base`: `decode`,
+/// `Decoder::decode_into`, `decode_stream` and `decode_stream_mut` (reading `chunk` bytes at a
+/// time) and `decode_mapped_mut` (the command-line tool's, for files). They must agree.
+#[cfg(feature = "std")]
+fn decoded_everywhere(base: &[u8], delta: &[u8], chunk: usize) -> Result<Vec<u8>, ndelta::Error> {
+    let error = |e: std::io::Error| *e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()).unwrap();
+    let options = ndelta::DecodeOptions::default();
+    let mut results = vec![ndelta::decode(base, delta)];
+    let mut out = Vec::new();
+    results.push(ndelta::Decoder::new().decode_into(base, delta, options, &mut out).map(|()| out));
+    let mut out = Vec::new();
+    results.push(ndelta::decode_stream(base, Chunked { data: delta, chunk }, &mut out, options).map(|_| out).map_err(error));
+    let mut out = Vec::new();
+    results.push(ndelta::decode_stream_mut(&mut base.to_vec(), Chunked { data: delta, chunk }, &mut out, options).map(|_| out).map_err(error));
+    let mut out = Vec::new();
+    results.push(ndelta::decode_mapped_mut(&mut base.to_vec(), delta, &mut out, options).map(|_| out).map_err(error));
+    for (k, r) in results.iter().enumerate().skip(1) {
+        assert!(*r == results[0], "entry point {k}: {:?} where decode gives {:?}", r.as_ref().map(Vec::len), results[0].as_ref().map(Vec::len));
+    }
+    results.swap_remove(0)
+}
+
+/// A segmented delta ends where its last segment does: a byte after it (before the check
+/// value of a checked delta, or after a filter's inner delta) is refused as corrupt by every
+/// entry point, as the in-memory and the stream decoders once disagreed.
+#[cfg(feature = "std")]
+#[test]
+fn segmented_deltas_end_where_their_segments_do() {
+    let mut rng = Rng(0x5e9_e17d);
+    let base = bytes(&mut rng, 5 << 20);
+    let new = mutate(&mut rng, &base, 300);
+    let entries: Vec<(u64, u64)> = (0..3000u64).map(|k| (0x20_0000 + 8 * k, 0x40_0000 + 48 * k)).collect();
+    let moved: Vec<(u64, u64)> = entries.iter().map(|&(o, a)| (o + 0x1040, a + 0x230)).collect();
+    let (elf, elf_new) = (elf_with_relocations(&entries, &base), elf_with_relocations(&moved, &new));
+    for (base, new, check, filtered) in [(&base, &new, false, false), (&base, &new, true, false), (&elf, &elf_new, false, true), (&elf, &elf_new, true, true)] {
+        let delta = ndelta::encode_with(base, new, ndelta::Options::level(1).threads(2).check(check));
+        let (layers, ..) = ndelta::describe(base.len(), &delta).unwrap();
+        assert!(layers.iter().any(|l| l.starts_with("segmented")), "{layers:?}");
+        assert_eq!(layers.iter().any(|l| l.starts_with("filter")), filtered, "{layers:?}");
+        assert!(decoded_everywhere(base, &delta, 4096).unwrap() == *new, "check {check}, filtered {filtered}: round trip");
+        let mut longer = delta.clone();
+        longer.insert(delta.len() - if check { 4 } else { 0 }, 0x99);
+        for chunk in [1, 5, 4096] {
+            let decoded = decoded_everywhere(base, &longer, chunk);
+            assert!(decoded == Err(ndelta::Error::Corrupt), "check {check}, filtered {filtered}: {:?}", decoded.map(|d| d.len()));
+        }
+    }
+}
+
 /// The error of a stream decode of `delta` against `base` (as `decode_stream`, and as
 /// `decode_stream_mut`, which must agree), if it fails.
 #[cfg(feature = "std")]
