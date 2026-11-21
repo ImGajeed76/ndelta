@@ -1446,7 +1446,7 @@ fn decode_stream_signed(
     // A segment larger than the address space (32-bit targets) is longer than any data here:
     // as many segments as on 64-bit, one.
     let segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
-    let max_body = (1u64 << log) * 2 + (1 << 20);
+    let max_body = crate::max_body(log);
     // The next segment's header and body, with the length it rebuilds, or `None` at the end.
     // An archive entry's group is taken apart into its own segments where it can be.
     let mut at = 0;
@@ -1477,7 +1477,7 @@ fn decode_stream_signed(
         } else {
             (1, word & 3)
         };
-        if word >> 2 > max_body * units as u64 {
+        if word >> 2 > max_body.saturating_mul(units as u64) {
             return Err(invalid(Error::Corrupt));
         }
         let body = delta.window(usize::try_from(word >> 2).map_err(|_| invalid(Error::Corrupt))?)?;

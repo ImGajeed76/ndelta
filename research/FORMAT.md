@@ -776,8 +776,11 @@ varint starting cursor, varint `(body_len << 2) | layout`, and the body in that 
 (inline, separated or fast), for one segment. Layout `2` marks an entry for a group of
 segments coded as one stream: two more varints follow, the number of segments it covers (at
 least 2, no more than are left) and the body's layout (0, 1 or 3), then the body. Entries
-cover the segments in order. Entries are independent (target copies stay within their
-entry), so they can be decoded in parallel or streamed.
+cover the segments in order, and the delta ends with the last one. An entry's body takes at
+most `2 * (1 << log) + 2^20` bytes per segment it covers (more is corrupt): a decoder that
+streams holds a body before it decodes it, and no coding of a segment takes more. Entries are
+independent (target copies stay within their entry), so they can be decoded in parallel or
+streamed.
 
 The format leaves the split to the encoder. ndelta's encoder cuts segments, windows and stream
 rounds for a fixed number of logical jobs (8), never for its worker count, so a delta does not

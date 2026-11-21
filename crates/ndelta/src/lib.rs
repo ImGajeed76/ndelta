@@ -3498,6 +3498,7 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
     // as many segments as on 64-bit, one.
     let segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
     let count = new_len.div_ceil(segment);
+    let max_body = max_body(log);
     let mut parts = Vec::with_capacity(count.min(data.len()));
     let mut covered = 0;
     while covered < count {
@@ -3519,6 +3520,9 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
         } else {
             (1, word & 3)
         };
+        if word >> 2 > max_body.saturating_mul(units as u64) {
+            return Err(Error::Corrupt);
+        }
         let len = usize::try_from(word >> 2).map_err(|_| Error::Corrupt)?;
         let body = data
             .get(pos..pos.saturating_add(len))
@@ -3532,6 +3536,13 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
         return Err(Error::Corrupt);
     }
     Ok((segment, parts))
+}
+
+/// The most bytes an entry of a segmented delta (`1 << log`-byte segments) may take per segment it
+/// covers (FORMAT.md, "Segmented layout"): a stream decoder holds an entry's body before it
+/// decodes it, so this bounds what it holds; every path refuses a longer body.
+pub(crate) const fn max_body(log: u64) -> u64 {
+    (1 << log) * 2 + (1 << 20)
 }
 
 /// Decodes one segment of `len` bytes coded in `layout` into `out`, which must take all of it.

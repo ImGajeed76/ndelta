@@ -333,3 +333,21 @@ fn zstd_layers_are_one_frame_with_its_size() {
     }
 }
 
+
+/// A segmented delta's entry body longer than its cap (`2 * (1 << log) + 2^20` bytes a segment)
+/// is corrupt to every entry point (finding 7: the cap held in streams only).
+#[test]
+fn segment_bodies_are_capped_on_every_path() {
+    for extra in [0usize, 1] {
+        // Rebuilds 1 byte from nothing: segments of 2^16 bytes, one inline entry at cursor 0.
+        let len = 2 * (1 << 16) + (1 << 20) + extra;
+        let mut delta = Vec::new();
+        varint(&mut delta, 2 << 4 | 2 << 2 | 0b10);
+        varint(&mut delta, 16);
+        varint(&mut delta, 0);
+        varint(&mut delta, (len as u64) << 2);
+        delta.resize(delta.len() + len, 0x55);
+        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{extra}");
+    }
+}
+
