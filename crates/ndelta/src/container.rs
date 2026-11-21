@@ -289,15 +289,48 @@ fn likely_rebuild_time(s: &Stream, raw: &[u8]) -> u64 {
     PIECE_WORK + ZLIB_WORK[slow] * s.plain.len() as u64
 }
 
+/// IDAT chunk sizes: all but the last the same (as PNG writers make them), or each listed.
+#[derive(Debug, PartialEq, Eq)]
+enum IdatSizes {
+    Uniform { count: usize, size: usize, last: usize },
+    Listed(Vec<usize>),
+}
+
+impl IdatSizes {
+    fn count(&self) -> usize {
+        match self {
+            Self::Uniform { count, .. } => *count,
+            Self::Listed(sizes) => sizes.len(),
+        }
+    }
+
+    /// The sizes' sum, if it fits (without going through a uniform list's sizes).
+    fn total(&self) -> Option<usize> {
+        match self {
+            Self::Uniform { count, size, last } => (count - 1).checked_mul(*size)?.checked_add(*last),
+            Self::Listed(sizes) => sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n)),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let (listed, uniform): (&[usize], _) = match self {
+            Self::Uniform { count, size, last } => (&[], Some((*count, *size, *last))),
+            Self::Listed(sizes) => (sizes, None),
+        };
+        let uniform = uniform.into_iter().flat_map(|(count, size, last)| core::iter::repeat_n(size, count - 1).chain([last]));
+        listed.iter().copied().chain(uniform)
+    }
+}
+
 /// The IDAT chunks of `sizes` that frame `zlib`, the joined zlib stream, if the sizes add up
 /// to its length.
-fn idat_frame(zlib: &[u8], sizes: &[usize]) -> Option<Vec<u8>> {
-    if sizes.iter().try_fold(0usize, |sum, &n| sum.checked_add(n))? != zlib.len() {
+fn idat_frame(zlib: &[u8], sizes: &IdatSizes) -> Option<Vec<u8>> {
+    if sizes.total()? != zlib.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(zlib.len() + 12 * sizes.len());
+    let mut out = Vec::with_capacity(zlib.len().checked_add(sizes.count().checked_mul(12)?)?);
     let mut at = 0;
-    for &len in sizes {
+    for len in sizes.iter() {
         let chunk = &zlib[at..at + len];
         at += len;
         out.extend_from_slice(&u32::try_from(len).ok()?.to_be_bytes());
@@ -321,24 +354,24 @@ fn write_idat_sizes(out: &mut Vec<u8>, sizes: &[usize]) {
     write_varint(out, *last as u64);
 }
 
-/// Reads the sizes [`write_idat_sizes`] wrote, of at most `max_count` chunks.
-fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) -> Result<Vec<usize>, Error> {
+/// Reads the sizes [`write_idat_sizes`] wrote, of at most `max_count` chunks. Nothing is
+/// allocated for a count the data cannot hold: a uniform list stays a count, a listed one
+/// takes a byte of `data` a size at least.
+fn read_idat_sizes(data: &[u8], pos: &mut usize, max_count: usize) -> Result<IdatSizes, Error> {
     let head = read_varint_at(data, pos)?;
     let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
     if count == 0 || count > max_count {
         return Err(Error::Corrupt);
     }
-    let mut sizes = Vec::with_capacity(count);
     if head & 1 == 1 && count > 1 {
         let size = read_usize(data, pos)?;
-        sizes.resize(count - 1, size);
-    } else {
-        for _ in 1..count {
-            sizes.push(read_usize(data, pos)?);
-        }
+        return Ok(IdatSizes::Uniform { count, size, last: read_usize(data, pos)? });
     }
-    sizes.push(read_usize(data, pos)?);
-    Ok(sizes)
+    if count > data.len().saturating_sub(*pos) {
+        return Err(Error::Truncated);
+    }
+    let sizes = (0..count).map(|_| read_usize(data, pos)).collect::<Result<_, _>>()?;
+    Ok(IdatSizes::Listed(sizes))
 }
 /// Deflate streams shorter than this stay as they are.
 const MIN_STREAM: usize = 32;
@@ -2193,9 +2226,11 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, threads:
     let (_, sizes, zlib) = idat_chunks(compressed, 4)?;
     let deflate = &zlib[2..zlib.len() - 4];
     let adler = adler32(plain);
+    let sizes = IdatSizes::Listed(sizes);
     if zlib[zlib.len() - 4..] != adler.to_be_bytes() || idat_frame(&zlib, &sizes)? != compressed {
         return None;
     }
+    let IdatSizes::Listed(sizes) = sizes else { return None };
     let mut out = Vec::new();
     write_idat_sizes(&mut out, &sizes);
     out.extend_from_slice(&zlib[..2]);
@@ -3361,7 +3396,9 @@ mod tests {
             let mut out = Vec::new();
             super::write_idat_sizes(&mut out, &sizes);
             let mut pos = 0;
-            assert_eq!(super::read_idat_sizes(&out, &mut pos, 100).unwrap(), sizes);
+            let read = super::read_idat_sizes(&out, &mut pos, 100).unwrap();
+            assert_eq!(read.iter().collect::<Vec<_>>(), sizes);
+            assert_eq!((read.count(), read.total()), (sizes.len(), Some(sizes.iter().sum())));
             assert_eq!(pos, out.len());
         }
     }

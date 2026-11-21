@@ -950,6 +950,44 @@ fn checked_history_deltas_need_their_versions_everywhere() {
     }
 }
 
+/// A container delta whose PNG stream claims some 2^60 chunk sizes in a few bytes (listed, or
+/// all alike), declaring huge new data: refused as corrupt, without the allocation for them that
+/// once panicked or aborted (in the check for values kept for later versions, and in the
+/// stream's rebuild).
+#[cfg(feature = "containers")]
+#[test]
+fn chunk_counts_a_png_stream_cannot_hold_are_refused() {
+    let listed = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x00];
+    let uniform = [0x81u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x00, 0x00];
+    for new_len in [u64::MAX, 1 << 60, 1_000_000_000] {
+        for body in [&listed[..], &uniform] {
+            // Scan flags PNG and zlib; one stream: gap 0, kind 4 (a PNG's, zlib settings), no plain
+            // text, the body all its own bytes.
+            let varint = |out: &mut Vec<u8>, mut v: u64| {
+                while v >= 0x80 {
+                    out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+                    v >>= 7;
+                }
+                out.push(u8::try_from(v).unwrap());
+            };
+            let mut delta = vec![0x40, 12];
+            for v in [new_len, 1, 0] {
+                varint(&mut delta, v);
+            }
+            delta.push(4);
+            for v in [0, body.len() as u64] {
+                varint(&mut delta, v);
+            }
+            delta.extend_from_slice(&ndelta::encode_with(&b""[..], body, ndelta::Options::level(1)));
+            // Past the address space (32-bit targets) the declared length is too large.
+            let refused = if usize::try_from(new_len).is_ok() { ndelta::Error::Corrupt } else { ndelta::Error::TooLarge };
+            assert_eq!(ndelta::decode(&b""[..], &delta), Err(refused), "{new_len}");
+            let limited = ndelta::DecodeOptions::default().max_output(1_000_000_000);
+            assert!(ndelta::decode_with(&b""[..], &delta, limited).is_err());
+        }
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";
