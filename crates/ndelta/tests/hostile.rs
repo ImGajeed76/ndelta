@@ -351,3 +351,20 @@ fn segment_bodies_are_capped_on_every_path() {
     }
 }
 
+
+
+/// `describe` refuses what `decoded_len` refuses (finding 11b): a filter 5 layer whose container
+/// wraps a checked delta, a splice whose header does not parse.
+#[test]
+fn describe_refuses_what_decoded_len_refuses() {
+    let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
+    #[cfg(feature = "containers")]
+    refused(b"", &[&[0x20u8, 5, 0, 0x40, 0, 1, 0][..], &checked].concat(), ndelta::Error::Corrupt);
+    // A splice replacing a region at a prefix past the base.
+    for delta in [&[0b0000_0001u8, 0xff][..], &[0x01]] {
+        let len = ndelta::decoded_len(0, delta);
+        assert!(len.is_err());
+        assert_eq!(ndelta::describe(0, delta).map(|d| d.2), len.map(|_| 1));
+    }
+    let _ = checked;
+}

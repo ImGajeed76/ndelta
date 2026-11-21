@@ -1480,7 +1480,8 @@ fn filter_inner(filter: u64, inner: &[u8]) -> Result<&[u8], Error> {
 /// outermost layer first, the cargo features those layers need in a decoder (beyond the core),
 /// and how many earlier versions it reads (1: the base alone). The layers inside a font, word,
 /// base64, zstd or container layer are not described, but checked as the decoders check them
-/// (FORMAT.md, "Layers inside layers"); a delta made from `base_len` bytes is described.
+/// (FORMAT.md, "Layers inside layers"); a delta made from `base_len` bytes is described, and
+/// refused where [`decoded_len`] refuses it.
 ///
 /// # Errors
 ///
@@ -1496,6 +1497,11 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
     let (mut d, check) = check::split(delta)?;
     if check.is_some() {
         layers.push("check value".into());
+    }
+    // What decoded_len refuses is refused (headers, layers inside layers; a missing feature is
+    // listed instead), unless a history layer makes the base another (its versions are not known).
+    if !history::is_layer(d) && let Err(e) = inner_len(base_len, d) && !matches!(e, Error::MissingFeature(_)) {
+        return Err(e);
     }
     loop {
         let &first = d.first().ok_or(Error::Truncated)?;
