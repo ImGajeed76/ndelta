@@ -422,3 +422,15 @@ fn glyph_map_positions_do_not_overflow() {
     assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
 
+
+/// A reserved map kind of filter 5 is an unsupported version, whatever stream it names
+/// (finding 12: one past the base's streams gave Corrupt).
+#[cfg(feature = "containers")]
+#[test]
+fn reserved_map_kinds_are_unsupported() {
+    for kind in [0u8, 2, 4, 99, 255] {
+        for k in [0u8, 50] {
+            refused(b"", &[0x20, 5, 1, k, kind, 0, 0x40, 0, 0, 0, 0x02], ndelta::Error::UnsupportedVersion);
+        }
+    }
+}

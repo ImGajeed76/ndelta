@@ -2512,6 +2512,11 @@ pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]),
             .checked_add(read_usize(delta, &mut pos)?)
             .ok_or(Error::Corrupt)?;
         let kind = *delta.get(pos).ok_or(Error::Truncated)?;
+        // Kinds kept for later versions (0 and 2 retired) are refused as read, before any
+        // stream they name is looked for.
+        if !matches!(kind, CLASS_MAPS | DEX_OFFSET_MAPS) {
+            return Err(Error::UnsupportedVersion);
+        }
         pos += 1;
         let len = read_usize(delta, &mut pos)?;
         let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
