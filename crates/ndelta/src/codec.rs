@@ -3133,16 +3133,21 @@ pub(crate) fn decode_separated_output(
 ) -> Result<(), Error> {
     let (header, used) = crate::read_varint(data)?;
     let mode = LiteralMode::from_bits(header & ((1 << MODE_BITS) - 1))?;
-    let count = usize::try_from(header >> MODE_BITS).map_err(|_| Error::Corrupt)?;
+    let count = header >> MODE_BITS;
     if mode.inline() {
         // Inline modes code no separate literals; their count says which models they use (from
-        // 128 on: kept for later versions; the pairs `from_bits` refuses are invalid).
-        let models = InlineModels::from_bits(count).ok_or(if count > 127 { Error::UnsupportedVersion } else { Error::Corrupt })?;
+        // 128 on: kept for later versions, on any target; the pairs `from_bits` refuses are
+        // invalid).
+        let models = usize::try_from(count)
+            .ok()
+            .and_then(InlineModels::from_bits)
+            .ok_or(if count > 127 { Error::UnsupportedVersion } else { Error::Corrupt })?;
         if models.cm && !cfg!(feature = "cm") {
             return Err(Error::MissingFeature("cm"));
         }
         return decode_inline(base, &data[used..], (new_len, cursor), mode.approximate(), models, (out, spare));
     }
+    let count = usize::try_from(count).map_err(|_| Error::Corrupt)?;
     if count > new_len {
         return Err(Error::Corrupt);
     }

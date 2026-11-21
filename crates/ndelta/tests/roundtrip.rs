@@ -1011,6 +1011,46 @@ fn checked_deltas_inside_layers_are_corrupt() {
     }
 }
 
+/// Values kept for later versions are refused as an unsupported version on every target, also
+/// past 2^32 (32-bit targets once called those corrupt): inline model values (128 and up;
+/// the pairs the models exclude are corrupt), font layer base values, base64 separators.
+#[test]
+fn values_kept_for_later_versions_at_any_width() {
+    let varint = |out: &mut Vec<u8>, mut v: u64| {
+        while v >= 0x80 {
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+            v >>= 7;
+        }
+        out.push(u8::try_from(v).unwrap());
+    };
+    let base = lines(8, 3000);
+    // A coded delta of the same length, separated layout (1), whose literal header names an inline
+    // mode (7) and its model value.
+    for (models, refused) in [(128u64, ndelta::Error::UnsupportedVersion), (1 << 32, ndelta::Error::UnsupportedVersion), (4, ndelta::Error::Corrupt)] {
+        let mut delta = Vec::new();
+        varint(&mut delta, 1 << 2 | 0b10);
+        varint(&mut delta, models << 3 | 7);
+        delta.extend_from_slice(&[0; 16]);
+        assert_eq!(ndelta::decode(&base, &delta), Err(refused), "models {models}");
+    }
+    #[cfg(feature = "fonts")]
+    for value in [6, 1 << 32] {
+        let mut delta = vec![0x80, 10];
+        varint(&mut delta, value);
+        assert_eq!(ndelta::decode(&base, &delta), Err(ndelta::Error::UnsupportedVersion), "font base {value}");
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Err(ndelta::Error::UnsupportedVersion), "font base {value}");
+    }
+    #[cfg(feature = "base64")]
+    for code in [4 << 1, 1 << 33] {
+        // New length, one run: gap, plain length, line length, separator code.
+        let mut delta = vec![0x70];
+        for v in [100, 1, 0, 300, 76, code] {
+            varint(&mut delta, v);
+        }
+        assert_eq!(ndelta::decode(&base, &delta), Err(ndelta::Error::UnsupportedVersion), "separator code {code}");
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

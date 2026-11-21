@@ -139,9 +139,14 @@ impl<'a> Reader<'a> {
     }
 
     fn varint(&mut self) -> Result<usize, Error> {
+        usize::try_from(self.raw()?).map_err(|_| Error::Corrupt)
+    }
+
+    /// A varint as read, whatever the target's `usize`.
+    fn raw(&mut self) -> Result<u64, Error> {
         let (v, used) = read_varint(self.data.get(self.at..).ok_or(Error::Corrupt)?)?;
         self.at += used;
-        usize::try_from(v).map_err(|_| Error::Corrupt)
+        Ok(v)
     }
 
     fn done(&self) -> bool {
@@ -1372,11 +1377,12 @@ fn min_run_of(t: &[u8]) -> Option<usize> {
 fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
     let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
     let len = r.varint()?;
-    let base = r.varint()?;
-    if base == 1 || base > V2_MODE + 1 {
+    // Checked as read, so that a value kept for later versions is that on any target.
+    let base = r.raw()?;
+    if base == 1 || base > V2_MODE as u64 + 1 {
         return Err(Error::UnsupportedVersion);
     }
-    Ok((len, base, &r.data[r.at..]))
+    Ok((len, base as usize, &r.data[r.at..]))
 }
 
 /// The length of the data a font delta rebuilds.

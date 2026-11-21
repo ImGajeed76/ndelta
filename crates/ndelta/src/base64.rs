@@ -531,17 +531,20 @@ struct Header {
 
 fn header(delta: &[u8]) -> Result<Header, Error> {
     let mut pos = 1;
-    let mut next = || -> Result<usize, Error> {
+    let mut raw = || -> Result<u64, Error> {
         let (v, used) = read_varint(delta.get(pos..).ok_or(Error::Truncated)?)?;
         pos += used;
-        usize::try_from(v).map_err(|_| Error::Corrupt)
+        Ok(v)
     };
-    let new_len = next()?;
-    let count = next()?;
+    let size = |v: u64| usize::try_from(v).map_err(|_| Error::Corrupt);
+    let new_len = size(raw()?)?;
+    let count = size(raw()?)?;
     let mut runs = Vec::with_capacity(count.min(delta.len()));
     for _ in 0..count {
-        let (gap, plain, line, code) = (next()?, next()?, next()?, next()?);
-        let separator = Separator::from_code(u64::try_from(code >> 1).map_err(|_| Error::Corrupt)?)?;
+        let (gap, plain, line) = (size(raw()?)?, size(raw()?)?, size(raw()?)?);
+        // The separator's code as read, on any target: codes above 3 are kept for later versions.
+        let code = raw()?;
+        let separator = Separator::from_code(code >> 1)?;
         if (line == 0) != (separator == Separator::None) {
             return Err(Error::Corrupt);
         }
