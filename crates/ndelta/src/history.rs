@@ -78,6 +78,11 @@ pub(crate) fn is_layer(delta: &[u8]) -> bool {
     delta.first().is_some_and(|&b| b == HISTORY_BYTE || is_ref(b))
 }
 
+/// Whether `delta`, with a check value or not, names earlier versions ([`is_layer`]).
+fn names_versions(delta: &[u8]) -> bool {
+    is_layer(crate::check::split(delta).map_or(delta, |(inner, _)| inner))
+}
+
 /// How far back the versions a delta was made against are (increasing, from 1), and the inner
 /// delta: after the layer byte, a varint count and per version a varint gap (the first: how
 /// far back less one; then the distance from the previous less one).
@@ -135,7 +140,7 @@ fn rebuild<'a>(
     for k in (0..n).rev() {
         if let (true, Version::Delta(delta)) = (needed[k], history[k]) {
             // The first version's delta is against nothing (as `encode` writes it).
-            if k == 0 && !is_layer(delta) {
+            if k == 0 && !names_versions(delta) {
                 continue;
             }
             for back in refs(delta)?.0 {
@@ -742,7 +747,7 @@ fn lengths(history: &[Version]) -> Option<Vec<usize>> {
         let len = match *version {
             Version::Data(data) => data.len(),
             // The first version's delta is against nothing (as `encode` writes it).
-            Version::Delta(delta) if k == 0 && !is_layer(delta) => crate::decoded_len(0, delta).ok()?,
+            Version::Delta(delta) if k == 0 && !names_versions(delta) => crate::decoded_len(0, delta).ok()?,
             Version::Delta(delta) => {
                 let (backs, inner) = refs(delta).ok()?;
                 let bases = backs.iter().map(|&b| Some(out[k.checked_sub(b)?])).sum::<Option<usize>>()?;

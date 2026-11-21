@@ -926,6 +926,30 @@ fn checked_deltas_refuse_wrong_data() {
     }
 }
 
+/// A checked history delta (a reference, or the history layer) given as the first version of a
+/// history needs the versions it names there too, as when decoded on its own: the check value
+/// in front does not hide the layer from a history's rebuild.
+#[test]
+fn checked_history_deltas_need_their_versions_everywhere() {
+    use ndelta::Version;
+    let v0 = lines(6, 6000);
+    let mut v1 = v0.clone();
+    v1[10] = b'#';
+    let options = ndelta::Options::default().check(true);
+    let revert = ndelta::encode_with(&[Version::Data(&v0), Version::Data(&v1)][..], &v0, options).unwrap();
+    assert_eq!(revert[..2], [0xb0, 0x04], "a reference two back, checked");
+    // The history layer naming the version before, with the check value of the data it rebuilds.
+    let alone = ndelta::encode_with(&b""[..], &v0, options);
+    let layered = [&[0xb0, 0x08, 1, 0][..], &alone[1..]].concat();
+    let next = ndelta::encode(&v0, &v1);
+    for delta in [&revert, &layered] {
+        assert!(matches!(ndelta::decode(&[] as &[Version], delta), Err(ndelta::Error::NeedsEarlier(_))));
+        let history = [Version::Delta(delta)];
+        assert!(matches!(ndelta::decode(&history, &next), Err(ndelta::Error::NeedsEarlier(_))), "{:?}", ndelta::decode(&history, &next).map(|d| d.len()));
+        assert!(matches!(ndelta::Chain::after(&history, options, ndelta::DecodeOptions::default()), Err(ndelta::Error::NeedsEarlier(_))));
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";
