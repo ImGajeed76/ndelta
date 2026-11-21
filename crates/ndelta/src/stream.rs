@@ -1289,7 +1289,7 @@ fn undo_in_order(
                     continue;
                 }
                 if undo.is_none() {
-                    held.reserve(size);
+                    held.try_reserve(size).map_err(|_| invalid(Error::TooLarge))?;
                 }
                 plan = Some(undo);
             }

@@ -1430,6 +1430,36 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
     }
 }
 
+/// Room for `len` elements whose count a delta declares (review 2, finding 5: a few bytes may
+/// declare any length): reserved without a panic or an abort where the memory cannot be had, as
+/// [`Error::TooLarge`]. Nothing is touched: where the memory is written, bound the count by what
+/// the delta has produced instead.
+#[cfg_attr(not(feature = "base64"), allow(dead_code))]
+pub(crate) fn room<T>(len: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
+    Ok(v)
+}
+
+/// `len` zero bytes for output a delta declares, as [`room`]: allocated zeroed (the pages are
+/// the system's zero pages until written, as `vec![0; len]` has them), or [`Error::TooLarge`].
+pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = core::alloc::Layout::array::<u8>(len).map_err(|_| Error::TooLarge)?;
+    #[allow(unsafe_code)]
+    // SAFETY: the layout has a non-zero size.
+    let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(Error::TooLarge);
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: the global allocator gave `ptr` for `len` bytes of u8 (this layout, a slice's), all
+    // of them initialized (zero); the box takes over the allocation, and the vector from it.
+    Ok(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, len)) }.into_vec())
+}
+
 /// The delta a filter's delta `inner` (after its filter number `filter`, not 5) wraps, checked as
 /// its decoder checks it: filters 8 and 14 any delta the layer grammar allows
 /// ([`layers::check_inner`]), the others (after filter 10's maps) a core delta.

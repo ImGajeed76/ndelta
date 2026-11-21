@@ -8,6 +8,7 @@ use crate::{Error, filter, read_varint};
 
 /// A layer kind that may stand once on the way from a delta to its innermost core delta.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(all(feature = "containers", feature = "base64", feature = "fonts")), allow(dead_code))]
 pub(crate) enum Kind {
     /// Filter 8 (the page hashes of code signatures): outside filter 14.
     Signed = 1,

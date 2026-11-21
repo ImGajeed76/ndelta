@@ -274,19 +274,22 @@ pub(crate) fn write(tables: &[Table], out: &mut Vec<u8>) {
 /// The tables of a delta of filter 8 and the inner delta after them.
 pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
     let mut used = 0;
-    let mut next = || -> Result<usize, Error> {
+    let mut raw = || -> Result<u64, Error> {
         let (v, n) = crate::read_varint(delta.get(used..).ok_or(Error::Truncated)?)?;
         used += n;
-        usize::try_from(v).map_err(|_| Error::Corrupt)
+        Ok(v)
     };
-    let count = next()?;
+    let count = usize::try_from(raw()?).map_err(|_| Error::Corrupt)?;
     if count > MAX_TABLES {
         return Err(Error::Corrupt);
     }
+    // Positions in the decoded data: past the address space (32-bit targets), too large here.
+    let place = |v: u64| usize::try_from(v).map_err(|_| Error::TooLarge);
     let mut tables = Vec::with_capacity(count);
     for _ in 0..count {
-        let (start, limit, gap, page_log) = (next()?, next()?, next()?, next()?);
-        let slots = start.checked_add(limit).and_then(|e| e.checked_add(gap)).ok_or(Error::Corrupt)?;
+        let (start, limit, gap) = (place(raw()?)?, place(raw()?)?, place(raw()?)?);
+        let page_log = raw()?;
+        let slots = start.checked_add(limit).and_then(|e| e.checked_add(gap)).ok_or(Error::TooLarge)?;
         let page_log = u32::try_from(page_log).map_err(|_| Error::Corrupt)?;
         tables.push(Table { start, limit, slots, page_log });
     }
@@ -317,7 +320,10 @@ pub(crate) struct Signing<'t> {
     tables: &'t [Table],
     /// Each table's first page among all the tables' pages.
     first: Vec<usize>,
-    hashes: crate::sync::Lock<Vec<Option<[u8; 32]>>>,
+    /// The hashes of the pages hashed so far, by index among all: kept as they are found, so
+    /// the memory follows the data decoded, not the size the delta declares (a dense table of
+    /// every page let a 30-byte delta ask for gigabytes, review 2, finding 5).
+    hashes: crate::sync::Lock<alloc::collections::BTreeMap<usize, [u8; 32]>>,
 }
 
 #[cfg(feature = "std")]
@@ -328,8 +334,7 @@ impl<'t> Signing<'t> {
             return Err(Error::Corrupt);
         }
         let first: Vec<usize> = tables.iter().scan(0, |n, t| Some(core::mem::replace(n, *n + t.count()))).collect();
-        let pages = tables.iter().map(|t| t.count()).sum();
-        Ok(Self { tables, first, hashes: crate::sync::Lock::new(vec![None; pages]) })
+        Ok(Self { tables, first, hashes: crate::sync::Lock::new(alloc::collections::BTreeMap::new()) })
     }
 
     /// The pages, each as its index among all and its bytes, that lie wholly in `at..end`.
@@ -354,7 +359,7 @@ impl<'t> Signing<'t> {
     pub(crate) fn hash_inside(&self, at: usize, data: &[u8], spread: bool) {
         let todo: Vec<_> = {
             let hashes = self.hashes.lock();
-            self.pages(at, at + data.len()).filter(|(k, _)| hashes[*k].is_none()).collect()
+            self.pages(at, at + data.len()).filter(|(k, _)| !hashes.contains_key(k)).collect()
         };
         let jobs = todo.len().div_ceil(CHUNK_PAGES);
         let work = HASH_WORK * todo.iter().map(|(_, r)| r.len() as u64).sum::<u64>() / 1000;
@@ -366,9 +371,7 @@ impl<'t> Signing<'t> {
                 .collect::<Vec<_>>()
         });
         let mut hashes = self.hashes.lock();
-        for (k, h) in found.into_iter().flatten() {
-            hashes[k] = Some(h);
-        }
+        hashes.extend(found.into_iter().flatten());
     }
 
     /// Forgets the hashes of the pages that overlap `changed` (rewritten since they were hashed).
@@ -377,7 +380,11 @@ impl<'t> Signing<'t> {
         for (&t, &first) in self.tables.iter().zip(&self.first) {
             let (from, to) = (changed.start.max(t.start), changed.end.min(t.start + t.limit));
             if from < to {
-                hashes[first + ((from - t.start) >> t.page_log)..first + (to - t.start).div_ceil(t.page())].fill(None);
+                let pages = first + ((from - t.start) >> t.page_log)..first + (to - t.start).div_ceil(t.page());
+                let gone: Vec<usize> = hashes.range(pages).map(|(&k, _)| k).collect();
+                for k in gone {
+                    hashes.remove(&k);
+                }
             }
         }
     }
@@ -400,8 +407,7 @@ impl<'t> Signing<'t> {
                 return Err(corrupt());
             }
             carry.extend_from_slice(&data[..r.end - at]);
-            let mut hashes = self.hashes.lock();
-            hashes[k] = Some(hashes[k].unwrap_or_else(|| ndelta_sha256::sha256(carry)));
+            self.hashes.lock().entry(k).or_insert_with(|| ndelta_sha256::sha256(carry));
         }
         self.hash_inside(at, data, true);
         match self.across(end) {
@@ -421,9 +427,11 @@ impl<'t> Signing<'t> {
             let (s, e) = (t.slots.max(from), t.slot_bytes().end.min(end));
             out(&data[from - at..s - at])?;
             let mut bytes = Vec::with_capacity(e - s + 64);
-            for h in &self.hashes.lock()[first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32)] {
-                bytes.extend_from_slice(h.as_ref().ok_or_else(corrupt)?);
+            let hashes = self.hashes.lock();
+            for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
+                bytes.extend_from_slice(hashes.get(&k).ok_or_else(corrupt)?);
             }
+            drop(hashes);
             let skip = (s - t.slots) % 32;
             out(&bytes[skip..skip + e - s])?;
             from = e;

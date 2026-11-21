@@ -104,3 +104,92 @@ fn references_wrap_no_history() {
     let (layers, _, back) = ndelta::describe(0, &[0x04]).unwrap();
     assert_eq!((layers.len(), back), (1, 2));
 }
+
+/// What every entry point makes of `delta` (as [`decoded`], without asserting they agree: a delta
+/// that declares more than can be had and is broken too may be refused for either, depending
+/// on whether an entry point holds the whole output).
+fn every(base: &[u8], delta: &[u8], options: ndelta::DecodeOptions) -> Vec<Result<u64, ndelta::Error>> {
+    let mut results = vec![ndelta::decode_with(base, delta, options.threads(1)).map(|d| d.len() as u64), ndelta::decode_with(base, delta, options.threads(2)).map(|d| d.len() as u64)];
+    let mut out = Vec::new();
+    results.push(ndelta::Decoder::new().decode_into(base, delta, options, &mut out).map(|()| out.len() as u64));
+    results.push(ndelta::decode_stream(base, Chunked { data: delta, chunk: 7 }, std::io::sink(), options).map_err(|e| error(&e)));
+    results.push(ndelta::decode_stream_mut(&mut base.to_vec(), Chunked { data: delta, chunk: 7 }, std::io::sink(), options).map_err(|e| error(&e)));
+    results.push(ndelta::decode_mapped_mut(&mut base.to_vec(), delta, std::io::sink(), options).map_err(|e| error(&e)));
+    results
+}
+
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+        v >>= 7;
+    }
+    out.push(u8::try_from(v).unwrap());
+}
+
+/// Lengths a few bytes declare are not allocated before the delta has produced them (finding 5):
+/// a word layer and a base64 layer around a whole copy of the base declaring 2^63 bytes, a
+/// segmented level 0 delta declaring 2^62 bytes in one empty segment, filter 8 around a delta
+/// declaring 2^40 bytes (its page hashes once took 33 bytes a page before anything decoded).
+/// Each is refused (too large, or for its body), never a panic or an abort.
+#[test]
+fn declared_lengths_are_not_allocated() {
+    let base = b"hello world hello world";
+    let mut words = vec![0xa0];
+    varint(&mut words, (i64::MAX as u64 - 23) << 1);
+    words.push(0x15);
+    let mut base64 = vec![0x70];
+    varint(&mut base64, u64::MAX >> 1);
+    base64.extend_from_slice(&[0, 0x15]);
+    let mut raw = vec![0x60];
+    varint(&mut raw, ((1u64 << 62) - 23) << 1);
+    for v in [1, 1 << 62, 0] {
+        varint(&mut raw, v);
+    }
+    // Filter 8, one table: start 0, limit 2^39, gap 0, pages of 4 KiB; the inner delta a fast-layout
+    // core delta declaring 2^40 bytes, its body garbage.
+    let mut signed = vec![0x20, 8, 1, 0];
+    for v in [1 << 39, 0, 12] {
+        varint(&mut signed, v);
+    }
+    varint(&mut signed, (((1u64 << 40) - 23) << 1) << 4 | 3 << 2 | 0b10);
+    signed.extend_from_slice(&[0x55; 16]);
+    for delta in [&words, &base64, &raw, &signed] {
+        for r in every(base, delta, ndelta::DecodeOptions::default()) {
+            assert!(r.is_err(), "{delta:x?}: {r:?}");
+        }
+        for r in every(base, delta, ndelta::DecodeOptions::default().max_output(1 << 20)) {
+            assert_eq!(r, Err(ndelta::Error::TooLarge), "{delta:x?}");
+        }
+    }
+}
+
+/// Container pieces whose PNG chunk framing (12 bytes a chunk, never in the delta) adds up to
+/// more than the declared length are refused before any is rebuilt (finding 2: each piece's
+/// count fit the length alone, and the pieces were rebuilt, each up to the output limit, before
+/// their total was compared with it).
+#[cfg(feature = "containers")]
+#[test]
+fn png_framing_fits_the_declared_length() {
+    let new_len = 1_000_000_000u64;
+    let mut sizes = Vec::new();
+    // Uniform sizes: count n/12 - 1, all 0, the last 0.
+    varint(&mut sizes, ((new_len / 12 - 1) << 1) | 1);
+    sizes.extend_from_slice(&[0, 0, 0x78, 0x01]);
+    // Scan flags PNG and zlib; two streams, each: gap 0, kind 4 (a PNG's), no plain text, the
+    // chunk sizes and zlib header its own bytes.
+    let mut delta = vec![0x40, 12];
+    for v in [new_len, 2] {
+        varint(&mut delta, v);
+    }
+    for _ in 0..2 {
+        delta.extend_from_slice(&[0, 4, 0]);
+        varint(&mut delta, sizes.len() as u64);
+    }
+    let body = sizes.repeat(2);
+    delta.extend_from_slice(&ndelta::encode_with(&b""[..], &body, ndelta::Options::level(1)));
+    for options in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(1 << 30)] {
+        for r in every(b"", &delta, options) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt));
+        }
+    }
+}

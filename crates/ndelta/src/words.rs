@@ -551,7 +551,7 @@ impl<'a> Dict<'a> {
 
     /// The text `rewritten` stands for, which must be `len` bytes long.
     fn restore(&self, rewritten: &[u8], len: usize) -> Result<Vec<u8>, Error> {
-        let mut out = vec![0; len + SLACK];
+        let mut out = crate::zeroed(len.checked_add(SLACK).ok_or(Error::TooLarge)?)?;
         let (mut i, mut at) = (0, 0);
         loop {
             // Sixteen bytes at a time up to the first that may be a code byte, copied as
@@ -798,8 +798,7 @@ fn fresh_words(dict: &Dict<'_>, new: &[u8]) -> (usize, usize) {
 
 pub(crate) fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     let (zigzag, _) = read_varint(delta.get(1..).ok_or(Error::Truncated)?)?;
-    let diff = i128::from(zigzag >> 1) ^ -i128::from(zigzag & 1);
-    usize::try_from(base_len as i128 + diff).map_err(|_| Error::Corrupt)
+    crate::len_after(base_len, zigzag)
 }
 
 /// The inner delta of a delta of this layer (after its size difference).

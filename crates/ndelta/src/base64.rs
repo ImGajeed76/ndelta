@@ -537,7 +537,8 @@ fn header(delta: &[u8]) -> Result<Header, Error> {
         Ok(v)
     };
     let size = |v: u64| usize::try_from(v).map_err(|_| Error::Corrupt);
-    let new_len = size(raw()?)?;
+    // Past the address space (32-bit targets): too large here.
+    let new_len = usize::try_from(raw()?).map_err(|_| Error::TooLarge)?;
     let count = size(raw()?)?;
     let mut runs = Vec::with_capacity(count.min(delta.len()));
     for _ in 0..count {
@@ -574,7 +575,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     crate::layers::check_inner(crate::layers::Kind::Base64, &delta[h.inner..])?;
     let expanded_base = expand(base, &runs(base));
     let expanded = crate::decode_one_with(&expanded_base, &delta[h.inner..], h.new_len, spare)?;
-    let mut out = Vec::with_capacity(h.new_len);
+    let mut out = crate::room(h.new_len)?;
     let mut at = 0usize;
     for &(gap, plain, line, separator, padded) in &h.runs {
         let gap_end = at.checked_add(gap).ok_or(Error::Corrupt)?;

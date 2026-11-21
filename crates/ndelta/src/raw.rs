@@ -372,7 +372,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
     if total != new_len || pos.checked_add(bodies) != Some(delta.len()) {
         return Err(Error::Corrupt);
     }
-    let mut out = vec![0u8; new_len];
+    let mut out = crate::zeroed(new_len)?;
     let mut parts = Vec::with_capacity(count);
     let mut rest: &mut [u8] = &mut out;
     for &(len, body) in &table {
@@ -457,7 +457,7 @@ fn decode_parallel(
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
     let ops = operations(base, delta, pos, new_len)?;
-    let mut out = vec![0u8; new_len];
+    let mut out = crate::zeroed(new_len)?;
     let per = new_len.div_ceil(threads);
     let mut jobs = Vec::with_capacity(threads);
     let mut rest: &mut [u8] = &mut out;

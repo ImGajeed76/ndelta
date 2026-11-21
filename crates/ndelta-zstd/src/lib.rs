@@ -111,7 +111,9 @@ pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usiz
 ///
 /// As [`decode`], for the one frame.
 pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(prefix.len() + data.len() * 3);
+    // Room for the prefix and about the content's size (a hint: never more than can be had).
+    let mut out = Vec::new();
+    out.try_reserve(prefix.len().saturating_add(data.len().saturating_mul(3))).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(prefix);
     let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0)?;
     if used != data.len() {
@@ -163,7 +165,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
         }
         // With slack for the block decoder's sixteen-byte copies, so that the last block
         // does not move the whole output.
-        out.reserve(size + 64);
+        out.try_reserve(size.saturating_add(64)).map_err(|_| Error::TooLarge)?;
     }
     // Blocks never write past the declared size (they would be corrupt): their room ends there.
     let cap = content_size.map_or(limit, |size| start + size as usize);

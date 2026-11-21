@@ -328,7 +328,8 @@ fn idat_frame(zlib: &[u8], sizes: &IdatSizes) -> Option<Vec<u8>> {
     if sizes.total()? != zlib.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(zlib.len().checked_add(sizes.count().checked_mul(12)?)?);
+    let mut out = Vec::new();
+    out.try_reserve_exact(zlib.len().checked_add(sizes.count().checked_mul(12)?)?).ok()?;
     let mut at = 0;
     for len in sizes.iter() {
         let chunk = &zlib[at..at + len];
@@ -2646,6 +2647,13 @@ fn decode_body(
     let followed: Vec<usize> = pieces.iter().filter_map(|p| followed_stream(p.1, &body[p.3.clone()])).collect();
     let (base_plain, ranges) = followed_plains(base_plain, ranges, &followed, remaps);
     let base_places = if followed.is_empty() { Vec::new() } else { own_places(&places, &ranges, &base_plain, remaps) };
+    // What the body does not hold, the raw parts and the PNG chunks' framing (12 bytes a chunk),
+    // fits in the declared length before any stream is rebuilt (review 2, finding 2: a piece of
+    // 2^60 empty chunks asked for that much, and many pieces for the output limit each).
+    let least = pieces.iter().try_fold(split - at, |sum, p| sum.checked_add(p.0.len())?.checked_add(png_framing(p.1, &body[p.3.clone()], new_len)));
+    if least.is_none_or(|n| n > new_len) {
+        return Err(Error::Corrupt);
+    }
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
         rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), threads)
     });
@@ -2665,6 +2673,16 @@ fn decode_body(
 
 /// libzstd releases a zstd piece may name ([`ZSTD_VERSIONS`]).
 const ZSTD_RELEASES: u8 = 2;
+
+/// The bytes a PNG piece's chunk framing takes (12 a chunk) as its own bytes `these` list the
+/// chunks; 0 for other pieces, or where they do not parse (the rebuild refuses those).
+fn png_framing(kind: Kind, these: &[u8], new_len: usize) -> usize {
+    let mut pos = 0;
+    if !kind.png() || (matches!(kind, Kind::FollowedPng) && read_varint_at(these, &mut pos).is_err()) {
+        return 0;
+    }
+    read_idat_sizes(these, &mut pos, new_len / 12).map_or(0, |sizes| sizes.count().saturating_mul(12))
+}
 
 /// Whether a piece's own bytes `these` (in new data of `new_len` bytes) name a value kept for
 /// later versions (FORMAT.md): a libzstd release, a corrections version or way of following, a
