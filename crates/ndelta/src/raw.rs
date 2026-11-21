@@ -346,7 +346,8 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
             }
         }
     }
-    Ok(())
+    // The delta ends with its operations.
+    if pos < delta.len() { Err(Error::Corrupt) } else { Ok(()) }
 }
 
 /// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
@@ -456,8 +457,10 @@ fn decode_parallel(
     new_len: usize,
     threads: usize,
 ) -> Result<Vec<u8>, Error> {
-    let ops = operations(base, delta, pos, new_len)?;
+    // Room first, as the one-thread path takes it: a length it cannot have is too large there,
+    // whatever the operations (pages zeroed lazily: none is touched before they are checked).
     let mut out = crate::zeroed(new_len)?;
+    let ops = operations(base, delta, pos, new_len)?;
     let per = new_len.div_ceil(threads);
     let mut jobs = Vec::with_capacity(threads);
     let mut rest: &mut [u8] = &mut out;
@@ -512,8 +515,11 @@ fn operations(
             Err(error) => {
                 // The operations ended early: the last one goes on, a copy of 1 byte.
                 let rest = new_len - at;
+                // Past the end of the base: corrupt, as decode_one has it (that copy of one byte
+                // ended in the base: `p < base.len()`).
                 let from = match ops.last() {
-                    Some(&(_, 1, From::Base(p))) if pos == delta.len() && p + 1 + rest <= base.len() => From::Base(p + 1),
+                    Some(&(_, 1, From::Base(p))) if pos == delta.len() && rest <= base.len() - (p + 1) => From::Base(p + 1),
+                    Some(&(_, 1, From::Base(_))) if pos == delta.len() => return Err(Error::Corrupt),
                     Some(&(_, 1, From::Back(dist))) if pos == delta.len() => From::Back(dist),
                     _ => return Err(error),
                 };
@@ -555,6 +561,9 @@ fn operations(
         };
         ops.push((at, len, from));
         at += len;
+    }
+    if pos < delta.len() {
+        return Err(Error::Corrupt);
     }
     Ok(ops)
 }

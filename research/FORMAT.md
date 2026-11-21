@@ -198,7 +198,9 @@ versions, never a change to these.
 ## Inline layout (adaptive)
 
 An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
-stream trimmed after the last needed byte, missing bytes read as zero). Each probability
+stream trimmed after the last needed byte, missing bytes read as zero; the delta, or its
+segment's body, ends with the stream: when the last operation is decoded the decoder must have
+read every byte of it, or the delta is corrupt; the separated layout's operations alike). Each probability
 carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1/16. All
 operation probabilities start from trained priors (`priors.rs`).
 
@@ -468,7 +470,8 @@ Bytes before the start of the segment count as 0.
 
 ## Fast layout (static tables)
 
-One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit,
+One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit
+(nothing at all where the new data is empty: any byte there is corrupt),
 with 1024 states (10 bits; every table's frequencies sum to 1024). It starts with the final
 state, then:
 
@@ -1672,7 +1675,8 @@ next byte that byte, any other byte itself. The result must be `new_len` bytes.
 ## Level 0: raw operations (`0x50`)
 
 `0x50`, a varint with the zigzagged size difference `new_len - base_len` (as in a coded
-delta's header), then operations until `new_len` bytes are written. Each starts with a varint
+delta's header), then operations until `new_len` bytes are written; the delta ends with them
+(a byte after them is corrupt). Each starts with a varint
 `t`: `len = (t >> 2) + 1`, kind `t & 3`:
 - 0: `len` literal bytes follow;
 - 1: copy `len` bytes from the base at the cursor;
@@ -1683,7 +1687,8 @@ delta's header), then operations until `new_len` bytes are written. Each starts 
 The cursor starts at 0 and moves to the end of every base copy. An operation may not write
 past `new_len`. Where the operations end before `new_len` bytes are written, the last one must
 be a copy (kinds 1-3) of 1 byte (`t >> 2 = 0`), and that copy goes on to the end: base copies at
-the cursor, copies from the output with the same `dist`. Almost every delta ends with a copy of
+the cursor (all of it in the base, or the delta is corrupt), copies from the output with the
+same `dist`. Almost every delta ends with a copy of
 the common suffix, whose length took 2-3 varint bytes. (The encoder writes other one-byte base
 copies as literals, so that a delta cut after an operation is refused.)
 

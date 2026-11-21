@@ -756,6 +756,13 @@ impl<'a> Decoder<'a> {
         value
     }
 
+    /// Whether the decoder has read every byte of its stream: it reads exactly the bytes the
+    /// encoder writes ([`Encoder::finish`] trims only zeros it reads past the end), so where the
+    /// last symbol leaves bytes unread they follow the stream and the delta is corrupt.
+    pub(crate) fn ended(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
     /// True once the decoder has consumed more padding than any valid stream needs.
     pub(crate) fn overrun(&self) -> bool {
         self.pos > self.data.len() + PADDING

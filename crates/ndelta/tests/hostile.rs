@@ -231,3 +231,82 @@ fn unwind_tables_outside_their_section_are_left_alone() {
     }
 }
 
+
+/// `lines` lines of words picked by a xorshift from `seed`.
+fn text(seed: u64, lines: usize) -> Vec<u8> {
+    const WORDS: [&str; 16] = ["delta", "base", "the", "of", "new", "data", "segment", "copy", "literal", "stream", "range", "coder", "and", "a", "byte", "end"];
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut out = Vec::new();
+    for _ in 0..lines {
+        for _ in 0..8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.extend_from_slice(WORDS[usize::try_from(x % 16).unwrap()].as_bytes());
+            out.push(b' ');
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+/// A level 0 delta's implicit last copy (the operations end inside a copy of one byte from the
+/// base: it goes on to the end) past the end of the base is corrupt on every path, including the
+/// parallel and streamed ones, and its length cannot wrap on 32-bit targets (finding 4).
+#[test]
+fn level0_tail_copies_stay_in_the_base() {
+    let tail = |new_len: u64| {
+        let mut delta = vec![0x50];
+        varint(&mut delta, (new_len - 3) << 1);
+        delta.extend_from_slice(&[2, 4]);
+        delta
+    };
+    for new_len in [5, 8 << 20] {
+        assert_eq!(decoded(b"abc", &tail(new_len), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{new_len}");
+    }
+    // 2^32 - 1 bytes: in memory too large for a 32-bit target, corrupt to its streams.
+    let r = every(b"abc", &tail(u64::from(u32::MAX)), ndelta::DecodeOptions::default());
+    assert!(r[..3].iter().all(|r| matches!(r, Err(ndelta::Error::Corrupt | ndelta::Error::TooLarge))), "{r:?}");
+    assert!(r[3..].iter().all(|r| *r == Err(ndelta::Error::Corrupt)), "{r:?}");
+}
+
+/// A level 0 delta, and a fast-layout delta of nothing, end with their operations: bytes after
+/// them are corrupt, as after a segmented level 0 delta's (finding 9).
+#[test]
+fn level0_and_empty_fast_deltas_end_with_their_operations() {
+    let (base, new) = (&text(1, 400)[..], &text(2, 400)[..]);
+    let level0 = ndelta::encode_with(base, new, ndelta::Options::level(0));
+    assert_eq!(level0[0], 0x50);
+    assert_eq!(decoded(base, &level0, ndelta::DecodeOptions::default()).unwrap(), new);
+    // Nothing from three bytes: level 0, and the fast layout (head: size difference -3, layout 3).
+    for delta in [&[0x50u8, 5][..], &[0x5e]] {
+        assert_eq!(decoded(b"abc", delta, ndelta::DecodeOptions::default()).unwrap(), b"");
+    }
+    for delta in [&level0[..], &[0x50, 5], &[0x5e]] {
+        for tail in [&[0u8][..], b"TRAILING GARBAGE"] {
+            let base = if delta.len() > 2 { base } else { &b"abc"[..] };
+            assert_eq!(decoded(base, &[delta, tail].concat(), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+        }
+    }
+}
+
+/// Bytes after a range-coded stream (the inline and separated layouts, and a segmented delta's
+/// entries in them) that its decoder never reads are corrupt to every entry point (finding 9).
+#[test]
+fn range_coded_streams_end_where_their_decoder_does() {
+    let base = text(3, 3000);
+    let mut new = base.clone();
+    new.splice(10_000..10_400, text(4, 40));
+    new.extend_from_slice(&text(5, 300));
+    let mut layouts = std::collections::BTreeSet::new();
+    for level in 1..=6 {
+        let delta = ndelta::encode_with(&base[..], &new[..], ndelta::Options::level(level));
+        let (layers, ..) = ndelta::describe(base.len(), &delta).unwrap();
+        layouts.insert(format!("{layers:?}"));
+        assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap(), new);
+        let tailed = [&delta[..], b"TRAILING GARBAGE"].concat();
+        assert_eq!(decoded(&base, &tailed, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "level {level}");
+    }
+    assert!(layouts.len() > 1, "{layouts:?}");
+}
+

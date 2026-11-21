@@ -2954,7 +2954,7 @@ fn decode_inline_with<const BINARY: bool>(
         }
     }
     let _ = tally;
-    Ok(())
+    if dec.ended() { Ok(()) } else { Err(Error::Corrupt) }
 }
 
 /// Models of an inline-coded stream beyond the plain ones, named by the literal count of the
@@ -3226,5 +3226,5 @@ fn decode_separated_ops(
         }
     }
     let _ = tally;
-    Ok(())
+    if dec.ended() { Ok(()) } else { Err(Error::Corrupt) }
 }

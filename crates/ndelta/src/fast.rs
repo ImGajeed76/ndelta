@@ -2774,7 +2774,8 @@ pub(crate) fn decode_output(
 ) -> Result<(), Error> {
     out.buf.clear();
     if new_len == 0 {
-        return Ok(());
+        // Nothing to rebuild takes no bytes (the encoder writes none).
+        return if data.is_empty() { Ok(()) } else { Err(Error::Corrupt) };
     }
     let mut r = crate::fse::Reader::new(data)?;
     let mut set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
