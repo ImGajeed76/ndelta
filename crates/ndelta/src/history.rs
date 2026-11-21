@@ -751,7 +751,7 @@ fn lengths(history: &[Version]) -> Option<Vec<usize>> {
             Version::Delta(delta) => {
                 let (backs, inner) = refs(delta).ok()?;
                 let bases = backs.iter().map(|&b| Some(out[k.checked_sub(b)?])).sum::<Option<usize>>()?;
-                if inner.is_empty() { bases } else { crate::decoded_len(bases, inner).ok()? }
+                if inner.is_empty() { bases } else { crate::inner_len(bases, inner).ok()? }
             }
         };
         out.push(len);

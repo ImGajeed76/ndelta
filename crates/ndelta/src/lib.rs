@@ -295,9 +295,13 @@ pub(crate) fn sort_descending(v: &mut [usize]) {
     }
 }
 
-/// The delta, if it is a core one.
+/// The delta, if it is a core one. A checked delta here (inside a layer, or inside a checked
+/// delta) is corrupt: only a whole delta may carry a check value.
 pub(crate) fn versioned(delta: &[u8]) -> Result<&[u8], Error> {
     let &first = delta.first().ok_or(Error::Truncated)?;
+    if first == check::CHECK_BYTE {
+        return Err(Error::Corrupt);
+    }
     if !is_core(first) {
         return Err(Error::UnsupportedVersion);
     }
@@ -1346,7 +1350,11 @@ fn slowdown_charge(len: usize, time: u64, other: u64, price: usize) -> usize {
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
-    let delta = check::split(delta)?.0;
+    inner_len(base_len, check::split(delta)?.0)
+}
+
+/// [`decoded_len`] of a delta without a check value: a layer's inner delta, which never has one.
+pub(crate) fn inner_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     if delta.first() == Some(&font::FONT_BYTE) {
         #[cfg(feature = "fonts")]
         return font::decoded_len(delta);
@@ -1395,12 +1403,12 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
         } else {
             inner
         };
-        return decoded_len(base_len, inner);
+        return inner_len(base_len, inner);
     }
     if history::is_layer(delta) {
         let (back, inner) = history::refs(delta)?;
         return match back[..] {
-            [1] => decoded_len(base_len, inner),
+            [1] => inner_len(base_len, inner),
             _ => Err(Error::NeedsEarlier(*back.last().unwrap_or(&1))),
         };
     }

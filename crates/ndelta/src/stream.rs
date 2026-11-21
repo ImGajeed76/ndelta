@@ -1079,7 +1079,7 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim
     let (choice, inner) = filter::split(&whole[1..]).map_err(invalid)?;
     if choice.filter == filter::MACHO_SIGNATURE {
         let (tables, inner) = crate::signed_inner(inner).map_err(invalid)?;
-        let size = crate::decoded_len(base.len(), inner).map_err(invalid)?;
+        let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
         if size > limit {
             return Err(invalid(Error::TooLarge));
         }
@@ -1149,7 +1149,7 @@ fn decode_filtered(
     if (head >> 2) & 3 != crate::LAYOUT_SEGMENTED {
         return Ok(None);
     }
-    let size = crate::decoded_len(base.len(), inner).map_err(invalid)?;
+    let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
     if size > limit {
         return Err(invalid(Error::TooLarge));
     }
@@ -1429,7 +1429,7 @@ fn decode_stream_signed(
     let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut *delta))?;
     let mut head_bytes = Vec::new();
     write_varint(&mut head_bytes, head);
-    let new_len = crate::decoded_len(base.len(), &head_bytes).map_err(invalid)?;
+    let new_len = crate::inner_len(base.len(), &head_bytes).map_err(invalid)?;
     if new_len > limit {
         return Err(invalid(Error::TooLarge));
     }

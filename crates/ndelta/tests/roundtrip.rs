@@ -988,6 +988,29 @@ fn chunk_counts_a_png_stream_cannot_hold_are_refused() {
     }
 }
 
+/// Only a whole delta carries a check value: a checked delta inside a filter or the history
+/// layer is corrupt, to `decoded_len`, `describe` and every decoder.
+#[cfg(feature = "std")]
+#[test]
+fn checked_deltas_inside_layers_are_corrupt() {
+    let base = lines(7, 5000);
+    let mut new = base.clone();
+    new[2000..2004].copy_from_slice(b"####");
+    let checked = ndelta::encode_with(&base, &new, ndelta::Options::default().check(true));
+    assert_eq!(checked[0], 0xb0);
+    for layer in [&[0x20u8, 1][..], &[0x08, 1, 0], &[0xb0]] {
+        let mut delta = layer.to_vec();
+        delta.extend_from_slice(&checked);
+        if layer == [0xb0] {
+            delta.extend_from_slice(&checked[checked.len() - 4..]);
+        }
+        assert_eq!(ndelta::decoded_len(base.len(), &delta), Err(ndelta::Error::Corrupt), "{layer:?}");
+        assert_eq!(ndelta::describe(base.len(), &delta).map(|d| d.0), Err(ndelta::Error::Corrupt), "{layer:?}");
+        let decoded = decoded_everywhere(&base, &delta, 3);
+        assert!(decoded == Err(ndelta::Error::Corrupt), "{layer:?}: {:?}", decoded.map(|d| d.len()));
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

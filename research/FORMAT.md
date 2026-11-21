@@ -48,7 +48,7 @@ delta "starts with the version byte", read: is a core delta.
 XXH64 (seed 0) of the data the delta rebuilds, little-endian (the content checksum of zstd
 frames, RFC 8878). The decoder decodes the inner delta, which ends 4 bytes before the end,
 and refuses the result if its check value differs (a different base, or a damaged delta);
-a checked delta inside a checked delta, or one shorter than 5 bytes, is corrupt. A history
+a checked delta inside a checked delta or inside any layer, or one shorter than 5 bytes, is corrupt. A history
 delta is checked as a whole (its references inside): each delta checks the version it
 rebuilds, also where it rebuilds an earlier version of a history. Layers' inner deltas are
 never checked deltas. A decoder that streams its output finds a mismatch only at the end,
