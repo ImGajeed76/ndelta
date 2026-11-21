@@ -118,6 +118,7 @@ pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Pa
             None => format!("{d} rebuilds more than --max-output {} bytes", thousands(limit as u64)),
         },
         ndelta::Error::UnsupportedVersion => format!("{d} is not an ndelta delta, or was made by a newer ndelta"),
+        ndelta::Error::Mismatch => format!("{d} rebuilt data that fails its check: it was made from another base, or is damaged; nothing was written"),
         ndelta::Error::MissingFeature(f) => {
             let switch = switch_for(f);
             format!("{d} needs the '{f}' feature, which this build of ndelta leaves out: build it with that feature, or encode with {switch}")

@@ -1595,7 +1595,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     // cheap by skipping refused approximate copies over a zip's headers that were within the cap
     // before (a slide deck's delta came to 1,108 bytes instead of 582).
     let options = options.containers(false).outer_work((layer + skipped_work * u64::from(crate::tune::get("SKIPCAP", 1) == 1)) * 9 / 2000).expanded_from(base.len() + new.len());
-    let inner = crate::phases::during("inner", crate::phases::key(&[&base_plain, &body], &[]), || crate::encode_with_mut(&mut base_plain, &mut body, options));
+    let inner = crate::phases::during("inner", crate::phases::key(&[&base_plain, &body], &[]), || crate::encode_mut(&mut base_plain, &mut body, options));
     #[cfg(feature = "research")]
     if crate::sync::env("NDREBUILD") {
         eprintln!("rebuild: base {} delta {} layer {layer}", base_plain.len(), inner.len());

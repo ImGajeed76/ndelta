@@ -37,6 +37,7 @@ mod cm;
 mod cm;
 mod codec;
 mod callsite;
+mod check;
 mod codesign;
 #[cfg(feature = "jvm")]
 mod dex;
@@ -142,8 +143,9 @@ use core::fmt;
 ///
 /// The decoder finds that a delta does not fit, not always why: a delta decoded against the
 /// wrong base may read past its end ([`Error::Truncated`]) or find values out of range
-/// ([`Error::Corrupt`]), and one that only splices the base can decode to wrong data, as the
-/// format holds no check of the base or output.
+/// ([`Error::Corrupt`]), and one that only splices the base can decode to wrong data, unless
+/// it carries a check value of its output ([`Options::check`]), which finds the rest
+/// ([`Error::Mismatch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -165,6 +167,10 @@ pub enum Error {
     /// The delta was made after more earlier versions than were given (the count it needs):
     /// [`decode`].
     NeedsEarlier(usize),
+    /// The rebuilt data does not match the delta's check value ([`Options::check`]): the delta
+    /// was made against a different base, or it is damaged. Stream decoders find it at the end,
+    /// after writing the data, which must then be discarded.
+    Mismatch,
 }
 
 impl fmt::Display for Error {
@@ -182,6 +188,7 @@ impl fmt::Display for Error {
             Self::MissingFeature(feature) => {
                 return write!(f, "delta needs the `{feature}` feature, which this build leaves out");
             }
+            Self::Mismatch => "rebuilt data does not match the delta's check (wrong base or damaged delta)",
         })
     }
 }
@@ -998,6 +1005,8 @@ pub struct Options {
     /// Whether text may be rewritten with the base's vocabulary (the word layer, levels 5-6).
     #[cfg_attr(not(feature = "words"), allow(dead_code))]
     words: bool,
+    /// Whether the delta carries a check value of the new data ([`check`]).
+    pub(crate) check: bool,
     /// Offers native dictionary words at identifier parts, including in lower-level trials.
     word_parts: bool,
     /// Whether the new data is text whatever its bytes look like (the word layer's inner
@@ -1057,6 +1066,7 @@ impl Options {
             corrections: true,
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
+            check: false,
             word_parts: level == 5,
             text: false,
             outer_work: 0,
@@ -1137,6 +1147,16 @@ impl Options {
     #[must_use]
     pub const fn words(self, words: bool) -> Self {
         Self { words, ..self }
+    }
+
+    /// Whether the delta ends with a check value of the new data, 4 bytes (5 with its first
+    /// byte; off by default): the decoder compares the data it rebuilt with it and refuses wrong
+    /// data ([`Error::Mismatch`]): a delta decoded against a different base, or damaged. For
+    /// deltas stored or sent without a hash of their own. Costs a decode about 0.05 ms per MB
+    /// (on near-identical data, decoded about as fast as copied, up to 2-3 times as long).
+    #[must_use]
+    pub const fn check(self, check: bool) -> Self {
+        Self { check, ..self }
     }
 
     /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
@@ -1326,6 +1346,7 @@ fn slowdown_charge(len: usize, time: u64, other: u64, price: usize) -> usize {
 ///
 /// Returns an error if the header is malformed.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
+    let delta = check::split(delta)?.0;
     if delta.first() == Some(&font::FONT_BYTE) {
         #[cfg(feature = "fonts")]
         return font::decoded_len(delta);
@@ -1414,7 +1435,10 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
         }
     }
     let (mut layers, mut features, mut back) = (Vec::new(), Vec::<&'static str>::new(), 1);
-    let mut d = delta;
+    let (mut d, check) = check::split(delta)?;
+    if check.is_some() {
+        layers.push("check value".into());
+    }
     loop {
         let &first = d.first().ok_or(Error::Truncated)?;
         let outer: Option<(&str, &'static str)> = match first {
@@ -1549,24 +1573,29 @@ pub trait Base: history::Sealed {
 impl Base for [u8] {
     type Encoded = Vec<u8>;
     fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Vec<u8> {
-        encode_one(self, new, options)
+        check::wrap(encode_one(self, new, options), new, options)
     }
     fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
-        decode_one(self, delta, limit)
+        let (delta, check) = check::split(delta)?;
+        let data = decode_one(self, delta, limit)?;
+        check::verify(check, &data)?;
+        Ok(data)
     }
     #[allow(private_interfaces)]
     fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
-        decode_one_into(self, delta, limit, out, spare)
+        let (delta, check) = check::split(delta)?;
+        decode_one_into(self, delta, limit, out, spare)?;
+        check::verify(check, &out.buf)
     }
     fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
-        Ok(encode_one(self, new, options))
+        Ok(check::wrap(encode_one(self, new, options), new, options))
     }
 }
 
 impl Base for [Version<'_>] {
     type Encoded = Result<Vec<u8>, Error>;
     fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded {
-        history::encode(self, new, options)
+        history::encode(self, new, options).map(|delta| check::wrap(delta, new, options))
     }
     fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
         history::decode(self, delta, limit)
@@ -1576,7 +1605,7 @@ impl Base for [Version<'_>] {
         history::decode_into(self, delta, limit, out, spare)
     }
     fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
-        history::encode(self, new, options)
+        history::encode(self, new, options).map(|delta| check::wrap(delta, new, options))
     }
 }
 
@@ -2020,6 +2049,12 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
+    let delta = encode_mut(base, new, options);
+    check::wrap(delta, new, options)
+}
+
+/// [`encode_with_mut`] without the check value (a layer's inner delta).
+pub(crate) fn encode_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
     let _samples = model::cache_samples(options.level >= Options::MAX_LEVEL && options.cm);
     #[cfg(feature = "cm")]
     let _spare = cm::keep_spare(options.level >= Options::MAX_LEVEL && options.cm && encode::looks_textual(new));

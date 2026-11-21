@@ -397,9 +397,11 @@ fn plain_layer(layer: &str) -> String {
 
 /// `info`'s report, as text or JSON.
 fn print_info(json: bool, delta_len: usize, rebuilds: Option<usize>, layers: &[String], features: &[&str], back: usize) -> Result<(), Failure> {
+    // A checked delta's value is named first.
+    let checked = layers.first().is_some_and(|l| l == "check value");
     let text = if json {
         format!(
-            "{{\"delta_bytes\":{delta_len},\"rebuilds_bytes\":{},\"layers\":{},\"features\":{},\"versions_needed\":{back}}}\n",
+            "{{\"delta_bytes\":{delta_len},\"rebuilds_bytes\":{},\"checked\":{checked},\"layers\":{},\"features\":{},\"versions_needed\":{back}}}\n",
             rebuilds.map_or_else(|| "null".to_owned(), |n| n.to_string()),
             out::json_strings(layers.iter().map(String::as_str)),
             out::json_strings(features.iter().copied()),
@@ -408,16 +410,18 @@ fn print_info(json: bool, delta_len: usize, rebuilds: Option<usize>, layers: &[S
         let st = style::out();
         let label = |l: &str| st.dim(&format!("{l:<10}"));
         let rebuilds = rebuilds.map_or_else(|| "unknown without the earlier versions".to_owned(), |n| format!("{} bytes", thousands(n as u64)));
-        let coded: Vec<String> = layers.iter().map(|l| plain_layer(l)).collect();
+        let coded: Vec<String> = layers[usize::from(checked)..].iter().map(|l| plain_layer(l)).collect();
+        let check = if checked { "yes: decoding verifies the rebuilt data (--check)" } else { "none" };
         let parts = if features.is_empty() { "no optional parts".to_owned() } else { format!("the optional parts {} (cargo features)", features.join(", ")) };
         let versions = if back == 1 { "the base alone".to_owned() } else { format!("the {back} versions before it") };
         let coded = style::wrap(&coded.join(" > "), 10, 10, cli::WIDTH);
         let needs = style::wrap(&format!("{versions}; {parts}"), 10, 10, cli::WIDTH);
         format!(
-            "{}{} bytes\n{}{rebuilds}\n{}{coded}\n{}{needs}\n",
+            "{}{} bytes\n{}{rebuilds}\n{}{check}\n{}{coded}\n{}{needs}\n",
             label("delta"),
             thousands(delta_len as u64),
             label("rebuilds"),
+            label("check"),
             label("coded as"),
             label("needs")
         )

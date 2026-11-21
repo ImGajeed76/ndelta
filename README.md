@@ -187,6 +187,10 @@ Options:
   --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
                     below -6, as -6 does: deltas about a third of the size,
                     decoded at a few MB/s
+  --check           end the delta with a check of the new data (5 bytes):
+                    decoded against the wrong base or damaged, it fails instead
+                    of giving wrong data; for deltas stored or sent without a
+                    hash of their own
   --json            print a summary as one JSON object on stdout, errors too
                     (the output must then be a file: -o PATH)
   -q                no summary line and no notes
@@ -288,7 +292,7 @@ Options:
                     untrusted sources. Default: no limit
   --json            print one JSON object, errors too: delta_bytes,
                     rebuilds_bytes (null where earlier versions are needed),
-                    layers, features, versions_needed
+                    checked, layers, features, versions_needed
   -v                repeated (-vv): what the tool does and why, on stderr (as
                     NDELTA_LOG=debug)
   --color WHEN      always, never or auto (the default: color on a terminal,

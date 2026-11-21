@@ -19,7 +19,7 @@ Options:
                     untrusted sources. Default: no limit
   --json            print one JSON object, errors too: delta_bytes,
                     rebuilds_bytes (null where earlier versions are needed),
-                    layers, features, versions_needed
+                    checked, layers, features, versions_needed
   -v                repeated (-vv): what the tool does and why, on stderr (as
                     NDELTA_LOG=debug)
   --color WHEN      always, never or auto (the default: color on a terminal,

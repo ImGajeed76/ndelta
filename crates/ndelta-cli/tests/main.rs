@@ -212,6 +212,32 @@ mod safety {
         assert_eq!(fs::read(&new).unwrap(), expected);
     }
 
+    /// A delta encoded with `--check` and decoded against another base that its structure lets
+    /// through (one changed region) fails its check: exit 1, nothing written, the delta read
+    /// from a file or stdin; `info` says it is checked.
+    #[test]
+    fn a_check_mismatch_leaves_no_file() {
+        let dir = scratch("check-mismatch");
+        let (base, new, delta) = pair(&dir);
+        ok(&ndelta(&["encode", "-qf", "--check", p(&base), p(&new), "-o", p(&delta)]));
+        let o = ndelta(&["info", p(&base), p(&delta)]);
+        assert!(stdout(&o).contains("\ncheck     yes"), "{}", stdout(&o));
+        let o = ndelta(&["info", "--json", p(&base), p(&delta)]);
+        assert!(stdout(&o).contains("\"checked\":true"), "{}", stdout(&o));
+        let mut other = fs::read(&base).unwrap();
+        other[100] ^= 1;
+        let other_base = dir.join("other");
+        fs::write(&other_base, &other).unwrap();
+        let out = dir.join("out");
+        for (args, stdin) in [(vec!["decode", p(&other_base), p(&delta), "-o", p(&out)], Vec::new()), (vec!["decode", p(&other_base), "-", "-o", p(&out)], fs::read(&delta).unwrap())] {
+            let o = run(&args, &stdin);
+            assert_eq!(o.status.code(), Some(1), "{args:?}");
+            assert!(stderr(&o).contains("fails its check"), "{}", stderr(&o));
+            assert!(!out.exists(), "no output file");
+        }
+        ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]));
+    }
+
     #[test]
     fn a_failed_decode_leaves_no_file_and_the_old_one_as_it_was() {
         let dir = scratch("failed-decode");
@@ -435,6 +461,7 @@ mod info {
             let out = stdout(&o);
             assert!(out.contains(&format!("rebuilds  {} bytes", thousands(size))), "{out}");
             assert!(out.contains("\ncoded as  "), "{out}");
+            assert!(out.contains("\ncheck     none\n"), "{out}");
             assert!(out.contains("needs     the base alone; "), "{out}");
             if extra.is_some() {
                 assert!(!out.contains("words"), "{out}");
@@ -451,6 +478,7 @@ mod info {
         let v = json::parse(&stdout(&o)).unwrap();
         assert_eq!(v.get("delta_bytes"), Some(&json::Value::Number(fs::metadata(&delta).unwrap().len() as f64)));
         assert_eq!(v.get("rebuilds_bytes"), Some(&json::Value::Number(fs::metadata(&new).unwrap().len() as f64)));
+        assert_eq!(v.get("checked"), Some(&json::Value::Bool(false)));
         assert!(matches!(v.get("layers"), Some(json::Value::Array(l)) if !l.is_empty()));
         assert!(matches!(v.get("features"), Some(json::Value::Array(_))));
         assert_eq!(v.get("versions_needed"), Some(&json::Value::Number(1.0)));

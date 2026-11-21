@@ -82,6 +82,7 @@ pub(crate) fn is_layer(delta: &[u8]) -> bool {
 /// delta: after the layer byte, a varint count and per version a varint gap (the first: how
 /// far back less one; then the distance from the previous less one).
 pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
+    let delta = crate::check::split(delta)?.0;
     if !is_layer(delta) {
         return Ok((vec![1], delta));
     }
@@ -170,8 +171,15 @@ fn rebuild<'a>(
     Ok(out)
 }
 
-/// The delta decoded against `parts` (its versions, nearest first) into `out`.
+/// The delta decoded against `parts` (its versions, nearest first) into `out`, and checked.
 fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
+    let (delta, check) = crate::check::split(delta)?;
+    decode_unchecked(parts, delta, limit, out, spare)?;
+    crate::check::verify(check, &out.buf)
+}
+
+/// [`decode_against`] of a delta without a check value.
+fn decode_unchecked(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let (_, inner) = refs(delta)?;
     if let ([one], [first]) = (parts, delta)
         && is_ref(*first)
@@ -217,8 +225,10 @@ pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<
 pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let n = history.len();
     // A first version: its delta is against nothing (as `encode` writes it).
-    if n == 0 && !is_layer(delta) {
-        return crate::decode_one_into(&[], delta, limit, out, spare);
+    let (inner, check) = crate::check::split(delta)?;
+    if n == 0 && !is_layer(inner) {
+        crate::decode_one_into(&[], inner, limit, out, spare)?;
+        return crate::check::verify(check, &out.buf);
     }
     let (back, _) = refs(delta)?;
     let wanted = back
@@ -958,7 +968,7 @@ impl Chain {
         });
         prints.step(&removed, &added);
         self.remember(new.to_vec());
-        delta
+        crate::check::wrap(delta, new, self.options)
     }
 
     /// The version `delta` (made after the versions so far) rebuilds, decoded with `options`

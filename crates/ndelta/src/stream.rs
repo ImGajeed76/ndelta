@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 
+use crate::check::{self, CHECK_BYTE, CHECK_LEN};
 use crate::codesign::Signing;
 use crate::{
     DecodeOptions, Error, Options, encode, filter, layout_code, parallel, segmented_header,
@@ -729,8 +730,118 @@ fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 ///
 /// Returns reading or writing errors, and `UnexpectedEof` if `new` holds fewer than
 /// `new_len` bytes.
-pub fn encode_stream(base: &[u8], new: impl Read, new_len: u64, out: impl Write, options: Options) -> io::Result<u64> {
-    encode_stream_from(base, new, None, new_len, out, options)
+pub fn encode_stream(base: &[u8], new: impl Read, new_len: u64, mut out: impl Write, options: Options) -> io::Result<u64> {
+    if !options.check {
+        return encode_stream_from(base, new, None, new_len, out, options);
+    }
+    // The check value is taken as the new data is read, and written after the delta.
+    out.write_all(&[CHECK_BYTE])?;
+    let mut new = Hashing { inner: new, hasher: check::Hasher::default() };
+    let written = encode_stream_from(base, &mut new, None, new_len, &mut out, options)?;
+    out.write_all(&new.hasher.finish().to_le_bytes())?;
+    Ok(written + 1 + CHECK_LEN as u64)
+}
+
+/// A reader of new data that takes its check value on the way.
+struct Hashing<R> {
+    inner: R,
+    hasher: check::Hasher,
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// A writer of rebuilt data that takes its check value on the way.
+struct Hashed<'w> {
+    out: &'w mut dyn Write,
+    hasher: check::Hasher,
+}
+
+impl Write for Hashed<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(data)?;
+        self.hasher.update(&data[..n]);
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let n = self.out.write_vectored(bufs)?;
+        let mut left = n;
+        for buf in bufs {
+            let take = left.min(buf.len());
+            self.hasher.update(&buf[..take]);
+            left -= take;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// A delta reader that holds back its last [`CHECK_LEN`] bytes, a checked delta's check value:
+/// what it gives is the inner delta.
+struct HoldBack<'r> {
+    inner: &'r mut dyn Read,
+    held: [u8; CHECK_LEN],
+}
+
+impl Read for HoldBack<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.len() <= CHECK_LEN {
+            let mut more = [0u8; CHECK_LEN];
+            let n = self.inner.read(&mut more[..buf.len()])?;
+            // What is given: the held bytes, then those read; held: the last of them.
+            let mut all = [0u8; 2 * CHECK_LEN];
+            all[..CHECK_LEN].copy_from_slice(&self.held);
+            all[CHECK_LEN..CHECK_LEN + n].copy_from_slice(&more[..n]);
+            buf[..n].copy_from_slice(&all[..n]);
+            self.held.copy_from_slice(&all[n..n + CHECK_LEN]);
+            return Ok(n);
+        }
+        // Read after room for the held bytes, which come first; the last bytes read are held.
+        let n = self.inner.read(&mut buf[CHECK_LEN..])?;
+        buf[..CHECK_LEN].copy_from_slice(&self.held);
+        self.held.copy_from_slice(&buf[n..n + CHECK_LEN]);
+        Ok(n)
+    }
+}
+
+/// Decodes the delta read from `delta` with `decode`, writing to `out`; a checked delta's inner
+/// delta, whose data written is compared with the check value at the end.
+fn checked_stream(
+    delta: &mut dyn Read,
+    out: &mut dyn Write,
+    decode: impl FnOnce(&mut dyn Read, &mut dyn Write) -> io::Result<u64>,
+) -> io::Result<u64> {
+    let mut first = [0u8];
+    delta.read_exact(&mut first)?;
+    if first[0] != CHECK_BYTE {
+        return decode(&mut io::Cursor::new(first).chain(delta), out);
+    }
+    let mut held = HoldBack { inner: delta, held: [0; CHECK_LEN] };
+    held.inner.read_exact(&mut held.held)?;
+    let mut inner_first = [0u8];
+    held.read_exact(&mut inner_first)?;
+    if inner_first[0] == CHECK_BYTE {
+        return Err(invalid(Error::Corrupt));
+    }
+    let mut hashed = Hashed { out, hasher: check::Hasher::default() };
+    let written = decode(&mut io::Cursor::new(inner_first).chain(&mut held), &mut hashed)?;
+    // The inner delta must end where the check value starts.
+    if held.read(&mut [0u8])? != 0 {
+        return Err(invalid(Error::Corrupt));
+    }
+    if hashed.hasher.finish().to_le_bytes() != held.held {
+        return Err(invalid(Error::Mismatch));
+    }
+    Ok(written)
 }
 
 /// [`encode_stream`] of new data already in memory, not copied where it can be read in place.
@@ -917,8 +1028,8 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 /// # Errors
 ///
 /// As [`decode_stream`].
-pub fn decode_stream_mut(base: &mut [u8], delta: impl Read, out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|| decode_stream_mut_inner(base, delta, out, options.limit()))
+pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
+    options.run(|| truncated(checked_stream(&mut delta, &mut out, |delta, out| decode_stream_mut_inner(base, delta, out, options.limit()))))
 }
 
 /// [`decode_stream_mut`] refusing output over `limit` bytes.
@@ -1219,7 +1330,11 @@ fn undo_in_order(
 /// malformed, does not belong to `base` or would exceed the limit
 /// (`e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>())`).
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|| truncated(decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, options.limit(), None)))
+    options.run(|| {
+        truncated(checked_stream(&mut delta, &mut out, |delta, out| {
+            decode_stream_signed(base, &mut Source::Reader(delta), out, options.limit(), None)
+        }))
+    })
 }
 
 /// Not part of the public API (hidden): the command-line tool's, which maps a delta file and
@@ -1235,10 +1350,22 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write, opt
 #[doc(hidden)]
 pub fn decode_mapped_mut(base: &mut [u8], delta: &[u8], mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
     options.run(|| {
-        if delta.first() == Some(&filter::FILTER_BYTE) {
-            return decode_filtered_whole(base, delta, out, options.limit());
+        let (delta, check) = check::split(delta).map_err(invalid)?;
+        let mut decode = |out: &mut dyn Write| {
+            if delta.first() == Some(&filter::FILTER_BYTE) {
+                return decode_filtered_whole(base, delta, out, options.limit());
+            }
+            truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, options.limit(), None))
+        };
+        let Some(check) = check else {
+            return decode(&mut out);
+        };
+        let mut hashed = Hashed { out: &mut out, hasher: check::Hasher::default() };
+        let written = decode(&mut hashed)?;
+        if hashed.hasher.finish() != check {
+            return Err(invalid(Error::Mismatch));
         }
-        truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, &mut out, options.limit(), None))
+        Ok(written)
     })
 }
 

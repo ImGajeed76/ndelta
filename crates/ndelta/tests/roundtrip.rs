@@ -747,6 +747,119 @@ fn retired_dex_map_kinds_are_refused() {
     }
 }
 
+/// Text of `len` bytes, the same for the same seed.
+fn lines(seed: u32, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while out.len() < len {
+        out.extend_from_slice(format!("line {k} of text {seed}, with some words to copy\n").as_bytes());
+        k += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+/// Deltas carry no check value by default; asked for one ([`ndelta::Options::check`]), every
+/// delta is a checked delta, whatever the size: `0xB0`, the default delta, then the value.
+#[test]
+fn check_values_only_where_asked() {
+    for len in [0, 1, 100, 4095, 4096, 50_000] {
+        let base = lines(1, len + 300);
+        let mut new = lines(1, len);
+        if len > 0 {
+            new[len / 2] = b'#';
+        }
+        for level in 0..=ndelta::Options::MAX_LEVEL {
+            let options = ndelta::Options::level(level).threads(1);
+            let plain = ndelta::encode_with(&base, &new, options);
+            let checked = ndelta::encode_with(&base, &new, options.check(true));
+            assert_ne!(plain.first(), Some(&0xb0), "{len} level {level}: no check value by default");
+            assert_eq!(checked.len(), plain.len() + 5, "{len} level {level}");
+            assert_eq!((checked[0], &checked[1..checked.len() - 4]), (0xb0, &plain[..]), "{len} level {level}");
+            for delta in [&plain, &checked] {
+                assert_eq!(ndelta::decode(&base, delta).unwrap(), new);
+                assert_eq!(ndelta::decoded_len(base.len(), delta), Ok(new.len()));
+            }
+            let (layers, ..) = ndelta::describe(base.len(), &checked).unwrap();
+            assert_eq!(layers[0], "check value");
+        }
+    }
+    let mut chain = ndelta::Chain::new(ndelta::Options::default());
+    assert_ne!(chain.push(&lines(2, 9000))[0], 0xb0);
+    let mut streamed = Vec::new();
+    ndelta::encode_stream(&[], &lines(2, 9000)[..], 9000, &mut streamed, ndelta::Options::default()).unwrap();
+    assert_ne!(streamed[0], 0xb0);
+}
+
+/// The error of a stream decode of `delta` against `base` (as `decode_stream`, and as
+/// `decode_stream_mut`, which must agree), if it fails.
+#[cfg(feature = "std")]
+fn stream_error(base: &[u8], delta: &[u8]) -> Option<ndelta::Error> {
+    let error = |r: std::io::Result<u64>| r.err().map(|e| *e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()).unwrap());
+    let one = error(ndelta::decode_stream(base, delta, std::io::sink(), ndelta::DecodeOptions::default()));
+    let two = error(ndelta::decode_stream_mut(&mut base.to_vec(), delta, std::io::sink(), ndelta::DecodeOptions::default()));
+    assert_eq!(one, two);
+    one
+}
+
+/// A checked delta decoded against a wrong base, damaged or cut is refused, never decoded to
+/// wrong data: `Mismatch` where the delta's own structure lets it through (here splices of
+/// small and larger data, which any base of the same length takes), by `decode`, the stream
+/// decoders and a chain.
+#[cfg(feature = "std")]
+#[test]
+fn checked_deltas_refuse_wrong_data() {
+    let base = lines(2, 20_000);
+    let mut new = base.clone();
+    new[300..304].copy_from_slice(b"####");
+    let mut segmented = lines(3, 300_000);
+    segmented[100_000] = b'#';
+    let small = lines(5, 300);
+    let mut small_new = small.clone();
+    small_new[100] = b'#';
+    for (base, new, options, splice) in [
+        (&small, &small_new, ndelta::Options::default(), true),
+        (&base, &new, ndelta::Options::default(), true),
+        (&base, &lines(4, 20_000), ndelta::Options::level(5), false),
+        (&lines(3, 300_000), &segmented, ndelta::Options::level(1).threads(4), false),
+    ] {
+        let options = options.check(true);
+        let delta = ndelta::encode_with(base, new, options);
+        assert_eq!(delta[0], 0xb0);
+        assert_eq!(stream_error(base, &delta), None);
+        // A base of the same length that differs where the delta copies from it: refused, as
+        // a mismatch where nothing else finds it.
+        let wrong: Vec<u8> = base.iter().map(|b| b ^ 0x20).collect();
+        let refused = ndelta::decode(&wrong, &delta).unwrap_err();
+        if splice {
+            assert_eq!(refused, ndelta::Error::Mismatch);
+        }
+        assert_eq!(stream_error(&wrong, &delta), Some(refused));
+        let mut chain = ndelta::Chain::after(&[ndelta::Version::Data(&wrong)], options, ndelta::DecodeOptions::default()).unwrap();
+        assert_eq!(chain.read(&delta, ndelta::DecodeOptions::default()), Err(refused));
+        let history = [ndelta::Version::Data(&wrong[..]), ndelta::Version::Delta(&delta)];
+        assert_eq!(ndelta::decode(&history, &ndelta::encode(new, new)), Err(refused), "a version rebuilt");
+        // Every bit flipped, and every cut: an error, never other data.
+        let mut flips = 0;
+        for i in (0..delta.len()).step_by(delta.len() / 200 + 1).chain(delta.len() - 4..delta.len()) {
+            let mut bad = delta.clone();
+            bad[i] ^= 1 << (i % 8);
+            let decoded = ndelta::decode(base, &bad);
+            assert!(decoded.is_err() || decoded.as_ref() == Ok(new), "byte {i}");
+            if i >= delta.len() - 4 {
+                assert_eq!(decoded, Err(ndelta::Error::Mismatch), "check value byte {i}");
+                assert_eq!(stream_error(base, &bad), Some(ndelta::Error::Mismatch), "check value byte {i}");
+            }
+            flips += usize::from(decoded == Err(ndelta::Error::Mismatch));
+        }
+        assert!(flips >= 4);
+        for cut in 1..=6 {
+            assert!(ndelta::decode(base, &delta[..delta.len() - cut]).is_err(), "cut {cut}");
+            assert!(stream_error(base, &delta[..delta.len() - cut]).is_some(), "cut {cut}");
+        }
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";
@@ -846,7 +959,7 @@ fn deltas_carry_a_format_version() {
         let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
         assert!(delta[0] & 3 != 0, "level {level}: a core delta");
         let mut future = delta.clone();
-        future[0] = 0xb0; // a layer tag no version has yet
+        future[0] = 0xd0; // a layer tag no version has yet
         assert_eq!(
             ndelta::decode(&base, &future),
             Err(ndelta::Error::UnsupportedVersion)
@@ -1390,15 +1503,15 @@ fn missing_features_are_named() {
         assert_eq!(ndelta::decode(base, &[0x80, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
         assert_eq!(ndelta::decoded_len(base.len(), &[0x80, 4, 0]), Err(ndelta::Error::MissingFeature("fonts")));
     }
-        // A DEX filter (3) with a map table of one byte.
+        // A DEX filter (10) with a map table of one byte.
     #[cfg(not(feature = "jvm"))]
-    assert_eq!(ndelta::decode(base, &[0x20, 3, 1, 0, 0x02]), Err(ndelta::Error::MissingFeature("jvm")));
+    assert_eq!(ndelta::decode(base, &[0x20, 10, 1, 0, 0x02]), Err(ndelta::Error::MissingFeature("jvm")));
     #[cfg(not(feature = "words"))]
     {
         assert_eq!(ndelta::decode(base, &[0xa0, 4, 0]), Err(ndelta::Error::MissingFeature("words")));
         assert_eq!(ndelta::decoded_len(base.len(), &[0xa0, 4]), Err(ndelta::Error::MissingFeature("words")));
     }
-    assert_eq!(ndelta::decode(base, &[0xb0]), Err(ndelta::Error::UnsupportedVersion));
+    assert_eq!(ndelta::decode(base, &[0xd0]), Err(ndelta::Error::UnsupportedVersion));
 }
 
 /// A level-6 delta coding literals by context mixing (written by a build with `cm`) decodes

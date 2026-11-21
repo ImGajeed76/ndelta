@@ -70,6 +70,9 @@ also expand xz streams (.tar.xz) at \-4 and \-5, as \-6 does: deltas about a ten
 .B \-\-zstd\-high
 also expand the zstd tool's levels 16\-21 (.pkg.tar.zst) below \-6, as \-6 does: deltas about a third of the size, decoded at a few MB/s
 .TP
+.B \-\-check
+end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own
+.TP
 .B \-\-json
 print a summary as one JSON object on stdout, errors too (the output must then be a file: \-o PATH)
 .TP
@@ -157,7 +160,7 @@ use up to N threads to decode after a history (default as for decode)
 refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit
 .TP
 .B \-\-json
-print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), layers, features, versions_needed
+print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), checked, layers, features, versions_needed
 .TP
 .B \-v
 repeated (\-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)

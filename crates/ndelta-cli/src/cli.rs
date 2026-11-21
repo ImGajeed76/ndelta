@@ -61,6 +61,7 @@ enum Key {
     Layer(Layer),
     ZstdHigh,
     XzHigh,
+    Check,
     Json,
     Quiet,
     Verbose,
@@ -120,9 +121,10 @@ const OPTS: &[Opt] = &[
     Opt { name: "--stream", value: None, on: E, shown: E, key: Key::Stream, alt: &[], help: "read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file" },
     Opt { name: "--xz-high", value: None, on: E, shown: E, key: Key::XzHigh, alt: &[], help: "also expand xz streams (.tar.xz) at -4 and -5, as -6 does: deltas about a tenth of the size, decoded as slowly as xz compresses" },
     Opt { name: "--zstd-high", value: None, on: E, shown: E, key: Key::ZstdHigh, alt: &[], help: "also expand the zstd tool's levels 16-21 (.pkg.tar.zst) below -6, as -6 does: deltas about a third of the size, decoded at a few MB/s" },
+    Opt { name: "--check", value: None, on: E, shown: E, key: Key::Check, alt: &[], help: "end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own" },
     Opt { name: "--json", value: None, on: ALL, shown: ALL, key: Key::Json, help: "print one JSON object on stdout, errors too", alt: &[
         (E | D, "print a summary as one JSON object on stdout, errors too (the output must then be a file: -o PATH)"),
-        (I, "print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), layers, features, versions_needed"),
+        (I, "print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), checked, layers, features, versions_needed"),
     ] },
     Opt { name: "-q", value: None, on: ALL, shown: E | D, key: Key::Quiet, alt: &[], help: "no summary line and no notes" },
     Opt { name: "-v", value: None, on: ALL, shown: ALL, key: Key::Verbose, help: "repeated (-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)", alt: &[
@@ -174,6 +176,7 @@ pub(crate) struct Args {
     pub(crate) layers_off: Vec<Layer>,
     pub(crate) zstd_high: bool,
     pub(crate) xz_high: bool,
+    pub(crate) check: bool,
     pub(crate) json: bool,
     pub(crate) quiet: bool,
     /// `-v` given this many times (2 and up: debug lines, as `NDELTA_LOG=debug`).
@@ -203,6 +206,7 @@ impl Args {
         }
         // Switched on by level (6), only ever switched on here.
         let options = if self.xz_high { options.xz_high(true) } else { options };
+        let options = if self.check { options.check(true) } else { options };
         if self.zstd_high { options.zstd_high(true) } else { options }
     }
 
@@ -359,6 +363,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         layers_off: Vec::new(),
         zstd_high: false,
         xz_high: false,
+        check: false,
         json: false,
         quiet: false,
         verbose: 0,
@@ -458,6 +463,7 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             Key::Layer(layer) => a.layers_off.push(layer),
             Key::ZstdHigh => a.zstd_high = true,
             Key::XzHigh => a.xz_high = true,
+            Key::Check => a.check = true,
             Key::Json => a.json = true,
             Key::Quiet => a.quiet = true,
             Key::Verbose => a.verbose = a.verbose.saturating_add(1),
