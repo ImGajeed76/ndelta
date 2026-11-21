@@ -10,6 +10,15 @@ A delta's first byte says what it is, by its lowest set bit, and shares the byte
 follows (a small delta pays no separate version byte). Values not listed are refused (a newer
 version, or not an ndelta delta); `0x00` is kept for a longer tag in later versions.
 
+**Values kept for later versions** (2026-11-21). Wherever this document lists the values a
+field takes, every other value is either kept for a later version or retired (an earlier
+encoder's, never reused), and decoders refuse both as an *unsupported version*, not as corrupt
+data: first bytes, filter numbers, filter 5's map kinds, container scan flags and manifest
+kinds, a zstd piece's libzstd release, corrections versions and ways of following, zlib tools
+and recipe flags, font layer base values, base64 separators and inline model values. A value
+the format allows but not where it stands (a manifest kind its scan flag does not allow, an
+inline model bit pair the list below excludes) is corrupt.
+
 | first byte | what |
 |---|---|
 | `xxxxxxx1` | core delta, a splice: the byte starts its bit-packed header (below) |
@@ -26,11 +35,29 @@ version, or not an ndelta delta); `0x00` is kept for a longer tag in later versi
 | `0x80` | font layer, versions 1 and 2: TrueType outlines (below) |
 | `0x90` | zstd frame after the base (below) |
 | `0xA0` | word layer, version 1: text rewritten with the base's vocabulary (below) |
+| `0xB0` | checked delta (optional): any other delta, then a check value of the data it rebuilds (below) |
 
 Format version 1 started every delta with a separate version byte; version 2 packs the tag
 into the header (single edits of 119 text files: 4.03 instead of 6.37 bytes for a one-character
 replacement, 2.00 instead of 4.69 for a truncation). Where this document says a layer's inner
 delta "starts with the version byte", read: is a core delta.
+
+## Checked deltas (`0xB0`)
+
+`0xB0`, then a delta (any other kind, from its first byte), then 4 bytes: the low 32 bits of
+XXH64 (seed 0) of the data the delta rebuilds, little-endian (the content checksum of zstd
+frames, RFC 8878). The decoder decodes the inner delta, which ends 4 bytes before the end,
+and refuses the result if its check value differs (a different base, or a damaged delta);
+a checked delta inside a checked delta, or one shorter than 5 bytes, is corrupt. A history
+delta is checked as a whole (its references inside): each delta checks the version it
+rebuilds, also where it rebuilds an earlier version of a history. Layers' inner deltas are
+never checked deltas. A decoder that streams its output finds a mismatch only at the end,
+after writing the data.
+
+Checked deltas are optional: encoders write one where asked (`Options::check`, `--check`;
+off by default), for any size of new data, and never otherwise. They are for deltas stored or
+sent without a hash of their own: 5 bytes, and 0.05 ms per MB of output to decode. The value is
+at the end so that an encoder reading the new data once, as it codes it, can write it.
 
 ## Header
 
@@ -131,6 +158,24 @@ Which layouts have words, and how they say so: the inline layout behind model fl
 fast layout's two forms by a group mode and an entry count (below); deltas without words are as
 they were before there was a dictionary.
 
+**Built-in data.** The dictionary, the fast layout's tables, its dictionary words' frequencies
+and the literal prior are part of the format, byte for byte; deltas name no version of them.
+Their files as of 2026-11-21 (the numbers in the two `.rs` files are the data, their comments
+not):
+
+| file | sha256 |
+|---|---|
+| `crates/ndelta/src/dict.bin` | `a17daf6806b39cb4b9a456b4047b282032ca5b6eaf03f5633811d80f4ca4d574` |
+| `crates/ndelta/src/lit_prior.pack` | `53e951bd1910a71209d6bc1aea1199efad0786d1f97b5f98c68aa273e911f4eb` |
+| `crates/ndelta/src/lit_prior_common.bin` | `9023ba0d4c1e1c3413fd998f30fa4929c6c0efb17e2342137d81521ba4530a08` |
+| `crates/ndelta/src/fast_tables.rs` | `36e30871dbed01220be1f026d343a7d219d9e826420c7dc70b0e49e02f6e79cd` |
+| `crates/ndelta/src/fast_words.rs` | `529eefdb49863c2d555013f27aa3b33fd6e0a4a199301e4e96ee07c3366f990c` |
+
+Other tables are in code (the inline and separated models' constants, priors and the word
+layer's codes): each is the format as the reference decoder has it. Data trained again later
+takes a new table set behind a new first byte or the inline model values kept for later
+versions, never a change to these.
+
 ## Inline layout (adaptive)
 
 An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
@@ -143,8 +188,9 @@ the byte before (letter or `_`, digit, space/tab/newline, other). (Inline modes 
 use other models; see there.) Literals use an order-1
 bit tree whose first visit to each node is seeded from a sample of the base (byte
 frequencies over four spread 1 KiB chunks as 128 observations, what followed the byte
-before in the first 1 KiB of them) and a trained order-1 prior (`lit_prior.bin`) as 256
-observations, or 64 when fewer than 92% of the first 256 byte pairs of that sample are
+before in the first 1 KiB of them) and a trained order-1 prior (`lit_prior.pack`: per byte,
+how often each byte followed it, 256 counts out of 4,096, packed as `lit_prior.rs` reads it) as
+256 observations, or 64 when fewer than 92% of the first 256 byte pairs of that sample are
 common in the prior (`lit_prior_common.bin`; base64, binaries).
 The byte the last copy would have continued with steers the first bits (matched literal):
 `base[last_end]` after a base copy, the output byte at the target distance after a target
@@ -297,7 +343,8 @@ literal run before it. Modes:
 - `7`: the inline layout as it is, behind this header.
 
 In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 127; bit 2 and
-bit 4 only with bit 0):
+bit 4 only with bit 0; 128 and above are kept for later versions, the literal coder's one
+way to grow without a new first byte):
 
 - bit 6, **soft sources** (encoders set it at levels 4-6): a fresh base distance (after its
   sign) and a fresh target distance (the number coder's case, not repeat, again, older or
@@ -755,7 +802,8 @@ total of the third fields).
 **Rebuilding:** each plain text was deflated again with preflate's reconstruction
 (`recreate_whole_deflate_stream` of `preflate-rs` 0.7.6) from its corrections. Decoders no
 longer rebuild preflate's corrections: they refuse version 1 deltas and manifest kinds 0 and
-2 (as an unsupported version); encoders write version 3 with kinds 3–6 instead.
+2 (as an unsupported version; the kinds are never reused); encoders write version 3 with kinds
+3–6 instead.
 
 The encoder expands only the streams of the new data whose compressed bytes the base does not
 hold as one of its own streams, and only those it can rebuild exactly; it keeps the plain
@@ -767,12 +815,13 @@ Base and new rewritten by a reversible filter that makes them diff better. Filte
 ARM64 code with its BL and ADRP targets made absolute (as xz's ARM64 filter does), so that
 moved functions match their old bytes; the encoder of the levels above the default tries it
 when both base and new are ARM64 images (see "ARM64 bases") and keeps it if smaller.
-Filters 2, 3, 4 and 9 are retired: decoders refuse them as corrupt, encoders do not write
-them, and their numbers are not reused. Their rewritings, described below under their numbers,
-remain parts of filters 7 (filter 2's), 10 (filters 3's and 9's) and 5 (filter 4's layout).
-Filter 15 is reserved (decoders refuse it) for a filter of the pointers x86-64 PE images list
-in their base relocations: zeroed in both versions, they were 2.3-2.8% of the delta at the
-median of 100 PE pairs and 5.9-6.6% on Go's (levels 3 and 5, 2026-11-14).
+Filters 2, 3, 4 and 9 are retired: decoders refuse them as an unsupported version, encoders do
+not write them, and their numbers are not reused. Their rewritings, described below under their
+numbers, remain parts of filters 7 (filter 2's), 10 (filters 3's and 9's) and 5 (filter 4's
+layout). Filter 15 is free, as are 0 and every number not listed (with the flags below, every
+combination not listed): decoders refuse them as an unsupported version. (A filter of the
+pointers x86-64 PE images list in their base relocations was measured and not kept, LOG
+2026-11-20; were one added, it would be a flag on filters 7 and 13, not number 15.)
 Filter 10: DEX files, at every level when both are DEX files and their ID tables do not all
 keep their indices or only their offsets moved (and, below 4096 bytes, only if smaller than
 the delta without it): filter 3's rewriting, then filter 9's (the references of annotations
@@ -1193,8 +1242,9 @@ the pairs whose maps are not all identity.
 **Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
 naming the kind of maps: 1 Java class, 3 DEX rewritten as filter 10, its maps as filter 10's.
 Kinds 0 (DEX: filter 3's maps and rewriting) and 2 (DEX rewritten as filter 9, without an
-offset map) are retired (2026-11-19): decoders refuse them as corrupt, encoders have written
-only 3 for DEX since 2026-11-06, and the numbers are not reused. M15's APK/AAR deltas with DEX
+offset map) are retired (2026-11-19): decoders refuse them as an unsupported version (as other
+kinds, kept for later versions), encoders have written only 3 for DEX since 2026-11-06, and the
+numbers are not reused. M15's APK/AAR deltas with DEX
 maps no longer decode. The
 container delta starts with `0x40` (`0x10` and `0x30` are retired). Encoders write filter 5;
 filter 4 is retired.
@@ -1272,10 +1322,14 @@ As version 1, with these differences:
   the preset and check. Otherwise, those of liblzma's multithreaded stream encoder at the
   preset, check and block size (they don't depend on the thread count). This is liblzma
   5.8.x's output; ndelta's own `ndelta-xz` crate writes it byte for byte (tested and fuzzed
-  against liblzma 5.8 as bundled by the `liblzma-sys` crate 0.4.9).
+  against liblzma 5.8 as bundled by the `liblzma-sys` crate 0.4.9). The parameters name no
+  liblzma release, and decoders keep writing 5.8.x's output for them; were a later liblzma
+  to write other bytes for some preset, its streams would take a new manifest kind (11 and up
+  are free), and existing deltas would not change meaning.
 
-Encoders write version 2 only when some stream of either side is an xz stream, and only above
-the default level: levels 4 to 6 (level 4 is level 5's parse once). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
+Encoders wrote version 2 when some stream of either side was an xz stream, above the default
+level. Version 3 (below) expands xz streams at level 6, and at levels 4 and 5 where asked
+(`Options::xz_high`, `--xz-high`; level 4 is level 5's parse once). The encoder finds the parameters by trying the presets on a 2.5 MiB prefix (the block
 size comes from the stream's index), then verifies a full rebuild where the preset's dictionary size is the one the stream's block header names (another never rebuilds it).
 
 ### Version 3: a scan named by flags (`0x40`)
@@ -1330,14 +1384,17 @@ mark changes no stream found (the scan tries it and finds none, or it is inside 
 scan takes) takes whichever mark codes shorter, and encoders write the form with fewer bytes
 (form 0 on a tie). Level 2 writes a skip list where its rule weighs the decoding time saved
 above the list's bytes, level 3 wherever there are such streams.
-Other bits are invalid. Encoders write version 3 whatever the flags (versions 1 and 2 are retired).
+Other bits are kept for later versions. Encoders write version 3 whatever the flags (versions 1
+and 2 are retired). Manifest kinds 11 and up are kept for later versions too.
 
 **zstd frames (bit 6).** At a position holding `28 B5 2F FD`, a zstd frame (RFC 8878, no
 dictionary, window at most 2 GiB) that decodes completely within the plain-text limits (at
 most 2 GiB per frame, 4 GiB over all streams, as with xz) is a stream: its plain text is the
 frame's content, and the scan goes on after it; otherwise at `i + 1`. Kind 9 is such a frame
 rebuilt by compressing its plain text again; its `extra` is 2 bytes, the level (3, 4 or 16–21)
-and the libzstd release (0: 1.5.7, 1: 1.5.6), all bytes used. The decoder writes the frame the zstd
+and the libzstd release (0: 1.5.7, 1: 1.5.6; others kept for later versions), all bytes used.
+Each release's frames stay rebuilt as that release writes them; a later release that writes
+other bytes takes the next number, and existing deltas keep their meaning. The decoder writes the frame the zstd
 tool (`zstd -<level> -T<n>`, n ≥ 1) of that release writes reading the plain text from a pipe:
 a header with a checksum and no content size (content size 0 for empty plain text), blocks
 of libzstd's choosing at that level for an unknown source size, the XXH64 checksum's low 32
@@ -1364,7 +1421,8 @@ default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) 
 9) << 4` (memLevel 1–9, windowBits 9–15), or with low nibble 9 GNU gzip's deflate, 10 GNU
 gzip's with `--rsyncable` and 11 that of earlier gzip builds (below; level 1–9, strategy 0,
 windowBits 15 only), 12 Chromium's zlib and 13 its earlier variant (below; memLevel 8, any
-level, strategy and windowBits); other values are invalid. The decoder deflates the
+level, strategy and windowBits); low nibbles 14 and 15 are kept for later tools, flags above 1
+for later piece kinds; other values are invalid. The decoder deflates the
 plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
 strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
 data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
@@ -1499,7 +1557,8 @@ with corrections of version 2. That base stream (a kind 8's must be a PNG's, a k
 inflated again with its tokens (a PNG's from its chunks' zlib stream; its stored blocks count as
 tokens that never fit), and the corrections take guesses from it (`rebuild_reusing(plain,
 corrections, base)`). Version 2 is the version byte (2), a byte for the way of following (0
-loose, 1 strict), then as version 1; the guesses differ as follows. Every base token at plain
+loose, 1 strict; other ways, and versions above 2, are kept for later versions), then as
+version 1; the guesses differ as follows. Every base token at plain
 position `q` with `q ≥ 32` and `q + 16 ≤` its plain length is entered, in order (a later one
 replacing an earlier), into a table of `2^b` entries, `b = clamp(log2 of the next power of two
 of 2·(tokens + stored blocks), 10, 24)`, at `(h · 0x165667B19E3779F9) >> (64 − b)` (64-bit
@@ -1551,8 +1610,8 @@ into lines of the line length joined by the separator (one line if the length is
 
 **Delta:** `0x70`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
 of the new data before the run since the previous run's end, decoded length, line length (0:
-one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`; 0 exactly
-when the line length is 0). Then an ordinary delta (any version byte above) of the decoded new
+one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`, others
+kept for later versions; 0 exactly when the line length is 0). Then an ordinary delta (any version byte above) of the decoded new
 data against the decoded base. Decoding: rebuild the decoded new data, then copy its bytes
 between runs and write each run's decoded bytes in its layout; the result must be `new_len`
 bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
@@ -1654,8 +1713,9 @@ version 1 back. The fingerprints are the encoder's choice, not part of the forma
 ## Font layer (`0x80`)
 
 `0x80`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
-transformed too, with that repeat threshold; 1: transformed too, its threshold chosen as the
-encoder chooses it, below; 4 or 5: version 2, below; other values invalid), then a delta (version byte first) of the
+transformed too, with that repeat threshold; 4 or 5: version 2, below; 1, transformed with
+the threshold chosen as the encoder chooses it, is retired (2026-11-21, never written); others
+are kept for later versions), then a delta (version byte first) of the
 transformed new data against the transformed base (or the base as it is). The decoder
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
 to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3.

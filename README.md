@@ -408,9 +408,12 @@ The limit bounds the output, not the time. Decoding takes about as long as the o
 except where the delta has the decoder compress data again as the tool that made it did: zstd
 frames of that tool's high levels and xz streams go at a few MB/s. A delta near a limit of
 gigabytes can keep a decoder busy for minutes, so a server should also bound the time it gives one.
-The format has no check of the base: a delta decoded against the wrong file usually fails (as
-truncated or corrupt), but one that only splices the base can decode to wrong data. Check the
-result where that matters.
+A delta decoded against the wrong file usually fails (as truncated or corrupt), but one that only
+splices the base can decode to wrong data. Deltas stored or sent without a hash of their own can
+carry a check value of the new data (`Options::check`, `--check`; 5 bytes, off by default):
+decoded against the wrong file or damaged, they fail (`Error::Mismatch` where nothing else finds
+it). A stream decoder finds that at the end, after writing the data, which must then be
+discarded (the CLI then leaves no file). The check costs a decode about 0.05 ms per MB.
 
 ### Features
 
@@ -681,8 +684,9 @@ refuse first bytes they do not know. A core delta is either
   Exp-Golomb code. A one-character change in a text file takes about 4 bytes, a truncation 2.
 
 History deltas name the earlier versions they use: one byte for a single version up to 33 back,
-or a short list otherwise. That byte alone means the new data is that version. Optional layers
-wrap an ordinary delta:
+or a short list otherwise. That byte alone means the new data is that version. A delta may end
+with a check value of the new data (XXH64's low 32 bits, where asked for), behind a first byte
+of its own. Optional layers wrap an ordinary delta:
 
 - containers for compressed archives, which record which streams of the new file were expanded
   and how to rebuild them (zip, gzip, PNG, PDF, xz, zstd);
