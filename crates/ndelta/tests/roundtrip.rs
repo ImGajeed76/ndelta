@@ -857,71 +857,64 @@ fn segmented_deltas_end_where_their_segments_do() {
     }
 }
 
-/// The error of a stream decode of `delta` against `base` (as `decode_stream`, and as
-/// `decode_stream_mut`, which must agree), if it fails.
-#[cfg(feature = "std")]
-fn stream_error(base: &[u8], delta: &[u8]) -> Option<ndelta::Error> {
-    let error = |r: std::io::Result<u64>| r.err().map(|e| *e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()).unwrap());
-    let one = error(ndelta::decode_stream(base, delta, std::io::sink(), ndelta::DecodeOptions::default()));
-    let two = error(ndelta::decode_stream_mut(&mut base.to_vec(), delta, std::io::sink(), ndelta::DecodeOptions::default()));
-    assert_eq!(one, two);
-    one
-}
-
 /// A checked delta decoded against a wrong base, damaged or cut is refused, never decoded to
 /// wrong data: `Mismatch` where the delta's own structure lets it through (here splices of
-/// small and larger data, which any base of the same length takes), by `decode`, the stream
-/// decoders and a chain.
+/// small and larger data, which any base of the same length takes), the same by every entry
+/// point (stream decoders reading 1 to 5 bytes at a time) and by a chain and a history.
 #[cfg(feature = "std")]
 #[test]
 fn checked_deltas_refuse_wrong_data() {
     let base = lines(2, 20_000);
     let mut new = base.clone();
     new[300..304].copy_from_slice(b"####");
-    let mut segmented = lines(3, 300_000);
-    segmented[100_000] = b'#';
     let small = lines(5, 300);
     let mut small_new = small.clone();
     small_new[100] = b'#';
-    for (base, new, options, splice) in [
-        (&small, &small_new, ndelta::Options::default(), true),
-        (&base, &new, ndelta::Options::default(), true),
-        (&base, &lines(4, 20_000), ndelta::Options::level(5), false),
-        (&lines(3, 300_000), &segmented, ndelta::Options::level(1).threads(4), false),
+    let mut rng = Rng(0x0c4e_c6ed);
+    let binary = bytes(&mut rng, 5 << 20);
+    let edited = mutate(&mut rng, &binary, 200);
+    for (base, new, options, kind) in [
+        (&small, &small_new, ndelta::Options::default(), "splice"),
+        (&base, &new, ndelta::Options::default(), "splice"),
+        (&base, &lines(4, 20_000), ndelta::Options::level(5), ""),
+        (&binary, &edited, ndelta::Options::level(1).threads(2), "segmented"),
     ] {
         let options = options.check(true);
         let delta = ndelta::encode_with(base, new, options);
-        assert_eq!(delta[0], 0xb0);
-        assert_eq!(stream_error(base, &delta), None);
+        let (layers, ..) = ndelta::describe(base.len(), &delta).unwrap();
+        assert_eq!(layers[0], "check value");
+        assert!(layers.iter().any(|l| l.starts_with(kind)), "{layers:?}");
+        assert!(decoded_everywhere(base, &delta, 3).unwrap() == *new, "{kind}: round trip");
         // A base of the same length that differs where the delta copies from it: refused, as
         // a mismatch where nothing else finds it.
         let wrong: Vec<u8> = base.iter().map(|b| b ^ 0x20).collect();
-        let refused = ndelta::decode(&wrong, &delta).unwrap_err();
-        if splice {
+        let refused = decoded_everywhere(&wrong, &delta, 4).unwrap_err();
+        if kind == "splice" {
             assert_eq!(refused, ndelta::Error::Mismatch);
         }
-        assert_eq!(stream_error(&wrong, &delta), Some(refused));
         let mut chain = ndelta::Chain::after(&[ndelta::Version::Data(&wrong)], options, ndelta::DecodeOptions::default()).unwrap();
         assert_eq!(chain.read(&delta, ndelta::DecodeOptions::default()), Err(refused));
         let history = [ndelta::Version::Data(&wrong[..]), ndelta::Version::Delta(&delta)];
         assert_eq!(ndelta::decode(&history, &ndelta::encode(new, new)), Err(refused), "a version rebuilt");
-        // Every bit flipped, and every cut: an error, never other data.
+        // Bits flipped across the delta: an error, never other data; in the check value a
+        // mismatch everywhere.
         let mut flips = 0;
-        for i in (0..delta.len()).step_by(delta.len() / 200 + 1).chain(delta.len() - 4..delta.len()) {
+        for i in (0..delta.len()).step_by(delta.len() / 200 + 1) {
             let mut bad = delta.clone();
             bad[i] ^= 1 << (i % 8);
             let decoded = ndelta::decode(base, &bad);
             assert!(decoded.is_err() || decoded.as_ref() == Ok(new), "byte {i}");
-            if i >= delta.len() - 4 {
-                assert_eq!(decoded, Err(ndelta::Error::Mismatch), "check value byte {i}");
-                assert_eq!(stream_error(base, &bad), Some(ndelta::Error::Mismatch), "check value byte {i}");
-            }
             flips += usize::from(decoded == Err(ndelta::Error::Mismatch));
         }
-        assert!(flips >= 4);
+        for (k, i) in (delta.len() - 4..delta.len()).enumerate() {
+            let mut bad = delta.clone();
+            bad[i] ^= 0x10;
+            assert_eq!(decoded_everywhere(base, &bad, k + 1), Err(ndelta::Error::Mismatch), "{kind}: check value byte {i}");
+        }
+        assert!(flips > 0 || delta.len() < 200, "{kind}");
+        // Cut anywhere in or before the check value: an error everywhere.
         for cut in 1..=6 {
-            assert!(ndelta::decode(base, &delta[..delta.len() - cut]).is_err(), "cut {cut}");
-            assert!(stream_error(base, &delta[..delta.len() - cut]).is_some(), "cut {cut}");
+            assert!(decoded_everywhere(base, &delta[..delta.len() - cut], cut).is_err(), "{kind}: cut {cut}");
         }
     }
 }
@@ -1085,6 +1078,27 @@ fn stream_decoders_retry_interrupted_reads() {
             ndelta::decode_stream_mut(&mut base.clone(), Interrupted { data: &delta, now }, &mut out, ndelta::DecodeOptions::default()).unwrap();
             assert_eq!(out, new);
         }
+    }
+}
+
+/// A container delta whose stream names a value kept for later versions in its own bytes (a
+/// libzstd release, a corrections version, a zlib tool): refused as an unsupported version
+/// before any rebuild, end to end.
+#[cfg(all(feature = "containers", feature = "corrections", feature = "zstd"))]
+#[test]
+fn container_streams_naming_later_values_are_unsupported() {
+    // Scan flags; one stream (gap 0, the kind, no plain text, the body all its own bytes).
+    for (flags, kind, these, later) in [
+        (64u8, 9u8, &[3u8, 2][..], true),
+        (64, 9, &[3, 1], false),
+        (16, 5, &[3, 0, 0], true),
+        (8, 3, &[6, 14], true),
+        (8, 3, &[6, 7, 2, 0x80, 0x80, 4], true),
+    ] {
+        let mut delta = vec![0x40, flags, 100, 1, 0, kind, 0, u8::try_from(these.len()).unwrap()];
+        delta.extend_from_slice(&ndelta::encode_with(&b""[..], these, ndelta::Options::level(1)));
+        let decoded = ndelta::decode(&b""[..], &delta);
+        assert_eq!(decoded == Err(ndelta::Error::UnsupportedVersion), later, "kind {kind} {these:?}: {decoded:?}");
     }
 }
 
