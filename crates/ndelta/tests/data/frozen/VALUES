@@ -1,0 +1,180 @@
+# Every value the decoder accepts, as the frozen corpus's decodes note them (src/trace.rs): what, then
+# the value, tab-separated. Append only.
+tag	1
+tag	2
+tag	8
+tag	32
+tag	64
+tag	80
+tag	96
+tag	112
+tag	128
+tag	144
+tag	160
+tag	176
+splice	1
+splice	2
+splice	3
+splice	4
+splice	5
+splice	6
+splice	7
+layout	0
+layout	1
+layout	2
+layout	3
+segment	0
+segment	1
+segment	3
+segment group	0
+segment group	1
+segment group	2
+segment group	3
+literal mode	0
+literal mode	1
+literal mode	2
+literal mode	3
+literal mode	4
+literal mode	5
+literal mode	6
+literal mode	7
+inline model bit	0
+inline model bit	1
+inline model bit	2
+inline model bit	3
+inline model bit	4
+inline model bit	5
+inline model bit	6
+fast set	0
+fast set	1
+fast set	2
+fast approximate set	0
+fast approximate set	1
+fast approximate set	2
+fast second form	1
+fast group mode	0
+fast group mode	1
+fast group mode	2
+fast words	1
+fast words	2
+filter	1
+filter	5
+filter	6
+filter	7
+filter	8
+filter	10
+filter	11
+filter	12
+filter	13
+filter	14
+filter	16
+filter	17
+filter	22
+filter	23
+filter	27
+filter	28
+filter	29
+filter	38
+filter	43
+filter	54
+filter	59
+filter	70
+filter	75
+filter	86
+filter	91
+filter	102
+filter	107
+filter	118
+filter	123
+filter	134
+filter	139
+filter	166
+filter	171
+filter	198
+filter	203
+filter	230
+filter	235
+remap kind	1
+remap kind	3
+scan flag	1
+scan flag	2
+scan flag	4
+scan flag	8
+scan flag	16
+scan flag	32
+scan flag	64
+scan flag	128
+scan flag	256
+manifest kind	1
+manifest kind	3
+manifest kind	4
+manifest kind	5
+manifest kind	6
+manifest kind	7
+manifest kind	8
+manifest kind	9
+manifest kind	10
+skip list form	0
+skip list form	1
+zlib tool	0
+zlib tool	9
+zlib tool	10
+zlib tool	11
+zlib tool	12
+zlib tool	13
+zlib pieces	0
+zlib pieces	1
+corrections version	1
+corrections version	2
+corrections way	0
+corrections way	1
+zstd release	0
+zstd release	1
+font base	0
+font base	2
+font base	3
+font base	4
+font base	5
+base64 separator	0
+base64 separator	1
+base64 separator	2
+base64 separator	3
+base64 padded	0
+base64 padded	1
+history reference	2
+history reference	3
+history reference	4
+history reference	5
+history reference	6
+history reference	7
+history reference	8
+history reference	9
+history reference	10
+history reference	11
+history reference	12
+history reference	13
+history reference	14
+history reference	15
+history reference	16
+history reference	17
+history reference	18
+history reference	19
+history reference	20
+history reference	21
+history reference	22
+history reference	23
+history reference	24
+history reference	25
+history reference	26
+history reference	27
+history reference	28
+history reference	29
+history reference	30
+history reference	31
+history reference	32
+history reference	33
+level 0 operation	0
+level 0 operation	1
+level 0 operation	2
+level 0 operation	3
+level 0 continued	1

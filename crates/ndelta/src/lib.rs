@@ -20,6 +20,15 @@ extern crate std;
 #[cfg(all(not(feature = "research"), not(test), feature = "std"))]
 extern crate std;
 
+/// Test builds: notes a format value a decode read, for the frozen corpus's coverage
+/// ([`trace`]); nothing in other builds.
+macro_rules! trace {
+    ($what:expr, $value:expr) => {
+        #[cfg(test)]
+        crate::trace::note($what, $value);
+    };
+}
+
 mod approx;
 #[cfg(feature = "base64")]
 mod base64;
@@ -109,6 +118,10 @@ mod stream;
 mod math;
 mod sync;
 mod tune;
+#[cfg(test)]
+mod trace;
+#[cfg(all(test, feature = "std"))]
+mod frozen;
 mod phases;
 // Also with `std` alone: the stream encoder walks zip headers (and does nothing with them
 // without the `containers` feature).
@@ -436,6 +449,7 @@ fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, 
     let mut bits = BitReader { data: delta, at: 1 };
     let kind = bits.get(2)?;
     let cuts = kind == SPLICE_REPLACE || bits.get(1)? == 1;
+    trace!("splice", kind << 1 | u64::from(cuts));
     let prefix = if matches!(kind, SPLICE_REPLACE | SPLICE_AT) {
         usize::try_from(bits.get(position_bits(base_len))?).map_err(|_| Error::Corrupt)?
     } else {
@@ -1849,6 +1863,7 @@ fn zstd_error(e: ndelta_zstd::Error) -> Error {
 }
 
 fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut codec::Spare) -> Option<Result<Vec<u8>, Error>> {
+    trace!("tag", tag_of(delta));
     let _ = (base, limit, &spare);
     match *delta.first()? {
         #[cfg(feature = "fonts")]
@@ -3556,8 +3571,10 @@ fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, 
             if !group_valid(units, layout) {
                 return Err(Error::Corrupt);
             }
+            trace!("segment group", layout);
             (units, layout)
         } else {
+            trace!("segment", word & 3);
             (1, word & 3)
         };
         if word >> 2 > max_body.saturating_mul(units as u64) {
@@ -3909,6 +3926,7 @@ pub(crate) fn decode_one_into(
     }
     let (head, used) = read_varint(delta)?;
     let (layout, zigzag) = parse_header(head);
+    trace!("layout", layout);
     let new_len = len_after(base.len(), zigzag)?;
     if new_len > limit {
         return Err(Error::TooLarge);
@@ -3936,6 +3954,18 @@ pub(crate) fn decode_one_into(
         std::eprintln!("SEGTIME1 {layout} {} {new_len} {} {mode}", body.len(), t0.elapsed().as_nanos());
     }
     done.and_then(|()| if out.len() == new_len { Ok(()) } else { Err(Error::Corrupt) })
+}
+
+/// The kind of delta `delta` is, by its first byte (test builds' [`trace`]): 1 a splice, 2 a
+/// coded delta, 4 a history reference, else the byte.
+#[cfg(test)]
+fn tag_of(delta: &[u8]) -> u64 {
+    match delta.first().copied().unwrap_or(0) {
+        b if b & 1 == 1 => 1,
+        b if b & 3 == 2 => 2,
+        b if b & 7 == 4 => 4,
+        b => u64::from(b),
+    }
 }
 
 /// The data a splice delta (after its version byte) rebuilds, in `out` (emptied).

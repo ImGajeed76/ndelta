@@ -306,6 +306,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
             Ok(tag) => tag,
             Err(error) => {
                 let rest = new_len - out.len();
+                trace!("level 0 continued", 1);
                 match going_on(delta, pos, last, cursor).ok_or(error)? {
                     From::Base(from) => append(out, base.get(from..).and_then(|b| b.get(..rest)).ok_or(Error::Corrupt)?),
                     From::Back(dist) if dist > 0 && dist <= out.len() => crate::codec::copy_back(out, dist, rest),
@@ -315,6 +316,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
             }
         };
         last = at;
+        trace!("level 0 operation", tag & 3);
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))

@@ -1383,6 +1383,7 @@ fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
     if base == 1 || base > V2_MODE as u64 + 1 {
         return Err(Error::UnsupportedVersion);
     }
+    trace!("font base", base);
     // Past the address space (32-bit targets): too large here.
     let len = usize::try_from(len).map_err(|_| Error::TooLarge)?;
     Ok((len, base as usize, &r.data[r.at..]))

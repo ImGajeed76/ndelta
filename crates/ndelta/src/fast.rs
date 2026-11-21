@@ -2146,6 +2146,7 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> 
     let mut modes = [0u64; GROUPS];
     modes[RUNS_GROUP] = r.bits_cold(2);
     if modes[RUNS_GROUP] == GROUP_WORDS {
+        trace!("fast words", 1);
         return Ok((fitted, true));
     }
     for mode in &mut modes[RUNS_GROUP + 1..] {
@@ -2153,9 +2154,11 @@ fn read_tables(r: &mut crate::fse::Reader<'_>) -> Result<(Fitted, bool), Error> 
     }
     let words = modes[LITERALS_GROUP] == GROUP_WORDS;
     if words {
+        trace!("fast words", 2);
         modes[LITERALS_GROUP] = r.bits_cold(2);
     }
     for (g, &mode) in modes.iter().enumerate() {
+        trace!("fast group mode", mode);
         match mode {
             GROUP_STATIC => {}
             GROUP_SINGLE => fitted.single[g] = Some(read_table(r, alphabet(g, words))?),
@@ -2788,9 +2791,11 @@ pub(crate) fn decode_output(
     if approx_layout {
         set = usize::try_from(r.bits_cold(SET_BITS)).map_err(|_| Error::Corrupt)?;
         if set == APPROX_SET {
+            trace!("fast second form", 1);
             return crate::fast2::decode(base, r, new_len, cursor, &mut out.buf);
         }
     }
+    trace!(if approx_layout { "fast approximate set" } else { "fast set" }, set as u64);
     let mut tally = crate::tune::Tally::default();
     let (fitted, words, mut approx) = read_header(&mut r, base, set, approx_layout, new_len)?;
     let field_tables = approx

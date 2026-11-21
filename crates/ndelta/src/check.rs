@@ -127,6 +127,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], Option<u32>), Error> {
     if inner.first() == Some(&CHECK_BYTE) {
         return Err(Error::Corrupt);
     }
+    trace!("tag", u64::from(CHECK_BYTE));
     Ok((inner, Some(u32::from_le_bytes(*check))))
 }
 

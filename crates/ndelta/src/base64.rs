@@ -546,6 +546,8 @@ fn header(delta: &[u8]) -> Result<Header, Error> {
         // The separator's code as read, on any target: codes above 3 are kept for later versions.
         let code = raw()?;
         let separator = Separator::from_code(code >> 1)?;
+        trace!("base64 separator", code >> 1);
+        trace!("base64 padded", code & 1);
         if (line == 0) != (separator == Separator::None) {
             return Err(Error::Corrupt);
         }

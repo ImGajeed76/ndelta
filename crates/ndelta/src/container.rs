@@ -92,6 +92,11 @@ impl Scan {
         if flags & !(Self::XZ | Self::PDF | Self::PNG | Self::ZLIB | Self::CORRECT | Self::FOLLOW | Self::ZSTD | Self::BIG | Self::SKIPS) != 0 {
             return Err(Error::UnsupportedVersion);
         }
+        for bit in 0..9 {
+            if flags >> bit & 1 == 1 {
+                trace!("scan flag", 1 << bit);
+            }
+        }
         Ok(Self {
             xz: flags & Self::XZ != 0,
             pdf: flags & Self::PDF != 0,
@@ -906,6 +911,7 @@ fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<
 /// kept at the first (no base needed: [`read_skips`] matches them with the base's candidates).
 fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<Vec<usize>, Error> {
     let head = read_varint_at(delta, pos)?;
+    trace!("skip list form", head & 1);
     let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
     // Each entry takes a byte at least.
     if count > delta.len().saturating_sub(*pos) {
@@ -1310,8 +1316,14 @@ impl Maps {
 
     fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
         match kind {
-            DEX_OFFSET_MAPS => Ok(Self::Dex(crate::dex::read_maps(table, base)?)),
-            CLASS_MAPS => Ok(Self::Class(crate::jclass::read_maps(table, base)?)),
+            DEX_OFFSET_MAPS => {
+                trace!("remap kind", u64::from(kind));
+                Ok(Self::Dex(crate::dex::read_maps(table, base)?))
+            }
+            CLASS_MAPS => {
+                trace!("remap kind", u64::from(kind));
+                Ok(Self::Class(crate::jclass::read_maps(table, base)?))
+            }
             // 0 and 2 retired, the others kept for later versions.
             _ => Err(Error::UnsupportedVersion),
         }
@@ -2592,6 +2604,7 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
                 _ => return Err(Error::Corrupt),
             }
         };
+        trace!("manifest kind", u64::from(*delta.get(*pos - 1).unwrap_or(&0)));
         let plain = read_usize(delta, pos)?;
         let corrections = read_usize(delta, pos)?;
         manifest.push((gap, kind, plain, corrections));
@@ -2701,6 +2714,8 @@ fn reserved(kind: Kind, these: &[u8], new_len: usize) -> bool {
     let Some(rest) = these.get(pos + if kind.png() { 2 } else { 0 }..).filter(|_| skipped) else {
         return false;
     };
+    #[cfg(test)]
+    trace_piece(kind, these, rest);
     match kind {
         Kind::Zstd => these.get(1).is_some_and(|&r| r >= ZSTD_RELEASES),
         Kind::Corrected | Kind::CorrectedPng | Kind::Followed | Kind::FollowedPng => match *rest {
@@ -2712,6 +2727,37 @@ fn reserved(kind: Kind, these: &[u8], new_len: usize) -> bool {
             rest.get(1).is_some_and(|&b| b & 15 >= 14) || (kind != Kind::ZlibFollowed && rest.get(2).is_some_and(|&flags| flags > 1))
         }
         _ => false,
+    }
+}
+
+/// Test builds: the values a piece's own bytes name ([`reserved`]'s), for the frozen corpus.
+#[cfg(test)]
+fn trace_piece(kind: Kind, these: &[u8], rest: &[u8]) {
+    match kind {
+        Kind::Zstd => {
+            if let Some(&release) = these.get(1) {
+                trace!("zstd release", u64::from(release));
+            }
+        }
+        Kind::Corrected | Kind::CorrectedPng | Kind::Followed | Kind::FollowedPng => {
+            if let Some(&version) = rest.first() {
+                trace!("corrections version", u64::from(version));
+            }
+            if let [2, way, ..] = *rest {
+                trace!("corrections way", u64::from(way));
+            }
+        }
+        Kind::Zlib | Kind::ZlibPng | Kind::ZlibFollowed => {
+            if let Some(&b) = rest.get(1) {
+                trace!("zlib tool", if b & 15 >= 9 { u64::from(b & 15) } else { 0 });
+            }
+            if kind != Kind::ZlibFollowed
+                && let Some(&flags) = rest.get(2)
+            {
+                trace!("zlib pieces", u64::from(flags));
+            }
+        }
+        _ => {}
     }
 }
 

@@ -2170,6 +2170,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(Choice, &[u8]), Error> {
         // Retired, or kept for a later version (FORMAT.md, filter layer).
         return Err(Error::UnsupportedVersion);
     }
+    trace!("filter", filter);
     let mut go = [0; 2];
     if with_go {
         for at in &mut go {

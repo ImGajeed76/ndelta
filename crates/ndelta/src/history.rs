@@ -96,8 +96,10 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
         if is_layer(&delta[1..]) {
             return Err(Error::Corrupt);
         }
+        trace!("history reference", u64::from(delta[0] >> 3) + 2);
         return Ok((vec![usize::from(delta[0] >> 3) + 2], &delta[1..]));
     }
+    trace!("tag", u64::from(HISTORY_BYTE));
     let mut at = 1;
     let mut next = || -> Result<usize, Error> {
         let (value, used) = read_varint(&delta[at..])?;
