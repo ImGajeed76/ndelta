@@ -1385,11 +1385,10 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
         }
         if delta.first() == Some(&ZSTD_AFTER_BYTE) {
             #[cfg(feature = "zstd")]
-            return ndelta_zstd::content_size(&delta[1..])
-                .ok()
-                .flatten()
-                .and_then(|len| usize::try_from(len).ok())
-                .ok_or(Error::Corrupt);
+            return ndelta_zstd::after_size(&delta[1..])
+                .map_err(zstd_error)
+                // Past the address space (32-bit targets): too large here.
+                .and_then(|len| usize::try_from(len).map_err(|_| Error::TooLarge));
             #[cfg(not(feature = "zstd"))]
             return Err(Error::MissingFeature("zstd"));
         }
@@ -1817,6 +1816,13 @@ fn container_layer(delta: &[u8]) -> bool {
 }
 
 /// The data of a delta of a layer that transforms its inputs (fonts, base64), if it is one.
+/// A `0x90` layer's frame refused: too large as such, corrupt otherwise (a frame cut short
+/// is corrupt as well: the layer's frame is the rest of the delta).
+#[cfg(feature = "zstd")]
+fn zstd_error(e: ndelta_zstd::Error) -> Error {
+    if e == ndelta_zstd::Error::TooLarge { Error::TooLarge } else { Error::Corrupt }
+}
+
 fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut codec::Spare) -> Option<Result<Vec<u8>, Error>> {
     let _ = (base, limit, &spare);
     match *delta.first()? {
@@ -1829,7 +1835,7 @@ fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut c
         #[cfg(not(feature = "base64"))]
         BASE64_BYTE => Some(Err(Error::MissingFeature("base64"))),
         #[cfg(feature = "zstd")]
-        ZSTD_AFTER_BYTE => Some(ndelta_zstd::decode_after(base, &delta[1..], limit).map_err(|_| Error::Corrupt)),
+        ZSTD_AFTER_BYTE => Some(ndelta_zstd::decode_after(base, &delta[1..], limit).map_err(zstd_error)),
         #[cfg(not(feature = "zstd"))]
         ZSTD_AFTER_BYTE => Some(Err(Error::MissingFeature("zstd"))),
         #[cfg(feature = "words")]

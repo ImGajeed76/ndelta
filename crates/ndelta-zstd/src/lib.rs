@@ -111,6 +111,7 @@ pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usiz
 ///
 /// As [`decode`], for the one frame.
 pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    after_size(data)?;
     // Room for the prefix and about the content's size (a hint: never more than can be had).
     let mut out = Vec::new();
     out.try_reserve(prefix.len().saturating_add(data.len().saturating_mul(3))).map_err(|_| Error::TooLarge)?;
@@ -120,6 +121,19 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
         return Err(Error::Corrupt);
     }
     Ok(out.split_off(prefix.len()))
+}
+
+/// The content size of `data` as [`decode_after`] takes it: one zstd frame (not a skippable
+/// frame) declaring its content size and no dictionary ID (as [`compress_after`] writes).
+///
+/// # Errors
+///
+/// Returns why the frame header is not such (`Corrupt` where it is valid zstd but not such).
+pub fn after_size(data: &[u8]) -> Result<u64, Error> {
+    if u32_le(data, 0)? != MAGIC || data.get(4).is_some_and(|d| d & 3 != 0) {
+        return Err(Error::Corrupt);
+    }
+    frame_header(data)?.content_size.ok_or(Error::Corrupt)
 }
 
 /// The content size the zstd frame at the start of `data` declares, if it does.

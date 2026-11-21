@@ -310,3 +310,26 @@ fn range_coded_streams_end_where_their_decoder_does() {
     assert!(layouts.len() > 1, "{layouts:?}");
 }
 
+
+/// A `0x90` delta is one zstd frame as FORMAT.md has it, to every entry point: a skippable frame,
+/// a frame without its content size or with a dictionary ID field is corrupt, inside filter 8
+/// too (where streams read the inner delta's length first); a frame larger than the output limit
+/// is too large (finding 6).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_layers_are_one_frame_with_its_size() {
+    // Magic, single segment with a one-byte content size of 10, one raw block (last) of 10 bytes.
+    let frame = |descriptor: &[u8]| [&[0x28u8, 0xb5, 0x2f, 0xfd][..], descriptor, &[10, 0x51, 0, 0], b"0123456789"].concat();
+    let good = [&[0x90u8][..], &frame(&[0x20])].concat();
+    assert_eq!(decoded(b"", &good, ndelta::DecodeOptions::default()).unwrap(), b"0123456789");
+    assert_eq!(ndelta::decoded_len(0, &good), Ok(10));
+    assert_eq!(decoded(b"", &good, ndelta::DecodeOptions::default().max_output(5)), Err(ndelta::Error::TooLarge));
+    let skippable = [0x90u8, 0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
+    let sizeless = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0, 0];
+    let dictionary = [&[0x90u8][..], &frame(&[0x21, 0])].concat();
+    for delta in [&skippable[..], &sizeless, &dictionary] {
+        refused(b"", delta, ndelta::Error::Corrupt);
+        refused(b"", &[&[0x20, 8, 0][..], delta].concat(), ndelta::Error::Corrupt);
+    }
+}
+

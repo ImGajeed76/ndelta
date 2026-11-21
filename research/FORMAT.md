@@ -1705,8 +1705,9 @@ windows (cut for the encoder's logical jobs, not its threads; see the segmented 
 
 ## zstd frame after the base (`0x90`)
 
-**Delta:** `0x90`, then one zstd frame (RFC 8878) of the new data, with its content size
-declared and no dictionary ID, whose matches may reach back past the frame's start into the
+**Delta:** `0x90`, then one zstd frame (RFC 8878; magic `28 b5 2f fd`, not a skippable frame)
+of the new data, to the end of the delta, with its content size declared and no dictionary ID
+field (`Dictionary_ID_flag` 0), whose matches may reach back past the frame's start into the
 base: the frame is decoded as if the base were output already, and the new data is what it
 appends (as `zstd --patch-from` writes; libzstd decodes it with the base as reference prefix).
 The window must cover the base and the new data. Level 2 writes it for mostly new binary data
