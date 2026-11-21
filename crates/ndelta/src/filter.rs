@@ -1479,17 +1479,15 @@ fn info_layout(info: &[u8], index: (usize, usize)) -> Option<InfoLayout> {
             continue;
         }
         let kind = u32_at(info, page)?;
+        // A table: from `page` plus the 16-bit offset at `page + at`, the count at `page + n`.
+        let table = |at: usize, n: usize, width: usize| -> Option<(usize, usize)> {
+            let start = page.checked_add(short(page + at)?)?;
+            Some((start, start.checked_add(width * short(page + n)?)?))
+        };
         match kind {
-            2 => {
-                let (at, count) = (page + short(page + 4)?, short(page + 6)?);
-                ranges.extend([(page, page + 8), (at, at + 8 * count)]);
-            }
-            3 => {
-                let (at, count) = (page + short(page + 4)?, short(page + 6)?);
-                let (codes, codes_count) = (page + short(page + 8)?, short(page + 10)?);
-                ranges.extend([(page, page + 12), (at, at + 4 * count), (codes, codes + 4 * codes_count)]);
-            }
-            _ => ranges.push((page, page + 4)),
+            2 => ranges.extend([(page, page.checked_add(8)?), table(4, 6, 8)?]),
+            3 => ranges.extend([(page, page.checked_add(12)?), table(4, 6, 4)?, table(8, 10, 4)?]),
+            _ => ranges.push((page, page.checked_add(4)?)),
         }
         pages.push((page, kind));
     }
@@ -1497,12 +1495,15 @@ fn info_layout(info: &[u8], index: (usize, usize)) -> Option<InfoLayout> {
         (Some(&a), Some(&b)) => (field(a + 8)?, field(b + 8)?),
         _ => (0, 0),
     };
-    let lsda = (first, first + last.saturating_sub(first) / 8 * 8);
+    let lsda = (first, first.checked_add(last.saturating_sub(first) / 8 * 8)?);
     ranges.push(lsda);
+    // Every table lies in `info`, empty ones too (they are sliced as well).
+    if ranges.iter().any(|r| r.1 > info.len()) {
+        return None;
+    }
     ranges.retain(|r| r.0 < r.1);
     crate::sort_ranges(&mut ranges);
-    let apart = ranges.windows(2).all(|w| w[0].1 <= w[1].0) && ranges.last().is_none_or(|r| r.1 <= info.len());
-    apart.then_some(InfoLayout { commons, pages, lsda })
+    ranges.windows(2).all(|w| w[0].1 <= w[1].0).then_some(InfoLayout { commons, pages, lsda })
 }
 
 /// The functions of `__unwind_info` `info` in index order, from `base`: address and compact

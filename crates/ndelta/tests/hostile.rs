@@ -193,3 +193,41 @@ fn png_framing_fits_the_declared_length() {
         }
     }
 }
+
+
+/// A thin x86-64 Mach-O image whose `__TEXT,__unwind_info` (40 bytes, version 1) has a
+/// one-entry first-level index (function offset 0, no page) whose LSDA index offset is `lsda`.
+fn macho_unwind_info(lsda: u32) -> Vec<u8> {
+    let commands = 72 + 80u32;
+    let info_at = 32 + commands as usize;
+    let mut d = vec![0u8; info_at + 40];
+    d[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    d[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    for (at, v) in [(16, 1), (20, commands), (32, 0x19), (36, commands), (96, 1)] {
+        d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d[40..46].copy_from_slice(b"__TEXT");
+    d[104..117].copy_from_slice(b"__unwind_info");
+    d[120..126].copy_from_slice(b"__TEXT");
+    d[144..152].copy_from_slice(&40u64.to_le_bytes());
+    d[152..156].copy_from_slice(&u32::try_from(info_at).unwrap().to_le_bytes());
+    for (k, v) in [1u32, 28, 0, 28, 0, 28, 1, 0, 0, lsda].iter().enumerate() {
+        d[info_at + 4 * k..info_at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    d
+}
+
+/// Filter 12 undone on data whose `__unwind_info` locates a table outside it (an empty LSDA
+/// index past its end): the table is left alone, not sliced out of bounds (finding 1).
+#[test]
+fn unwind_tables_outside_their_section_are_left_alone() {
+    for lsda in [28, 40, 41, 99_999, u32::MAX] {
+        let image = macho_unwind_info(lsda);
+        let delta = [&[0x20u8, 12][..], &ndelta::encode(&b""[..], &image)].concat();
+        decoded(b"", &delta, ndelta::DecodeOptions::default()).unwrap();
+        let mut other = image.clone();
+        other.extend_from_slice(b"more");
+        assert_eq!(ndelta::decode(&image[..], &ndelta::encode(&image[..], &other)).unwrap(), other);
+    }
+}
+

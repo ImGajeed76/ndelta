@@ -988,8 +988,9 @@ offsets), kind 2 (regular: u16 entry offset and count at `g + 4`, `g + 6`; heade
 8-byte entries of function offset and encoding), any other kind its 4 bytes only; the LSDA
 index from the first entry's LSDA offset `a` to the last entry's `b`, `(b - a) / 8` (0 if
 `b < a`) entries of function and LSDA offset. These ranges, the 28-byte header and the index
-must all lie in the section without overlapping (empty ones aside), else the layout is
-unused. An encoding *names an FDE* if `(e & 0x0F000000)` is `0x04000000` (x86-64) or
+must all lie in the section, empty ones too (one starting past its end leaves the layout
+unused, as do offsets past the address space), without overlapping (empty ones aside), else the
+layout is unused. An encoding *names an FDE* if `(e & 0x0F000000)` is `0x04000000` (x86-64) or
 `0x03000000` (ARM64); the FDE's offset in `__eh_frame` is its low 24 bits. The *functions*,
 read from the unfiltered section with the layout, are each page's entries in index order
 (compressed: address `B +` the entry's function offset `+` its low 24 bits, encoding the
