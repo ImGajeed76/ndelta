@@ -1051,6 +1051,43 @@ fn values_kept_for_later_versions_at_any_width() {
     }
 }
 
+/// A reader interrupted by signals every other call (as a pipe may be), at either phase: the
+/// stream decoders retry, also where a checked delta's end is looked for.
+#[cfg(feature = "std")]
+#[test]
+fn stream_decoders_retry_interrupted_reads() {
+    struct Interrupted<'a> {
+        data: &'a [u8],
+        now: bool,
+    }
+    impl std::io::Read for Interrupted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.now = !self.now;
+            if self.now {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(self.data.len()).min(7);
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+    let base = lines(9, 8000);
+    let mut new = base.clone();
+    new[4000..4004].copy_from_slice(b"####");
+    for check in [false, true] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::default().check(check));
+        for now in [false, true] {
+            let mut out = Vec::new();
+            ndelta::decode_stream(&base, Interrupted { data: &delta, now }, &mut out, ndelta::DecodeOptions::default()).unwrap();
+            assert_eq!(out, new);
+            let mut out = Vec::new();
+            ndelta::decode_stream_mut(&mut base.clone(), Interrupted { data: &delta, now }, &mut out, ndelta::DecodeOptions::default()).unwrap();
+            assert_eq!(out, new);
+        }
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";

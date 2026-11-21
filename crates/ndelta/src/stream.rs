@@ -843,7 +843,7 @@ fn checked_stream(
     let mut hashed = Hashed { out, hasher: check::Hasher::default() };
     let written = decode(&mut io::Cursor::new(inner_first).chain(&mut held), &mut hashed)?;
     // The inner delta must end where the check value starts.
-    if held.read(&mut [0u8])? != 0 {
+    if read_byte(&mut held)?.is_some() {
         return Err(invalid(Error::Corrupt));
     }
     if hashed.hasher.finish().to_le_bytes() != held.held {
