@@ -233,8 +233,13 @@ mod safety {
             let o = run(&args, &stdin);
             assert_eq!(o.status.code(), Some(1), "{args:?}");
             assert!(stderr(&o).contains("fails its check"), "{}", stderr(&o));
+            assert!(stderr(&o).contains("nothing was written"), "{}", stderr(&o));
             assert!(!out.exists(), "no output file");
         }
+        // To stdout the data is written as it comes: the message says so.
+        let o = ndelta(&["decode", p(&other_base), p(&delta), "-o", "-"]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("the data written to stdout is not the new data"), "{}", stderr(&o));
         ok(&ndelta(&["decode", p(&base), p(&delta), "-o", p(&out)]));
     }
 

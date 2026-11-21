@@ -341,7 +341,11 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
             let rebuilds = (matches!(le, ndelta::Error::TooLarge) && delta_file.is_some())
                 .then(|| fs::read(delta_path).ok().and_then(|d| ndelta::decoded_len(base_len, &d).ok()))
                 .flatten();
-            return Failure::Failed(decode_error(le, (Some(base_path), delta_path), rebuilds, a.max_output));
+            let mut message = decode_error(le, (Some(base_path), delta_path), rebuilds, a.max_output);
+            if matches!(le, ndelta::Error::Mismatch) {
+                message = format!("{message}; {}", out.after_mismatch());
+            }
+            return Failure::Failed(message);
         }
         if out.write_failed() { out.failure(&e) } else { cannot_read("DELTA", delta_path, &e) }
     })?;

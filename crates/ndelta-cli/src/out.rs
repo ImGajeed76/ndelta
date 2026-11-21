@@ -118,7 +118,7 @@ pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Pa
             None => format!("{d} rebuilds more than --max-output {} bytes", thousands(limit as u64)),
         },
         ndelta::Error::UnsupportedVersion => format!("{d} is not an ndelta delta, or was made by a newer ndelta"),
-        ndelta::Error::Mismatch => format!("{d} rebuilt data that fails its check: it was made from another base, or is damaged; nothing was written"),
+        ndelta::Error::Mismatch => format!("{d} rebuilt data that fails its check: it was made from another base, or is damaged"),
         ndelta::Error::MissingFeature(f) => {
             let switch = switch_for(f);
             format!("{d} needs the '{f}' feature, which this build of ndelta leaves out: build it with that feature, or encode with {switch}")
@@ -385,6 +385,15 @@ impl Output {
             Sink::Stdout(_) => "stdout".to_owned(),
             Sink::Direct(_) => format!("{} in place", quoted(Path::new(&self.name))),
             Sink::Temp { temp, .. } => format!("{} through {}, renamed into place when complete", quoted(Path::new(&self.name)), quoted(&temp.path)),
+        }
+    }
+
+    /// What a decode that failed its check at the end (after writing everything) left here.
+    pub(crate) fn after_mismatch(&self) -> String {
+        match &self.sink {
+            Sink::Temp { .. } => "nothing was written".to_owned(),
+            Sink::Stdout(_) => "the data written to stdout is not the new data: discard it".to_owned(),
+            Sink::Direct(_) => format!("the data written to {} is not the new data: discard it", quoted(Path::new(&self.name))),
         }
     }
 

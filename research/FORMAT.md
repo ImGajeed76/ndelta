@@ -48,7 +48,8 @@ delta "starts with the version byte", read: is a core delta.
 XXH64 (seed 0) of the data the delta rebuilds, little-endian (the content checksum of zstd
 frames, RFC 8878). The decoder decodes the inner delta, which ends 4 bytes before the end,
 and refuses the result if its check value differs (a different base, or a damaged delta);
-a checked delta inside a checked delta or inside any layer, or one shorter than 5 bytes, is corrupt. A history
+a checked delta inside a checked delta or inside any layer is corrupt, and one shorter than 6
+bytes (its delta takes a byte at least) truncated. A history
 delta is checked as a whole (its references inside): each delta checks the version it
 rebuilds, also where it rebuilds an earlier version of a history. Layers' inner deltas are
 never checked deltas. A decoder that streams its output finds a mismatch only at the end,
@@ -1718,7 +1719,8 @@ the threshold chosen as the encoder chooses it, is retired (2026-11-21, never wr
 are kept for later versions), then a delta (version byte first) of the
 transformed new data against the transformed base (or the base as it is). The decoder
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
-to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3.
+to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3 here,
+and 4 or 5 where version 2 (below) comes out smaller.
 
 **Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
 `glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping;

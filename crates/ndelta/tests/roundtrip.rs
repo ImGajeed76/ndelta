@@ -1102,6 +1102,18 @@ fn container_streams_naming_later_values_are_unsupported() {
     }
 }
 
+/// A checked delta has a byte of its own, a delta (a byte at least) and 4 bytes of check
+/// value: shorter, it is truncated.
+#[test]
+fn checked_deltas_under_6_bytes_are_truncated() {
+    for len in 1..=5 {
+        let mut delta = vec![0xb0];
+        delta.resize(len, 0x02);
+        assert_eq!(ndelta::decode(&b"base"[..], &delta), Err(ndelta::Error::Truncated), "{len}");
+        assert_eq!(ndelta::decoded_len(4, &delta), Err(ndelta::Error::Truncated), "{len}");
+    }
+}
+
 #[test]
 fn output_limit_is_enforced() {
     let base = b"hello world, hello world";
