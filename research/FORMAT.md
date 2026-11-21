@@ -202,9 +202,9 @@ versions, never a change to these.
 An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
 stream trimmed after the last needed byte, missing bytes read as zero; the delta, or its
 segment's body, ends with the stream: when the last operation is decoded the decoder must have
-read every byte of it, or the delta is corrupt; the separated layout's operations alike). Each probability
-carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling at 1/16. All
-operation probabilities start from trained priors (`priors.rs`).
+read every byte of it, or the delta is corrupt; the separated layout's operations alike).
+Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
+at 1/16. All operation probabilities start from trained priors (`priors.rs`).
 
 Per position: a copy flag in a context of the last two operation classes and the class of
 the byte before (letter or `_`, digit, space/tab/newline, other). (Inline modes of the separated layout may

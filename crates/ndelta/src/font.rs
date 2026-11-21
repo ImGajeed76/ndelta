@@ -1815,6 +1815,17 @@ mod tests {
         (delta[..head].to_vec(), delta[head..head + map.len].to_vec(), delta[head + map.len..].to_vec())
     }
 
+    /// A run's base glyph past 63 bits is corrupt, not an overflow (review 2, finding 16: it
+    /// panicked in debug builds).
+    #[test]
+    fn glyph_map_base_past_63_bits_is_corrupt() {
+        let mut m = Vec::new();
+        for v in [10, 1, 1, u64::MAX - 1, 1] {
+            write_varint(&mut m, v);
+        }
+        assert!(matches!(GlyphMap::read(&m, 1000), Err(Error::Corrupt)));
+    }
+
     fn map_bytes(glyphs: usize, runs: &[(usize, i64, usize)]) -> Vec<u8> {
         let mut m = Vec::new();
         write_varint(&mut m, glyphs as u64);

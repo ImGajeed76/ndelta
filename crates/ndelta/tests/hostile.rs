@@ -163,37 +163,52 @@ fn declared_lengths_are_not_allocated() {
     }
 }
 
-/// Container pieces whose PNG chunk framing (12 bytes a chunk, never in the delta) adds up to
-/// more than the declared length are refused before any is rebuilt (finding 2: each piece's
-/// count fit the length alone, and the pieces were rebuilt, each up to the output limit, before
-/// their total was compared with it).
+/// A container delta (scan flags PNG and zlib) of `new_len` bytes from nothing whose streams are
+/// PNG pieces (kind 4, no gap, no plain text) with these own bytes.
+fn png_delta(new_len: u64, pieces: &[Vec<u8>]) -> Vec<u8> {
+    let mut delta = vec![0x40, 12];
+    for v in [new_len, pieces.len() as u64] {
+        varint(&mut delta, v);
+    }
+    for piece in pieces {
+        delta.extend_from_slice(&[0, 4, 0]);
+        varint(&mut delta, piece.len() as u64);
+    }
+    delta.extend_from_slice(&ndelta::encode_with(&b""[..], &pieces.concat(), ndelta::Options::level(1)));
+    delta
+}
+
+/// A PNG piece's own bytes: `count` IDAT chunks, all empty but the last of `last` bytes, a zlib
+/// header and zlib's default settings (the empty plain text deflated).
+fn png_piece(count: u64, last: u64) -> Vec<u8> {
+    let mut piece = Vec::new();
+    varint(&mut piece, count << 1 | 1);
+    varint(&mut piece, 0);
+    varint(&mut piece, last);
+    piece.extend_from_slice(&[0x78, 0x9c, 0x06, 0x67]);
+    piece
+}
+
+/// PNG chunk framing (12 bytes a chunk, never in the delta) is allocated only within the declared
+/// length, and pieces whose framing adds up to more than it are refused before any is rebuilt
+/// (finding 2: one piece of about 2^60 empty chunks overflowed a capacity, a release panic; eight
+/// pieces each of the output limit's worth were rebuilt, 8 GiB, before their total was compared).
+/// The last chunk's length is tried over every length an empty zlib stream may take.
 #[cfg(feature = "containers")]
 #[test]
 fn png_framing_fits_the_declared_length() {
-    let new_len = 1_000_000_000u64;
-    let mut sizes = Vec::new();
-    // Uniform sizes: count n/12 - 1, all 0, the last 0.
-    varint(&mut sizes, ((new_len / 12 - 1) << 1) | 1);
-    sizes.extend_from_slice(&[0, 0, 0x78, 0x01]);
-    // Scan flags PNG and zlib; two streams, each: gap 0, kind 4 (a PNG's), no plain text, the
-    // chunk sizes and zlib header its own bytes.
-    let mut delta = vec![0x40, 12];
-    for v in [new_len, 2] {
-        varint(&mut delta, v);
-    }
-    for _ in 0..2 {
-        delta.extend_from_slice(&[0, 4, 0]);
-        varint(&mut delta, sizes.len() as u64);
-    }
-    let body = sizes.repeat(2);
-    delta.extend_from_slice(&ndelta::encode_with(&b""[..], &body, ndelta::Options::level(1)));
-    for options in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(1 << 30)] {
-        for r in every(b"", &delta, options) {
-            assert_eq!(r, Err(ndelta::Error::Corrupt));
+    let huge = usize::MAX as u64 - 12;
+    let limit = 1u64 << 30;
+    for last in 6..=16 {
+        for r in every(b"", &png_delta(huge, &[png_piece(huge / 12 - 1, last)]), ndelta::DecodeOptions::default()) {
+            assert!(r.is_err(), "{last}: {r:?}");
+        }
+        let eight = png_delta(limit, &vec![png_piece(limit / 12 - 1, last); 8]);
+        for r in every(b"", &eight, ndelta::DecodeOptions::default().max_output(1 << 30)) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt), "{last}");
         }
     }
 }
-
 
 /// A thin x86-64 Mach-O image whose `__TEXT,__unwind_info` (40 bytes, version 1) has a
 /// one-entry first-level index (function offset 0, no page) whose LSDA index offset is `lsda`.
@@ -230,7 +245,6 @@ fn unwind_tables_outside_their_section_are_left_alone() {
         assert_eq!(ndelta::decode(&image[..], &ndelta::encode(&image[..], &other)).unwrap(), other);
     }
 }
-
 
 /// `lines` lines of words picked by a xorshift from `seed`.
 fn text(seed: u64, lines: usize) -> Vec<u8> {
@@ -310,7 +324,6 @@ fn range_coded_streams_end_where_their_decoder_does() {
     assert!(layouts.len() > 1, "{layouts:?}");
 }
 
-
 /// A `0x90` delta is one zstd frame as FORMAT.md has it, to every entry point: a skippable frame,
 /// a frame without its content size or with a dictionary ID field is corrupt, inside filter 8
 /// too (where streams read the inner delta's length first); a frame larger than the output limit
@@ -333,7 +346,6 @@ fn zstd_layers_are_one_frame_with_its_size() {
     }
 }
 
-
 /// A segmented delta's entry body longer than its cap (`2 * (1 << log) + 2^20` bytes a segment)
 /// is corrupt to every entry point (finding 7: the cap held in streams only).
 #[test]
@@ -350,8 +362,6 @@ fn segment_bodies_are_capped_on_every_path() {
         assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{extra}");
     }
 }
-
-
 
 /// `describe` refuses what `decoded_len` refuses (finding 11b): a filter 5 layer whose container
 /// wraps a checked delta, a splice whose header does not parse.
@@ -410,7 +420,8 @@ fn font_lengths_and_versions_read_alike_on_every_target() {
 }
 
 /// A font v2 glyph map whose base glyph is past 63 bits is corrupt, not an overflow (finding 16:
-/// it panicked in debug builds).
+/// it panicked in debug builds), also where the map is read without a base font (the check of
+/// layers inside layers reads it before the base is looked at).
 #[cfg(feature = "fonts")]
 #[test]
 fn glyph_map_positions_do_not_overflow() {
@@ -421,7 +432,6 @@ fn glyph_map_positions_do_not_overflow() {
     delta.extend_from_slice(&core());
     assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
-
 
 /// A reserved map kind of filter 5 is an unsupported version, whatever stream it names
 /// (finding 12: one past the base's streams gave Corrupt).
