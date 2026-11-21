@@ -874,6 +874,36 @@ fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Vec<
 /// candidates are walked up to the one after the last the list names; the memory taken is in
 /// proportion to the list.
 fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<Vec<core::ops::Range<usize>>, Error> {
+    let flips = skip_flips(delta, pos)?;
+    let mut ranges = Vec::new();
+    let mut candidates = Candidates::new(base, scan);
+    let (mut f, mut j, mut start) = (0, 0, None);
+    while f < flips.len() {
+        let Some(c) = candidates.next() else {
+            // Past the last candidate: only a flip at the count of candidates is valid.
+            if flips[f..].iter().any(|&at| at != j) {
+                return Err(Error::Corrupt);
+            }
+            break;
+        };
+        if flips[f] == j {
+            match start.take() {
+                Some(from) => ranges.push(from..c),
+                None => start = Some(c),
+            }
+            f += 1;
+        }
+        j += 1;
+    }
+    if let Some(from) = start {
+        ranges.push(from..base.len());
+    }
+    Ok(ranges)
+}
+
+/// The skip list of a container header as the candidate indexes where the mark changes, from
+/// kept at the first (no base needed: [`read_skips`] matches them with the base's candidates).
+fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<Vec<usize>, Error> {
     let head = read_varint_at(delta, pos)?;
     let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
     // Each entry takes a byte at least.
@@ -911,30 +941,7 @@ fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<
             flips.push(at);
         }
     }
-    let mut ranges = Vec::new();
-    let mut candidates = Candidates::new(base, scan);
-    let (mut f, mut j, mut start) = (0, 0, None);
-    while f < flips.len() {
-        let Some(c) = candidates.next() else {
-            // Past the last candidate: only a flip at the count of candidates is valid.
-            if flips[f..].iter().any(|&at| at != j) {
-                return Err(Error::Corrupt);
-            }
-            break;
-        };
-        if flips[f] == j {
-            match start.take() {
-                Some(from) => ranges.push(from..c),
-                None => start = Some(c),
-            }
-            f += 1;
-        }
-        j += 1;
-    }
-    if let Some(from) = start {
-        ranges.push(from..base.len());
-    }
-    Ok(ranges)
+    Ok(flips)
 }
 
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
@@ -2461,7 +2468,9 @@ pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
     if delta.first() == Some(&CONTAINER_SCAN_BYTE) {
         read_varint_at(delta, &mut pos)?;
     }
-    read_usize(delta, &mut pos)
+    let len = read_usize(delta, &mut pos)?;
+    crate::layers::check_inner(crate::layers::Kind::Container, inner(delta)?)?;
+    Ok(len)
 }
 
 /// The scan a container delta names, and where its header goes on.
@@ -2528,13 +2537,38 @@ pub(crate) fn decode(
     if new_len > limit {
         return Err(Error::TooLarge);
     }
-    let count = read_usize(delta, &mut pos)?;
+    let manifest = read_manifest(delta, &mut pos, scan)?;
+    let skips = if scan.skips { read_skips(delta, &mut pos, base, scan)? } else { Vec::new() };
+    let body = delta.get(pos..).ok_or(Error::Truncated)?;
+    crate::layers::check_inner(crate::layers::Kind::Container, body)?;
+    decode_body(base, (scan, new_len, &manifest, &skips), body, remaps)
+}
+
+/// The inner delta of a container delta, its header read without the base (the skip list's
+/// entries stepped over as read).
+pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
+    let (scan, mut pos) = read_scan(delta)?;
+    read_usize(delta, &mut pos)?;
+    read_manifest(delta, &mut pos, scan)?;
+    if scan.skips {
+        skip_flips(delta, &mut pos)?;
+    }
+    delta.get(pos..).ok_or(Error::Truncated)
+}
+
+/// A stream of a container header's manifest: the gap before it, its kind, its plain length and
+/// its corrections' length.
+type Entry = (usize, Kind, usize, usize);
+
+/// The manifest of a container header ([`Entry`] per stream).
+fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>, Error> {
+    let count = read_usize(delta, pos)?;
     let mut manifest = Vec::new();
     for _ in 0..count {
-        let gap = read_usize(delta, &mut pos)?;
+        let gap = read_usize(delta, pos)?;
         let kind = {
-            let kind = *delta.get(pos).ok_or(Error::Truncated)?;
-            pos += 1;
+            let kind = *delta.get(*pos).ok_or(Error::Truncated)?;
+            *pos += 1;
             match kind {
                 // preflate's corrections, which older encoders wrote: not rebuilt any more; and
                 // kinds kept for later versions.
@@ -2551,16 +2585,25 @@ pub(crate) fn decode(
                 _ => return Err(Error::Corrupt),
             }
         };
-        let plain = read_usize(delta, &mut pos)?;
-        let corrections = read_usize(delta, &mut pos)?;
+        let plain = read_usize(delta, pos)?;
+        let corrections = read_usize(delta, pos)?;
         manifest.push((gap, kind, plain, corrections));
-        if pos > delta.len() {
+        if *pos > delta.len() {
             return Err(Error::Truncated);
         }
     }
-    let skips = if scan.skips { read_skips(delta, &mut pos, base, scan)? } else { Vec::new() };
+    Ok(manifest)
+}
+
+/// [`decode`] after the header: `body` is the inner delta.
+fn decode_body(
+    base: &[u8],
+    (scan, new_len, manifest, skips): (Scan, usize, &[Entry], &[core::ops::Range<usize>]),
+    body: &[u8],
+    remaps: &[RemapTable<'_>],
+) -> Result<Vec<u8>, Error> {
     let threads = crate::decode_cores();
-    let mut base_streams = streams(base, scan, threads, None, &skips);
+    let mut base_streams = streams(base, scan, threads, None, skips);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
@@ -2573,11 +2616,7 @@ pub(crate) fn decode(
     }
     // The same bound as the scan's (`Scan::big` raises it).
     let (_, max_plain) = limits(scan);
-    let body = crate::decode_one_mut(
-        &mut base_plain,
-        delta.get(pos..).ok_or(Error::Truncated)?,
-        max_plain.saturating_add(new_len),
-    )?;
+    let body = crate::decode_one_mut(&mut base_plain, body, max_plain.saturating_add(new_len))?;
     let corrections_len = manifest
         .iter()
         .try_fold(0usize, |sum, m| sum.checked_add(m.3))
@@ -2588,7 +2627,7 @@ pub(crate) fn decode(
         .ok_or(Error::Corrupt)?;
     let mut pieces: Vec<Piece> = Vec::with_capacity(manifest.len());
     let (mut at, mut corrections_at) = (0usize, split);
-    for (gap, kind, plain, correction) in manifest {
+    for &(gap, kind, plain, correction) in manifest {
         let raw = at..at.checked_add(gap).ok_or(Error::Corrupt)?;
         let plain = raw.end..raw.end.checked_add(plain).ok_or(Error::Corrupt)?;
         if plain.end > split {

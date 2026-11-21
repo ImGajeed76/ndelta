@@ -1267,6 +1267,7 @@ fn decode_v2(base: &[u8], data: &[u8], len: usize, base_run: usize, spare: &mut 
         copied += run;
     }
     let t_base = transform_subset(base, &sb, base_run, &outside).ok_or(Error::Corrupt)?;
+    crate::layers::check_inner(crate::layers::Kind::Font, &data[map.len..])?;
     let t = crate::decode_one_with(&t_base, &data[map.len..], transformed_limit(len), spare)?;
     drop(t_base);
     let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)))?;
@@ -1387,7 +1388,18 @@ fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
 
 /// The length of the data a font delta rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
+    crate::layers::check_inner(crate::layers::Kind::Font, inner(delta)?)?;
     Ok(header(delta)?.0)
+}
+
+/// The inner delta of a font delta (after version 2's glyph map, read without the base: the
+/// map's length is its syntax's).
+pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
+    let (_, base, inner) = header(delta)?;
+    if base < V2_MODE {
+        return Ok(inner);
+    }
+    Ok(&inner[GlyphMap::read(inner, usize::MAX)?.len..])
 }
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.
@@ -1411,6 +1423,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
             t_base = transform_with(base, Some(base_run)).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
+        crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
         (crate::decode_one_with(base, inner, transformed_limit(len), spare)?, base.len())
     };
     #[cfg(not(feature = "knobs"))]

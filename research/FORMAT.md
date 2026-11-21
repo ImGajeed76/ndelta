@@ -60,6 +60,24 @@ off by default), for any size of new data, and never otherwise. They are for del
 sent without a hash of their own: 5 bytes, and 0.05 ms per MB of output to decode. The value is
 at the end so that an encoder reading the new data once, as it codes it, can write it.
 
+## Layers inside layers
+
+A layer's inner delta (the delta it wraps) is any delta this document lists, except: a checked
+delta (above); a history layer or reference (those stand outside every other layer, below); and
+a layer of a kind that already wraps it. On the way from a delta to its innermost core delta
+each of these kinds stands at most once: filter 8, filter 14 (never around filter 8), the
+container layer (filter 5 and the container delta it holds count as one), the base64 layer, the
+font layer, and an archive entry of a segmented delta (whose delta is a delta of its own under
+the same rule). The other filters (filter 10 included) and the word layer wrap a core delta
+only, and level 0, the zstd frame and core deltas wrap nothing. A delta that breaks this is
+corrupt. Decoders check it, with the same reading of each layer's header, before they decode
+an inner delta, so that no nesting can take more than a fixed depth.
+
+Encoders write a layer's inner delta with that layer, and every layer around it, switched off,
+so what they write nests at most this deep: checked delta, history, filter 8, filter 14, an
+archive entry, the container layer, the base64 layer, the font layer, the word layer or a
+filter, and the core delta; in practice three or four.
+
 ## Header
 
 A core delta's first byte tells the two kinds apart.
@@ -1070,7 +1088,7 @@ this filter first, then the other; undone the other first.
 **Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table
 four varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), then the inner delta:
 any delta of this format against the same base except another filter 8 one (its first bytes
-`0x20` and varint 8 are refused). Decoding: decode the inner delta; in its result, table `k`
+`0x20` and varint 8 are refused) or another the grammar of layers inside layers refuses. Decoding: decode the inner delta; in its result, table `k`
 has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots = start + limit + gap`, and
 slot `i` becomes the SHA-256 of the bytes from `start + i * 2^page_log` to the next page or to
 `start + limit`, whichever comes first. The data hashed and the slots of all tables must lie
@@ -1090,7 +1108,7 @@ modelled slowdown of hashing (about 12 cycles a byte on one core); levels 4-6 al
 
 **Filter 14 (call-site tables)**: `0x20`, varint 14, varint `len`, `len` bytes: the rows' delta,
 then the inner delta: any delta of this format against the same base except a filter 8 or 14
-one. Inside filter 8 (whose hashes are of the final data). The rows' delta is a core delta (its
+one or another the grammar of layers inside layers refuses. Inside filter 8 (whose hashes are of the final data). The rows' delta is a core delta (its
 first byte's low bit set, or low bits `10`) against the rows of all the base's call-site tables
 (below); it gives varint `count`, `count` varints (each the gap from the index after the
 previous one, the first from 0: the indices, rising, of the tables taken among the result's
@@ -1612,8 +1630,8 @@ into lines of the line length joined by the separator (one line if the length is
 **Delta:** `0x70`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
 of the new data before the run since the previous run's end, decoded length, line length (0:
 one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`, others
-kept for later versions; 0 exactly when the line length is 0). Then an ordinary delta (any version byte above) of the decoded new
-data against the decoded base. Decoding: rebuild the decoded new data, then copy its bytes
+kept for later versions; 0 exactly when the line length is 0). Then a delta of the decoded new
+data against the decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data, then copy its bytes
 between runs and write each run's decoded bytes in its layout; the result must be `new_len`
 bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
 the new data, and only if it gives the smaller delta.
@@ -1699,9 +1717,9 @@ is a history as it stands.
 
 **Delta:** `0x08`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made
 against are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner
-delta: any delta but this layer, against those versions joined end to end in that order
+delta: any delta but this layer or a reference, against those versions joined end to end in that order
 (nearest first). A delta starting with a reference byte (`j << 3 | 0b100`, `j` 0-31) is one against the single
-version `j + 2` back, and its inner delta (any delta) follows. The byte alone (nothing after
+version `j + 2` back, and its inner delta (any delta but a history layer or reference) follows. The byte alone (nothing after
 it): the new data is that version itself. A decoder given fewer than `b_c` versions before the delta refuses it and
 reports `b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
 
@@ -1716,7 +1734,7 @@ version 1 back. The fingerprints are the encoder's choice, not part of the forma
 `0x80`, a varint of the new data's length, a varint for the base (0: as it is; 2 or 3:
 transformed too, with that repeat threshold; 4 or 5: version 2, below; 1, transformed with
 the threshold chosen as the encoder chooses it, is retired (2026-11-21, never written); others
-are kept for later versions), then a delta (version byte first) of the
+are kept for later versions), then a delta ("Layers inside layers" says which) of the
 transformed new data against the transformed base (or the base as it is). The decoder
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
 to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3 here,
@@ -1774,7 +1792,7 @@ After the base varint (4 + the base's repeat threshold − 2):
    its base glyph minus its new glyph, zigzag-coded (`(d << 1) ^ (d >> 63)`), and a varint
    length (at least 1). A run's glyphs are the base's glyphs `base .. base + length` byte for
    byte (their `glyf` bytes as `loca` delimits them). Runs end inside both fonts;
-3. a delta (version byte first) of the new font's reduced transformed form against the base's.
+3. a delta (as for version 1) of the new font's reduced transformed form against the base's.
 
 The **reduced transformed form** of a font for a set of its glyphs is the transformed form above
 with the glyph count field set to the number of glyphs in the set, `loca` rebuilt (flag bit 1

@@ -92,6 +92,10 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
         return Ok((vec![1], delta));
     }
     if delta[0] != HISTORY_BYTE {
+        // Its inner delta is any but another history layer or reference, as the layer's.
+        if is_layer(&delta[1..]) {
+            return Err(Error::Corrupt);
+        }
         return Ok((vec![usize::from(delta[0] >> 3) + 2], &delta[1..]));
     }
     let mut at = 1;

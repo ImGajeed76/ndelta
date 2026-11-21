@@ -38,6 +38,7 @@ mod cm;
 mod codec;
 mod callsite;
 mod check;
+mod layers;
 mod codesign;
 #[cfg(feature = "jvm")]
 mod dex;
@@ -1354,83 +1355,103 @@ pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
 }
 
 /// [`decoded_len`] of a delta without a check value: a layer's inner delta, which never has one.
-pub(crate) fn inner_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
-    if delta.first() == Some(&font::FONT_BYTE) {
-        #[cfg(feature = "fonts")]
-        return font::decoded_len(delta);
-        #[cfg(not(feature = "fonts"))]
-        return Err(Error::MissingFeature("fonts"));
-    }
-    if delta.first() == Some(&words::WORDS_BYTE) {
-        #[cfg(feature = "words")]
-        return words::decoded_len(base_len, delta);
-        #[cfg(not(feature = "words"))]
-        return Err(Error::MissingFeature("words"));
-    }
-    if delta.first() == Some(&BASE64_BYTE) {
-        #[cfg(feature = "base64")]
-        return base64::decoded_len(delta);
-        #[cfg(not(feature = "base64"))]
-        return Err(Error::MissingFeature("base64"));
-    }
-    if delta.first() == Some(&ZSTD_AFTER_BYTE) {
-        #[cfg(feature = "zstd")]
-        return ndelta_zstd::content_size(&delta[1..])
-            .ok()
-            .flatten()
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(Error::Corrupt);
-        #[cfg(not(feature = "zstd"))]
-        return Err(Error::MissingFeature("zstd"));
-    }
-    if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
-        let (choice, inner) = filter::split(rest)?;
-        let choice = choice.filter;
-        if choice == filter::CONTAINER_REMAPS {
-            #[cfg(feature = "containers")]
-            return container::decoded_len(container::split_remaps(inner)?.1);
-            #[cfg(not(feature = "containers"))]
+pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Error> {
+    // A loop over the layers that wrap another delta (filters 8 and 14, the history layer), each
+    // inner delta checked as its decoder checks it ([`layers::check_inner`]).
+    loop {
+        if delta.first() == Some(&font::FONT_BYTE) {
+            #[cfg(feature = "fonts")]
+            return font::decoded_len(delta);
+            #[cfg(not(feature = "fonts"))]
+            return Err(Error::MissingFeature("fonts"));
+        }
+        if delta.first() == Some(&words::WORDS_BYTE) {
+            #[cfg(feature = "words")]
+            {
+                // Its inner delta is a core delta, as its decoder requires.
+                if !words::inner(delta)?.first().is_some_and(|&b| is_core(b)) {
+                    return Err(Error::Corrupt);
+                }
+                return words::decoded_len(base_len, delta);
+            }
+            #[cfg(not(feature = "words"))]
+            return Err(Error::MissingFeature("words"));
+        }
+        if delta.first() == Some(&BASE64_BYTE) {
+            #[cfg(feature = "base64")]
+            return base64::decoded_len(delta);
+            #[cfg(not(feature = "base64"))]
+            return Err(Error::MissingFeature("base64"));
+        }
+        if delta.first() == Some(&ZSTD_AFTER_BYTE) {
+            #[cfg(feature = "zstd")]
+            return ndelta_zstd::content_size(&delta[1..])
+                .ok()
+                .flatten()
+                .and_then(|len| usize::try_from(len).ok())
+                .ok_or(Error::Corrupt);
+            #[cfg(not(feature = "zstd"))]
+            return Err(Error::MissingFeature("zstd"));
+        }
+        if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
+            let (choice, inner) = filter::split(rest)?;
+            match choice.filter {
+                filter::CONTAINER_REMAPS => {
+                    #[cfg(feature = "containers")]
+                    return container::decoded_len(container::split_remaps(inner)?.1);
+                    #[cfg(not(feature = "containers"))]
+                    return Err(Error::MissingFeature("containers"));
+                }
+                filter::MACHO_SIGNATURE | callsite::CALL_SITES => delta = filter_inner(choice.filter, inner)?,
+                f => return core_len(base_len, versioned(filter_inner(f, inner)?)?),
+            }
+            continue;
+        }
+        if history::is_layer(delta) {
+            let (back, inner) = history::refs(delta)?;
+            match back[..] {
+                [1] => delta = inner,
+                _ => return Err(Error::NeedsEarlier(*back.last().unwrap_or(&1))),
+            }
+            continue;
+        }
+        if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
+            return raw::decoded_len(base_len, delta);
+        }
+        #[cfg(feature = "containers")]
+        if container::is_layer(delta) {
+            return container::decoded_len(delta);
+        }
+        #[cfg(not(feature = "containers"))]
+        if container_layer(delta) {
             return Err(Error::MissingFeature("containers"));
         }
-        let inner = if choice == filter::DEX_OFFSETS {
+        return core_len(base_len, versioned(delta)?);
+    }
+}
+
+/// The delta a filter's delta `inner` (after its filter number `filter`, not 5) wraps, checked as
+/// its decoder checks it: filters 8 and 14 any delta the layer grammar allows
+/// ([`layers::check_inner`]), the others (after filter 10's maps) a core delta.
+fn filter_inner(filter: u64, inner: &[u8]) -> Result<&[u8], Error> {
+    let inner = match filter {
+        filter::MACHO_SIGNATURE => return Ok(signed_inner(inner)?.1),
+        callsite::CALL_SITES => return Ok(call_sites_inner(inner)?.1),
+        filter::DEX_OFFSETS => {
             let (len, used) = read_varint(inner)?;
             let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
             inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
-        } else if choice == filter::MACHO_SIGNATURE {
-            codesign::read(inner)?.1
-        } else if choice == callsite::CALL_SITES {
-            callsite::split(inner)?.1
-        } else {
-            inner
-        };
-        return inner_len(base_len, inner);
-    }
-    if history::is_layer(delta) {
-        let (back, inner) = history::refs(delta)?;
-        return match back[..] {
-            [1] => inner_len(base_len, inner),
-            _ => Err(Error::NeedsEarlier(*back.last().unwrap_or(&1))),
-        };
-    }
-    if matches!(delta.first(), Some(&(raw::RAW_BYTE | raw::SEGMENTED_BYTE))) {
-        return raw::decoded_len(base_len, delta);
-    }
-    #[cfg(feature = "containers")]
-    if container::is_layer(delta) {
-        return container::decoded_len(delta);
-    }
-    #[cfg(not(feature = "containers"))]
-    if container_layer(delta) {
-        return Err(Error::MissingFeature("containers"));
-    }
-    core_len(base_len, versioned(delta)?)
+        }
+        _ => inner,
+    };
+    if inner.first().is_some_and(|&b| is_core(b)) { Ok(inner) } else { Err(Error::Corrupt) }
 }
 
 /// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
 /// outermost layer first, the cargo features those layers need in a decoder (beyond the core),
 /// and how many earlier versions it reads (1: the base alone). The layers inside a font, word,
-/// base64, zstd or container layer are not looked into; a delta made from `base_len` bytes is
-/// described.
+/// base64, zstd or container layer are not described, but checked as the decoders check them
+/// (FORMAT.md, "Layers inside layers"); a delta made from `base_len` bytes is described.
 ///
 /// # Errors
 ///
@@ -1460,6 +1481,8 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
         if let Some((name, feature)) = outer {
             layers.push(name.into());
             need(&mut features, feature);
+            // Not looked into, but checked as the decoders check what it wraps.
+            inner_len(base_len, d)?;
             break;
         }
         if first == filter::FILTER_BYTE {
@@ -1486,18 +1509,10 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
                 need(&mut features, "jvm");
                 break;
             }
-            d = if f == filter::DEX_OFFSETS {
+            if f == filter::DEX_OFFSETS {
                 need(&mut features, "jvm");
-                let (len, used) = read_varint(inner)?;
-                let len = usize::try_from(len).map_err(|_| Error::Corrupt)?;
-                inner.get(used.saturating_add(len)..).ok_or(Error::Truncated)?
-            } else if f == filter::MACHO_SIGNATURE {
-                codesign::read(inner)?.1
-            } else if f == callsite::CALL_SITES {
-                callsite::split(inner)?.1
-            } else {
-                inner
-            };
+            }
+            d = filter_inner(f, inner)?;
             continue;
         }
         if history::is_layer(d) {
@@ -1505,6 +1520,10 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             back = back.max(refs.iter().copied().max().unwrap_or(1));
             let refs: Vec<String> = refs.iter().map(|r| alloc::format!("{r}")).collect();
             layers.push(alloc::format!("history (versions {} back)", refs.join(", ")));
+            // A reference alone: the new data is that version itself.
+            if inner.is_empty() {
+                break;
+            }
             d = inner;
             continue;
         }
@@ -3354,6 +3373,7 @@ fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<
         .and_then(|s| cursor.checked_add(s))
         .filter(|&e| e <= base.len())
         .ok_or(Error::Corrupt)?;
+    layers::check_inner(layers::Kind::Archive, &body[used..])?;
     decode_one(&base[cursor..end], &body[used..], len)
 }
 
@@ -3367,7 +3387,7 @@ pub(crate) fn archive_segments(base_len: usize, body: &[u8], len: usize, cursor:
     let (slice, used) = read_varint(body).ok()?;
     let end = usize::try_from(slice).ok().and_then(|s| cursor.checked_add(s)).filter(|&e| e <= base_len)?;
     let delta = &body[used..];
-    if delta.first()? & 3 != 0b10 {
+    if delta.first()? & 3 != 0b10 || layers::check_inner(layers::Kind::Archive, delta).is_err() {
         return None;
     }
     let (head, used) = read_varint(delta).ok()?;
@@ -3678,9 +3698,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
 /// may be any other.
 pub(crate) fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8]), Error> {
     let (tables, inner) = codesign::read(delta)?;
-    if inner.first() == Some(&filter::FILTER_BYTE) && read_varint(&inner[1..])?.0 == filter::MACHO_SIGNATURE {
-        return Err(Error::Corrupt);
-    }
+    layers::check_inner(layers::Kind::Signed, inner)?;
     Ok((tables, inner))
 }
 
@@ -3688,11 +3706,7 @@ pub(crate) fn signed_inner(delta: &[u8]) -> Result<(Vec<codesign::Table>, &[u8])
 /// any other but the code signature filter's or another of these (those come outside it).
 fn call_sites_inner(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let (rows, inner) = callsite::split(delta)?;
-    if inner.first() == Some(&filter::FILTER_BYTE)
-        && matches!(read_varint(&inner[1..])?.0, filter::MACHO_SIGNATURE | callsite::CALL_SITES)
-    {
-        return Err(Error::Corrupt);
-    }
+    layers::check_inner(layers::Kind::CallSites, inner)?;
     Ok((rows, inner))
 }
 

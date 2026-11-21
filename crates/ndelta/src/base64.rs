@@ -555,7 +555,14 @@ fn header(delta: &[u8]) -> Result<Header, Error> {
 
 /// The size of the data a delta of this layer rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    Ok(header(delta)?.new_len)
+    let h = header(delta)?;
+    crate::layers::check_inner(crate::layers::Kind::Base64, &delta[h.inner..])?;
+    Ok(h.new_len)
+}
+
+/// The inner delta of a delta of this layer.
+pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
+    Ok(&delta[header(delta)?.inner..])
 }
 
 /// Decodes a delta of this layer against `base`.
@@ -564,6 +571,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     if h.new_len > limit {
         return Err(Error::TooLarge);
     }
+    crate::layers::check_inner(crate::layers::Kind::Base64, &delta[h.inner..])?;
     let expanded_base = expand(base, &runs(base));
     let expanded = crate::decode_one_with(&expanded_base, &delta[h.inner..], h.new_len, spare)?;
     let mut out = Vec::with_capacity(h.new_len);

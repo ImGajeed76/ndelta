@@ -802,14 +802,19 @@ pub(crate) fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error>
     usize::try_from(base_len as i128 + diff).map_err(|_| Error::Corrupt)
 }
 
+/// The inner delta of a delta of this layer (after its size difference).
+pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
+    let (_, used) = read_varint(delta.get(1..).ok_or(Error::Truncated)?)?;
+    Ok(&delta[1 + used..])
+}
+
 /// Decodes a delta of this layer against `base`.
 pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     let len = decoded_len(base.len(), delta)?;
     if len > limit {
         return Err(Error::TooLarge);
     }
-    let (_, used) = read_varint(&delta[1..])?;
-    let inner = &delta[1 + used..];
+    let inner = inner(delta)?;
     // The inner delta is a core delta (the layer is not nested).
     if !inner.first().is_some_and(|&b| crate::is_core(b)) {
         return Err(Error::Corrupt);

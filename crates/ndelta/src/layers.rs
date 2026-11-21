@@ -1,0 +1,119 @@
+//! The grammar of layers inside layers (FORMAT.md, "Layers inside layers"): what a layer's inner
+//! delta may be. Each layer checks the layers below it before it decodes its inner delta, with
+//! the same splits its decoder uses, in a loop: a delta that breaks the grammar is corrupt before
+//! anything recurses, so hostile nesting cannot exhaust the stack.
+
+use crate::prelude::*;
+use crate::{Error, filter, read_varint};
+
+/// A layer kind that may stand once on the way from a delta to its innermost core delta.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// Filter 8 (the page hashes of code signatures): outside filter 14.
+    Signed = 1,
+    /// Filter 14 (call-site tables).
+    CallSites = 2,
+    /// The container layer (`0x40`), and filter 5 around it.
+    Container = 4,
+    Base64 = 8,
+    Font = 16,
+    /// A segmented delta's archive entry.
+    Archive = 32,
+}
+
+/// Checks `inner`, the inner delta of a layer of `kind`, and the layers below it: none of them a
+/// checked delta, a history layer or reference, or a kind already open above it; filter 8 not
+/// below filter 14; ordinary filters, filter 10 and the word layer around a core delta only.
+/// Headers that do not parse are left to the decoders, which refuse them as they always did.
+pub(crate) fn check_inner(kind: Kind, inner: &[u8]) -> Result<(), Error> {
+    let mut stack = vec![(inner, kind as u8)];
+    while let Some((delta, open)) = stack.pop() {
+        let Some(&first) = delta.first() else { continue };
+        match first {
+            crate::check::CHECK_BYTE => return Err(Error::Corrupt),
+            _ if crate::history::is_layer(delta) => return Err(Error::Corrupt),
+            filter::FILTER_BYTE => {
+                let (choice, rest) = filter::split(&delta[1..])?;
+                match choice.filter {
+                    filter::MACHO_SIGNATURE if open & Kind::CallSites as u8 != 0 => return Err(Error::Corrupt),
+                    filter::MACHO_SIGNATURE => stack.push(open_as(open, Kind::Signed, crate::codesign::read(rest)?.1)?),
+                    crate::callsite::CALL_SITES => stack.push(open_as(open, Kind::CallSites, crate::callsite::split(rest)?.1)?),
+                    #[cfg(feature = "containers")]
+                    filter::CONTAINER_REMAPS => {
+                        let container = crate::container::split_remaps(rest)?.1;
+                        stack.push(open_as(open, Kind::Container, crate::container::inner(container)?)?);
+                    }
+                    #[cfg(not(feature = "containers"))]
+                    filter::CONTAINER_REMAPS => {}
+                    filter::DEX_OFFSETS => {
+                        let (len, used) = read_varint(rest)?;
+                        let maps = usize::try_from(len).ok().and_then(|len| used.checked_add(len)).ok_or(Error::Corrupt)?;
+                        core_only(rest.get(maps..).ok_or(Error::Truncated)?)?;
+                    }
+                    _ => core_only(rest)?,
+                }
+            }
+            #[cfg(feature = "containers")]
+            _ if crate::container::is_layer(delta) => stack.push(open_as(open, Kind::Container, crate::container::inner(delta)?)?),
+            #[cfg(feature = "base64")]
+            crate::BASE64_BYTE => stack.push(open_as(open, Kind::Base64, crate::base64::inner(delta)?)?),
+            #[cfg(feature = "fonts")]
+            crate::font::FONT_BYTE => stack.push(open_as(open, Kind::Font, crate::font::inner(delta)?)?),
+            #[cfg(feature = "words")]
+            crate::words::WORDS_BYTE => core_only(crate::words::inner(delta)?)?,
+            _ => {
+                for entry in archive_entries(delta) {
+                    stack.push(open_as(open, Kind::Archive, entry)?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `at` with `kind` open as well, unless it is open already.
+fn open_as(open: u8, kind: Kind, at: &[u8]) -> Result<(&[u8], u8), Error> {
+    if open & kind as u8 != 0 { Err(Error::Corrupt) } else { Ok((at, open | kind as u8)) }
+}
+
+/// Refuses `inner` unless it is a core delta.
+fn core_only(inner: &[u8]) -> Result<(), Error> {
+    if inner.first().is_some_and(|&b| crate::is_core(b)) { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+/// The deltas of the archive entries of `delta` if it is a segmented core delta (after each
+/// entry's base slice length), read as [`crate::segment_parts`] reads the entries, to the end of
+/// the data (a valid delta's entries end there); none where the entries do not parse.
+fn archive_entries(delta: &[u8]) -> Vec<&[u8]> {
+    let mut entries = Vec::new();
+    let Ok(body) = crate::versioned(delta) else { return entries };
+    if body.first().is_none_or(|&b| b & 3 != 0b10) {
+        return entries;
+    }
+    let mut pos = 0;
+    let next = |pos: &mut usize| -> Option<u64> {
+        let (value, used) = read_varint(body.get(*pos..)?).ok()?;
+        *pos += used;
+        Some(value)
+    };
+    let Some(head) = next(&mut pos) else { return entries };
+    if crate::parse_header(head).0 != crate::LAYOUT_SEGMENTED || next(&mut pos).is_none() {
+        return entries;
+    }
+    while pos < body.len() {
+        let (Some(_cursor), Some(word)) = (next(&mut pos), next(&mut pos)) else { break };
+        let archive = if word & 3 == crate::LAYOUT_SEGMENTED {
+            let (Some(_units), Some(layout)) = (next(&mut pos), next(&mut pos)) else { break };
+            layout == crate::LAYOUT_SEGMENTED
+        } else {
+            false
+        };
+        let Some(len) = usize::try_from(word >> 2).ok() else { break };
+        let Some(entry) = body.get(pos..pos.saturating_add(len)) else { break };
+        pos += len;
+        if archive && let Ok((_, used)) = read_varint(entry) {
+            entries.push(&entry[used..]);
+        }
+    }
+    entries
+}
