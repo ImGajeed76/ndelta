@@ -1431,7 +1431,8 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     };
     #[cfg(not(feature = "knobs"))]
     let _ = t_base_len;
-    let font = untransform(&t, len);
+    // The declared length is the font's, as in version 2 (not only a bound on it).
+    let font = untransform(&t, len).and_then(|font| if font.len() == len { Ok(font) } else { Err(Error::Corrupt) });
     #[cfg(feature = "knobs")]
     {
         let glyf = |d: &[u8]| sfnt(d).map_or((0, 0), |s| (s.glyf.1 as u64, s.glyphs as u64));
@@ -1729,6 +1730,29 @@ mod tests {
             bad[i] ^= 0x5a;
             let _ = crate::decode(&base, &bad);
             let _ = crate::decode(&base, &delta[..i]);
+        }
+    }
+
+    /// A version 1 delta's declared length is the rebuilt font's: a larger one, which only
+    /// bounded the font before (any decoded the same), is corrupt (review 5, row 5).
+    #[test]
+    fn v1_declared_length_is_the_fonts() {
+        let mut g = glyphs(7, 600, 3);
+        let base = font(&g, false);
+        let mut more = glyphs(8, 40, 3);
+        g.splice(300..300, more.drain(..));
+        g[100] = glyphs(9, 2, 3).pop().unwrap();
+        let new = font(&g, false);
+        let delta = crate::encode_one(&base, &new, crate::Options::level(5));
+        let (len, base_run, inner) = header(&delta).unwrap();
+        assert!(base_run < V2_MODE && len == new.len(), "a version 1 delta of the font");
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        for declared in [len + 1, len + 1000] {
+            let mut other = vec![FONT_BYTE];
+            write_varint(&mut other, declared as u64);
+            write_varint(&mut other, base_run as u64);
+            other.extend_from_slice(inner);
+            assert_eq!(crate::decode(&base, &other), Err(Error::Corrupt), "{declared}");
         }
     }
 

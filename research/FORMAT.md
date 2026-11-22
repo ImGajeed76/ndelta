@@ -1781,7 +1781,8 @@ the threshold chosen as the encoder chooses it, is retired (2026-11-21, never wr
 are kept for later versions), then a delta ("Layers inside layers" says which) of the
 transformed new data against the transformed base (or the base as it is). The decoder
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
-to the transformed new data and turns that back into the font. Encoders write 0, 2 or 3 here,
+to the transformed new data and turns that back into the font, which must be exactly the length
+declared (in version 2 as well; a font of another length is corrupt). Encoders write 0, 2 or 3 here,
 and 4 or 5 where version 2 (below) comes out smaller.
 
 **Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
