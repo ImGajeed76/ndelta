@@ -480,3 +480,23 @@ fn archive_entries_below_simple_layers_follow_the_grammar() {
     // One archive entry below a simple filter, as allowed, decodes.
     assert_eq!(decoded(b"", &filter1(&core()), ndelta::DecodeOptions::default()).unwrap(), b"x");
 }
+
+/// zstd raw and RLE blocks are held to the frame's declared content size, as compressed blocks
+/// are (review 3, finding 2: a frame declaring 0 bytes allocated up to the output limit, 3 GiB from
+/// 100 KB of RLE blocks).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_blocks_stay_within_the_content_size() {
+    // Magic, a 4-byte content size of 0 and a window of 128 KiB; RLE blocks of 128 KiB, then a raw one.
+    let mut rle = vec![0x90, 0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x38, 0, 0, 0, 0];
+    for last in [0u32, 0, 1] {
+        rle.extend_from_slice(&((128 << 10 << 3) | 1 << 1 | last).to_le_bytes()[..3]);
+        rle.push(0x41);
+    }
+    let raw = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 2, 0x19, 0, 0, b'a', b'b', b'c'];
+    for delta in [&rle[..], &raw] {
+        for options in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(1 << 20)] {
+            assert_eq!(decoded(b"", delta, options), Err(ndelta::Error::Corrupt));
+        }
+    }
+}
