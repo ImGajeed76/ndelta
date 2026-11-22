@@ -529,3 +529,16 @@ fn range_coded_streams_end_exactly() {
 fn mapped_filter8_cut_short_is_truncated() {
     assert_eq!(decoded(&[0x55; 248], &[0x20, 0x08, 0x00, 0xda], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
 }
+
+/// A delta reaching further back than the history given asks for the count it needs, the
+/// furthest version back, on every path (review 3, finding 5: decode named the first missing one).
+#[test]
+fn missing_versions_are_counted_alike() {
+    // History layer: versions 4 and 6 back.
+    let delta = [&[0x08u8, 2, 3, 1][..], &core()].concat();
+    let history = [ndelta::Version::Data(b""); 3];
+    for threads in [1, 2] {
+        assert_eq!(ndelta::decode_with(&history[..], &delta, ndelta::DecodeOptions::default().threads(threads)), Err(ndelta::Error::NeedsEarlier(6)));
+    }
+    assert_eq!(ndelta::decoded_len(0, &delta), Err(ndelta::Error::NeedsEarlier(6)));
+}

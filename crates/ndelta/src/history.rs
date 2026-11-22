@@ -240,9 +240,10 @@ pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: 
         return crate::check::verify(check, &out.buf);
     }
     let (back, _) = refs(delta)?;
+    // Too few versions: the count it needs, the furthest back it reaches (ascending).
     let wanted = back
         .iter()
-        .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(b)))
+        .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(*back.last().unwrap_or(&b))))
         .collect::<Result<Vec<_>, _>>()?;
     let versions = rebuild(history, &wanted, limit, spare);
     let done = versions.and_then(|versions| {
