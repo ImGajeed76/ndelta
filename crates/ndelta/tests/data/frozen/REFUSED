@@ -184,3 +184,4 @@ refuse-cleanroom2-font-l-toolarge-vs-toolarge	one	x-e3b0c44298fc1c14	refuse-clea
 refuse-cleanroom2-font-lv-toolarge-vs-toolarge	one	x-e3b0c44298fc1c14	refuse-cleanroom2-font-lv-toolarge-vs-toolarge.delta	error=TooLarge	fonts	headers=UnsupportedVersion/UnsupportedVersion	limit=8388608
 refuse-cleanroom2-font-rf-corrupt-vs-corrupt	one	x-1a73d289914b87ea	refuse-cleanroom2-font-rf-corrupt-vs-corrupt.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt	limit=8388608
 refuse-cleanroom2-word-w-truncated-vs-truncated	one	x-b8e3affd62586359.z	refuse-cleanroom2-word-w-truncated-vs-truncated.delta	error=Truncated	words	headers=Truncated/Truncated	limit=8388608
+refuse-skip-list-count-past-bytes	one	x-013520fcb1e7e1b5	refuse-skip-list-count-past-bytes.delta	error=Truncated	containers	headers=Truncated/Truncated

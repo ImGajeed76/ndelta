@@ -56,7 +56,11 @@ that is absent (the layer's header ends the delta) is truncated everywhere, wher
 delta too (ordinary filters, filter 10, the word layer, filter 14's rows): its first byte is read
 past the end. A nested layer of a kind already open is refused by its first byte (for filters 5, 8
 and 14, its filter number) before its header is read: corrupt, even where that header does not read
-(a container inside a container whose header is cut short). The sections give each layer's order.
+(a container inside a container whose header is cut short). A declared count of entries is compared
+with the bytes they must fit in right after it is read, each entry taking a byte at least: a
+container's skip list and a PNG piece's chunk sizes against the bytes left (truncated), a history
+layer's selectors and level 0's segments against the delta's length (corrupt). The sections give
+each layer's order.
 
 ## First byte
 
@@ -2638,7 +2642,13 @@ varints:
   written take the mark the next run would have.
 
 A kept index of `n` or more, runs adding up to more than `n`, or an empty run after the first
-are invalid. The scan of the base (not of the new data) tries a stream only at its kept
+are corrupt. Decoders check in this order: the varint `(count << 1) | form` (cut short:
+truncated); then `count` against the bytes left after it, each entry taking a byte at least: a
+larger `count` is truncated before any entry is read (nothing is held for a count the delta cannot
+hold); then the entries in order (one cut short: truncated; a varint not in its shortest form, a
+sum past the address space, or in form 1 an empty run after the first: corrupt, as read); then,
+against the base's candidates, a kept index of `n` or more or runs past `n` (corrupt). The scan
+of the base (not of the new data) tries a stream only at its kept
 candidates. A position that is not a candidate never starts a stream (its tests come before
 any inflating), so the skipped streams are neither inflated nor in the expanded base, and
 stream indexes (filters 4 and 5, kinds 7, 8 and 10) count the streams found. (A decoder may pass
