@@ -82,7 +82,10 @@ font layer, and an archive entry of a segmented delta (whose delta is a delta of
 the same rule). The other filters (filter 10 included) and the word layer wrap a core delta
 only, and level 0, the zstd frame and core deltas wrap nothing. A delta that breaks this is
 corrupt. Decoders check it, with the same reading of each layer's header, before they decode
-an inner delta, so that no nesting can take more than a fixed depth.
+an inner delta, so that no nesting can take more than a fixed depth. The check refuses the grammar
+only: where a layer's header does not read (cut short, a value kept for later versions, a
+feature left out), it stops there, and that layer's decoder refuses the header in its own order;
+`decoded_len` reads the outermost headers and the grammar, not the headers below them.
 
 Encoders write a layer's inner delta with that layer, and every layer around it, switched off,
 so what they write nests at most this deep: checked delta, history, filter 8, filter 14, an

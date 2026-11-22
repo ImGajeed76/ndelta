@@ -656,3 +656,35 @@ fn segmented_streams_name_the_first_fault_on_any_thread_count() {
         }
     }
 }
+
+/// The walk of layers inside layers refuses the grammar only: a header it cannot read (here a
+/// filter number kept for later versions) is left to that layer's decoder, as the doc says, so
+/// `decoded_len` and `describe` do not name it before the decoders meet an earlier fault (review 4,
+/// finding 4: bytes after a segmented delta's last entry, a font or container whose base does not
+/// fit, gave `UnsupportedVersion` there and `Corrupt` or `Truncated` to every decoder).
+#[test]
+fn the_grammar_walk_leaves_headers_to_the_decoders() {
+    let reserved = [0x20u8, 99];
+    // No segments (nothing from nothing), then an archive entry holding the reserved filter.
+    let mut segmented = vec![0x0a, 16, 0];
+    varint(&mut segmented, 3 << 2 | 2);
+    segmented.extend_from_slice(&[1, 2, 0]);
+    segmented.extend_from_slice(&reserved);
+    let font = [&[0x80u8, 10, 2][..], &reserved].concat();
+    let container = [&[0x40u8, 0x80, 0x02, 0, 0, 1, 5][..], &reserved].concat();
+    for delta in [&segmented, &font, &container] {
+        let refused = decoded(b"", delta, ndelta::DecodeOptions::default());
+        assert!(matches!(refused, Err(ndelta::Error::Corrupt | ndelta::Error::Truncated)), "{delta:x?}: {refused:?}");
+        assert_ne!(ndelta::decoded_len(0, delta), Err(ndelta::Error::UnsupportedVersion), "{delta:x?}");
+        assert_ne!(ndelta::describe(0, delta).map(|d| d.2), Err(ndelta::Error::UnsupportedVersion), "{delta:x?}");
+    }
+}
+
+/// A container scan naming xz: built without xz, `describe` lists it (review 4, finding 5: the
+/// grammar walk's header read gave `MissingFeature`); with it, the container is described.
+#[cfg(feature = "containers")]
+#[test]
+fn describe_lists_a_scan_feature_left_out() {
+    let (_, features, _) = ndelta::describe(0, &[0x40, 0x01, 0, 0, 0x02]).unwrap();
+    assert!(features.contains(&"containers") && (cfg!(feature = "xz") || features.contains(&"xz")), "{features:?}");
+}

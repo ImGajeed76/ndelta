@@ -48,48 +48,63 @@ pub(crate) fn check_delta(delta: &[u8], past_history: bool) -> Result<(), Error>
     check_from(delta, 0)
 }
 
-/// [`check_inner`] of `delta` with the kinds `open` (a mask of [`Kind`]s) open above it.
+/// [`check_inner`] of `delta` with the kinds `open` (a mask of [`Kind`]s) open above it. Only
+/// the grammar is refused here: where a layer's header does not read (a value kept for later
+/// versions, a feature this build leaves out, bytes cut short), the walk stops at it, and that
+/// layer's decoder, reading it with the same function, refuses it in its own order.
 fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
     let mut stack = vec![(delta, open)];
     while let Some((delta, open)) = stack.pop() {
         let Some(&first) = delta.first() else { continue };
-        match first {
+        // The layer's inner delta and the kind it opens, `None` where its header does not read.
+        let below: Option<(&[u8], Option<Kind>)> = match first {
             crate::check::CHECK_BYTE => return Err(Error::Corrupt),
             _ if crate::history::is_layer(delta) => return Err(Error::Corrupt),
             filter::FILTER_BYTE => {
-                let (choice, rest) = filter::split(&delta[1..])?;
+                let Ok((choice, rest)) = filter::split(&delta[1..]) else { continue };
                 match choice.filter {
                     filter::MACHO_SIGNATURE if open & Kind::CallSites as u8 != 0 => return Err(Error::Corrupt),
-                    filter::MACHO_SIGNATURE => stack.push(open_as(open, Kind::Signed, crate::codesign::read(rest)?.1)?),
-                    crate::callsite::CALL_SITES => stack.push(open_as(open, Kind::CallSites, crate::callsite::split(rest)?.1)?),
+                    filter::MACHO_SIGNATURE => crate::codesign::read(rest).ok().map(|r| (r.1, Some(Kind::Signed))),
+                    crate::callsite::CALL_SITES => crate::callsite::split(rest).ok().map(|r| (r.1, Some(Kind::CallSites))),
                     #[cfg(feature = "containers")]
-                    filter::CONTAINER_REMAPS => {
-                        let container = crate::container::split_remaps(rest)?.1;
-                        stack.push(open_as(open, Kind::Container, crate::container::inner(container)?)?);
-                    }
+                    filter::CONTAINER_REMAPS => crate::container::split_remaps(rest)
+                        .and_then(|(_, container)| crate::container::inner(container))
+                        .ok()
+                        .map(|inner| (inner, Some(Kind::Container))),
                     #[cfg(not(feature = "containers"))]
-                    filter::CONTAINER_REMAPS => {}
+                    filter::CONTAINER_REMAPS => None,
                     filter::DEX_OFFSETS => {
-                        let (len, used) = read_varint(rest)?;
-                        let maps = usize::try_from(len).ok().and_then(|len| used.checked_add(len)).ok_or(Error::Corrupt)?;
-                        stack.push((core_only(rest.get(maps..).ok_or(Error::Truncated)?)?, open));
+                        let maps = read_varint(rest).ok().and_then(|(len, used)| usize::try_from(len).ok()?.checked_add(used));
+                        match maps.and_then(|maps| rest.get(maps..)) {
+                            Some(inner) => Some((core_only(inner)?, None)),
+                            None => None,
+                        }
                     }
-                    _ => stack.push((core_only(rest)?, open)),
+                    _ => Some((core_only(rest)?, None)),
                 }
             }
             #[cfg(feature = "containers")]
-            _ if crate::container::is_layer(delta) => stack.push(open_as(open, Kind::Container, crate::container::inner(delta)?)?),
+            _ if crate::container::is_layer(delta) => crate::container::inner(delta).ok().map(|inner| (inner, Some(Kind::Container))),
             #[cfg(feature = "base64")]
-            crate::BASE64_BYTE => stack.push(open_as(open, Kind::Base64, crate::base64::inner(delta)?)?),
+            crate::BASE64_BYTE => crate::base64::inner(delta).ok().map(|inner| (inner, Some(Kind::Base64))),
             #[cfg(feature = "fonts")]
-            crate::font::FONT_BYTE => stack.push(open_as(open, Kind::Font, crate::font::inner(delta)?)?),
+            crate::font::FONT_BYTE => crate::font::inner(delta).ok().map(|inner| (inner, Some(Kind::Font))),
             #[cfg(feature = "words")]
-            crate::words::WORDS_BYTE => stack.push((core_only(crate::words::inner(delta)?)?, open)),
+            crate::words::WORDS_BYTE => match crate::words::inner(delta) {
+                Ok(inner) => Some((core_only(inner)?, None)),
+                Err(_) => None,
+            },
             _ => {
                 for entry in archive_entries(delta) {
                     stack.push(open_as(open, Kind::Archive, entry)?);
                 }
+                None
             }
+        };
+        match below {
+            Some((inner, Some(kind))) => stack.push(open_as(open, kind, inner)?),
+            Some((inner, None)) => stack.push((inner, open)),
+            None => {}
         }
     }
     Ok(())

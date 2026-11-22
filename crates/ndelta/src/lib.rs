@@ -1518,8 +1518,10 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
     // (without the base), and what decoded_len refuses of the headers, unless a history layer
     // makes the base another (its versions are not known); a missing feature is listed instead.
     layers::check_delta(d, true)?;
-    if !history::is_layer(d) && let Err(e) = inner_len(base_len, d) && !matches!(e, Error::MissingFeature(_)) {
-        return Err(e);
+    match inner_len(base_len, d) {
+        Err(Error::MissingFeature(f)) => need(&mut features, f),
+        Err(e) if !history::is_layer(d) => return Err(e),
+        _ => {}
     }
     loop {
         let &first = d.first().ok_or(Error::Truncated)?;
