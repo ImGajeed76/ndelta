@@ -25,9 +25,32 @@ pub(crate) enum Kind {
 /// Checks `inner`, the inner delta of a layer of `kind`, and the layers below it: none of them a
 /// checked delta, a history layer or reference, or a kind already open above it; filter 8 not
 /// below filter 14; ordinary filters, filter 10 and the word layer around a core delta only.
-/// Headers that do not parse are left to the decoders, which refuse them as they always did.
+/// Every inner delta is walked, a segmented core delta's archive entries too (wherever the core
+/// delta stands), in a loop. Headers that do not parse are left to the decoders, which refuse
+/// them as they always did.
 pub(crate) fn check_inner(kind: Kind, inner: &[u8]) -> Result<(), Error> {
-    let mut stack = vec![(inner, kind as u8)];
+    check_from(inner, kind as u8)
+}
+
+/// The grammar checked over a whole delta (no check value): a history layer's inner delta as
+/// any other, where `past_history`, else only where it reaches back no further than the base
+/// (a decoder given the base alone asks for the versions first).
+pub(crate) fn check_delta(delta: &[u8], past_history: bool) -> Result<(), Error> {
+    let delta = if crate::history::is_layer(delta) {
+        let (back, inner) = crate::history::refs(delta)?;
+        if !past_history && back != [1] {
+            return Ok(());
+        }
+        inner
+    } else {
+        delta
+    };
+    check_from(delta, 0)
+}
+
+/// [`check_inner`] of `delta` with the kinds `open` (a mask of [`Kind`]s) open above it.
+fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
+    let mut stack = vec![(delta, open)];
     while let Some((delta, open)) = stack.pop() {
         let Some(&first) = delta.first() else { continue };
         match first {
@@ -49,9 +72,9 @@ pub(crate) fn check_inner(kind: Kind, inner: &[u8]) -> Result<(), Error> {
                     filter::DEX_OFFSETS => {
                         let (len, used) = read_varint(rest)?;
                         let maps = usize::try_from(len).ok().and_then(|len| used.checked_add(len)).ok_or(Error::Corrupt)?;
-                        core_only(rest.get(maps..).ok_or(Error::Truncated)?)?;
+                        stack.push((core_only(rest.get(maps..).ok_or(Error::Truncated)?)?, open));
                     }
-                    _ => core_only(rest)?,
+                    _ => stack.push((core_only(rest)?, open)),
                 }
             }
             #[cfg(feature = "containers")]
@@ -61,7 +84,7 @@ pub(crate) fn check_inner(kind: Kind, inner: &[u8]) -> Result<(), Error> {
             #[cfg(feature = "fonts")]
             crate::font::FONT_BYTE => stack.push(open_as(open, Kind::Font, crate::font::inner(delta)?)?),
             #[cfg(feature = "words")]
-            crate::words::WORDS_BYTE => core_only(crate::words::inner(delta)?)?,
+            crate::words::WORDS_BYTE => stack.push((core_only(crate::words::inner(delta)?)?, open)),
             _ => {
                 for entry in archive_entries(delta) {
                     stack.push(open_as(open, Kind::Archive, entry)?);
@@ -77,9 +100,9 @@ fn open_as(open: u8, kind: Kind, at: &[u8]) -> Result<(&[u8], u8), Error> {
     if open & kind as u8 != 0 { Err(Error::Corrupt) } else { Ok((at, open | kind as u8)) }
 }
 
-/// Refuses `inner` unless it is a core delta.
-fn core_only(inner: &[u8]) -> Result<(), Error> {
-    if inner.first().is_some_and(|&b| crate::is_core(b)) { Ok(()) } else { Err(Error::Corrupt) }
+/// `inner` if it is a core delta (its archive entries are walked next), else corrupt.
+fn core_only(inner: &[u8]) -> Result<&[u8], Error> {
+    if inner.first().is_some_and(|&b| crate::is_core(b)) { Ok(inner) } else { Err(Error::Corrupt) }
 }
 
 /// The deltas of the archive entries of `delta` if it is a segmented core delta (after each

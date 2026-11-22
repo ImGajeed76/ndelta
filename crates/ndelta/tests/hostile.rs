@@ -444,3 +444,39 @@ fn reserved_map_kinds_are_unsupported() {
         }
     }
 }
+
+/// A segmented delta rebuilding one byte from nothing with one archive entry: an empty base slice
+/// and `inner`, the entry's delta.
+fn archive_of(inner: &[u8]) -> Vec<u8> {
+    let entry = [&[0u8][..], inner].concat();
+    let mut delta = Vec::new();
+    for v in [2 << 4 | 2 << 2 | 0b10, 16, 0, (entry.len() as u64) << 2 | 2, 1, 2] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&entry);
+    delta
+}
+
+/// The grammar holds below ordinary filters, filter 10 and the word layer too: a segmented core
+/// delta's archive entries are walked wherever it stands (review 3, finding 1: filter 1 around an
+/// archive entry around filter 1, nested deep, overflowed the stack; filter 8 inside filter 8
+/// across filter 1 and an archive entry decoded).
+#[test]
+fn archive_entries_below_simple_layers_follow_the_grammar() {
+    let filter1 = |inner: &[u8]| [&[0x20u8, 1][..], &archive_of(inner)].concat();
+    // 5,000 deep: far past a test thread's stack before (each level a few nested decodes).
+    let mut deep = core();
+    for _ in 0..5_000 {
+        deep = filter1(&deep);
+    }
+    refused(b"", &deep, ndelta::Error::Corrupt);
+    refused(b"", &filter1(&filter1(&core())), ndelta::Error::Corrupt);
+    let signed = [&[0x20u8, 8, 0][..], &filter1(&[&[0x20u8, 8, 0][..], &core()].concat())].concat();
+    refused(b"", &signed, ndelta::Error::Corrupt);
+    let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
+    for head in [&[0x20u8, 1][..], &[0x20, 10, 0], &[0xa0, 0]] {
+        refused(b"a", &[head, &archive_of(&checked)].concat(), ndelta::Error::Corrupt);
+    }
+    // One archive entry below a simple filter, as allowed, decodes.
+    assert_eq!(decoded(b"", &filter1(&core()), ndelta::DecodeOptions::default()).unwrap(), b"x");
+}

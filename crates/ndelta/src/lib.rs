@@ -1353,9 +1353,12 @@ fn slowdown_charge(len: usize, time: u64, other: u64, price: usize) -> usize {
 ///
 /// # Errors
 ///
-/// Returns an error if the header is malformed.
+/// Returns an error if the header is malformed, or a layer inside it is one the format does not
+/// allow there (FORMAT.md, "Layers inside layers").
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
-    inner_len(base_len, check::split(delta)?.0)
+    let delta = check::split(delta)?.0;
+    layers::check_delta(delta, false)?;
+    inner_len(base_len, delta)
 }
 
 /// [`decoded_len`] of a delta without a check value: a layer's inner delta, which never has one.
@@ -1502,8 +1505,10 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
     if check.is_some() {
         layers.push("check value".into());
     }
-    // What decoded_len refuses is refused (headers, layers inside layers; a missing feature is
-    // listed instead), unless a history layer makes the base another (its versions are not known).
+    // What the decoders refuse of layers inside layers is refused, below a history layer too
+    // (without the base), and what decoded_len refuses of the headers, unless a history layer
+    // makes the base another (its versions are not known); a missing feature is listed instead.
+    layers::check_delta(d, true)?;
     if !history::is_layer(d) && let Err(e) = inner_len(base_len, d) && !matches!(e, Error::MissingFeature(_)) {
         return Err(e);
     }
