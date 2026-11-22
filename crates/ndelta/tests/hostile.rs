@@ -688,3 +688,12 @@ fn describe_lists_a_scan_feature_left_out() {
     let (_, features, _) = ndelta::describe(0, &[0x40, 0x01, 0, 0, 0x02]).unwrap();
     assert!(features.contains(&"containers") && (cfg!(feature = "xz") || features.contains(&"xz")), "{features:?}");
 }
+
+/// A delta in the history reaching further back than the history asks for the count needed, the
+/// furthest it reaches (review 4, finding 6: the version rebuild named the first it lacked).
+#[test]
+fn history_rebuilds_count_what_they_lack() {
+    // Version 0 a history delta reaching 2 and 10 back; the new delta its reference.
+    let history = [ndelta::Version::Delta(&[0x08, 2, 1, 7, 0x02]), ndelta::Version::Data(b"x")];
+    assert_eq!(ndelta::decode(&history[..], &[0x04]), Err(ndelta::Error::NeedsEarlier(12)));
+}

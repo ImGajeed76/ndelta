@@ -141,6 +141,8 @@ fn rebuild<'a>(
         last_use[k] = n;
     }
     let mut bases: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // Versions before the history that needed deltas reach: the count asked for is the most.
+    let mut missing = 0;
     for k in (0..n).rev() {
         if let (true, Version::Delta(delta)) = (needed[k], history[k]) {
             // The first version's delta is against nothing (as `encode` writes it).
@@ -148,12 +150,18 @@ fn rebuild<'a>(
                 continue;
             }
             for back in refs(delta)?.0 {
-                let j = k.checked_sub(back).ok_or(Error::NeedsEarlier(n - k + back))?;
+                let Some(j) = k.checked_sub(back) else {
+                    missing = missing.max(n - k + back);
+                    continue;
+                };
                 needed[j] = true;
                 last_use[j] = last_use[j].max(k);
                 bases[k].push(j);
             }
         }
+    }
+    if missing > 0 {
+        return Err(Error::NeedsEarlier(missing));
     }
     let mut out: Vec<Option<Cow<'a, [u8]>>> = (0..n).map(|_| None).collect();
     for k in 0..n {
