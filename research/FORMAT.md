@@ -3,16 +3,24 @@
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,
 high bit = more follows), in their shortest form (a varint of more than one byte does not end
-with a 0 byte), at most 10 bytes and below 2^64 (a 10th byte of 0 or 1); data that ends inside
+with a 0 byte), at most 10 bytes and below 2^64 (a 10th byte of 1); data that ends inside
 one is truncated, a longer one, one past 64 bits or one not in its shortest form is corrupt.
 (Varints of the literals' rANS blocks are read as 32 bits: at most 5 bytes, a 5th byte of at
 most 15. The fast layout's 8-bit varint groups and a zlib recipe's piece size are shortest too.)
 
-**Errors.** Where a delta is refused, which error names it is part of the format, with two
-allowances. On 32-bit targets a count or length past the address space is corrupt (too large,
-for a declared output length) where a 64-bit decoder reads on and finds the delta truncated or
-a value kept for later versions further on (unsupported version): no valid delta holds such a
-count. A delta that declares more output than a decoder can hold and is
+**Errors.** Where a delta is refused, which error names it is part of the format: a value kept
+for later versions or retired (below) is an *unsupported version*; a value the format allows but
+not where it stands (a layer the grammar of layers inside layers refuses, a varint past 64 bits
+or not in its shortest form, a byte after a delta's end) is *corrupt*; a delta the decoder reads
+past the end of is *truncated*; a declared length past the caller's limit or the address space
+is *too large*. So a delta cut short is truncated where the decoder then reads past its end, and
+corrupt where what is left breaks a rule first: a cut zstd frame (`0x90`, whose frame is the
+rest of the delta) is corrupt, a cut range-coded stream (whose missing bytes read as zero,
+below) either; without a check value a cut or damaged delta can even decode, to wrong data.
+There are two allowances. On 32-bit targets a count or length past the address space is corrupt
+(too large, for a declared output length) where a 64-bit decoder reads on and finds the delta
+truncated or a value kept for later versions further on (unsupported version): no valid delta
+holds such a count. A delta that declares more output than a decoder can hold and is
 damaged as well may be too large to decoders that hold the whole output and corrupt or truncated
 to stream decoders, which meet the damage first.
 
@@ -81,12 +89,13 @@ each of these kinds stands at most once: filter 8, filter 14 (never around filte
 container layer (filter 5 and the container delta it holds count as one), the base64 layer, the
 font layer, and an archive entry of a segmented delta (whose delta is a delta of its own under
 the same rule). The other filters (filter 10 included) and the word layer wrap a core delta
-only, and level 0, the zstd frame and core deltas wrap nothing. A delta that breaks this is
-corrupt. Decoders check it, with the same reading of each layer's header, before they decode
-an inner delta, so that no nesting can take more than a fixed depth. The check refuses the grammar
-only: where a layer's header does not read (cut short, a value kept for later versions, a
-feature left out), it stops there, and that layer's decoder refuses the header in its own order;
-`decoded_len` reads the outermost headers and the grammar, not the headers below them.
+only (a segmented one's archive entries are walked there too), and level 0, the zstd frame and
+core deltas wrap nothing. A delta that breaks this is corrupt. Decoders check it, with the same
+reading of each layer's header, before they decode an inner delta, so that no nesting can take
+more than a fixed depth. The check refuses the grammar only: where a layer's header does not
+read (cut short, a value kept for later versions, a feature left out), it stops there, and that
+layer's decoder refuses the header in its own order; `decoded_len` reads the outermost headers
+and the grammar, not the headers below them.
 
 Encoders write a layer's inner delta with that layer, and every layer around it, switched off,
 so what they write nests at most this deep: checked delta, history, filter 8, filter 14, an
@@ -193,9 +202,9 @@ fast layout's two forms by a group mode and an entry count (below); deltas witho
 they were before there was a dictionary.
 
 **Built-in data.** The dictionary, the fast layout's tables, its dictionary words' frequencies
-and the literal prior are part of the format, byte for byte; deltas name no version of them.
-Their files as of 2026-11-21 (the numbers in the two `.rs` files are the data, their comments
-not):
+the literal prior and the operation model's priors are part of the format, byte for byte; deltas
+name no version of them. Their files as of 2026-11-22 (the numbers in the `.rs` files are the
+data, their comments not):
 
 | file | sha256 |
 |---|---|
@@ -204,11 +213,19 @@ not):
 | `crates/ndelta/src/lit_prior_common.bin` | `9023ba0d4c1e1c3413fd998f30fa4929c6c0efb17e2342137d81521ba4530a08` |
 | `crates/ndelta/src/fast_tables.rs` | `36e30871dbed01220be1f026d343a7d219d9e826420c7dc70b0e49e02f6e79cd` |
 | `crates/ndelta/src/fast_words.rs` | `529eefdb49863c2d555013f27aa3b33fd6e0a4a199301e4e96ee07c3366f990c` |
+| `crates/ndelta/src/priors.rs` | `c1161faedc6c41c924d8b54727c90af22011279d0218b2e1144e239df3042428` |
 
-Other tables are in code (the inline and separated models' constants, priors and the word
-layer's codes): each is the format as the reference decoder has it. Data trained again later
-takes a new table set behind a new first byte or the inline model values kept for later
-versions, never a change to these.
+Smaller tables live in the decoder's code, where this document does not list their values;
+they are the format as the source at the freeze tag has them: the byte classes of the inline
+and separated models (`codec.rs`: `BINARY_CLASS`, `EARLIER_CLASS`, `X86`, `X86_FARTHER`), of
+soft sources (`soft.rs`: `CLASS`, `CLASS7`), of the mixed literal model (`model.rs`:
+`MIX_CLASS`) and of the fast layout's second form (`fast2.rs`: `CLASS`, `CONTEXTS`,
+`ALPHABETS`); the fast layout's groups (`fast.rs`: `ALPHABETS`, `ESCAPE_BITS`, `CONTEXTS`,
+`FIELD_ALPHABETS`, `FIELD_CONTEXTS`, `FIELD_OFFSETS`); the record fields of approximate copies
+(`approx.rs`: `FIELD_LEAD`); context mixing's squash points and APM start (`cm.rs`:
+`SQUASH_POINTS`, `APM_START`); the word layer's code order (`words.rs`: `CODE_ORDER`). The frozen
+corpus decodes through each. Data trained again later takes a new table set behind a new first
+byte or the inline model values kept for later versions, never a change to these.
 
 ## Inline layout (adaptive)
 
@@ -227,8 +244,9 @@ above modulo 2^32 for `low = (v - code) mod 2^32` and the decoder's `code` and `
 point. Otherwise the delta is corrupt. For the operations decoded, this makes the stream exactly
 the encoder's bytes (the last four bytes read, past the end as 0, pin the final value; with
 `code < range`, which the test implies, it lies in the interval); another stream that decodes
-other operations to the same data is a different coding, not a different end. (The separated layout's operation stream and the fast
-layout's decision stream end alike.) Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
+other operations to the same data is a different coding, not a different end. (The separated
+layout's operation stream and the fast layout's decision stream end alike.)
+Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
 at 1/16. All operation probabilities start from trained priors (`priors.rs`).
 
 Per position: a copy flag in a context of the last two operation classes and the class of
@@ -254,9 +272,10 @@ of not, update count 2; if so, nothing more about the distance follows), then, i
 older target distance exists, whether it is one of them, and then a 2-bit index into them
 instead of a distance. Otherwise, where near codes are on (below) and the previous target
 distance is not 0, a flag says whether the distance is near a recent one: then a 2-bit index
-(0 the previous target distance, 1–3 the older ones; it must not be 0), a flag whether the
-distance is below it, and the difference minus one in a 4-bit tree (1 to 16) follow instead
-of the distance. An encoder may use near codes only for recent distances of at least 1024.
+(0 the previous target distance, 1–3 the older ones; the distance it names must not be 0), a
+flag whether the distance is below it, and the difference minus one in a 4-bit tree (1 to 16)
+follow instead of the distance; a distance below it must stay at least 1, else the delta is
+corrupt. Encoders use near codes only for recent distances of at least 1024; decoders take any.
 The near flag starts at probability 3900/4096 of not near (update count 2); the others at ½.
 Near codes are on in the inline layout and the separated layout's mode `0`, and in the
 inline modes unless model flag bit 3 is set; off in the other separated modes.
@@ -802,8 +821,9 @@ for a base word `v` (little-endian) at base position `q`:
 
 ## Segmented layout
 
-A varint `log`; the new data is split into segments of `1 << log` bytes. Then per entry:
-varint starting cursor, varint `(body_len << 2) | layout`, and the body in that layout
+A varint `log`, 16 to 40 (other values are corrupt); the new data is split into segments of
+`1 << log` bytes. Then per entry: varint starting cursor (at most the base's length), varint
+`(body_len << 2) | layout`, and the body in that layout
 (inline, separated or fast), for one segment. Layout `2` marks an entry for a group of
 segments coded as one stream: two more varints follow, the number of segments it covers (at
 least 2, no more than are left) and the body's layout (0, 1 or 3), then the body. Entries
@@ -1123,38 +1143,38 @@ in the reverse order: the entries by summing, then the records through them. The
 so the result finds the same table. With filter 1, 6, 7 or 11 (filter 16 plus its number): forward
 this filter first, then the other; undone the other first.
 
-**Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table
-four varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), then the inner delta:
-any delta of this format against the same base except another filter 8 one (its first bytes
-`0x20` and varint 8 are refused) or another the grammar of layers inside layers refuses. Decoding: decode the inner delta; in its result, table `k`
-has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots = start + limit + gap`, and
-slot `i` becomes the SHA-256 of the bytes from `start + i * 2^page_log` to the next page or to
-`start + limit`, whichever comes first. The data hashed and the slots of all tables must lie
-within the result and apart from each other (no two of the `2 * count` ranges overlap), so
-no slot depends on another and the work is bounded by the result's size; else the delta is
-corrupt. The pages are independent: a decoder may hash them on several threads. The encoder
-writes it for the code directories of a thin or universal Mach-O image's `LC_CODE_SIGNATURE`
-(load command 0x1d: u32 data offset and size; the embedded signature, big-endian: magic
-`FA DE 0C C0`, length, count, then `count` (type, offset) pairs; a code directory: magic
-`FA DE 0C 02`, at +16 the hash offset, +28 the number of code slots, +32 the code limit (+56 a
-u64 one from version 0x20300, if not 0), +36 hash size 32, +37 hash type 2 (SHA-256), +39 the
-page size's log; no scatter vector) whose slots all hold the hashes of their pages, with those
-slots zeroed in the new data it codes: `start` is the slice's offset (0 for a thin image),
-`slots` the directory's offset in the file plus its hash offset. Levels 0-2 do not write it;
-level 3 where `size * (1 + (s - 1) / 20)` is smaller than the delta with the hashes, `s` the
-modelled slowdown of hashing (about 12 cycles a byte on one core); levels 4-6 always.
+**Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table four
+varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), then the inner delta: any delta
+of this format against the same base except another filter 8 one (its first bytes `0x20` and varint
+8 are refused) or another the grammar of layers inside layers refuses. Decoding: decode the inner
+delta; in its result, table `k` has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots =
+start + limit + gap`, and slot `i` becomes the SHA-256 of the bytes from `start + i * 2^page_log` to
+the next page or to `start + limit`, whichever comes first. The data hashed and the slots of all
+tables must lie within the result and apart from each other (no two of the `2 * count` ranges
+overlap), so no slot depends on another and the work is bounded by the result's size; else the delta
+is corrupt. The pages are independent: a decoder may hash them on several threads. The encoder
+writes it for the code directories of a thin or universal Mach-O image's `LC_CODE_SIGNATURE` (load
+command 0x1d: u32 data offset and size; the embedded signature, big-endian: magic `FA DE 0C C0`,
+length, count, then `count` (type, offset) pairs; a code directory: magic `FA DE 0C 02`, at +16 the
+hash offset, +28 the number of code slots, +32 the code limit (+56 a u64 one from version 0x20300,
+if not 0), +36 hash size 32, +37 hash type 2 (SHA-256), +39 the page size's log; no scatter vector)
+whose slots all hold the hashes of their pages, with those slots zeroed in the new data it codes:
+`start` is the slice's offset (0 for a thin image), `slots` the directory's offset in the file plus
+its hash offset. Levels 0-2 do not write it; level 3 where `size * (1 + (s - 1) / 20)` is smaller
+than the delta with the hashes, `s` the modelled slowdown of hashing (about 12 cycles a byte on one
+core); levels 4-6 always.
 
 **Filter 14 (call-site tables)**: `0x20`, varint 14, varint `len`, `len` bytes: the rows' delta,
-then the inner delta: any delta of this format against the same base except a filter 8 or 14
-one or another the grammar of layers inside layers refuses. Inside filter 8 (whose hashes are of the final data). The rows' delta is a core delta (its
-first byte's low bit set, or low bits `10`) against the rows of all the base's call-site tables
-(below); it gives varint `count`, `count` varints (each the gap from the index after the
-previous one, the first from 0: the indices, rising, of the tables taken among the result's
-call-site tables), then the taken tables' rows. Decoding: decode the inner delta; list the
-call-site tables of the result and of the base; decode the rows' delta against the base's rows
-(at most 10 + the sum over the result's tables of 4 times their length plus 10 bytes); write the
-rows into the taken tables in order, each filled exactly to its end, the rows ending with the
-last. Else the delta is corrupt.
+then the inner delta: any delta of this format against the same base except a filter 8 or 14 one or
+another the grammar of layers inside layers refuses. It may stand inside filter 8 (whose hashes are
+of the final data), never around it. The rows' delta is a core delta (its first byte's low bit set,
+or low bits `10`) against the rows of all the base's call-site tables (below); it gives varint
+`count`, `count` varints (each the gap from the index after the previous one, the first from 0: the
+indices, rising, of the tables taken among the result's call-site tables), then the taken tables'
+rows. Decoding: decode the inner delta; list the call-site tables of the result and of the base;
+decode the rows' delta against the base's rows (at most 10 + the sum over the result's tables of 4
+times their length plus 10 bytes); write the rows into the taken tables in order, each filled
+exactly to its end, the rows ending with the last. Else the delta is corrupt.
 
 *Call-site tables* of a little-endian ELF64 file (`7F 45 4C 46 02 01`, section headers and their
 names as for filter 11): the first sections named `.eh_frame` and `.gcc_except_table`, each with
@@ -1391,6 +1411,28 @@ size comes from the stream's index), then verifies a full rebuild where the pres
 
 ### Version 3: a scan named by flags (`0x40`)
 
+**Manifest kinds** (normative; the sections below define each, some by the layouts of retired
+kinds):
+
+| kind | stream | scan flag needed | `extra` |
+|---|---|---|---|
+| 0, 2 | retired (preflate's corrections): unsupported version | | |
+| 1 | xz | none | preset, check, block size |
+| 3 | deflate | bit 3 | zlib recipe |
+| 4 | PNG (`IDAT` chunks) | bit 3 | chunk sizes, zlib header, zlib recipe |
+| 5 | deflate | bit 4 | corrections (version 1) |
+| 6 | PNG | bit 4 | chunk sizes, zlib header, corrections (version 1) |
+| 7 | deflate | bit 5 | base stream index, corrections (version 1 or 2) |
+| 8 | PNG | bit 5 | base stream index, chunk sizes, zlib header, corrections (version 1 or 2) |
+| 9 | zstd frame | bit 6 | level, libzstd release |
+| 10 | deflate | bit 3 | base stream index, zlib settings, exceptions |
+| 11 and up | kept for later versions: unsupported version | | |
+
+The scan flags say which streams of the base the decoder expands (bits 0, 1, 2, 6, with bits 7
+and 8 changing how) and which manifest kinds a delta may use (bits 3 to 6); a kind its flag does
+not allow is corrupt. A stream of the new data needs no scan flag of its kind: an xz stream (kind 1)
+with none, a PNG stream (kinds 4, 6, 8) without bit 2.
+
 `0x40`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
 entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
@@ -1461,13 +1503,14 @@ bits; `ndelta_zstd::compress_stream`, tested against libzstd's multithreaded str
 window of one of those levels and the rebuild gives back its bytes: levels 3 and 4 (the
 tool's default) from level 2, levels 16–21 (3–6 MB/s to rebuild) from level 4.
 
-A PNG stream's manifest kind is 2, and its `extra` bytes are: a varint `(count << 1) |
-uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for
-each but the last; then the last's), the 2 zlib header bytes, then preflate corrections of the
-deflate stream. The decoder recreates the deflate stream, adds the header before it and the
-plain text's Adler-32 (big-endian) after it, and cuts the result into chunks of those sizes,
-each with its length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders
-expand a PNG only where this gives back its chunks exactly.
+A PNG stream had manifest kind 2 in versions 1 and 2 (retired: version 3 refuses it, and its layout
+is kept here because kinds 4, 6 and 8 build on it); its `extra` bytes are: a varint `(count << 1) |
+uniform`, the chunk sizes (if `uniform`, one varint for all but the last, else a varint for each but
+the last; then the last's), the 2 zlib header bytes, then preflate corrections of the deflate
+stream. The decoder recreates the deflate stream, adds the header before it and the plain text's
+Adler-32 (big-endian) after it, and cuts the result into chunks of those sizes, each with its
+length, type `IDAT` and CRC-32 (of type and data, as PNG defines it). Encoders expand a PNG only
+where this gives back its chunks exactly.
 
 **zlib settings (bit 3).** Kind 3 is a deflate stream (as kind 0) whose `extra` is a zlib
 recipe, kind 4 a PNG stream (as kind 2) whose header bytes are followed by a recipe instead of
@@ -1609,38 +1652,37 @@ last position entered with each hash however far back. `r` is how far miniz has 
 token's start where `r < pos + 4`, `r` becomes `min(pos + 4096, plain length)` (from 0 at the
 start); no match where `pos + 4 > r`.
 
-**Corrections that guess from a base stream (bit 5).** Kind 7 is a deflate stream whose `extra`
-is a varint, the index of a stream among the base's (as the scan finds them, from 0), then
-corrections of version 2; kind 8 a PNG stream whose `extra` is that varint and then as kind 6's,
-with corrections of version 2. That base stream (a kind 8's must be a PNG's, a kind 7's not) is
+**Corrections that guess from a base stream (bit 5).** Kind 7 is a deflate stream whose `extra` is a
+varint, the index of a stream among the base's (as the scan finds them, from 0), then corrections of
+version 2 (or of version 1, which follows nothing; encoders write 2); kind 8 a PNG stream whose
+`extra` is that varint and then as kind 6's, with corrections of version 2 (or 1). Kinds 5 and 6
+take corrections of version 1 only. That base stream (a kind 8's must be a PNG's, a kind 7's not) is
 inflated again with its tokens (a PNG's from its chunks' zlib stream; its stored blocks count as
 tokens that never fit), and the corrections take guesses from it (`rebuild_reusing(plain,
-corrections, base)`). Version 2 is the version byte (2), a byte for the way of following (0
-loose, 1 strict; other ways, and versions above 2, are kept for later versions), then as
-version 1; the guesses differ as follows. Every base token at plain
-position `q` with `q ≥ 32` and `q + 16 ≤` its plain length is entered, in order (a later one
-replacing an earlier), into a table of `2^b` entries, `b = clamp(log2 of the next power of two
-of 2·(tokens + stored blocks), 10, 24)`, at `(h · 0x165667B19E3779F9) >> (64 − b)` (64-bit
-wrapping), where `h = (x · 0x9E3779B97F4A7C15) xor rotl(y · 0xC2B2AE3D27D4EB4F, 29)`, `x` the 8
-plain bytes before `q` and `y` the 8 from `q` (little-endian). At each token's start `pos`, if
-the last token's look at the base found token `j` fitting (taken or not) and was that token, base
-token `j + 1` is looked at; otherwise the table at the same key of the new plain text at `pos`
-(if `pos ≥ 32` and 16 bytes follow), whose token is looked at only if the 32 plain bytes before
-and 16 from its start `q` are those around `pos`; `since` is then `pos` less the number of bytes
-before `pos` that are those before `q` (counted back up to 33,026 of them, or the start of
-either text). A looked-at token fits if it is a literal of the byte at `pos`, or a copy within
-the text (distance at most `pos`) whose bytes match. It is taken as the guess, instead of the
-predictor's (which then guesses nothing), if it fits and is: loosely, a copy whose distance is
-at most `pos − since`, or a literal once `pos − since ≥ 4096`; strictly, a copy whose distance
-is at most `pos − since` and whose length is at least the nice length or `pos − since ≥ 32768`,
-or a literal once `pos − since ≥ 32768`. A taken guess codes as any other, with its flag (when
-wrong guesses are coded by flags) in a seventh context; the chains are filled up to `pos` before
-a wrong one's candidates are counted. Encoders write kinds 7 and 8 where that makes the
-corrections smaller, or where at least an eighth of the tokens are so guessed and the
-corrections grow by at most 2% (plus 8 bytes), trying strict following and (for plain texts up
-to 8 MiB) loose following; the base stream is the zip entry of the same name, else the base's
-stream of the same kind (PNG or not, not xz) closest in plain length. Decoders skip the
-predictor's search for the taken guesses.
+corrections, base)`). Version 2 is the version byte (2), a byte for the way of following (0 loose, 1
+strict; other ways, and versions above 2, are kept for later versions), then as version 1; the
+guesses differ as follows. Every base token at plain position `q` with `q ≥ 32` and `q + 16 ≤` its
+plain length is entered, in order (a later one replacing an earlier), into a table of `2^b` entries,
+`b = clamp(log2 of the next power of two of 2·(tokens + stored blocks), 10, 24)`, at `(h ·
+0x165667B19E3779F9) >> (64 − b)` (64-bit wrapping), where `h = (x · 0x9E3779B97F4A7C15) xor rotl(y ·
+0xC2B2AE3D27D4EB4F, 29)`, `x` the 8 plain bytes before `q` and `y` the 8 from `q` (little-endian).
+At each token's start `pos`, if the last token's look at the base found token `j` fitting (taken or
+not) and was that token, base token `j + 1` is looked at; otherwise the table at the same key of the
+new plain text at `pos` (if `pos ≥ 32` and 16 bytes follow), whose token is looked at only if the 32
+plain bytes before and 16 from its start `q` are those around `pos`; `since` is then `pos` less the
+number of bytes before `pos` that are those before `q` (counted back up to 33,026 of them, or the
+start of either text). A looked-at token fits if it is a literal of the byte at `pos`, or a copy
+within the text (distance at most `pos`) whose bytes match. It is taken as the guess, instead of the
+predictor's (which then guesses nothing), if it fits and is: loosely, a copy whose distance is at
+most `pos − since`, or a literal once `pos − since ≥ 4096`; strictly, a copy whose distance is at
+most `pos − since` and whose length is at least the nice length or `pos − since ≥ 32768`, or a
+literal once `pos − since ≥ 32768`. A taken guess codes as any other, with its flag (when wrong
+guesses are coded by flags) in a seventh context; the chains are filled up to `pos` before a wrong
+one's candidates are counted. Encoders write kinds 7 and 8 where that makes the corrections smaller,
+or where at least an eighth of the tokens are so guessed and the corrections grow by at most 2%
+(plus 8 bytes), trying strict following and (for plain texts up to 8 MiB) loose following; the base
+stream is the zip entry of the same name, else the base's stream of the same kind (PNG or not, not
+xz) closest in plain length. Decoders skip the predictor's search for the taken guesses.
 
 ## Base64 layer (`0x70`)
 
@@ -1667,14 +1709,14 @@ character otherwise.
 last group of one byte as two, of two as three), `=` to a multiple of four if padded, cut
 into lines of the line length joined by the separator (one line if the length is 0).
 
-**Delta:** `0x70`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes
-of the new data before the run since the previous run's end, decoded length, line length (0:
-one line), `separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`, others
-kept for later versions; 0 exactly when the line length is 0). Then a delta of the decoded new
-data against the decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data, then copy its bytes
-between runs and write each run's decoded bytes in its layout; the result must be `new_len`
-bytes. The encoder uses the layer from level 2 when runs make up at least 4096 characters of
-the new data, and only if it gives the smaller delta.
+**Delta:** `0x70`, varint `new_len`, varint `count`, then `count` quadruples of varints: bytes of
+the new data before the run since the previous run's end, decoded length, line length (0: one line),
+`separator << 1 | padded` (separator 0 none, 1 `\n`, 2 `\r\n`, 3 `\` `n`, others kept for later
+versions; 0 exactly when the line length is 0). Then a delta of the decoded new data against the
+decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data,
+then copy its bytes between runs and write each run's decoded bytes in its layout; the result must
+be `new_len` bytes. The encoder uses the layer from level 2 when runs make up at least 4096
+characters of the new data, and only if it gives the smaller delta.
 
 ## Word layer (`0xA0`)
 
@@ -1762,13 +1804,14 @@ named by how far back they are from the delta: 1 is the version just before it. 
 without this layer is a delta against version 1 back (its base), so a chain of ordinary deltas
 is a history as it stands.
 
-**Delta:** `0x08`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made
-against are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner
-delta: any delta but this layer or a reference, against those versions joined end to end in that order
-(nearest first). A delta starting with a reference byte (`j << 3 | 0b100`, `j` 0-31) is one against the single
-version `j + 2` back, and its inner delta (any delta but a history layer or reference) follows. The byte alone (nothing after
-it): the new data is that version itself. A decoder given fewer than `b_c` versions before the delta refuses it and
-reports `b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
+**Delta:** `0x08`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made against
+are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner delta: any delta
+but this layer, a reference or a checked delta, against those versions joined end to end in that
+order (nearest first). A delta starting with a reference byte (`j << 3 | 0b100`, `j` 0-31) is one
+against the single version `j + 2` back, and its inner delta (any delta but a history layer, a
+reference or a checked delta) follows. The byte alone (nothing after it): the new data is that
+version itself. A decoder given fewer than `b_c` versions before the delta refuses it and reports
+`b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
 
 The encoder names version 1 back and the earlier versions (of the last 16) that hold
 content-defined fingerprints of the new data that version 1 back lacks, greedily by how many
