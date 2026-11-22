@@ -1957,7 +1957,11 @@ struct Classes<'c> {
     /// The last zone found: its kind, the code range it is in, and the positions it was
     /// found for.
     zone: (Zone, (usize, usize), (usize, usize)),
+    /// The code range of the last position asked for, the first range holding it, and the
+    /// positions from it on where that range is still the first holding them (a range that
+    /// starts after it ends them, as for [`Classes::zone`]).
     range: (usize, usize),
+    span: (usize, usize),
     /// Bit k: a field starts k bytes before the last position asked for.
     starts: u8,
     last: usize,
@@ -1976,6 +1980,7 @@ impl<'c> Classes<'c> {
             contexts: [0; BLOCK],
             zone: (Zone::Plain, (0, 0), (0, 0)),
             range: (0, 0),
+            span: (0, 0),
             starts: 0,
             last: usize::MAX,
             fields: (0, 0),
@@ -2123,16 +2128,27 @@ impl<'c> Classes<'c> {
             && crate::filter::x86_field_at(base, f, end)
     }
 
+    /// Finds the code range of `q` for [`Classes::at`]: the first range that holds it, as
+    /// `field_class` (FORMAT.md; with overlapping ranges, crafted images, the range found last was
+    /// kept for positions an earlier listed range also holds), and the positions from `q` on where
+    /// it stays the first (up to the next range's start). False where no range holds `q`. Out of
+    /// line: a cold path of a function inlined into every context loop.
+    #[inline(never)]
+    fn find(&mut self, q: usize) -> bool {
+        let Some(code) = self.code else { return false };
+        let next = code.iter().map(|r| r.0).filter(|&s| s > q).min().unwrap_or(usize::MAX);
+        let Some(&r) = code.iter().find(|r| (r.0..r.1).contains(&q)) else { return false };
+        self.range = r;
+        self.span = (q, r.1.min(next));
+        self.last = usize::MAX;
+        true
+    }
+
     /// The field class of `q`: along increasing positions each is tested once as a field start.
     #[inline(always)]
     fn at(&mut self, base: &[u8], q: usize) -> usize {
-        let Some(code) = self.code else { return 0 };
-        if !(self.range.0..self.range.1).contains(&q) {
-            match code.iter().find(|r| (r.0..r.1).contains(&q)) {
-                Some(&r) => self.range = r,
-                None => return 0,
-            }
-            self.last = usize::MAX;
+        if self.code.is_none() || !(self.span.0..self.span.1).contains(&q) && !self.find(q) {
+            return 0;
         }
         if self.arm {
             return arm_class(base, q);
@@ -2815,6 +2831,73 @@ mod tests {
                 }
             }
             assert!(fields > 1000, "{fields}");
+        }
+    }
+
+    /// A crafted x86-64 ELF image whose two executable segments overlap (the first listed,
+    /// 4000..6000, lies inside the second, 1000..9000), its bytes `code_like` past the headers.
+    fn overlapping_elf(len: usize) -> Vec<u8> {
+        let mut base = code_like(len);
+        base[..64].fill(0);
+        base[..4].copy_from_slice(b"\x7fELF");
+        base[4] = 2;
+        base[18] = 62;
+        base[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        base[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        base[0x38..0x3a].copy_from_slice(&2u16.to_le_bytes());
+        for (k, (offset, size)) in [(4000u64, 2000u64), (1000, 8000)].into_iter().enumerate() {
+            let at = 64 + 56 * k;
+            base[at..at + 56].fill(0);
+            base[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            base[at + 4..at + 8].copy_from_slice(&5u32.to_le_bytes());
+            base[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            base[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        base
+    }
+
+    /// Field classes follow the first code range that holds a position, whatever positions were
+    /// asked before (FORMAT.md, "x86-64 bases"): on a crafted image whose second executable
+    /// segment holds its first, a position just inside the first took the class of the second's
+    /// fields (one starting before the first range) when the second range was asked first.
+    #[test]
+    fn field_classes_take_the_first_range_in_any_order() {
+        let mut base = overlapping_elf(16 << 10);
+        base[3996] = 0xe8;
+        base[3997..4001].copy_from_slice(&16u32.to_le_bytes());
+        let code = crate::filter::x86_code_ranges(&base);
+        assert_eq!(code, [(4000, 6000), (1000, 9000)]);
+        let mut x = 0x9e37_79b9u64;
+        let mut orders: [Vec<usize>; 3] = [(3900..4100).collect(), (3990..4010).rev().collect(), Vec::new()];
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            orders[2].push(3950 + (x % 120) as usize);
+        }
+        for order in &orders {
+            let mut classes = Classes::new(Some(&code), false, crate::filter::x86_target_end(&base));
+            for &q in order {
+                assert_eq!(classes.at(&base, q), field_class(&base, &code, q), "{q}");
+            }
+        }
+        // Relinked: call and jump displacements move, a few bytes are inserted near the ranges'
+        // edges; every level round-trips.
+        let mut new = base.clone();
+        let mut i = 1000;
+        while i + 5 < new.len() {
+            if new[i] == 0xe8 || new[i] == 0xe9 {
+                let v = u32::from_le_bytes(new[i + 1..i + 5].try_into().unwrap()).wrapping_add(7);
+                new[i + 1..i + 5].copy_from_slice(&v.to_le_bytes());
+                i += 5;
+            } else {
+                i += 1;
+            }
+        }
+        new.splice(3990..3990, [0x90; 3]);
+        for level in [3, 5, 6] {
+            let delta = crate::encode_one(&base, &new, crate::Options::level(level).threads(1));
+            assert_eq!(crate::decode(&base, &delta).unwrap(), new, "level {level}");
         }
     }
 
