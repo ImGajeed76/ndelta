@@ -44,7 +44,8 @@ layer's by its length.
 **Order.** Where a delta breaks more than one rule, the error is that of the first check its
 decoders make, in this order. Each layer reads its header field by field (a field cut short is
 truncated where it is read, a value is checked as it is read), compares its declared length with the
-limit (too large) as soon as that length is read, walks its inner delta's grammar ("Layers inside
+limit (too large) as soon as that length is read, walks its inner delta's grammar (a layer that
+may wrap any delta; a core-only layer checks only its inner delta's first byte: "Layers inside
 layers"), does its own work on the base, decodes its inner delta (whose errors are its own) and
 checks what it rebuilds. So in every layer the limit is compared right after the length is read: in
 a core delta's header (a splice: after its header bits), level 0 and the word layer (after the size
@@ -144,10 +145,16 @@ an open kind is corrupt even where its header does not read (a font layer inside
 with a base varint kept for later versions, a base64 layer inside base64 cut after its first
 byte). A delta of an archive entry whose
 first byte is kept for later versions or retired passes the walk and is refused when the entry
-is decoded (unsupported version). Decoders walk each layer's inner delta before they decode it,
-and decode a segmented delta's entries in order, so a fault an earlier entry meets is named
-before a later entry's grammar fault; `decoded_len` and `describe` walk the whole delta first
-and name the grammar fault.
+is decoded (unsupported version). The layers that may wrap any delta (filters 8 and 14, the
+container layer and filter 5, the base64 and font layers, and an archive entry) walk their inner
+delta, its archive entries included, before they decode it: below such a layer a later archive
+entry's grammar fault is named before an earlier entry's own fault (in its payload or its delta's
+header). A segmented delta that stands alone, under the history layer or a check, or under a
+core-only layer (an ordinary filter, filter 10, the word layer: they check only their inner
+delta's first byte) is not walked ahead: decoders decode its entries in order and walk each
+entry's delta as they decode it, so a fault an earlier entry meets is named before a later
+entry's grammar fault. `decoded_len` and `describe` walk the whole delta first and name the
+grammar fault.
 
 Encoders write a layer's inner delta with that layer, and every layer around it, switched off,
 so what they write nests at most this deep: checked delta, history, filter 8, filter 14, an
@@ -1437,8 +1444,10 @@ Literals without words, each in turn:
     s = symbol(literals[ctx]); byte = read(8) if s == 256 else s
 
 `earlier_class` (`small-tables.tsv` `codec.EARLIER_CLASS`): ASCII letters 0, space and tab 1,
-newline 3, digits 4, any other byte 2 (so 0
-where there is no byte).
+newline 3, digits 4, any other byte 2. A byte that is not there (before the first or second byte
+of the output; an entry of a segmented delta has an output of its own, so this holds at each
+entry's start) is byte 0: `b` is 0 and `e`'s class is `earlier_class(0)` = 2, not class 0. The
+same holds for the word literals' contexts.
 
 **Dictionary words.** A delta has words where `read_groups` says so (runs mode 3: all tables
 static; or literal mode 3, then the literal group's own mode). Then a run of `run` bytes is
@@ -2064,8 +2073,10 @@ the section headers (`e_shoff` u64 at 0x28, `e_shentsize` u16 at 0x3a, at least 
 `e_shnum` u16 at 0x3c; the table within the file, at or after 0x40) name the tables: sections
 of type 4 (`SHT_RELA`, u32 at +4) with entry size 24 (u64 at +0x38), from `sh_offset` (u64 at
 +0x18), at least 0x40, over the whole entries of `sh_size` (u64 at +0x20), ending within the
-file, not overlapping the section header table. Taken by start, a table overlapping an
-earlier one is skipped. In each table, entry by entry, the offset (u64 at +0) and the addend
+file, not overlapping the section header table. Taken by start and, among tables starting at
+the same offset, by end (the shortest first), a table starting before the end of the last one
+taken is skipped: of tables starting together the shortest is taken, and a repeated table counts
+once. In each table, entry by entry, the offset (u64 at +0) and the addend
 (u64 at +16) become their difference from the previous entry's (wrapping; the first entry's
 from 0); the info field stays. Undone by summing.
 
@@ -2384,8 +2395,10 @@ file.
   2. the class definitions;
   3. the type lists, by ascending offset, each once;
   4. the code items, by ascending offset, each once;
-  5. (filter 10) the offset map's moves;
-  6. (filter 9's rewriting) the values walk below.
+  5. (filter 10) the offset moves of the ID entries, class definitions, code items and class
+     data (Filter 10's list below, but for the sections filter 9 walks);
+  6. (filter 9's rewriting) the values walk below; with filter 10 it also moves the offsets of
+     the sections it walks, each where it reaches it (Filter 10, last item).
 - The encoder matches entries by content: strings by their bytes, types by their string,
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
@@ -2418,9 +2431,13 @@ previous run's start; the first's is its start) and a varint `z`, the zigzagged 
 its shift from the previous run's (the first's from 0): the shift is the previous one plus
 `(z >> 1) ^ -(z & 1)`, modulo 2^32. Starts must stay below 2^32, `z` must fit 32 bits, and the
 bytes must be used up. An offset `o` moves to `o` plus the shift of the last run whose start
-is at most `o`, modulo 2^32, and stays if no run starts at or below it. After filter 9's
-rewriting, every non-zero u32 offset among these is replaced by where it moves (all read in
-the base):
+is at most `o`, modulo 2^32, and stays if no run starts at or below it. Every non-zero u32
+offset among these is replaced by where it moves, read in the original base and written into the
+copy as every rewrite of filter 3's is: all but the last item in step 5 of filter 3's order,
+before filter 9's values walk, and the last item's during that walk (step 6), item by item as the
+walk reaches them and in byte order within an item (a directory's class annotations at +0, then
+per entry its index, then its annotation offset), interleaved with the walk's index rewrites. A
+later write wins where two hit the same bytes (only crafted files have such overlaps):
 - string ID entries (string data);
 - proto entries' parameter list (+8);
 - class definitions' interfaces (+12), annotations directory (+20), class data (+24) and
@@ -3093,6 +3110,13 @@ glyph:
     simple glyph paragraph below) and the box of its points (the least and greatest running sums
     of x and of y from 0) fits i16 on every side.
   - It is kind 2 when its first flag has bit 6, else 1. Its data ends after the y coordinates.
+  - The forward transform sets no limit on the point count. A glyph whose last end point is
+    65,535 has 65,536 points and is simple if it parses and is canonical, and its points per
+    contour go to stream 3 as the 255UInt16 of each count modulo 2^16: only a single contour can
+    hold 65,536 points, written `FD 00 00`. A decoder rebuilding a glyph refuses more than 65,535
+    points; it never rebuilds the base, so a base transform keeps such a glyph as written here.
+    No encoder writes a delta against such a base: a transformed base must give itself back,
+    and this one does not.
 - a contour count below 0 other than −2: composite (kind 3) if its components end inside the
   glyph, else raw. Its data ends after them. *Components* from byte 10: each a u16 flag word,
   2 bytes (the glyph index), its arguments (4 bytes with flag 1, else 2), then its transform (2
@@ -3136,7 +3160,10 @@ A delta of −0 is 0. The encoder takes the first row whose condition holds:
 5. both below 4,096;
 6. otherwise the last row.
 
-Where a row's formula adds 1, the bits it stores are of the magnitude − 1.
+Where a row's formula adds 1, the bits it stores are of the magnitude − 1. A delta of 0 takes a
+set sign bit (it counts as positive) wherever its axis has one. Only classes 0–19 and 120–127
+hold a 0: class 1 for `dx = dy = 0` (the y sign set), and in classes 120–127 a 0 beside a
+magnitude of at least 1,280.
 
 A simple glyph is its contour count, box, end points (running sums of the points per contour,
 minus one), instruction length (u16) and instructions, then its flags and coordinates as

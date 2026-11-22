@@ -1566,6 +1566,26 @@ mod tests {
         }
     }
 
+    /// The forward transform, which a decoder runs on the base, sets no limit on a glyph's points
+    /// (FORMAT.md, Glyphs of a font): one contour of 65,536 points (last end point 65,535) is a
+    /// simple glyph, its count written as the 255UInt16 of 65,536 modulo 2^16 (`FD 00 00`), and a
+    /// zero delta takes a set sign bit (class 1 for dx = dy = 0).
+    #[test]
+    fn base_outlines_of_65536_points_stay_simple() {
+        let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0];
+        for _ in 0..256 {
+            // 256 points on the curve, both deltas 0 ("same"), as one repeated flag.
+            g.extend_from_slice(&[0x39, 255]);
+        }
+        let d = font(&[g], false);
+        let s = sfnt(&d).unwrap();
+        let (st, _) = streams(&d, &s, 2, s.glyphs).unwrap();
+        assert_eq!(st.kinds, [1]);
+        assert_eq!(st.points, [253, 0, 0]);
+        assert_eq!(st.flags.len(), 65_536);
+        assert!(st.flags.iter().all(|&f| f == 1), "class 1, on the curve");
+    }
+
     /// The base varint's retired value 1 and the values above version 2's are refused as an
     /// unsupported version.
     #[test]
