@@ -44,23 +44,22 @@ layer's by its length.
 **Order.** Where a delta breaks more than one rule, the error is that of the first check its
 decoders make, in this order. Each layer reads its header field by field (a field cut short is
 truncated where it is read, a value is checked as it is read), compares its declared length with the
-limit (too large) as soon as that length is read, walks its inner delta's grammar (a layer that
-may wrap any delta; a core-only layer checks only its inner delta's first byte: "Layers inside
-layers"), does its own work on the base, decodes its inner delta (whose errors are its own) and
-checks what it rebuilds. So in every layer the limit is compared right after the length is read: in
-a core delta's header (a splice: after its header bits), level 0 and the word layer (after the size
-difference), the container layer (after `new_len`, before the manifest), the font layer (after the
-length, before the base value, where the caller set a limit: see "Font layer"), the base64 layer
-(after `new_len`, before the run table) and a zstd frame (after its frame header). An inner delta
-that is absent (the layer's header ends the delta) is truncated everywhere, where it must be a core
-delta too (ordinary filters, filter 10, the word layer, filter 14's rows): its first byte is read
-past the end. A nested layer of a kind already open is refused by its first byte (for filters 5, 8
-and 14, its filter number) before its header is read: corrupt, even where that header does not read
-(a container inside a container whose header is cut short). A declared count of entries is compared
-with the bytes they must fit in right after it is read, each entry taking a byte at least: a
-container's skip list and a PNG piece's chunk sizes against the bytes left (truncated), a history
-layer's selectors and level 0's segments against the delta's length (corrupt). The sections give
-each layer's order.
+limit (too large) as soon as that length is read, walks its inner delta's grammar (a layer that may
+wrap any delta; a core-only layer checks only its inner delta's first byte: "Layers inside layers"),
+does its own work on the base, decodes its inner delta (whose errors are its own) and checks what it
+rebuilds. So in every layer the limit is compared right after the length is read: in a core delta's
+header (a splice: after its header bits), level 0 and the word layer (after the size difference),
+the container layer (after `new_len`, before the manifest), the font layer (after the length, before
+the base value, where the caller set a limit: see "Font layer"), the base64 layer (after `new_len`,
+before the run table) and a zstd frame (after its frame header). An inner delta that is absent (the
+layer's header ends the delta) is truncated everywhere, where it must be a core delta too (ordinary
+filters, filter 10, the word layer, filter 14's rows): its first byte is read past the end. A nested
+layer of a kind already open is refused by its first byte (for filters 5, 8 and 14, its filter
+number) before its header is read: corrupt, even where that header does not read (a container inside
+a container whose header is cut short). A declared count of entries is compared with the bytes left
+right after it is read, each entry taking a byte at least, and a count they cannot hold is truncated
+(a container's skip list, a PNG piece's chunk sizes, a history layer's selectors, level 0's
+segments). The sections give each layer's order.
 
 ## First byte
 
@@ -2974,11 +2973,11 @@ delta. Each segment's operations are as above for its own `len` bytes, all of th
 past the operations), with its own cursor starting at 0, and copies from the output reach only
 within the segment, so segments decode independently (in parallel). Each must use exactly its `size`
 bytes. A segment may be empty (`len` 0, `size` 0), and `count` 0 is the empty new data. Decoders
-check in this order: the new length against the output limit (too large); `count` at most the
-delta's length (else corrupt); the table, read whole (cut: truncated); then the sums (corrupt where
-the `len`s miss `new_len` or the `size`s the rest of the delta); then the segments, a fault named in
-segment order. Written when level 0 parses an input in windows (cut for the encoder's logical jobs,
-not its threads; see the segmented layout).
+check in this order: the new length against the output limit (too large); `count` at most the bytes
+left after it (else truncated, each segment taking a byte at least); the table, read whole (cut:
+truncated); then the sums (corrupt where the `len`s miss `new_len` or the `size`s the rest of the
+delta); then the segments, a fault named in segment order. Written when level 0 parses an input in
+windows (cut for the encoder's logical jobs, not its threads; see the segmented layout).
 
 
 ## zstd frame after the base (`0x90`)
@@ -3012,8 +3011,9 @@ against the single version `j + 2` back, and its inner delta (any delta but a hi
 reference or a checked delta) follows. The byte alone (nothing after it): the new data is that
 version itself. A decoder given fewer than `b_c` versions before the delta refuses it and reports
 `b_c`; it rebuilds only the versions the delta needs, and those their deltas need. The selector
-table: `c = 0`, or a `c` larger than the delta's length in bytes, is corrupt, as is a sum past
-the address space; a table cut short is truncated. Decoders check in this order: the selectors
+table: `c = 0` is corrupt, as is a sum past the address space; a `c` larger than the bytes left
+after it (each selector takes a byte at least) is truncated as soon as it is read, and so is a
+table cut short. Decoders check in this order: the selectors
 (or the reference byte) and that the inner delta is not a history layer or a reference
 (corrupt); then the versions given (needs earlier); then they rebuild the versions needed, where
 a version given as a delta that reaches past the history counts from the delta being decoded

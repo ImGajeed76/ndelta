@@ -100,17 +100,19 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
         return Ok((vec![usize::from(delta[0] >> 3) + 2], &delta[1..]));
     }
     trace!("tag", u64::from(HISTORY_BYTE));
-    let mut at = 1;
+    let (count, mut at) = read_varint(&delta[1..])?;
+    at += 1;
+    if count == 0 {
+        return Err(Error::Corrupt);
+    }
+    // Each selector takes a byte at least: a count the bytes left cannot hold is cut short
+    // (FORMAT.md, "Errors": a declared count against the bytes left, as soon as it is read).
+    let count = usize::try_from(count).ok().filter(|&c| c <= delta.len() - at).ok_or(Error::Truncated)?;
     let mut next = || -> Result<usize, Error> {
         let (value, used) = read_varint(&delta[at..])?;
         at += used;
         usize::try_from(value).map_err(|_| Error::Corrupt)
     };
-    let count = next()?;
-    // Each version takes a byte at least.
-    if count == 0 || count > delta.len() {
-        return Err(Error::Corrupt);
-    }
     let mut back = Vec::with_capacity(count);
     let mut last = 0usize;
     for _ in 0..count {

@@ -841,3 +841,16 @@ fn base64_lengths_meet_the_limit_before_the_runs() {
     // Within the limit the separator is what is refused.
     assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
 }
+
+/// A declared count is checked against the bytes left right after it is read, each entry taking
+/// a byte at least, and is truncated where they cannot hold it (FORMAT.md, "Errors", P4: history's
+/// selectors and level 0's segments were checked against the delta's length and corrupt).
+#[test]
+fn counts_past_the_bytes_left_are_truncated() {
+    // A history layer naming 5 versions with 1 byte left.
+    refused(b"", &[0x08, 0x05, 0x00], ndelta::Error::Truncated);
+    // Level 0 in 5 segments with nothing left (decoded_len reads only level 0's size difference).
+    assert_eq!(decoded(b"", &[0x60, 0x00, 0x05], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
+    // A count of 0 is a value the format does not allow, not data cut short.
+    refused(b"", &[0x08, 0x00, 0x00], ndelta::Error::Corrupt);
+}

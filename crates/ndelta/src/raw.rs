@@ -359,10 +359,12 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
     if new_len > limit {
         return Err(Error::TooLarge);
     }
+    // Each segment takes a byte at least: a count the bytes left cannot hold is cut short
+    // (FORMAT.md, "Errors": a declared count against the bytes left, as soon as it is read).
     let count = usize::try_from(read(delta, &mut pos)?)
         .ok()
-        .filter(|&c| c <= delta.len())
-        .ok_or(Error::Corrupt)?;
+        .filter(|&c| c <= delta.len() - pos)
+        .ok_or(Error::Truncated)?;
     let mut table = Vec::with_capacity(count);
     let (mut total, mut bodies) = (0usize, 0usize);
     for _ in 0..count {
