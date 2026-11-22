@@ -16,8 +16,10 @@ or not in its shortest form, a byte after a delta's end) is *corrupt*; a delta t
 past the end of is *truncated*; a declared length past the caller's limit or the address space
 is *too large*. So a delta cut short is truncated where the decoder then reads past its end, and
 corrupt where what is left breaks a rule first: a cut zstd frame (`0x90`, whose frame is the
-rest of the delta) is corrupt, a cut range-coded stream (whose missing bytes read as zero,
-below) either; without a check value a cut or damaged delta can even decode, to wrong data.
+rest of the delta) is corrupt, a cut range-coded stream (whose missing bytes read as zero)
+either, as "Inline layout" says (truncated only where, about to decode an operation, the decoder
+has read more than 8 bytes past its end); without a check value a cut or damaged delta can even
+decode, to wrong data.
 There are two allowances. On 32-bit targets a count or length past the address space is corrupt
 (too large, for a declared output length) where a 64-bit decoder reads on and finds the delta
 truncated or a value kept for later versions further on (unsupported version): no valid delta
@@ -302,7 +304,7 @@ format, byte for byte; deltas name no version of them. They are published as pla
 | `research/format-data/fast-frequencies.tsv` | `cb4eb012aea26134500e4b2ed61d8b5067e41f99f8c9a8cee6fb13e21b1cd584` |
 | `research/format-data/fast-word-frequencies.tsv` | `54c20e7ed589b7b46416c674456cac102ff0c912c6b1c1a09340e9d2c4f0faff` |
 | `research/format-data/fast-word-ranks.tsv` | `5638680502b010d40ca330a727a96ad388d5435659c7715b0e9dcd7a590462e4` |
-| `research/format-data/small-tables.tsv` | `673c09c2de0461c400e6e10977dd645ba6057fa6c5b40320ab5bcec9469d1ce6` |
+| `research/format-data/small-tables.tsv` | `a7003a8708d8c29f6f44a9ba7e35a6a769f973f9f11e5285028accb273cbe6f1` |
 
 The decoder holds its own copies (packed; `dict.bin`, `lit_prior.pack`, `lit_prior_common.bin`,
 `fast_tables.rs`, `fast_words.rs`, `priors.rs` and constants in the modules below), and a test
@@ -314,7 +316,9 @@ and separated models (`codec.BINARY_CLASS`, `codec.EARLIER_CLASS`, `codec.X86`,
 `fast2.ALPHABETS`); the fast layout's groups (`fast.ALPHABETS`, `fast.ESCAPE_BITS`,
 `fast.CONTEXTS`, `fast.FIELD_ALPHABETS`, `fast.FIELD_CONTEXTS`, `fast.FIELD_OFFSETS`); the record
 fields of approximate copies (`approx.FIELD_LEAD`); context mixing's squash points and APM start
-(`cm.SQUASH_POINTS`, `cm.APM_START`); the word layer's code order (`words.CODE_ORDER`). Data
+(`cm.SQUASH_POINTS`, `cm.APM_START`); the word layer's code order (`words.CODE_ORDER`); the fast
+approximate layout's fractions (`fast_approx.FRACTION`) and the x86-64 opcodes with a RIP-relative
+field (`filter.RIP_OPS`, `filter.RIP_OPS_0F`). Data
 trained again later takes a new table set behind a new first byte or the inline model values
 kept for later versions, never a change to these.
 
@@ -1592,7 +1596,8 @@ corrupt here). Then, in the tANS stream:
 3. per decision context, `34 + 10·(H + 1)` of them in order, a bit "used" and for a used one a
    9-bit code `c`: with `q = c & 255`, `rare = clamp((F[q & 15] >> (q >> 4)) >> 1, 1, 32768)`
    (`F[0..16]` = 65536, 62757, 60097, 57549, 55109, 52773, 50535, 48393, 46341, 44376, 42495,
-   40693, 38968, 37316, 35734, 34219: `round(65536 · 2^(−j/16))`), and `P(0) =
+   40693, 38968, 37316, 35734, 34219: `round(65536 · 2^(−j/16))`; bundle entry
+   `fast_approx.FRACTION`), and `P(0) =
    65536 − rare` if `c >> 8` is 1, else `rare`. An unused context has `P(0) = 32768`;
 4. the field tables, per group in this order and per context in order (fields: 17 symbols,
    contexts 0-2, or with gaps contexts 3-12, the others having no bit; indexes: 128 symbols, 2
@@ -1788,7 +1793,8 @@ s32(v)` (`v` the little-endian word at `f`) is at least 0 and below the base's *
 `E`, and the bytes before `f` (read from the base wherever they lie) are `E8` or `E9` (call,
 jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with `(b & C7) = 05`
 (RIP-relative) after one of the opcodes `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89 8B 8D FF`,
-or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. (A decoder may test `base[f − 1]` first: one of `E8`, `E9`,
+or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF` (bundle entries `filter.RIP_OPS`,
+`filter.RIP_OPS_0F`). (A decoder may test `base[f − 1]` first: one of `E8`, `E9`,
 `80`–`8F` or `(b & C7) = 05`; that is implied by the patterns, not a table of its own.) Nothing
 in the delta says so. `E` is the base length, except for an ELF base (as above, with a base
 length of at least 20): with `c = p_vaddr - p_offset` (u64 at 16 and 8, wrapping) of the first

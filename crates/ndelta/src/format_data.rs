@@ -143,6 +143,9 @@ fn small_tables() -> String {
     put("cm.SQUASH_POINTS", crate::cm::SQUASH_POINTS.iter().map(|&x| i64::from(x)).collect());
     put("cm.APM_START", crate::cm::APM_START.iter().map(|&x| i64::from(x)).collect());
     put("words.CODE_ORDER", n(&crate::words::CODE_ORDER));
+    put("fast_approx.FRACTION", crate::fast_approx::FRACTION.iter().map(|&x| i64::from(x)).collect());
+    put("filter.RIP_OPS", n(&crate::filter::RIP_OPS));
+    put("filter.RIP_OPS_0F", n(&crate::filter::RIP_OPS_0F));
     file(
         &["The smaller tables (FORMAT.md, \"Built-in data\"), each named by its module and constant in the source:", "every entry of each, in index order (booleans as 0 and 1).", "columns: table, index, value"],
         rows.into_iter(),

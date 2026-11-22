@@ -1224,14 +1224,15 @@ impl Model {
     }
 }
 
+/// `2^(-j / 16)` in 16 bits, `j` 0 to 15 (FORMAT.md, "Approximate copies in the fast layout").
+pub(crate) const FRACTION: [u32; 16] = [
+    65536, 62757, 60097, 57549, 55109, 52773, 50535, 48393, 46341, 44376, 42495, 40693, 38968,
+    37316, 35734, 34219,
+];
+
 /// Probability (of a zero, in 16 bits) of each 9-bit decision code: a side bit (which outcome
 /// is rare) and the rare one's probability `2^(-q / 16)` for `q` below 256.
 pub(crate) fn code_probability(code: u32) -> u32 {
-    // 2^(-j / 16) in 16 bits.
-    const FRACTION: [u32; 16] = [
-        65536, 62757, 60097, 57549, 55109, 52773, 50535, 48393, 46341, 44376, 42495, 40693, 38968,
-        37316, 35734, 34219,
-    ];
     let q = code & 0xff;
     // q = 0 would be a probability of 1 for the rare side: halve it.
     let rare = ((FRACTION[(q & 15) as usize] >> (q >> 4)) >> 1).clamp(1, 32768);

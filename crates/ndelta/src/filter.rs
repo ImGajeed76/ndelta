@@ -286,12 +286,12 @@ fn pe_code_sections(data: &[u8]) -> Option<Vec<(usize, usize)>> {
 
 /// Opcodes taking a `ModRM` byte whose RIP-relative form (`mod` 0, `rm` 5) has a 32-bit
 /// displacement right after it: moves, loads, arithmetic, calls and jumps through memory.
-const RIP_OPS: [u8; 18] = [
+pub(crate) const RIP_OPS: [u8; 18] = [
     0x01, 0x03, 0x09, 0x0b, 0x21, 0x23, 0x29, 0x2b, 0x31, 0x33, 0x39, 0x3b, 0x63, 0x85, 0x89,
     0x8b, 0x8d, 0xff,
 ];
 /// The same after 0x0F: SSE moves and widening loads.
-const RIP_OPS_0F: [u8; 10] = [0x10, 0x11, 0x28, 0x29, 0x6f, 0x7f, 0xb6, 0xb7, 0xbe, 0xbf];
+pub(crate) const RIP_OPS_0F: [u8; 10] = [0x10, 0x11, 0x28, 0x29, 0x6f, 0x7f, 0xb6, 0xb7, 0xbe, 0xbf];
 
 /// Per byte: 1 if in [`RIP_OPS`], 2 if in [`RIP_OPS_0F`] (the decoders test every byte near
 /// a field lead, and searching the lists was most of that).

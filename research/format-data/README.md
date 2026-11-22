@@ -66,6 +66,8 @@ and constant, which FORMAT.md's sections use:
 | `approx.FIELD_LEAD` | 256 | bytes that can come right before a reference field: `E8`, `E9`, a conditional jump's second byte, RIP-relative ModRM bytes |
 | `cm.SQUASH_POINTS`, `cm.APM_START` | 33 each | context mixing's squash points and APM start |
 | `words.CODE_ORDER` | 158 | the word layer's code order |
+| `fast_approx.FRACTION` | 16 | the fast approximate layout's `2^(-j/16)` in 16 bits, `j` 0 to 15 |
+| `filter.RIP_OPS`, `filter.RIP_OPS_0F` | 18, 10 | x86-64 opcodes whose `ModRM` byte can have a RIP-relative field, alone and after `0F` |
 
 ## Regenerating
 
