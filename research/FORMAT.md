@@ -400,8 +400,8 @@ not divide `L`). The plain model takes `K = 4`, `aligned` in ARM64 code; with or
   the bytes at offset `j` of their chunk with `j mod 4 = l`;
 - the followers `F_c`: the second bytes of the pair sample's pairs whose first byte is `c`;
 - the prior's weight: of the first 256 pairs of the pair sample (`pairs` of them, fewer if
-  the sample has fewer), `common` are set in bundle entry `lit_prior_common` (bit `a·256 + b`
-  for the pair `(a, b)`, bit `k` being bit `k mod 8` of byte `k >> 3`); `s_prior` = 14 if
+  the sample has fewer), `common` are common in `literal-prior-common.tsv` (the digit of row
+  `a`, column `b` is 1 for the pair `(a, b)`); `s_prior` = 14 if
   `common · 100 < pairs · 92`, else 16.
 
 Cumulative weights over byte values `x` (0..256), with `N` the sum of the counts:
@@ -411,8 +411,10 @@ Cumulative weights over byte values `x` (0..256), with `N` the sum of the counts
     W_key(x) = own(x) << (20 - s_own)  +  O_key(x)  +  prior[c][x] << s_prior
 
 where `c = key & 255`, `own(x)` is the number of followers in `F_c` below `x`, `s_own` = 0
-(2 with the wide sample: a follower then counts a quarter), `prior[c][x]` is bundle entry
-`lit_prior` (row `c`: how many of the row's observations were below `x`), and `O_key` is
+(2 with the wide sample: a follower then counts a quarter), `prior[c][x]` is the sum of the
+counts of row `c` of `literal-prior.tsv` for the bytes below `x` (the counts as the file gives
+them: a row sums to 4,006 to 4,140, not to 4,096, and nothing rescales it; `prior[c][256]` is
+that row's sum), and `O_key` is
 `O_l` for an ARM64 key `(l + 1)·256 + c` where the per-place counts exist, else `O`.
 
 A plain cell `v` (and a matched cell `256 + 256·b + v` with `v` < 128) starts at:
@@ -551,7 +553,7 @@ The cells:
 | `len_rest[c]`, `len_predicted[i][c]` (`c`: 0 cursor, 1 other repeat incl. the diagonal, 2 base; `i`: prediction 0 or 1) | 3, 2 × 3 | predicted lengths |
 | `is_word[s]`, `word_rank` (number), `word_form` (4-bit tree) | | words (bit 5) |
 
-Starting values: the trained priors, bundle entry `op_priors`, 12,546 values, go to these
+Starting values: the trained priors, `operation-priors.tsv` (12,546 values, by index), go to these
 cells in this order, each tree's cells by node `1 ..`, each number's `slot` tree then
 `mant[0]` to `mant[63]`: `copy_flag[0][0..25]`, `is_rep0`, `is_rep`, `is_target`,
 `rep_index[0..5]`, `sign[0]`, `sign[1]`, `base_dist`, `target_dist`, `len[0..4]`,
@@ -590,7 +592,7 @@ inline stream:
     the end test (above)
 ```
 
-`BC` is the binary class: 0 `00`; 1 `FF`; 2 `01`–`0F`; 3 `10`–`7F`; 4 `80`–`FE`. `f` is the
+`BC` is the binary class (`small-tables.tsv` `codec.BINARY_CLASS`): 0 `00`; 1 `FF`; 2 `01`–`0F`; 3 `10`–`7F`; 4 `80`–`FE`. `f` is the
 class of the `copy_flag` table. The bytes before are this stream's output only (0 at its
 start). A literal's matched byte (Literals, above) is, in the state's terms: none if
 `after_word` or the last class is 0; for last class 4, the output byte `target_dist` back;
@@ -774,7 +776,8 @@ the literal model. Every model below starts afresh with each stream:
       cell = 49*(b1 == before) + 7*cls(b1) + cls(source[q_k])
 
   where `before` is the stream's last output byte (0x0A at the start) and `cls` is 0 for
-  `a`-`z`, 1 `A`-`Z`, 2 `0`-`9`, 3 space or tab, 4 0x0A, 5 0x80-0xFF, 6 any other byte. With
+  `a`-`z`, 1 `A`-`Z`, 2 `0`-`9`, 3 space or tab, 4 0x0A, 5 0x80-0xFF, 6 any other byte
+  (`small-tables.tsv` `soft.CLASS`; `soft.CLASS7` is 7 times it). With
   `w_k` the weight of candidate `k`'s cell (0 if not live), `c_k = w_0 + … + w_{k−1}` and `W =
   c_{2^m}` (`W = 0`: corrupt), `k` is read as the symbol whose `[c_k, c_k + w_k)` holds the
   point among frequencies of total `W` (Frequencies, in Range coder).
@@ -824,7 +827,8 @@ the literal model. Every model below starts afresh with each stream:
   is smaller; it decodes more slowly). A second tree of 768 cells (the same plain and matched
   cells) per context `5·b2 + class(b1)` (1280 contexts; `b1` the byte before, `b2` the byte
   two before, 0 before the start of the stream's output; `class`: 0 for `00`, 1 `FF`, 2
-  `01`–`0F`, 3 `10`–`7F`, 4 `80`–`FE`), and a table `M` of 512 16-bit values,
+  `01`–`0F`, 3 `10`–`7F`, 4 `80`–`FE`: `small-tables.tsv` `model.MIX_CLASS`), and a table `M` of 512
+  16-bit values,
   `M[g·256 + a·16 + b]` starting at `(((a·256 + 128) + (b·256 + 128)) >> 1) << 4`. A literal
   walks its order-1 table's cells as in Literals (the same node order and match byte), and
   each cell `i` visited codes its bit as follows, where `T[i]` is the order-1 table's cell and
@@ -867,9 +871,9 @@ the literal model. Every model below starts afresh with each stream:
       B = clamp(ceil(log2(max(L, 1))) + 5, 16, 22)
       O3[2^B], WD[2^B]: cells, all unvisited
       Wt[48][5]: each set [21845, 21845, 21845, 0, 0]     # 32-bit signed, wrapping
-      A[256][33]: A[v][j] = squash((j - 16)*128) * 16      # 16*P[j] for j < 32, 65520 for j = 32
+      A[256][33]: A[v][j] = squash((j - 16)*128) * 16      # small-tables.tsv cm.APM_START[j]: 16*P[j], 65520 at 32
 
-  `squash` and `stretch`, with `P` bundle entry `cm_squash_points` (33 values):
+  `squash` and `stretch`, with `P` the 33 values of `small-tables.tsv` `cm.SQUASH_POINTS`:
 
       def squash(x):                       # x in 1/256 units
           if x > 2047: return 4095
@@ -1329,16 +1333,17 @@ With words, rank codes use one more static table, of 32 codes (escape 32, never 
         if sum != 1024 or overrun: raise Corrupt
         return pairs
 
-**Static tables.** Table set `set` (0, 1, 2; bundle entry `fast_sets`, from `fast_tables.rs` `SETS[set]`) gives per
-group and context a list of trained pairs, ascending, summing to 1023 or empty. Its static
+**Static tables.** Table set `set` (0, 1, 2) gives per group and context a list of trained
+pairs, ascending, summing to 1023 or empty: the records of `fast-frequencies.tsv` with that
+`set`, `group` and `context` (none listed: empty). Its static
 table is those pairs, then `(A, 1)` (the escape), or `(A, 1024)` alone for an empty list (only
 lengths context 0, which no copy uses). With words the static literal table of context `c` is
 instead: the trained byte pairs, each `f` replaced by `max(1, (f * F) >> 16)` with `F = ((1023
-− W) << 16) // 1023` and `W` the sum of the 12 word frequencies of bundle entry `fast_words`
-(`fast_words.rs` `WORDS[set][c]`), except that the first pair (lowest symbol) with the largest replaced value
+− W) << 16) // 1023` and `W` the sum of the 12 word frequencies `WORDS[set][c][k]` of
+`fast-word-frequencies.tsv` (`set`, `context` `c`, `form` `k`), except that the first pair (lowest symbol) with the largest replaced value
 takes `1023 − W − (sum of the other replaced values)`; then `(256 + k, WORDS[set][c][k])` for
-forms `k = 0..11` (every one at least 1); then `(268, 1)`. The rank table is bundle
-entry `fast_ranks` (`fast_words.rs` `RANKS`, 32 pairs) then `(32, 1)`. The table a context decodes with is its
+forms `k = 0..11` (every one at least 1); then `(268, 1)`. The rank table is
+`fast-word-ranks.tsv` (32 pairs `(code, frequency)`) then `(32, 1)`. The table a context decodes with is its
 fitted table if `read_groups` gave one, else its static one; ranks are always static.
 
 **Values.** Runs, lengths, distances and ranks are *length-like*: a code, then raw bits.
@@ -1399,11 +1404,12 @@ diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream
 
 Literals without words, each in turn:
 
-    ctx = literal_context[set][earlier_class(e) * 256 + b]   # bundle entry fast_sets; b, e: the bytes 1 and 2
+    ctx = literal_context[set][earlier_class(e) * 256 + b]   # fast-literal-contexts.tsv; b, e: the bytes 1 and 2
                                                              # before in out, 0 where none
     s = symbol(literals[ctx]); byte = read(8) if s == 256 else s
 
-`earlier_class`: ASCII letters 0, space and tab 1, newline 3, digits 4, any other byte 2 (so 0
+`earlier_class` (`small-tables.tsv` `codec.EARLIER_CLASS`): ASCII letters 0, space and tab 1,
+newline 3, digits 4, any other byte 2 (so 0
 where there is no byte).
 
 **Dictionary words.** A delta has words where `read_groups` says so (runs mode 3: all tables
@@ -1518,7 +1524,8 @@ sources, lengths and literals (with words also ranks) from theirs.
 `b − 3`. Runs and ranks are `value2`,
 lengths `value2 + 1`; distance codes use the first form's `value` (exact below 16) plus 1.
 
-**Contexts.** `class(b)`: `0`–`9` 0; ASCII letters 1; `,` `;` TAB `|` 2; newline 3; any other
+**Contexts.** `class(b)` (`small-tables.tsv` `fast2.CLASS`): `0`–`9` 0; ASCII letters 1; `,` `;`
+TAB `|` 2; newline 3; any other
 byte 4. Runs `kind * 5 + class(b)`, `b` the last byte of out (0, class 4, at the start).
 Sources `0` if `run > 0`, else `1 + kind`. Lengths: 6 for a target copy whose distance equals
 the current target distance (by value, whatever its code), else `kind_of` of the copy (context 0
@@ -1584,7 +1591,8 @@ corrupt here). Then, in the tANS stream:
    ascending order, `H` for a byte that is not hot;
 3. per decision context, `34 + 10·(H + 1)` of them in order, a bit "used" and for a used one a
    9-bit code `c`: with `q = c & 255`, `rare = clamp((F[q & 15] >> (q >> 4)) >> 1, 1, 32768)`
-   (`F` = bundle entry `fast_approx_fraction`: `F[j] = round(65536 · 2^(−j/16))`), and `P(0) =
+   (`F[0..16]` = 65536, 62757, 60097, 57549, 55109, 52773, 50535, 48393, 46341, 44376, 42495,
+   40693, 38968, 37316, 35734, 34219: `round(65536 · 2^(−j/16))`), and `P(0) =
    65536 − rare` if `c >> 8` is 1, else `rare`. An unused context has `P(0) = 32768`;
 4. the field tables, per group in this order and per context in order (fields: 17 symbols,
    contexts 0-2, or with gaps contexts 3-12, the others having no bit; indexes: 128 symbols, 2
@@ -1779,8 +1787,8 @@ else 0. A field starts at `f` if `f + 4` is at most the base length, the target 
 s32(v)` (`v` the little-endian word at `f`) is at least 0 and below the base's *target end*
 `E`, and the bytes before `f` (read from the base wherever they lie) are `E8` or `E9` (call,
 jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with `(b & C7) = 05`
-(RIP-relative) after an opcode of bundle entry `x86_rip_ops`, or after `0F` and an opcode of
-bundle entry `x86_rip_ops_0f`. (A decoder may test `base[f − 1]` first: one of `E8`, `E9`,
+(RIP-relative) after one of the opcodes `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89 8B 8D FF`,
+or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. (A decoder may test `base[f − 1]` first: one of `E8`, `E9`,
 `80`–`8F` or `(b & C7) = 05`; that is implied by the patterns, not a table of its own.) Nothing
 in the delta says so. `E` is the base length, except for an ELF base (as above, with a base
 length of at least 20): with `c = p_vaddr - p_offset` (u64 at 16 and 8, wrapping) of the first
