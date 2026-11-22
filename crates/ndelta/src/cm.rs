@@ -467,11 +467,15 @@ impl Cm {
         let err = (zero << PROB_BITS) - prediction.mixed;
         let w = &mut self.weights[prediction.set * INPUTS..prediction.set * INPUTS + INPUTS];
         let st = &prediction.st;
-        w[0] += (st[0] * err) >> LEARNING_SHIFT;
-        w[1] += (st[1] * err) >> LEARNING_SHIFT;
-        w[2] += (st[2] * err) >> LEARNING_SHIFT;
-        w[3] += (st[3] * err) >> LEARNING_SHIFT;
-        w[4] += (st[4] * err) >> LEARNING_SHIFT;
+        // Weights are 32-bit two's complement and wrap (FORMAT.md, context mixing): the format
+        // must not depend on the build (debug builds panicked where release ones wrapped). The
+        // steps are at most 2^12 (|st| < 2^11, |err| < 2^12, shifted by 11); no input known
+        // reaches the wrap (2 MB of random data: |w| at most 439,469).
+        w[0] = w[0].wrapping_add((st[0] * err) >> LEARNING_SHIFT);
+        w[1] = w[1].wrapping_add((st[1] * err) >> LEARNING_SHIFT);
+        w[2] = w[2].wrapping_add((st[2] * err) >> LEARNING_SHIFT);
+        w[3] = w[3].wrapping_add((st[3] * err) >> LEARNING_SHIFT);
+        w[4] = w[4].wrapping_add((st[4] * err) >> LEARNING_SHIFT);
         let target = (zero << 16) + (zero << APM_RATE) - zero - zero;
         let start = APM_START[prediction.apm_point];
         let cell = &mut self.apm[prediction.apm_at];

@@ -908,9 +908,14 @@ the literal model. Every model below starts afresh with each stream:
       bit = bit_at(clamp((pm + 3*pa + 2) >> 2, 1, 4095))
       update O3[a3], WD[aw], the order-1 cell and the second-tree cell with the bit
       z = 1 if bit == 0 else 0
-      for k in 0..4: Wt[set][k] += (st[k] * ((z << 12) - pm)) >> 11
+      for k in 0..4: Wt[set][k] = wrap32(Wt[set][k] + ((st[k] * ((z << 12) - pm)) >> 11))
       j = lo + (1 if wt >= 2048 else 0)
       A[v][j] += ((z * 65662) - A[v][j]) >> 7
+
+  The weights are 32-bit two's complement: `wrap32(x)` is `x` reduced modulo 2^32 into
+  −2^31 .. 2^31 − 1, on every target and in every build (a decoder must wrap here, never trap or
+  saturate); the step itself and the dot product are exact (each step is below 2^12 in size,
+  and `dot` fits in 64 bits).
 
   Matched and plain cells of the same node share the cells of `O3`, `WD` and `A` (keyed by
   `v`). The weight set tells them apart. Cells in different contexts whose hashes meet are the
