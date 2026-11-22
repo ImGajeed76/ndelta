@@ -302,7 +302,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
     let (mut cursor, mut last) = (0usize, usize::MAX);
     while out.len() < new_len {
         let at = pos;
-        let tag = match varint(delta, &mut pos) {
+        let tag = match varint_hot(delta, &mut pos) {
             Ok(tag) => tag,
             Err(error) => {
                 let rest = new_len - out.len();
@@ -328,7 +328,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
-                    let z = varint(delta, &mut pos)?;
+                    let z = varint_hot(delta, &mut pos)?;
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -338,7 +338,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                 cursor = end;
             }
             _ => {
-                let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                let dist = usize::try_from(varint_hot(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
                 if dist == 0 || dist > out.len() {
                     return Err(Error::Corrupt);
                 }
@@ -395,7 +395,7 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
 fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
     let (mut pos, mut at, mut cursor) = (0usize, 0usize, 0usize);
     while at < out.len() {
-        let tag = varint(ops, &mut pos)?;
+        let tag = varint_hot(ops, &mut pos)?;
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -409,7 +409,7 @@ fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
-                    let z = varint(ops, &mut pos)?;
+                    let z = varint_hot(ops, &mut pos)?;
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -419,7 +419,7 @@ fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
                 cursor = end;
             }
             _ => {
-                let dist = usize::try_from(varint(ops, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                let dist = usize::try_from(varint_hot(ops, &mut pos)?).map_err(|_| Error::Corrupt)?;
                 let from = at.checked_sub(dist).filter(|_| dist > 0).ok_or(Error::Corrupt)?;
                 if dist >= len {
                     out.copy_within(from..from + len, at);
@@ -510,7 +510,7 @@ fn operations(
     let mut ops = Vec::new();
     let (mut at, mut cursor) = (0usize, 0usize);
     while at < new_len {
-        let tag = match varint(delta, &mut pos) {
+        let tag = match varint_hot(delta, &mut pos) {
             Ok(tag) => tag,
             Err(error) => {
                 // The operations ended early: the last one goes on, a copy of 1 byte.
@@ -541,7 +541,7 @@ fn operations(
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
-                    let z = varint(delta, &mut pos)?;
+                    let z = varint_hot(delta, &mut pos)?;
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -552,7 +552,7 @@ fn operations(
                 from
             }
             _ => {
-                let dist = usize::try_from(varint(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
+                let dist = usize::try_from(varint_hot(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
                 if dist == 0 || dist > at {
                     return Err(Error::Corrupt);
                 }
@@ -645,6 +645,31 @@ fn varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
         }
         _ => read(data, pos),
     }
+}
+
+/// [`varint`] read inline up to 4 bytes (lengths, offsets and distances in data up to 256 MiB),
+/// longer ones (and faults) out of line: for the operations' loops, where calling `read_varint`
+/// for the 3-4 byte offsets of large data took up to 5% more instructions.
+#[inline(always)]
+fn varint_hot(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    if let Some(&b) = data.get(*pos)
+        && b < 0x80
+    {
+        *pos += 1;
+        return Ok(u64::from(b));
+    }
+    let mut value = 0;
+    for (i, &b) in data.get(*pos..).unwrap_or_default().iter().take(4).enumerate() {
+        value |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            if i > 0 && b == 0 {
+                break;
+            }
+            *pos += i + 1;
+            return Ok(value);
+        }
+    }
+    read(data, pos)
 }
 
 /// Appends `bytes`: short ones inline, where calling memcpy costs more than the copy.

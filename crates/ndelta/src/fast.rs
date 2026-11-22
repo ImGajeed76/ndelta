@@ -2182,6 +2182,10 @@ pub(crate) fn read_number(r: &mut crate::fse::Reader<'_>) -> Result<usize, Error
         let byte = r.bits_cold(8);
         value |= (byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
+            // A last group of 0 after others is not the shortest form: corrupt, as varints.
+            if shift > 0 && byte == 0 {
+                return Err(Error::Corrupt);
+            }
             return usize::try_from(value).map_err(|_| Error::Corrupt);
         }
     }

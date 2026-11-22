@@ -447,7 +447,8 @@ impl Recipe {
         for (k, &b) in rest[1..].iter().enumerate() {
             size |= u64::from(b & 0x7f) << (7 * k);
             if b & 0x80 == 0 {
-                if k + 2 != rest.len() || size < MIN_CHUNK as u64 {
+                // All bytes used, at least a minimal piece, the shortest form (no last 0).
+                if k + 2 != rest.len() || size < MIN_CHUNK as u64 || (k > 0 && b == 0) {
                     return None;
                 }
                 // Chunks past the address space (32-bit targets) are longer than any stream

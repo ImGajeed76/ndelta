@@ -605,3 +605,17 @@ fn faults_are_met_in_the_same_order() {
     whole.extend_from_slice(&ndelta::encode(&b""[..], &[7; 10]));
     assert_eq!(decoded(b"", &whole, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
+
+/// Varints are in their shortest form: one ending in a 0 byte after others is corrupt to every
+/// entry point, wherever it stands (a core header, a level 0 header, a segmented delta's segment
+/// size, which stream decoders read from the reader), as the encoder never writes one.
+#[test]
+fn varints_are_in_their_shortest_form() {
+    refused(b"", &[0x82, 0x00], ndelta::Error::Corrupt);
+    refused(b"abc", &[0x50, 0x80, 0x00], ndelta::Error::Corrupt);
+    let mut segmented = Vec::new();
+    varint(&mut segmented, 2 << 4 | 2 << 2 | 0b10);
+    segmented.extend_from_slice(&[0x90, 0x00]);
+    segmented.extend_from_slice(&archive_of(&core())[2..]);
+    assert_eq!(decoded(b"", &segmented, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+}

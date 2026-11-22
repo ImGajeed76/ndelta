@@ -727,7 +727,12 @@ fn retired_dex_map_kinds_are_refused() {
         if count == 0 {
             ids.push(0);
         } else {
-            ids.extend_from_slice(&[1, u8::try_from(count & 0x7f).unwrap() | 0x80, u8::try_from(count >> 7).unwrap(), 1]);
+            // The count as a varint in its shortest form.
+            ids.push(1);
+            if count >= 0x80 {
+                ids.push(u8::try_from(count & 0x7f).unwrap() | 0x80);
+            }
+            ids.extend_from_slice(&[u8::try_from(if count >= 0x80 { count >> 7 } else { count }).unwrap(), 1]);
         }
     }
     // Filter 5 remapping stream 0: its kind, then the maps' length and bytes.

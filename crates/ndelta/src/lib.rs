@@ -320,13 +320,16 @@ pub(crate) fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 /// A varint (FORMAT.md, "Varints"): data ending inside one is truncated; one of more than 10
-/// bytes, or past 64 bits (a 10th byte above 1), corrupt.
+/// bytes, past 64 bits (a 10th byte above 1) or not minimal (a last byte of 0 after others),
+/// corrupt. Out of line: it is called in many places, and inlined everywhere it took kilobytes
+/// of the decoder (level 0's operations loops read short ones inline).
+#[inline(never)]
 pub(crate) fn read_varint(data: &[u8]) -> Result<(u64, usize), Error> {
     let mut value = 0u64;
     for (i, &byte) in data.iter().enumerate().take(10) {
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
-            return if i == 9 && byte > 1 { Err(Error::Corrupt) } else { Ok((value, i + 1)) };
+            return if (i > 0 && byte == 0) || (i == 9 && byte > 1) { Err(Error::Corrupt) } else { Ok((value, i + 1)) };
         }
     }
     Err(if data.len() < 10 { Error::Truncated } else { Error::Corrupt })
