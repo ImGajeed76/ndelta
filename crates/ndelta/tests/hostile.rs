@@ -709,3 +709,12 @@ fn zstd_past_its_content_size_is_corrupt_at_any_limit() {
         assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default().max_output(limit)), Err(ndelta::Error::Corrupt), "{limit}");
     }
 }
+
+/// A splice declaring more than the output limit is too large before its inserted bytes are
+/// read, inside filter 8 as alone, to every entry point (review 4, finding 8: in memory it was
+/// truncated where the stream decoders said too large, the documented allowance reversed).
+#[test]
+fn oversized_splices_are_too_large_first() {
+    let delta = [0x20, 0x08, 0x00, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(decoded(&[0x55; 248], &delta, ndelta::DecodeOptions::default().max_output(256 << 10)), Err(ndelta::Error::TooLarge));
+}

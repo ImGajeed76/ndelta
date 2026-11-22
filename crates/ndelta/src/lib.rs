@@ -3941,14 +3941,16 @@ pub(crate) fn decode_one_into(
 /// The data a splice delta (after its version byte) rebuilds, in `out` (emptied).
 fn decode_splice(base: &[u8], delta: &[u8], limit: usize, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
     let (prefix, removed, header, count) = splice_header(base.len(), delta)?;
+    // The length the header declares against the limit first, as decoded_len reads it (a stream
+    // decoder checks it before it reads on).
+    let new_len = (base.len() - removed).checked_add(count).ok_or(Error::Corrupt)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
     let rest = delta.get(header..).ok_or(Error::Truncated)?;
     let inserted = rest.get(..count).ok_or(Error::Truncated)?;
     if rest.len() > count {
         return Err(Error::Corrupt);
-    }
-    let new_len = (base.len() - removed).checked_add(inserted.len()).ok_or(Error::Corrupt)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
     }
     out.clear();
     out.reserve(new_len);
