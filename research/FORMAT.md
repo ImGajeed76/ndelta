@@ -8,6 +8,13 @@ one is truncated, a longer one, one past 64 bits or one not in its shortest form
 (Varints of the literals' rANS blocks are read as 32 bits: at most 5 bytes, a 5th byte of at
 most 15. The fast layout's 8-bit varint groups and a zlib recipe's piece size are shortest too.)
 
+**Errors.** Where a delta is refused, which error names it is part of the format, with two
+allowances. On 32-bit targets a count or length past the address space is corrupt (too large,
+for a declared output length) where a 64-bit decoder reads on and finds the delta truncated: no
+valid delta holds such a count. A delta that declares more output than a decoder can hold and is
+damaged as well may be too large to decoders that hold the whole output and corrupt or truncated
+to stream decoders, which meet the damage first.
+
 ## First byte
 
 A delta's first byte says what it is, by its lowest set bit, and shares the byte with what
@@ -1717,7 +1724,8 @@ of the new data, to the end of the delta, with its content size declared and no 
 field (`Dictionary_ID_flag` 0), whose matches may reach back past the frame's start into the
 base: the frame is decoded as if the base were output already, and the new data is what it
 appends (as `zstd --patch-from` writes; libzstd decodes it with the base as reference prefix).
-The window must cover the base and the new data. Level 2 writes it for mostly new binary data
+Matches may reach back to the start of the base whatever window the frame declares (ndelta's
+encoder writes single-segment frames, whose window is the content size alone). Level 2 writes it for mostly new binary data
 of 1 to 32 MiB where it is clearly smaller than the coded delta. Optional: decoders built
 without the `zstd` feature refuse `0x90`.
 
