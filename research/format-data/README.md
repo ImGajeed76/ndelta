@@ -69,6 +69,13 @@ and constant, which FORMAT.md's sections use:
 | `fast_approx.FRACTION` | 16 | the fast approximate layout's `2^(-j/16)` in 16 bits, `j` 0 to 15 |
 | `filter.RIP_OPS`, `filter.RIP_OPS_0F` | 18, 10 | x86-64 opcodes whose `ModRM` byte can have a RIP-relative field, alone and after `0F` |
 
+**`dex-opcodes.tsv`** (FORMAT.md, "Filter 3's rewriting": filter 10's instruction walk). One
+record per opcode, 0 to 255: `opcode`, `units` (the instruction's size in 16-bit code units, 1 to
+5; 1 for opcodes the DEX format leaves unused; payloads, opcode 0 with a high byte 1 to 3, are
+sized by FORMAT.md's rule instead), `table` (the ID table the index operand at code unit 1 refers
+to: `strings`, `types`, `protos`, `fields`, `methods`, or `-` for none) and `bits` (that
+operand's width, `16` or `32`, or `-`).
+
 ## Regenerating
 
 Never needed for the format (the tables do not change); when a table is added, run

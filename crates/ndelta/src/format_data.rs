@@ -152,6 +152,24 @@ fn small_tables() -> String {
     )
 }
 
+fn dex_opcodes() -> String {
+    let names = ["strings", "types", "protos", "fields", "methods"];
+    let sizes = crate::dex::sizes();
+    let rows = (0..=255u8).map(|op| {
+        let (table, bits) = crate::dex::operand(op).map_or(("-", "-"), |(t, wide)| (names[t], if wide { "32" } else { "16" }));
+        std::format!("{op}\t{}\t{table}\t{bits}", sizes[usize::from(op)])
+    });
+    file(
+        &[
+            "Filter 10's DEX instructions (FORMAT.md, \"Filter 3's rewriting\"): per opcode its code units (payloads apart:",
+            "opcode 0 with a high byte 1, 2 or 3), the ID table its index operand at code unit 1 refers to (- for none), and",
+            "that operand's width in bits.",
+            "columns: opcode, units, table, bits",
+        ],
+        rows,
+    )
+}
+
 /// Every file of the bundle and its content as the code's tables give it.
 pub(crate) fn bundle() -> Vec<(&'static str, String)> {
     std::vec![
@@ -164,6 +182,7 @@ pub(crate) fn bundle() -> Vec<(&'static str, String)> {
         ("fast-word-frequencies.tsv", fast_word_frequencies()),
         ("fast-word-ranks.tsv", fast_word_ranks()),
         ("small-tables.tsv", small_tables()),
+        ("dex-opcodes.tsv", dex_opcodes()),
     ]
 }
 

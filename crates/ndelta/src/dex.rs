@@ -548,7 +548,7 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
 }
 
 /// Code units of each instruction by opcode (payloads apart).
-const fn sizes() -> [u8; 256] {
+pub(crate) const fn sizes() -> [u8; 256] {
     let mut s = [1u8; 256];
     let twos: [u8; 23] = [
         0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c, 0x1f, 0x20, 0x22, 0x23, 0x29,
@@ -601,7 +601,7 @@ const fn sizes() -> [u8; 256] {
 
 /// The table an instruction's index operand (at code unit 1) refers to, and whether it is
 /// 32 bits wide.
-const fn operand(op: u8) -> Option<(usize, bool)> {
+pub(crate) const fn operand(op: u8) -> Option<(usize, bool)> {
     match op {
         0x1a => Some((STRING, false)),
         0x1b => Some((STRING, true)),

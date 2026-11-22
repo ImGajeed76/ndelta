@@ -313,8 +313,8 @@ fast layout's two forms by a group mode and an entry count (below); deltas witho
 they were before there was a dictionary.
 
 **Built-in data.** The dictionary, the fast layout's tables, its dictionary words' frequencies,
-the literal prior, the operation model's priors and the smaller tables below are part of the
-format, byte for byte; deltas name no version of them. They are published as plain text in
+the literal prior, the operation model's priors, filter 10's DEX instruction table and the smaller
+tables below are part of the format, byte for byte; deltas name no version of them. They are published as plain text in
 `research/format-data` (its README gives each file's form), dated 2026-11-23:
 
 | file | sha256 |
@@ -328,6 +328,7 @@ format, byte for byte; deltas name no version of them. They are published as pla
 | `research/format-data/fast-word-frequencies.tsv` | `54c20e7ed589b7b46416c674456cac102ff0c912c6b1c1a09340e9d2c4f0faff` |
 | `research/format-data/fast-word-ranks.tsv` | `5638680502b010d40ca330a727a96ad388d5435659c7715b0e9dcd7a590462e4` |
 | `research/format-data/small-tables.tsv` | `a7003a8708d8c29f6f44a9ba7e35a6a769f973f9f11e5285028accb273cbe6f1` |
+| `research/format-data/dex-opcodes.tsv` | `4bb170ef9c17007ec0330328b36415f5c86ad6f95ad184a01bdc93fc5d664121` |
 
 The decoder holds its own copies (packed; `dict.bin`, `lit_prior.pack`, `lit_prior_common.bin`,
 `fast_tables.rs`, `fast_words.rs`, `priors.rs` and constants in the modules below), and a test
@@ -2364,13 +2365,27 @@ file.
   ULEB128 counts of static fields, instance fields, direct and virtual methods; two ULEB128
   per field; three per method, the third the code offset, if not 0), once each, the
   instructions: code units from the item's offset + 16, `insns_size` (u32 at + 12) of them
-  within the file, walked by opcode size (opcode `0` with a high byte 1, 2 or 3 is a switch
-  or array payload: `size * 2 + 4`, `size * 4 + 2` or `(count * width + 1) / 2 + 4` units),
-  rewriting the operand in code unit 1 of: `const-string` (strings), `const-string/jumbo`
-  (strings, 32 bits), `const-class`, `check-cast`, `instance-of`, `new-instance`,
-  `new-array`, `filled-new-array(/range)` (types), `iget`..`sput-short` 0x52..0x6d
-  (fields), `invoke-*` 0x6e..0x72, 0x74..0x78, 0xfa, 0xfb (methods), `const-method-type`
-  (protos). Malformed parts are left as they are.
+  within the file (else the item is skipped), walked from the first while a code unit is left.
+  Each instruction's opcode is its first byte, and `research/format-data/dex-opcodes.tsv`
+  gives its size in code units and its index operand: the table and the width (16 or 32 bits,
+  little-endian, at code unit 1). Opcodes the format does not name have size 1 and no operand.
+  Opcode `0` with a high byte 1, 2 or 3 is a switch or array payload instead, of `size * 2 + 4`,
+  `size * 4 + 2` or `(count * width + 1) / 2 + 4` units (`size` or `width` the u16 at +2, `count`
+  the u32 at +4). These fields are read from the file even past the item; one past the file's
+  end, or a size that overflows, ends the walk. An operand is read from the original base and
+  rewritten in the copy, where it lies inside the file (even past the item's end). The operands:
+  `const-string` (strings), `const-string/jumbo` (strings, 32 bits), `const-class`,
+  `check-cast`, `instance-of`, `new-instance`, `new-array`, `filled-new-array(/range)`
+  (types), `iget`..`sput-short` 0x52..0x6d (fields), `invoke-*` 0x6e..0x72, 0x74..0x78, 0xfa,
+  0xfb (methods), `const-method-type` (protos). Malformed parts are left as they are.
+- Order: the rewrites read the original base and write the copy in this order. A later write
+  wins where two hit the same bytes, which only crafted files make happen:
+  1. the type, proto, field and method entries;
+  2. the class definitions;
+  3. the type lists, by ascending offset, each once;
+  4. the code items, by ascending offset, each once;
+  5. (filter 10) the offset map's moves;
+  6. (filter 9's rewriting) the values walk below.
 - The encoder matches entries by content: strings by their bytes, types by their string,
   protos by return and parameter types, fields by class, type and name, methods by class,
   proto and name (the first new entry with the key).
@@ -3007,13 +3022,15 @@ the base read as a font (corrupt if it is not one), the glyph map against its gl
 base's set transformed, the inner delta's grammar, the inner delta, then the font rebuilt and
 its length.
 
-**Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
-`glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping (they overlap
-where each starts before the other ends: `glyf.start < loca.start + loca.length` and
-`loca.start < glyf.start + glyf.length`, so an empty table starting inside the other overlaps
-it);
-`indexToLocFormat` (i16 at `head` + 50) 0 (short offsets: u16 halves) or 1 (u32); glyph count
-= `loca` length / entry size − 1.
+**Which fonts.** At least 4,096 bytes and sfnt version `00 01 00 00` or `true`. The table
+directory is read in full: a u16 table count at 4, then that many 16-byte records from 12 (tag,
+checksum, u32 offset, u32 length, big-endian), each readable and its range inside the data (a
+record that is not: not a font); tables `glyf`, `loca` and `head` present (where a tag repeats,
+its last record counts); `glyf` and `loca` not overlapping, where ranges `[a, a + m)` and
+`[b, b + n)` overlap when `a < b + n` and `b < a + m` (so an empty table strictly inside the other
+overlaps it, one at its start or end does not); `indexToLocFormat` (an i16 at `head` + 50, inside
+the data) 0 (short offsets: u16 halves) or 1 (u32), any other value: not a font; glyph count =
+`loca` length / entry size − 1 (a `loca` shorter than one entry: not a font).
 
 **The transformed form.** Varints: the font's length, `glyf` offset and length, `loca`
 offset and length, glyph count, flags (bit 0: long offsets; bit 1: `loca` is rebuilt; bits
@@ -3038,6 +3055,89 @@ their order in the file); then 13 varint stream lengths and the streams:
 12. per non-empty, non-raw glyph its padding length (a byte);
 13. the padding bytes.
 
+The decoder reads the header's varints in order: a font length above the layer's declared
+length is too large; then it refuses, as corrupt, a repeat threshold
+other than 2 or 3 or a flag above bit 3; more than 65,535 glyphs or a `loca` longer than 4 bytes
+per glyph and one; a font length below the two tables' lengths. Then come the rest (the font
+length minus the two tables' lengths, in bytes), the 13 stream lengths and the streams, which end
+the form. It puts the two tables back by offset, `glyf` first where the offsets are equal: the
+rest's bytes up to the first table's offset, that table, the rest's bytes up to the second's
+offset (which must not lie before the first table's end), the second table, then the rest of the
+rest. An offset beyond what the rest holds is corrupt. A font whose tables overlap (above) is
+never transformed, and this order puts back any font that is. The form is data the inner delta
+rebuilt, not the delta: any fault in it is corrupt (a varint it cuts short included), as is
+reading past the end of a stream. In this version the kinds stream and the raw stream must be
+read to their ends; the others may hold more.
+
+**Glyphs of a font.** Glyph `k` is the bytes of `glyf` from `loca[k]` to `loca[k + 1]` (short
+offsets doubled). An entry below the one before it, or past `glyf`'s length, makes the font one
+the transform does not take. Bytes of `glyf` outside every glyph (before `loca[0]`, after the
+last entry) are in no stream: the transformed form leaves them out. Such a font does not give
+itself back, so encoders do not transform it. A decoder transforming a base (base varint 2 to
+5) runs the transform below as it is and does not check that it gives the base back. Glyph by
+glyph:
+- 0 bytes: empty (kind 0).
+- fewer than 10 bytes, or a contour count (i16 at 0) of 0 or −2: raw (kind 4).
+- a contour count `n > 0`: simple if it parses and is canonical, else raw.
+  - It parses when:
+    - `n` end points (u16 from byte 10) rise strictly (`points` = the last + 1);
+    - the instruction length (u16) and the instructions follow;
+    - the flags (a byte each; bit 3 set: the next byte repeats the flag that many more times)
+      give exactly `points` flags (a repeat running past them: raw);
+    - the coordinates follow, all x then all y, per flag and axis: with the short bit (x `0x02`,
+      y `0x04`) a byte, negative unless the same bit (x `0x10`, y `0x20`) is set; else with the
+      same bit 0; else an i16.
+
+    Reading past the glyph: raw.
+  - It is canonical when its flag bytes are exactly those written back from its points (the
+    simple glyph paragraph below) and the box of its points (the least and greatest running sums
+    of x and of y from 0) fits i16 on every side.
+  - It is kind 2 when its first flag has bit 6, else 1. Its data ends after the y coordinates.
+- a contour count below 0 other than −2: composite (kind 3) if its components end inside the
+  glyph, else raw. Its data ends after them. *Components* from byte 10: each a u16 flag word,
+  2 bytes (the glyph index), its arguments (4 bytes with flag 1, else 2), then its transform (2
+  bytes with flag 8, else 4 with `0x40`, else 8 with `0x80`, else none). Another component
+  follows while flag `0x20` is set. If any had flag `0x100`, a u16 instruction length and that
+  many bytes follow the last.
+
+A non-raw glyph's padding (the bytes after its data) must be under 256 bytes. If any is longer,
+the transform does not take the font at all, so a base like that is corrupt to the decoder.
+`loca` is rebuilt (flag bit 1) when it equals the offsets the glyphs' lengths give: running sums
+from 0, one more than the glyph count, each as a u32, or for short offsets halved as a u16 (every
+sum even and below 2^17). Otherwise it goes as it is after the raw glyphs.
+
+**Points.** Points per contour and instruction lengths are 255UInt16 (W3C WOFF2, 5.1):
+- a byte `b` below 253 is `b`;
+- 255 and a byte `x`: 253 + `x`;
+- 254 and a byte `x`: 506 + `x`;
+- 253 and a big-endian u16: that value.
+
+Encoders write the shortest form: 253 + `x` from 253 to 505, 506 + `x` from 506 to 761, the
+u16 from 762. Decoders take every form. A point's flag byte holds bit 7, set if the point is
+off-curve, and in bits 0–6 its class `c`. The class says how many data bytes the point takes and
+what its delta `(dx, dy)` is. Signs: the x sign bit is bit 0 of `c`, the y sign bit is bit 1, and
+a set bit means `+`, a clear one `−`. `b0`, `b1`, ... are the point's data bytes. These are
+WOFF2's 128 triplet encodings:
+
+| class | bytes | dx | dy |
+|---|---|---|---|
+| 0–9 | 1 | 0 | ±(`((c & 0x0E) << 7) + b0`), sign bit 0 |
+| 10–19 | 1 | ±(`(((c − 10) & 0x0E) << 7) + b0`), sign bit 0 | 0 |
+| 20–83 (`g = c − 20`) | 1 | ±(`1 + (g & 0x30) + (b0 >> 4)`) | ±(`1 + ((g & 0x0C) << 2) + (b0 & 0x0F)`) |
+| 84–119 (`g = c − 84`) | 2 | ±(`1 + ((g / 12) << 8) + b0`) | ±(`1 + (((g % 12) >> 2) << 8) + b1`) |
+| 120–123 | 3 | ±(`(b0 << 4) + (b1 >> 4)`) | ±(`((b1 & 0x0F) << 8) + b2`) |
+| 124–127 | 4 | ±(`(b0 << 8) + b1`) | ±(`(b2 << 8) + b3`) |
+
+A delta of −0 is 0. The encoder takes the first row whose condition holds:
+1. `dx = 0` and `|dy| < 1280`;
+2. `dy = 0` and `|dx| < 1280`;
+3. both magnitudes below 65;
+4. both below 769;
+5. both below 4,096;
+6. otherwise the last row.
+
+Where a row's formula adds 1, the bits it stores are of the magnitude − 1.
+
 A simple glyph is its contour count, box, end points (running sums of the points per contour,
 minus one), instruction length (u16) and instructions, then its flags and coordinates as
 TrueType compilers write them: per point a flag of the on-curve bit, 0x40 on the first point
@@ -3045,8 +3145,23 @@ of kind 2, and per axis a delta of 0 as "same" (0x10 for x, 0x20 for y), one of 
 below 256 as "short" (0x02 / 0x04) with the "same" bit as the sign (set: positive), else two
 bytes; runs of equal flags of at least the threshold (and at most 256) are written as the flag
 with 0x08 and the run length − 1, others one by one; then the x bytes, then the y bytes. Then
-its padding. A glyph the encoder cannot write back so is raw. With `loca` rebuilt, each
-glyph's offset is the sum of the lengths before it (halved for short offsets). The encoder
+its padding. A glyph the encoder cannot write back so is raw. The decoder rebuilds a glyph of
+kind 1 or 2 from:
+- its contour count, an i16 (below 0: corrupt);
+- per contour its points, as a running sum (a sum of 0 at any contour, or one above 65,535 at
+  the end, is corrupt), the end points being the sums minus one;
+- per point a flag byte and its data;
+- its box bit (any byte but 0 means stored) and then either the stored box (8 bytes) or the box
+  of its points: least x, least y, greatest x, greatest y of the running sums from 0, each as its
+  low 16 bits (a glyph without points writes `FF FF FF FF 00 00 00 00`);
+- its instruction length (255UInt16) and instructions.
+
+A delta that does not fit an i16 is corrupt. A composite glyph is its contour count and box as
+they are (streams 2 and 7), then its components (stream 10, as long as the rule above makes
+them). A raw glyph is its bytes. Kinds above 4 are corrupt. Every non-raw glyph then takes its
+padding (its length from stream 12, the bytes from 13). With `loca` rebuilt, each glyph's offset
+is the sum of the lengths before it, halved for short offsets: an odd sum is corrupt there, in
+either version. The encoder
 chooses the threshold with fewer raw glyphs among the first 256 glyphs, and writes the layer
 only where the transform gives the font back exactly and the delta comes out smaller (from
 level 3).

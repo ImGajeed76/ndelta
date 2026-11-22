@@ -142,6 +142,14 @@ impl<'a> Reader<'a> {
         usize::try_from(self.raw()?).map_err(|_| Error::Corrupt)
     }
 
+    /// A varint of the transformed form: data the inner delta rebuilt, not the delta, so one cut
+    /// short is corrupt there, as every other fault of the form (truncated is for deltas). Out of
+    /// line: a copy at each of its sites cost the decoder about 500 bytes.
+    #[inline(never)]
+    fn field(&mut self) -> Result<usize, Error> {
+        self.varint().map_err(|e| if e == Error::Truncated { Error::Corrupt } else { e })
+    }
+
     /// A varint as read, whatever the target's `usize`.
     fn raw(&mut self) -> Result<u64, Error> {
         let (v, used) = read_varint(self.data.get(self.at..).ok_or(Error::Corrupt)?)?;
@@ -755,7 +763,7 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
                 glyf.extend_from_slice(comps.bytes(n)?);
             }
             4 => {
-                let n = raw.varint()?;
+                let n = raw.field()?;
                 glyf.extend_from_slice(raw.bytes(n)?);
                 continue;
             }
@@ -886,7 +894,7 @@ fn skip_glyph(r: &mut [Reader<'_>; 13]) -> Result<(), Error> {
             comps.bytes(n)?;
         }
         4 => {
-            let n = raw.varint()?;
+            let n = raw.field()?;
             raw.bytes(n)?;
             return Ok(());
         }
@@ -984,13 +992,15 @@ type Copies<'a> = (&'a [u8], &'a Sfnt, &'a [(usize, usize, usize)], usize);
 /// form (FORMAT.md, font layer v2): the runs' glyphs copied from the base between the rebuilt
 /// ones, `loca` rebuilt, every stream read to its end.
 fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>, Error> {
+    // The form is data the inner delta rebuilt, not the delta: a varint it cuts short is corrupt
+    // there, as every other fault of it (truncated is for deltas cut short).
     let mut h = Reader::new(t);
-    let len = h.varint()?;
+    let len = h.field()?;
     if len > limit {
         return Err(Error::TooLarge);
     }
-    let (glyf_at, glyf_len, loca_at, loca_len, held) = (h.varint()?, h.varint()?, h.varint()?, h.varint()?, h.varint()?);
-    let flags = h.varint()?;
+    let (glyf_at, glyf_len, loca_at, loca_len, held) = (h.field()?, h.field()?, h.field()?, h.field()?, h.field()?);
+    let flags = h.field()?;
     let (long_loca, rebuilt, min_run) = (flags & 1 != 0, flags & 2 != 0, flags >> 2);
     if !(2..=3).contains(&min_run) || flags >> 4 != 0 {
         return Err(Error::Corrupt);
@@ -1010,7 +1020,7 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
     let rest = h.bytes(rest_len)?;
     let mut sizes = [0usize; 13];
     for s in &mut sizes {
-        *s = h.varint()?;
+        *s = h.field()?;
     }
     let mut readers = [Reader::new(&[]); 13];
     for (r, &s) in readers.iter_mut().zip(&sizes) {
@@ -1021,8 +1031,8 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
     }
     // The two tables back in their places: the glyphs rebuilt where they go, `loca` (which
     // follows from them) written into its place after.
-    let mut parts = [(glyf_at, true), (loca_at, false)];
-    parts.sort_unstable_by_key(|p| p.0);
+    // By offset, `glyf` first where the offsets are equal (FORMAT.md, the transformed form).
+    let parts = if loca_at < glyf_at { [(loca_at, false), (glyf_at, true)] } else { [(glyf_at, true), (loca_at, false)] };
     // Reserved with the glyphs up to `GLYF_RESERVE`: a corrupt transform may declare any length
     // when no limit is set, and the glyphs check theirs as they grow.
     let mut out = Vec::with_capacity(rest.len() + loca_len + glyf_len.min(GLYF_RESERVE));
@@ -1073,9 +1083,10 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
         for (o, place) in offsets.into_iter().zip(loca.chunks_exact_mut(entry)) {
             if long_loca {
                 place.copy_from_slice(&u32::try_from(o).map_err(|_| Error::Corrupt)?.to_be_bytes());
-            } else if copies.is_none() || o % 2 == 0 {
+            } else if o % 2 == 0 {
                 place.copy_from_slice(&u16::try_from(o / 2).map_err(|_| Error::Corrupt)?.to_be_bytes());
             } else {
+                // Short offsets are halves: an odd one has none (in either version).
                 return Err(Error::Corrupt);
             }
         }
@@ -1472,6 +1483,89 @@ fn transformed_limit(len: usize) -> usize {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::cast_possible_truncation)]
 mod tests {
+    /// A transformed form (FORMAT.md, font layer): the header's varints, the font without its two
+    /// tables, the 13 streams with their lengths.
+    fn form(len: usize, glyf: (usize, usize), loca: (usize, usize), glyphs: usize, rest: &[u8], streams: [&[u8]; 13]) -> Vec<u8> {
+        let mut t = Vec::new();
+        // Short offsets, `loca` rebuilt, repeat threshold 2.
+        for v in [len, glyf.0, glyf.1, loca.0, loca.1, glyphs, 2 | 2 << 2] {
+            write_varint(&mut t, v as u64);
+        }
+        t.extend_from_slice(rest);
+        for s in streams {
+            write_varint(&mut t, s.len() as u64);
+        }
+        for s in streams {
+            t.extend_from_slice(s);
+        }
+        t
+    }
+
+    /// `glyf` and `loca` overlap where their byte ranges share a byte or an empty one lies strictly
+    /// inside the other (`a < b + n && b < a + m`): such a font is not transformed (clean-room
+    /// round 2, the one accepted difference: a decoder must refuse the form that would place it,
+    /// below). At the other table's start or end an empty one does not overlap.
+    #[test]
+    fn an_empty_glyf_inside_loca_overlaps_it() {
+        // No glyphs: an empty `glyf`, a `loca` of one short offset at 116 (after `head`).
+        let mut d = font(&[], false);
+        assert_eq!(sfnt(&d).map(|s| s.loca), Some((116, 2)));
+        for (at, taken) in [(115, true), (116, true), (117, false), (118, true)] {
+            d[20..24].copy_from_slice(&(at as u32).to_be_bytes());
+            assert_eq!(sfnt(&d).is_some(), taken, "glyf at {at}");
+        }
+    }
+
+    /// The decoder puts the two tables back by offset, `glyf` first where the offsets are equal,
+    /// and refuses a table starting before the one put back before it ends: an empty `glyf` inside
+    /// `loca` (which no encoder writes, above) is corrupt, one at its start or end is not.
+    #[test]
+    fn tables_go_back_by_offset() {
+        let rest: Vec<u8> = (1..=10).collect();
+        let none: [&[u8]; 13] = [&[]; 13];
+        let mut want = rest[..8].to_vec();
+        want.extend_from_slice(&[0, 0]);
+        want.extend_from_slice(&rest[8..]);
+        for (glyf_at, ok) in [(8, true), (9, false), (10, true)] {
+            let t = form(12, (glyf_at, 0), (8, 2), 0, &rest, none);
+            assert_eq!(untransform(&t, 12).ok(), ok.then(|| want.clone()), "glyf at {glyf_at}");
+        }
+    }
+
+    /// Short offsets are halves of even offsets: a rebuilt `loca` whose glyph ends at an odd offset
+    /// is corrupt in version 1 as in version 2 (before, version 1 wrote the offset halved and
+    /// rounded down: a font that is not the one encoded, since no encoder rebuilds such a `loca`).
+    #[test]
+    fn odd_short_offsets_are_corrupt() {
+        let rest = [7u8; 8];
+        for (glyph, ok) in [(&[1u8, 2, 3][..], false), (&[1, 2, 3, 4][..], true)] {
+            let n = glyph.len();
+            let mut raw = vec![n as u8];
+            raw.extend_from_slice(glyph);
+            let mut streams: [&[u8]; 13] = [&[]; 13];
+            streams[0] = &[4];
+            streams[10] = &raw;
+            let t = form(8 + n + 4, (8, n), (8 + n, 4), 1, &rest, streams);
+            let font = untransform(&t, 64);
+            assert_eq!(font.is_ok(), ok, "{n}-byte glyph: {font:?}");
+            if ok {
+                assert_eq!(font.unwrap()[8 + n..], [0, 0, 0, n as u8 / 2]);
+            }
+        }
+    }
+
+    /// A transformed form is data the inner delta rebuilt: a varint it cuts short is corrupt, as
+    /// any other fault of it (before: truncated, which names a delta cut short).
+    #[test]
+    fn forms_cut_inside_a_varint_are_corrupt() {
+        let rest: Vec<u8> = (1..=10).collect();
+        let t = form(12, (8, 0), (8, 2), 0, &rest, [&[]; 13]);
+        assert!(untransform(&t, 12).is_ok());
+        for cut in [&[0x80u8][..], &t[..2], &[12, 0x80]] {
+            assert_eq!(untransform(cut, 12), Err(Error::Corrupt), "{cut:02x?}");
+        }
+    }
+
     /// The base varint's retired value 1 and the values above version 2's are refused as an
     /// unsupported version.
     #[test]
