@@ -697,3 +697,15 @@ fn history_rebuilds_count_what_they_lack() {
     let history = [ndelta::Version::Delta(&[0x08, 2, 1, 7, 0x02]), ndelta::Version::Data(b"x")];
     assert_eq!(ndelta::decode(&history[..], &[0x04]), Err(ndelta::Error::NeedsEarlier(12)));
 }
+
+/// A zstd frame whose block passes the content size it declares is corrupt whatever the output
+/// limit (review 4, finding 7: at a limit equal to the size it was too large).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_past_its_content_size_is_corrupt_at_any_limit() {
+    // Single segment, content size 2, one raw block of 3 bytes.
+    let delta = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 2, 0x19, 0, 0, b'a', b'b', b'c'];
+    for limit in [2, 3, 1 << 20] {
+        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default().max_output(limit)), Err(ndelta::Error::Corrupt), "{limit}");
+    }
+}

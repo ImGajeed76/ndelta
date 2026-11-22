@@ -183,8 +183,9 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
     }
     // Blocks never write past the declared size (they would be corrupt): their room ends there.
     let cap = content_size.map_or(limit, |size| start + size as usize);
-    // Past the room: corrupt where it ends at the declared size, too large where at the limit.
-    let room = |out: &[u8], more: usize| grow(out, more, cap).map_err(|e| if cap < limit { Error::Corrupt } else { e });
+    // Past the room: corrupt where the frame declared its size (it is within the limit), too
+    // large where the limit is the room.
+    let room = |out: &[u8], more: usize| grow(out, more, cap).map_err(|e| if content_size.is_some() { Error::Corrupt } else { e });
     let mut state = block::State::new();
     loop {
         let h = data.get(at..at + 3).ok_or(Error::Truncated)?;
@@ -217,7 +218,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
                 }
                 let body = data.get(at..at + size).ok_or(Error::Truncated)?;
                 state.decode_block(body, out, refs, cap, block_max).map_err(|e| {
-                    if e == Error::TooLarge && cap < limit { Error::Corrupt } else { e }
+                    if e == Error::TooLarge && content_size.is_some() { Error::Corrupt } else { e }
                 })?;
                 at += size;
             }
