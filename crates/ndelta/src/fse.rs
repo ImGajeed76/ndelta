@@ -872,6 +872,12 @@ impl<'a> Reader<'a> {
         self.overrun
     }
 
+    /// Whether every bit of the stream was read, and no more: read backwards from the marker,
+    /// a stream ends at its first bit (bytes in front of it, unread, are not the encoder's).
+    pub(crate) fn ended(&self) -> bool {
+        !self.overrun && self.remaining == 0
+    }
+
     /// The next `count` (at most 32) bits without taking them, if the stream holds them.
     #[inline]
     pub(crate) fn peek(&mut self, count: u32) -> Option<u64> {

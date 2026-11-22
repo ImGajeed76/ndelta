@@ -482,7 +482,10 @@ Bytes before the start of the segment count as 0.
 ## Fast layout (static tables)
 
 One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit
-(nothing at all where the new data is empty: any byte there is corrupt),
+(the highest set bit of its last byte; the bits above it 0) to its first bit: every bit is
+read, and a bit left unread at the end of the decode (bytes in front of what was read) is
+corrupt, as is reading past its first bit; nothing at all where the new data is empty (any
+byte there is corrupt),
 with 1024 states (10 bits; every table's frequencies sum to 1024). It starts with the final
 state, then:
 
@@ -565,7 +568,7 @@ After the tables a bit says whether the groups have *streams* of their own. If 0
 symbols and raw bits follow in this stream. If 1, three 8-bit varint groups give the byte
 sizes of the sources', lengths' and literals' streams, which lie in front of this stream, in
 that order; each is a tANS stream as this one (its own final state first, read backwards from
-its marker bit) holding its group's symbols in order, each followed by its raw bits (a
+its marker bit to its first bit, every bit read) holding its group's symbols in order, each followed by its raw bits (a
 source's distance bits, a length's low bits); this stream holds the runs and theirs.
 Encoders use streams from 65,536 items (they cost about 12 bytes; with them the symbol
 chains of the groups overlap: godot ru.po 0→4 decodes in 5–8% fewer cycles).
@@ -607,8 +610,9 @@ set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS
 5. 8-bit varint groups as for table descriptions: `D`, `L`, `C`.
 
 The delta's first `D` bytes are the *decision stream*, the next `C` bytes the `L` literals
-coded as by `rans.rs`, and the tANS stream is the rest. The decision stream is the range
-coder of the inline layout with fixed probabilities (`bound = (range >> 16) * P(0)`) and
+coded as by `rans.rs` (blocks that take exactly those `C` bytes, all `L` literals placed),
+and the tANS stream is the rest. The decision stream is the range coder of the inline layout,
+ending as that one ends, with fixed probabilities (`bound = (range >> 16) * P(0)`) and
 *uniform* values below `n`: with `k = floor(log2 n)` and `u = 2^(k+1) - n`, `k` direct bits
 `x`; if `x >= u`, one more direct bit `b` and the value is `2x + b - u` (nothing for
 `n <= 1`).
@@ -1552,7 +1556,9 @@ level (below); window bits 9–16, bit 7 of their byte set where the dynamic hea
 as miniz builds them), then a binary adaptive range
 coder's bytes (LZMA's
 coder with 15-bit probabilities moved a 32nd of the way; the first output byte, always 0, is
-left out).
+left out). After the last coded value the coder's low end is flushed whole (five byte shifts
+with carry propagation) and nothing is dropped: the decoder ends having read exactly the
+stream's bytes, with a code of 0 (the value read is the low end); anything else is corrupt.
 
 The predictor guesses, at each token's start, the token zlib's deflate would take with those
 lengths and chain: its longest match by hash chains of every earlier position (three bytes

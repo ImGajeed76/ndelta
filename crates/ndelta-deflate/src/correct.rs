@@ -2200,7 +2200,7 @@ fn rebuild_inner(
     #[allow(clippy::cast_possible_truncation)]
     w.put(tail, pad as u32);
     w.align();
-    if d.overrun() {
+    if !d.ended() {
         return Err(Error::Corrupt);
     }
     Ok(w.out)

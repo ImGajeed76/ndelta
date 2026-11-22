@@ -619,3 +619,25 @@ fn varints_are_in_their_shortest_form() {
     segmented.extend_from_slice(&archive_of(&core())[2..]);
     assert_eq!(decoded(b"", &segmented, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
+
+/// The fast layout's tANS streams end at their first bit, read backwards: bytes in front of
+/// one (after the header), never read, are corrupt to every entry point (review 4, finding 2:
+/// 16 bytes inserted after the header of any L1 or L2 delta decoded to the same output).
+#[test]
+fn fast_streams_end_at_their_first_bit() {
+    let base = text(8, 3000);
+    let mut new = base.clone();
+    new.splice(9_000..9_200, text(9, 20));
+    let mut fast = 0;
+    for level in [1, 2] {
+        let delta = ndelta::encode_with(&base[..], &new[..], ndelta::Options::level(level));
+        if ndelta::describe(base.len(), &delta).unwrap().0 != ["fast layout"] {
+            continue;
+        }
+        fast += 1;
+        let head = delta.iter().position(|&b| b < 0x80).unwrap() + 1;
+        let padded = [&delta[..head], b"LEADING_GARBAGE!", &delta[head..]].concat();
+        assert_eq!(decoded(&base, &padded, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "level {level}");
+    }
+    assert!(fast > 0);
+}

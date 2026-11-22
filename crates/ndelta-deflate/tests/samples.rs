@@ -76,3 +76,20 @@ fn preflate_samples_come_back() {
         eprintln!("{n} streams of {}", all.to_string_lossy());
     }
 }
+
+/// A corrections stream ends where its range coder's flush does: bytes after it, or one cut off
+/// it, are refused, not decoded with the rest ignored or read as zeros (review 4, finding 2).
+#[test]
+fn corrections_end_where_their_coder_does() {
+    use ndelta_deflate::zlib::{Settings, deflate};
+    let plain: Vec<u8> = (0..20_000u32).flat_map(|i| format!("{} {}\n", i % 97, i * 31 % 1013).into_bytes()).collect();
+    let raw = deflate(&plain, Settings { level: 3, ..Settings::default() });
+    let c = corrections(&raw, 1 << 24).unwrap();
+    assert_eq!(rebuild(&plain, &c).unwrap(), raw);
+    for tail in [&b"\0"[..], b"\x01", b"TRAILING_GARBAGE_1234567890_ABCDEF"] {
+        assert!(rebuild(&plain, &[&c[..], tail].concat()).is_err(), "{tail:x?}");
+    }
+    for cut in 1..=4 {
+        assert!(rebuild(&plain, &c[..c.len() - cut]).is_err(), "{cut}");
+    }
+}

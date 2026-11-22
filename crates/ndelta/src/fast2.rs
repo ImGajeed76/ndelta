@@ -1165,6 +1165,8 @@ pub(crate) fn decode(
 trait Streams<'a> {
     fn get(&mut self, group: usize) -> &mut crate::fse::Reader<'a>;
     fn overrun(&self) -> bool;
+    /// Whether every stream was read to its first bit.
+    fn ended(&self) -> bool;
 }
 
 struct One<'a>(crate::fse::Reader<'a>);
@@ -1177,6 +1179,9 @@ impl<'a> Streams<'a> for One<'a> {
     fn overrun(&self) -> bool {
         self.0.overrun()
     }
+    fn ended(&self) -> bool {
+        self.0.ended()
+    }
 }
 
 struct Many<'a>([crate::fse::Reader<'a>; GROUPS]);
@@ -1188,6 +1193,9 @@ impl<'a> Streams<'a> for Many<'a> {
     }
     fn overrun(&self) -> bool {
         self.0.iter().any(crate::fse::Reader::overrun)
+    }
+    fn ended(&self) -> bool {
+        self.0.iter().all(crate::fse::Reader::ended)
     }
 }
 
@@ -1290,6 +1298,10 @@ fn decode_ops<'a>(
     }
     if r.overrun() {
         return Err(Error::Truncated);
+    }
+    // Every stream read to its first bit (fse::Reader::ended).
+    if !r.ended() {
+        return Err(Error::Corrupt);
     }
     tally.report("fast2", out.len(), 0);
     #[cfg(feature = "research")]

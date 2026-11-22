@@ -2883,10 +2883,13 @@ pub(crate) fn decode_output(
         st.apply(src, len);
         left -= len;
     }
-    // The range-coded stream's end is not checked: its length is given, and reading past
-    // it yields zeros (the encoder drops the zero bytes it ends with).
     if r.overrun() {
         return Err(Error::Truncated);
+    }
+    // Every stream read to its end as written: the tANS stream to its first bit, the approximate
+    // layout's range-coded decisions (`rc::Decoder::ended`) and literal blocks to theirs.
+    if !r.ended() || approx.as_ref().is_some_and(|a| !a.ended()) {
+        return Err(Error::Corrupt);
     }
     tally.report(if approx_layout { "fapx" } else { "fast" }, out.len(), data.len());
     #[cfg(feature = "knobs")]
@@ -3053,6 +3056,12 @@ fn read_header<'a>(
 }
 
 impl ApproxDecoder<'_> {
+    /// Whether the decisions' stream ended as the encoder ends one and every literal, and
+    /// every block of their coding, was placed.
+    fn ended(&self) -> bool {
+        self.rc.ended() && self.left == 0 && self.next_literal == self.block_len && self.coded_at == self.coded.len()
+    }
+
     /// Appends the next `run` literals to `out`.
     #[inline(always)]
     fn place_literals(&mut self, out: &mut crate::codec::Buf<'_>, run: usize) -> Result<(), Error> {

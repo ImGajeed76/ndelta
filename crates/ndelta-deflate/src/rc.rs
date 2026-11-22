@@ -148,6 +148,13 @@ impl<'a> Decoder<'a> {
         self.pos > self.data.len() + 4
     }
 
+    /// Whether the stream ended as [`Encoder::finish`] ends one: it flushes the interval's low
+    /// end whole (no byte dropped but the first, the initial cache), so the decoder has read
+    /// exactly the stream's bytes and its code is 0 (the value read is the low end itself).
+    pub(crate) fn ended(&self) -> bool {
+        self.pos == self.data.len() && self.code == 0
+    }
+
     #[inline]
     pub(crate) fn bit(&mut self, p: &mut Prob) -> bool {
         let bound = (self.range >> BITS) * u32::from(*p);
