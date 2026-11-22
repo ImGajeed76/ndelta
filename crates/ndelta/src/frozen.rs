@@ -77,6 +77,9 @@ struct Case {
     /// For a refused delta, what `decoded_len` and `describe` answer (they read the layers'
     /// headers, not the data inside, so a delta refused for its data may have a length).
     headers: Option<(String, String)>,
+    /// The output limit every entry point decodes with (`limit=` in REFUSED; else none): where
+    /// the declared length's check against it comes before another fault.
+    limit: usize,
 }
 
 impl Case {
@@ -110,7 +113,7 @@ fn cases() -> Vec<Case> {
     all.iter()
         .map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            assert!(f.len() == 6 || f.len() == 7, "{line}");
+            assert!((6..=8).contains(&f.len()), "{line}");
             let input = |name: &str| name.strip_prefix("d:").map_or_else(|| (false, data(name)), |name| (true, data(name)));
             let inputs = if f[2] == "-" { Vec::new() } else { f[2].split(',').map(input).collect() };
             let expect = if let Some(e) = f[4].strip_prefix("error=") {
@@ -127,7 +130,8 @@ fn cases() -> Vec<Case> {
                 let (len, describe) = h.strip_prefix("headers=").and_then(|h| h.split_once('/')).unwrap_or_else(|| panic!("{line}"));
                 (len.to_string(), describe.to_string())
             });
-            Case { name: f[0].to_string(), history: f[1] == "history", inputs, delta: data(f[3]), expect, needs, headers }
+            let limit = f.get(7).map_or(usize::MAX, |l| l.strip_prefix("limit=").and_then(|l| l.parse().ok()).unwrap_or_else(|| panic!("{line}")));
+            Case { name: f[0].to_string(), history: f[1] == "history", inputs, delta: data(f[3]), expect, needs, headers, limit }
         })
         .collect()
 }
@@ -156,11 +160,13 @@ fn library_error(e: &std::io::Error) -> Error {
 /// `decode_stream_mut` (whole, and `chunk` bytes at a time) and `decode_mapped_mut`; after a
 /// history also a [`crate::Chain`] continuing it. Each result with the entry point's name.
 fn everywhere(case: &Case, decoder: &mut crate::Decoder, chunk: usize) -> Vec<(&'static str, Result<Vec<u8>, Error>)> {
-    let threads = |n| DecodeOptions::default().threads(n);
+    let threads = |n| DecodeOptions::default().threads(n).max_output(case.limit);
+    // `decode` has no options: with a limit, `decode_with` and the default threads stand for it.
+    let limited = case.limit != usize::MAX;
     let mut out = Vec::new();
     if case.history {
         let history = case.history();
-        out.push(("decode", crate::decode(&history[..], &case.delta)));
+        out.push(("decode", if limited { crate::decode_with(&history[..], &case.delta, threads(0)) } else { crate::decode(&history[..], &case.delta) }));
         out.push(("1 thread", crate::decode_with(&history[..], &case.delta, threads(1))));
         out.push(("8 threads", crate::decode_with(&history[..], &case.delta, threads(8))));
         let mut buf = Vec::new();
@@ -169,7 +175,7 @@ fn everywhere(case: &Case, decoder: &mut crate::Decoder, chunk: usize) -> Vec<(&
         return out;
     }
     let base = case.base();
-    out.push(("decode", crate::decode(base, &case.delta)));
+    out.push(("decode", if limited { crate::decode_with(base, &case.delta, threads(0)) } else { crate::decode(base, &case.delta) }));
     out.push(("1 thread", crate::decode_with(base, &case.delta, threads(1))));
     out.push(("8 threads", crate::decode_with(base, &case.delta, threads(8))));
     let mut buf = Vec::new();
@@ -232,9 +238,9 @@ fn frozen_deltas_decode_everywhere() {
     for case in cases.iter().rev() {
         let mut buf = Vec::new();
         let got = if case.history {
-            decoder.decode_into(&case.history()[..], &case.delta, DecodeOptions::default(), &mut buf)
+            decoder.decode_into(&case.history()[..], &case.delta, DecodeOptions::default().max_output(case.limit), &mut buf)
         } else {
-            decoder.decode_into(case.base(), &case.delta, DecodeOptions::default(), &mut buf)
+            decoder.decode_into(case.base(), &case.delta, DecodeOptions::default().max_output(case.limit), &mut buf)
         };
         if !answers(case, &missing(case), &got.map(|()| buf)) {
             failures.push(std::format!("{} (Decoder, cases in reverse)", case.name));
