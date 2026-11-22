@@ -5,8 +5,9 @@ called *varint* are unsigned LEB128 (7 bits per byte, least significant group fi
 high bit = more follows), in their shortest form (a varint of more than one byte does not end
 with a 0 byte), at most 10 bytes and below 2^64 (a 10th byte of 1); data that ends inside
 one is truncated, a longer one, one past 64 bits or one not in its shortest form is corrupt.
-(Varints of the literals' rANS blocks are read as 32 bits: at most 5 bytes, a 5th byte of at
-most 15. The fast layout's 8-bit varint groups and a zlib recipe's piece size are shortest too.)
+(Varints in a literal block's frequency table (Separated layout, *Literal blocks*) are read
+as 32 bits: at most 5 bytes, a 5th byte of at most 15. The fast layout's 8-bit varint groups
+and a zlib recipe's piece size are shortest too.)
 
 **Errors.** Where a delta is refused, which error names it is part of the format: a value kept
 for later versions or retired (below) is an *unsupported version*; a value the format allows but
@@ -169,26 +170,34 @@ A core delta's first byte tells the two kinds apart.
 ## Shared operation model
 
 Every coded layout describes the new data as literals and copies. Decoding keeps a small
-state:
+state, which starts, for a stream whose base cursor starts at `cursor` (0 unless the layout
+or segment header gives one), as:
 
-- `reps[0..4]`: base cursors. `reps[0]` is *the* cursor: where the last aligned copy ended.
-- `last_end`: where the last base copy ended, aligned or not (starts at the cursor).
-- `run`: literals since the last copy; `kind`: kind of the last copy (0 none, 1 cursor,
-  2 other repeat, 3 diagonal, 4 base, 5 target).
-- the previous target distance (0 before the first), and the three distinct target
-  distances used before it, most recent first (0: none). A target copy at another
-  distance moves the previous one to the front of the three; one at an older distance is
-  taken out of them first.
-- `delta`: the last `Base(d)` copy's signed offset from the cursor it was coded against
-  (0 before the first); `reps[0] + delta` is the *repeat delta* position.
-- `removed`: a range of the base (start, length; length 0 before the first): what the last
-  edit removed. A base-sourced copy (any but `Target`) from `o` with `last_end < o ≤
-  last_end + 64` sets it to `(last_end, o − last_end)` before the copy's own effects.
-- `pos`: bytes of output in this stream so far; `target_at`: `pos` where the last target copy
-  started (none before the first). A target copy sets `target_at` to `pos` before `pos`
-  advances; literals and every copy advance `pos` by their length. The *again* distance is
-  `pos − target_at`, if there was a target copy and it differs from the previous target
-  distance.
+- `reps = [cursor, 0, 0, 0]`: base cursors. `reps[0]` is *the* cursor: where the last
+  aligned copy ended. The other three start at 0 whatever `cursor` is.
+- `last_end = cursor`: where the last base copy ended, aligned or not.
+- `run = 0`: literals (and dictionary words) since the last copy.
+- `kind = 0`: kind of the last copy (0 none, 1 cursor, 2 other repeat, 3 diagonal, 4 base,
+  5 target); only the fast layout's contexts read it.
+- `ctx = 0`: the *operation context*, the classes of the last two operations, `ctx =
+  5·older + newer` (0 to 24), with the classes 0 literal, 1 cursor or diagonal copy, 2 other
+  repeat, 3 base copy (fresh or at the repeat delta), 4 target copy or dictionary word. Its
+  *last class* is `ctx mod 5`. Pushing class `c` sets `ctx = 5·(ctx mod 5) + c`, and for
+  `c ≠ 0` also `run = 0`.
+- `target_dist = 0`: the previous target distance; `older = [0, 0, 0]`: the three target
+  distances used before it, most recent first (0: none). Only distances below 2^32 are kept
+  in `older`: a larger one enters it as 0.
+- `delta = 0`: the last `Base` copy's signed offset from the cursor it was coded against.
+  The *repeat delta* position `reps[0] + delta` exists when `delta ≠ 0` and it is at least 0.
+- `removed = (0, 0)`: a range of the base (start, length; length 0: none): what the last
+  edit removed.
+- `pos = 0`: bytes of output in this stream so far; `target_at = none`: `pos` where the last
+  target copy started. The *again* distance is `pos − target_at`, where `target_at` is not
+  none and that differs from `target_dist`.
+- `after_word = false`: the last operation was a dictionary word.
+
+(`pos mod 4` is the *phase*, read by ARM64 binary contexts.) The fast layout's two forms read
+only `reps`, `last_end`, `run`, `kind`, `delta` and the target distances.
 
 Copy sources:
 
@@ -200,19 +209,63 @@ Copy sources:
 | `Base(d)` | `base[reps[0] ± d..]` (signed distance from the cursor) |
 | `Target(d)` | the output `d` bytes back; overlapping copies repeat bytes |
 
-After a copy of `len` bytes:
+Literals and words move the state as follows (no other field changes):
 
-- `Rep(0)`: `reps[0] += len`.
-- Diagonal starting at `s = last_end + run`: if `last_end == reps[0]` or the copy anchors,
-  `reps[0] = s + len`; otherwise `reps[1] = s + len`. No other cursor moves.
-- `Rep(k)` and `Base`: if the copy *anchors* (`len >= 32` or it starts within 64 bytes of
-  `reps[0]`), its end becomes `reps[0]` and the others shift down; otherwise its end goes to
-  `reps[1]` and `reps[0]` stays (short borrowed phrases do not lose the alignment).
-- Every base copy sets `last_end` to its end. A target copy adds `run + len` to it: like
-  literals, it counts as a same-length substitution on the diagonal.
+```
+literals(n):            # n ≥ 1 literals at once
+    pos += n; run += n; push(0)
+word(n):                # a dictionary word of n bytes
+    pos += n; ctx = 5·(ctx mod 5) + 4; run += n; after_word = true
+```
 
-Every copy must lie within the base or the output produced so far; a decoder must reject
-anything else.
+A word thus counts as `n` literals for every field but the operation context, which sees a
+target copy (`run` is not reset). The inline layout pushes one literal per literal byte; the
+separated layout pushes one literal class per nonzero literal run, whatever its length.
+
+A copy of `n` bytes from `src` (not a word), with `o` its base start for a base-sourced copy
+(`Rep(k)`: `reps[k]`; the diagonal `Rep(4)`: `last_end + run`; `Base`: its offset):
+
+```
+anchors(o, n) = n ≥ 32 or |o − reps[0]| ≤ 64
+apply(src, n):
+    after_word = false
+    if src is base-sourced and last_end < o ≤ last_end + 64:
+        removed = (last_end, o − last_end)
+    if src is Target: target_at = pos
+    pos += n
+    kind = 1 for Rep(0), 3 for Rep(4), 2 for Rep(1..3), 4 for Base, 5 for Target
+    Rep(0):  reps[0] += n; last_end = reps[0]; push(1)
+    Rep(4):  s = last_end + run
+             if last_end == reps[0] or anchors(s, n): reps[0] = s + n
+             else: reps[1] = s + n                   # no other cursor moves
+             last_end = s + n; push(1)
+    Rep(k), k = 1..3:
+             e = reps[k] + n; last_end = e
+             others = [reps[j] for j in 1, 2, 3 if j ≠ k]        # two, in order
+             if anchors(reps[k], n): reps = [e, reps[0]] + others
+             else:                   reps = [reps[0], e] + others
+             push(2)
+    Base(o): delta = o − reps[0]; last_end = o + n
+             if anchors(o, n): reps = [o + n, reps[0], reps[1], reps[2]]
+             else:             reps = [reps[0], o + n, reps[1], reps[2]]
+             push(3)
+    Target(d):
+             if d ≠ target_dist:
+                 t = target_dist if target_dist < 2^32 else 0
+                 if d ≠ 0 and d in older: remove the first entry equal to d from older
+                 else: remove older[2]
+                 older = [t] + older                         # three again
+             target_dist = d; last_end += run + n; push(4)
+```
+
+So a repeat (`Rep(1..3)`) always takes its slot out of the list, anchored or not; a fresh
+base copy drops `reps[3]`; the diagonal overwrites `reps[1]` when it does not anchor. (In the
+anchoring test the distance is to `reps[0]` before the copy.) A target copy counts as a
+same-length substitution on the diagonal, like literals.
+
+Every copy must lie within the base or the output produced so far, and end within the
+stream's new length; a decoder rejects anything else as corrupt (in the order given with
+each layout's operations).
 
 ## Static dictionary
 
@@ -268,178 +321,429 @@ kept for later versions, never a change to these.
 ## Inline layout (adaptive)
 
 An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities). The delta,
-or its segment's body, ends with the stream, and the stream ends exactly as the encoder ends
-it (`rc::Encoder::finish`): after the last operation, with the coder's interval `[low, low +
+or its segment's body, ends with the stream, and the stream ends exactly as the encoder ends it
+(`rc::Encoder::finish`): after the last operation, with the coder's interval `[low, low +
 range)`, the final value is `round_up(low, 2^s)` for the first `s` of 32, 24, 16, 8, 0 for
-which that is below `low + range` (the interval's point with the most trailing zero bytes);
-it is flushed by five byte shifts with carry propagation, the stream's first byte (always 0,
-the empty initial cache) is left out, and then zero bytes at its end are dropped, up to 8 of
-them (none past its start). A decoder reads bytes past the end as 0. So a stream is valid
-exactly when, its operations decoded: the decoder has read `t` bytes past the stream's end with
-`t <= 8`; the stream's last byte is not 0 unless `t = 8` (or the stream is empty); and the last
-four bytes it read (those past the end as 0), as a big-endian number `v`, equal the final value
-above modulo 2^32 for `low = (v - code) mod 2^32` and the decoder's `code` and `range` at that
-point. Otherwise the delta is corrupt. For the operations decoded, this makes the stream exactly
-the encoder's bytes (the last four bytes read, past the end as 0, pin the final value; with
-`code < range`, which the test implies, it lies in the interval); another stream that decodes
-other operations to the same data is a different coding, not a different end. (The separated
-layout's operation stream and the fast layout's decision stream end alike.)
-Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
-at 1/16. All operation probabilities start from trained priors (`priors.rs`).
+which that is below `low + range` (the interval's point with the most trailing zero bytes); it
+is flushed by five byte shifts with carry propagation, the stream's first byte (always 0, the
+empty initial cache) is left out, and then zero bytes at its end are dropped, up to 8 of them
+(none past its start). A decoder reads bytes past the end as 0. So a stream is valid exactly
+when, its operations decoded: the decoder has read every byte of the stream (unread bytes are
+corrupt) and `t` bytes past its end, `0 ≤ t ≤ 8`, counting the four reads of its initialization
+(Range coder, below); the stream's last byte is not 0 unless `t = 8` (or the stream is empty);
+and the last four bytes it read (those past the end as 0), as a big-endian number `v`, equal
+the final value above modulo 2^32 for `low = (v - code) mod 2^32` and the decoder's `code` and
+`range` at that point. Otherwise the delta is corrupt. For the operations decoded, this makes
+the stream exactly the encoder's bytes (the last four bytes read, past the end as 0, pin the
+final value; with `code < range`, which the test implies, it lies in the interval); another
+stream that decodes other operations to the same data is a different coding, not a different
+end. (The separated layout's operation stream and the fast layout's decision stream end alike.)
 
-Per position: a copy flag in a context of the last two operation classes and the class of
-the byte before (letter or `_`, digit, space/tab/newline, other). (Inline modes of the separated layout may
-use other models; see there.) Literals use an order-1
-bit tree whose first visit to each node is seeded from a sample of the base (byte
-frequencies over four spread 1 KiB chunks as 128 observations, what followed the byte
-before in the first 1 KiB of them) and a trained order-1 prior (`lit_prior.pack`: per byte,
-how often each byte followed it, 256 counts out of 4,096, packed as `lit_prior.rs` reads it) as
-256 observations, or 64 when fewer than 92% of the first 256 byte pairs of that sample are
-common in the prior (`lit_prior_common.bin`; base64, binaries).
-The byte the last copy would have continued with steers the first bits (matched literal):
-`base[last_end]` after a base copy, the output byte at the target distance after a target
-copy; a matched node is seeded like the plain node at the same position,
-except at the eighth bit after seven matching ones, where the matching value starts at
-probability 1/64.
-Copies: cursor / repeat / base / target flags, repeat index, sign and distance (log-slot
-plus 4 modeled mantissa bits plus raw bits), length the same way. A base copy first codes
-whether it starts at the repeat delta position (only when `delta != 0`); if so, no sign or
-distance follows. A target copy that does not repeat the previous distance codes, where the again distance
-exists, whether it is the again distance (flag per operation context, starting at 3950/4096
-of not, update count 2; if so, nothing more about the distance follows), then, if an
-older target distance exists, whether it is one of them, and then a 2-bit index into them
-instead of a distance. Otherwise, where near codes are on (below) and the previous target
-distance is not 0, a flag says whether the distance is near a recent one: then a 2-bit index
-(0 the previous target distance, 1–3 the older ones; the distance it names must not be 0), a
-flag whether the distance is below it, and the difference minus one in a 4-bit tree (1 to 16)
-follow instead of the distance; a distance below it must stay at least 1, else the delta is
-corrupt. Encoders use near codes only for recent distances of at least 1024; decoders take any.
-The near flag starts at probability 3900/4096 of not near (update count 2); the others at ½.
-Near codes are on in the inline layout and the separated layout's mode `0`, and in the
-inline modes unless model flag bit 3 is set; off in the other separated modes.
-A target copy at the previous target distance may be 1 or 2 bytes
-long; its length minus one has its own number coder (other target copies: length minus 3).
-With dictionary words (model flag bit 5), the target flag, if set, is followed by a word
-flag (per operation context, starting at ½); if set, the copy is a word: its rank in a number
-coder of its own (a modeled bit length, 4 modeled mantissa bits, raw bits; starting at ½) and
-its form in a 4-bit tree (starting at ½; values 12–15 are corrupt), and nothing more.
+A decoder that, about to decode an operation (the inline layout: before its copy flag; the
+separated layout's operation stream: before its literal run), has already read more than 8
+bytes past the stream's end stops there: the delta is truncated. That is the only place an
+inline stream or a separated operation stream is found truncated; an overlong read found only
+after the last operation fails the end test above (corrupt), and a rule an operation breaks
+while it is decoded (below) is corrupt where it is met.
 
-**Predicted lengths.** In the inline layout and the separated layout's ops stream, except
-where the copy flags are in binary contexts, base copies are approximate or target distances
-are exact only (bit 3 of the inline models; the separated layout's modes other than raw), a base-sourced
-copy from `o` codes, after its source and before its length, whether its length is a
-predicted one. The removed text `r` is what `removed` would become for this copy (`(last_end,
-o − last_end)` if `last_end < o ≤ last_end + 64`, else `removed` as it is; none if its length
-is 0). With `m` the copy's least length (1 for repeats, 4 for other base copies), the
-prediction for context `c` exists if `r.start ≥ c` and `f = o + max(m − c, 0)` is below the
-base length; it searches the base for the bytes `base[r.start − c .. r.end]` within
-`f .. min(f + 65536, base length)`; found at `f + j`, the predicted length is `f + j + c − o`:
-the copy ends where the removed text (with `c` bytes before it) occurs next. The first
-prediction (`c = 0`) exists only if `r` is at least 2 bytes long, the second (`c = 4`) as
-said. Whether a prediction exists does not depend on the search: a decoder searches only for
-a prediction whose flag is set, and a set flag whose bytes do not occur in the window is
-corrupt.
-First, where the stream still has at least 16 bytes to come (`rest`, the stream's length less
-the output so far; inline layout only, not the separated layout's ops stream), a flag says
-whether the copy runs to the end (its length is `rest`; per copy class, starting at probability
-4064/4096 of not, update count 2); if set, nothing more is coded for the length. Then each
-existing prediction in turn codes a flag (per prediction and copy class: cursor, other
-repeat, other base copy; starting at probability 3800/4096 of not the predicted length,
-update count 2); a set flag gives the length, and nothing more is coded for it.
+The coder's primitives are defined in **Range coder**, the operation model's cells and
+their starting values in **Operation cells**, and the order of reads in **Operations**,
+below. Every stream (each segment's too) starts with a fresh model.
+
+Per position a copy flag (Operations, below) says whether a copy or a literal comes next.
+
+**Literals.** A literal (a copy flag of 0) is coded as 8 bits, most significant first, down a
+binary tree: node 1 first, a node `v`'s bit 0 leads to node `2v` and its bit 1 to `2v + 1`;
+after 8 bits the byte is `v − 256`. Each bit is `bit` (Range coder, below) on a *cell* of the
+literal's *table*. A table has 768 cells: the *plain* cells `v` (1–255) and the *matched* cells
+`256 + 256·b + v` (`b` 0 or 1). Which table a literal uses depends on its *key*. The key is the
+byte before (the stream's last output byte, 0 at the start of the stream's output); with binary
+contexts (model flag bit 1, separated layout) it is instead `s·256` inside an x86-64 field slot
+`s` (1–8), and `(i mod 4 + 1)·256 + the byte before` in ARM64 code (both under bit 1, below).
+Each key has its own table. All tables of a stream (a segment's body is a stream of its own)
+start with every cell *unvisited*, and a cell gets its start value at its first visit (below).
+
+*Matched literal.* A literal right after a copy that is not a dictionary word (the last
+operation's class is not a literal; none at the start of the stream) has a match byte `m`:
+after a base copy (cursor, repeat, diagonal or base) `base[last_end]`, none if `last_end` is not
+below the base length; after a target copy, the output byte at the previous target distance
+back. Every other literal has none. Decoding, with `cell(i)` the `bit` on cell `i` of the
+literal's table:
+
+    v = 1
+    if m exists:
+        for i in 7, 6, ..., 0:
+            b = (m >> i) & 1
+            bit = cell(256 + 256*b + v)
+            v = 2*v + bit
+            if bit != b: break          # the cell that differs is still the matched one
+    while v < 256:
+        v = 2*v + cell(v)
+    byte = v - 256
+
+*Seeding.* The order-1 model learns from a *sample* of the base, made once per stream. With
+`L` the base length, `K` chunks and `aligned`:
+
+    def chunks(base, K, aligned):
+        if L <= 1024*K: return [base] if L > 0 else []      # the whole base
+        step = L // K                                       # at least 1024 here
+        if aligned: step = step & ~3
+        return [base[s : min(s + 1024, L)] for s in range(0, L, step)]
+
+(so `K` chunks of 1 KiB, and one more of fewer than 4 bytes, 16 if aligned, where `step` does
+not divide `L`). The plain model takes `K = 4`, `aligned` in ARM64 code; with order-2 contexts
+(bit 2) the *wide sample* `K = 64`, unaligned. Then:
+
+- the *pair sample*: the byte pairs `(c[i], c[i+1])` within a chunk, chunk after chunk, the
+  first `P` of them (`P` = 1024; 65,534 for the wide sample);
+- byte counts `n[x]`: every byte of every chunk; in ARM64 code without bit 2 also `n_l[x]`,
+  the bytes at offset `j` of their chunk with `j mod 4 = l`;
+- the followers `F_c`: the second bytes of the pair sample's pairs whose first byte is `c`;
+- the prior's weight: of the first 256 pairs of the pair sample (`pairs` of them, fewer if
+  the sample has fewer), `common` are set in bundle entry `lit_prior_common` (bit `a·256 + b`
+  for the pair `(a, b)`, bit `k` being bit `k mod 8` of byte `k >> 3`); `s_prior` = 14 if
+  `common · 100 < pairs · 92`, else 16.
+
+Cumulative weights over byte values `x` (0..256), with `N` the sum of the counts:
+
+    S = 2^52 // (2*N + 256)
+    O[x] = sum over y < x of 128 * (((2*n[y] + 1) * S) >> 32)      # O_l[x] alike from n_l
+    W_key(x) = own(x) << (20 - s_own)  +  O_key(x)  +  prior[c][x] << s_prior
+
+where `c = key & 255`, `own(x)` is the number of followers in `F_c` below `x`, `s_own` = 0
+(2 with the wide sample: a follower then counts a quarter), `prior[c][x]` is bundle entry
+`lit_prior` (row `c`: how many of the row's observations were below `x`), and `O_key` is
+`O_l` for an ARM64 key `(l + 1)·256 + c` where the per-place counts exist, else `O`.
+
+A plain cell `v` (and a matched cell `256 + 256·b + v` with `v` < 128) starts at:
+
+    d = floor(log2(v)); w = 256 >> d; lo = (v - 2^d) * w
+    Z = W(lo + w/2) - W(lo); A = max(W(lo + w) - W(lo), 1)
+    p = trunc(clamp(f32(Z) / f32(A) * 4096, 48, 4048))     # IEEE 754 binary32
+    start (p, 4)
+
+`f32(x)` is `x` rounded to binary32 (to nearest, ties to even). The division is a binary32
+division rounded to nearest; the product by 4096 is exact. A double-precision division of the
+two binary32 values, rounded to binary32, gives the same result. Exact rational arithmetic
+does not: it differs in a few cases in 10^4. A matched cell `256 + 256·b + v` with `v ≥ 128`
+(the eighth bit after seven bits equal to `m`'s) starts at `(64, 4)` if `b = 0` and `(4032, 4)`
+if `b = 1`: the bit equal to `m`'s starts at 1/64.
+
+### Range coder
+
+The decoder's state is a 32-bit `range`, a 32-bit `code` and the read position `pos` in the
+stream. Bytes past the stream's end read as 0 (and still count in `pos`).
+
+```
+init:       range = 2^32 − 1; code = 0; pos = 0
+            repeat 4 times: code = u32(code·256 + next())
+next():     b = stream[pos] if pos < len(stream) else 0; pos += 1; return b
+normalize:  while range < 2^24: range = range·256; code = u32(code·256 + next())
+decide(bound):      # 0 < bound < range
+            if code ≥ bound: code −= bound; range −= bound; return 1
+            else: range = bound; return 0
+```
+
+(`u32` keeps the low 32 bits; on a damaged stream `code` can reach `range` or more, and the
+arithmetic above stays as written.) Every bit below is `decide` on a `bound`, then the
+cell's update if it has one, then `normalize`.
+
+**Cells** (12-bit). A cell is `(p, n)`: `p`, 1 to 4095, the probability of a 0 bit in
+1/4096, and `n`, 0 to 15, how often it was updated. `½` means `(2048, 0)`.
+
+```
+bit(cell):      b = decide((range >> 12)·p); update(cell, b); normalize; return b
+update(cell, b):
+    rate = 131072 // min(2n + 3, 32)        # 65536/(n + 1.5); n = 15: 4096 = 1/16
+    if b == 0: p += ((4096 − p)·rate) >> 16
+    else:      p −= (p·rate) >> 16
+    n = min(n + 1, 15)
+```
+
+(`p` stays within 1 to 4095.) A *k-bit tree* is `2^k − 1` cells indexed by node `1 ..
+2^k − 1`; it reads `k` bits, most significant first: `node = 1`, `k` times `node = 2·node +
+bit(tree[node])`; its value is `node − 2^k`.
+
+**Fixed probabilities.** `bit_at(p)` (`p` 1 to 4095, of a 0, in 1/4096; the mixed literal
+models' bits) is `decide((range >> 12)·p)`, `normalize`; `static_bit(z)` (`z` 1 to 65535, in
+1/65536; the fast layout's approximate copies) is `decide((range >> 16)·z)`, `normalize`.
+Neither has a cell to update.
+
+**Fine cells** (approximate copies). A fine cell is `(p, n)`: `p`, 0 to 2^22 − 1, the
+probability of a 0 bit in 1/2^22, and `n`, 0 to 12 (a larger `n` counts as 12). `½` means
+`(2^21, 0)`.
+
+```
+fine_bit(cell): b = decide((range >> 16)·clamp(p >> 6, 1, 65535)); fine_update(cell, b)
+                normalize; return b
+fine_update(cell, b):
+    rate = 131072 // (2·min(n, 12) + 3)      # n = 12: 4854, 1/13.5
+    if b == 0: p += ((2^22 − 1 − p)·rate) >> 16
+    else:      p −= ceil(p·rate / 65536)
+    n = min(n + 1, 12)
+```
+
+A fine k-bit tree is a k-bit tree of fine cells read with `fine_bit`.
+
+**Raw bits.** `direct(c)` reads a `c`-bit value, most significant first, in pieces of 16
+bits and a last shorter piece:
+
+```
+direct(c):
+    v = 0
+    while c > 0:
+        t = min(c, 16); c −= t
+        range = range >> t
+        x = min(code // range, 2^t − 1)
+        code −= x·range
+        v = v·2^t + x
+        normalize
+    return v
+```
+
+(So a 20-bit value is a 16-bit piece, then a 4-bit one; pieces are not single bits.)
+`uniform(m)` (`m ≥ 1`; the fast layout's approximate copies) is 0 if `m = 1`; else, with
+`k = floor(log2 m)` and `short = 2^(k+1) − m`: `x = direct(k)`; the value is `x` if `x <
+short`, else `min(2x + direct(1) − short, m − 1)`.
+
+**Frequencies** (soft sources). For a symbol among cumulative frequencies of total `T` (at
+most 2^16): `r = range // T`, the point `min(code // r, T − 1)`; the caller picks the symbol
+`k` whose `[cum_k, cum_k + f_k)` holds the point, then `code −= r·cum_k`, `range = r·f_k`,
+`normalize`.
+
+### Operation cells
+
+All cells are 12-bit. `s` is the operation context (0 to 24), `l = s mod 5` its last class.
+A *number* is a set of cells: a 6-bit tree `slot` and, per slot `0..63`, a 4-bit tree
+`mant[slot]` (1,023 cells). It reads:
+
+```
+number(N):
+    slot = tree(N.slot, 6)                 # 0..63
+    m = min(slot, 4); raw = slot − m
+    node = 1; repeat m times: node = 2·node + bit(N.mant[slot][node])
+    v = 2^slot + (node − 2^m)·2^raw + direct(raw)
+    return v − 1                           # 0 .. 2^64 − 2
+```
+
+(A slot below 4 uses only the top `slot` levels of its tree.) With soft sources (model flag
+bit 6) a fresh distance reads `number_above(N)`: as `number`, but with `q = min(raw, 4)` it
+reads `direct(raw − q)` and returns `lo = 2^slot + (node − 2^m)·2^raw + direct(raw − q)·2^q`
+(not less one); if `q = 0` the distance is `lo`, else `lo + k` for the candidate `k` that
+bit 6 codes (model flag bit 6, Separated layout; none live: corrupt).
+
+The cells:
+
+| cells | count | read by |
+|---|---|---|
+| `copy_flag[f][s]`, `f` = class of the byte before: 0 `a`–`z` `A`–`Z` `_`, 1 `0`–`9`, 2 space, tab, newline, 3 other | 4 × 25 | copy flag |
+| `copy_flag_bin[k][s]`, `k` 0 to 24 (model flag bit 1) | 25 × 25 | copy flag |
+| `is_rep0[s]`, `is_rep[s]`, `is_target[s]`, `is_delta_rep[s]` | 25 each | copy kind |
+| `rep_index[l]` | 5 2-bit trees | repeat index |
+| `sign[0]`, `sign[1]` | 2 | fresh base copy |
+| `base_dist`, `target_dist` | numbers | fresh distances |
+| `len[0..3]` (cursor, other repeat, base, target) and `len_target_rep` | numbers | lengths |
+| `lit_run[l]` | 5 numbers | separated literal runs |
+| `is_target_rep[s]`, `is_target_again[s]`, `is_target_old[s]`, `is_target_near[s]` | 25 each | target distance |
+| `target_old_index`, `target_near_index` | 2-bit trees | target distance |
+| `target_near_below` | 1 | target distance |
+| `target_near_gap` | 4-bit tree | target distance |
+| `len_rest[c]`, `len_predicted[i][c]` (`c`: 0 cursor, 1 other repeat incl. the diagonal, 2 base; `i`: prediction 0 or 1) | 3, 2 × 3 | predicted lengths |
+| `is_word[s]`, `word_rank` (number), `word_form` (4-bit tree) | | words (bit 5) |
+
+Starting values: the trained priors, bundle entry `op_priors`, 12,546 values, go to these
+cells in this order, each tree's cells by node `1 ..`, each number's `slot` tree then
+`mant[0]` to `mant[63]`: `copy_flag[0][0..25]`, `is_rep0`, `is_rep`, `is_target`,
+`rep_index[0..5]`, `sign[0]`, `sign[1]`, `base_dist`, `target_dist`, `len[0..4]`,
+`lit_run[0..5]`, `is_target_rep`, `is_delta_rep`, `copy_flag[1]`, `copy_flag[2]`,
+`copy_flag[3]`, `is_target_old`, `target_old_index`, `len_target_rep`. A value `v ≠ 0` makes
+the cell `(v, 2)`; `v = 0` leaves it at `½` (`(2048, 0)`). Then every `copy_flag_bin[k]`
+starts as a copy of `copy_flag[3]` (the flags after "other" bytes, counts included);
+`is_target_again[*]` at `(3950, 2)`; `is_target_near[*]` at `(3900, 2)`;
+`len_predicted[*][*]` at `(3800, 2)`; `len_rest[*]` at `(4064, 2)`. `target_near_index`,
+`target_near_below`, `target_near_gap`, `is_word`, `word_rank` and `word_form` start at `½`.
+
+### Operations
+
+Setup for a stream of `new_len` bytes (model flags `F`: 0 for the inline layout, the literal
+count for the separated layout's inline modes): `binary = F bit 1`; `arm64 = binary` and the
+base is ARM64 code (as for approximate copies); `near = not F bit 3`; `words = F bit 5`;
+`soft = F bit 6`; `approx` = the separated mode is 5 or 6; `predicting = not approx and not
+binary and near`; `rest_on = true`. The state starts as in Shared operation model.
+
+```
+inline stream:
+    while len(out) < new_len:
+        if pos > len(stream) + 8: truncated
+        b1 = out[-1] if out else 0;  b2 = out[-2] if len(out) ≥ 2 else 0
+        if binary:
+            k = 5·BC(b1) + (st.pos mod 4 if arm64 else BC(b2))
+            flag = copy_flag_bin[k][st.ctx]
+        else:
+            flag = copy_flag[f(b1)][st.ctx]
+        if bit(flag):
+            copy()
+            if approx and the copy was base-sourced: its approximate part (Approximate copies,
+                modes 2 to 6)
+        else:
+            a literal (Literals, above); st.literals(1)
+    the end test (above)
+```
+
+`BC` is the binary class: 0 `00`; 1 `FF`; 2 `01`–`0F`; 3 `10`–`7F`; 4 `80`–`FE`. `f` is the
+class of the `copy_flag` table. The bytes before are this stream's output only (0 at its
+start). A literal's matched byte (Literals, above) is, in the state's terms: none if
+`after_word` or the last class is 0; for last class 4, the output byte `target_dist` back;
+else `base[last_end]` (none past the base).
+
+A copy, in both layouts (`s = st.ctx`, `l = s mod 5`, `rem = new_len − len(out)`):
+
+```
+copy():
+    if bit(is_rep0[s]):
+        src = Rep(0); o = reps[0]
+        n = predicted(o, 0, 1);  if n is none: n = number(len[0]) + 1
+    elif bit(is_rep[s]):
+        i = tree(rep_index[l], 2) + 1                   # 1..4
+        if i == 4 and run == 0: corrupt
+        src = Rep(i); o = reps[i] if i < 4 else last_end + run
+        n = predicted(o, 1, 1);  if n is none: n = number(len[1]) + 1
+    elif bit(is_target[s]):
+        if words and bit(is_word[s]):
+            rank = number(word_rank); form = tree(word_form, 4)
+            if rank has no word, form does not exist for it (Static dictionary),
+               or the word is longer than rem: corrupt
+            append the word; st.word(its length); return
+        d = target_distance()
+        if d ≠ 0 and d == target_dist: n = number(len_target_rep) + 1
+        else:                          n = number(len[3]) + 3
+        if d == 0 or d > len(out) or n > rem: corrupt
+        append n bytes copied from d back (overlapping copies repeat bytes)
+        st.apply(Target(d), n); return
+    elif the repeat delta position exists and bit(is_delta_rep[s]):
+        o = reps[0] + delta; src = Base(o)
+        n = predicted(o, 2, 4);  if n is none: n = number(len[2]) + 4
+    else:
+        back = bit(sign[1 if l == 0 else 0])            # 1: before the cursor
+        dist = number_above(base_dist) with soft, else number(base_dist) + 1
+        if back: if dist > reps[0]: corrupt;  o = reps[0] − dist
+        else: o = reps[0] + dist
+        src = Base(o)
+        n = predicted(o, 2, 4);  if n is none: n = number(len[2]) + 4
+    if n > rem: corrupt
+    if o + n > len(base): corrupt
+    append base[o .. o + n]; st.apply(src, n)
+```
+
+The length coder follows the distance's value, not how it was coded: a fresh, older or near
+distance equal to `target_dist` takes `len_target_rep`. With soft sources the base candidates
+are those of bit 6 from `reps[0]` in direction `back`.
+
+```
+target_distance():
+    if bit(is_target_rep[s]): return target_dist
+    if the again distance a exists and bit(is_target_again[s]): return a
+    if older[0] ≠ 0 and bit(is_target_old[s]):
+        k = tree(target_old_index, 2)
+        if k == 3 or older[k] == 0: corrupt
+        return older[k]
+    if near and target_dist ≠ 0 and bit(is_target_near[s]):
+        k = tree(target_near_index, 2)
+        below = bit(target_near_below)
+        g = tree(target_near_gap, 4) + 1
+        r = target_dist if k == 0 else older[k − 1]
+        if r == 0: corrupt
+        if below: if g > r: corrupt;  return r − g      # 0 is corrupt after the length
+        return r + g
+    if soft: return number_above(target_dist)            # candidates of bit 6 in the output
+    return number(target_dist) + 1
+```
+
+Encoders use near codes only for recent distances of at least 1024; decoders take any.
+
+**Predicted lengths.** `predicted(o, c, m)` is read for every base-sourced copy from `o`,
+after its source and before its length (`c` its class: 0 cursor, 1 other repeat or diagonal,
+2 base; `m` its least length: 1 for repeats, 4 for base copies):
+
+```
+predicted(o, c, m):
+    rest = new_len − st.pos
+    if rest_on and rest ≥ 16 and bit(len_rest[c]): return rest
+    if not predicting: return none
+    r = (last_end, o − last_end) if last_end < o ≤ last_end + 64
+        else removed if removed's length > 0 else none
+    if r is none: return none
+    for i, x in (0, 0), (1, 4):            # prediction i, with x bytes before the removed text
+        if i == 0 and r.length < 2: continue
+        if r.start < x or r.start + r.length > len(base): continue
+        f = o + max(m − x, 0); t = min(f + 65536, len(base))
+        if f ≥ t: continue
+        if bit(len_predicted[i][c]):
+            key = base[r.start − x .. r.start + r.length]
+            j = the least j ≥ f with j + len(key) ≤ t and base[j .. j + len(key)] == key
+            if there is none: corrupt
+            return j + x − o
+    return none
+```
+
+The removed text `r` is what `removed` would become for this copy: the copy ends where that
+text (with `x` bytes before it) occurs next, so an edit made again further on costs one flag.
+Whether a prediction exists does not depend on the search; a decoder searches only for a
+prediction whose flag is set. `rest_on` (the flag that the copy runs to the end of the
+stream) holds in the inline layout and the separated layout's inline modes, whatever the
+model flags, approximate copies included; it is off in the separated layout's other modes.
+`predicting` holds in the inline layout and the inline modes where model flag bits 1 and 3
+are clear and the mode is not 5 or 6, and in the separated layout's mode 0; it is off in
+modes 1 to 4.
 
 ## Separated layout
 
-A varint `(literal count << 3) | mode`, the literals as rANS blocks (`rans.rs`: per 128 KiB
-block a mode byte, stored / single byte / order-0 rANS with a 12-bit table), then a
-range-coded stream like the inline one, where each copy is preceded by the length of the
-literal run before it. Modes:
+A varint `h` (a varint as everywhere, up to 64 bits); the mode is `h mod 8`, `c = h >> 3`. In
+the inline modes (5, 6, 7) `c` holds the model flags (below) and the rest of the delta (or
+segment body) is an inline stream with them. In the other modes `c` is the literal count (more
+than the new length: corrupt), and the `c` literals follow at once as *literal blocks*
+(Literal blocks, below; none when `c` is 0). The blocks have no length field: where they end
+is known only by decoding them. All blocks are decoded before the operation stream starts, so
+a block's error comes before any error in the operations. A block reads from the rest of the
+body and nothing else, so it is truncated only where it reads past the body's end. The rest
+of the body, from the byte after the last block's last byte read (or right after the varint
+when `c` is 0), is the operation stream, to the end: a range-coded stream like the inline one
+(same coder, cells, starting values and end test), with no copy flag and no words, soft
+sources or binary contexts, `rest_on` off, near codes and predictions only in mode 0. Each
+copy is preceded by the length of the literal run before it:
+
+```
+separated operation stream (literals L, read from index next = 0):
+    while len(out) < new_len:
+        if pos > len(stream) + 8: truncated
+        run = number(lit_run[st.ctx mod 5])
+        if next + run > len(L): corrupt
+        if len(out) + run > new_len: corrupt
+        mode 1: append (L[next + k] + B(st.last_end + st.run + k)) mod 256, k = 0 .. run − 1,
+                B(q) = base[q], 0 past the base
+        else:   append L[next .. next + run]
+        next += run
+        if run > 0: st.literals(run)
+        if len(out) == new_len: break
+        copy()                                  # as in the inline layout's Operations
+        modes 2 to 4, after a base-sourced copy: its approximate part (Approximate copies,
+            modes 2 to 6)
+    if next ≠ len(L): corrupt
+    the end test (Inline layout)
+```
+
+So the stream ends with the copy or the literal run that reaches the new length: a run that
+reaches it is coded (the final run), and no run of 0 follows a copy that reaches it. A new
+length of 0 reads nothing. Modes:
 
 - `0`: the literals are the bytes.
 - `1`: the k-th literal of a run is stored as `byte - base[last_end + run + k]` (wrapping; 0
   past the end of the base): bsdiff's add bytes, for recompiled code whose addresses moved.
-- `2` and `3`: raw literals, and base copies are *approximate* (`approx.rs`). After each
-  base copy's operation: before the first base copy's, a bit "predicting" (its own
-  context); then an "exact" bit (context: the previous copy's bit). If not exact, per
-  copied byte at base position `q` and output position `p`:
-  - a changed flag. Context: a byte `a` (mode 2: `base[q-1]`; mode 3: the high nibble of
-    `base[q-1]` and the high nibble of `base[q+1]`), whether the previous byte changed,
-    two bits saying whether `p - c0` equals `c0 - c1` and whether it equals `c1 - c2`,
-    where `c0, c1, c2` are the output positions of the last three changes (initially 0),
-    and, if "predicting" was set, whether the page maps (below) predict a change of the
-    base word at `q` with `shift = p - q`: the relative map's entry for it is set and
-    differs from `shift`, or the absolute map holds a nonzero difference for it (0 if
-    `q + 4` exceeds the base), and the field class of `q` (0 unless the base is an x86-64
-    or ARM64 image: see x86-64 bases and ARM64 bases below).
-  - if changed, the nonzero difference `new - base` as an 8-bit bit tree. Context: if the
-    previous byte changed, its difference `d` and the carry `base[q-1] + d > 255`; else
-    the high nibble of the first difference of the last changed field (a run of adjacent
-    changes) and the high nibble of `base[q-1]`.
-  - at the first changed byte of a field (the previous byte unchanged), before its
-    difference: a fine bit "word" (context: the previous such bit). The model keeps two
-    lists of 128 32-bit values, most recent first (initially 0): recent differences and
-    recent target shifts. If set: a 2-bit tree gives an alignment `a` (the word starts at
-    copy offset `s = k - a`, `k` the current offset, `s + 4` at most the copy's length).
-    Then the two page maps (below) are asked for the base word at `src + s`, with
-    `shift = at - src` (32-bit wrapping; `at` and `src` the copy's output and base starts):
-    each gives a predicted difference or none, and a prediction of 0 counts as none. If
-    either predicts, a fine bit "mapped" (context: whether the relative map predicts,
-    whether the absolute map predicts, the previous mapped bit; initially clear). If set:
-    when both predict, a fine bit "which" (context: the previous relative bit) picks the
-    absolute map's; then, per map, a fine bit "exact". The difference `w` is the
-    prediction, plus a correction if not exact: a fine sign bit (per map), a 4-bit tree
-    (per map) giving a length `n`, and `n` fine bits, most significant first (context:
-    map, `n` and the bit's position), below a leading 1: magnitude `m` in `2^n..2^(n+1)`,
-    and the correction is `m` or `-m` (32-bit wrapping). If not set (or neither
-    predicts): a fine bit "relative" (context: the base byte before the word,
-    `base[src + s - 1]` or 0, and the previous relative bit); a 7-bit tree (one per list)
-    an index `i` into list `relative`. The difference is `w = list[i]` for a plain hit; for
-    a relative one `w = list[i] - shift`, since a relative reference changes by its
-    target's shift minus its own; the entry moves to the front of its list. Either way the
-    4 bytes at `s` are the little-endian `base word + w`; bytes `s..k` must come out
-    unchanged and byte `k` changed; the maps learn `w` for the word at `src + s`; and
-    coding resumes at offset `s + 4`.
-    If clear, the field's difference is coded as above, and once the copy's bytes up to
-    `k + 4` are known (within this copy), the 32-bit difference `d` at `k` goes to the front
-    of the first list and `d + shift` to the front of the second (each removed first if
-    already there, else the last entry drops out), and the maps learn `d` for the word at
-    `src + k`.
-  - Page maps (after Zucchini's reference tables): for the base word `v` at base position
-    `q` (none if `q + 4` exceeds the base), the relative map predicts `rel[T >> 12] - shift`
-    where `T = q + 4 + v` (`v` as signed 32-bit) is at least 0, `T >> 12` at most
-    `E >> 12` (`E` the base length, or an x86-64 base's target end: see x86-64 bases), and
-    that entry is set; the
-    absolute map predicts `d` from slot `(page * 0x9E3779B1 mod 2^32) >> 20` of 4096, for
-    `page = (v >> 12) + 1` (unsigned), if the slot holds `(page, d)`. Learning `d` for the
-    word at `q`: if `T` is in that range, `rel[T >> 12] = d + shift`; the slot of `page`
-    becomes `(page, d)`. Both maps start empty.
-  Flags and difference bits use fine probabilities: 22-bit precision coded with 16 bits,
-  rate `1/(n + 1.5)` down to 1/13.5. All of this state carries over across copies.
+- `2` and `3`: raw literals, and base copies are *approximate* (see "Approximate copies,
+  modes 2 to 6" below); mode 3's flags also look at the base byte after.
 - `4`: as `2`, with *clusters* (records that change in the same places, e.g. archive
-  headers), without the "predicting" bit, page maps or words. State: the output position `s` where the current cluster started (initially
-  none) and the differences per offset `0..256` of the current and the previous cluster
-  (0 = unchanged). After a copy's "exact" bit, for its bytes in order, at output position
-  `p`:
-  - if no cluster is open (none yet, or `p - s ≥ 256`): the distance to the next change.
-    Prediction: let `k` be the 8 base bytes `base[c-4..c+4]` around the base position `c`
-    of the last cluster's first change (none before the first cluster, or if they do not
-    exist). Searching from the current base position `q` (`m ≥ max(q, 4)`), below
-    `q + min(64 KiB, bytes left in this copy)` and below `len(base) - 4`, the first `m`
-    with `base[m-4..m+4] = k` predicts that the next change is `m - q` bytes ahead. If there
-    is a prediction, a fine bit says whether it is right; if there is none or it is wrong, a
-    number `g` (the operation stream's number coder, own model): 0 means no further change
-    in this copy; otherwise the next `g - 1` bytes are unchanged and the byte after them
-    changed. That change opens a cluster
-    (`s` = its position; the current cluster becomes the previous one). Its difference is
-    coded as below with guess = the last cluster's difference at offset 0.
-  - inside a cluster: a changed flag in mode 2's context times 16, plus 2 times the
-    history of offset `p - s`, plus 1 if the previous cluster changed it. The history holds
-    3 bits, whether each of the three clusters before the previous one changed the offset
-    (newest lowest); when a cluster opens, each offset's history shifts up by one and takes
-    whether the cluster that now becomes the previous-but-one changed it. If changed, its difference with guess = the previous
-    cluster's difference at `p - s`.
-  - a difference with a nonzero guess `g` first codes a fine bit "equals `g`" (context:
-    whether the previous byte changed); otherwise, or if that bit is 0, the 8-bit tree of
-    mode 2.
+  headers), without the "predicting" bit, page maps or words (see "Approximate copies, modes 2
+  to 6").
 
 - `5` and `6`: approximate copies as in `2` and `3`, but no literals are stored separately
   and the rest is coded like the inline layout (copy flags, literals in their order-1 model),
@@ -447,31 +751,46 @@ literal run before it. Modes:
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
 - `7`: the inline layout as it is, behind this header.
 
-In the inline modes (`5`, `6`, `7`) the literal count holds model flags (0 to 127; bit 2 and
-bit 4 only with bit 0; 128 and above are kept for later versions, the literal coder's one
-way to grow without a new first byte):
+In the inline modes (`5`, `6`, `7`) the literal count holds model flags. A count of 128 and
+above is an unsupported version: such counts are kept for later versions, the literal coder's
+one way to grow without a new first byte. Bit 2 or bit 4 without bit 0 is corrupt. A decoder
+without context mixing reports bit 4 as a missing feature. Their effects on the operation
+stream are given in Operations (Inline layout): bit 1 the copy flag's cells and `predicting`,
+bit 3 `near` and `predicting`, bit 5 words, bit 6 `number_above`; bits 0, 2 and 4 change only
+the literal model. Every model below starts afresh with each stream:
 
 - bit 6, **soft sources** (encoders set it at levels 4-6): a fresh base distance (after its
   sign) and a fresh target distance (the number coder's case, not repeat, again, older or
-  near) code the slot, the modeled mantissa bits and all raw bits but the lowest
-  `m = min(raw, 4)` as before; the lowest `m` pick candidate `k` of the `2^m` distances
-  `lo + k` that share the higher bits (`lo` the distance with those bits 0). Candidate `k`'s
-  source position is `pos - (lo + k)` for a target copy (`pos` the output so far; none if
-  negative) and `cursor ∓ (lo + k)` in the base for a base copy (minus if the sign says
-  backward; none outside the base). Each live candidate has a cell (98): 49 if the byte before
-  its position (a newline before position 0) equals the byte before the copy (the output's
-  last, a newline at the start), plus 7 × the class of that byte before plus the class of the
-  position's byte, classes 0 `a`-`z`, 1 `A`-`Z`, 2 `0`-`9`, 3 space or tab, 4 newline,
-  5 `80`-`FF`, 6 other. With `w_k` the cell's weight (0 for no candidate), `W` their sum (none
-  live: corrupt) and `c_k` the sum before `k`, `k` is coded as a range-coder frequency: `r =
-  range / W`; the encoder adds `r × c_k` to low and sets range to `r × w_k`; the decoder takes
-  the first `k` with `code / r` (at most `W - 1`) below `c_{k+1}`, subtracts `r × c_k` from
-  code and sets range to `r × w_k`; both then normalize as after a bit. Weights, one set for
-  target and one for base distances, start at 256 with counts `s = n = 16` per cell. After each
-  such distance, every live candidate in turn adds 1 to its cell's `n` (a cell whose `n` reaches
-  65536 halves it and makes its `s` `⌈s/2⌉`), then the source's cell adds the number of live
-  candidates to its `s`, and the source cell's weight (every 16th such distance of the set, every
-  cell's) becomes `clamp(s × 256 / n, 1, 4095)`.
+  near) read the slot, the modeled mantissa bits and the raw bits but the lowest `m = min(raw,
+  4)` as before. If `m = 0` that is the distance and nothing below happens. Otherwise
+  let `lo` be the distance with its lowest `m` bits 0. The distance is `lo + k`, where
+  candidate `k` (0 to `2^m − 1`) is coded as follows. Candidate `k`'s position is `q_k = pos −
+  (lo + k)` in the output for a target copy (`pos` the stream's output so far), live if `q_k ≥
+  0`; and `q_k = cursor − (lo + k)` (sign backward) or `cursor + (lo + k)` (forward) in the
+  base for a base copy, live if `0 ≤ q_k <` base length. Each live candidate has a cell (0 to
+  97) from its source (the output or the base):
+
+      b1 = source[q_k - 1] if q_k > 0 else 0x0A
+      cell = 49*(b1 == before) + 7*cls(b1) + cls(source[q_k])
+
+  where `before` is the stream's last output byte (0x0A at the start) and `cls` is 0 for
+  `a`-`z`, 1 `A`-`Z`, 2 `0`-`9`, 3 space or tab, 4 0x0A, 5 0x80-0xFF, 6 any other byte. With
+  `w_k` the weight of candidate `k`'s cell (0 if not live), `c_k = w_0 + … + w_{k−1}` and `W =
+  c_{2^m}` (`W = 0`: corrupt), `k` is read as the symbol whose `[c_k, c_k + w_k)` holds the
+  point among frequencies of total `W` (Frequencies, in Range coder).
+
+  Target distances and base distances each have a set of state: per cell `s[c] = n[c] = 16`,
+  `weight[c] = 256`, and a counter `coded = 0`. After a candidate is decoded, with live
+  candidates `a..b−1` (a run of consecutive `k`):
+
+      for k in a .. b-1:                      # increasing k
+          n[cell_k] += 1
+          if n[cell_k] == 65536: n[cell_k] //= 2; s[cell_k] = (s[cell_k] + 1) // 2
+      q = cell of the decoded candidate
+      s[q] += b - a
+      coded += 1
+      for c in (all 98 cells if coded % 16 == 0 else [q]):
+          weight[c] = clamp(s[c] * 256 // n[c], 1, 4095)
 
 - bit 5, **dictionary words** (encoders set it for text with at least 8 words; fewer did not
   pay for the 2 header bytes): target copies may be words (see the inline layout).
@@ -480,286 +799,950 @@ way to grow without a new first byte):
   binary data, whose near distances cost more than they saved).
 
 - bit 1, **binary contexts** (encoders use them in heavily changed binary segments):
-  - the copy flag's byte class (above) is replaced by the pair of classes of the byte before
-    and the byte two before (0 before the start), each one of 0; `FF`; `01`–`0F`; `10`–`7F`;
-    `80`–`FE` (25 classes × 25 operation contexts). These flags start from the trained flags
-    after "other" bytes.
-  - a literal at a position inside an x86-64 32-bit field is coded with a tree of its own per
-    field slot instead of the order-1 tree of the byte before. The slot of a position `i`:
-    `k` (1–4) for the smallest `k` where the byte at `i - k` is `E8` or `E9`, or is `80`–`8F`
-    with `0F` before it; else `4 + k` for the smallest `k` (1–4) where the byte at `i - k` has
-    `(b & C7) == 05` and the byte before it is one of `01 03 0B 10 11 12 13 23 28 29 2A 2B 2E
-    2F 33 38 39 3A 3B 54 57 58 59 5C 5E 63 6F 7F 80 81 83 85 87 88 89 8A 8B 8D B6 B7 C6 C7
-    FF`; else 0 (the order-1 tree as usual). Bytes before the segment count as 0. A slot's
-    tree is seeded like the order-1 tree after byte 0. With the mixed model, the slot's tree
-    takes the order-1 tree's place; the second model is unchanged.
+  - the copy flag is `copy_flag_bin[5·BC(b1) + BC(b2)][ctx]` (Operations: `b1`, `b2` the bytes
+    one and two before, 0 before the start; `BC` 0 `00`, 1 `FF`, 2 `01`–`0F`, 3 `10`–`7F`, 4
+    `80`–`FE`). These flags start from the trained flags after "other" bytes.
+  - a literal at a position inside an x86-64 32-bit field has the key `s·256` of its field
+    slot `s` instead of the byte before (see Literals): its tree is shared by the slot, and
+    seeded as the order-1 tree after byte 0 is. The slot of a position `i`: `k` (1–4) for the
+    smallest `k` where the byte at `i − k` is `E8` or `E9`, or is `80`–`8F` with `0F` before
+    it; else `4 + k` for the smallest `k` (1–4) where the byte at `i − k` has `(b & C7) == 05`
+    and the byte before it is one of `01 03 0B 10 11 12 13 23 28 29 2A 2B 2E 2F 33 38 39 3A 3B
+    54 57 58 59 5C 5E 63 6F 7F 80 81 83 85 87 88 89 8A 8B 8D B6 B7 C6 C7 FF`; else 0 (the key
+    is the byte before). Bytes before the start of the stream's output count as 0. With the
+    mixed model the slot's tree takes the order-1 tree's place; the second tree is unchanged.
   - in ARM64 code (the base is an AArch64 ELF or ARM64 Mach-O image, as for approximate
     copies), both instead use the place `p = i mod 4` of position `i` in its four-byte
     instruction (`i` counted from the start of the segment): the copy flag's class pair is
-    the class of the byte before and `p` (`p` in place of the second class), and a literal
-    has a tree per pair of `p` and the byte before (1024 trees, seeded like the order-1 tree
-    of that byte, except that the byte frequencies are those of the sample's bytes at place
-    `p`) instead of the x86-64 slots. The sample's chunks then start at multiples of four:
-    the spacing `len / 4` rounded down to one.
+    the class of the byte before and `p` (`p` in place of the second class: `k = 5·BC(b1) +
+    p`, with `p = pos mod 4` of the stream; classes with second part 4 are not used), and a
+    literal has the key `(p + 1)·256 + the byte before` (1024 trees) instead of an x86-64
+    slot. Without bit 2 the sample is aligned (its chunks start at multiples of four) and
+    these trees start from the byte counts of place `p` (`O_p`, see Literals). With bit 2
+    they start from all of the wide sample's counts.
 - bit 0, the **mixed binary literal model** (levels 5+ use it for binary segments where it
-  is smaller; it decodes more slowly). Each literal bit then has two probabilities of a zero
-(12-bit, as above): `p1` from the order-1 tree, and `p2` from a second tree of the same shape
-(plain and matched cells, the same node indices) in the context of the byte two before and the
-class of the byte before (0; `FF`; `01`–`0F`; `10`–`7F`; `80`–`FE`), 1280 contexts. A
-second-tree node visited for the first time starts at `p1` with update count 0. A table of
-2 × 16 × 16 16-bit cells, indexed by whether the bit is a matched-literal node, `p1 >> 8` and
-`p2 >> 8`, starts at `((i1·256 + 128) + (i2·256 + 128)) / 2 << 4` and moves 1/64 of the way to
-0 (bit 1) or 65535 (bit 0) after each bit. The bit is coded at `p = ((t >> 4) + ((p1 + p2) >> 1))
->> 1`, clamped to 1..4095, with no update of `p` itself; both trees' nodes update as usual.
-Bytes before the start of the segment count as 0.
+  is smaller; it decodes more slowly). A second tree of 768 cells (the same plain and matched
+  cells) per context `5·b2 + class(b1)` (1280 contexts; `b1` the byte before, `b2` the byte
+  two before, 0 before the start of the stream's output; `class`: 0 for `00`, 1 `FF`, 2
+  `01`–`0F`, 3 `10`–`7F`, 4 `80`–`FE`), and a table `M` of 512 16-bit values,
+  `M[g·256 + a·16 + b]` starting at `(((a·256 + 128) + (b·256 + 128)) >> 1) << 4`. A literal
+  walks its order-1 table's cells as in Literals (the same node order and match byte), and
+  each cell `i` visited codes its bit as follows, where `T[i]` is the order-1 table's cell and
+  `U[j]` the second tree's cell:
+
+      p1 = T[i].p                      # T[i] seeded first, as in Literals
+      j = i                            # i & 255 with order-2 contexts (bit 2)
+      if U[j] unvisited: U[j] = seed2(i, p1)
+      p2 = U[j].p
+      g = 1 if i >= 256 else 0
+      k = g*256 + (p1 >> 8)*16 + (p2 >> 8)
+      bit = bit_at(clamp(((M[k] >> 4) + ((p1 + p2) >> 1)) >> 1, 1, 4095))
+      M[k] = M[k] + ((65535 - M[k]) >> 6) if bit == 0 else M[k] - (M[k] >> 6)
+      update(T[i], bit); update(U[j], bit)
+
+  Without bit 2, `seed2(i, p1)` is `(p1, 0)`.
 - bit 2, **order-2 contexts** for the mixed model (level 5 uses them for text in large,
-  heavily changed segments, level 6 for all text): the second tree's context is the byte
-  before and the byte two before (65,536 contexts) instead of the byte two before and the
-  class of the byte before, and it has only the 256 plain cells: a matched-literal node uses
-  the plain cell of the same node (`index & 0xFF`). Both trees learn from a **wide sample**
-  of the base: the first 1 KiB of each piece `base[k·s ..]` of `s = len / 64` bytes (the
-  last, shorter piece included), or the whole base when it is at most 64 KiB. The order-1
-  tree is seeded as above but with byte frequencies over all of the sample, followers from
-  all of it (at most 65,534 byte pairs, within each piece), and each follower counting a
-  quarter of an observation. A second-tree node visited for the first time in context
-  (`b1` before, `b2` two before) starts from the counts `c[x]` of bytes `x` that follow
-  `b2 b1` within a piece of the sample (the first 65,534 such byte triples): for the node's range of byte values, with `t`
-  followers in all and `z` of them in the lower half, it starts at
-  `(z·4096 + p1) / (t + 1)` clamped to 32..4064 with update count `min(t, 2)`; with no
-  followers, and at a matched-literal node's eighth bit, it starts at `p1` with count 0.
-- bit 4, **context mixing** (level 6; only with bit 0): the bit's probability comes from
-  the order-1 tree's `p1`, the second tree's `p2` (cells start as for bits 0 and 2) and an order-3
-  tree `p3` instead of the table. The order-3 cells are 2^B probabilities in slots of 16, with
-  `B = clamp(log2(L) + 5, 16, 22)` for `L` the stream's new length rounded up to a power of two:
-  with `c = ((b1 | b2 << 8 | b3 << 16) + 1) · 0x2545F491` (`b3` the byte three before; 0 before
-  the segment; arithmetic mod 2^32), a node at depth `d` < 4 is cell `node` of slot
-  `(c · 0x9E3779B1) >> (36 − B)`, and one at depth `d` ≥ 4 cell `(node mod 2^(d−4)) | 2^(d−4)` of slot
-  `((c XOR (node >> (d − 4))) · 0x9E3779B1) >> (36 − B)`; a cell found at 0 starts like an order-2 cell, from the
-  wide sample's followers of `b3 b2 b1` within a piece (the first 65,534 triples, each with the
-  byte before it in its piece) and `p2` in place of `p1` (at a matched node's eighth bit, and
-  without bit 2, where there is no sample: `p2`, count 0). A word model adds `p4`: 2^B cells in slots of 16 as for order 3,
-  with `c` the FNV-style hash `h = (h XOR lower(b)) · 0x01000193` (from 0) over the bytes before,
-  nearest first, while they are ASCII letters or digits or ≥ 0x80 (at most ten), then
-  `c = (h + 0x9E3779B9) · 0x2545F491`; a cell found at 0 starts at `p3`, count 0. Stretch `st(p) = ln(p / (1 − p))` and squash are lpaq1's (33 points, 1/256
-  units, ±2047, 12-bit probabilities; stretch is squash's inverse by table). The mixer: 48
-  weight sets (the bit's depth 0..7, + 8 for a matched-literal node, + 16 × the order-3 cell's
-  update count class 0 / 1–2 / 3+) over the inputs `st(p1), st(p2), st(p3), 256, st(p4)`; weights
-  (16.16) start at 65536/3 for the three orders and 0 for the bias and the word model; `pm = squash(clamp(Σ wᵢ·stᵢ >> 16, ±2047))`. An APM of 256
-  contexts (the node: the bits of the byte so far) × 33 points starting at `squash((j − 16)·128)·16`: with
-  `s = (st(pm) + 2048)·32`, `lo = s >> 12`, `wt = s & 4095`, `pa = (t[lo]·(4096 − wt) +
-  t[lo+1]·wt) >> 16`; the bit is coded at `p = clamp((pm + 3·pa + 2) >> 2, 1, 4095)`. After the
-  bit: the four models' cells update as usual; each weight `wᵢ += (stᵢ · ((z << 12) − pm)) >> 11`
-  (`z` = 1 for a zero bit); the APM point nearer `s` (`lo + (wt ≥ 2048)`) moves toward
-  `(z << 16) + (z << 7) − 2z` by 1/128.
+  heavily changed segments, level 6 for all text): the second tree's context is the pair
+  `(b1, b2)` (65,536 contexts) instead of `5·b2 + class(b1)`. It has only the 256 plain cells:
+  a matched cell `i` uses the plain cell `i & 255`. Both trees learn from the wide sample
+  (Literals: `K = 64`, its pairs counted at a quarter). The order-2 followers `G(b2, b1)` are
+  the bytes `c[i+2]` of the wide sample's triples `(c[i], c[i+1], c[i+2])` within a chunk with
+  `c[i] = b2`, `c[i+1] = b1`, counting the first 65,534 triples, chunk after chunk. A
+  second-tree cell first visited from cell `i` with order-1 probability `p1` starts at:
+
+      def seed2(i, p1):
+          v = i & 255
+          if i >= 256 and v >= 128: return (p1, 0)   # matched eighth bit
+          d = floor(log2(v)); w = 256 >> d; lo = (v - 2^d) * w
+          t = number of x in G(b2, b1) with lo <= x < lo + w
+          z = number of x in G(b2, b1) with lo <= x < lo + w/2
+          if t == 0: return (p1, 0)
+          return (clamp((z*4096 + p1) // (t + 1), 32, 4064), min(t, 2))
+
+  (A plain cell first visited from a matched cell takes that cell's `i` and `p1`.)
+- bit 4, **context mixing** (level 6; only with bit 0): each bit is `bit_at` a probability
+  mixed from four models, instead of the table `M`. Per stream, with `L` the stream's new
+  length:
+
+      B = clamp(ceil(log2(max(L, 1))) + 5, 16, 22)
+      O3[2^B], WD[2^B]: cells, all unvisited
+      Wt[48][5]: each set [21845, 21845, 21845, 0, 0]     # 32-bit signed, wrapping
+      A[256][33]: A[v][j] = squash((j - 16)*128) * 16      # 16*P[j] for j < 32, 65520 for j = 32
+
+  `squash` and `stretch`, with `P` bundle entry `cm_squash_points` (33 values):
+
+      def squash(x):                       # x in 1/256 units
+          if x > 2047: return 4095
+          if x < -2047: return 1
+          w = x & 127; j = (x >> 7) + 16
+          return (P[j]*(128 - w) + P[j+1]*w + 64) >> 7
+      stretch(p) = least x in -2047..2047 with squash(x) >= p; 2047 if none (p = 4095)
+
+  Per literal, with `b1`, `b2`, `b3` … `b10` the bytes 1 to 10 before (0 before the start of
+  the stream's output):
+
+      c3 = ((b1 | b2 << 8 | b3 << 16) + 1) * 0x2545F491  mod 2^32
+      h = 0
+      for b in b1, b2, ..., b10:            # nearest first
+          if b is not in '0'..'9', 'A'..'Z', 'a'..'z' and b < 0x80: break
+          h = ((h ^ lower(b)) * 0x01000193)  mod 2^32    # lower: ASCII A-Z only
+      cw = ((h + 0x9E3779B9) * 0x2545F491)  mod 2^32
+
+  Per cell `i` visited (as for bit 0: `p1` from the order-1 cell, `p2` from the second-tree
+  cell, both seeded first), with `v = i & 255` and `d = floor(log2(v))`:
+
+      if d < 4: half = 0; id = v
+      else:     half = v >> (d - 4); id = (v mod 2^(d-4)) | 2^(d-4)
+      a3 = ((((c3 ^ half) * 0x9E3779B1) mod 2^32) >> (36 - B)) * 16 + id
+      aw = ((((cw ^ half) * 0x9E3779B1) mod 2^32) >> (36 - B)) * 16 + id
+      if O3[a3] unvisited: O3[a3] = seed3(i, p2)
+      (p3, n3) = O3[a3]
+      if WD[aw] unvisited: WD[aw] = (p3, 0)
+      p4 = WD[aw].p
+      st = [stretch(p1), stretch(p2), stretch(p3), 256, stretch(p4)]
+      set = d + 8*(1 if i >= 256 else 0) + 16*(0 if n3 == 0 else 1 if n3 <= 2 else 2)
+      dot = sum of st[k] * Wt[set][k]                  # exact (64 bits suffice)
+      pm = squash(clamp(dot >> 16, -2047, 2047))
+      s = (stretch(pm) + 2048) * 32; lo = s >> 12; wt = s & 4095
+      pa = (A[v][lo]*(4096 - wt) + A[v][lo+1]*wt) >> 16
+      bit = bit_at(clamp((pm + 3*pa + 2) >> 2, 1, 4095))
+      update O3[a3], WD[aw], the order-1 cell and the second-tree cell with the bit
+      z = 1 if bit == 0 else 0
+      for k in 0..4: Wt[set][k] += (st[k] * ((z << 12) - pm)) >> 11
+      j = lo + (1 if wt >= 2048 else 0)
+      A[v][j] += ((z * 65662) - A[v][j]) >> 7
+
+  Matched and plain cells of the same node share the cells of `O3`, `WD` and `A` (keyed by
+  `v`). The weight set tells them apart. Cells in different contexts whose hashes meet are the
+  same cell; a cell is visited once anything has been coded at its index in this stream.
+  `seed3` is `seed2` with `p2` in place of `p1` and the order-3 followers `H(b3, b2, b1)` in
+  place of `G`: the bytes `c[i+2]` of the counted wide-sample triples with `i ≥ 1` (a byte
+  before them in their chunk), `c[i−1] = b3`, `c[i] = b2`, `c[i+1] = b1`. Without bit 2 there
+  is no wide sample: `H` is empty, so `seed3(i, p2) = (p2, 0)`.
+
+### Literal blocks (`rans.rs`)
+
+`n` literals are coded as `ceil(n / 131072)` blocks of `m` literals each: 131072 for every
+block but the last, which takes the rest (`n = 0`: no block). Each block is independent.
+It is read forwards from one byte cursor, and it ends after the last byte its decoding
+reads. No length or end mark is written, and the next block, or whatever follows the blocks,
+starts at the next byte. A block is a mode byte, then:
+
+- `0`, *stored*: the `m` literals as they are.
+- `2`, *single byte*: one byte, which every one of the `m` literals equals.
+- `1`, *rANS*: a frequency table, four 32-bit states, then the renormalisation bytes,
+  decoded by static order-0 rANS with a 12-bit table (`M = 4096`) and four interleaved
+  states: literal `i` of the block (from 0) uses state `i mod 4`, and all four share one
+  byte stream.
+- any other value: corrupt.
+
+**Frequency table.** It covers symbols 0 to 255 in order. A varint `f` (32-bit, see below):
+if `f > 0`, it is the next symbol's frequency. If `f = 0`, one plain byte `r` follows, and
+the next `r + 1` symbols have frequency 0. The table ends once 256 or more symbols are
+covered. It is corrupt if it covers more than 256 (a zero run past symbol 255), if the
+frequencies do not sum to exactly 4096, or if one symbol has all 4096 (one distinct byte is
+mode `2`). It is also corrupt the moment the running sum passes `2^32 - 1`, before
+anything more is read. A sum above 4096 that has not wrapped is refused only once the table
+is complete. Zero runs may be split: two runs in a row are valid, though encoders write
+each run whole. Symbols with a nonzero frequency need not occur in the block.
+
+A table varint is read as 32 bits. It is LEB128 of 1 to 5 bytes and must be in its
+shortest form: a varint of more than one byte must not end in a 0 byte, and a 5th byte must
+be at most 15 with its high bit clear. Data that ends inside one is truncated. Any other
+breach is corrupt.
+
+**Slots.** With `cum[b]` the sum of the frequencies of the symbols below `b`, slot `t`
+(0 to 4095) belongs to the symbol `b` with `cum[b] <= t < cum[b] + freq[b]`.
+
+**States.** Four little-endian 32-bit words follow, for states 0 to 3. Each must lie in
+`[2^23, 2^31)` or the block is corrupt. All four are read and checked even when `m < 4`.
+
+**Decoding.** All arithmetic is on unsigned 32-bit integers and never wraps: a state stays
+in `[2^23, 2^31)` between literals, and a step leaves it at least `2^11`, so at most two
+bytes renormalise it.
+
+```
+def byte():                         # the block's next byte; none left: Truncated
+
+def varint32():                     # table varints only
+    v = 0
+    for i in 0..4:
+        c = byte()
+        v |= (c & 0x7F) << (7*i)
+        if c < 0x80:
+            if (i > 0 and c == 0) or (i == 4 and c > 15): Corrupt
+            return v
+    Corrupt                         # 5th byte with its high bit set
+
+def block(m):                       # 1 <= m <= 131072
+    mode = byte()
+    if mode == 0: return m bytes    # fewer than m left: Truncated
+    if mode == 2: return [byte()] * m
+    if mode != 1: Corrupt
+    freq = [0] * 256; s = 0; total = 0
+    while s < 256:
+        f = varint32()
+        if f == 0:
+            s += byte() + 1
+        else:
+            freq[s] = f; s += 1
+            total += f
+            if total > 2^32 - 1: Corrupt
+    if s != 256 or total != 4096: Corrupt
+    if any(freq[b] == 4096): Corrupt
+    x = [0] * 4
+    for j in 0..3:
+        x[j] = next 4 bytes, little-endian   # fewer than 4 left: Truncated
+        if not (2^23 <= x[j] < 2^31): Corrupt
+    out = []
+    for i in 0..m-1:
+        j = i % 4
+        t = x[j] & 4095
+        b = the symbol of slot t
+        x[j] = freq[b] * (x[j] >> 12) + t - cum[b]
+        while x[j] < 2^23:
+            x[j] = (x[j] << 8) | byte()
+        out.append(b)
+    return out
+
+def blocks(n):
+    out = []
+    while n > 0:
+        m = min(n, 131072); out += block(m); n -= m
+    return out
+```
+
+There is no end test inside a block. The final states are not checked, and nothing
+requires that a following byte be left unread or be read. (An encoder starts each state at
+`2^23` and codes the block from its last literal back, so its blocks end with every state
+at `2^23`. A decoder must not require that.) The callers' end tests (the operation stream
+here, the `C` bytes in the fast layout's approximate form) are the only checks.
+
+Informative, the encoder: a block is rANS unless it has one distinct byte (mode `2`) or the
+stored form is no larger (mode `0`). The fast layout's approximate form stores a block unless
+rANS saves at least `1 / JOIN_MARGIN` of it. Frequencies are `max(1, count * 4096 / m)`
+rounded down, and the most frequent byte (the first one on a tie) takes up the difference
+to 4096. When it cannot give up the whole excess, passes in symbol order lower each
+frequency above 1 by 1 (that byte's own included) until it can. Any table that meets the
+rules above decodes.
+
+### Approximate copies, modes 2 to 6
+
+In modes 2 to 6 every base copy (a copy that is not a target copy or a word) is followed in the
+range-coded stream, right after its operation (in modes 2 to 4 the separated stream's copy,
+in modes 5 and 6 the inline layout's), by its *approximate part*. One model per
+stream, set up when the stream starts; all of its state carries from copy to copy (exact
+copies, literals and target copies leave it as it is). Notation: `src` is the copy's base
+position, `at` its output position counted from the first byte this stream rebuilds (in a
+segmented delta, from its segment's first byte), `len` its length, `shift = (at − src) mod
+2^32`; copy offset `k` is base position `q = src + k` and output position `p = at + k`.
+`out` is the output so far: the copy's base bytes are in place when its part is decoded.
+`u32(x, i)` is the little-endian 32-bit word at `x[i..i+4]`; `s32(v)` is `v` as a signed 32-bit
+number; `>>` of a signed number rounds down.
+
+**Bits.** Flags, tree nodes and difference bits here are fine bits (Fine cells, in Range
+coder): `fine(x)` is `fine_bit` on fine cell `x`, and `tree2`, `tree4`, `tree7`, `tree8` read
+fine k-bit trees. The "predicting" and "exact" bits are 12-bit adaptive cells (`bit12`: `bit`
+on a cell, Range coder), not fine ones; `predicting_prob`, `exact_prob[0]` and
+`exact_prob[1]` start at ½.
+
+**State.** All fine cells at ½ (`(2^21, 0)`); `last_exact`, `started`, `predicting`, `last_hit`,
+`last_relative`, `last_mapped`, `prev_changed` false; `prev_diff = lead_diff = 0`; the last
+three change positions `c0 = c1 = c2 = 0`; `pending` none; two lists of 128 32-bit values, all
+0 (index 0 the newest); the page maps empty (below). Tables of fine cells:
+
+    changed[4096·C]      flags; C = 13 if the base is ARM64 (ARM64 bases) with code ranges,
+                         else 5 if it has x86-64 code ranges, else 1; mode 4: changed[4096·16]
+    diff[768]            8-bit trees
+    word_hit[2], word_align (2-bit tree), word_index[2] (7-bit trees), word_relative[512],
+    word_mapped[8], word_which[2], word_exact[2], corr_sign[2], corr_length[2] (4-bit trees),
+    corr_bits[512]
+    mode 4 also: same[2], as_predicted; a number of its own (a *number* as in Operation
+    cells, Inline layout; its 12-bit cells at ½); cluster_start none; cluster[256],
+    prev_cluster[256], history[256] all 0; key none
+
+**Contexts.** With `before = base[q−1]` (0 if `q = 0`) and `after = base[q+1]` (0 past the
+base's end):
+
+    flag(k):  a      = before                                  (modes 2, 4, 5)
+                       (before & 0xF0) | (after >> 4)          (modes 3, 6)
+              g      = p − c0
+              period = 2·(g == c0 − c1) + (g == c1 − c2)
+              pred   = predicting and a page map predicts a change of the word at q (below)
+              cls    = the field class of q (x86-64 bases, ARM64 bases; 0 without code ranges)
+              return ((2a + prev_changed)·4 + period) + 2048·pred + 4096·cls
+    diff_ctx(q): if prev_changed: 2·prev_diff + (before + prev_diff > 255)
+                 else:            512 + ((lead_diff & 0xF0) | (before >> 4))
+    record(p, d):                     # after every byte the model codes, d its difference
+        if d != 0:
+            if c0 + 1 != p: lead_diff = d
+            (c0, c1, c2) = (p, c0, c1); prev_diff = d
+        prev_changed = (d != 0)
+
+"Previous byte" is the last byte the model coded, in whatever copy (so at a copy's start
+`prev_changed` is the state the last inexact copy left). At the first copies `c0 = c1 = c2 = 0`
+are not changes: a byte at `p = 0` has `period = 3`, and a change at `p = 1` before any other
+keeps `lead_diff = 0`.
+
+**A copy's part** (modes 2, 3, 5, 6; mode 4 below):
+
+    if not started: started = true; predicting = bit12(predicting_prob)     # not in mode 4
+    e = bit12(exact_prob[last_exact]); last_exact = e
+    if e: done
+    pending = none; k = 0
+    while k < len:
+        learn(k)
+        if prev_changed:
+            ch = fine(changed[flag(k)])
+        else:
+            while k < len and not fine(changed[flag(k)]): k += 1    # nothing else changes
+            if k == len: break
+            ch = true
+            learn(k)
+        d = 0
+        if ch:
+            if not prev_changed:                     # the first change of a field
+                hit = fine(word_hit[last_hit]); last_hit = hit
+                if hit:
+                    a = tree2(word_align); s = k − a
+                    if s < 0 or s + 4 > len: corrupt
+                    w = word_difference(src + s)
+                    maps_learn(src + s, w)
+                    W = (u32(base, src + s) + w) mod 2^32
+                    x = u32(out, at + s) XOR W       # the output as it is now
+                    if x == 0 or (lowest set bit of x) // 8 != a: corrupt
+                    out[at+s .. at+s+4] = W little-endian
+                    for j in k .. s+3: record(at + j, (out[at+j] − base[src+j]) mod 256)
+                    k = s + 4; continue
+                pending = k                          # replaces an earlier one not yet learned
+            d = tree8(diff[diff_ctx(q)])
+            if d == 0: corrupt
+            out[p] = (out[p] + d) mod 256
+        record(p, d); k += 1
+    learn(len)
+
+    learn(m):  if pending = s and s + 4 <= m:
+                   pending = none
+                   d = (u32(out, at + s) − u32(base, src + s)) mod 2^32
+                   push(0, d)
+                   push(1, t) for the target shift t: (d + shift) mod 2^32; on ARM64 bases the
+                       branch target shift (ARM64 bases), none for other words
+                   maps_learn(src + s, d)
+    push(l, x): remove the first entry x of list l if there is one, else its entry 127; then
+                insert x at index 0
+
+A field whose word does not end within its copy is never learned, nor is one whose word is
+not complete when the next field coded byte by byte starts.
+
+    word_difference(q):              # q = src + s; r, b the page maps' predictions (below)
+        if (r or b) and fine(word_mapped[4·(r is some) + 2·(b is some) + last_mapped]):
+            last_mapped = true
+            m = fine(word_which[last_relative]) if r and b else (b is some)    # 1: absolute
+            v = b if m else r
+            if fine(word_exact[m]): return v
+            neg = fine(corr_sign[m]); n = tree4(corr_length[m])
+            mag = 1
+            for i = n−1 down to 0: mag = 2·mag + fine(corr_bits[(16m + n)·16 + i])
+            return (v − mag if neg else v + mag) mod 2^32
+        last_mapped = false
+        rb  = base[q−1] (0 if q = 0); on ARM64 bases base[q+3]
+        rel = fine(word_relative[2·rb + last_relative]); last_relative = rel
+        i   = tree7(word_index[rel]); t = entry i of list rel; move it to index 0
+        if not rel: return t
+        return (t − shift) mod 2^32;  on ARM64 bases the branch word difference for t
+               (ARM64 bases), or 0 if none (the word then comes out unchanged: corrupt)
+
+**Page maps** (after Zucchini's reference tables). `E` is the base length, or an x86-64 base's
+target end (x86-64 bases). The relative map `rel` has `(E >> 12) + 2` entries, each unset or a
+32-bit value; the absolute map `abs` has 4096 slots, each empty or `(page, d)`. For the base
+word `v = u32(base, q)` (no prediction and no learning if `q + 4` exceeds the base), on a copy
+with `shift`, with `T = q + 4 + s32(v)`, `page = (v >> 12) + 1` (unsigned) and `slot = ((page ·
+0x9E3779B1) mod 2^32) >> 20`:
+
+    relative prediction: if T >= 0, T >> 12 <= E >> 12 and rel[T >> 12] holds t:
+                         (t − shift) mod 2^32 if that is not 0, else none
+    absolute prediction: d if abs[slot] = (page, d) and d != 0, else none
+    maps_learn(q, d):    if T >= 0 and T >> 12 <= E >> 12: rel[T >> 12] = (d + shift) mod 2^32
+                         abs[slot] = (page, d)
+
+ARM64 bases replace the relative prediction and learning (ARM64 bases); the absolute map is the
+same. `pred` in `flag` is 1 if either prediction exists for the word at `q` with `shift = (p −
+q) mod 2^32` (the copy's).
+
+**Mode 4: clusters.** No "predicting" bit, page maps, words or field classes; the copy's part,
+after its "exact" bit:
+
+    k = 0
+    while k < len:
+        p = at + k
+        if cluster_start is none or p − cluster_start >= 256:
+            g = predicted_gap(q, len − k)
+            if g is some and fine(as_predicted): gap = g
+            else:
+                n = number(own number coder)
+                if n == 0: break                     # no further change in this copy
+                gap = n − 1
+            if gap >= len − k: corrupt
+            if gap > 0: prev_changed = false
+            k += gap
+            d = change(src + k, cluster[0] if cluster_start is some else 0)
+            out[at+k] = (out[at+k] + d) mod 256
+            for o in 0..255: history[o] = ((history[o] << 1) | (prev_cluster[o] != 0)) & 7
+            prev_cluster = cluster; cluster = all 0; cluster_start = at + k; cluster[0] = d
+            record(at + k, d)
+            key = base[src+k−4 .. src+k+4] if src + k >= 4 and src + k + 4 <= base length,
+                  else none
+            k += 1; continue
+        o = p − cluster_start
+        ch = fine(changed[16·flag(k) + 2·history[o] + (prev_cluster[o] != 0)])
+        d = 0
+        if ch:
+            d = change(q, prev_cluster[o]); out[p] = (out[p] + d) mod 256; cluster[o] = d
+        record(p, d); k += 1
+
+    change(q, g):  if g != 0 and fine(same[prev_changed]): return g
+                   d = tree8(diff[diff_ctx(q)]); if d == 0: corrupt; return d
+    predicted_gap(q, left): none if key is none; else the first m with
+                   max(q, 4) <= m < min(q + min(left, 65536), base length − 4)
+                   and base[m−4 .. m+4] = key: m − q; none if there is no such m
+
+`flag` here has `pred = cls = 0` and `a = before`.
 
 ## Fast layout (static tables)
 
-One tANS bitstream (`fse.rs`), written forwards and read backwards from a final marker bit
-(the highest set bit of its last byte; the bits above it 0) to its first bit: every bit is
-read, and a bit left unread at the end of the decode (bytes in front of what was read) is
-corrupt, as is reading past its first bit; nothing at all where the new data is empty (any
-byte there is corrupt),
-with 1024 states (10 bits; every table's frequencies sum to 1024). It starts with the final
-state, then:
+The body of a fast-layout delta (the bytes after the coded header's varint; for a segment, its
+body) is one or more tANS streams (`fse.rs`). Where the new data is empty the body is empty (any
+byte there is corrupt) and nothing below applies.
 
-1. the table set (2 bits; sets trained on source code, documents and structured data);
-2. a flag; if set, a 2-bit mode per symbol group (runs, sources, lengths, literals): static
-   tables, one fitted table for the group, or fitted tables per context, followed by the
-   fitted tables' descriptions (entry count, then symbol gap and frequency minus one, as
-   8-bit varint groups).
+**Streams and the backward reader.** A stream of `L` bytes `d[0..L)` has bits numbered
+`j = 0 .. 8L − 1`, bit `j` being `(d[j >> 3] >> (j & 7)) & 1` (least significant bit of the first
+byte first). The encoder writes fields forwards, each value's bit `i` at stream bit `p + i`, and
+ends with one marker bit `1` and zero bits to the byte. The decoder reads backwards from the
+marker:
 
-Then per sequence:
+    open(d):                          # d: the stream's bytes
+        if L == 0: raise Truncated
+        if d[L-1] == 0: raise Corrupt
+        R = 8*(L-1) + floor(log2(d[L-1]))     # bits 0..R-1 are unread; the marker is bit R
+        overrun = false
+        state = read(10)
+        if overrun: raise Truncated
+    read(n):                          # n <= 64
+        if n > R: overrun = true; R = 0; return 0     # the whole field reads as 0, see Errors
+        R -= n
+        return sum(bit(R + i) << i for i in 0..n)     # bit R+n-1 is the field's top bit
+    ended(): return not overrun and R == 0
 
-- literal-run code in context `kind`, then each literal in the context the table set assigns
-  to its `codec::lit_context` value (byte before, class of the byte two before): 48
-  clusters, `literal_context` in `fast_tables.rs`; with dictionary words, the run's bytes are
-  literals and words (below);
-- unless the output is complete: source code, in context `0` if `run > 0`, else
-  `1 + kind`; then a length code in context of the copy's kind. Source codes: 0–3 the
-  repeats, 4 the diagonal, 5 a base copy at the repeat delta position (valid when
-  `delta != 0`), 6 a target copy at the previous target distance (valid when it is not 0),
-  then base forward, base backward and target distance codes, and last 415: the copy is the
-  base's end to the end of the output (`base[base_len - rest..]`, `rest` the output still to
-  come; corrupt if `rest > base_len`), with no length code after it.
+A field of `n` bits therefore keeps its bit significance: read backwards, its most significant
+bit comes first. (A field longer than 32 bits is written as its low 32 bits, then the rest; read
+backwards, high part first, it is the same as one `n`-bit field.)
 
-**Dictionary words.** A group mode of 3 says the delta has words: as the runs group's, every
-table is static and no further modes or descriptions follow; as the literal group's, the
-literal group's own mode follows in 2 more bits (then the descriptions). With words, literal
-symbols 256–267 are a word in form `symbol − 256` (fitted literal tables have 268 symbols, the
-escape is 268), each followed by its rank as a length-like value: a code from the rank table
-(`fast_words.rs`: one static table of 32 codes, with the escape, which is corrupt here) and the
-code's raw bits. The static literal tables of a delta with words are the table set's with the
-words' frequencies of `fast_words.rs` (per set, context and form) in them: each byte's trained
-frequency `f` becomes `max(1, ⌊f · F / 2^16⌋)`, `F = ⌊(1023 − W) · 2^16 / 1023⌋` for `W` the
-words' sum, and the first byte with the largest result takes what makes the bytes sum to
-`1023 − W` (the escape keeps 1).
+**Tables.** All tables have 1024 states. A table is a list of `(symbol, f)` pairs in ascending
+symbol order, every `f >= 1`, the `f` summing to 1024. Its decoding rows:
 
-Run, length and distance values use zstd-style codes: exact below 16, then two codes per
-power of two, the remaining low bits raw. A symbol a table cannot code is an escape
-followed by its raw value. Copy lengths (length minus one) have one more code after those,
-136: the copy runs to the end of the output (its length is implied; every trained length table
-gives it frequency 8, taken from its most frequent code; the escape is 137). Outside the
-approximate layout (table set 3) it is the last symbol of the delta, and its decoding entry
-reads no state bits: the decoder takes its entry and stops (an escaped 136 reads its raw bits as
-any escape). Encoders use it for every copy to the end there; in the approximate layout, where
-the copy's fields follow it, for a copy to the end whose length code has at least 3 raw bits.
-Source code 415 (the base's end) is the same outside the approximate layout: every trained
-source table gives it frequency 1, taken from its most frequent code (the escape is 416); it is
-the last symbol of the delta and its entry reads no state bits (an escaped 415 reads its raw
-bits as any escape). In the approximate layout it is corrupt. Encoders use it for every final
-copy that ends at the base's end (most small edits end with one: their final copy's source had
-taken a code and raw distance bits).
+    place = 0
+    for (s, f) in pairs:                      # ascending symbols
+        for c in place .. place + f - 1:
+            spread[(c * 643) & 1023] = s      # 643 = 512 + 128 + 3; every symbol alike,
+        place += f                            # frequency 1 included (no special states)
+    count[s] = f for each pair
+    for u in 0 .. 1023:                       # states in ascending order
+        s = spread[u]; x = count[s]; count[s] += 1          # f <= x < 2f
+        nb = 10 - floor(log2(x))
+        row[u] = (s, nb, (x << nb) - 1024)                 # symbol, bits, next-state base
+
+Decoding a symbol with table `T`:
+
+    (s, nb, base) = T.row[state]
+    state = base + read(nb)
+    return s
+
+There is no other state arithmetic: one `state` (0..1023) per stream is shared by every table
+read from that stream, and raw bits lie between symbols in the same stream. The state after the
+last symbol is not checked (encoders start from the state that decodes as 0; a decoder does not
+look at it). A stream ends where every bit is read: `ended()` must hold at the end (below).
+
+**Header.** After `open`, in this order:
+
+    set = read(2); approximate = false
+    if set == 3:
+        set = read(2)
+        if set == 3: decode the second form (below) from here, same stream; stop
+        approximate = true                      # "Approximate copies in the fast layout"
+    (fitted, words) = read_groups()
+    if approximate:
+        if words: raise Corrupt
+        read the approximate header ("Approximate copies in the fast layout")
+
+Groups `g` (0 runs, 1 sources, 2 lengths, 3 literals), their contexts, alphabets (symbols
+`0 .. A − 1`), escape symbol `A`, and the escape's raw width:
+
+| g | group | contexts | alphabet A | escape | escape bits |
+|---|---|---|---|---|---|
+| 0 | runs | 6 | 136 | 136 | 8 |
+| 1 | sources | 7 | 416 | 416 | 9 |
+| 2 | lengths | 6 | 137 | 137 | 8 |
+| 3 | literals | 48 | 256 (268 with words) | 256 (268) | 8 |
+
+With words, rank codes use one more static table, of 32 codes (escape 32, never valid).
+
+    read_groups():
+        fitted = none for every group; words = false
+        if read(1) == 0: return (fitted, false)
+        mode[0] = read(2)
+        if mode[0] == 3: return (fitted, true)  # words; every table static
+        mode[1] = read(2); mode[2] = read(2); mode[3] = read(2)
+        if mode[3] == 3: words = true; mode[3] = read(2)
+        for g in 0..3:
+            A = alphabet of g (268 for literals if words)
+            if mode[g] == 0: pass                       # static tables
+            elif mode[g] == 1: fitted[g][all contexts] = read_table(A)
+            elif mode[g] == 2:
+                for c in 0 .. contexts(g) - 1:
+                    if read(1) == 1: fitted[g][c] = read_table(A)   # else: static
+            else: raise Corrupt                         # 3 here
+        return (fitted, words)
+
+    number():                                   # 8-bit varint groups
+        v = 0
+        for shift in 0, 7, 14, ..., 56:         # at most 9 groups
+            b = read(8)
+            v |= (b & 0x7f) << shift
+            if b & 0x80 == 0:
+                if shift > 0 and b == 0: raise Corrupt          # not the shortest form
+                return v                        # (a value past the address space: Corrupt)
+        raise Corrupt
+
+    read_table(A):                              # a fitted table: no escape
+        n = number(); if n == 0 or n > A: raise Corrupt
+        next = 0; sum = 0; pairs = []
+        repeat n times:
+            s = next + number()                 # gap from the previous symbol + 1 (from 0)
+            f = number() + 1
+            if s >= A or f > 1024: raise Corrupt
+            pairs.append((s, f)); sum += f; next = s + 1
+        if sum != 1024 or overrun: raise Corrupt
+        return pairs
+
+**Static tables.** Table set `set` (0, 1, 2; bundle entry `fast_sets`, from `fast_tables.rs` `SETS[set]`) gives per
+group and context a list of trained pairs, ascending, summing to 1023 or empty. Its static
+table is those pairs, then `(A, 1)` (the escape), or `(A, 1024)` alone for an empty list (only
+lengths context 0, which no copy uses). With words the static literal table of context `c` is
+instead: the trained byte pairs, each `f` replaced by `max(1, (f * F) >> 16)` with `F = ((1023
+− W) << 16) // 1023` and `W` the sum of the 12 word frequencies of bundle entry `fast_words`
+(`fast_words.rs` `WORDS[set][c]`), except that the first pair (lowest symbol) with the largest replaced value
+takes `1023 − W − (sum of the other replaced values)`; then `(256 + k, WORDS[set][c][k])` for
+forms `k = 0..11` (every one at least 1); then `(268, 1)`. The rank table is bundle
+entry `fast_ranks` (`fast_words.rs` `RANKS`, 32 pairs) then `(32, 1)`. The table a context decodes with is its
+fitted table if `read_groups` gave one, else its static one; ranks are always static.
+
+**Values.** Runs, lengths, distances and ranks are *length-like*: a code, then raw bits.
+
+    extra(code) = 0 if code < 16 else ((code - 16) >> 1) + 3
+    value(code, raw) = code if code < 16 else
+                       (1 << b) | (((code - 16) & 1) << (b - 1)) | raw,  b = ((code - 16) >> 1) + 4
+    escaped(table, A, w):  s = symbol(table); return read(w) if s == A else s
+
+Operation state: the shared operation model's `reps`, `last_end`, `run`, `kind`, `delta`,
+target distance and older target distances, starting as that section says (`reps[0]` the
+stream's starting cursor, 0 for an unsegmented delta). A copy's `kind_of` is 1 for `Rep(0)`, 3 the
+diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream's output so far.
+`last` is true outside the approximate layout.
+
+    left = new_len
+    while left > 0:
+        if overrun: raise Truncated
+        code = escaped(runs[kind], 136, 8)
+        if code >= 136: raise Corrupt
+        run = value(code, read(extra(code)))
+        if run > left: raise Corrupt
+        if run > 0:
+            literals(run)                       # approximate layout: from its literal stream
+            st.run += run; left -= run
+        if left == 0: break
+        ctx = 0 if run > 0 else 1 + kind
+        (s, nb, base) = sources[ctx].row[state]
+        if last and s == 415: copy base[len(base) - left ..] (Corrupt if left > len(base)); break
+        state = base + read(nb)                 # the symbol is taken
+        code = read(9) if s == 416 else s
+        if code < 4: src = Rep(code)
+        elif code == 4: src = diagonal (Corrupt if run == 0)
+        elif code == 5: src = Base(reps[0] + delta) (Corrupt if delta == 0 or that is below 0)
+        elif code == 6: src = Target(target distance) (Corrupt if it is 0)
+        elif code < 415:
+            k, lc = divmod(code - 7, 136)
+            v = value(lc, read(extra(lc))) + 1
+            src = Base(reps[0] + v) if k == 0 else Base(reps[0] - v) if k == 1 else Target(v)
+                                                # reps[0] - v below 0: Corrupt
+        elif code == 415 and last: copy as above; break     # an escaped 415
+        else: raise Corrupt                     # 415 in the approximate layout, 417..511
+        (s, nb, base) = lengths[kind_of(src)].row[state]
+        if last and s == 136: len = left        # not taken: no bits read
+        else:
+            state = base + read(nb)
+            code = read(8) if s == 137 else s
+            if code == 136: len = left
+            elif code < 136: len = value(code, read(extra(code))) + 1
+            else: raise Corrupt
+        if len > left: raise Corrupt
+        copy len bytes from src                 # Target(d): 1 <= d <= len(out), else Corrupt;
+                                                # base copy: within the base, else Corrupt
+        (approximate layout: its decisions and fields for a base copy, before the update)
+        update the state for (src, len) as in the shared operation model; left -= len
+    if overrun: raise Truncated
+    if not ended() (or, approximate, its other parts not ended): raise Corrupt
+
+Literals without words, each in turn:
+
+    ctx = literal_context[set][earlier_class(e) * 256 + b]   # bundle entry fast_sets; b, e: the bytes 1 and 2
+                                                             # before in out, 0 where none
+    s = symbol(literals[ctx]); byte = read(8) if s == 256 else s
+
+`earlier_class`: ASCII letters 0, space and tab 1, newline 3, digits 4, any other byte 2 (so 0
+where there is no byte).
+
+**Dictionary words.** A delta has words where `read_groups` says so (runs mode 3: all tables
+static; or literal mode 3, then the literal group's own mode). Then a run of `run` bytes is
+decoded as:
+
+    end = len(out) + run
+    while len(out) < end:
+        ctx as for a literal (from the last two bytes of out)
+        s = symbol(literals[ctx])               # alphabet 268, escape 268
+        if s < 256: append s
+        elif s == 268: append read(8)
+        else:
+            code = symbol(rank table); if code >= 32: raise Corrupt     # its escape: no bits
+            rank = value(code, read(extra(code)))
+            append the word of rank `rank` in form s - 256 ("Static dictionary"; no such word
+            or form: Corrupt); if len(out) > end: raise Corrupt
+
+The words count in `run` as literals do.
+
+**Errors.** A read past a stream's first bit returns 0 for the whole field (the bits that were
+left are dropped) and marks the stream overrun; decoding goes on with those zeros. Checked in
+this order:
+
+1. new data empty: a nonempty body is corrupt;
+2. `open`: an empty body is truncated, a last byte 0 corrupt, fewer than 10 bits before the
+   marker truncated;
+3. the header: a table description that ends with the stream overrun, or any rule it breaks
+   (a zero group after others, a count 0, symbols past the alphabet, a sum other than 1024),
+   is corrupt; a group mode 3 where it has no meaning is corrupt, at that group's turn;
+4. the operations: at the start of every operation (before its run code), an overrun stream is
+   truncated; within an operation a rule broken by what was decoded (zeros included) is corrupt
+   and comes first;
+5. after the last operation: an overrun stream is truncated, then a stream with bits left
+   unread is corrupt.
+
+So a body cut at its front is truncated if the operation that runs out breaks no rule before the
+next operation starts, and corrupt if it does. Encoders use 415 for every final copy that ends
+at the base's end and 136 for every copy to the end there; every trained source table gives 415
+frequency 1 and every trained length table 136 frequency 8.
 
 ### Second form (table set 3, twice)
 
 For large deltas of structured text (encoders use it where smaller, from 2048 operations).
-After table set value 3 a second 3 (instead of a real table set) marks it. All tables are
-fitted to the delta; per group (runs, sources, lengths, literals) a flag and, if set, the
-group's shared table, then per context a flag and, if set, the context's own table (which
-replaces the shared one there). Tables are described as in the approximate variant's field
-tables (gamma codes: entry count, then per symbol its gap plus one and, but for the last,
-its frequency; the last takes what the others leave). There are no escapes.
+After table set value 3 a second 3 marks it. All tables are fitted to the delta; none has an
+escape. Groups, in order:
 
-A group's contexts may instead be *clustered*: its flag is set and the shared table's entry
-count is the group's alphabet size plus one (more entries than a table can have). Then
-follow a gamma code of the table count `k`, the `k` tables, and per context in order its
-table: a value 0 (none: the context has no symbols) or `1 + i` for table `i`, kept in a
-move-to-front list of the values `0..=k` (initially in order) and written as a gamma code of
-its rank plus one. Encoders cluster only the literal group, from level 2 (brotli's way: the
-contexts with at least 24 symbols start alone, the rest together, the pair whose merge saves
-most is merged until none saves, in batches of 32 and then all survivors; each context then
-moves to the table that codes it in fewest bits), and only where the delta comes out smaller.
+| g | group | contexts | alphabet A | clustered mark |
+|---|---|---|---|---|
+| 0 | runs | 30 | 528 | 529 |
+| 1 | sources | 7 | 450 | 451 |
+| 2 | lengths | 7 | 528 | 529 |
+| 3 | literals | 512 | 256 (268 with words) | 257 (269) |
+| 4 | ranks (only with words) | 1 | 112 | 113 |
 
-**Dictionary words.** Where the literal group's shared-table flag is set and its entry count is
-258 (more than it has without words), the delta has words: the literal group's description
-starts again from its flag, over 268 symbols (256–267 a word in that form, as in the first
-form), and after the four groups a fifth follows, the words' ranks (one context; 112 codes, this
-form's length codes), described as the others. Each word symbol is followed by its rank's code
-and raw bits (in the literals' stream, where the groups have streams).
+    gamma():                                    # Elias gamma, below 2^32
+        n = 0
+        while read(1) == 0:
+            n += 1
+            if n > 31 or overrun: raise Corrupt
+        return (1 << n) | read(n)
 
-After the tables a bit says whether the groups have *streams* of their own. If 0, all
-symbols and raw bits follow in this stream. If 1, three 8-bit varint groups give the byte
-sizes of the sources', lengths' and literals' streams, which lie in front of this stream, in
-that order; each is a tANS stream as this one (its own final state first, read backwards from
-its marker bit to its first bit, every bit read) holding its group's symbols in order, each followed by its raw bits (a
-source's distance bits, a length's low bits); this stream holds the runs and theirs.
-Encoders use streams from 65,536 items (they cost about 12 bytes; with them the symbol
-chains of the groups overlap: godot ru.po 0→4 decodes in 5–8% fewer cycles).
+    compact(A, n):                              # n entries
+        if n > A: raise Corrupt
+        next = 0; sum = 0; pairs = []
+        for k in 0 .. n-1:
+            s = next + gamma() - 1              # skipped symbols + 1, from the first unused
+            if s >= A: raise Corrupt
+            f = gamma() if k < n-1 else 1024 - sum
+            if f == 0 or f > 1024 - sum: raise Corrupt
+            pairs.append((s, f)); sum += f; next = s + 1
+        if sum != 1024 or overrun: raise Corrupt
+        return pairs
 
-Contexts: literal runs `kind * 5 + class` of the byte before the run (digit; letter; one of
-`, ; TAB |`; newline; other; 0 at the start), 30; sources as in the first form (7); lengths
-the copy's kind, but 6 for a target copy at the previous target distance (7); literals the
-byte before (256), except the first literal after a copy: `256 +` the byte after the copy's
-source (in the output for a target copy, in the base for the others, where it exists).
+    words = false; g = 0
+    while g < (5 if words else 4):
+        A = alphabet(g) (268 for literals if words); shared = none
+        if read(1) == 1:
+            n = gamma()
+            if g == 3 and not words and n == 258: words = true; continue   # group 3 again
+            if n == A + 1:                      # clustered
+                k = gamma(); if k > contexts(g): raise Corrupt
+                tables = [compact(A, gamma()) for i in 0..k-1]
+                mtf = [0, 1, ..., k]
+                for c in 0 .. contexts(g)-1:
+                    r = gamma() - 1; if r > k: raise Corrupt
+                    v = mtf.pop(r); mtf.insert(0, v)
+                    table[g][c] = none if v == 0 else tables[v-1]
+                g += 1; continue
+            shared = compact(A, n)
+        for c in 0 .. contexts(g)-1:
+            table[g][c] = compact(A, gamma()) if read(1) == 1 else shared
+        g += 1
 
-Run and length values: exact below 64, then eight codes per power of two (`64 + 8·(b − 6) +`
-the three bits after the leading one; `b − 3` raw bits). Source codes 0–6 as in the first
-form; 7–9 the first to third older target distance (valid when not 0); 10–41 near target
-distances, `10 + (2r + below)·4 + gap − 1` for recent distance `r` (0 the previous target
-distance, 1–3 the older ones; not 0), `gap` 1–4 below or above it; then base forward, base
-backward and target distance codes as in the first form (its codes, exact below 16).
+A context whose table is `none` has no symbols: decoding one there is corrupt (no bits read).
+
+**Streams.** Then `split = read(1)`. If 0, everything below is read from this stream. If 1:
+
+    sizes = [number(), number(), number()]      # sources, lengths, literals; 8-bit varint groups
+    total = sum(sizes)
+    if total > L or R < 8*total or overrun: raise Corrupt   # the front must be wholly unread
+    the first `total` bytes leave this stream (L -= total, R -= 8*total) and are, in order,
+    the sources', lengths' and literals' streams; open() each in that order (an empty one is
+    truncated, as is one with fewer than 10 bits; a last byte 0 is corrupt)
+
+Each group's symbols, and the raw bits that follow each (a source's distance bits, a length's,
+a run's, a word rank's code bits), are read from its stream: runs from the main stream,
+sources, lengths and literals (with words also ranks) from theirs.
+
+**Values.** `value2(code, raw) = code` below 64, else `(1 << b) | (((code − 64) & 7) << (b − 3))
+| raw` with `b = ((code − 64) >> 3) + 6`; `extra2(code)`, its raw bits, is 0 below 64, else
+`b − 3`. Runs and ranks are `value2`,
+lengths `value2 + 1`; distance codes use the first form's `value` (exact below 16) plus 1.
+
+**Contexts.** `class(b)`: `0`–`9` 0; ASCII letters 1; `,` `;` TAB `|` 2; newline 3; any other
+byte 4. Runs `kind * 5 + class(b)`, `b` the last byte of out (0, class 4, at the start).
+Sources `0` if `run > 0`, else `1 + kind`. Lengths: 6 for a target copy whose distance equals
+the current target distance (by value, whatever its code), else `kind_of` of the copy (context 0
+unused). Literals: `256 + m` for the first byte of each run where `m` exists, else the byte
+before (0 at the start); `m` is the byte after the last copy's source, read when the run starts:
+`out[at + len − d]` for a target copy of distance `d` that started at `at`, `base[o + len]` for a
+base copy from `o` (none past the base's end, none before the first copy).
+
+**Operations.**
+
+    recent = [target distance, older[0], older[1], older[2]]
+    while len(out) < new_len:
+        if any stream overrun: raise Truncated
+        code = symbol(runs[kind * 5 + class(last byte)]); if code >= 528: raise Corrupt
+        run = value2(code, read(extra2(code)))
+        if run > new_len - len(out): raise Corrupt
+        for each byte (with words: each symbol, as in the first form but with no escape:
+                       268 and above corrupt; the rank code from the ranks table, 112 and
+                       above corrupt, raw bits `value2`'s): literal contexts above
+        st.run += run
+        if len(out) == new_len: break
+        code = symbol(sources[0 if run > 0 else 1 + kind])
+        0..3 Rep(code); 4 diagonal (Corrupt if run == 0); 5 Base(reps[0] + delta) as in the
+        first form; 6..9: d = recent[code - 6], Corrupt if 0, Target(d);
+        10..41: w, gap = divmod(code - 10, 4); d = recent[w // 2]; Corrupt if d == 0;
+                Target(d - gap - 1) if w odd (Corrupt if below 0) else Target(d + gap + 1);
+        42..449: k, lc = divmod(code - 42, 136); v = value(lc, read(extra(lc))) + 1;
+                Base(reps[0] + v) / Base(reps[0] - v) / Target(v) for k = 0 / 1 / 2;
+        anything else: Corrupt
+        code = symbol(lengths[length context]); if code >= 528: raise Corrupt
+        len = value2(code, read(extra2(code))) + 1
+        if len > new_len - len(out): raise Corrupt
+        copy (bounds as in the first form); m's position from this copy
+        update the state as in the shared operation model
+    if any stream overrun: raise Truncated
+    if not every stream ended(): raise Corrupt
+
+The decoder accepts a near code for any recent distance that is not 0 (encoders use them only
+for recent distances of at least 1024, `gap` the smallest, then the lowest `r`). Errors take
+the first form's order (its list, steps 2–5, the main stream's `open` included).
+
+Dictionary words: where the literal group's shared-table flag is set and its entry count is 258
+the delta has words (the literal group's description then starts again from its flag, over 268
+symbols, and the ranks group follows the four). Encoders cluster only the literal group, from
+level 2 (brotli's way: the contexts with at least 24 symbols start alone, the rest together, the
+pair whose merge saves most is merged until none saves, in batches of 32 and then all
+survivors; each context then moves to the table that codes it in fewest bits), and only where
+the delta comes out smaller. Encoders use streams from 65,536 items (they cost about 12 bytes;
+with them the symbol chains of the groups overlap: godot ru.po 0→4 decodes in 5–8% fewer
+cycles).
 
 ### Approximate copies in the fast layout (table set 3)
 
 Machine code at the fastest level. The table set value 3 marks this variant; the real table
-set (2 bits), the flag and the groups' tables follow as above. Then, in the tANS stream:
+set (2 bits), the flag and the groups' tables follow as above (a group mode of 3, words, is
+corrupt here). Then, in the tANS stream:
 
-1. the stride repeats `R` (1 to 4) as an Elias gamma code (`n` zero bits, then the value's
-   `n + 1` bits, most significant first), or 5: fields are placed by *gaps* (below), and the
-   stride repeats are 4;
-2. the hot bytes: their count plus one, then for each, ascending, the gap to the previous
-   one (or to 0) plus one, all gamma codes;
-3. per decision context (`34 + 10 * (H + 1)` of them, `H` the number of hot bytes) a bit
-   "used" and for a used one a 9-bit code `c`: with `q = c & 255`, the rare outcome has
-   probability `rare = clamp((F[q & 15] >> (q >> 4)) >> 1, 1, 32768) / 65536`, where
-   `F[j] = round(65536 * 2^(-j/16))` (65536, 62757, 60097, 57549, 55109, 52773, 50535,
-   48393, 46341, 44376, 42495, 40693, 38968, 37316, 35734, 34219); `P(0) = 65536 - rare`
-   if `c >> 8` is 1, else `rare`. Unused contexts have `P(0) = 32768`;
-4. per field group and context (fields: contexts 0–2 of 17 symbols, or with gaps contexts
-   3–12; indexes: 2 of 128; differences: 7 of 256; with gaps also gaps: 5 of 140) a bit
-   "present" and for a present one its table: the entry count,
-   then per present symbol the gap to the previous one plus one and, except for the last,
-   its frequency, all gamma codes (the last frequency is what the others leave of 1024);
+1. the stride repeats `R` (1 to 4) as a gamma code (`gamma()`, Second form), or 5: fields
+   are placed by *gaps* (below; `R` counts as 4); above 5 is corrupt;
+2. the hot bytes: a gamma code of their count plus one, then per hot byte, ascending, a gamma
+   code of `b − next + 1`, `next` 0 for the first and the previous hot byte plus one after (a
+   byte above 255 is corrupt). `H` is their number; a byte's *rank* is its index among them in
+   ascending order, `H` for a byte that is not hot;
+3. per decision context, `34 + 10·(H + 1)` of them in order, a bit "used" and for a used one a
+   9-bit code `c`: with `q = c & 255`, `rare = clamp((F[q & 15] >> (q >> 4)) >> 1, 1, 32768)`
+   (`F` = bundle entry `fast_approx_fraction`: `F[j] = round(65536 · 2^(−j/16))`), and `P(0) =
+   65536 − rare` if `c >> 8` is 1, else `rare`. An unused context has `P(0) = 32768`;
+4. the field tables, per group in this order and per context in order (fields: 17 symbols,
+   contexts 0-2, or with gaps contexts 3-12, the others having no bit; indexes: 128 symbols, 2
+   contexts; differences: 256 symbols, 7 contexts; with gaps only, gaps: 140 symbols, 5
+   contexts), a bit "present" and for a present one its table: a gamma code of the entry count
+   (at most the alphabet), then per entry a gamma code of `symbol − next + 1` (`next` 0 for the
+   first, the previous symbol plus one after; below the alphabet) and, except for the last, a
+   gamma code of its frequency; the last frequency is 1024 less the others; each frequency at
+   least 1, their sum 1024, else corrupt. A context without a table holds no symbol: decoding
+   one there is corrupt. The tables are tANS tables as the fast layout's;
 5. 8-bit varint groups as for table descriptions: `D`, `L`, `C`.
 
+**The header, in reading order** (after `read_groups`, same stream):
+
+    r = gamma(); if r > 5: raise Corrupt        # R = min(r, 4); gaps if r == 5
+    H = gamma() - 1; next = 0
+    repeat H times: b = next + gamma() - 1; if b > 255: raise Corrupt; b is hot; next = b + 1
+    repeat 34 + 10 * (H + 1) times: code = read(9) if read(1) == 1 else unused
+    for (group, contexts, alphabet) in (fields, 13, 17), (indexes, 2, 128),
+                                       (differences, 7, 256), and with gaps (gaps, 5, 140):
+        for c in 0 .. contexts-1:
+            if group is fields and (c >= 3) != gaps: no table, no bit
+            elif read(1) == 1: table = compact(alphabet, gamma())
+    D = number(); L = number(); C = number()
+    if D + C > len(stream) or the stream's unread bits < 8 * (D + C) or overrun: raise Corrupt
+    the first D bytes are the decision stream, the next C the literals' coding; the tANS stream
+    is the rest (its unread bits less 8 * (D + C))
+    if L > new_len: raise Corrupt
+
 The delta's first `D` bytes are the *decision stream*, the next `C` bytes the `L` literals
-coded as by `rans.rs` (blocks that take exactly those `C` bytes, all `L` literals placed),
-and the tANS stream is the rest. The decision stream is the range coder of the inline layout,
-ending as that one ends, with fixed probabilities (`bound = (range >> 16) * P(0)`) and
-*uniform* values below `n`: with `k = floor(log2 n)` and `u = 2^(k+1) - n`, `k` direct bits
-`x`; if `x >= u`, one more direct bit `b` and the value is `2x + b - u` (nothing for
-`n <= 1`).
+as literal blocks (Separated layout, *Literal blocks*: `ceil(L / 131072)` blocks, the last
+one shorter), and the tANS stream is the rest. The blocks read only those `C` bytes. A block
+that reads past them is truncated, even though the delta goes on. A block is decoded when a
+run first needs one of its literals, after everything decoded before that point and before
+the rest of that run's literals are placed. A run of 0 decodes nothing. A run that needs a
+literal after the `L`-th is corrupt. At the end, after the tANS stream's own tests, the
+decision stream must have ended (as below), all `L` literals must have been placed (so
+every block has been decoded), and the last block must have ended exactly at the `C`-th
+byte. Otherwise the delta is corrupt, and `L = 0` therefore requires `C = 0`. The decision
+stream is the range decoder of the inline layout (Range coder: four bytes to start, direct
+bits, normalization; ending as the inline stream ends) with no cells. A *decision* in context
+`x` is `static_bit(P(0))` (Range coder) with that context's `P(0)`; a *uniform* value below
+`n` is `uniform(n)` (Range coder).
 
-Sequences are coded as above except that literals are not in the tANS stream: a run takes
-the next literals of the literal stream. After every copy from the base (any source but a
-target copy), from base position `src` to output position `at`, `len` bytes, with
-`shift = (at - src) mod 2^32`:
+Sequences are coded as above except that literals are not in the tANS stream: a run takes the
+next literals of the literal stream. After every copy from the base (any source but a target
+copy; the base's-end source 415 is corrupt here), from base position `src` to output position
+`at` (counted from the first byte this stream rebuilds), `len` bytes, its tANS codes read, with
+`shift = (at − src) mod 2^32`, its *approximate part* follows: a decision in context `1` if the
+last such copy was exact, else `0` (also before the first): 1 says the copy differs from the
+base. If it differs (`out` the output, the copy's base bytes in place; a "field symbol in group
+`g`, context `x`" is read from the tANS stream with that context's table):
 
-- a decision in context 1 if the last such copy was exact, else 0 (also before the first),
-  says whether the copy differs from the base (1) or not.
-- If it differs, the changed *fields* are found walking the copy from offset `k = 0`. Before
-  each step, a field coded bytewise at offset `s` with `s + 4 <= k` is *learned* (see
-  below). The *repeats* are the offsets `c0 + cj - c(j+1) - at` for `j < R`, where `c0, c1,
-  ...` are the output positions where the last five fields started, newest first
-  (initially 0). From `from = k`, the next *candidate* `c` is the first offset at or after
-  `from` that is a repeat, or whose base byte before (`base[src + c - 1]`, `src + c >= 1`)
-  is hot, or `min(from + 256, len)`. With `n = c - from` and `class(n) = min(floor(log2 n),
-  15)`:
-  - if `c = len`: nothing more if `n = 0`; else a decision in context `18 + class(n)`: 0
-    ends the copy, 1 places a field at `from + uniform(n)`, field context 0;
-  - else, if `n > 0`, a decision in context `2 + class(n)`: 1 places a field at
-    `from + uniform(n)`, field context 0; otherwise a decision in context
-    `34 + 10 * idx + 2 * period + pred`: `idx` the hot byte's rank among the hot bytes (`H`
-    if `base[src + c - 1]` is not hot or `src + c = 0`), `period` 0 or `1 + j` for the first
-    repeat `j` equal to `c`, and `pred` 1 if `c + 4 <= len` and the relative map (below)
-    predicts a shift other than `shift` for the word at base position `src + c`. A 1 places
-    a field at `c`, field context `1 + pred`; a 0 continues from `c + 1`.
-- A field at offset `f` starts with a symbol of the field group in its context:
-  - 0: bytes. A difference symbol in context 0 (nonzero) is added to the byte at `f`; then
-    for each next byte `j` of the copy, a difference symbol in context
-    `1 + 2 * cls + carry` (`cls` 0, 1 or 2 for a previous difference of 1, 255 or other;
-    `carry` whether `base[src + j - 1]` plus it exceeds 255): 0 ends the field (byte `j`
-    unchanged, the walk goes on at `j + 1`), anything else is added. The field's word at
-    `f` is learned once the bytes up to `f + 4` are known (or at the copy's end, if within
-    it): its difference `d` (new word minus base word) goes to the front of list 0 and
-    `d + shift` to the front of list 1, and the maps learn it.
-  - `1 + 2a + l`: a word at `s = f - a` whose difference is in list `l`: an index symbol `i`
-    in context `l` names the entry `i` places from the newest, which moves to the front;
-    `d` is it, minus `shift` for list 1.
-  - `9 + 2a + m`: a word at `s = f - a` whose difference the map predicts: relative (`m =
-    0`) `d = rel[T >> 12] - shift`, `T = src + s + 4 + v` (`v` the base word at `src + s` as
-    a signed 32-bit number, `T` at least 0 and below `E`); absolute (`m = 1`) the difference stored
-    for page `(v >> 12) + 1` (unsigned `v`).
-  For a word, the output's bytes `s..f` must stay as they are and byte `f` must change;
-  the word becomes the base word plus `d` (32-bit, little-endian), the maps learn it, and
-  the walk goes on at `s + 4`. Every field's start `at + f` becomes `c0`.
-- Words are 4 bytes and must lie within the copy. The two lists hold 128 32-bit values
-  each, initially zeros, the newest first (a new value pushes the oldest out). `E` is the
-  base length, or an x86-64 ELF base's target end (see "x86-64 bases"). *Learning*
-  the word at base position `q` with difference `d`: if `T = q + 4 + v` is at least 0 and
-  below `E`, `rel[T >> 12] = d + shift`; the absolute map, 4096 slots indexed by
-  `(page * 0x9E3779B1 mod 2^32) >> 20` for `page = (v >> 12) + 1`, keeps `(page, d)` (a
-  lookup needs the same page).
+    pending = none; k = 0
+    if not gaps:
+        while k < len:
+            learn(k)
+            reps[j] = c0 + cj − c(j+1) − at for j < R    (c0, c1, ...: the starts of the last
+                                                          five fields, newest first, initially 0;
+                                                          a negative value matches nothing)
+            from = k
+            loop:
+                c = candidate(from); n = c − from
+                if c == len:
+                    if n == 0 or decision(18 + cls(n)) == 0: go to end
+                    f = from + uniform(n); fc = 0; break
+                if n > 0 and decision(2 + cls(n)) == 1:
+                    f = from + uniform(n); fc = 0; break
+                idx    = rank of base[src + c − 1] (H if src + c = 0)
+                period = 1 + the first j with reps[j] = c, else 0
+                if decision(34 + 10·idx + 2·period + pred(c)) == 1:
+                    f = c; fc = 1 + pred(c); break
+                from = c + 1
+            k = field(f, fc)
+    else:
+        G = 0
+        loop:
+            learn(k)
+            y = field symbol in group 3, context G
+            if y >= 136:
+                f = the (y − 135)th copy offset c, k <= c < min(len, k + 16384), with
+                    src + c >= 1, base[src + c − 1] hot and pred(c) = 1 (none: corrupt)
+            else:
+                g = y if y < 16, else 2^b + ((y − 16) mod 2)·2^(b−1) + uniform(2^(b−1))
+                    with b = (y − 16) // 2 + 4  (the first form's length code)
+                f = k + g
+                if f > len: corrupt
+                if f == len: go to end
+            k = field(f, 3 + 2G + pred(f))
+            G = 1 if last symbol 0; 2 if 1..8; 3 if 9, 11, 13, 15; 4 if 10, 12, 14, 16
+    end: learn(len)
 
-**Gaps.** Where `R` is 5, the walk of a copy that differs has no candidates and codes no
-decisions but the copy's first ("differs"). From `k = 0`, a symbol of the gap group is a
-*gap* `g` (symbols 0–135: a length code of the first form, exact below 16, then two codes per
-power of two, whose raw bits, if any, are a uniform value below `2^bits` in the decision
-stream) or names a *predicted position* (136–139, `j = symbol − 136`): the field is at the
-`1 + j`th copy offset `c >= k` whose base byte before is hot and where a reference predicts
-a change (`p` below), searching at most 16,384 offsets on (none found: invalid; with no hot
-bytes there are none). If `k + g` is the copy's length the copy ends (more is invalid);
-else a field starts at `f = k + g` (or the predicted position) and
-is coded as above, in field context `3 + 2 * G + p`, `p` 1 if the reference at `f` predicts
-a change (as `pred` above: `f + 4 <= len` and the map predicts a shift other than `shift`, or
-on ARM64 a change), and the walk goes on at the offset after it (fields are learned as
-above, except that on ARM64 bases a field coded as a predicted relative difference is not
-learned). The gap context `G` is 0 at a copy's start, else by the last field's symbol: 1
-bytes, 2 a recent difference, 3 and 4 a predicted relative and absolute difference.
-The hot bytes are listed as for candidates (encoders list none on ARM64 bases).
-Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates are
-smaller by more than 0.15 bytes per decision they code (their decoding time at 100 Mbit/s),
-level 1 always places by gaps. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
+    cls(n)       = min(floor(log2 n), 15)
+    candidate(from): the first offset c >= from that is a repeat (some reps[j] = c), or has
+                 src + c >= 1 with base[src + c − 1] hot, below min(from + 256, len); else
+                 min(from + 256, len)
+    pred(c)      = 1 if c + 4 <= len and the relative map predicts for the word at src + c a
+                 shift other than shift (rel_shift below); on ARM64 bases, if the ARM64 relative
+                 prediction for it exists (ARM64 bases); else 0
+
+    field(f, fc):
+        y = field symbol in group 0, context fc
+        if y > 0:
+            a = ((y − 1) mod 8) // 2; s = f − a
+            if s < 0 or s + 4 > len: corrupt
+            v = u32(base, src + s)
+            if y >= 9 and y odd:                   # 9 + 2a: relative prediction
+                d = (rel_shift(src + s) − shift) mod 2^32; ARM64: the ARM64 relative prediction
+            elif y >= 9:                           # 10 + 2a: absolute prediction
+                d = abs_diff(src + s)
+            else:                                  # 1 + 2a + l
+                l = (y − 1) mod 2
+                i = field symbol in group 1, context l
+                t = entry i of list l (0 the newest); move it to index 0
+                d = t if l = 0, else (t − shift) mod 2^32; ARM64: the branch word difference
+                    for t, or 0 if none (ARM64 bases)
+            (none of a prediction: corrupt)
+            W = (v + d) mod 2^32
+            z = trailing zero bits of u32(out, at + s) XOR W   (32 if equal)
+            if not 8a <= z < 8a + 8: corrupt               # bytes s..f−1 as they are, f changed
+            out[at+s .. at+s+4] = W little-endian
+            if not gaps: c0..c4 = at + f, c0..c3
+            unless gaps and ARM64 and y = 9 + 2a: map_learn(src + s, d)
+            return s + 4
+        b = field symbol in group 2, context 0; if b == 0: corrupt
+        out[at+f] += b (mod 256); if not gaps: c0..c4 = at + f, c0..c3
+        j = f + 1; prev = b
+        while j < len:
+            x = field symbol in group 2, context 1 + 2·(0 if prev = 1, 1 if prev = 255, else 2)
+                + (base[src + j − 1] + prev > 255)
+            if x == 0: break                       # byte j unchanged
+            out[at+j] += x (mod 256); prev = x; j += 1
+        pending = f                                # replaces one not yet learned
+        return min(j + 1, len)
+
+    learn(m): if pending = s and s + 4 <= m:
+                  pending = none
+                  d = (u32(out, at + s) − u32(base, src + s)) mod 2^32
+                  map_learn(src + s, d)
+                  push d to list 0; push (d + shift) mod 2^32 to list 1 (ARM64: the branch
+                  target shift, nothing if none)
+
+The two lists hold 128 32-bit values each, initially 0, index 0 the newest; a push inserts at
+index 0 and drops index 127 (no search for an equal entry). Every name of a predicted
+difference reads the maps as they are at that point; they learn only in `map_learn`. With `E`
+the base length, or an x86-64 base's target end (x86-64 bases), `rel` has `(E >> 12) + 1`
+entries (ARM64: two halves, ARM64 bases), each unset or a 32-bit value, and `abs` 4096 slots,
+each empty or `(page, d)`, all initially unset or empty. For the base word `v` at `q` (nothing
+if `q + 4` exceeds the base), `T = q + 4 + s32(v)`, `page = (v >> 12) + 1`, `slot = ((page ·
+0x9E3779B1) mod 2^32) >> 20`:
+
+    rel_shift(q) = rel[T >> 12] if 0 <= T < E and that entry is set, else none
+    abs_diff(q)  = d if abs[slot] = (page, d), else none     (d may be 0: then the word does
+                                                              not change, which is corrupt)
+    map_learn(q, d): if 0 <= T < E: rel[T >> 12] = (d + shift) mod 2^32
+                     abs[slot] = (page, d)
+                     (ARM64: rel per ARM64 bases; abs the same)
+
+`R` is 5 (gaps): the walk codes no decisions but the copy's first ("differs"); fields are not
+recorded as repeats. The hot bytes are listed as for candidates (encoders list none on ARM64
+bases). Encoders choose per stream: level 2 codes both ways and keeps gaps unless candidates
+are smaller by more than 0.15 bytes per decision they code (their decoding time at 100
+Mbit/s), level 1 always places by gaps. On ELF arm64 caddy 2.11.6 → 2.11.7 at level 2: 1.53 →
 1.42 MB, decoded in 2.3 times fewer user cycles.
 
 ### x86-64 bases (approximate copies, modes 2, 3, 5 and 6)
@@ -783,25 +1766,26 @@ empty ones dropped; none at all if a header field read for them lies past the en
   (`0x80000000`) or `S_ATTR_SOME_INSTRUCTIONS` (`0x400`), `offset .. offset + size` (u32 at
   48, u64 at 40). A command with `cmdsize` below 8 ends the walk.
 
-With code ranges, the changed flag's context (modes 2, 3, 5 and 6; not mode 4) has a fifth
-part, the *field class* of `q`, five times as many contexts: 0 if `q` is in no code range;
-else, with `start` the first range holding `q`, `k + 1` for the smallest `k` in 0..4 with
-`q > start + k` where `base[q − k − 1]` can lead a field (`E8`, `E9`, `80`–`8F`, or
-`(b & C7) = 05`) and a 32-bit reference field starts at `f = q − k`; else 0. A field starts
-at `f` if `f + 4` is at most the base length, the target `f + 4 + v` (`v` the signed
-little-endian word at `f`) is at least 0 and below the base's *target end* `E`, and the
-bytes before `f` are `E8` or `E9`
-(call, jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with
-`(b & C7) = 05` (RIP-relative) after an opcode `01 03 09 0B 21 23 29 2B 31 33 39 3B 63 85 89
-8B 8D FF`, or after `0F` and one of `10 11 28 29 6F 7F B6 B7 BE BF`. Nothing in the delta says
-so. `E` is the base length, except for an ELF base (as above, with a base length of at least
-20): with `c = p_vaddr - p_offset` (u64 at 16 and 8, wrapping) of the first `PT_LOAD` header
-with `PF_X`, and `m` the largest `p_vaddr + p_memsz` (u64 at 40; saturating) over all
-`PT_LOAD` headers, `E = m - c` if there is such a header and `m >= c` (none if a header field
-read lies past the end), at most `2 × length + 2^26`, and at least the length: targets in
-data segments that lie further from the code in memory than in the file, and in `.bss`. The
-relative map then has `(E >> 12) + 2` entries. Bases without code ranges (other kinds, fat Mach-O) have class 0 everywhere; ARM64
-bases have classes of their own (next section).
+With code ranges, the changed flag's context (modes 2, 3, 5 and 6; not mode 4) adds `4096 ×`
+the *field class* of `q` (5 classes): 0 if no code range holds `q`; else, with `start` the
+first range in the order above (program headers, sections, load commands) that holds `q`, `k +
+1` for the smallest `k` in 0..3 with `q − k > start` such that a field starts at `f = q − k`;
+else 0. A field starts at `f` if `f + 4` is at most the base length, the target `f + 4 +
+s32(v)` (`v` the little-endian word at `f`) is at least 0 and below the base's *target end*
+`E`, and the bytes before `f` (read from the base wherever they lie) are `E8` or `E9` (call,
+jmp), or `0F` then `80`–`8F` (conditional jump), or a `ModRM` byte with `(b & C7) = 05`
+(RIP-relative) after an opcode of bundle entry `x86_rip_ops`, or after `0F` and an opcode of
+bundle entry `x86_rip_ops_0f`. (A decoder may test `base[f − 1]` first: one of `E8`, `E9`,
+`80`–`8F` or `(b & C7) = 05`; that is implied by the patterns, not a table of its own.) Nothing
+in the delta says so. `E` is the base length, except for an ELF base (as above, with a base
+length of at least 20): with `c = p_vaddr - p_offset` (u64 at 16 and 8, wrapping) of the first
+`PT_LOAD` header with `PF_X`, and `m` the largest `p_vaddr + p_memsz` (u64 at 40; saturating)
+over all `PT_LOAD` headers, `E = m - c` if there is such a header and `m >= c` (none if a
+header field read lies past the end), at most `2 × length + 2^26`, and at least the length:
+targets in data segments that lie further from the code in memory than in the file, and in
+`.bss`. The relative map then has `(E >> 12) + 2` entries. Bases without code ranges (other
+kinds, fat Mach-O) have class 0 everywhere; ARM64 bases have classes of their own (next
+section).
 
 ### ARM64 bases (both approximate-copy codings)
 
@@ -824,32 +1808,73 @@ for a base word `v` (little-endian) at base position `q`:
   nearest ADRP among the 4 words before it whose destination register (bits 0..5) is
   that register, forming the target `T = P * 4096 + offset`.
 - The relative map has two halves of `(base length >> 12) + 2` entries each (the last of
-  each unused): byte targets `T >> 12`, and ADRP target pages `P`. An entry holds a target
-  shift plus one (the first half: the target's new position minus its old one; the
-  second: its new page minus its old one).
-- Prediction for `v` (a difference of 0 counts as none): a branch, if `rel[T >> 12]` is set
-  with value `t` and `t - shift` is a multiple of 4: `imm` grows by `(t - shift) / 4`
-  (wrapping within the field, the other bits kept). An ADRP: if it pairs with a
-  page-offset word after it (the first of the 4 after it reading its destination register
-  whose own pairing finds it) and `rel` holds a shift `t` for that target's byte page: the
-  new page is `(T + t) >> 12` and `imm` becomes it minus `(q + shift) >> 12`; otherwise, if
-  the ADRP half holds `t` for `P`: `imm` grows by `t - ((q + shift) >> 12 - q >> 12)`. A
-  paired page-offset word: if `rel` holds `t` for `T >> 12`, the new offset is
-  `(T + t) mod 4096`, which must be a multiple of `1 << scale`; `imm12` becomes it shifted
-  down. The absolute map is unchanged. In the fast layout, `pred` and symbol `9 + 2a`
-  use this prediction.
-- Learning `d` for `v` at `q` (`w = v + d`): a branch or ADRP whose bits outside its field
-  are unchanged sets its entry: for a branch `4 * delta + shift`, for an ADRP
-  `delta + ((q + shift) >> 12) - (q >> 12)`, `delta` the field's change taken as a signed
-  number of the field's width; the ADRP's position and `w` are remembered. A paired
-  page-offset word with only `imm12` changed sets `rel[T >> 12]` to its new target minus
-  `T`, the new target formed with the remembered ADRP word if it is the paired one (else the
-  base word there) and the new page counted from `(paired position + shift) >> 12`. The
-  absolute map learns as before.
-- The target-shift list: a branch word's entry is `4 * delta + shift` (other words push
-  none); naming entry `t` gives the branch's difference for `t` (none if `t - shift` is not
-  a multiple of 4: then the word is left unchanged, which is invalid). The "relative"
-  context's byte is the word's own last byte, `base[q + 3]`.
+  each unused): byte targets `T >> 12`, and ADRP target pages `P`. An entry is empty (all
+  start so) or holds a 32-bit target shift (the first half: the target's new position minus
+  its old one; the second: its new page minus its old one); a shift of 0 is held like any other.
+- Prediction and learning, with `H = (base length >> 12) + 2` entries per half, `shift` the
+  copy's, exact integer arithmetic on targets and pages (`>>` rounding down):
+
+      kind(q, v): none unless q mod 4 = 0; else, tested in this order: B/BL (26 bits, imm the
+                  sign-extended v & 0x3FFFFFF), B.cond or CBZ/CBNZ (19 bits, (v >> 5) & 0x7FFFF),
+                  TBZ/TBNZ (14 bits, (v >> 5) & 0x3FFF), ADRP (21 bits,
+                  ((v >> 5) & 0x7FFFF) << 2 | (v >> 29) & 3); other words none
+      with(v, delta): v with imm replaced by (imm + delta) mod 2^bits, other bits kept
+      entry(q, v): P = (q + 4·imm) >> 12 (branch) or (q >> 12) + imm (ADRP); none unless
+                  0 <= P < H − 1; rel[P] for a branch, rel[H + P] for an ADRP
+      lo12(q, v): none unless q mod 4 = 0 and v is an ADD immediate (scale 0) or a load or
+                  store with an unsigned offset (scale v >> 30): imm12 = (v >> 10) & 0xFFF,
+                  rn = (v >> 5) & 31
+      pair_before(q, v): the first j in 1..4 (q − 4j >= 0) where w = u32(base, q − 4j) is an
+                  ADRP (kind) with w & 31 = rn: (q1 = q − 4j,
+                  T = ((q1 >> 12) + imm(w))·4096 + (imm12 << scale)); else none
+      pair_after(q, v): the first j in 1..4 with q2 = q + 4j, q2 + 4 <= base length,
+                  w = u32(base, q2), lo12(q2, w) with rn = v & 31 and pair_before(q2, w)
+                  giving q1 = q: its T; else none
+      byte_shift(T): s32(rel[T >> 12]) if 0 <= T >> 12 < H − 1 and that entry is set, else none
+      moved(q) = ((q + s32(shift)) >> 12) − (q >> 12)
+
+      predict(q, v):                     # the relative prediction: a nonzero difference or none
+          if lo12(q, v):
+              (q1, T) = pair_before(q, v);  t = byte_shift(T)          (either none: none)
+              o = (T + t) mod 4096;  none if o mod 2^scale != 0
+              w = v with imm12 = o >> scale
+          else:
+              kind(q, v) and entry(q, v) must both exist, else none
+              if ADRP:
+                  T = pair_after(q, v); t = byte_shift(T) if T is some
+                  if t is some: delta = ((T + t) >> 12) − ((q + s32(shift)) >> 12) − imm
+                  elif the entry is set: delta = s32(entry) − moved(q)
+                  else: none
+              else:
+                  none if the entry is unset
+                  b = s32((entry − shift) mod 2^32); none if b mod 4 != 0; delta = b / 4
+              w = with(v, delta)
+          d = (w − v) mod 2^32;  none if d = 0
+
+      learn(q, v, d):                    # w = (v + d) mod 2^32
+          if lo12(q, v):
+              (q1, T) = pair_before(q, v), else nothing
+              nothing if v and w differ outside bits 10..21
+              a  = the remembered ADRP's new word if its position is q1, else u32(base, q1)
+              T2 = (((q1 + s32(shift)) >> 12) + imm(a))·4096 + (imm12(w) << scale)
+              if 0 <= T >> 12 < H − 1: rel[T >> 12] = (T2 − T) mod 2^32
+          else:
+              nothing unless kind(q, v) exists and v, w are equal outside its field
+              delta = imm(w) − imm(v), taken into −2^(bits−1) .. 2^(bits−1) − 1 (mod 2^bits)
+              nothing unless entry(q, v) exists
+              ADRP:   entry = (delta + moved(q)) mod 2^32; remember (q, w) as the last ADRP
+              branch: entry = (4·delta + shift) mod 2^32
+
+  The remembered ADRP starts as none and carries over across copies. The absolute map
+  predicts and learns as before. `predict` is the relative prediction of the page maps (modes
+  2, 3, 5, 6) and, in the fast layout, of `pred` and symbol `9 + 2a`; `learn` replaces the
+  relative map's learning in both.
+- The target-shift list: the *branch target shift* of a word `v` at `q` changed by `d` is, for a
+  branch (not ADRP) whose bits outside its field are unchanged, `(4·delta + shift) mod 2^32`
+  (`delta` as in `learn`); other words push none. The *branch word difference* for a list value
+  `t`: none unless `kind(q, v)` is a branch (not ADRP); `b = s32((t − shift) mod 2^32)`; none
+  if `b mod 4 != 0`; else `(with(v, b / 4) − v) mod 2^32` (0 leaves the word unchanged: corrupt).
+  The "relative" context's byte is the word's own last byte, `base[q + 3]`.
 - The changed flag's field class (modes 2, 3, 5 and 6, as for x86-64 bases; 13 classes, so
   13 times as many contexts): the code ranges are those of filter 1 (the executable segments
   after the headers, see "Filter layer"). For `q` in no code range the class is 0; else, with
