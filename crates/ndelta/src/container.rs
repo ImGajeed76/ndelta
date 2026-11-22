@@ -2465,10 +2465,8 @@ fn read_usize(data: &[u8], pos: &mut usize) -> Result<usize, Error> {
 
 /// The length of the data a container delta rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    let mut pos = 1;
-    if delta.first() == Some(&CONTAINER_SCAN_BYTE) {
-        read_varint_at(delta, &mut pos)?;
-    }
+    // The header read in the decoder's order: the scan's flags first.
+    let (_, mut pos) = read_scan(delta)?;
     let len = read_usize(delta, &mut pos)?;
     crate::layers::check_inner(crate::layers::Kind::Container, inner(delta)?)?;
     Ok(len)

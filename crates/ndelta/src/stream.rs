@@ -1084,6 +1084,13 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim
         if size > limit {
             return Err(invalid(Error::TooLarge));
         }
+        if crate::codesign::check(&tables, size).is_err() {
+            // Tables outside the data: corrupt once the inner delta decodes, as to the decoders
+            // that hold the output (they check the tables against what it rebuilt), so that a
+            // fault in the inner delta is named first.
+            decode_stream_mut(base, inner, io::sink(), DecodeOptions::default().max_output(limit))?;
+            return Err(invalid(Error::Corrupt));
+        }
         let signing = Signing::new(&tables, size).map_err(invalid)?;
         let mut out = Signed { out: &mut out, signing: &signing, at: 0, carry: Vec::new() };
         if inner.first().is_some_and(|&b| b & 3 == 0b10)
@@ -1154,10 +1161,22 @@ fn decode_filtered(
     if size > limit {
         return Err(invalid(Error::TooLarge));
     }
-    let (segment, parts) = crate::segment_parts(base.len(), &inner[used..], size).map_err(invalid)?;
+    let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     choice.apply(base, 0, true);
     let filtered = crate::InPlace::new(base, |base| choice.apply(base, 0, false));
-    let written = undo_in_order(&filtered, choice, &parts, (segment, size), out, sign);
+    let written = match read {
+        Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), out, sign),
+        // Entries up to one that does not read: decoded first (a fault in them comes first in
+        // the delta, as one streaming it meets it), then that one is named.
+        Err(e) => parts
+            .iter()
+            .try_fold(0, |at, &(cursor, layout, body, units)| {
+                let len = units.saturating_mul(segment).min(size - at);
+                crate::decode_segment_output(&filtered, body, (layout, len, cursor), Vec::new(), false).map(|_| at + len)
+            })
+            .and(Err(e))
+            .map_err(invalid),
+    };
     drop(filtered);
     written.map(Some)
 }

@@ -3497,7 +3497,22 @@ type Part<'a> = (usize, u64, &'a [u8], usize);
 
 /// The segment size and the segments of a segmented delta's body `data` (after its header) for
 /// `new_len` bytes from a `base_len`-byte base.
-fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize, Vec<Part<'_>>), Error> {
+pub(crate) fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize, Vec<Part<'_>>), Error> {
+    let (segment, parts, rest) = segment_entries(base_len, data, new_len);
+    rest.map(|()| (segment, parts))
+}
+
+/// [`segment_parts`] up to the first entry that does not read, and why it does not (or that
+/// bytes follow the last one): decoders decode the entries before it first, so that every entry
+/// point names the first fault in the delta's order, as one streaming it meets them.
+pub(crate) fn segment_entries(base_len: usize, data: &[u8], new_len: usize) -> (usize, Vec<Part<'_>>, Result<(), Error>) {
+    let (mut segment, mut parts) = (0, Vec::new());
+    let rest = read_segments(base_len, data, new_len, (&mut segment, &mut parts));
+    (segment, parts, rest)
+}
+
+/// The segment size and the entries of [`segment_entries`], as read.
+fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, parts): (&mut usize, &mut Vec<Part<'a>>)) -> Result<(), Error> {
     let mut pos = 0;
     let next = |pos: &mut usize| -> Result<u64, Error> {
         let (value, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
@@ -3510,10 +3525,10 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
     }
     // A segment larger than the address space (32-bit targets) is longer than any data here:
     // as many segments as on 64-bit, one.
-    let segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
-    let count = new_len.div_ceil(segment);
+    *segment = usize::try_from(1u64 << log).unwrap_or(usize::MAX);
+    let count = new_len.div_ceil(*segment);
     let max_body = max_body(log);
-    let mut parts = Vec::with_capacity(count.min(data.len()));
+    parts.reserve(count.min(data.len()));
     let mut covered = 0;
     while covered < count {
         let cursor = usize::try_from(next(&mut pos)?)
@@ -3549,7 +3564,7 @@ fn segment_parts(base_len: usize, data: &[u8], new_len: usize) -> Result<(usize,
     if pos != data.len() {
         return Err(Error::Corrupt);
     }
-    Ok((segment, parts))
+    Ok(())
 }
 
 /// The most bytes an entry of a segmented delta (`1 << log`-byte segments) may take per segment it
@@ -3604,7 +3619,7 @@ pub(crate) fn decode_segment_output(
 /// Decodes the independent segments of a large delta in parallel, each straight into its place
 /// in the output, in `out`'s memory (its contents are dropped).
 fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let (segment, parts) = segment_parts(base.len(), data, new_len)?;
+    let (segment, parts, read) = segment_entries(base.len(), data, new_len);
     out.clear();
     out.try_reserve_exact(new_len).map_err(|_| Error::TooLarge)?;
     let mut places = Vec::with_capacity(parts.len());
@@ -3628,6 +3643,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
     });
     drop(places);
     done.into_iter().collect::<Result<(), Error>>()?;
+    read?;
     // The places cover `new_len` bytes (`segment_parts`) and each was decoded whole.
     if rest.is_empty() {
         #[allow(unsafe_code)]

@@ -296,12 +296,15 @@ pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
     Ok((tables, &delta[used..]))
 }
 
+/// Refuses `tables` unless they lie in decoded data of `size` bytes, apart from each other.
+pub(crate) fn check(tables: &[Table], size: usize) -> Result<(), Error> {
+    if tables.iter().all(|t| t.fits(size)) && apart(tables) { Ok(()) } else { Err(Error::Corrupt) }
+}
+
 /// Writes the hashes of `tables` into their slots in `data`, the decoded data, on as many
 /// threads as the work is worth.
 pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
-    if !tables.iter().all(|t| t.fits(data.len())) || !apart(tables) {
-        return Err(Error::Corrupt);
-    }
+    check(tables, data.len())?;
     // Apart, so in any order.
     for &t in tables {
         let jobs = t.count().div_ceil(CHUNK_PAGES);
@@ -330,9 +333,7 @@ pub(crate) struct Signing<'t> {
 impl<'t> Signing<'t> {
     /// As [`fill`] accepts `tables` for decoded data of `size` bytes.
     pub(crate) fn new(tables: &'t [Table], size: usize) -> Result<Self, Error> {
-        if !tables.iter().all(|t| t.fits(size)) || !apart(tables) {
-            return Err(Error::Corrupt);
-        }
+        check(tables, size)?;
         let first: Vec<usize> = tables.iter().scan(0, |n, t| Some(core::mem::replace(n, *n + t.count()))).collect();
         Ok(Self { tables, first, hashes: crate::sync::Lock::new(alloc::collections::BTreeMap::new()) })
     }

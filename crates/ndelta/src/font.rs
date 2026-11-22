@@ -1401,7 +1401,8 @@ pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
     if base < V2_MODE {
         return Ok(inner);
     }
-    Ok(&inner[GlyphMap::read(inner, usize::MAX)?.len..])
+    // Fonts hold at most 65,535 glyphs (the decoder holds the map to the base's count).
+    Ok(&inner[GlyphMap::read(inner, usize::from(u16::MAX))?.len..])
 }
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.

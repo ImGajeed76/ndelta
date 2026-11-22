@@ -430,7 +430,8 @@ fn glyph_map_positions_do_not_overflow() {
     varint(&mut delta, u64::MAX - 1);
     delta.push(1);
     delta.extend_from_slice(&core());
-    assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    // decoded_len too, on every target (review 3, finding 7: it read the map against any count).
+    refused(b"", &delta, ndelta::Error::Corrupt);
 }
 
 /// A reserved map kind of filter 5 is an unsupported version, whatever stream it names
@@ -572,4 +573,35 @@ fn describe_lists_layers_left_out() {
         let (_, features, _) = ndelta::describe(0, delta).unwrap();
         assert!(features.contains(&feature), "{features:?}");
     }
+}
+
+/// Every entry point meets a delta's faults in the same order (review 3, finding 7): a container
+/// header's scan flags before its length; a segmented delta's entries before bytes after the last
+/// one; filter 8's inner delta before its tables (stream decoders checked them first).
+#[test]
+fn faults_are_met_in_the_same_order() {
+    refused(b"", &[0x40, 0x80, 0x80, 0x40], ndelta::Error::UnsupportedVersion);
+    // One segment, an archive entry (empty base slice) whose delta has a retired first byte, then a byte more.
+    let mut segmented = Vec::new();
+    for v in [2 << 4 | 2 << 2 | 0b10, 16, 0, 2 << 2 | 2, 1, 2] {
+        varint(&mut segmented, v);
+    }
+    segmented.extend_from_slice(&[0, 0x10, 0x55]);
+    assert_eq!(decoded(b"", &segmented, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
+    let filtered = [&[0x20u8, 1][..], &segmented].concat();
+    assert_eq!(decoded(b"", &filtered, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
+    // Filter 8, a table of 1 MiB from 0, around a fast-layout delta of 10 bytes cut after its
+    // header: the inner delta's fault first (the tables are checked against what it rebuilds).
+    let mut signed = vec![0x20, 8, 1, 0];
+    for v in [1 << 20, 0, 12, 20 << 4 | 3 << 2 | 0b10] {
+        varint(&mut signed, v);
+    }
+    assert_eq!(decoded(b"", &signed, ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
+    // The same around a whole inner delta of 10 bytes: the tables do not fit it.
+    let mut whole = vec![0x20, 8, 1, 0];
+    for v in [1 << 20, 0, 12] {
+        varint(&mut whole, v);
+    }
+    whole.extend_from_slice(&ndelta::encode(&b""[..], &[7; 10]));
+    assert_eq!(decoded(b"", &whole, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
