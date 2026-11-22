@@ -2577,6 +2577,9 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
                 // preflate's corrections, which older encoders wrote: not rebuilt any more; and
                 // kinds kept for later versions.
                 0 | 2 | 11.. => return Err(Error::UnsupportedVersion),
+                // An xz stream needs no scan flag (version 2's streams came without one): a
+                // build without xz refuses it here, as it refuses the other kinds' flags.
+                1 if !cfg!(feature = "xz") => return Err(Error::MissingFeature("xz")),
                 1 => Kind::Xz,
                 3 if scan.zlib => Kind::Zlib,
                 4 if scan.zlib => Kind::ZlibPng,

@@ -718,3 +718,20 @@ fn oversized_splices_are_too_large_first() {
     let delta = [0x20, 0x08, 0x00, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(decoded(&[0x55; 248], &delta, ndelta::DecodeOptions::default().max_output(256 << 10)), Err(ndelta::Error::TooLarge));
 }
+
+/// A container stream of manifest kind 1 (xz) needs no scan flag: a build without the xz
+/// feature refuses it as missing that feature, not as corrupt (lib, frozen case
+/// xz-without-scan-flag.hand: its stream became a failed rebuild, Corrupt).
+#[cfg(feature = "containers")]
+#[test]
+fn xz_entries_without_a_scan_flag_need_the_xz_feature() {
+    // Scan flags 0, nothing new, one stream: gap 0, kind 1, no plain text, no own bytes.
+    let delta = [&[0x40u8, 0, 0, 1, 0, 1, 0, 0][..], &core()].concat();
+    let refused = decoded(b"", &delta, ndelta::DecodeOptions::default());
+    if cfg!(feature = "xz") {
+        assert!(refused.as_ref().is_err_and(|e| !matches!(e, ndelta::Error::MissingFeature(_))), "{refused:?}");
+    } else {
+        assert_eq!(refused, Err(ndelta::Error::MissingFeature("xz")));
+        assert_eq!(ndelta::decoded_len(0, &delta), Err(ndelta::Error::MissingFeature("xz")));
+    }
+}
