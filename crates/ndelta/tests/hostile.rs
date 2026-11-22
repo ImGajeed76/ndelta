@@ -735,3 +735,35 @@ fn xz_entries_without_a_scan_flag_need_the_xz_feature() {
         assert_eq!(ndelta::decoded_len(0, &delta), Err(ndelta::Error::MissingFeature("xz")));
     }
 }
+
+/// A segmented delta under a filter names its first fault in segment order on any thread count,
+/// every time (review 5: on 2+ threads the segment that finished first was named, Corrupt or
+/// Truncated by the run).
+#[test]
+fn filtered_segments_name_the_first_fault_every_time() {
+    // Filter 1 around 8 segments of 2^16 bytes against 512 KiB of zeros, enough work for several
+    // threads: segment 0 a separated delta of 65,536 stored literals and a range-coded stream that
+    // does not end (corrupt, after the literals), segment 1 cut short (truncated at once), the
+    // others as segment 0.
+    let base = vec![0u8; 512 << 10];
+    let mut slow = Vec::new();
+    varint(&mut slow, 65_536 << 3);
+    slow.push(0);
+    slow.extend(std::iter::repeat_n(b'A', 65_536));
+    slow.extend_from_slice(&[0xff; 5]);
+    let mut delta = vec![0x20, 1, 0x0a, 16];
+    for k in 0..8 {
+        let body = if k == 1 { &[0x80][..] } else { &slow[..] };
+        varint(&mut delta, 0);
+        varint(&mut delta, (body.len() as u64) << 2 | 1);
+        delta.extend_from_slice(body);
+    }
+    for _ in 0..20 {
+        for threads in [1, 2, 4] {
+            let mut out = Vec::new();
+            let got = ndelta::decode_mapped_mut(&mut base.clone(), &delta, &mut out, ndelta::DecodeOptions::default().threads(threads)).map_err(|e| error(&e));
+            assert_eq!(got.map(|_| ()), Err(ndelta::Error::Corrupt), "{threads} threads");
+        }
+    }
+    assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default().threads(2)), Err(ndelta::Error::Corrupt));
+}

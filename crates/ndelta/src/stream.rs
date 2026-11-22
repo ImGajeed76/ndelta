@@ -1264,10 +1264,18 @@ fn undo_in_order(
         let jobs = jobs;
         let (results, decoded) = mpsc::channel();
         let (mut workers, mut decoding) = (0, 0);
+        // A segment's fault is named only as the first in segment order: those before it not
+        // decoded yet are decoded in order first (threads finish in any order, and the filter's
+        // plan decodes ahead for its headers), and the first that fails is named.
+        let first_fault = |k: usize, e: Error, ready: &std::collections::BTreeMap<usize, Vec<u8>>, next: usize| {
+            let earlier = (next..k).filter(|j| !ready.contains_key(j)).find_map(|j| decode(j).err());
+            invalid(earlier.unwrap_or(e))
+        };
         while next < parts.len() {
             if threads == 1 {
                 let k = order.pop_front().ok_or_else(|| invalid(Error::Corrupt))?;
-                ready.insert(k, decode(k).map_err(invalid)?);
+                let part = decode(k).map_err(|e| first_fault(k, e, &ready, next))?;
+                ready.insert(k, part);
             } else {
                 // Segments are decoded at most `ahead` ahead of the writing (any number while the
                 // headers are read: the ones they are in are waited for; those decoded early
@@ -1295,7 +1303,8 @@ fn undo_in_order(
                 }
                 let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
                 decoding -= 1;
-                ready.insert(k, part.map_err(invalid)?);
+                let part = part.map_err(|e| first_fault(k, e, &ready, next))?;
+                ready.insert(k, part);
             }
             if plan.is_none() {
                 let view = Decoded { ready: &ready, starts: &starts, size, missing: core::cell::Cell::new(None) };
