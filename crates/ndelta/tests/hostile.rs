@@ -404,18 +404,27 @@ fn numbers_past_64_bits_are_corrupt() {
     refused(b"", &[0x82; 9], ndelta::Error::Truncated);
 }
 
-/// A font delta's declared length past the address space is too large on 32-bit targets, and a
-/// reserved base version is that on any target, whatever the length (finding 15).
+/// A font delta's declared length is held against the caller's output limit as soon as it is
+/// read, before the base value (clean-room round 2, class LV: a reserved base value after a length
+/// over the limit was an unsupported version); with no limit set, a length past the address space
+/// is too large on 32-bit targets only after the header, so a reserved base value is that on any
+/// target, whatever the length (finding 15).
 #[cfg(feature = "fonts")]
 #[test]
 fn font_lengths_and_versions_read_alike_on_every_target() {
     let core = core();
-    for (base, expected) in [(0u8, ndelta::Error::TooLarge), (9, ndelta::Error::UnsupportedVersion)] {
+    for (base, limited, expected) in [(0u8, true, ndelta::Error::TooLarge), (9, true, ndelta::Error::TooLarge), (9, false, ndelta::Error::UnsupportedVersion)] {
+        let options = if limited { ndelta::DecodeOptions::default().max_output(1 << 20) } else { ndelta::DecodeOptions::default() };
         let mut delta = vec![0x80];
         varint(&mut delta, 1 << 40);
         delta.push(base);
         delta.extend_from_slice(&core);
-        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default().max_output(1 << 20)), Err(expected));
+        assert_eq!(decoded(b"", &delta, options), Err(expected), "base {base}");
+        // Cut after the length: too large to a limited decode as well (before: truncated).
+        if limited {
+            let cut = &delta[..delta.len() - 1 - core.len()];
+            assert_eq!(decoded(b"", cut, options), Err(ndelta::Error::TooLarge));
+        }
     }
 }
 
@@ -766,4 +775,69 @@ fn filtered_segments_name_the_first_fault_every_time() {
         }
     }
     assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default().threads(2)), Err(ndelta::Error::Corrupt));
+}
+
+/// A layer cut short right after its header, its inner delta missing, is truncated at every
+/// entry point: the first byte of the delta it wraps is read past the end (clean-room round 2,
+/// classes W and T: the word layer, ordinary filters, filter 5 and filter 14's rows answered
+/// corrupt, taking the missing byte for a wrong one; base64 and font layers answered truncated).
+#[test]
+fn layers_cut_after_their_header_are_truncated() {
+    let base = b"a base with words, words and words again".repeat(4);
+    // Filter 7, and filter 27 after Go's two offsets.
+    refused(&base, &[0x20, 0x07], ndelta::Error::Truncated);
+    refused(&base, &[0x20, 0x1b, 0x01, 0x02], ndelta::Error::Truncated);
+    // Filter 14: a rows' delta of no bytes, read after the inner delta.
+    let mut delta = vec![0x20, 0x0e, 0x00];
+    delta.extend_from_slice(&ndelta::encode(&base[..], &base));
+    assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
+    // A wrong first byte is still the grammar's.
+    refused(&base, &[0x20, 0x07, 0x40], ndelta::Error::Corrupt);
+    #[cfg(feature = "words")]
+    refused(&base, &[0xa0, 0x00], ndelta::Error::Truncated);
+    #[cfg(feature = "containers")]
+    refused(&base, &[0x20, 0x05, 0x00], ndelta::Error::Truncated);
+}
+
+/// Filter 8's tables are checked field by field as they are read: a limit of 0 or a page size's
+/// log outside 12 to 16 is corrupt where the header is cut short after it, and before the inner
+/// delta is read (clean-room round 2: truncated, or the inner delta's answer, before).
+#[test]
+fn filter8_fields_are_checked_as_they_are_read() {
+    // Two tables; the first's page log 9 (or its limit 0), then the header cut short.
+    refused(b"", &[0x20, 0x08, 0x02, 0x00, 0x01, 0x00, 0x09], ndelta::Error::Corrupt);
+    refused(b"", &[0x20, 0x08, 0x02, 0x00, 0x00], ndelta::Error::Corrupt);
+    // One table with page log 9, then an inner delta with a first byte kept for later versions.
+    refused(b"", &[0x20, 0x08, 0x01, 0x00, 0x01, 0x00, 0x09, 0x00], ndelta::Error::Corrupt);
+    // A good table cut short is truncated still.
+    refused(b"", &[0x20, 0x08, 0x02, 0x00, 0x01, 0x00, 0x0c], ndelta::Error::Truncated);
+}
+
+/// A layer of a kind open above it is refused by its first byte, before its header is read
+/// (clean-room round 2, classes N and RF; lib's P3): a font layer inside a font layer whose base
+/// value is kept for later versions, and a base64 layer inside base64 cut after its first byte,
+/// are corrupt (before: the inner header's own error, unsupported version or truncated).
+#[cfg(all(feature = "fonts", feature = "base64"))]
+#[test]
+fn open_kinds_are_refused_by_their_first_byte() {
+    refused(b"", &[0x80, 10, 0, 0x80, 1, 0x57], ndelta::Error::Corrupt);
+    refused(b"", &[0x70, 10, 0, 0x70], ndelta::Error::Corrupt);
+}
+
+/// A base64 layer's length is held against the output limit as soon as it is read, before its
+/// run table (clean-room round 2, base64 LV and L; lib's P1): a reserved separator or a cut run
+/// table after a length over the limit is too large (before: unsupported version, truncated).
+#[cfg(feature = "base64")]
+#[test]
+fn base64_lengths_meet_the_limit_before_the_runs() {
+    let limited = ndelta::DecodeOptions::default().max_output(1 << 20);
+    let mut delta = vec![0x70];
+    varint(&mut delta, 1 << 30);
+    // One run: gap 0, 3 bytes, line 76, separator code 9 (kept for later versions).
+    delta.extend_from_slice(&[1, 0, 3, 76, 9]);
+    delta.extend_from_slice(&core());
+    assert_eq!(decoded(b"", &delta, limited), Err(ndelta::Error::TooLarge));
+    assert_eq!(decoded(b"", &delta[..6], limited), Err(ndelta::Error::TooLarge));
+    // Within the limit the separator is what is refused.
+    assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
 }

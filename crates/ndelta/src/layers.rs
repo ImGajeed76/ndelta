@@ -49,9 +49,11 @@ pub(crate) fn check_delta(delta: &[u8], past_history: bool) -> Result<(), Error>
 }
 
 /// [`check_inner`] of `delta` with the kinds `open` (a mask of [`Kind`]s) open above it. Only
-/// the grammar is refused here: where a layer's header does not read (a value kept for later
-/// versions, a feature this build leaves out, bytes cut short), the walk stops at it, and that
-/// layer's decoder, reading it with the same function, refuses it in its own order.
+/// the grammar is refused here: a layer of a kind open already by its first byte (and filter
+/// number), before its header is read; where a layer's header does not read (a value kept for
+/// later versions, a feature this build leaves out, bytes cut short) or its inner delta is
+/// missing, the walk stops at it, and that layer's decoder, reading it with the same function,
+/// refuses it in its own order.
 fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
     let mut stack = vec![(delta, open)];
     while let Some((delta, open)) = stack.pop() {
@@ -64,13 +66,22 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
                 let Ok((choice, rest)) = filter::split(&delta[1..]) else { continue };
                 match choice.filter {
                     filter::MACHO_SIGNATURE if open & Kind::CallSites as u8 != 0 => return Err(Error::Corrupt),
-                    filter::MACHO_SIGNATURE => crate::codesign::read(rest).ok().map(|r| (r.1, Some(Kind::Signed))),
-                    crate::callsite::CALL_SITES => crate::callsite::split(rest).ok().map(|r| (r.1, Some(Kind::CallSites))),
+                    filter::MACHO_SIGNATURE => {
+                        closed(open, Kind::Signed)?;
+                        crate::codesign::read(rest).ok().map(|r| (r.1, Some(Kind::Signed)))
+                    }
+                    crate::callsite::CALL_SITES => {
+                        closed(open, Kind::CallSites)?;
+                        crate::callsite::split(rest).ok().map(|r| (r.1, Some(Kind::CallSites)))
+                    }
                     #[cfg(feature = "containers")]
-                    filter::CONTAINER_REMAPS => crate::container::split_remaps(rest)
-                        .and_then(|(_, container)| crate::container::inner(container))
-                        .ok()
-                        .map(|inner| (inner, Some(Kind::Container))),
+                    filter::CONTAINER_REMAPS => {
+                        closed(open, Kind::Container)?;
+                        crate::container::split_remaps(rest)
+                            .and_then(|(_, container)| crate::container::inner(container))
+                            .ok()
+                            .map(|inner| (inner, Some(Kind::Container)))
+                    }
                     #[cfg(not(feature = "containers"))]
                     filter::CONTAINER_REMAPS => None,
                     filter::DEX_OFFSETS => {
@@ -84,11 +95,20 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
                 }
             }
             #[cfg(feature = "containers")]
-            _ if crate::container::is_layer(delta) => crate::container::inner(delta).ok().map(|inner| (inner, Some(Kind::Container))),
+            _ if crate::container::is_layer(delta) => {
+                closed(open, Kind::Container)?;
+                crate::container::inner(delta).ok().map(|inner| (inner, Some(Kind::Container)))
+            }
             #[cfg(feature = "base64")]
-            crate::BASE64_BYTE => crate::base64::inner(delta).ok().map(|inner| (inner, Some(Kind::Base64))),
+            crate::BASE64_BYTE => {
+                closed(open, Kind::Base64)?;
+                crate::base64::inner(delta).ok().map(|inner| (inner, Some(Kind::Base64)))
+            }
             #[cfg(feature = "fonts")]
-            crate::font::FONT_BYTE => crate::font::inner(delta).ok().map(|inner| (inner, Some(Kind::Font))),
+            crate::font::FONT_BYTE => {
+                closed(open, Kind::Font)?;
+                crate::font::inner(delta).ok().map(|inner| (inner, Some(Kind::Font)))
+            }
             #[cfg(feature = "words")]
             crate::words::WORDS_BYTE => match crate::words::inner(delta) {
                 Ok(inner) => Some((core_only(inner)?, None)),
@@ -110,14 +130,22 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
     Ok(())
 }
 
+/// Refuses a layer of `kind` where that kind is open already: by its first byte (and filter
+/// number), before its header is read, so that the grammar needs no header to be readable.
+fn closed(open: u8, kind: Kind) -> Result<(), Error> {
+    if open & kind as u8 != 0 { Err(Error::Corrupt) } else { Ok(()) }
+}
+
 /// `at` with `kind` open as well, unless it is open already.
 fn open_as(open: u8, kind: Kind, at: &[u8]) -> Result<(&[u8], u8), Error> {
     if open & kind as u8 != 0 { Err(Error::Corrupt) } else { Ok((at, open | kind as u8)) }
 }
 
-/// `inner` if it is a core delta (its archive entries are walked next), else corrupt.
+/// `inner` if it is a core delta (its archive entries are walked next), else corrupt; none at
+/// all (the delta cut short after the layer's header) stops the walk there, as a header that
+/// does not read does, and the layer's decoder refuses it (truncated, [`crate::core_inner`]).
 fn core_only(inner: &[u8]) -> Result<&[u8], Error> {
-    if inner.first().is_some_and(|&b| crate::is_core(b)) { Ok(inner) } else { Err(Error::Corrupt) }
+    if inner.is_empty() { Ok(inner) } else { crate::core_inner(inner) }
 }
 
 /// The deltas of the archive entries of `delta` if it is a segmented core delta (after each

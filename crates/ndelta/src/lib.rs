@@ -258,6 +258,17 @@ pub(crate) const fn is_core(first: u8) -> bool {
     first & 1 == 1 || first & 3 == 2
 }
 
+/// `inner`, the delta a layer that wraps core deltas only wraps (an ordinary filter, filter 10,
+/// the word layer, filter 14's rows), if it is a core delta: none at all is a delta cut short
+/// (truncated: its first byte is read past the end), another first byte the grammar's (corrupt).
+pub(crate) fn core_inner(inner: &[u8]) -> Result<&[u8], Error> {
+    match inner.first() {
+        Some(&b) if is_core(b) => Ok(inner),
+        Some(_) => Err(Error::Corrupt),
+        None => Err(Error::Truncated),
+    }
+}
+
 /// Sorts `v` through the `u64` sort the crate's other sorts share: each element type a sort is
 /// instantiated for costs the decoder about 3 KB.
 #[cfg(feature = "containers")]
@@ -1405,9 +1416,7 @@ pub(crate) fn inner_len(base_len: usize, mut delta: &[u8]) -> Result<usize, Erro
             #[cfg(feature = "words")]
             {
                 // Its inner delta is a core delta, as its decoder requires.
-                if !words::inner(delta)?.first().is_some_and(|&b| is_core(b)) {
-                    return Err(Error::Corrupt);
-                }
+                core_inner(words::inner(delta)?)?;
                 return words::decoded_len(base_len, delta);
             }
             #[cfg(not(feature = "words"))]
@@ -1509,7 +1518,7 @@ fn filter_inner(filter: u64, inner: &[u8]) -> Result<&[u8], Error> {
         }
         _ => inner,
     };
-    if inner.first().is_some_and(|&b| is_core(b)) { Ok(inner) } else { Err(Error::Corrupt) }
+    core_inner(inner)
 }
 
 /// Not part of the public API (hidden): the command-line tool's `info`. What `delta` is made of,
@@ -3893,17 +3902,12 @@ pub(crate) fn decode_one_into(
                 .and_then(|len| used.checked_add(len))
                 .ok_or(Error::Corrupt)?;
             let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
-            let inner = &inner[end..];
-            if !inner.first().is_some_and(|&b| is_core(b)) {
-                return Err(Error::Corrupt);
-            }
+            let inner = core_inner(&inner[end..])?;
             let data = decode_one_with(&dex::remap(base, &maps), inner, limit, spare)?;
             *out = codec::Output::plain(data);
             return Ok(());
         }
-        if !inner.first().is_some_and(|&b| is_core(b)) {
-            return Err(Error::Corrupt);
-        }
+        core_inner(inner)?;
         *out = codec::Output::plain(core::mem::take(&mut out.buf));
         decode_one_into(&filtering.filtered(base, 0), inner, limit, out, spare)?;
         filtering.apply(&mut out.buf, 1, false);

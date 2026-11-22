@@ -286,11 +286,16 @@ pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
     // Positions in the decoded data: past the address space (32-bit targets), too large here.
     let place = |v: u64| usize::try_from(v).map_err(|_| Error::TooLarge);
     let mut tables = Vec::with_capacity(count);
+    // Each field checked as it is read: a limit of 0 or a page size's log outside 12..=16 is
+    // corrupt before the fields after it are read.
     for _ in 0..count {
-        let (start, limit, gap) = (place(raw()?)?, place(raw()?)?, place(raw()?)?);
-        let page_log = raw()?;
+        let (start, limit) = (place(raw()?)?, place(raw()?)?);
+        if limit == 0 {
+            return Err(Error::Corrupt);
+        }
+        let gap = place(raw()?)?;
         let slots = start.checked_add(limit).and_then(|e| e.checked_add(gap)).ok_or(Error::TooLarge)?;
-        let page_log = u32::try_from(page_log).map_err(|_| Error::Corrupt)?;
+        let page_log = u32::try_from(raw()?).ok().filter(|l| PAGE_LOGS.contains(l)).ok_or(Error::Corrupt)?;
         tables.push(Table { start, limit, slots, page_log });
     }
     Ok((tables, &delta[used..]))

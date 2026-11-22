@@ -529,7 +529,9 @@ struct Header {
     inner: usize,
 }
 
-fn header(delta: &[u8]) -> Result<Header, Error> {
+/// The header of a delta of this layer, each field checked as it is read: the new length against
+/// the decode's `limit` before the run table (FORMAT.md, Errors: limits).
+fn header(delta: &[u8], limit: usize) -> Result<Header, Error> {
     let mut pos = 1;
     let mut raw = || -> Result<u64, Error> {
         let (v, used) = read_varint(delta.get(pos..).ok_or(Error::Truncated)?)?;
@@ -539,6 +541,9 @@ fn header(delta: &[u8]) -> Result<Header, Error> {
     let size = |v: u64| usize::try_from(v).map_err(|_| Error::Corrupt);
     // Past the address space (32-bit targets): too large here.
     let new_len = usize::try_from(raw()?).map_err(|_| Error::TooLarge)?;
+    if new_len > limit {
+        return Err(Error::TooLarge);
+    }
     let count = size(raw()?)?;
     let mut runs = Vec::with_capacity(count.min(delta.len()));
     for _ in 0..count {
@@ -558,22 +563,19 @@ fn header(delta: &[u8]) -> Result<Header, Error> {
 
 /// The size of the data a delta of this layer rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
-    let h = header(delta)?;
+    let h = header(delta, usize::MAX)?;
     crate::layers::check_inner(crate::layers::Kind::Base64, &delta[h.inner..])?;
     Ok(h.new_len)
 }
 
 /// The inner delta of a delta of this layer.
 pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
-    Ok(&delta[header(delta)?.inner..])
+    Ok(&delta[header(delta, usize::MAX)?.inner..])
 }
 
 /// Decodes a delta of this layer against `base`.
 pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
-    let h = header(delta)?;
-    if h.new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    let h = header(delta, limit)?;
     crate::layers::check_inner(crate::layers::Kind::Base64, &delta[h.inner..])?;
     let expanded_base = expand(base, &runs(base));
     let expanded = crate::decode_one_with(&expanded_base, &delta[h.inner..], h.new_len, spare)?;

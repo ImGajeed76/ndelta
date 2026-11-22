@@ -1289,7 +1289,7 @@ const TRANSFORM_WORK: [u64; 3] = [211, 47, 12];
 /// `new` against `base`: its inner delta's, and the transforms' of both fonts' glyph data
 /// (`GLYF_WORK`).
 pub(crate) fn delta_work(base: &[u8], new: &[u8], delta: &[u8]) -> u64 {
-    let Ok((_, mode, mut inner)) = header(delta) else {
+    let Ok((_, mode, mut inner)) = header(delta, None) else {
         return u64::MAX;
     };
     let glyf = |d: &[u8]| sfnt(d).map_or(0, |s| s.glyf.1) as u64;
@@ -1375,9 +1375,15 @@ fn min_run_of(t: &[u8]) -> Option<usize> {
 
 /// Splits a font delta: the new data's length, the base's varint (whether it is transformed,
 /// and with which repeat threshold), the inner delta.
-fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
+/// The new length, the base varint and the rest of a font delta's header: each field checked as
+/// it is read, the length against the caller's `limit` (if one) before the base varint
+/// (FORMAT.md, Errors: limits).
+fn header(delta: &[u8], limit: Option<usize>) -> Result<(usize, usize, &[u8]), Error> {
     let mut r = Reader::new(delta.get(1..).ok_or(Error::Truncated)?);
     let len = r.raw()?;
+    if limit.is_some_and(|limit| u64::try_from(limit).is_ok_and(|limit| len > limit)) {
+        return Err(Error::TooLarge);
+    }
     // Checked as read, so that a value kept for later versions is that on any target.
     let base = r.raw()?;
     if base == 1 || base > V2_MODE as u64 + 1 {
@@ -1392,13 +1398,13 @@ fn header(delta: &[u8]) -> Result<(usize, usize, &[u8]), Error> {
 /// The length of the data a font delta rebuilds.
 pub(crate) fn decoded_len(delta: &[u8]) -> Result<usize, Error> {
     crate::layers::check_inner(crate::layers::Kind::Font, inner(delta)?)?;
-    Ok(header(delta)?.0)
+    Ok(header(delta, None)?.0)
 }
 
 /// The inner delta of a font delta (after version 2's glyph map, read without the base: the
 /// map's length is its syntax's).
 pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
-    let (_, base, inner) = header(delta)?;
+    let (_, base, inner) = header(delta, None)?;
     if base < V2_MODE {
         return Ok(inner);
     }
@@ -1408,10 +1414,9 @@ pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.
 pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
-    let (len, base_run, inner) = header(delta)?;
-    if len > limit {
-        return Err(Error::TooLarge);
-    }
+    // The caller's limit, if one is set ("any size" is `usize::MAX`: a length past the address
+    // space is too large after the header, so a reserved base value reads alike on every target).
+    let (len, base_run, inner) = header(delta, (limit != usize::MAX).then_some(limit))?;
     if base_run >= V2_MODE {
         return decode_v2(base, inner, len, base_run - V2_MODE + 2, spare);
     }
@@ -1474,7 +1479,7 @@ mod tests {
         for (base, ok) in [(0, true), (1, false), (2, true), (3, true), (4, true), (5, true), (6, false), (200, false)] {
             let mut delta = vec![FONT_BYTE, 10];
             write_varint(&mut delta, base);
-            let header = header(&delta);
+            let header = header(&delta, None);
             assert_eq!(header.is_ok(), ok, "{base}");
             if !ok {
                 assert_eq!(header, Err(Error::UnsupportedVersion), "{base}");
@@ -1745,7 +1750,7 @@ mod tests {
         g[100] = glyphs(9, 2, 3).pop().unwrap();
         let new = font(&g, false);
         let delta = crate::encode_one(&base, &new, crate::Options::level(5));
-        let (len, base_run, inner) = header(&delta).unwrap();
+        let (len, base_run, inner) = header(&delta, None).unwrap();
         assert!(base_run < V2_MODE && len == new.len(), "a version 1 delta of the font");
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
         for declared in [len + 1, len + 1000] {

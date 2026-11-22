@@ -270,9 +270,7 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// result): the rows' delta `rows` decoded against the base's rows, each table filled with
 /// rows in shortest form to its exact length.
 pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error> {
-    if !rows.first().is_some_and(|&b| crate::is_core(b)) {
-        return Err(Error::Corrupt);
-    }
+    crate::core_inner(rows)?;
     let found = tables(out);
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.

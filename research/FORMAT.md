@@ -44,17 +44,18 @@ layer's by its length.
 **Order.** Where a delta breaks more than one rule, the error is that of the first check its
 decoders make, in this order. Each layer reads its header field by field (a field cut short is
 truncated where it is read, a value is checked as it is read), compares its declared length with the
-limit (too large) at the point its section names, walks its inner delta's grammar ("Layers inside
+limit (too large) as soon as that length is read, walks its inner delta's grammar ("Layers inside
 layers"), does its own work on the base, decodes its inner delta (whose errors are its own) and
-checks what it rebuilds. The limit is compared right after the length is read in a core delta's
-header (a splice: after its header bits), level 0 and the word layer (after the size difference),
-the container layer (after `new_len`, before the manifest) and a zstd frame (after its frame
-header); after the whole header in the font layer (after the base value) and the base64 layer (after
-the run table). An inner delta that is absent (the layer's header ends the delta) is truncated,
-except where it must be a core delta (ordinary filters, filter 10, the word layer): that check comes
-first and finds no core delta (corrupt). A nested layer of a kind already open counts only once its
-header reads: a container inside a container whose header does not read is refused for its header
-(truncated, unsupported version), not by the grammar. The sections give each layer's order.
+checks what it rebuilds. So in every layer the limit is compared right after the length is
+read: in a core delta's header (a splice: after its header bits), level 0 and the word layer (after the size difference),
+the container layer (after `new_len`, before the manifest), the font layer (after the length,
+before the base value, where the caller set a limit: see "Font layer"), the base64 layer (after
+`new_len`, before the run table) and a zstd frame (after its frame header). An inner delta that is
+absent (the layer's header ends the delta) is truncated everywhere, where it must be a core delta
+too (ordinary filters, filter 10, the word layer, filter 14's rows): its first byte is read past
+the end. A nested layer of a kind already open is refused by its first byte (for filters 5, 8 and
+14, its filter number) before its header is read: corrupt, even where that header does not read
+(a container inside a container whose header is cut short). The sections give each layer's order.
 
 ## First byte
 
@@ -134,7 +135,14 @@ archive entry's delta is checked as any inner delta, with the kinds open above i
 the core-only rule of an ordinary filter or the word layer is about the delta it wraps (a
 segmented core delta may be one) and does not reach into that delta's archive entries. Where a
 core-only layer wraps a delta whose first byte is not a core delta's (a value kept for later
-versions or retired included), that is the grammar's: corrupt. A delta of an archive entry whose
+versions or retired included), that is the grammar's: corrupt. Where a layer's inner delta has
+no bytes at all (the delta cut short after the layer's header), the walk stops there as at a
+header that does not read, and the layer's decoder finds it truncated (it reads the first byte
+past the end), core-only layers included. A layer's kind is held against the kinds open above
+it by its first byte (and, for filters, its filter number) before its header is read: a layer of
+an open kind is corrupt even where its header does not read (a font layer inside a font layer
+with a base varint kept for later versions, a base64 layer inside base64 cut after its first
+byte). A delta of an archive entry whose
 first byte is kept for later versions or retired passes the walk and is refused when the entry
 is decoded (unsupported version). Decoders walk each layer's inner delta before they decode it,
 and decode a segmented delta's entries in order, so a fault an earlier entry meets is named
@@ -2039,12 +2047,12 @@ new data, see filter 16), then the inner delta of the filtered new data against 
 core delta, except for filters 5, 8 and 14, whose inner deltas are as their sections and "Layers
 inside layers" say (filter 5 holds a container delta after its own header). Decoders read the filter
 number (retired or kept for later versions: unsupported version) and, with 16, the two offsets; then
-filter 5 its maps and the container delta ("Version 3"); filter 8 its tables, the inner delta's
-grammar, the inner delta, then the tables against the result; filter 14 its rows delta's length
+filter 5 its maps and the container delta ("Version 3"); filter 8 its tables (field by field, as its
+section says), the inner delta's grammar, the inner delta, then the tables against the result; filter 14 its rows delta's length
 (past the delta: truncated), the inner delta's grammar, the inner delta, then the rows delta (a core
-delta, else corrupt), decoded against the base's rows, and the tables rebuilt; filter 10 its maps'
+delta: absent, truncated; another first byte, corrupt), decoded against the base's rows, and the tables rebuilt; filter 10 its maps'
 length (past the delta: truncated) and the maps against the base, then the inner delta, which must
-be a core delta (else, and where it is absent, corrupt); the other filters that the inner delta is a
+be a core delta (absent: truncated; another first byte: corrupt); the other filters that the inner delta is a
 core delta (as filter 10), then the inner delta against the filtered base, then the filter undone.
 Decoding: filter the base, decode the inner delta against it, and undo the filter on the result,
 which has the length the inner delta gives. Both filters leave the headers they read unchanged, so
@@ -2252,7 +2260,10 @@ so the result finds the same table. With filter 1, 6, 7 or 11 (filter 16 plus it
 this filter first, then the other; undone the other first.
 
 **Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table four
-varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), then the inner delta: any delta
+varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), each checked as it is read
+(a `limit` of 0 or a `page_log` outside 12 to 16 is corrupt before the fields after it are read;
+`start + limit + gap` past what the decoder can address is too large after `gap`), then the inner
+delta: any delta
 of this format against the same base except another filter 8 one (its first bytes `0x20` and varint
 8 are refused) or another the grammar of layers inside layers refuses. Decoding: decode the inner
 delta; in its result, table `k` has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots =
@@ -2282,7 +2293,9 @@ indices, rising, of the tables taken among the result's call-site tables), then 
 rows. Decoding: decode the inner delta; list the call-site tables of the result and of the base;
 decode the rows' delta against the base's rows (at most 10 + the sum over the result's tables of 4
 times their length plus 10 bytes); write the rows into the taken tables in order, each filled
-exactly to its end, the rows ending with the last. Else the delta is corrupt.
+exactly to its end, the rows ending with the last. Else the delta is corrupt. The rows' delta's
+first byte is checked when the rows are decoded, after the inner delta (a rows' delta of no
+bytes is truncated, another first byte corrupt), so a fault of the inner delta is named first.
 
 *Call-site tables* of a little-endian ELF64 file (`7F 45 4C 46 02 01`, section headers and their
 names as for filter 11): the first sections named `.eh_frame` and `.gcc_except_table`, each with
@@ -2549,7 +2562,7 @@ new data*, which is, for each entry in order, `gap` bytes as they are and `plain
 text; then the rest of the new data as it is; then every entry's extra bytes, concatenated in
 manifest order (`extra` bytes each; a plain text reaching into them is corrupt). Decoders check
 in this order (filter 5 first reads its own fields, then this from the first byte): the first
-byte (`0x40`, else corrupt); the flags (bits kept for later versions: unsupported version; a
+byte (`0x40`; none at all, filter 5's maps ending the delta: truncated; else corrupt); the flags (bits kept for later versions: unsupported version; a
 feature left out: missing feature); `new_len`, then the limit (too large); the manifest, entry by
 entry and field by field (a kind byte retired or kept for later versions: unsupported version; a
 kind its flag does not allow: corrupt); the skip list; the inner delta's grammar; the base's
@@ -2844,9 +2857,9 @@ written as declared, of any decoded length (0 writes nothing) and any line lengt
 (where `padded`) counted in the characters cut into lines. A decoder checks only that the separator
 is 0 exactly when the line length is 0, that each run lies within the decoded new data and that the
 result has `new_len` bytes (corrupt otherwise; a separator kept for later versions is an unsupported
-version). In order: `new_len`, `count`, the runs field by field (a separator kept for later
-versions, or one that is 0 where the line length is not or the other way, as read), then the limit
-(too large), the inner delta's grammar, the base's runs (found by the scan), the inner delta (at
+version). In order: `new_len`, then the limit (too large), `count`, the runs field by field (a separator
+kept for later versions, or one that is 0 where the line length is not or the other way, as read),
+the inner delta's grammar, the base's runs (found by the scan), the inner delta (at
 most `new_len` bytes; its own errors), each run placed, and the length. Today `padded` is taken also
 where the length makes no padding, and a run of 0 bytes, or 0 runs, are taken (part of the pending
 decision on canonical forms, D15). The encoder uses the layer from level 2 when runs make up at
@@ -2884,8 +2897,8 @@ data against the rewritten base. The decoder rewrites the base, decodes the inne
 word of that rank (a rank without a word is refused), the escape and the next byte that byte, any
 other byte itself. The result must be `new_len` bytes. All of these refusals are corrupt, as is an
 escape or a prefix with no byte after it (the inner delta's own errors are its own). In order: the
-size difference, the limit (too large), the inner delta, which must be a core delta (else, and where
-it is absent, corrupt), the base's code bytes and dictionary (fewer than 16 code bytes, or no word
+size difference, the limit (too large), the inner delta, which must be a core delta (absent: truncated;
+another first byte: corrupt), the base's code bytes and dictionary (fewer than 16 code bytes, or no word
 twice: corrupt), the inner delta decoded, and the read-back. Today a decoder takes any byte after
 the escape, a code byte or not (whether it must be one is part of the pending decision on canonical
 forms, D15).
@@ -2982,8 +2995,12 @@ transformed new data against the transformed base (or the base as it is). The de
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
 to the transformed new data and turns that back into the font, which must be exactly the length
 declared (in version 2 as well; a font of another length is corrupt). Encoders write 0, 2 or 3 here,
-and 4 or 5 where version 2 (below) comes out smaller. Decoders check in this order: the length,
-the base value (1 or above 5: unsupported version), then the limit (too large); in version 1 the
+and 4 or 5 where version 2 (below) comes out smaller. Where the caller set an output limit, the
+length is held against it as soon as it is read, before the base value (too large). With no limit
+set, a length past what the decoder can address is too large only after the base value, so a value
+kept for later versions there reads alike on every target. Decoders check in this order: the
+length and the caller's limit (too large), the base value (1 or above 5: unsupported version), a
+length past the address space (too large); in version 1 the
 base transformed (where the value is 2 or 3; a base the transform does not take: corrupt), the
 inner delta's grammar, the inner delta, then the font turned back and its length; in version 2
 the base read as a font (corrupt if it is not one), the glyph map against its glyph count, the

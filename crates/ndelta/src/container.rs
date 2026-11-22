@@ -2534,8 +2534,10 @@ pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]),
         pos = end;
         next = k.checked_add(1).ok_or(Error::Corrupt)?;
     }
+    // The container delta: none at all is the delta cut short after the maps (truncated).
     match delta.get(pos..) {
         Some(rest) if is_layer(rest) => Ok((pairs, rest)),
+        Some([]) => Err(Error::Truncated),
         _ => Err(Error::Corrupt),
     }
 }

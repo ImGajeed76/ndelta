@@ -815,9 +815,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
     }
     let inner = inner(delta)?;
     // The inner delta is a core delta (the layer is not nested).
-    if !inner.first().is_some_and(|&b| crate::is_core(b)) {
-        return Err(Error::Corrupt);
-    }
+    crate::core_inner(inner)?;
     let (dict, rewritten_base) = Dict::new(base).ok_or(Error::Corrupt)?;
     // Each byte of the new data takes at most two of the rewritten text.
     let rewritten = crate::decode_one_with(&rewritten_base, inner, len.saturating_mul(2), spare)?;
