@@ -522,3 +522,10 @@ fn range_coded_streams_end_exactly() {
         assert_eq!(decoded(b"", delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{delta:x?}");
     }
 }
+
+/// `decode_mapped_mut` maps a delta cut short inside filter 8 to `Truncated`, as the other
+/// entry points do (review 3, finding 4: it gave a raw `UnexpectedEof`).
+#[test]
+fn mapped_filter8_cut_short_is_truncated() {
+    assert_eq!(decoded(&[0x55; 248], &[0x20, 0x08, 0x00, 0xda], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
+}

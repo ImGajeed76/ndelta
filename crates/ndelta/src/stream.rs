@@ -1375,7 +1375,7 @@ pub fn decode_mapped_mut(base: &mut [u8], delta: &[u8], mut out: impl Write, opt
         let (delta, check) = check::split(delta).map_err(invalid)?;
         let mut decode = |out: &mut dyn Write| {
             if delta.first() == Some(&filter::FILTER_BYTE) {
-                return decode_filtered_whole(base, delta, out, options.limit());
+                return truncated(decode_filtered_whole(base, delta, out, options.limit()));
             }
             truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, options.limit(), None))
         };
