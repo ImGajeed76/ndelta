@@ -830,6 +830,52 @@ pub(crate) fn cost_cat(c: usize) {
 mod tests {
     use super::*;
 
+    /// The end check fixes every byte of a stream for the bits it decodes (review 5, row 4, said
+    /// it proved nothing once 4 or more bytes are read past the end): one byte of an encoder's
+    /// stream changed so that every decision stays as it was is refused, for every byte and
+    /// several changes of it. (A stream that decodes other operations to the same data is a
+    /// different coding, not a different end.)
+    #[test]
+    fn a_value_outside_the_interval_is_refused_at_the_end() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut same, mut streams) = (0, 0);
+        for _ in 0..400 {
+            let count = 40 + usize::try_from(next() % 400).unwrap_or(0);
+            let prob = 1 + u32::try_from(next() % u64::from(PROB_ONE - 1)).unwrap_or(0);
+            let bits: Vec<bool> = (0..count).map(|_| next() % u64::from(PROB_ONE) >= u64::from(prob)).collect();
+            let mut enc = Encoder::new(Vec::new());
+            for &bit in &bits {
+                enc.bit_at(prob, bit);
+            }
+            let stream = enc.finish(0);
+            let decode = |data: &[u8]| {
+                let mut dec = Decoder::new(data);
+                let got: Vec<bool> = (0..count).map(|_| dec.bit_at(prob)).collect();
+                (got, dec.ended())
+            };
+            assert_eq!(decode(&stream), (bits.clone(), true));
+            streams += 1;
+            for j in 0..stream.len() {
+                for delta in [1u8, 2, 0x10, 0x80] {
+                    let mut other = stream.clone();
+                    other[j] = other[j].wrapping_add(delta);
+                    let (got, ended) = decode(&other);
+                    if got == bits {
+                        same += 1;
+                        assert!(!ended, "byte {j} + {delta} of {stream:x?} passed");
+                    }
+                }
+            }
+        }
+        assert!(streams == 400 && same > 0, "{same}");
+    }
+
     #[test]
     fn settled_fine_probabilities_are_exactly_those_a_zero_leaves() {
         for count in 0..=FINE_LIMIT {

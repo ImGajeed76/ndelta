@@ -224,7 +224,10 @@ exactly when, its operations decoded: the decoder has read `t` bytes past the st
 `t <= 8`; the stream's last byte is not 0 unless `t = 8` (or the stream is empty); and the last
 four bytes it read (those past the end as 0), as a big-endian number `v`, equal the final value
 above modulo 2^32 for `low = (v - code) mod 2^32` and the decoder's `code` and `range` at that
-point. Otherwise the delta is corrupt. (The separated layout's operation stream and the fast
+point. Otherwise the delta is corrupt. For the operations decoded, this makes the stream exactly
+the encoder's bytes (the last four bytes read, past the end as 0, pin the final value; with
+`code < range`, which the test implies, it lies in the interval); another stream that decodes
+other operations to the same data is a different coding, not a different end. (The separated layout's operation stream and the fast
 layout's decision stream end alike.) Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
 at 1/16. All operation probabilities start from trained priors (`priors.rs`).
 
