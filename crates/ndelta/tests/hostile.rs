@@ -500,3 +500,25 @@ fn zstd_blocks_stay_within_the_content_size() {
         }
     }
 }
+
+/// A range-coded stream ends exactly as the encoder ends one (review 3, finding 3: the decoder
+/// having read to the end let 1-4 arbitrary bytes follow, as the encoder trims at least 3 zero
+/// bytes it reads past the end, and up to 8 zeros): no byte may follow a real delta's stream, nor
+/// a zero the encoder would have trimmed, nor can an empty stream hold any byte.
+#[test]
+fn range_coded_streams_end_exactly() {
+    let base = text(6, 3000);
+    let mut new = base.clone();
+    new.splice(20_000..20_300, text(7, 30));
+    for level in 3..=6 {
+        let delta = ndelta::encode_with(&base[..], &new[..], ndelta::Options::level(level));
+        assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap(), new);
+        for tail in [&[0x01u8][..], &[0xff], &[0], &[0, 0], &[0; 9], &[0xde, 0xad], &[0xde, 0xad, 0xbe], &[0xde, 0xad, 0xbe, 0xef]] {
+            assert!(decoded(&base, &[&delta[..], tail].concat(), ndelta::DecodeOptions::default()).is_err(), "level {level} {tail:x?}");
+        }
+    }
+    // Inline and separated layouts of nothing, followed by bytes.
+    for delta in [&[0x02u8, 0xde, 0xad, 0xbe, 0xef][..], &[0x02, 0xde], &[0x02, 0], &[0x06, 0, 0, 0xde, 0xad, 0xbe, 0xef]] {
+        assert_eq!(decoded(b"", delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{delta:x?}");
+    }
+}

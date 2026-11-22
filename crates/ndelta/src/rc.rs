@@ -756,11 +756,26 @@ impl<'a> Decoder<'a> {
         value
     }
 
-    /// Whether the decoder has read every byte of its stream: it reads exactly the bytes the
-    /// encoder writes ([`Encoder::finish`] trims only zeros it reads past the end), so where the
-    /// last symbol leaves bytes unread they follow the stream and the delta is corrupt.
+    /// Whether the stream, its last symbol decoded, ends exactly as [`Encoder::finish`] ends one:
+    /// the decoder reads as many bytes as the encoder wrote before trimming, so the bytes it read
+    /// past the end are the zeros trimmed (at most `PADDING`, all of the trailing zeros unless
+    /// that many); and the last four bytes it read are the final value `finish` picks, the one in
+    /// the interval with the most trailing zero bytes (the interval's low end is that value less
+    /// the code). Nothing else is the end of a stream: other bytes there are corrupt.
     pub(crate) fn ended(&self) -> bool {
-        self.pos >= self.data.len()
+        let Some(trimmed) = self.pos.checked_sub(self.data.len()) else { return false };
+        if trimmed > PADDING || (trimmed < PADDING && self.data.last() == Some(&0)) {
+            return false;
+        }
+        let byte = |k: usize| u32::from(self.pos.checked_sub(k).and_then(|i| self.data.get(i)).copied().unwrap_or(0));
+        let value = byte(4) << 24 | byte(3) << 16 | byte(2) << 8 | byte(1);
+        let low = u64::from(value.wrapping_sub(self.code));
+        let high = low + u64::from(self.range);
+        [32u32, 24, 16, 8, 0]
+            .into_iter()
+            .map(|shift| (low + (1 << shift) - 1) & !((1 << shift) - 1))
+            .find(|&v| v < high)
+            .is_some_and(|v| v & u64::from(u32::MAX) == u64::from(value))
     }
 
     /// True once the decoder has consumed more padding than any valid stream needs.
