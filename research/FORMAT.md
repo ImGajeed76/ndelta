@@ -46,15 +46,15 @@ decoders make, in this order. Each layer reads its header field by field (a fiel
 truncated where it is read, a value is checked as it is read), compares its declared length with the
 limit (too large) as soon as that length is read, walks its inner delta's grammar ("Layers inside
 layers"), does its own work on the base, decodes its inner delta (whose errors are its own) and
-checks what it rebuilds. So in every layer the limit is compared right after the length is
-read: in a core delta's header (a splice: after its header bits), level 0 and the word layer (after the size difference),
-the container layer (after `new_len`, before the manifest), the font layer (after the length,
-before the base value, where the caller set a limit: see "Font layer"), the base64 layer (after
-`new_len`, before the run table) and a zstd frame (after its frame header). An inner delta that is
-absent (the layer's header ends the delta) is truncated everywhere, where it must be a core delta
-too (ordinary filters, filter 10, the word layer, filter 14's rows): its first byte is read past
-the end. A nested layer of a kind already open is refused by its first byte (for filters 5, 8 and
-14, its filter number) before its header is read: corrupt, even where that header does not read
+checks what it rebuilds. So in every layer the limit is compared right after the length is read: in
+a core delta's header (a splice: after its header bits), level 0 and the word layer (after the size
+difference), the container layer (after `new_len`, before the manifest), the font layer (after the
+length, before the base value, where the caller set a limit: see "Font layer"), the base64 layer
+(after `new_len`, before the run table) and a zstd frame (after its frame header). An inner delta
+that is absent (the layer's header ends the delta) is truncated everywhere, where it must be a core
+delta too (ordinary filters, filter 10, the word layer, filter 14's rows): its first byte is read
+past the end. A nested layer of a kind already open is refused by its first byte (for filters 5, 8
+and 14, its filter number) before its header is read: corrupt, even where that header does not read
 (a container inside a container whose header is cut short). The sections give each layer's order.
 
 ## First byte
