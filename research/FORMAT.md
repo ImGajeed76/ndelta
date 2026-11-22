@@ -208,11 +208,20 @@ versions, never a change to these.
 
 ## Inline layout (adaptive)
 
-An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities, the
-stream trimmed after the last needed byte, missing bytes read as zero; the delta, or its
-segment's body, ends with the stream: when the last operation is decoded the decoder must have
-read every byte of it, or the delta is corrupt; the separated layout's operations alike).
-Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
+An adaptive binary range coder (LZMA-style carry propagation, 12-bit probabilities). The delta,
+or its segment's body, ends with the stream, and the stream ends exactly as the encoder ends
+it (`rc::Encoder::finish`): after the last operation, with the coder's interval `[low, low +
+range)`, the final value is `round_up(low, 2^s)` for the first `s` of 32, 24, 16, 8, 0 for
+which that is below `low + range` (the interval's point with the most trailing zero bytes);
+it is flushed by five byte shifts with carry propagation, the stream's first byte (always 0,
+the empty initial cache) is left out, and then zero bytes at its end are dropped, up to 8 of
+them (none past its start). A decoder reads bytes past the end as 0. So a stream is valid
+exactly when, its operations decoded: the decoder has read `t` bytes past the stream's end with
+`t <= 8`; the stream's last byte is not 0 unless `t = 8` (or the stream is empty); and the last
+four bytes it read (those past the end as 0), as a big-endian number `v`, equal the final value
+above modulo 2^32 for `low = (v - code) mod 2^32` and the decoder's `code` and `range` at that
+point. Otherwise the delta is corrupt. (The separated layout's operation stream and the fast
+layout's decision stream end alike.) Each probability carries a 4-bit update count and adapts at rate `1/(count + 1.5)`, settling
 at 1/16. All operation probabilities start from trained priors (`priors.rs`).
 
 Per position: a copy flag in a context of the last two operation classes and the class of
