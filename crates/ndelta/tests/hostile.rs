@@ -641,3 +641,18 @@ fn fast_streams_end_at_their_first_bit() {
     }
     assert!(fast > 0);
 }
+
+/// Segmented stream decoders name a delta's first fault whatever their thread count (review 4,
+/// finding 3: on two threads they read entries ahead and named a later entry cut short before an
+/// earlier entry's fault).
+#[test]
+fn segmented_streams_name_the_first_fault_on_any_thread_count() {
+    for (delta, expected) in [
+        (&[0x8a, 0xcc, 0xed, 0x01, 0x10, 0x00, 0x0e, 0x01, 0x02, 0x00, 0x00, 0x3d][..], ndelta::Error::UnsupportedVersion),
+        (&[0xca, 0xf7, 0xee, 0x01, 0x10, 0x00, 0x12, 0x01, 0x02, 0x00, 0x06, 0x00, 0x00], ndelta::Error::Corrupt),
+    ] {
+        for threads in [1, 2, 8] {
+            assert_eq!(decoded(b"", delta, ndelta::DecodeOptions::default().threads(threads)), Err(expected), "{delta:x?} {threads}");
+        }
+    }
+}

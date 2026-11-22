@@ -1553,6 +1553,29 @@ fn decode_ahead(threads: usize, segment: usize) -> usize {
 /// to `out` in order (the workers hashing the pages of `sign` in them). With `release`, the
 /// bodies are a mapped delta's ([`Source::Mapped`]): each is given back once decoded, and the
 /// decoders give back the parts they have read for the last time as they go.
+/// The first segments of `segments`, read ahead of decoding while enough of them (twice the
+/// threads that may decode them) to say how long a segment takes; their work; and the fault that
+/// stopped the reading, if one did.
+fn read_ahead<'a>(
+    next: &mut impl FnMut() -> io::Result<Option<Segment<'a>>>,
+    segments: usize,
+    sign: Option<&Signing>,
+) -> (VecDeque<Segment<'a>>, u64, Option<io::Error>) {
+    let cap = crate::decode_thread_cap(segments);
+    let (mut first, mut work) = (VecDeque::new(), 0);
+    while cap > 1 && first.len() < segments.min(2 * cap) {
+        match next() {
+            Ok(Some(job)) => {
+                work += crate::segment_work(job.1, &job.2, job.3) + hash_work(sign, job.3);
+                first.push_back(job);
+            }
+            Ok(None) => break,
+            Err(e) => return (first, work, Some(e)),
+        }
+    }
+    (first, work, None)
+}
+
 fn decode_in_order<'a>(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
@@ -1561,19 +1584,18 @@ fn decode_in_order<'a>(
     sign: Option<&Signing>,
     release: bool,
 ) -> io::Result<()> {
-    // The first segments, read ahead, say how long a segment takes to decode.
-    let cap = crate::decode_thread_cap(segments);
-    let mut first = VecDeque::new();
-    let mut work = 0;
-    while cap > 1 && first.len() < segments.min(2 * cap) {
-        let Some(job) = next()? else { break };
-        work += crate::segment_work(job.1, &job.2, job.3) + hash_work(sign, job.3);
-        first.push_back(job);
-    }
+    // The first segments, read ahead, say how long a segment takes to decode. A fault met in
+    // reading is named in its place, after the segments before it are decoded (as one thread
+    // meets it), here and below.
+    let (mut first, work, mut failed) = read_ahead(&mut next, segments, sign);
     let threads = crate::decode_threads(segments, (first.len(), work));
-    let mut next = move || match first.pop_front() {
-        Some(job) => Ok(Some(job)),
-        None => next(),
+    let mut next = move || match (first.pop_front(), failed.take()) {
+        (Some(job), failed_later) => {
+            failed = failed_later;
+            Ok(Some(job))
+        }
+        (None, Some(e)) => Err(e),
+        (None, None) => next(),
     };
     // Long base copies are left out of the decoded segments and written from the base, as
     // level 0's pieces (unless the workers hash the pages: they need the bytes).
@@ -1609,10 +1631,12 @@ fn decode_in_order<'a>(
         let mut workers = 0;
         let mut ready = std::collections::BTreeMap::new();
         let (mut sent, mut written, mut more, mut at) = (0, 0, true, 0);
+        let mut failed = None;
         loop {
             while more && sent - written < ahead {
-                match next()? {
-                    Some(job) => {
+                match next().map_err(|e| failed = Some(e)) {
+                    Err(()) | Ok(None) => more = false,
+                    Ok(Some(job)) => {
                         if workers < threads {
                             workers += 1;
                             let (queue, results) = (&queue, results.clone());
@@ -1653,11 +1677,10 @@ fn decode_in_order<'a>(
                         sent += 1;
                         at += len;
                     }
-                    None => more = false,
                 }
             }
             if written == sent {
-                break;
+                return failed.map_or(Ok(()), Err);
             }
             while !ready.contains_key(&written) {
                 let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
@@ -1669,7 +1692,6 @@ fn decode_in_order<'a>(
             buffers.give(part.buf);
             written += 1;
         }
-        Ok(())
     })
 }
 
