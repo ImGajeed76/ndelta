@@ -101,7 +101,7 @@ const FLAG_CLASSES: usize = 4;
 const BINARY_CLASSES: usize = 5;
 
 /// [`BINARY_CLASSES`] of each byte value.
-const BINARY_CLASS: [u8; 256] = {
+pub(crate) const BINARY_CLASS: [u8; 256] = {
     let mut classes = [4; 256];
     let mut b = 0;
     while b < 256 {
@@ -1710,7 +1710,7 @@ const X86_JCC: u8 = 2;
 const X86_RIP_MODRM: u8 = 4;
 const X86_RIP_OP: u8 = 8;
 
-const X86: [u8; 256] = {
+pub(crate) const X86: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut b = 0;
     while b < 256 {
@@ -1882,7 +1882,7 @@ pub(crate) fn x86_slot(data: &[u8], i: usize) -> u8 {
 pub(crate) struct X86State(u8);
 
 /// The next distance to an opcode `d` (1-4) bytes back, after one more byte; 0 beyond 4.
-const X86_FARTHER: [u8; 8] = [0, 2, 3, 4, 0, 0, 0, 0];
+pub(crate) const X86_FARTHER: [u8; 8] = [0, 2, 3, 4, 0, 0, 0, 0];
 
 impl X86State {
     /// The state after byte `b`.
@@ -1950,7 +1950,7 @@ pub(crate) const fn earlier_class(b: u8) -> u16 {
 }
 
 /// [`earlier_class`] of every byte: a lookup, as branches on text bytes are mispredicted.
-const EARLIER_CLASS: [u16; 256] = {
+pub(crate) const EARLIER_CLASS: [u16; 256] = {
     let mut classes = [2; 256];
     let mut b = 0;
     while b < 256 {

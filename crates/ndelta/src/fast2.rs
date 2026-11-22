@@ -74,8 +74,8 @@ const CLASSES: usize = 5;
 /// Contexts: runs by the last copy's kind and the byte before; sources as in the fast layout;
 /// lengths by kind, a repeated target distance apart; literals by the byte before, the first
 /// after a copy by the byte after its source (256 more).
-const CONTEXTS: [usize; WORD_GROUPS] = [6 * CLASSES, 7, 7, 512, 1];
-const ALPHABETS: [usize; WORD_GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256, RANK_CODES];
+pub(crate) const CONTEXTS: [usize; WORD_GROUPS] = [6 * CLASSES, 7, 7, 512, 1];
+pub(crate) const ALPHABETS: [usize; WORD_GROUPS] = [LEN_CODES, SRC_CODES, LEN_CODES, 256, RANK_CODES];
 
 /// A group's alphabet in a delta with dictionary words or without.
 const fn alphabet(group: usize, words: bool) -> usize {
@@ -103,7 +103,7 @@ fn class(b: u8) -> usize {
 
 /// [`class`] of every byte: a lookup, as branches on text bytes mispredict (a tenth of a
 /// copy-dense decode).
-const CLASS: [u8; 256] = {
+pub(crate) const CLASS: [u8; 256] = {
     let mut classes = [4u8; 256];
     let mut b = 0;
     while b < 256 {

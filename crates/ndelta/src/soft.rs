@@ -31,7 +31,7 @@ const HALVE_AT: u32 = 1 << 16;
 
 /// Byte classes: lower case, upper case, digit, space or tab, newline, high, other.
 #[allow(clippy::cast_possible_truncation)] // bytes
-static CLASS: [u8; 256] = {
+pub(crate) static CLASS: [u8; 256] = {
     let mut c = [6u8; 256];
     let mut b = 0;
     while b < 256 {
@@ -108,7 +108,7 @@ impl Candidates<'_> {
 
 /// [`CLASS`] times the classes.
 #[allow(clippy::cast_possible_truncation)]
-static CLASS7: [u8; 256] = {
+pub(crate) static CLASS7: [u8; 256] = {
     let mut c = [0u8; 256];
     let mut b = 0;
     while b < 256 {

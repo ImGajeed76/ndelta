@@ -10,7 +10,7 @@ use crate::rc::{PROB_BITS, Prob};
 
 /// Points of the logistic function `4096 / (1 + e^-x)` at `x` = −16 … 16 (in 1/8 steps of the
 /// stretched domain's 1/256 units, every 128).
-const SQUASH_POINTS: [i32; 33] = [
+pub(crate) const SQUASH_POINTS: [i32; 33] = [
     1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047, 2549, 2994, 3348,
     3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089, 4092, 4093, 4094,
 ];
@@ -98,7 +98,7 @@ const APM_POINTS: usize = 33;
 const APM_CELLS: usize = 256 * APM_POINTS;
 /// The APM's starting values: the probabilities at its points (×16).
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
-const APM_START: [u16; APM_POINTS] = {
+pub(crate) const APM_START: [u16; APM_POINTS] = {
     let mut row = [0u16; APM_POINTS];
     let mut j = 0;
     while j < APM_POINTS {

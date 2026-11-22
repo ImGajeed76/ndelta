@@ -1921,7 +1921,7 @@ fn class_in(base: &[u8], start: usize, q: usize, end: usize) -> usize {
 
 /// The bytes that can come right before a reference field: E8, E9, the second byte of a
 /// conditional jump, and RIP-relative `ModRM` bytes.
-const FIELD_LEAD: [bool; 256] = {
+pub(crate) const FIELD_LEAD: [bool; 256] = {
     let mut lead = [false; 256];
     let mut b = 0;
     while b < 256 {

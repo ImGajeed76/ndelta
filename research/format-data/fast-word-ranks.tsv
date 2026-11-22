@@ -1,0 +1,34 @@
+# The fast layout's rank codes of dictionary words and their frequencies; with the escape's 1 they sum to 1024.
+# columns: rank code, frequency
+0	6
+1	11
+2	5
+3	10
+4	4
+5	4
+6	7
+7	8
+8	3
+9	4
+10	2
+11	1
+12	1
+13	3
+14	4
+15	3
+16	18
+17	17
+18	31
+19	24
+20	50
+21	47
+22	71
+23	61
+24	103
+25	74
+26	125
+27	73
+28	95
+29	62
+30	68
+31	28

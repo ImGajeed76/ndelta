@@ -503,8 +503,8 @@ const RUNS_GROUP: usize = 0;
 const SOURCES_GROUP: usize = 1;
 const LENGTHS_GROUP: usize = 2;
 const LITERALS_GROUP: usize = 3;
-const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_SYMBOLS, COPY_LEN_CODES, 256];
-const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
+pub(crate) const ALPHABETS: [usize; GROUPS] = [LEN_CODES, SRC_SYMBOLS, COPY_LEN_CODES, 256];
+pub(crate) const ESCAPE_BITS: [u32; GROUPS] = [LEN_ESC_BITS, SRC_ESC_BITS, LEN_ESC_BITS, LIT_ESC_BITS];
 
 /// A symbol or raw bits, before tables are chosen, in 8 bytes ([`Kind`] unpacked): a coding's
 /// items were most of its memory (several per operation, one per literal outside the
@@ -865,7 +865,7 @@ pub(crate) fn log2_of() -> &'static [f64] {
 }
 
 /// Contexts per group.
-const CONTEXTS: [usize; GROUPS] = [6, 7, 6, LITERAL_CONTEXTS];
+pub(crate) const CONTEXTS: [usize; GROUPS] = [6, 7, 6, LITERAL_CONTEXTS];
 
 /// Tables a delta brings for itself: one for a whole group, or some for single contexts.
 #[derive(Default)]
@@ -1227,9 +1227,9 @@ const FIELD_GROUP: usize = GROUPS;
 /// Field groups: field kinds, list indexes, byte differences, and (where fields are placed
 /// by gaps) gaps.
 const FIELD_GROUPS: usize = 4;
-const FIELD_ALPHABETS: [usize; FIELD_GROUPS] =
+pub(crate) const FIELD_ALPHABETS: [usize; FIELD_GROUPS] =
     [crate::fast_approx::FIELD_SYMBOLS, 1 << 7, 256, crate::fast_approx::GAP_SYMBOLS];
-const FIELD_CONTEXTS: [usize; FIELD_GROUPS] = [
+pub(crate) const FIELD_CONTEXTS: [usize; FIELD_GROUPS] = [
     crate::fast_approx::FIELD_CONTEXTS,
     crate::fast_approx::INDEX_CONTEXTS,
     crate::fast_approx::DIFF_CONTEXTS,
@@ -3281,7 +3281,7 @@ fn read_approx<'a>(
 const NO_ENTRY: u32 = 0xffff;
 
 /// Where each field group's contexts start among the flat decoding states.
-const FIELD_OFFSETS: [usize; FIELD_GROUPS] = [
+pub(crate) const FIELD_OFFSETS: [usize; FIELD_GROUPS] = [
     0,
     FIELD_CONTEXTS[0],
     FIELD_CONTEXTS[0] + FIELD_CONTEXTS[1],

@@ -33,7 +33,7 @@ fn too_long(len: usize) -> bool {
 /// rarest in text first. Printable ASCII never does: new text often brings a character the
 /// base lacks, and each costs an escape.
 #[allow(clippy::cast_possible_truncation)] // byte values
-const CODE_ORDER: [u8; 158] = {
+pub(crate) const CODE_ORDER: [u8; 158] = {
     let mut order = [0u8; 158];
     let mut n = 0;
     let mut b = 0usize;

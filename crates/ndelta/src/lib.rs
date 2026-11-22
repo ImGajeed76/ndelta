@@ -122,6 +122,8 @@ mod tune;
 mod trace;
 #[cfg(all(test, feature = "std"))]
 mod frozen;
+#[cfg(all(test, feature = "std", feature = "cm", feature = "words"))]
+mod format_data;
 mod phases;
 // Also with `std` alone: the stream encoder walks zip headers (and does nothing with them
 // without the `containers` feature).

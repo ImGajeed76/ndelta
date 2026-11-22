@@ -324,7 +324,7 @@ const LIT_SLOTS: usize = 256 * if X86_SLOTS > 5 { X86_SLOTS } else { 5 };
 const MIX_CLASSES: usize = 5;
 
 /// [`MIX_CLASSES`] of each byte value.
-const MIX_CLASS: [u8; 256] = {
+pub(crate) const MIX_CLASS: [u8; 256] = {
     let mut classes = [4; 256];
     let mut b = 0;
     while b < 256 {

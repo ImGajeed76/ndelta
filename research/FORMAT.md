@@ -201,31 +201,36 @@ Which layouts have words, and how they say so: the inline layout behind model fl
 fast layout's two forms by a group mode and an entry count (below); deltas without words are as
 they were before there was a dictionary.
 
-**Built-in data.** The dictionary, the fast layout's tables, its dictionary words' frequencies
-the literal prior and the operation model's priors are part of the format, byte for byte; deltas
-name no version of them. Their files as of 2026-11-22 (the numbers in the `.rs` files are the
-data, their comments not):
+**Built-in data.** The dictionary, the fast layout's tables, its dictionary words' frequencies,
+the literal prior, the operation model's priors and the smaller tables below are part of the
+format, byte for byte; deltas name no version of them. They are published as plain text in
+`research/format-data` (its README gives each file's form), dated 2026-11-23:
 
 | file | sha256 |
 |---|---|
-| `crates/ndelta/src/dict.bin` | `a17daf6806b39cb4b9a456b4047b282032ca5b6eaf03f5633811d80f4ca4d574` |
-| `crates/ndelta/src/lit_prior.pack` | `53e951bd1910a71209d6bc1aea1199efad0786d1f97b5f98c68aa273e911f4eb` |
-| `crates/ndelta/src/lit_prior_common.bin` | `9023ba0d4c1e1c3413fd998f30fa4929c6c0efb17e2342137d81521ba4530a08` |
-| `crates/ndelta/src/fast_tables.rs` | `36e30871dbed01220be1f026d343a7d219d9e826420c7dc70b0e49e02f6e79cd` |
-| `crates/ndelta/src/fast_words.rs` | `529eefdb49863c2d555013f27aa3b33fd6e0a4a199301e4e96ee07c3366f990c` |
-| `crates/ndelta/src/priors.rs` | `c1161faedc6c41c924d8b54727c90af22011279d0218b2e1144e239df3042428` |
+| `research/format-data/dictionary.tsv` | `da6a51d4d776733fcbb22cd278bbb4c8f4457b8f17af29509db679443a26a133` |
+| `research/format-data/operation-priors.tsv` | `99dbe40fb7ea1a406310f116e5d5d31ee1c1f34a139d3d27b3ea8019f86e5a0b` |
+| `research/format-data/literal-prior.tsv` | `0c996124f9322c10b3ca567bdf1cd8e610277749f1c1a02d2e4e7d86b4649d7f` |
+| `research/format-data/literal-prior-common.tsv` | `fdde76bd5001419dbce062199c815572599ab513a14c42f53dcf5001e740d839` |
+| `research/format-data/fast-literal-contexts.tsv` | `066166488fede4f5fe883c72775dd16d5205ff1f0cbd543790ffad086d0bf1e5` |
+| `research/format-data/fast-frequencies.tsv` | `cb4eb012aea26134500e4b2ed61d8b5067e41f99f8c9a8cee6fb13e21b1cd584` |
+| `research/format-data/fast-word-frequencies.tsv` | `54c20e7ed589b7b46416c674456cac102ff0c912c6b1c1a09340e9d2c4f0faff` |
+| `research/format-data/fast-word-ranks.tsv` | `5638680502b010d40ca330a727a96ad388d5435659c7715b0e9dcd7a590462e4` |
+| `research/format-data/small-tables.tsv` | `673c09c2de0461c400e6e10977dd645ba6057fa6c5b40320ab5bcec9469d1ce6` |
 
-Smaller tables live in the decoder's code, where this document does not list their values;
-they are the format as the source at the freeze tag has them: the byte classes of the inline
-and separated models (`codec.rs`: `BINARY_CLASS`, `EARLIER_CLASS`, `X86`, `X86_FARTHER`), of
-soft sources (`soft.rs`: `CLASS`, `CLASS7`), of the mixed literal model (`model.rs`:
-`MIX_CLASS`) and of the fast layout's second form (`fast2.rs`: `CLASS`, `CONTEXTS`,
-`ALPHABETS`); the fast layout's groups (`fast.rs`: `ALPHABETS`, `ESCAPE_BITS`, `CONTEXTS`,
-`FIELD_ALPHABETS`, `FIELD_CONTEXTS`, `FIELD_OFFSETS`); the record fields of approximate copies
-(`approx.rs`: `FIELD_LEAD`); context mixing's squash points and APM start (`cm.rs`:
-`SQUASH_POINTS`, `APM_START`); the word layer's code order (`words.rs`: `CODE_ORDER`). The frozen
-corpus decodes through each. Data trained again later takes a new table set behind a new first
-byte or the inline model values kept for later versions, never a change to these.
+The decoder holds its own copies (packed; `dict.bin`, `lit_prior.pack`, `lit_prior_common.bin`,
+`fast_tables.rs`, `fast_words.rs`, `priors.rs` and constants in the modules below), and a test
+holds the files above, and this table, to them byte for byte. The smaller tables are in
+`small-tables.tsv`, named by the source's module and constant: the byte classes of the inline
+and separated models (`codec.BINARY_CLASS`, `codec.EARLIER_CLASS`, `codec.X86`,
+`codec.X86_FARTHER`), of soft sources (`soft.CLASS`, `soft.CLASS7`), of the mixed literal model
+(`model.MIX_CLASS`) and of the fast layout's second form (`fast2.CLASS`, `fast2.CONTEXTS`,
+`fast2.ALPHABETS`); the fast layout's groups (`fast.ALPHABETS`, `fast.ESCAPE_BITS`,
+`fast.CONTEXTS`, `fast.FIELD_ALPHABETS`, `fast.FIELD_CONTEXTS`, `fast.FIELD_OFFSETS`); the record
+fields of approximate copies (`approx.FIELD_LEAD`); context mixing's squash points and APM start
+(`cm.SQUASH_POINTS`, `cm.APM_START`); the word layer's code order (`words.CODE_ORDER`). Data
+trained again later takes a new table set behind a new first byte or the inline model values
+kept for later versions, never a change to these.
 
 ## Inline layout (adaptive)
 
