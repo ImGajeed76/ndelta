@@ -68,10 +68,25 @@ enum Expect {
 struct Case {
     name: String,
     history: bool,
-    inputs: Vec<Vec<u8>>,
+    /// The inputs: one base, or a history's versions, each whole or (`d:` in CASES) as the delta
+    /// that rebuilds it after those before it.
+    inputs: Vec<(bool, Vec<u8>)>,
     delta: Vec<u8>,
     expect: Expect,
     needs: Vec<String>,
+    /// For a refused delta, what `decoded_len` and `describe` answer (they read the layers'
+    /// headers, not the data inside, so a delta refused for its data may have a length).
+    headers: Option<(String, String)>,
+}
+
+impl Case {
+    fn base(&self) -> &[u8] {
+        self.inputs.first().map_or(&[][..], |i| &i.1)
+    }
+
+    fn history(&self) -> Vec<Version<'_>> {
+        self.inputs.iter().map(|(delta, v)| if *delta { Version::Delta(v) } else { Version::Data(v) }).collect()
+    }
 }
 
 fn error(text: &str) -> Error {
@@ -95,8 +110,9 @@ fn cases() -> Vec<Case> {
     all.iter()
         .map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
-            assert_eq!(f.len(), 6, "{line}");
-            let inputs = if f[2] == "-" { Vec::new() } else { f[2].split(',').map(data).collect() };
+            assert!(f.len() == 6 || f.len() == 7, "{line}");
+            let input = |name: &str| name.strip_prefix("d:").map_or_else(|| (false, data(name)), |name| (true, data(name)));
+            let inputs = if f[2] == "-" { Vec::new() } else { f[2].split(',').map(input).collect() };
             let expect = if let Some(e) = f[4].strip_prefix("error=") {
                 Expect::Refused(error(e))
             } else if let Some(file) = f[4].strip_prefix("new=") {
@@ -107,7 +123,11 @@ fn cases() -> Vec<Case> {
                 Expect::Data(None, sha.to_string(), len.parse().unwrap())
             };
             let needs = if f[5] == "-" { Vec::new() } else { f[5].split(',').map(ToString::to_string).collect() };
-            Case { name: f[0].to_string(), history: f[1] == "history", inputs, delta: data(f[3]), expect, needs }
+            let headers = f.get(6).map(|h| {
+                let (len, describe) = h.strip_prefix("headers=").and_then(|h| h.split_once('/')).unwrap_or_else(|| panic!("{line}"));
+                (len.to_string(), describe.to_string())
+            });
+            Case { name: f[0].to_string(), history: f[1] == "history", inputs, delta: data(f[3]), expect, needs, headers }
         })
         .collect()
 }
@@ -139,7 +159,7 @@ fn everywhere(case: &Case, decoder: &mut crate::Decoder, chunk: usize) -> Vec<(&
     let threads = |n| DecodeOptions::default().threads(n);
     let mut out = Vec::new();
     if case.history {
-        let history: Vec<Version> = case.inputs.iter().map(|v| Version::Data(v)).collect();
+        let history = case.history();
         out.push(("decode", crate::decode(&history[..], &case.delta)));
         out.push(("1 thread", crate::decode_with(&history[..], &case.delta, threads(1))));
         out.push(("8 threads", crate::decode_with(&history[..], &case.delta, threads(8))));
@@ -148,7 +168,7 @@ fn everywhere(case: &Case, decoder: &mut crate::Decoder, chunk: usize) -> Vec<(&
         out.push(("Chain", crate::Chain::after(&history, crate::Options::default(), threads(0)).and_then(|mut c| c.read(&case.delta, threads(0)))));
         return out;
     }
-    let base = case.inputs.first().map_or(&[][..], Vec::as_slice);
+    let base = case.base();
     out.push(("decode", crate::decode(base, &case.delta)));
     out.push(("1 thread", crate::decode_with(base, &case.delta, threads(1))));
     out.push(("8 threads", crate::decode_with(base, &case.delta, threads(8))));
@@ -188,41 +208,92 @@ fn frozen_files_are_as_stored() {
 /// delta needs says it is missing.
 #[test]
 fn frozen_deltas_decode_everywhere() {
+    let cases = cases();
     let mut decoder = crate::Decoder::new();
     let mut failures = Vec::new();
-    for (k, case) in cases().iter().enumerate() {
-        let missing: Vec<&str> = FEATURES.iter().filter(|(f, on)| !on && case.needs.iter().any(|n| n == f)).map(|f| f.0).collect();
+    for (k, case) in cases.iter().enumerate() {
+        let missing = missing(case);
+        let back = crate::describe(0, &case.delta).map_or(1, |d| d.2);
         for (how, got) in everywhere(case, &mut decoder, 1 + k % 5) {
-            let name = &case.name;
             // A chain keeps the versions its encoder looks at (an API policy, not the format):
-            // a delta reaching further back needs them given.
-            if how == "Chain" && matches!(got, Err(Error::NeedsEarlier(_))) {
+            // a delta reaching further back is refused with the count it needs, nearer it decodes.
+            if how == "Chain" && back > crate::history_window(crate::Options::default()) && got == Err(Error::NeedsEarlier(back)) {
                 continue;
             }
-            let fine = if missing.is_empty() {
-                match (&case.expect, &got) {
-                    (Expect::Data(Some(new), _, _), Ok(got)) => got == new,
-                    (Expect::Data(None, sha, len), Ok(got)) => got.len() == *len && hex(&ndelta_sha256::sha256(got)) == *sha,
-                    (Expect::Refused(e), Err(got)) => got == e,
-                    _ => false,
-                }
-            } else {
-                matches!(got, Err(Error::MissingFeature(f)) if missing.contains(&f))
-            };
-            if !fine {
-                failures.push(std::format!("{name} ({how}): {:?}{}", got.map(|d| d.len()), if missing.is_empty() { String::new() } else { std::format!(" without {missing:?}") }));
+            if !answers(case, &missing, &got) {
+                failures.push(std::format!("{} ({how}): {:?}{}", case.name, got.map(|d| d.len()), if missing.is_empty() { String::new() } else { std::format!(" without {missing:?}") }));
             }
         }
-        if let (true, false, Expect::Data(_, _, len)) = (case.needs.is_empty() || FEATURES.iter().all(|f| f.1), case.history, &case.expect) {
-            let base = case.inputs.first().map_or(0, Vec::len);
-            if crate::decoded_len(base, &case.delta) != Ok(*len) {
-                failures.push(std::format!("{} (decoded_len): {:?}", case.name, crate::decoded_len(base, &case.delta)));
-            }
+        failures.extend(headers(case, &missing));
+    }
+    // A decoder that keeps memory from earlier decodes answers alike whatever came before: the
+    // cases again, in the other order.
+    let mut decoder = crate::Decoder::new();
+    for case in cases.iter().rev() {
+        let mut buf = Vec::new();
+        let got = if case.history {
+            decoder.decode_into(&case.history()[..], &case.delta, DecodeOptions::default(), &mut buf)
+        } else {
+            decoder.decode_into(case.base(), &case.delta, DecodeOptions::default(), &mut buf)
+        };
+        if !answers(case, &missing(case), &got.map(|()| buf)) {
+            failures.push(std::format!("{} (Decoder, cases in reverse)", case.name));
         }
     }
     // All of them at once, so that an intended change of an error kind (before the freeze) is
     // one look at the list.
     assert!(failures.is_empty(), "{} frozen decodes differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The features `case` needs that this build leaves out.
+fn missing(case: &Case) -> Vec<&'static str> {
+    FEATURES.iter().filter(|(f, on)| !on && case.needs.iter().any(|n| n == f)).map(|f| f.0).collect()
+}
+
+/// Whether `got` is the case's answer: its new data or its error, or a missing feature it needs.
+fn answers(case: &Case, missing: &[&str], got: &Result<Vec<u8>, Error>) -> bool {
+    if !missing.is_empty() {
+        return matches!(got, Err(Error::MissingFeature(f)) if missing.contains(f));
+    }
+    match (&case.expect, got) {
+        (Expect::Data(Some(new), _, _), Ok(got)) => got == new,
+        (Expect::Data(None, sha, len), Ok(got)) => got.len() == *len && hex(&ndelta_sha256::sha256(got)) == *sha,
+        (Expect::Refused(e), Err(got)) => got == e,
+        _ => false,
+    }
+}
+
+/// `decoded_len` and `describe`, which read the layers' headers: for a delta decoded, its length
+/// (after a history, from the last version, or the versions it needs) and a description naming
+/// the versions it needs; for a refused one, the answers stored with it.
+fn headers(case: &Case, missing: &[&str]) -> Vec<String> {
+    if !missing.is_empty() {
+        return Vec::new();
+    }
+    let base_len = case.inputs.last().map_or(0, |i| if i.0 { 0 } else { i.1.len() });
+    let len = crate::decoded_len(base_len, &case.delta);
+    let described = crate::describe(base_len, &case.delta);
+    let mut wrong = Vec::new();
+    match (&case.expect, &case.headers) {
+        (Expect::Data(_, _, new_len), _) => {
+            let back = described.as_ref().map_or(0, |d| d.2);
+            let expected = if back == 1 { Ok(*new_len) } else { Err(Error::NeedsEarlier(back)) };
+            // Inputs given as deltas have no length to read from: only the description counts.
+            let len_known = case.inputs.last().is_none_or(|i| !i.0);
+            if described.is_err() || (len_known && len != expected) {
+                wrong.push(std::format!("{} (decoded_len, describe): {len:?}, {:?}", case.name, described.map(|d| d.2)));
+            }
+        }
+        (Expect::Refused(_), Some((want_len, want_describe))) => {
+            let shown = |r: Result<usize, Error>| r.map_or_else(|e| std::format!("{e:?}"), |_| "Ok".to_string());
+            let (got_len, got_describe) = (shown(len), shown(described.map(|d| d.2)));
+            if got_len != *want_len || got_describe != *want_describe {
+                wrong.push(std::format!("{} (decoded_len, describe): headers={got_len}/{got_describe}", case.name));
+            }
+        }
+        (Expect::Refused(_), None) => wrong.push(std::format!("{}: no headers= answers stored", case.name)),
+    }
+    wrong
 }
 
 /// Every value the decoder accepts (VALUES) is read by some stored delta, and no stored delta
@@ -246,10 +317,9 @@ fn every_accepted_value_has_a_frozen_delta() {
         let one = DecodeOptions::default().threads(1);
         let (decoded, values) = crate::trace::recording(|| {
             if case.history {
-                let history: Vec<Version> = case.inputs.iter().map(|v| Version::Data(v)).collect();
-                crate::decode_with(&history[..], &case.delta, one)
+                crate::decode_with(&case.history()[..], &case.delta, one)
             } else {
-                crate::decode_with(case.inputs.first().map_or(&[][..], Vec::as_slice), &case.delta, one)
+                crate::decode_with(case.base(), &case.delta, one)
             }
         });
         assert!(decoded.is_ok(), "{}", case.name);

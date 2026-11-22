@@ -1,5 +1,6 @@
 # The frozen corpus's cases, one a line, tab-separated: name, kind (one: against one base; history:
-# after the versions listed, oldest first), the stored inputs (- for none), the delta, what it decodes to
+# after the versions listed, oldest first, each whole or with d: the delta that rebuilds it after those
+# before it), the stored inputs (- for none), the delta, what it decodes to
 # (new=FILE, sha256=HEX,len=N, or error=KIND as Error's Debug form) and the cargo features it needs (- for
 # none). Files ending in .z are zlib-compressed. Append only: a stored case never changes.
 empty-base.L5-check	one	x-e3b0c44298fc1c14	empty-base.L5-check.delta	new=x-dc516da7304c6b66	-
@@ -316,3 +317,6 @@ format-md.L1	one	x-4f715da13bde2108.z	format-md.L1.delta	sha256=cadee481b727ac26
 format-md.L3	one	x-4f715da13bde2108.z	format-md.L3.delta	sha256=cadee481b727ac26acb5936c4221ddcb6f3f0edf8e3e755fdc38b2ad63ea805f,len=137185	-
 format-md.L5	one	x-4f715da13bde2108.z	format-md.L5.delta	sha256=cadee481b727ac26acb5936c4221ddcb6f3f0edf8e3e755fdc38b2ad63ea805f,len=137185	words
 format-md.L6	one	x-4f715da13bde2108.z	format-md.L6.delta	sha256=cadee481b727ac26acb5936c4221ddcb6f3f0edf8e3e755fdc38b2ad63ea805f,len=137185	cm,words
+chain.L1-true-5.as-deltas	history	d:chain.L1-true-0.delta,d:chain.L1-true-1.delta,d:chain.L1-true-2.delta,d:chain.L1-true-3.delta,d:chain.L1-true-4.delta	chain.L1-true-5.delta	new=x-471f527c538e0578	-
+chain.L1-true-4.mixed	history	x-347cfc0e447a7451,d:chain.L1-true-1.delta,x-7bcdf5cddc5b37b5,d:chain.L1-true-3.delta	chain.L1-true-4.delta	new=x-347cfc0e447a7451	-
+chain.L3-true-3.as-deltas	history	d:chain.L3-true-0.delta,d:chain.L3-true-1.delta,d:chain.L3-true-2.delta	chain.L3-true-3.delta	new=x-99f210d1dda2677b	-

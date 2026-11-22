@@ -1373,11 +1373,15 @@ fn slowdown_charge(len: usize, time: u64, other: u64, price: usize) -> usize {
 }
 
 /// The size of the data `delta` rebuilds from a base of `base_len` bytes, read from its header.
+/// It reads the headers of every layer, not the data inside them: a delta that decoding refuses
+/// for its data (a check value, a stream's own bytes, bytes after its end) may still have a
+/// length here.
 ///
 /// # Errors
 ///
-/// Returns an error if the header is malformed, or a layer inside it is one the format does not
-/// allow there (FORMAT.md, "Layers inside layers").
+/// Returns an error if a header is malformed, or a layer inside it is one the format does not
+/// allow there (FORMAT.md, "Layers inside layers"), or [`Error::NeedsEarlier`] for a delta made
+/// after more versions than one.
 pub fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error> {
     let delta = check::split(delta)?.0;
     layers::check_delta(delta, false)?;

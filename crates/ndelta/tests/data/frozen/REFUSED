@@ -1,107 +1,109 @@
 # Deltas the decoder refuses, one a line as in CASES, with the error each gets (Error's Debug form) and the
-# features a build needs to read as far as the refused value (one without them says which it misses).
+# features a build needs to read as far as the refused value (one without them says which it misses), and
+# what decoded_len and describe answer (headers=LEN/DESCRIBE: Ok, or the error; they read the layers'
+# headers, not the data inside, so a delta refused for its data has a length).
 # Values kept for later versions or retired give UnsupportedVersion, values wrong where they stand Corrupt.
-refuse-tag-00.refuse	one	x-c798508a981dc0d0	refuse-tag-00.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-10.refuse	one	x-c798508a981dc0d0	refuse-tag-10.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-30.refuse	one	x-c798508a981dc0d0	refuse-tag-30.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-d0.refuse	one	x-c798508a981dc0d0	refuse-tag-d0.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-f0.refuse	one	x-c798508a981dc0d0	refuse-tag-f0.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-18.refuse	one	x-c798508a981dc0d0	refuse-tag-18.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-28.refuse	one	x-c798508a981dc0d0	refuse-tag-28.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-98.refuse	one	x-c798508a981dc0d0	refuse-tag-98.refuse.delta	error=UnsupportedVersion	-
-refuse-tag-f8.refuse	one	x-c798508a981dc0d0	refuse-tag-f8.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-2.refuse	one	x-c798508a981dc0d0	refuse-filter-2.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-3.refuse	one	x-c798508a981dc0d0	refuse-filter-3.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-4.refuse	one	x-c798508a981dc0d0	refuse-filter-4.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-9.refuse	one	x-c798508a981dc0d0	refuse-filter-9.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-0.refuse	one	x-c798508a981dc0d0	refuse-filter-0.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-15.refuse	one	x-c798508a981dc0d0	refuse-filter-15.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-255.refuse	one	x-c798508a981dc0d0	refuse-filter-255.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-1048576.refuse	one	x-c798508a981dc0d0	refuse-filter-1048576.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-150.refuse	one	x-c798508a981dc0d0	refuse-filter-150.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-33.refuse	one	x-c798508a981dc0d0	refuse-filter-33.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-135.refuse	one	x-c798508a981dc0d0	refuse-filter-135.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-21.refuse	one	x-c798508a981dc0d0	refuse-filter-21.refuse.delta	error=UnsupportedVersion	-
-refuse-filter-24.refuse	one	x-c798508a981dc0d0	refuse-filter-24.refuse.delta	error=UnsupportedVersion	-
-refuse-checked-in-filter.refuse	one	x-c798508a981dc0d0	refuse-checked-in-filter.refuse.delta	error=Corrupt	-
-refuse-checked-in-history.refuse	one	x-c798508a981dc0d0	refuse-checked-in-history.refuse.delta	error=Corrupt	-
-refuse-checked-short-1.refuse	one	x-c798508a981dc0d0	refuse-checked-short-1.refuse.delta	error=Truncated	-
-refuse-checked-short-2.refuse	one	x-c798508a981dc0d0	refuse-checked-short-2.refuse.delta	error=Truncated	-
-refuse-checked-short-3.refuse	one	x-c798508a981dc0d0	refuse-checked-short-3.refuse.delta	error=Truncated	-
-refuse-checked-short-4.refuse	one	x-c798508a981dc0d0	refuse-checked-short-4.refuse.delta	error=Truncated	-
-refuse-checked-short-5.refuse	one	x-c798508a981dc0d0	refuse-checked-short-5.refuse.delta	error=Truncated	-
-refuse-check-flipped.refuse	one	x-c798508a981dc0d0	refuse-check-flipped.refuse.delta	error=Mismatch	-
-refuse-check-other-base.refuse	one	x-bc8e500601819391	refuse-check-other-base.refuse.delta	error=Mismatch	-
-refuse-models-128.refuse	one	x-fb42f74695b0359e	refuse-models-128.refuse.delta	error=UnsupportedVersion	-
-refuse-models-4294967296.refuse	one	x-fb42f74695b0359e	refuse-models-4294967296.refuse.delta	error=UnsupportedVersion	-
-refuse-models-4.refuse	one	x-fb42f74695b0359e	refuse-models-4.refuse.delta	error=Corrupt	-
-refuse-models-16.refuse	one	x-fb42f74695b0359e	refuse-models-16.refuse.delta	error=Corrupt	-
-refuse-font-base-1.refuse	one	x-c798508a981dc0d0	refuse-font-base-1.refuse.delta	error=UnsupportedVersion	fonts
-refuse-font-base-6.refuse	one	x-c798508a981dc0d0	refuse-font-base-6.refuse.delta	error=UnsupportedVersion	fonts
-refuse-font-base-4294967296.refuse	one	x-c798508a981dc0d0	refuse-font-base-4294967296.refuse.delta	error=UnsupportedVersion	fonts
-refuse-base64-separator-8.refuse	one	x-c798508a981dc0d0	refuse-base64-separator-8.refuse.delta	error=UnsupportedVersion	base64
-refuse-base64-separator-8589934592.refuse	one	x-c798508a981dc0d0	refuse-base64-separator-8589934592.refuse.delta	error=UnsupportedVersion	base64
-refuse-scan-flag-512.refuse	one	x-e3b0c44298fc1c14	refuse-scan-flag-512.refuse.delta	error=UnsupportedVersion	containers
-refuse-manifest-kind-0.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-0.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-manifest-kind-2.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-2.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-manifest-kind-11.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-11.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-manifest-kind-255.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-255.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-manifest-kind-9-without-flag.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-9-without-flag.refuse.delta	error=Corrupt	containers,corrections
-refuse-zstd-release-2.refuse	one	x-e3b0c44298fc1c14	refuse-zstd-release-2.refuse.delta	error=UnsupportedVersion	containers,zstd
-refuse-corrections-version-3.refuse	one	x-e3b0c44298fc1c14	refuse-corrections-version-3.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-corrections-way-2.refuse	one	x-e3b0c44298fc1c14	refuse-corrections-way-2.refuse.delta	error=UnsupportedVersion	containers,corrections
-refuse-zlib-tool-14.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-tool-14.refuse.delta	error=UnsupportedVersion	containers
-refuse-zlib-tool-15.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-tool-15.refuse.delta	error=UnsupportedVersion	containers
-refuse-zlib-pieces-2.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-pieces-2.refuse.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-0.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-0.refuse.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-2.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-2.refuse.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-4.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-4.refuse.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-255.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-255.refuse.delta	error=UnsupportedVersion	containers
-refuse-segmented-trailing.refuse	one	x-a0f179faea37a8b7.z	refuse-segmented-trailing.refuse.delta	error=Corrupt	-
-refuse-reference-needs-earlier.refuse	one	x-c798508a981dc0d0	refuse-reference-needs-earlier.refuse.delta	error=NeedsEarlier(3)	-
-refuse-grammar-base64-checked	one	x-e3b0c44298fc1c14	refuse-grammar-base64-checked.delta	error=Corrupt	base64
-refuse-grammar-base64-reference	one	x-e3b0c44298fc1c14	refuse-grammar-base64-reference.delta	error=Corrupt	base64
-refuse-grammar-base64-twice	one	x-e3b0c44298fc1c14	refuse-grammar-base64-twice.delta	error=Corrupt	base64
-refuse-grammar-font-checked	one	x-e3b0c44298fc1c14	refuse-grammar-font-checked.delta	error=Corrupt	fonts
-refuse-grammar-font-reference	one	x-e3b0c44298fc1c14	refuse-grammar-font-reference.delta	error=Corrupt	fonts
-refuse-grammar-font-twice	one	x-e3b0c44298fc1c14	refuse-grammar-font-twice.delta	error=Corrupt	fonts
-refuse-grammar-words-checked	one	x-e3b0c44298fc1c14	refuse-grammar-words-checked.delta	error=Corrupt	words
-refuse-grammar-words-reference	one	x-e3b0c44298fc1c14	refuse-grammar-words-reference.delta	error=Corrupt	words
-refuse-grammar-words-twice	one	x-e3b0c44298fc1c14	refuse-grammar-words-twice.delta	error=Corrupt	words
-refuse-grammar-container-checked	one	x-e3b0c44298fc1c14	refuse-grammar-container-checked.delta	error=Corrupt	containers
-refuse-grammar-container-reference	one	x-e3b0c44298fc1c14	refuse-grammar-container-reference.delta	error=Corrupt	containers
-refuse-grammar-container-twice	one	x-e3b0c44298fc1c14	refuse-grammar-container-twice.delta	error=Corrupt	containers
-refuse-grammar-codesign-checked	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-checked.delta	error=Corrupt	-
-refuse-grammar-codesign-reference	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-reference.delta	error=Corrupt	-
-refuse-grammar-codesign-twice	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-twice.delta	error=Corrupt	-
-refuse-grammar-call-sites-checked	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-checked.delta	error=Corrupt	-
-refuse-grammar-call-sites-reference	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-reference.delta	error=Corrupt	-
-refuse-grammar-call-sites-twice	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-twice.delta	error=Corrupt	-
-refuse-grammar-codesign-in-call-sites	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-in-call-sites.delta	error=Corrupt	-
-refuse-grammar-reference-in-simple-filter	one	x-e3b0c44298fc1c14	refuse-grammar-reference-in-simple-filter.delta	error=Corrupt	-
-refuse-grammar-checked-in-filter-5	one	x-e3b0c44298fc1c14	refuse-grammar-checked-in-filter-5.delta	error=Corrupt	containers
-refuse-grammar-history-in-reference	history	x-e3b0c44298fc1c14,x-e3b0c44298fc1c14	refuse-grammar-history-in-reference.delta	error=Corrupt	-
-refuse-level0-tail-past-base	one	x-ba7816bf8f01cfea	refuse-level0-tail-past-base.delta	error=Corrupt	-
-refuse-level0-tail-past-base-8-mib	one	x-ba7816bf8f01cfea	refuse-level0-tail-past-base-8-mib.delta	error=Corrupt	-
-refuse-level0-trailing-zero	one	x-ba7816bf8f01cfea	refuse-level0-trailing-zero.delta	error=Corrupt	-
-refuse-level0-trailing-garbage	one	x-ba7816bf8f01cfea	refuse-level0-trailing-garbage.delta	error=Corrupt	-
-refuse-fast-empty-trailing-zero	one	x-ba7816bf8f01cfea	refuse-fast-empty-trailing-zero.delta	error=Corrupt	-
-refuse-fast-empty-trailing-garbage	one	x-ba7816bf8f01cfea	refuse-fast-empty-trailing-garbage.delta	error=Corrupt	-
-refuse-range-coded-trailing-L1	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L1.delta	error=Corrupt	-
-refuse-range-coded-trailing-L3	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L3.delta	error=Corrupt	-
-refuse-range-coded-trailing-L4	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L4.delta	error=Corrupt	-
-refuse-zstd-frame-skippable	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable.delta	error=Corrupt	zstd
-refuse-zstd-frame-skippable-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable-in-codesign.delta	error=Corrupt	zstd
-refuse-zstd-frame-sizeless	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless.delta	error=Corrupt	zstd
-refuse-zstd-frame-sizeless-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless-in-codesign.delta	error=Corrupt	zstd
-refuse-zstd-frame-dictionary	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary.delta	error=Corrupt	zstd
-refuse-zstd-frame-dictionary-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary-in-codesign.delta	error=Corrupt	zstd
-refuse-segment-body-past-cap	one	x-e3b0c44298fc1c14	refuse-segment-body-past-cap.delta.z	error=Corrupt	-
-refuse-splice-count-past-64-bits	one	x-e3b0c44298fc1c14	refuse-splice-count-past-64-bits.delta	error=Corrupt	-
-refuse-varint-12-bytes	one	x-e3b0c44298fc1c14	refuse-varint-12-bytes.delta	error=Corrupt	-
-refuse-varint-past-64-bits	one	x-e3b0c44298fc1c14	refuse-varint-past-64-bits.delta	error=Corrupt	-
-refuse-varint-cut	one	x-e3b0c44298fc1c14	refuse-varint-cut.delta	error=Truncated	-
-refuse-glyph-map-past-63-bits	one	x-e3b0c44298fc1c14	refuse-glyph-map-past-63-bits.delta	error=Corrupt	fonts
-refuse-remap-kind-0-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-0-past-streams.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-4-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-4-past-streams.delta	error=UnsupportedVersion	containers
-refuse-remap-kind-99-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-99-past-streams.delta	error=UnsupportedVersion	containers
+refuse-tag-00.refuse	one	x-c798508a981dc0d0	refuse-tag-00.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-10.refuse	one	x-c798508a981dc0d0	refuse-tag-10.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-30.refuse	one	x-c798508a981dc0d0	refuse-tag-30.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-d0.refuse	one	x-c798508a981dc0d0	refuse-tag-d0.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-f0.refuse	one	x-c798508a981dc0d0	refuse-tag-f0.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-18.refuse	one	x-c798508a981dc0d0	refuse-tag-18.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-28.refuse	one	x-c798508a981dc0d0	refuse-tag-28.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-98.refuse	one	x-c798508a981dc0d0	refuse-tag-98.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-tag-f8.refuse	one	x-c798508a981dc0d0	refuse-tag-f8.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-2.refuse	one	x-c798508a981dc0d0	refuse-filter-2.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-3.refuse	one	x-c798508a981dc0d0	refuse-filter-3.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-4.refuse	one	x-c798508a981dc0d0	refuse-filter-4.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-9.refuse	one	x-c798508a981dc0d0	refuse-filter-9.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-0.refuse	one	x-c798508a981dc0d0	refuse-filter-0.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-15.refuse	one	x-c798508a981dc0d0	refuse-filter-15.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-255.refuse	one	x-c798508a981dc0d0	refuse-filter-255.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-1048576.refuse	one	x-c798508a981dc0d0	refuse-filter-1048576.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-150.refuse	one	x-c798508a981dc0d0	refuse-filter-150.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-33.refuse	one	x-c798508a981dc0d0	refuse-filter-33.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-135.refuse	one	x-c798508a981dc0d0	refuse-filter-135.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-21.refuse	one	x-c798508a981dc0d0	refuse-filter-21.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-filter-24.refuse	one	x-c798508a981dc0d0	refuse-filter-24.refuse.delta	error=UnsupportedVersion	-	headers=UnsupportedVersion/UnsupportedVersion
+refuse-checked-in-filter.refuse	one	x-c798508a981dc0d0	refuse-checked-in-filter.refuse.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-checked-in-history.refuse	one	x-c798508a981dc0d0	refuse-checked-in-history.refuse.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-checked-short-1.refuse	one	x-c798508a981dc0d0	refuse-checked-short-1.refuse.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-checked-short-2.refuse	one	x-c798508a981dc0d0	refuse-checked-short-2.refuse.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-checked-short-3.refuse	one	x-c798508a981dc0d0	refuse-checked-short-3.refuse.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-checked-short-4.refuse	one	x-c798508a981dc0d0	refuse-checked-short-4.refuse.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-checked-short-5.refuse	one	x-c798508a981dc0d0	refuse-checked-short-5.refuse.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-check-flipped.refuse	one	x-c798508a981dc0d0	refuse-check-flipped.refuse.delta	error=Mismatch	-	headers=Ok/Ok
+refuse-check-other-base.refuse	one	x-bc8e500601819391	refuse-check-other-base.refuse.delta	error=Mismatch	-	headers=Ok/Ok
+refuse-models-128.refuse	one	x-fb42f74695b0359e	refuse-models-128.refuse.delta	error=UnsupportedVersion	-	headers=Ok/Ok
+refuse-models-4294967296.refuse	one	x-fb42f74695b0359e	refuse-models-4294967296.refuse.delta	error=UnsupportedVersion	-	headers=Ok/Ok
+refuse-models-4.refuse	one	x-fb42f74695b0359e	refuse-models-4.refuse.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-models-16.refuse	one	x-fb42f74695b0359e	refuse-models-16.refuse.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-font-base-1.refuse	one	x-c798508a981dc0d0	refuse-font-base-1.refuse.delta	error=UnsupportedVersion	fonts	headers=UnsupportedVersion/UnsupportedVersion
+refuse-font-base-6.refuse	one	x-c798508a981dc0d0	refuse-font-base-6.refuse.delta	error=UnsupportedVersion	fonts	headers=UnsupportedVersion/UnsupportedVersion
+refuse-font-base-4294967296.refuse	one	x-c798508a981dc0d0	refuse-font-base-4294967296.refuse.delta	error=UnsupportedVersion	fonts	headers=UnsupportedVersion/UnsupportedVersion
+refuse-base64-separator-8.refuse	one	x-c798508a981dc0d0	refuse-base64-separator-8.refuse.delta	error=UnsupportedVersion	base64	headers=UnsupportedVersion/UnsupportedVersion
+refuse-base64-separator-8589934592.refuse	one	x-c798508a981dc0d0	refuse-base64-separator-8589934592.refuse.delta	error=UnsupportedVersion	base64	headers=UnsupportedVersion/UnsupportedVersion
+refuse-scan-flag-512.refuse	one	x-e3b0c44298fc1c14	refuse-scan-flag-512.refuse.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-manifest-kind-0.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-0.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=UnsupportedVersion/UnsupportedVersion
+refuse-manifest-kind-2.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-2.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=UnsupportedVersion/UnsupportedVersion
+refuse-manifest-kind-11.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-11.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=UnsupportedVersion/UnsupportedVersion
+refuse-manifest-kind-255.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-255.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=UnsupportedVersion/UnsupportedVersion
+refuse-manifest-kind-9-without-flag.refuse	one	x-e3b0c44298fc1c14	refuse-manifest-kind-9-without-flag.refuse.delta	error=Corrupt	containers,corrections	headers=Corrupt/Corrupt
+refuse-zstd-release-2.refuse	one	x-e3b0c44298fc1c14	refuse-zstd-release-2.refuse.delta	error=UnsupportedVersion	containers,zstd	headers=Ok/Ok
+refuse-corrections-version-3.refuse	one	x-e3b0c44298fc1c14	refuse-corrections-version-3.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=Ok/Ok
+refuse-corrections-way-2.refuse	one	x-e3b0c44298fc1c14	refuse-corrections-way-2.refuse.delta	error=UnsupportedVersion	containers,corrections	headers=Ok/Ok
+refuse-zlib-tool-14.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-tool-14.refuse.delta	error=UnsupportedVersion	containers	headers=Ok/Ok
+refuse-zlib-tool-15.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-tool-15.refuse.delta	error=UnsupportedVersion	containers	headers=Ok/Ok
+refuse-zlib-pieces-2.refuse	one	x-e3b0c44298fc1c14	refuse-zlib-pieces-2.refuse.delta	error=UnsupportedVersion	containers	headers=Ok/Ok
+refuse-remap-kind-0.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-0.refuse.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-remap-kind-2.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-2.refuse.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-remap-kind-4.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-4.refuse.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-remap-kind-255.refuse	one	x-7e332b69b6014a19	refuse-remap-kind-255.refuse.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-segmented-trailing.refuse	one	x-a0f179faea37a8b7.z	refuse-segmented-trailing.refuse.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-reference-needs-earlier.refuse	one	x-c798508a981dc0d0	refuse-reference-needs-earlier.refuse.delta	error=NeedsEarlier(3)	-	headers=NeedsEarlier(3)/Ok
+refuse-grammar-base64-checked	one	x-e3b0c44298fc1c14	refuse-grammar-base64-checked.delta	error=Corrupt	base64	headers=Corrupt/Corrupt
+refuse-grammar-base64-reference	one	x-e3b0c44298fc1c14	refuse-grammar-base64-reference.delta	error=Corrupt	base64	headers=Corrupt/Corrupt
+refuse-grammar-base64-twice	one	x-e3b0c44298fc1c14	refuse-grammar-base64-twice.delta	error=Corrupt	base64	headers=Corrupt/Corrupt
+refuse-grammar-font-checked	one	x-e3b0c44298fc1c14	refuse-grammar-font-checked.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt
+refuse-grammar-font-reference	one	x-e3b0c44298fc1c14	refuse-grammar-font-reference.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt
+refuse-grammar-font-twice	one	x-e3b0c44298fc1c14	refuse-grammar-font-twice.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt
+refuse-grammar-words-checked	one	x-e3b0c44298fc1c14	refuse-grammar-words-checked.delta	error=Corrupt	words	headers=Corrupt/Corrupt
+refuse-grammar-words-reference	one	x-e3b0c44298fc1c14	refuse-grammar-words-reference.delta	error=Corrupt	words	headers=Corrupt/Corrupt
+refuse-grammar-words-twice	one	x-e3b0c44298fc1c14	refuse-grammar-words-twice.delta	error=Corrupt	words	headers=Corrupt/Corrupt
+refuse-grammar-container-checked	one	x-e3b0c44298fc1c14	refuse-grammar-container-checked.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
+refuse-grammar-container-reference	one	x-e3b0c44298fc1c14	refuse-grammar-container-reference.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
+refuse-grammar-container-twice	one	x-e3b0c44298fc1c14	refuse-grammar-container-twice.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
+refuse-grammar-codesign-checked	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-checked.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-codesign-reference	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-reference.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-codesign-twice	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-twice.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-call-sites-checked	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-checked.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-call-sites-reference	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-reference.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-call-sites-twice	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-twice.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-codesign-in-call-sites	one	x-e3b0c44298fc1c14	refuse-grammar-codesign-in-call-sites.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-reference-in-simple-filter	one	x-e3b0c44298fc1c14	refuse-grammar-reference-in-simple-filter.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-checked-in-filter-5	one	x-e3b0c44298fc1c14	refuse-grammar-checked-in-filter-5.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
+refuse-grammar-history-in-reference	history	x-e3b0c44298fc1c14,x-e3b0c44298fc1c14	refuse-grammar-history-in-reference.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-level0-tail-past-base	one	x-ba7816bf8f01cfea	refuse-level0-tail-past-base.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-level0-tail-past-base-8-mib	one	x-ba7816bf8f01cfea	refuse-level0-tail-past-base-8-mib.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-level0-trailing-zero	one	x-ba7816bf8f01cfea	refuse-level0-trailing-zero.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-level0-trailing-garbage	one	x-ba7816bf8f01cfea	refuse-level0-trailing-garbage.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-fast-empty-trailing-zero	one	x-ba7816bf8f01cfea	refuse-fast-empty-trailing-zero.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-fast-empty-trailing-garbage	one	x-ba7816bf8f01cfea	refuse-fast-empty-trailing-garbage.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-range-coded-trailing-L1	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L1.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-range-coded-trailing-L3	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L3.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-range-coded-trailing-L4	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L4.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-zstd-frame-skippable	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-skippable-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-sizeless	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-sizeless-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-dictionary	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-dictionary-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-segment-body-past-cap	one	x-e3b0c44298fc1c14	refuse-segment-body-past-cap.delta.z	error=Corrupt	-	headers=Ok/Ok
+refuse-splice-count-past-64-bits	one	x-e3b0c44298fc1c14	refuse-splice-count-past-64-bits.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-varint-12-bytes	one	x-e3b0c44298fc1c14	refuse-varint-12-bytes.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-varint-past-64-bits	one	x-e3b0c44298fc1c14	refuse-varint-past-64-bits.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-varint-cut	one	x-e3b0c44298fc1c14	refuse-varint-cut.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-glyph-map-past-63-bits	one	x-e3b0c44298fc1c14	refuse-glyph-map-past-63-bits.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt
+refuse-remap-kind-0-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-0-past-streams.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-remap-kind-4-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-4-past-streams.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
+refuse-remap-kind-99-past-streams	one	x-e3b0c44298fc1c14	refuse-remap-kind-99-past-streams.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
