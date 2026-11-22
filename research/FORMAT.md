@@ -24,6 +24,20 @@ holds such a count. A delta that declares more output than a decoder can hold an
 damaged as well may be too large to decoders that hold the whole output and corrupt or truncated
 to stream decoders, which meet the damage first.
 
+The other errors: *mismatch*, a checked delta whose data has another check value (below); *needs
+earlier*, with a count, a delta made after more versions than the decoder was given (history layer,
+below); *missing feature*, with the name of the cargo feature a decoder was built without where the
+delta needs it, at the point its decoder meets it in the order below: `containers` at a container
+layer's or filter 5's first byte, `fonts`, `base64`, `zstd` and `words` at those layers' first
+bytes, `xz`, `zstd` and `corrections` at the container header's scan flags (bits 0, 6, and 4 or 5)
+and `xz` at a manifest entry of kind 1, `jvm` at filter 5's and filter 10's maps, `cm` at the
+separated layout's model flags (bit 4, context mixing). A decoder with every feature never names
+one. **Limits:** the caller's output limit bounds the length each layer declares, checked when its
+header is read (too large) and before what follows it; the data a transforming layer rebuilds on the
+way is bounded by that layer, not by the caller's limit: the container layer's inner delta by the
+scan's plain-text limit plus the new length, the font layer's by twice its length plus 64 KiB, the
+word layer's by twice its length, the base64 layer's by its length.
+
 ## First byte
 
 A delta's first byte says what it is, by its lowest set bit, and shares the byte with what
@@ -67,7 +81,8 @@ delta "starts with the version byte", read: is a core delta.
 `0xB0`, then a delta (any other kind, from its first byte), then 4 bytes: the low 32 bits of
 XXH64 (seed 0) of the data the delta rebuilds, little-endian (the content checksum of zstd
 frames, RFC 8878). The decoder decodes the inner delta, which ends 4 bytes before the end,
-and refuses the result if its check value differs (a different base, or a damaged delta);
+and refuses the result if its check value differs (a different base, or a damaged delta) as a
+*mismatch*;
 a checked delta inside a checked delta or inside any layer is corrupt, and one shorter than 6
 bytes (its delta takes a byte at least) truncated. A history
 delta is checked as a whole (its references inside): each delta checks the version it
@@ -95,7 +110,18 @@ reading of each layer's header, before they decode an inner delta, so that no ne
 more than a fixed depth. The check refuses the grammar only: where a layer's header does not
 read (cut short, a value kept for later versions, a feature left out), it stops there, and that
 layer's decoder refuses the header in its own order; `decoded_len` reads the outermost headers
-and the grammar, not the headers below them.
+and the grammar, not the headers below them. Such a header stops the walk of its own branch only
+(the delta below it); the other archive entries of a segmented delta are still walked. An
+archive entry's delta is checked as any inner delta, with the kinds open above it still open:
+the core-only rule of an ordinary filter or the word layer is about the delta it wraps (a
+segmented core delta may be one) and does not reach into that delta's archive entries. Where a
+core-only layer wraps a delta whose first byte is not a core delta's (a value kept for later
+versions or retired included), that is the grammar's: corrupt. A delta of an archive entry whose
+first byte is kept for later versions or retired passes the walk and is refused when the entry
+is decoded (unsupported version). Decoders walk each layer's inner delta before they decode it,
+and decode a segmented delta's entries in order, so a fault an earlier entry meets is named
+before a later entry's grammar fault; `decoded_len` and `describe` walk the whole delta first
+and name the grammar fault.
 
 Encoders write a layer's inner delta with that layer, and every layer around it, switched off,
 so what they write nests at most this deep: checked delta, history, filter 8, filter 14, an
@@ -122,7 +148,14 @@ A core delta's first byte tells the two kinds apart.
     code (not less one: an empty insertion at the end is the unchanged data).
 
   At the end, the prefix is `base_len - removed`; at the start, 0. The new data is
-  `base[..prefix] + inserted + base[prefix + removed..]`. The inserted bytes must end the delta
+  `base[..prefix] + inserted + base[prefix + removed..]`. Decoders read the fields in this
+  order and check as they go: a bit past the delta's end is truncated; an Exp-Golomb code with
+  more than 62 zero bits, or a value past 64 bits, is corrupt; the removed region must lie in the
+  base (`prefix + removed <= base_len`, `removed <= base_len` at the end), checked before the
+  inserted count is read (corrupt); then the new length against the output limit (too large),
+  then the inserted bytes (missing ones: truncated; bytes after them: corrupt). The padding bits
+  are not read: today a decoder takes any value there (whether they must be 0 is part of the
+  pending decision on canonical forms, D15). The inserted bytes must end the delta
   exactly: a cut delta is refused rather than decoded short (the count costs 0.4-1.0 bytes on
   the single insertions of 119 text files, nothing on removals). (1,582 single-region edits of git histories: 4.20 header bytes each; varint fields
   took 5.15.)
@@ -842,11 +875,13 @@ The format leaves the split to the encoder. ndelta's encoder cuts segments, wind
 rounds for a fixed number of logical jobs (8), never for its worker count, so a delta does not
 depend on the thread count or the machine that wrote it (from 2026-11-12).
 
-**Archive entries.** A group whose inner layout is `2` (at least one segment) holds a changed
-archive entry: its cursor is the start of a base slice, its body a varint, the slice's length,
-then a complete delta (from its version byte on) of the group's bytes against that slice. It is
-decoded as a delta of its own against `base[cursor..cursor + length]`; encoders use it for a
-deflated zip entry whose counterpart lies in that slice, with a container-layer delta inside.
+**Archive entries.** A group whose inner layout is `2` holds a changed archive entry; unlike other
+groups it may cover a single segment (at least one, no more than are left): its cursor is the start
+of a base slice, its body a varint, the slice's length, then a complete delta (from its version byte
+on) of the group's bytes against that slice. It is decoded as a delta of its own against
+`base[cursor..cursor + length]` (its errors are its own: a first byte kept for later versions is an
+unsupported version, see "Layers inside layers"); encoders use it for a deflated zip entry whose
+counterpart lies in that slice, with a container-layer delta inside.
 
 ## Container layer (`0x40`; versions 1 and 2, `0x10` and `0x30`, retired)
 
@@ -936,13 +971,15 @@ tables of ELF and Mach-O images' exception records coded against the base's apar
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 22, 23, 27, 28,
-29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 6 or 11 plus 128 as above, or
-14), for filters 3 and 9 the maps
-(below), for filters with 16 added two varints (the offsets of Go's header in the base and in the
-new data, see filter 16), then an
-ordinary core delta
-of the filtered new data against the filtered base. Decoding: filter the base, decode the
+**Delta:** `0x20`, varint filter (1, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 22, 23, 27, 28,
+29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 6 or 11 plus 128 as above;
+the retired 2, 3, 4 and 9 and every other number are refused as an unsupported version), for
+filter 10 its maps (a varint length in bytes, then filter 3's five tables and the offset map,
+below: the length counts them all), for filters with 16 added two varints (the offsets of
+Go's header in the base and in the new data, see filter 16), then the inner delta of the
+filtered new data against the filtered base: a core delta, except for filters 5, 8 and 14,
+whose inner deltas are as their sections and "Layers inside layers" say (filter 5 holds a
+container delta after its own header). Decoding: filter the base, decode the
 inner delta against it, and undo the filter on the result, which has the length the inner
 delta gives. Both filters leave the headers they read unchanged, so the result locates the
 same ranges as the original.
@@ -1438,8 +1475,14 @@ and 8 changing how) and which manifest kinds a delta may use (bits 3 to 6); a ki
 not allow is corrupt. A stream of the new data needs no scan flag of its kind: an xz stream (kind 1)
 with none, a PNG stream (kinds 4, 6, 8) without bit 2.
 
-`0x40`, then a varint of flags, then the delta as in version 2 (with a kind byte per manifest
-entry). Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
+`0x40`, a varint of flags, a varint `new_len`, a varint `count`, then `count` manifest entries
+(a varint `gap`, a kind byte, a varint `plain`, a varint `extra`: the length of the entry's extra
+bytes), then, with bit 8, the skip list (below), then the inner delta, to the end of the delta.
+The extra bytes are not in the header: as in version 1, the inner delta rebuilds the *expanded
+new data*, which is, for each entry in order, `gap` bytes as they are and `plain` bytes of plain
+text; then the rest of the new data as it is; then every entry's extra bytes, concatenated in
+manifest order (`extra` bytes each; a plain text reaching into them is corrupt).
+Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
 deflate data starts after the header. It is a deflate stream as in version 1, with the same
@@ -1720,7 +1763,14 @@ the new data before the run since the previous run's end, decoded length, line l
 versions; 0 exactly when the line length is 0). Then a delta of the decoded new data against the
 decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data,
 then copy its bytes between runs and write each run's decoded bytes in its layout; the result must
-be `new_len` bytes. The encoder uses the layer from level 2 when runs make up at least 4096
+be `new_len` bytes. The run rules above are the scan's, of the base: the runs a delta declares
+are written as declared, of any decoded length (0 writes nothing) and any line length, the
+padding (where `padded`) counted in the characters cut into lines. A decoder checks only that
+the separator is 0 exactly when the line length is 0, that each run lies within the decoded new
+data and that the result has `new_len` bytes (corrupt otherwise; a separator kept for later
+versions is an unsupported version). Today `padded` is taken also where the length makes no
+padding, and a run of 0 bytes, or 0 runs, are taken (part of the pending decision on canonical
+forms, D15). The encoder uses the layer from level 2 when runs make up at least 4096
 characters of the new data, and only if it gives the smaller delta.
 
 ## Word layer (`0xA0`)
@@ -1739,10 +1789,10 @@ a digit is no word, and none of its parts is).
 one. Fewer than 16: the layer is refused. The first is the *escape*, the next 8 are *prefixes*
 (prefix index 0-7 in this order), the others (`m` of them) are *one-byte codes*.
 
-**Dictionary:** the words occurring at least twice in the base, ranked by occurrences
-(most first), ties by first occurrence (earliest first). Rank `r < m` is coded as the `r`-th
-one-byte code; rank `r` from `m` to `m + 2047` as prefix `(r - m) >> 8` followed by the byte
-`(r - m) & 255`. Lower ranks have no code. No word occurring twice: the layer is refused.
+**Dictionary:** the words occurring at least twice in the base, ranked by occurrences (most first),
+ties by first occurrence (earliest first). Rank `r < m` is coded as the `r`-th one-byte code; rank
+`r` from `m` to `m + 2047` as prefix `(r - m) >> 8` followed by the byte `(r - m) & 255`. Ranks from
+`m + 2048` on (the words used least) have no code. No word occurring twice: the layer is refused.
 
 **Rewriting** a text (the base, and the new data on the encoder's side): each word with a
 code is replaced by it; other words stay as they are; every other byte that is a code byte is
@@ -1753,7 +1803,10 @@ header), then a core delta (any version byte above that names a core delta) of t
 new data against the rewritten base. The decoder rewrites the base, decodes the inner delta
 (at most `2 * new_len` bytes), and reads it back: a one-byte code is its word, a prefix and
 the next byte the word of that rank (a rank without a word is refused), the escape and the
-next byte that byte, any other byte itself. The result must be `new_len` bytes.
+next byte that byte, any other byte itself. The result must be `new_len` bytes. All of these
+refusals are corrupt, as is an escape or a prefix with no byte after it (the inner delta's own
+errors are its own). Today a decoder takes any byte after the escape, a code byte or not (whether
+it must be one is part of the pending decision on canonical forms, D15).
 
 ## Level 0: raw operations (`0x50`)
 
@@ -1777,13 +1830,18 @@ copies as literals, so that a delta cut after an operation is refused.)
 
 ### In segments (`0x60`)
 
-`0x60`, the zigzagged size difference as above, a varint `count`, then for each segment a varint `len` (the bytes
-it rebuilds) and a varint `size` (the bytes of its operations), then the segments' operations
-one after another. The `len`s add up to `new_len` and the `size`s to the rest of the delta.
-Each segment's operations are as above for its own `len` bytes, all of them (no copy goes on
-past the operations), with its own cursor starting at 0, and copies from the output reach only within the segment, so segments decode independently
-(in parallel). Each must use exactly its `size` bytes. Written when level 0 parses an input in
-windows (cut for the encoder's logical jobs, not its threads; see the segmented layout).
+`0x60`, the zigzagged size difference as above, a varint `count`, then for each segment a varint
+`len` (the bytes it rebuilds) and a varint `size` (the bytes of its operations), then the segments'
+operations one after another. The `len`s add up to `new_len` and the `size`s to the rest of the
+delta. Each segment's operations are as above for its own `len` bytes, all of them (no copy goes on
+past the operations), with its own cursor starting at 0, and copies from the output reach only
+within the segment, so segments decode independently (in parallel). Each must use exactly its `size`
+bytes. A segment may be empty (`len` 0, `size` 0), and `count` 0 is the empty new data. Decoders
+check in this order: the new length against the output limit (too large); `count` at most the
+delta's length (else corrupt); the table, read whole (cut: truncated); then the sums (corrupt where
+the `len`s miss `new_len` or the `size`s the rest of the delta); then the segments, a fault named in
+segment order. Written when level 0 parses an input in windows (cut for the encoder's logical jobs,
+not its threads; see the segmented layout).
 
 
 ## zstd frame after the base (`0x90`)
@@ -1816,7 +1874,15 @@ order (nearest first). A delta starting with a reference byte (`j << 3 | 0b100`,
 against the single version `j + 2` back, and its inner delta (any delta but a history layer, a
 reference or a checked delta) follows. The byte alone (nothing after it): the new data is that
 version itself. A decoder given fewer than `b_c` versions before the delta refuses it and reports
-`b_c`; it rebuilds only the versions the delta needs, and those their deltas need.
+`b_c`; it rebuilds only the versions the delta needs, and those their deltas need. The selector
+table: `c = 0`, or a `c` larger than the delta's length in bytes, is corrupt, as is a sum past
+the address space; a table cut short is truncated. Decoders check in this order: the selectors
+(or the reference byte) and that the inner delta is not a history layer or a reference
+(corrupt); then the versions given (needs earlier); then they rebuild the versions needed, where
+a version given as a delta that reaches past the history counts from the delta being decoded
+(a version `k` back whose delta reaches `b` back from it needs `k + b`; the most over all such
+is reported); then the inner delta, with its own grammar (a checked delta inside is corrupt
+only once the versions are there). `describe` walks the whole grammar first.
 
 The encoder names version 1 back and the earlier versions (of the last 16) that hold
 content-defined fingerprints of the new data that version 1 back lacks, greedily by how many
