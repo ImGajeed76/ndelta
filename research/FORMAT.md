@@ -35,11 +35,26 @@ layer's or filter 5's first byte, `fonts`, `base64`, `zstd` and `words` at those
 bytes, `xz`, `zstd` and `corrections` at the container header's scan flags (bits 0, 6, and 4 or 5)
 and `xz` at a manifest entry of kind 1, `jvm` at filter 5's and filter 10's maps, `cm` at the
 separated layout's model flags (bit 4, context mixing). A decoder with every feature never names
-one. **Limits:** the caller's output limit bounds the length each layer declares, checked when its
-header is read (too large) and before what follows it; the data a transforming layer rebuilds on the
-way is bounded by that layer, not by the caller's limit: the container layer's inner delta by the
-scan's plain-text limit plus the new length, the font layer's by twice its length plus 64 KiB, the
-word layer's by twice its length, the base64 layer's by its length.
+one. **Limits:** the caller's output limit bounds the length each layer declares; the data a
+transforming layer rebuilds on the way is bounded by that layer, not by the caller's limit: the
+container layer's inner delta by the scan's plain-text limit plus the new length, the font
+layer's by twice its length plus 64 KiB, the word layer's by twice its length, the base64
+layer's by its length.
+
+**Order.** Where a delta breaks more than one rule, the error is that of the first check its
+decoders make, in this order. Each layer reads its header field by field (a field cut short is
+truncated where it is read, a value is checked as it is read), compares its declared length with the
+limit (too large) at the point its section names, walks its inner delta's grammar ("Layers inside
+layers"), does its own work on the base, decodes its inner delta (whose errors are its own) and
+checks what it rebuilds. The limit is compared right after the length is read in a core delta's
+header (a splice: after its header bits), level 0 and the word layer (after the size difference),
+the container layer (after `new_len`, before the manifest) and a zstd frame (after its frame
+header); after the whole header in the font layer (after the base value) and the base64 layer (after
+the run table). An inner delta that is absent (the layer's header ends the delta) is truncated,
+except where it must be a core delta (ordinary filters, filter 10, the word layer): that check comes
+first and finds no core delta (corrupt). A nested layer of a kind already open counts only once its
+header reads: a container inside a container whose header does not read is refused for its header
+(truncated, unsupported version), not by the grammar. The sections give each layer's order.
 
 ## First byte
 
@@ -85,7 +100,7 @@ delta "starts with the version byte", read: is a core delta.
 XXH64 (seed 0) of the data the delta rebuilds, little-endian (the content checksum of zstd
 frames, RFC 8878). The decoder decodes the inner delta, which ends 4 bytes before the end,
 and refuses the result if its check value differs (a different base, or a damaged delta) as a
-*mismatch*;
+*mismatch* (an error of the inner delta's own comes first and is reported as it is);
 a checked delta inside a checked delta or inside any layer is corrupt, and one shorter than 6
 bytes (its delta takes a byte at least) truncated. A history
 delta is checked as a whole (its references inside): each delta checks the version it
@@ -2015,18 +2030,25 @@ tables of ELF and Mach-O images' exception records coded against the base's apar
 page hashes of code signatures (signed Mach-O images) left to the decoder, around any other
 delta (below).
 
-**Delta:** `0x20`, varint filter (1, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 22, 23, 27, 28,
-29, or 6 or 11 plus any non-empty combination of 16, 32 and 64, or 6 or 11 plus 128 as above;
-the retired 2, 3, 4 and 9 and every other number are refused as an unsupported version), for
-filter 10 its maps (a varint length in bytes, then filter 3's five tables and the offset map,
-below: the length counts them all), for filters with 16 added two varints (the offsets of
-Go's header in the base and in the new data, see filter 16), then the inner delta of the
-filtered new data against the filtered base: a core delta, except for filters 5, 8 and 14,
-whose inner deltas are as their sections and "Layers inside layers" say (filter 5 holds a
-container delta after its own header). Decoding: filter the base, decode the
-inner delta against it, and undo the filter on the result, which has the length the inner
-delta gives. Both filters leave the headers they read unchanged, so the result locates the
-same ranges as the original.
+**Delta:** `0x20`, varint filter (1, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 22, 23, 27, 28, 29, or
+6 or 11 plus any non-empty combination of 16, 32 and 64, or 6 or 11 plus 128 as above; the retired
+2, 3, 4 and 9 and every other number are refused as an unsupported version), for filter 10 its maps
+(a varint length in bytes, then filter 3's five tables and the offset map, below: the length counts
+them all), for filters with 16 added two varints (the offsets of Go's header in the base and in the
+new data, see filter 16), then the inner delta of the filtered new data against the filtered base: a
+core delta, except for filters 5, 8 and 14, whose inner deltas are as their sections and "Layers
+inside layers" say (filter 5 holds a container delta after its own header). Decoders read the filter
+number (retired or kept for later versions: unsupported version) and, with 16, the two offsets; then
+filter 5 its maps and the container delta ("Version 3"); filter 8 its tables, the inner delta's
+grammar, the inner delta, then the tables against the result; filter 14 its rows delta's length
+(past the delta: truncated), the inner delta's grammar, the inner delta, then the rows delta (a core
+delta, else corrupt), decoded against the base's rows, and the tables rebuilt; filter 10 its maps'
+length (past the delta: truncated) and the maps against the base, then the inner delta, which must
+be a core delta (else, and where it is absent, corrupt); the other filters that the inner delta is a
+core delta (as filter 10), then the inner delta against the filtered base, then the filter undone.
+Decoding: filter the base, decode the inner delta against it, and undo the filter on the result,
+which has the length the inner delta gives. Both filters leave the headers they read unchanged, so
+the result locates the same ranges as the original.
 
 **Filter 6 (ELF relocations)**: in a file starting `7F 45 4C 46 02 01` (little-endian ELF64),
 the section headers (`e_shoff` u64 at 0x28, `e_shentsize` u16 at 0x3a, at least 0x40,
@@ -2525,7 +2547,17 @@ bytes), then, with bit 8, the skip list (below), then the inner delta, to the en
 The extra bytes are not in the header: as in version 1, the inner delta rebuilds the *expanded
 new data*, which is, for each entry in order, `gap` bytes as they are and `plain` bytes of plain
 text; then the rest of the new data as it is; then every entry's extra bytes, concatenated in
-manifest order (`extra` bytes each; a plain text reaching into them is corrupt).
+manifest order (`extra` bytes each; a plain text reaching into them is corrupt). Decoders check
+in this order (filter 5 first reads its own fields, then this from the first byte): the first
+byte (`0x40`, else corrupt); the flags (bits kept for later versions: unsupported version; a
+feature left out: missing feature); `new_len`, then the limit (too large); the manifest, entry by
+entry and field by field (a kind byte retired or kept for later versions: unsupported version; a
+kind its flag does not allow: corrupt); the skip list; the inner delta's grammar; the base's
+streams (expanded as the scan finds them) and filter 5's maps; the inner delta (its own errors);
+then the entries' places in the expanded new data (a plain text past the extras: corrupt), every
+entry's extra bytes for values kept for later versions (unsupported version), the raw parts and
+framing within `new_len` (corrupt), each stream rebuilt (one that does not rebuild: corrupt), and
+the total length (corrupt).
 Bit 0 (1) adds xz streams to the scan, as in version 2. Bit 1 (2) adds the zlib streams of
 PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a zlib header (CMF
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
@@ -2807,15 +2839,18 @@ the new data before the run since the previous run's end, decoded length, line l
 versions; 0 exactly when the line length is 0). Then a delta of the decoded new data against the
 decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data,
 then copy its bytes between runs and write each run's decoded bytes in its layout; the result must
-be `new_len` bytes. The run rules above are the scan's, of the base: the runs a delta declares
-are written as declared, of any decoded length (0 writes nothing) and any line length, the
-padding (where `padded`) counted in the characters cut into lines. A decoder checks only that
-the separator is 0 exactly when the line length is 0, that each run lies within the decoded new
-data and that the result has `new_len` bytes (corrupt otherwise; a separator kept for later
-versions is an unsupported version). Today `padded` is taken also where the length makes no
-padding, and a run of 0 bytes, or 0 runs, are taken (part of the pending decision on canonical
-forms, D15). The encoder uses the layer from level 2 when runs make up at least 4096
-characters of the new data, and only if it gives the smaller delta.
+be `new_len` bytes. The run rules above are the scan's, of the base: the runs a delta declares are
+written as declared, of any decoded length (0 writes nothing) and any line length, the padding
+(where `padded`) counted in the characters cut into lines. A decoder checks only that the separator
+is 0 exactly when the line length is 0, that each run lies within the decoded new data and that the
+result has `new_len` bytes (corrupt otherwise; a separator kept for later versions is an unsupported
+version). In order: `new_len`, `count`, the runs field by field (a separator kept for later
+versions, or one that is 0 where the line length is not or the other way, as read), then the limit
+(too large), the inner delta's grammar, the base's runs (found by the scan), the inner delta (at
+most `new_len` bytes; its own errors), each run placed, and the length. Today `padded` is taken also
+where the length makes no padding, and a run of 0 bytes, or 0 runs, are taken (part of the pending
+decision on canonical forms, D15). The encoder uses the layer from level 2 when runs make up at
+least 4096 characters of the new data, and only if it gives the smaller delta.
 
 ## Word layer (`0xA0`)
 
@@ -2843,14 +2878,17 @@ code is replaced by it; other words stay as they are; every other byte that is a
 written after the escape.
 
 **Delta:** `0xA0`, the size difference `new_len - base_len` as a zigzag varint (as in a core
-header), then a core delta (any version byte above that names a core delta) of the rewritten
-new data against the rewritten base. The decoder rewrites the base, decodes the inner delta
-(at most `2 * new_len` bytes), and reads it back: a one-byte code is its word, a prefix and
-the next byte the word of that rank (a rank without a word is refused), the escape and the
-next byte that byte, any other byte itself. The result must be `new_len` bytes. All of these
-refusals are corrupt, as is an escape or a prefix with no byte after it (the inner delta's own
-errors are its own). Today a decoder takes any byte after the escape, a code byte or not (whether
-it must be one is part of the pending decision on canonical forms, D15).
+header), then a core delta (any version byte above that names a core delta) of the rewritten new
+data against the rewritten base. The decoder rewrites the base, decodes the inner delta (at most `2
+* new_len` bytes), and reads it back: a one-byte code is its word, a prefix and the next byte the
+word of that rank (a rank without a word is refused), the escape and the next byte that byte, any
+other byte itself. The result must be `new_len` bytes. All of these refusals are corrupt, as is an
+escape or a prefix with no byte after it (the inner delta's own errors are its own). In order: the
+size difference, the limit (too large), the inner delta, which must be a core delta (else, and where
+it is absent, corrupt), the base's code bytes and dictionary (fewer than 16 code bytes, or no word
+twice: corrupt), the inner delta decoded, and the read-back. Today a decoder takes any byte after
+the escape, a code byte or not (whether it must be one is part of the pending decision on canonical
+forms, D15).
 
 ## Level 0: raw operations (`0x50`)
 
@@ -2944,10 +2982,19 @@ transformed new data against the transformed base (or the base as it is). The de
 transforms the base as below (it must be a font the transform takes), decodes the inner delta
 to the transformed new data and turns that back into the font, which must be exactly the length
 declared (in version 2 as well; a font of another length is corrupt). Encoders write 0, 2 or 3 here,
-and 4 or 5 where version 2 (below) comes out smaller.
+and 4 or 5 where version 2 (below) comes out smaller. Decoders check in this order: the length,
+the base value (1 or above 5: unsupported version), then the limit (too large); in version 1 the
+base transformed (where the value is 2 or 3; a base the transform does not take: corrupt), the
+inner delta's grammar, the inner delta, then the font turned back and its length; in version 2
+the base read as a font (corrupt if it is not one), the glyph map against its glyph count, the
+base's set transformed, the inner delta's grammar, the inner delta, then the font rebuilt and
+its length.
 
 **Which fonts.** At least 4,096 bytes, sfnt version `00 01 00 00` or `true`, with tables
-`glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping;
+`glyf`, `loca` and `head` inside the data and `glyf` and `loca` not overlapping (they overlap
+where each starts before the other ends: `glyf.start < loca.start + loca.length` and
+`loca.start < glyf.start + glyf.length`, so an empty table starting inside the other overlaps
+it);
 `indexToLocFormat` (i16 at `head` + 50) 0 (short offsets: u16 halves) or 1 (u32); glyph count
 = `loca` length / entry size − 1.
 
