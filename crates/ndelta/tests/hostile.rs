@@ -542,3 +542,34 @@ fn missing_versions_are_counted_alike() {
     }
     assert_eq!(ndelta::decoded_len(0, &delta), Err(ndelta::Error::NeedsEarlier(6)));
 }
+
+/// `describe` agrees with the decoders (review 3, finding 6): a valid word-layer delta below a
+/// history reference is described (its size difference was read against the wrong base), and a
+/// checked delta inside filter 5's container below a reference is corrupt to it as to the decoders.
+#[test]
+fn describe_agrees_with_the_decoders() {
+    let v0: Vec<u8> = (0..200).flat_map(|i| format!("implementation configuration specification documentation verification architecture {i}\n").into_bytes()).collect();
+    let v2: Vec<u8> = (0..140).flat_map(|i| format!("verification architecture implementation documentation configuration specification {i}\n").into_bytes()).collect();
+    let words = ndelta::encode_with(&v0[..], &v2[..], ndelta::Options::level(5));
+    let delta = [&[0x04u8][..], &words].concat();
+    let history = [ndelta::Version::Data(&v0[..]), ndelta::Version::Data(b"tiny")];
+    assert_eq!(ndelta::decode(&history[..], &delta).unwrap(), v2);
+    let (layers, _, back) = ndelta::describe(4, &delta).unwrap();
+    assert_eq!((layers.len(), layers[1].as_str(), back), (2, "word layer", 2), "{layers:?}");
+    let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
+    let container = [&[0x04u8, 0x20, 5, 0, 0x40, 0, 1, 0][..], &checked].concat();
+    assert_eq!(ndelta::decode(&history[..], &container), Err(ndelta::Error::Corrupt));
+    assert_eq!(ndelta::describe(0, &container).map(|d| d.2), Err(ndelta::Error::Corrupt));
+}
+
+/// `describe` lists a layer this build leaves out rather than refusing it (review 3, finding 6b:
+/// built without default features it gave `MissingFeature`): a version 1 font delta, a zstd frame.
+#[test]
+fn describe_lists_layers_left_out() {
+    let font = [&[0x80u8, 1, 0][..], &core()].concat();
+    let zstd = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 0x09, 0, 0, b'x'];
+    for (delta, feature) in [(&font[..], "fonts"), (&zstd[..], "zstd")] {
+        let (_, features, _) = ndelta::describe(0, delta).unwrap();
+        assert!(features.contains(&feature), "{features:?}");
+    }
+}

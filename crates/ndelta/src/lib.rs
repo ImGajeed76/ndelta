@@ -1523,10 +1523,9 @@ pub fn describe(base_len: usize, delta: &[u8]) -> Result<(Vec<String>, Vec<&'sta
             _ => None,
         };
         if let Some((name, feature)) = outer {
+            // Not looked into (checked above as the decoders check what it wraps).
             layers.push(name.into());
             need(&mut features, feature);
-            // Not looked into, but checked as the decoders check what it wraps.
-            inner_len(base_len, d)?;
             break;
         }
         if first == filter::FILTER_BYTE {
