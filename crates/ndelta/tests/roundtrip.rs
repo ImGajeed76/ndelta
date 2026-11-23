@@ -936,9 +936,10 @@ fn checked_history_deltas_need_their_versions_everywhere() {
     let options = ndelta::Options::default().check(true);
     let revert = ndelta::encode_with(&[Version::Data(&v0), Version::Data(&v1)][..], &v0, options).unwrap();
     assert_eq!(revert[..2], [0xb0, 0x04], "a reference two back, checked");
-    // The history layer naming the version before, with the check value of the data it rebuilds.
+    // The history layer naming the two versions before, with the check value of the data it
+    // rebuilds (one version alone has forms of its own).
     let alone = ndelta::encode_with(&b""[..], &v0, options);
-    let layered = [&[0xb0, 0x08, 1, 0][..], &alone[1..]].concat();
+    let layered = [&[0xb0, 0x08, 2, 0, 0][..], &alone[1..]].concat();
     let next = ndelta::encode(&v0, &v1);
     for delta in [&revert, &layered] {
         assert!(matches!(ndelta::decode(&[] as &[Version], delta), Err(ndelta::Error::NeedsEarlier(_))));

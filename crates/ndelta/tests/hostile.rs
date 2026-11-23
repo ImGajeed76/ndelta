@@ -1426,3 +1426,34 @@ fn stored_rans_blocks_are_not_one_byte() {
     assert_eq!(decoded(b"", &[0x26, 0x08, 0x02, 0x41, 0x04], ndelta::DecodeOptions::default()).as_deref(), Ok(&b"A"[..]));
     assert_eq!(decoded(b"", &[0x26, 0x08, 0x00, 0x41, 0x04], ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
 }
+
+/// History: a layer naming one version 1 to 33 back (`08 01 g`, g below 33) is corrupt: the
+/// version before is an ordinary delta, 2 to 33 back a reference byte.
+/// Never written by the encoder: it names one version only with a reference byte.
+/// Clean-room/REVIEW5 row 19a.
+#[test]
+fn history_single_versions_have_their_own_forms() {
+    let (v0, v1) = (&b"version zero data"[..], &b"version one data"[..]);
+    let inner = ndelta::encode(v1, b"two");
+    refused(v1, &[&[0x08, 0x01, 0x00][..], &inner].concat(), ndelta::Error::Corrupt);
+    assert_eq!(decoded(v1, &inner, ndelta::DecodeOptions::default()), Ok(b"two".to_vec()));
+    let history = [ndelta::Version::Data(v0), ndelta::Version::Data(v1)];
+    let inner = ndelta::encode(v0, b"tw");
+    assert_eq!(ndelta::decode(&history[..], &[&[0x08, 0x01, 0x01][..], &inner].concat()), Err(ndelta::Error::Corrupt));
+    assert_eq!(ndelta::describe(v1.len(), &[&[0x08, 0x01, 0x01][..], &inner].concat()).map(|d| d.2), Err(ndelta::Error::Corrupt));
+    assert_eq!(ndelta::decode(&history[..], &[&[0x04][..], &inner].concat()), Ok(b"tw".to_vec()));
+}
+
+/// History: a reference byte followed by an inner delta that rebuilds the version it names is
+/// corrupt (the byte alone says it).
+/// Never written by the encoder: it writes the byte alone wherever a version it can name is the new data.
+/// Clean-room/REVIEW5 row 19b.
+#[test]
+fn history_references_that_give_the_version_back_are_the_byte_alone() {
+    let history = [ndelta::Version::Data(b"abc"), ndelta::Version::Data(b"xyz")];
+    let same = ndelta::encode(&b"abc"[..], b"abc");
+    assert_eq!(ndelta::decode(&history[..], &[&[0x04][..], &same].concat()), Err(ndelta::Error::Corrupt));
+    assert_eq!(ndelta::decode(&history[..], &[0x04]), Ok(b"abc".to_vec()));
+    let other = ndelta::encode(&b"abc"[..], b"abd");
+    assert_eq!(ndelta::decode(&history[..], &[&[0x04][..], &other].concat()), Ok(b"abd".to_vec()));
+}

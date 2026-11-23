@@ -127,6 +127,11 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
         last = last.checked_add(next()?).and_then(|v| v.checked_add(1)).ok_or(Error::Corrupt)?;
         back.push(last);
     }
+    // One version just before (an ordinary delta) or 2-33 back (a reference byte) has a form of
+    // its own (FORMAT.md, history layer).
+    if let [..=33] = back[..] {
+        return Err(Error::Corrupt);
+    }
     let rest = &delta[at..];
     if is_layer(rest) {
         return Err(Error::Corrupt);
@@ -222,7 +227,13 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Outpu
     }
 
     if let [one] = parts {
-        return crate::decode_one_into(one, inner, limit, out, spare);
+        crate::decode_one_into(one, inner, limit, out, spare)?;
+        // A reference whose inner delta gives the version back is the reference byte alone
+        // (no holes here: a reference needs two versions, holes one).
+        if is_ref(delta[0]) && out.len() == out.buf.len() && out.buf[..] == one[..] {
+            return Err(Error::Corrupt);
+        }
+        return Ok(());
     }
     let mut joined = spare.version(parts.iter().map(|p| p.len()).sum());
     for part in parts {
@@ -1863,7 +1874,7 @@ mod tests {
             assert!(decode(&[Version::Data(&v)], &delta, usize::MAX).is_err());
         }
         // A delta in the history whose own versions reach before its start.
-        let far = [HISTORY_BYTE, 1, 4, 0b10];
+        let far = [HISTORY_BYTE, 2, 0, 3, 0b10];
         assert_eq!(
             decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), usize::MAX),
             Err(Error::NeedsEarlier(6))

@@ -3117,14 +3117,16 @@ without this layer is a delta against version 1 back (its base), so a chain of o
 is a history as it stands.
 
 **Delta:** `0x08`, a varint `c ≥ 1`, then `c` varints `g_1 … g_c`; the versions it was made against
-are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). Then the inner delta: any delta
+are `b_1 = g_1 + 1` and `b_i = b_{i-1} + g_i + 1` back (increasing). With `c = 1`, `b_1` is at
+least 34 (version 1 back is an ordinary delta, 2-33 back a reference byte; corrupt otherwise). Then the inner delta: any delta
 but this layer, a reference or a checked delta, against those versions joined end to end in that
 order (nearest first). A delta starting with a reference byte (`j << 3 | 0b100`, `j` 0-31) is one
 against the single version `j + 2` back, and its inner delta (any delta but a history layer, a
 reference or a checked delta) follows. The byte alone (nothing after it): the new data is that
-version itself. A decoder given fewer than `b_c` versions before the delta refuses it and reports
+version itself. An inner delta after a reference byte that rebuilds that version is corrupt. A decoder given fewer than `b_c` versions before the delta refuses it and reports
 `b_c`; it rebuilds only the versions the delta needs, and those their deltas need. The selector
-table: `c = 0` is corrupt, as is a sum past the address space; a `c` larger than the bytes left
+table: `c = 0` is corrupt, as are `c = 1` with `b_1` below 34 (checked after the selectors are
+read) and a sum past the address space; a `c` larger than the bytes left
 after it (each selector takes a byte at least) is truncated as soon as it is read, and so is a
 table cut short. Decoders check in this order: the selectors
 (or the reference byte) and that the inner delta is not a history layer or a reference

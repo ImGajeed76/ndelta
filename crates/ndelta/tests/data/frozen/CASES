@@ -336,7 +336,6 @@ xz-sha256.L6	one	x-f21a7d79b0d59cca	xz-sha256.L6.delta	new=x-0292fea206ffab92	co
 words-escapes.L5	one	x-833e5706e42ec6a2	words-escapes.L5.delta	new=x-d9d041156b0f8891	words
 words-escapes.L6	one	x-833e5706e42ec6a2	words-escapes.L6.delta	new=x-d9d041156b0f8891	cm,words
 base64-256-shifted.L2	one	x-4140e2fae6544433	base64-256-shifted.L2.delta	new=x-c97ba4031334fb18	base64
-history-one-selector.hand	history	x-f27361f09ac094f2,x-f948cfb76e9dc49d,x-e486e3e031a9e24d	history-one-selector.hand.delta	new=x-52ec741e8162edb9	-
 reference-with-delta.hand	history	x-f27361f09ac094f2,x-f948cfb76e9dc49d,x-e486e3e031a9e24d	reference-with-delta.hand.delta	new=x-52ec741e8162edb9	-
 level0-segments-negative.hand	one	x-9af4ae7a278cd3ea	level0-segments-negative.hand.delta	new=x-be609b1584e03fc0	-
 png-without-scan-flag.hand	one	x-e3b0c44298fc1c14	png-without-scan-flag.hand.delta	new=x-1db26232d6df0bae	containers
