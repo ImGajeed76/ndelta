@@ -131,9 +131,9 @@ inline model bit pair the list below excludes) is corrupt.
 | `0xA0` | word layer, version 1: text rewritten with the base's vocabulary (below) |
 | `0xB0` | checked delta (optional): any other delta, then a check value of the data it rebuilds (below) |
 
-Format version 1 started every delta with a separate version byte; version 2 packs the tag
-into the header (single edits of 119 text files: 4.03 instead of 6.37 bytes for a one-character
-replacement, 2.00 instead of 4.69 for a truncation). Where this document says a layer's inner
+An earlier layout, never released, started every delta with a separate version byte; this one
+packs the tag into the header (single edits of 119 text files: 4.03 instead of 6.37 bytes for a
+one-character replacement, 2.00 instead of 4.69 for a truncation). Where this document says a layer's inner
 delta "starts with the version byte", read: is a core delta.
 
 ## Checked deltas (`0xB0`)
