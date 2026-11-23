@@ -3136,6 +3136,11 @@ pub(crate) fn decode_separated_output(
     trace!("literal mode", header & ((1 << MODE_BITS) - 1));
     let count = header >> MODE_BITS;
     if mode.inline() {
+        // Mode 7 names a model at least: without, it is the inline layout behind a header
+        // (FORMAT.md, "Separated layout").
+        if count == 0 && mode == LiteralMode::Inline {
+            return Err(Error::Corrupt);
+        }
         // Inline modes code no separate literals; their count says which models they use (from
         // 128 on: kept for later versions, on any target; the pairs `from_bits` refuses are
         // invalid).

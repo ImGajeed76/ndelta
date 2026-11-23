@@ -486,6 +486,18 @@ fn splice_header(base_len: usize, delta: &[u8]) -> Result<(usize, usize, usize, 
     } else {
         0
     };
+    // The padding bits after the header are 0, and the kind is the one the counts call for
+    // (FORMAT.md, "Header").
+    let padded = bits.at.is_multiple_of(8) || delta[bits.at / 8] >> (bits.at % 8) == 0;
+    let stays = base_len - prefix - removed;
+    let kind_ok = match kind {
+        SPLICE_REPLACE => inserted > 0,
+        SPLICE_AT_END => true,
+        _ => stays > 0 && (cuts || inserted > 0) && (kind == SPLICE_AT_START || prefix > 0),
+    };
+    if !(padded && kind_ok) {
+        return Err(Error::Corrupt);
+    }
     Ok((prefix, removed, bits.bytes(), inserted))
 }
 
@@ -3618,7 +3630,7 @@ fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, 
         Ok(value)
     };
     let log = next(&mut pos)?;
-    if !(16..=40).contains(&log) {
+    if !segment_log_valid(log, new_len) {
         return Err(Error::Corrupt);
     }
     // A segment larger than the address space (32-bit targets) is longer than any data here:
@@ -3665,6 +3677,13 @@ fn read_segments<'a>(base_len: usize, data: &'a [u8], new_len: usize, (segment, 
         return Err(Error::Corrupt);
     }
     Ok(())
+}
+
+/// Whether `log` is a segmented delta's for `new_len` bytes (FORMAT.md, "Segmented layout"): 16 to
+/// 40, some new data, and more than half a segment of it unless `log` is 16 (one segment takes the
+/// least `log` that holds it).
+pub(crate) fn segment_log_valid(log: u64, new_len: usize) -> bool {
+    (16..=40).contains(&log) && u64::try_from(new_len).unwrap_or(u64::MAX) > if log == 16 { 0 } else { 1 << (log - 1) }
 }
 
 /// The most bytes an entry of a segmented delta (`1 << log`-byte segments) may take per segment it
@@ -4047,6 +4066,12 @@ fn decode_splice(base: &[u8], delta: &[u8], limit: usize, mut out: Vec<u8>) -> R
     let rest = delta.get(header..).ok_or(Error::Truncated)?;
     let inserted = rest.get(..count).ok_or(Error::Truncated)?;
     if rest.len() > count {
+        return Err(Error::Corrupt);
+    }
+    // The prefix is the longest common one, and a replacement's last bytes differ (FORMAT.md,
+    // "Header"); `next`, the new data's byte after the prefix, is `None` where it ends there.
+    let next = inserted.first().or_else(|| base.get(prefix + removed));
+    if (prefix < base.len() && next == Some(&base[prefix])) || (removed > 0 && inserted.last() == Some(&base[prefix + removed - 1])) {
         return Err(Error::Corrupt);
     }
     out.clear();

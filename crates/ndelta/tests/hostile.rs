@@ -722,9 +722,10 @@ fn zstd_past_its_content_size_is_corrupt_at_any_limit() {
 /// A splice declaring more than the output limit is too large before its inserted bytes are
 /// read, inside filter 8 as alone, to every entry point (review 4, finding 8: in memory it was
 /// truncated where the stream decoders said too large, the documented allowance reversed).
+/// (Its padding bits are 0: nonzero ones are corrupt, checked before the limit.)
 #[test]
 fn oversized_splices_are_too_large_first() {
-    let delta = [0x20, 0x08, 0x00, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x6c, 0, 0, 0, 0, 0, 0, 0, 0];
+    let delta = [0x20, 0x08, 0x00, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(decoded(&[0x55; 248], &delta, ndelta::DecodeOptions::default().max_output(256 << 10)), Err(ndelta::Error::TooLarge));
 }
 
@@ -853,4 +854,142 @@ fn counts_past_the_bytes_left_are_truncated() {
     assert_eq!(decoded(b"", &[0x60, 0x00, 0x05], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
     // A count of 0 is a value the format does not allow, not data cut short.
     refused(b"", &[0x08, 0x00, 0x00], ndelta::Error::Corrupt);
+}
+
+/// A splice whose padding bits after the header are not 0 is corrupt to every entry point.
+/// Never written by the encoder: its bit writer starts every byte at 0 and only ORs header bits in.
+/// Clean-room/REVIEW5 row 1.
+#[test]
+fn splice_padding_bits_are_zero() {
+    // The unchanged data with bit 7 set, and a replacement of "cd" by "XY" with bit 12 set.
+    refused(b"abc", &[0x95], ndelta::Error::Corrupt);
+    refused(b"abcdef", &[0xd1, 0x1a, b'X', b'Y'], ndelta::Error::Corrupt);
+    assert_eq!(decoded(b"abc", &[0x15], ndelta::DecodeOptions::default()).unwrap(), b"abc");
+    assert_eq!(decoded(b"abcdef", &[0xd1, 0x0a, b'X', b'Y'], ndelta::DecodeOptions::default()).unwrap(), b"abXYef");
+}
+
+/// A delta corrupt in what only decoding reads (its body, or a splice's bytes against the base):
+/// every decoder entry point refuses it, while `decoded_len` and `describe`, which read headers
+/// only, answer as for a valid one.
+fn refused_in_body(base: &[u8], delta: &[u8]) {
+    assert_eq!(decoded(base, delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{delta:x?}");
+    assert!(ndelta::decoded_len(base.len(), delta).is_ok(), "decoded_len {delta:x?}");
+    assert!(ndelta::describe(base.len(), delta).is_ok(), "describe {delta:x?}");
+}
+
+fn rebuilds(base: &[u8], delta: &[u8], new: &[u8]) {
+    assert_eq!(decoded(base, delta, ndelta::DecodeOptions::default()).as_deref(), Ok(new), "{delta:x?}");
+}
+
+/// A splice not in the encoder's form is corrupt: a kind its counts do not call for (an insertion
+/// of nothing at the start, at a prefix of 0, a replacement inserting nothing), a prefix shorter
+/// than the longest common one, or a replacement whose last inserted byte is the last removed one.
+/// Never written by the encoder: `splice()` takes the full common prefix and suffix and picks the
+/// kind from the counts. Clean-room/REVIEW5 row 11.
+#[test]
+fn splice_canonical_form() {
+    refused(b"abc", &[0x17], ndelta::Error::Corrupt);
+    refused(b"abc", &[0x43, 0x00], ndelta::Error::Corrupt);
+    refused(b"abc", &[0x21, 0x01], ndelta::Error::Corrupt);
+    rebuilds(b"abc", &[0x15], b"abc");
+    rebuilds(b"abc", &[0x1f], b"bc");
+    // A removal at the start of "aab" (the common prefix is 1): at the prefix 1.
+    refused_in_body(b"aab", &[0x1f]);
+    rebuilds(b"aab", &[0x5b, 0x00], b"ab");
+    // "b" inserted after "a" of "ab": at the end.
+    refused_in_body(b"ab", &[0xd3, 0x00, b'b']);
+    rebuilds(b"ab", &[0x35, b'b'], b"abb");
+    // "bc" replaced by "Xc": "b" by "X".
+    refused_in_body(b"abc", &[0x69, 0x05, b'X', b'c']);
+    rebuilds(b"abc", &[0x29, 0x03, b'X'], b"aXc");
+    rebuilds(b"", &[0x15], b"");
+    rebuilds(b"abc", &[0x5d], b"");
+}
+
+/// Level 0 (`0x50`) operations not in the encoder's form are corrupt: a kind-2 offset of 0, a copy
+/// of 1 byte before another operation (the going-on copy split), a last copy of more than 1 byte
+/// (an explicit final copy), a literal operation after a literal operation. A base copy at the
+/// cursor right after a base copy, and a copy from the output repeating the distance before, stay
+/// valid (the encoder writes both). Never written by the encoder: `raw::Writer` writes offset 0 as
+/// kind 1, merges adjacent literals, writes 1-byte copies only last and the last copy as 1 byte
+/// going on. Clean-room/REVIEW5 row 12.
+#[test]
+fn level0_operations_canonical() {
+    let base = b"abcdef";
+    for delta in [
+        &[0x50, 0x00, 0x02, 0x00][..],
+        &[0x50, 0x00, 0x16, 0x00],
+        &[0x50, 0x00, 0x15],
+        &[0x50, 0x00, 0x01, 0x01],
+        &[0x50, 0x00, 0x01, 0x10, b'b', b'c', b'd', b'e', b'f'],
+        &[0x50, 0x00, 0x00, b'a', 0x10, b'b', b'c', b'd', b'e', b'f'],
+    ] {
+        refused_in_body(base, delta);
+    }
+    rebuilds(base, &[0x50, 0x00, 0x01], base);
+    rebuilds(base, &[0x50, 0x00, 0x14, b'a', b'b', b'c', b'd', b'e', b'f'], base);
+    rebuilds(base, &[0x50, 0x00, 0x0d, 0x01], base);
+    rebuilds(b"", &[0x50, 0x0c, 0x00, b'a', 0x0b, 0x01, 0x03, 0x01], b"aaaaaa");
+    // Outputs of 8 MiB, decoded on several threads and as pieces by the stream decoders.
+    let n: usize = 8 << 20;
+    let base: Vec<u8> = (0..n).map(|i| u8::try_from(i * 7 % 251).unwrap()).collect();
+    let mut whole = vec![0x50, 0x00];
+    varint(&mut whole, ((u64::try_from(n).unwrap() - 1) << 2) | 1);
+    for delta in [&[0x50, 0x00, 0x02, 0x00][..], &[0x50, 0x00, 0x01, 0x01], &whole, &[0x50, 0x00, 0x00, 1, 0x00, 2, 0x01]] {
+        refused_in_body(&base, delta);
+    }
+    rebuilds(&base, &[0x50, 0x00, 0x01], &base);
+    rebuilds(&base, &[0x50, 0x00, 0x0d, 0x01], &base);
+}
+
+/// Segmented level 0 (`0x60`) not in the encoder's form is corrupt: fewer than 2 segments, an
+/// empty segment, and within a segment a kind-2 offset of 0 or a literal operation after a literal
+/// operation. Copies of 1 byte anywhere and a last copy of any length stay valid (the encoder
+/// writes both in segments). Never written by the encoder: it writes `0x60` only for 2 parts or
+/// more, each a non-empty window, each with its own `raw::Writer` (offset 0 as kind 1, literals
+/// merged). Clean-room/REVIEW5 row 12 (`0x60`) and k4.
+#[test]
+fn level0_segments_canonical() {
+    let base = b"abcdef";
+    refused_in_body(b"", &[0x60, 0x00, 0x00]);
+    rebuilds(b"", &[0x15], b"");
+    for delta in [
+        &[0x60, 0x00, 0x03, 0x00, 0x00, 0x06, 0x01, 0x00, 0x00, 0x15][..],
+        &[0x60, 0x00, 0x01, 0x06, 0x01, 0x15],
+        &[0x60, 0x00, 0x02, 0x03, 0x02, 0x03, 0x02, 0x0a, 0x00, 0x0a, 0x06],
+        &[0x60, 0x00, 0x02, 0x03, 0x05, 0x03, 0x02, 0x00, b'a', 0x04, b'b', b'c', 0x0a, 0x06],
+    ] {
+        refused_in_body(base, delta);
+    }
+    rebuilds(base, &[0x60, 0x00, 0x02, 0x03, 0x01, 0x03, 0x02, 0x09, 0x0a, 0x06], base);
+    rebuilds(base, &[0x60, 0x00, 0x02, 0x03, 0x04, 0x03, 0x02, 0x08, b'a', b'b', b'c', 0x0a, 0x06], base);
+    rebuilds(base, &[0x60, 0x00, 0x02, 0x03, 0x03, 0x03, 0x02, 0x01, 0x01, 0x01, 0x0a, 0x06], base);
+}
+
+/// A separated layout in mode 7 (the inline layout behind the header) with model flags 0 is
+/// corrupt: that is the inline layout itself. Never written by the encoder: `inline_header` writes
+/// the mode 7 header only when a model flag is set. Clean-room/REVIEW5 row 16.
+#[test]
+fn separated_mode7_names_a_model() {
+    refused_in_body(b"", &[0x06, 0x07]);
+    rebuilds(b"", &[0x02], b"");
+    rebuilds(b"", &[0x06, 0x0f], b"");
+}
+
+/// A segmented delta whose `log` is not the least that holds its one segment, or that rebuilds
+/// nothing, is corrupt: a `log` above 16 must leave more than half a segment of new data. Never
+/// written by the encoder: it segments only data of two segments or more, and where it groups
+/// them all into one it takes `log` = `ceil(log2 new_len)`. Clean-room/REVIEW5 row 18 and k4.
+#[test]
+fn segmented_log_is_the_least() {
+    // One archive-entry group (1 segment, inner layout 2) holding the unchanged "a".
+    refused_in_body(b"a", &[0x0a, 0x11, 0x00, 0x0a, 0x01, 0x02, 0x01, 0x15]);
+    refused_in_body(b"a", &[0x0a, 0x28, 0x00, 0x0a, 0x01, 0x02, 0x01, 0x15]);
+    rebuilds(b"a", &[0x0a, 0x10, 0x00, 0x0a, 0x01, 0x02, 0x01, 0x15], b"a");
+    // Empty new data, segmented.
+    refused_in_body(b"", &[0x0a, 0x10]);
+    refused_in_body(b"", &[0x0a, 0x28]);
+    refused_in_body(b"abc", &[0x5a, 0x10]);
+    rebuilds(b"", &[0x15], b"");
+    rebuilds(b"abc", &[0x5d], b"");
 }

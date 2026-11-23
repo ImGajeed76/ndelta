@@ -299,7 +299,8 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>,
 
 /// [`decode`] on one thread, the operations from `pos`, into `out`.
 fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &mut crate::codec::Buf<'_>) -> Result<(), Error> {
-    let (mut cursor, mut last) = (0usize, usize::MAX);
+    // `refuse`: the kinds the next operation may not have ([`ANY`]).
+    let (mut cursor, mut last, mut refuse) = (0usize, usize::MAX, 0u32);
     while out.len() < new_len {
         let at = pos;
         let tag = match varint_hot(delta, &mut pos) {
@@ -312,9 +313,13 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                     From::Back(dist) if dist > 0 && dist <= out.len() => crate::codec::copy_back(out, dist, rest),
                     _ => return Err(Error::Corrupt),
                 }
+                refuse = ANY;
                 break;
             }
         };
+        if refuse >> (tag & 3) & 1 != 0 {
+            return Err(Error::Corrupt);
+        }
         last = at;
         trace!("level 0 operation", tag & 3);
         let len = usize::try_from(tag >> 2)
@@ -327,10 +332,14 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                 let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
                 crate::codec::append_from(out, delta.get(pos..end).ok_or(Error::Truncated)?, &delta[pos..]);
                 pos = end;
+                refuse = 1 << LITERALS;
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
                     let z = varint_hot(delta, &mut pos)?;
+                    if z == 0 {
+                        return Err(Error::Corrupt);
+                    }
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -338,6 +347,7 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                 let end = cursor.checked_add(len).ok_or(Error::Corrupt)?;
                 crate::codec::append_from(out, base.get(cursor..end).ok_or(Error::Corrupt)?, &base[cursor..]);
                 cursor = end;
+                refuse = refused_after_copy(len);
             }
             _ => {
                 let dist = usize::try_from(varint_hot(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
@@ -345,11 +355,24 @@ fn decode_one(base: &[u8], delta: &[u8], mut pos: usize, new_len: usize, out: &m
                     return Err(Error::Corrupt);
                 }
                 crate::codec::copy_back_short(out, dist, len);
+                refuse = refused_after_copy(len);
             }
         }
     }
-    // The delta ends with its operations.
-    if pos < delta.len() { Err(Error::Corrupt) } else { Ok(()) }
+    // The delta ends with its operations, the last, where a copy reaching `new_len`, of 1 byte.
+    if pos < delta.len() || (refuse == 0 && last != usize::MAX) { Err(Error::Corrupt) } else { Ok(()) }
+}
+
+/// The kinds of operation that may not follow one (`refuse`, a bit per kind; FORMAT.md, "Level
+/// 0"): after a literal operation another, after a copy of 1 byte any ([`ANY`]: it is the last
+/// one). A copy of more bytes leaves 0, which the last operation may not: a copy reaching
+/// `new_len` is written as one of 1 byte that goes on.
+const ANY: u32 = 0b1111;
+
+/// [`ANY`] after a copy of 1 byte, else 0.
+#[inline(always)]
+fn refused_after_copy(len: usize) -> u32 {
+    if len == 1 { ANY } else { 0 }
 }
 
 /// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
@@ -365,16 +388,21 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
         .ok()
         .filter(|&c| c <= delta.len() - pos)
         .ok_or(Error::Truncated)?;
+    // Two segments at least, none empty (FORMAT.md, "In segments"): one is a `RAW_BYTE` delta.
+    if count < 2 {
+        return Err(Error::Corrupt);
+    }
     let mut table = Vec::with_capacity(count);
-    let (mut total, mut bodies) = (0usize, 0usize);
+    let (mut total, mut bodies, mut empty) = (0usize, 0usize, false);
     for _ in 0..count {
         let len = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
         let body = usize::try_from(read(delta, &mut pos)?).map_err(|_| Error::Corrupt)?;
         total = total.checked_add(len).ok_or(Error::Corrupt)?;
         bodies = bodies.checked_add(body).ok_or(Error::Corrupt)?;
+        empty |= len == 0;
         table.push((len, body));
     }
-    if total != new_len || pos.checked_add(bodies) != Some(delta.len()) {
+    if empty || total != new_len || pos.checked_add(bodies) != Some(delta.len()) {
         return Err(Error::Corrupt);
     }
     let mut out = crate::zeroed(new_len)?;
@@ -397,9 +425,14 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
 
 /// Rebuilds `out` from the operations `ops`, which must fill it exactly.
 fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
-    let (mut pos, mut at, mut cursor) = (0usize, 0usize, 0usize);
+    // `refuse` as in [`decode_one`], literal operations only: segments may have copies of 1 byte
+    // anywhere.
+    let (mut pos, mut at, mut cursor, mut refuse) = (0usize, 0usize, 0usize, 0u32);
     while at < out.len() {
         let tag = varint_hot(ops, &mut pos)?;
+        if refuse >> (tag & 3) & 1 != 0 {
+            return Err(Error::Corrupt);
+        }
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -410,10 +443,15 @@ fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
                 let end = pos.checked_add(len).ok_or(Error::Corrupt)?;
                 out[at..at + len].copy_from_slice(ops.get(pos..end).ok_or(Error::Truncated)?);
                 pos = end;
+                refuse = 1 << LITERALS;
             }
             AT_CURSOR | BASE => {
+                refuse = 0;
                 if tag & 3 == BASE {
                     let z = varint_hot(ops, &mut pos)?;
+                    if z == 0 {
+                        return Err(Error::Corrupt);
+                    }
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -423,6 +461,7 @@ fn decode_into(base: &[u8], ops: &[u8], out: &mut [u8]) -> Result<(), Error> {
                 cursor = end;
             }
             _ => {
+                refuse = 0;
                 let dist = usize::try_from(varint_hot(ops, &mut pos)?).map_err(|_| Error::Corrupt)?;
                 let from = at.checked_sub(dist).filter(|_| dist > 0).ok_or(Error::Corrupt)?;
                 if dist >= len {
@@ -512,7 +551,8 @@ fn operations(
     new_len: usize,
 ) -> Result<Vec<(usize, usize, From)>, Error> {
     let mut ops = Vec::new();
-    let (mut at, mut cursor) = (0usize, 0usize);
+    // `refuse` as in [`decode_one`].
+    let (mut at, mut cursor, mut refuse) = (0usize, 0usize, 0u32);
     while at < new_len {
         let tag = match varint_hot(delta, &mut pos) {
             Ok(tag) => tag,
@@ -528,9 +568,13 @@ fn operations(
                     _ => return Err(error),
                 };
                 ops.push((at, rest, from));
+                refuse = ANY;
                 break;
             }
         };
+        if refuse >> (tag & 3) & 1 != 0 {
+            return Err(Error::Corrupt);
+        }
         let len = usize::try_from(tag >> 2)
             .ok()
             .and_then(|l| l.checked_add(1))
@@ -541,11 +585,15 @@ fn operations(
                 let end = pos.checked_add(len).filter(|&e| e <= delta.len()).ok_or(Error::Truncated)?;
                 let from = From::Delta(pos);
                 pos = end;
+                refuse = 1 << LITERALS;
                 from
             }
             AT_CURSOR | BASE => {
                 if tag & 3 == BASE {
                     let z = varint_hot(delta, &mut pos)?;
+                    if z == 0 {
+                        return Err(Error::Corrupt);
+                    }
                     let d = (z >> 1).cast_signed() ^ -((z & 1).cast_signed());
                     let d = isize::try_from(d).map_err(|_| Error::Corrupt)?;
                     cursor = cursor.checked_add_signed(d).ok_or(Error::Corrupt)?;
@@ -553,6 +601,7 @@ fn operations(
                 let end = cursor.checked_add(len).filter(|&e| e <= base.len()).ok_or(Error::Corrupt)?;
                 let from = From::Base(cursor);
                 cursor = end;
+                refuse = refused_after_copy(len);
                 from
             }
             _ => {
@@ -560,13 +609,14 @@ fn operations(
                 if dist == 0 || dist > at {
                     return Err(Error::Corrupt);
                 }
+                refuse = refused_after_copy(len);
                 From::Back(dist)
             }
         };
         ops.push((at, len, from));
         at += len;
     }
-    if pos < delta.len() {
+    if pos < delta.len() || (refuse == 0 && !ops.is_empty()) {
         return Err(Error::Corrupt);
     }
     Ok(ops)

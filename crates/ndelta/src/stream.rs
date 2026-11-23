@@ -1469,7 +1469,7 @@ fn decode_stream_signed(
     }
     let release = matches!(delta, Source::Mapped { .. });
     let log = read_varint_io(&mut *delta)?;
-    if !(16..=40).contains(&log) {
+    if !crate::segment_log_valid(log, new_len) {
         return Err(invalid(Error::Corrupt));
     }
     // A segment larger than the address space (32-bit targets) is longer than any data here:

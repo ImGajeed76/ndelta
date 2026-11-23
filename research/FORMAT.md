@@ -221,15 +221,20 @@ A core delta's first byte tells the two kinds apart.
     code (not less one: an empty insertion at the end is the unchanged data).
 
   At the end, the prefix is `base_len - removed`; at the start, 0. The new data is
-  `base[..prefix] + inserted + base[prefix + removed..]`. Decoders read the fields in this
+  `base[..prefix] + inserted + base[prefix + removed..]`. A splice must be the one its new data
+  calls for, else the delta is corrupt: kind 0 inserts at least one byte; kinds 1 and 3 leave at
+  least one base byte after the region and, without the remove bit, insert at least one byte; kind
+  1 has a prefix of at least 1; the prefix is the longest common prefix of the base and the new
+  data (where `prefix < base_len` and `prefix < new_len`, `new[prefix] ≠ base[prefix]`); and a
+  replacement's last inserted byte differs from `base[prefix + removed - 1]`. Decoders read the fields in this
   order and check as they go: a bit past the delta's end is truncated; an Exp-Golomb code with
   more than 62 zero bits, or a value past 64 bits, is corrupt; the removed region must lie in the
   base (`prefix + removed <= base_len`, `removed <= base_len` at the end), checked before the
-  inserted count is read (corrupt); then the new length against the output limit (too large),
-  then the inserted bytes (missing ones: truncated; bytes after them: corrupt). The padding bits
-  are not read: today a decoder takes any value there (whether they must be 0 is part of the
-  pending decision on canonical forms, D15). The inserted bytes must end the delta
-  exactly: a cut delta is refused rather than decoded short (the count costs 0.4-1.0 bytes on
+  inserted count is read (corrupt); then the padding and the kind against the counts (corrupt);
+  then the new length against the output limit (too large), then the inserted bytes (missing
+  ones: truncated; bytes after them: corrupt), then the prefix and the replacement's last byte
+  against the base (corrupt; `decoded_len` and `describe` check the counts only). The padding bits must be 0, else the delta is corrupt. The inserted bytes must end
+  the delta exactly: a cut delta is refused rather than decoded short (the count costs 0.4-1.0 bytes on
   the single insertions of 119 text files, nothing on removals). (1,582 single-region edits of git histories: 4.20 header bytes each; varint fields
   took 5.15.)
 - Lowest bits `10`: a **coded** delta: the bytes are a varint `h`. `(h >> 2) & 3` is the layout,
@@ -826,11 +831,13 @@ length of 0 reads nothing. Modes:
   and the rest is coded like the inline layout (copy flags, literals in their order-1 model),
   with each base copy's approximate part (exact bit, flags, differences, words) right after
   it. For heavily changed code, whose many literals the separate order-0 stream codes poorly.
-- `7`: the inline layout as it is, behind this header.
+- `7`: the inline layout as it is, behind this header, with at least one model flag: mode 7
+  with flags 0 is corrupt (that is the inline layout, `0` in the coded header).
 
 In the inline modes (`5`, `6`, `7`) the literal count holds model flags. A count of 128 and
 above is an unsupported version: such counts are kept for later versions, the literal coder's
-one way to grow without a new first byte. Bit 2 or bit 4 without bit 0 is corrupt. A decoder
+one way to grow without a new first byte. Bit 2 or bit 4 without bit 0 is corrupt, and so are
+flags 0 in mode 7. A decoder
 without context mixing reports bit 4 as a missing feature. Their effects on the operation
 stream are given in Operations (Inline layout): bit 1 the copy flag's cells and `predicting`,
 bit 3 `near` and `predicting`, bit 5 words, bit 6 `number_above`; bits 0, 2 and 4 change only
@@ -1976,8 +1983,10 @@ for a base word `v` (little-endian) at base position `q`:
 
 ## Segmented layout
 
-A varint `log`, 16 to 40 (other values are corrupt); the new data is split into segments of
-`1 << log` bytes. Then per entry: varint starting cursor (at most the base's length), varint
+A varint `log`, 16 to 40, and either 16 or with `new_len > 2^(log−1)`; other values are corrupt
+(checked right after `log`; `decoded_len` and `describe` do not check it): one segment takes the
+least `log` that holds the new data, and empty new data is not segmented. The new data is split
+into segments of `1 << log` bytes. Then per entry: varint starting cursor (at most the base's length), varint
 `(body_len << 2) | layout`, and the body in that layout
 (inline, separated or fast), for one segment. Layout `2` marks an entry for a group of
 segments coded as one stream: two more varints follow, the number of segments it covers (at
@@ -3001,7 +3010,12 @@ The cursor starts at 0 and moves to the end of every base copy. An operation may
 past `new_len`. Where the operations end before `new_len` bytes are written, the last one must
 be a copy (kinds 1-3) of 1 byte (`t >> 2 = 0`), and that copy goes on to the end: base copies at
 the cursor (all of it in the base, or the delta is corrupt), copies from the output with the
-same `dist`. Almost every delta ends with a copy of
+same `dist`. The operations must be the encoder's, else the delta is corrupt: a kind-2 offset `d`
+is not 0 (that copy is kind 1); no literal operation follows a literal operation; a copy of 1 byte
+is the last operation; and the last operation, where it is a copy, is of 1 byte (a copy that
+reaches `new_len` is written as one that goes on). A base copy may continue the one right before
+it (kind 1 right after a base copy), and a copy from the output may repeat the `dist` of the one
+right before it. Almost every delta ends with a copy of
 the common suffix, whose length took 2-3 varint bytes. (The encoder writes other one-byte base
 copies as literals, so that a delta cut after an operation is refused.)
 
@@ -3013,10 +3027,13 @@ operations one after another. The `len`s add up to `new_len` and the `size`s to 
 delta. Each segment's operations are as above for its own `len` bytes, all of them (no copy goes on
 past the operations), with its own cursor starting at 0, and copies from the output reach only
 within the segment, so segments decode independently (in parallel). Each must use exactly its `size`
-bytes. A segment may be empty (`len` 0, `size` 0), and `count` 0 is the empty new data. Decoders
-check in this order: the new length against the output limit (too large); `count` at most the bytes
-left after it (else truncated, each segment taking a byte at least); the table, read whole (cut:
-truncated); then the sums (corrupt where the `len`s miss `new_len` or the `size`s the rest of the
+bytes. `count` must be at least 2 and every `len` at least 1, else the delta is corrupt. Within a
+segment the operations follow `0x50`'s offset and literal rules (a kind-2 `d` is not 0, no literal
+operation follows a literal operation; else corrupt); copies of 1 byte anywhere, and a last copy of
+any length, are valid there. Decoders check in this order: the new length against the output limit
+(too large); `count` at most the bytes left after it (else truncated, each segment taking a byte at
+least), then at least 2 (corrupt); the table, read whole (cut: truncated); then the sums and the
+`len`s of 0 (corrupt where a `len` is 0, the `len`s miss `new_len` or the `size`s the rest of the
 delta); then the segments, a fault named in segment order. Written when level 0 parses an input in
 windows (cut for the encoder's logical jobs, not its threads; see the segmented layout).
 
