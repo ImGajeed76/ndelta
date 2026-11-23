@@ -93,11 +93,11 @@ refuse-range-coded-trailing-L1	one	x-bf11aff3fcce761a.z	refuse-range-coded-trail
 refuse-range-coded-trailing-L3	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L3.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-range-coded-trailing-L4	one	x-bf11aff3fcce761a.z	refuse-range-coded-trailing-L4.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-zstd-frame-skippable	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
-refuse-zstd-frame-skippable-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-skippable-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-skippable-in-codesign.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-zstd-frame-sizeless	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
-refuse-zstd-frame-sizeless-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-sizeless-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-sizeless-in-codesign.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-zstd-frame-dictionary	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
-refuse-zstd-frame-dictionary-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary-in-codesign.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
+refuse-zstd-frame-dictionary-in-codesign	one	x-e3b0c44298fc1c14	refuse-zstd-frame-dictionary-in-codesign.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-segment-body-past-cap	one	x-e3b0c44298fc1c14	refuse-segment-body-past-cap.delta.z	error=Corrupt	-	headers=Ok/Ok
 refuse-splice-count-past-64-bits	one	x-e3b0c44298fc1c14	refuse-splice-count-past-64-bits.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-varint-12-bytes	one	x-e3b0c44298fc1c14	refuse-varint-12-bytes.delta	error=Corrupt	-	headers=Corrupt/Corrupt
@@ -125,7 +125,7 @@ refuse-zstd-raw-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-raw-past-co
 refuse-range-empty-inline-tail	one	x-e3b0c44298fc1c14	refuse-range-empty-inline-tail.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-range-empty-inline-zero	one	x-e3b0c44298fc1c14	refuse-range-empty-inline-zero.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-range-empty-separated-tail	one	x-e3b0c44298fc1c14	refuse-range-empty-separated-tail.delta	error=Corrupt	-	headers=Ok/Ok
-refuse-codesign-cut-in-tables	one	x-011777bf0ee7db1a	refuse-codesign-cut-in-tables.delta	error=Truncated	-	headers=Truncated/Truncated
+refuse-codesign-cut-in-tables	one	x-011777bf0ee7db1a	refuse-codesign-cut-in-tables.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-history-needs-6	history	x-e3b0c44298fc1c14,x-e3b0c44298fc1c14,x-e3b0c44298fc1c14	refuse-history-needs-6.delta	error=NeedsEarlier(6)	-	headers=NeedsEarlier(6)/Ok
 refuse-history-checked-in-filter-5	history	x-02897cea70bc7439,x-8950abfda7b72763	refuse-history-checked-in-filter-5.delta	error=Corrupt	containers	headers=NeedsEarlier(2)/Ok
 refuse-order-scan-flags-before-length	one	x-e3b0c44298fc1c14	refuse-order-scan-flags-before-length.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion

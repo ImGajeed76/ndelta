@@ -285,7 +285,12 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error
     // Each index at least a byte of the stream: as many as it holds.
     let mut indices = Vec::new();
     let mut k = 0usize;
-    for _ in 0..next()? {
+    // At least one record: encoders write the layer only where it takes a table.
+    let count = next()?;
+    if count == 0 {
+        return Err(Error::Corrupt);
+    }
+    for _ in 0..count {
         let index = k.checked_add(next()?).ok_or(Error::Corrupt)?;
         indices.push(index);
         k = index.checked_add(1).ok_or(Error::Corrupt)?;

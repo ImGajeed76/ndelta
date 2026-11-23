@@ -2320,7 +2320,7 @@ in the reverse order: the entries by summing, then the records through them. The
 so the result finds the same table. With filter 1, 6, 7 or 11 (filter 16 plus its number): forward
 this filter first, then the other; undone the other first.
 
-**Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (at most 64), then per table four
+**Filter 8 (page hashes)**: `0x20`, varint 8, varint `count` (1 to 64; corrupt otherwise), then per table four
 varints: `start`, `limit` (not 0), `gap` and `page_log` (12 to 16), each checked as it is read
 (a `limit` of 0 or a `page_log` outside 12 to 16 is corrupt before the fields after it are read;
 `start + limit + gap` past what the decoder can address is too large after `gap`), then the inner
@@ -2329,7 +2329,8 @@ of this format against the same base except another filter 8 one (its first byte
 8 are refused) or another the grammar of layers inside layers refuses. Decoding: decode the inner
 delta; in its result, table `k` has `n = ceil(limit / 2^page_log)` slots of 32 bytes from `slots =
 start + limit + gap`, and slot `i` becomes the SHA-256 of the bytes from `start + i * 2^page_log` to
-the next page or to `start + limit`, whichever comes first. The data hashed and the slots of all
+the next page or to `start + limit`, whichever comes first. The slots' bytes in the inner
+delta's result must be 0 (corrupt otherwise). The data hashed and the slots of all
 tables must lie within the result and apart from each other (no two of the `2 * count` ranges
 overlap), so no slot depends on another and the work is bounded by the result's size; else the delta
 is corrupt. The pages are independent: a decoder may hash them on several threads. The encoder
@@ -2349,7 +2350,7 @@ then the inner delta: any delta of this format against the same base except a fi
 another the grammar of layers inside layers refuses. It may stand inside filter 8 (whose hashes are
 of the final data), never around it. The rows' delta is a core delta (its first byte's low bit set,
 or low bits `10`) against the rows of all the base's call-site tables (below); it gives varint
-`count`, `count` varints (each the gap from the index after the previous one, the first from 0: the
+`count` (at least 1; corrupt otherwise), `count` varints (each the gap from the index after the previous one, the first from 0: the
 indices, rising, of the tables taken among the result's call-site tables), then the taken tables'
 rows. Decoding: decode the inner delta; list the call-site tables of the result and of the base;
 decode the rows' delta against the base's rows (at most 10 + the sum over the result's tables of 4
@@ -2518,8 +2519,8 @@ base. The encoder pairs each expanded new stream that is a DEX file with a base 
 the largest new ones first, each taking the unpaired base one closest in size, and lists
 the pairs whose maps are not all identity.
 
-**Filter 5 (DEX and Java classes in containers)**: as filter 4, with one byte after each gap
-naming the kind of maps: 1 Java class, 3 DEX rewritten as filter 10, its maps as filter 10's.
+**Filter 5 (DEX and Java classes in containers)**: as filter 4, with a `count` of at least 1
+(a count of 0 is corrupt) and one byte after each gap naming the kind of maps: 1 Java class, 3 DEX rewritten as filter 10, its maps as filter 10's.
 Kinds 0 (DEX: filter 3's maps and rewriting) and 2 (DEX rewritten as filter 9, without an
 offset map) are retired (2026-11-19): decoders refuse them as an unsupported version (as other
 kinds, kept for later versions), encoders have written only 3 for DEX since 2026-11-06, and the
@@ -2956,17 +2957,18 @@ the new data before the run since the previous run's end, decoded length, line l
 versions; 0 exactly when the line length is 0). Then a delta of the decoded new data against the
 decoded base (any delta "Layers inside layers" allows here). Decoding: rebuild the decoded new data,
 then copy its bytes between runs and write each run's decoded bytes in its layout; the result must
-be `new_len` bytes. The run rules above are the scan's, of the base: the runs a delta declares are
-written as declared, of any decoded length (0 writes nothing) and any line length, the padding
-(where `padded`) counted in the characters cut into lines. A decoder checks only that the separator
+be `new_len` bytes. The padding (where `padded`) is counted in the characters cut into lines.
+`count` is at least 1, and each run is one the scan could find: its decoded length at least 192
+(256 characters), `padded` only where the decoded length is not a multiple of 3, a line length (if
+not 0) below the run's text length (characters and padding), and a gap of 0 after the first run
+only after a padded run (all corrupt otherwise, as read). A decoder checks these, that the separator
 is 0 exactly when the line length is 0, that each run lies within the decoded new data and that the
 result has `new_len` bytes (corrupt otherwise; a separator kept for later versions is an unsupported
-version). In order: `new_len`, then the limit (too large), `count`, the runs field by field (a separator
-kept for later versions, or one that is 0 where the line length is not or the other way, as read),
-the inner delta's grammar, the base's runs (found by the scan), the inner delta (at
-most `new_len` bytes; its own errors), each run placed, and the length. Today `padded` is taken also
-where the length makes no padding, and a run of 0 bytes, or 0 runs, are taken (part of the pending
-decision on canonical forms, D15). The encoder uses the layer from level 2 when runs make up at
+version). In order: `new_len`, then the limit (too large), `count` (0 corrupt), the runs field by
+field (a separator kept for later versions, or one that is 0 where the line length is not or the
+other way, as read; then the run's length, padding, line length and gap rules), the inner delta's
+grammar, the base's runs (found by the scan), the inner delta (at most `new_len` bytes; its own
+errors), each run placed, and the length. The encoder uses the layer from level 2 when runs make up at
 least 4096 characters of the new data, and only if it gives the smaller delta.
 
 ## Word layer (`0xA0`)
@@ -3003,9 +3005,8 @@ other byte itself. The result must be `new_len` bytes. All of these refusals are
 escape or a prefix with no byte after it (the inner delta's own errors are its own). In order: the
 size difference, the limit (too large), the inner delta, which must be a core delta (absent: truncated;
 another first byte: corrupt), the base's code bytes and dictionary (fewer than 16 code bytes, or no word
-twice: corrupt), the inner delta decoded, and the read-back. Today a decoder takes any byte after
-the escape, a code byte or not (whether it must be one is part of the pending decision on canonical
-forms, D15).
+twice: corrupt), the inner delta decoded, and the read-back. The byte after the escape must be a
+code byte (corrupt otherwise).
 
 ## Level 0: raw operations (`0x50`)
 
@@ -3168,8 +3169,8 @@ offset (which must not lie before the first table's end), the second table, then
 rest. An offset beyond what the rest holds is corrupt. A font whose tables overlap (above) is
 never transformed, and this order puts back any font that is. The form is data the inner delta
 rebuilt, not the delta: any fault in it is corrupt (a varint it cuts short included), as is
-reading past the end of a stream. In this version the kinds stream and the raw stream must be
-read to their ends; the others may hold more.
+reading past the end of a stream. Every stream must be read to its end (as in version 2); a
+stream that holds more is corrupt.
 
 **Glyphs of a font.** Glyph `k` is the bytes of `glyf` from `loca[k]` to `loca[k + 1]` (short
 offsets doubled). An entry below the one before it, or past `glyf`'s length, makes the font one
@@ -3208,7 +3209,8 @@ A non-raw glyph's padding (the bytes after its data) must be under 256 bytes. If
 the transform does not take the font at all, so a base like that is corrupt to the decoder.
 `loca` is rebuilt (flag bit 1) when it equals the offsets the glyphs' lengths give: running sums
 from 0, one more than the glyph count, each as a u32, or for short offsets halved as a u16 (every
-sum even and below 2^17). Otherwise it goes as it is after the raw glyphs.
+sum even and below 2^17). Otherwise it goes as it is after the raw glyphs. A form with bit 1
+clear whose stored `loca` equals the rebuilt one is corrupt.
 
 **Points.** Points per contour and instruction lengths are 255UInt16 (W3C WOFF2, 5.1):
 - a byte `b` below 253 is `b`;
@@ -3279,11 +3281,12 @@ Version 2 copies the glyphs the new font shares with the base and transforms onl
 After the base varint (4 + the base's repeat threshold − 2):
 
 1. a varint: the new font's glyph count (at most 65,535);
-2. a varint: the number of runs (at most the glyph count); per run, in order: a varint gap (its
+2. a varint: the number of runs (at least 1, at most the glyph count); per run, in order: a varint gap (its
    first new glyph minus the end of the run before, 0 for the first from glyph 0), a varint of
    its base glyph minus its new glyph, zigzag-coded (`(d << 1) ^ (d >> 63)`), and a varint
    length (at least 1). A run's glyphs are the base's glyphs `base .. base + length` byte for
-   byte (their `glyf` bytes as `loca` delimits them). Runs end inside both fonts;
+   byte (their `glyf` bytes as `loca` delimits them). Runs end inside both fonts. A run with
+   gap 0 after another must not have the same base offset as it (the two are one run; corrupt);
 3. a delta (as for version 1) of the new font's reduced transformed form against the base's.
 
 The **reduced transformed form** of a font for a set of its glyphs is the transformed form above

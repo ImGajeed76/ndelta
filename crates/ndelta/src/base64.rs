@@ -13,6 +13,8 @@ use crate::{Error, Options, read_varint, write_varint};
 pub(crate) const BASE64_BYTE: u8 = crate::BASE64_BYTE;
 /// Runs of fewer characters stay text (a SHA-512 integrity hash is 88).
 const MIN_RUN: usize = 256;
+/// The fewest bytes a run decodes to: `MIN_RUN` characters.
+const MIN_PLAIN: usize = MIN_RUN / 4 * 3;
 /// The layer is tried when the new data has at least this many characters in runs that look
 /// encoded ([`looks_encoded`]) and that the base does not hold as they are, and they are at
 /// least 1 / `MIN_SHARE` of it. Trying costs a second whole encode. Where the layer paid
@@ -545,7 +547,14 @@ fn header(delta: &[u8], limit: usize) -> Result<Header, Error> {
         return Err(Error::TooLarge);
     }
     let count = size(raw()?)?;
+    // At least one run, each one the scan could find in the new data (FORMAT.md, base64 layer).
+    if count == 0 {
+        return Err(Error::Corrupt);
+    }
     let mut runs = Vec::with_capacity(count.min(delta.len()));
+    // The first run may start the data; a later one right at the end of the one before only
+    // after padding (a character ends an unpadded run).
+    let mut after_padding = true;
     for _ in 0..count {
         let (gap, plain, line) = (size(raw()?)?, size(raw()?)?, size(raw()?)?);
         // The separator's code as read, on any target: codes above 3 are kept for later versions.
@@ -556,7 +565,16 @@ fn header(delta: &[u8], limit: usize) -> Result<Header, Error> {
         if (line == 0) != (separator == Separator::None) {
             return Err(Error::Corrupt);
         }
-        runs.push((gap, plain, line, separator, code & 1 == 1));
+        // `MIN_RUN` characters at least, padding only where the last group is short, more text
+        // than one line, as the scan finds runs.
+        let padded = code & 1 == 1;
+        let chars = (plain / 3).saturating_mul(4).saturating_add([0, 2, 3][plain % 3]);
+        let text = if padded { plain.div_ceil(3).saturating_mul(4) } else { chars };
+        if plain < MIN_PLAIN || (padded && plain % 3 == 0) || (line != 0 && line >= text) || (gap == 0 && !after_padding) {
+            return Err(Error::Corrupt);
+        }
+        after_padding = padded;
+        runs.push((gap, plain, line, separator, padded));
     }
     Ok(Header { new_len, runs, inner: pos })
 }

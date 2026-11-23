@@ -82,11 +82,8 @@ refuse-zlib-tool-14.refuse
 refuse-zlib-tool-15.refuse
 refuse-zstd-after-cut
 refuse-zstd-frame-dictionary
-refuse-zstd-frame-dictionary-in-codesign
 refuse-zstd-frame-sizeless
-refuse-zstd-frame-sizeless-in-codesign
 refuse-zstd-frame-skippable
-refuse-zstd-frame-skippable-in-codesign
 refuse-zstd-raw-past-content-size
 refuse-zstd-release-2.refuse
 refuse-zstd-rle-past-content-size

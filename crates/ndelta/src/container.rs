@@ -2533,6 +2533,10 @@ fn read_varint_at(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
 pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]), Error> {
     let mut pos = 0;
     let count = read_usize(delta, &mut pos)?;
+    // At least one map: encoders write the filter only where a stream is remapped.
+    if count == 0 {
+        return Err(Error::Corrupt);
+    }
     let mut pairs = Vec::new();
     let mut next = 0usize;
     for _ in 0..count {

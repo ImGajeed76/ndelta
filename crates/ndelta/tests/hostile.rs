@@ -233,13 +233,16 @@ fn macho_unwind_info(lsda: u32) -> Vec<u8> {
 }
 
 /// Filter 12 undone on data whose `__unwind_info` locates a table outside it (an empty LSDA
-/// index past its end): the table is left alone, not sliced out of bounds (finding 1).
+/// index past its end): the table is left alone, not sliced out of bounds (finding 1). The base
+/// has the table (the filter needs it there), the inner delta copies nothing from it.
 #[test]
 fn unwind_tables_outside_their_section_are_left_alone() {
+    let base = macho_unwind_info(28);
     for lsda in [28, 40, 41, 99_999, u32::MAX] {
         let image = macho_unwind_info(lsda);
-        let delta = [&[0x20u8, 12][..], &ndelta::encode(&b""[..], &image)].concat();
-        decoded(b"", &delta, ndelta::DecodeOptions::default()).unwrap();
+        let literal = ndelta::encode_with(&vec![0xee; base.len()][..], &image, ndelta::Options::level(1));
+        let delta = [&[0x20u8, 12][..], &literal].concat();
+        decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap();
         let mut other = image.clone();
         other.extend_from_slice(b"more");
         assert_eq!(ndelta::decode(&image[..], &ndelta::encode(&image[..], &other)).unwrap(), other);
@@ -473,22 +476,51 @@ fn archive_of(inner: &[u8]) -> Vec<u8> {
 /// across filter 1 and an archive entry decoded).
 #[test]
 fn archive_entries_below_simple_layers_follow_the_grammar() {
-    let filter1 = |inner: &[u8]| [&[0x20u8, 1][..], &archive_of(inner)].concat();
+    // Filter 1 on an ARM64 base (it needs one), its archive entry's slice the whole base.
+    let arm = arm64_base();
+    let x = ndelta::encode(&arm[..], b"x");
+    let filter1 = |inner: &[u8]| [&[0x20u8, 1][..], &archive_over(&arm, inner)].concat();
     // 5,000 deep: far past a test thread's stack before (each level a few nested decodes).
-    let mut deep = core();
+    let mut deep = x.clone();
     for _ in 0..5_000 {
         deep = filter1(&deep);
     }
-    refused(b"", &deep, ndelta::Error::Corrupt);
-    refused(b"", &filter1(&filter1(&core())), ndelta::Error::Corrupt);
-    let signed = [&[0x20u8, 8, 0][..], &filter1(&[&[0x20u8, 8, 0][..], &core()].concat())].concat();
-    refused(b"", &signed, ndelta::Error::Corrupt);
+    refused(&arm, &deep, ndelta::Error::Corrupt);
+    refused(&arm, &filter1(&filter1(&x)), ndelta::Error::Corrupt);
+    let table = [0x20u8, 8, 1, 0, 1, 0, 12];
+    let signed = [&table[..], &filter1(&[&table[..], &x].concat())].concat();
+    refused(&arm, &signed, ndelta::Error::Corrupt);
+    let checked = [&[0xb0u8][..], &x, &[0, 0, 0, 0]].concat();
+    refused(&arm, &filter1(&checked), ndelta::Error::Corrupt);
     let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
-    for head in [&[0x20u8, 1][..], &[0x20, 10, 0], &[0xa0, 0]] {
+    for head in [&[0x20, 10, 0][..], &[0xa0, 0]] {
         refused(b"a", &[head, &archive_of(&checked)].concat(), ndelta::Error::Corrupt);
     }
     // One archive entry below a simple filter, as allowed, decodes.
-    assert_eq!(decoded(b"", &filter1(&core()), ndelta::DecodeOptions::default()).unwrap(), b"x");
+    assert_eq!(decoded(&arm, &filter1(&x), ndelta::DecodeOptions::default()).unwrap(), b"x");
+}
+
+/// The 64-byte header of a little-endian ARM64 ELF64 image (what filter 1 needs in the base).
+fn arm64_base() -> Vec<u8> {
+    let mut arm = vec![0u8; 64];
+    arm[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    arm[18] = 183;
+    arm
+}
+
+/// A segmented delta rebuilding one byte after `base` with one archive entry: the whole base as
+/// its slice and `inner`, the entry's delta against it.
+fn archive_over(base: &[u8], inner: &[u8]) -> Vec<u8> {
+    let mut entry = Vec::new();
+    varint(&mut entry, base.len() as u64);
+    entry.extend_from_slice(inner);
+    let mut delta = Vec::new();
+    // The size difference 1 - base length, zigzagged.
+    for v in [(2 * base.len() as u64 - 3) << 4 | 2 << 2 | 0b10, 16, 0, (entry.len() as u64) << 2 | 2, 1, 2] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&entry);
+    delta
 }
 
 /// zstd raw and RLE blocks are held to the frame's declared content size, as compressed blocks
@@ -542,7 +574,8 @@ fn range_coded_streams_end_exactly() {
 /// entry points do (review 3, finding 4: it gave a raw `UnexpectedEof`).
 #[test]
 fn mapped_filter8_cut_short_is_truncated() {
-    assert_eq!(decoded(&[0x55; 248], &[0x20, 0x08, 0x00, 0xda], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
+    // One table (a page of 1 byte from 0), then the inner delta cut inside its first varint.
+    assert_eq!(decoded(&[0x55; 248], &[0x20, 0x08, 0x01, 0x00, 0x01, 0x00, 0x0c, 0xda], ndelta::DecodeOptions::default()), Err(ndelta::Error::Truncated));
 }
 
 /// A delta reaching further back than the history given asks for the count it needs, the
@@ -572,8 +605,9 @@ fn describe_agrees_with_the_decoders() {
     let (layers, _, back) = ndelta::describe(4, &delta).unwrap();
     assert_eq!((layers.len(), layers[1].as_str(), back), (2, "word layer", 2), "{layers:?}");
     let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
-    // Scan flags 8, one kind 3 entry (a container's header that reads), the checked delta inside.
-    let container = [&[0x04u8, 0x20, 5, 0, 0x40, 8, 1, 1, 0, 3, 0, 0][..], &checked].concat();
+    // Filter 5 with one map (stream 0, class maps of no bytes), then a container whose header reads
+    // (scan flags 8, one kind 3 entry), the checked delta inside.
+    let container = [&[0x04u8, 0x20, 5, 1, 0, 1, 0, 0x40, 8, 1, 1, 0, 3, 0, 0][..], &checked].concat();
     assert_eq!(ndelta::decode(&history[..], &container), Err(ndelta::Error::Corrupt));
     assert_eq!(ndelta::describe(0, &container).map(|d| d.2), Err(ndelta::Error::Corrupt));
 }
@@ -603,8 +637,14 @@ fn faults_are_met_in_the_same_order() {
     }
     segmented.extend_from_slice(&[0, 0x10, 0x55]);
     assert_eq!(decoded(b"", &segmented, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
-    let filtered = [&[0x20u8, 1][..], &segmented].concat();
-    assert_eq!(decoded(b"", &filtered, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
+    // The same below filter 1, on an ARM64 base (as the filter needs).
+    let arm = arm64_base();
+    let mut filtered = vec![0x20u8, 1];
+    for v in [(2 * arm.len() as u64 - 3) << 4 | 2 << 2 | 0b10, 16, 0, 2 << 2 | 2, 1, 2] {
+        varint(&mut filtered, v);
+    }
+    filtered.extend_from_slice(&[0, 0x10, 0x55]);
+    assert_eq!(decoded(&arm, &filtered, ndelta::DecodeOptions::default()), Err(ndelta::Error::UnsupportedVersion));
     // Filter 8, a table of 1 MiB from 0, around a fast-layout delta of 10 bytes cut after its
     // header: the inner delta's fault first (the tables are checked against what it rebuilds).
     let mut signed = vec![0x20, 8, 1, 0];
@@ -734,7 +774,7 @@ fn zstd_past_its_content_size_is_corrupt_at_any_limit() {
 /// (Its padding bits are 0: nonzero ones are corrupt, checked before the limit.)
 #[test]
 fn oversized_splices_are_too_large_first() {
-    let delta = [0x20, 0x08, 0x00, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0];
+    let delta = [0x20, 0x08, 0x01, 0x00, 0x01, 0x00, 0x0c, 0x71, 0x25, 0x00, 0x00, 0x00, 0x74, 0x61, 0x69, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(decoded(&[0x55; 248], &delta, ndelta::DecodeOptions::default().max_output(256 << 10)), Err(ndelta::Error::TooLarge));
 }
 
@@ -806,7 +846,7 @@ fn layers_cut_after_their_header_are_truncated() {
     #[cfg(feature = "words")]
     refused(&base, &[0xa0, 0x00], ndelta::Error::Truncated);
     #[cfg(feature = "containers")]
-    refused(&base, &[0x20, 0x05, 0x00], ndelta::Error::Truncated);
+    refused(&base, &[0x20, 0x05, 0x01, 0x00, 0x01, 0x00], ndelta::Error::Truncated);
 }
 
 /// Filter 8's tables are checked field by field as they are read: a limit of 0 or a page size's
@@ -1161,4 +1201,201 @@ fn skip_lists_are_as_the_encoder_writes_them() {
     refused(&base, &with(&[0x01]), ndelta::Error::Corrupt);
     // The same marks in runs (form 1, as long as form 0): either form is accepted.
     assert_eq!(decoded(&base, &with(&[0x03, 0x01]), ndelta::DecodeOptions::default()).map(|d| d.len()), Ok(436_746));
+}
+
+/// A 4,096-byte TrueType font (`glyf`, `head`, short `loca`) of two glyphs: a simple glyph of 24
+/// bytes and an empty one (clean-room round 5, Neon's leniency test 5).
+#[cfg(feature = "fonts")]
+fn tiny_font() -> Vec<u8> {
+    let mut font = vec![0u8; 4096];
+    font[0..6].copy_from_slice(&[0, 1, 0, 0, 0, 3]);
+    // One contour of 3 points, no instructions, the flags and coordinates, a pad byte.
+    let glyph = [0, 1, 0, 10, 0, 20, 0, 50, 0, 60, 0, 2, 0, 0, 0x37, 0x36, 0x37, 10, 20, 20, 20, 20, 20, 0];
+    font[256..280].copy_from_slice(&glyph);
+    font[128..134].copy_from_slice(&[0, 0, 0, 12, 0, 12]);
+    for (i, (tag, at, len)) in [(b"glyf", 256u32, 24u32), (b"head", 60, 54), (b"loca", 128, 6)].into_iter().enumerate() {
+        let p = 12 + 16 * i;
+        font[p..p + 4].copy_from_slice(tag);
+        font[p + 8..p + 12].copy_from_slice(&at.to_be_bytes());
+        font[p + 12..p + 16].copy_from_slice(&len.to_be_bytes());
+    }
+    font
+}
+
+/// A v1 font delta from the empty base: [`tiny_font`]'s transformed form with `glyphs` glyphs,
+/// the flags `flags` and the 13 `streams`, coded by a level 0 delta.
+#[cfg(feature = "fonts")]
+fn font_v1(glyphs: u64, flags: u64, streams: &[Vec<u8>; 13]) -> Vec<u8> {
+    let font = tiny_font();
+    let mut form = Vec::new();
+    for v in [4096, 256, 24, 128, 6, glyphs, flags] {
+        varint(&mut form, v);
+    }
+    form.extend_from_slice(&font[..128]);
+    form.extend_from_slice(&font[134..256]);
+    form.extend_from_slice(&font[280..]);
+    for s in streams {
+        varint(&mut form, s.len() as u64);
+    }
+    for s in streams {
+        form.extend_from_slice(s);
+    }
+    let mut delta = vec![0x80];
+    varint(&mut delta, 4096);
+    delta.push(0);
+    delta.extend_from_slice(&ndelta::encode_with(&b""[..], &form, ndelta::Options::level(0)));
+    delta
+}
+
+/// [`tiny_font`]'s streams: glyph 0 raw (kind 4), glyph 1 empty, `loca` rebuilt (flags 10).
+#[cfg(feature = "fonts")]
+fn tiny_font_streams() -> [Vec<u8>; 13] {
+    let mut streams: [Vec<u8>; 13] = Default::default();
+    streams[0] = vec![4, 0];
+    streams[10] = [&[24u8][..], &tiny_font()[256..280]].concat();
+    streams
+}
+
+/// Font v1: a stream holding more bytes than the glyphs read (any but the kinds and raw
+/// streams, which were checked already) is corrupt, as in v2.
+/// Never written by the encoder: each glyph adds to each stream exactly what the rebuild reads.
+/// Clean-room/REVIEW5 row 6.
+#[cfg(feature = "fonts")]
+#[test]
+fn font_v1_streams_end_exactly() {
+    let font = tiny_font();
+    let streams = tiny_font_streams();
+    assert_eq!(decoded(b"", &font_v1(2, 10, &streams), ndelta::DecodeOptions::default()), Ok(font));
+    for k in (1..13).filter(|&k| k != 10) {
+        let mut more = streams.clone();
+        more[k].push(0xde);
+        assert_eq!(decoded(b"", &font_v1(2, 10, &more), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "stream {k}");
+    }
+}
+
+/// Font v1: flag bit 1 clear (`loca` stored after the raw glyphs) while the stored `loca` is the
+/// one the glyphs give is corrupt.
+/// Never written by the encoder: it stores `loca` only where the glyphs' lengths do not give it.
+/// Clean-room/REVIEW5 row 20b.
+#[cfg(feature = "fonts")]
+#[test]
+fn font_v1_stored_loca_differs_from_the_rebuilt_one() {
+    let mut streams = tiny_font_streams();
+    streams[10].extend_from_slice(&[0, 0, 0, 12, 0, 12]);
+    assert_eq!(decoded(b"", &font_v1(2, 8, &streams), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    assert_eq!(decoded(b"", &font_v1(2, 10, &tiny_font_streams()), ndelta::DecodeOptions::default()), Ok(tiny_font()));
+}
+
+/// Font v2: a run with gap 0 and the same base offset as the run before (one run split in two)
+/// is corrupt.
+/// Never written by the encoder: its runs are the longest from their first glyph.
+/// Clean-room/REVIEW5 row 20a.
+#[cfg(feature = "fonts")]
+#[test]
+fn font_v2_runs_that_go_on_are_one_run() {
+    let font = tiny_font();
+    // The reduced forms of no glyphs (both glyphs copied), the inner delta their identity.
+    let mut form = Vec::new();
+    for v in [4096, 256, 24, 128, 6, 0, 10] {
+        varint(&mut form, v);
+    }
+    form.extend_from_slice(&font[..128]);
+    form.extend_from_slice(&font[134..256]);
+    form.extend_from_slice(&font[280..]);
+    form.extend_from_slice(&[0; 13]);
+    let inner = ndelta::encode_with(&form[..], &form, ndelta::Options::level(0));
+    // Version 2 (base field 4), 2 glyphs: runs (gap 0, offset 0, 1 glyph) twice, or one of 2.
+    let head = [0x80, 0x80, 0x20, 4, 2];
+    refused(&font, &[&head[..], &[2, 0, 0, 1, 0, 0, 1], &inner].concat(), ndelta::Error::Corrupt);
+    assert_eq!(decoded(&font, &[&head[..], &[1, 0, 0, 2], &inner].concat(), ndelta::DecodeOptions::default()), Ok(font));
+}
+
+/// Filter 8: a slot byte that is not 0 in the inner delta's result (the slots the decoder fills
+/// with page hashes) is corrupt, in memory and streaming alike.
+/// Never written by the encoder: it zeroes every slot of the tables it writes before coding.
+/// Clean-room/REVIEW5 row 7.
+#[test]
+fn filter8_slots_are_zero_before_hashing() {
+    // One table: a 16-byte page from 0 and its slot right after it.
+    let signed = |slot: u8| {
+        let mut data = vec![7u8; 16];
+        data.extend_from_slice(&[slot; 32]);
+        [&[0x20, 0x08, 0x01, 0x00, 0x10, 0x00, 0x0c][..], &ndelta::encode(&b""[..], &data)].concat()
+    };
+    assert_eq!(decoded(b"", &signed(0xaa), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    let mut back = vec![7u8; 16];
+    back.extend_from_slice(&ndelta_sha256::sha256(&[7u8; 16]));
+    assert_eq!(decoded(b"", &signed(0), ndelta::DecodeOptions::default()), Ok(back));
+}
+
+/// Filters 5, 8 and 14 with a count of 0 (no map, no table, no call-site table taken) are
+/// corrupt.
+/// Never written by the encoder: it writes each only where it remaps, signs or takes something.
+/// Clean-room/REVIEW5 row k1.
+#[test]
+fn filters_5_8_14_take_at_least_one() {
+    let (base, core) = (&b"abc"[..], [0xa1, 0x07, 0x78, 0x79, 0x7a]);
+    assert_eq!(decoded(base, &core, ndelta::DecodeOptions::default()), Ok(b"xyz".to_vec()));
+    refused(base, &[&[0x20, 0x08, 0x00][..], &core].concat(), ndelta::Error::Corrupt);
+    // Filter 14's count is in its rows' delta's result (`35 00`: one byte, 0).
+    assert_eq!(decoded(base, &[&[0x20, 0x0e, 0x02, 0x35, 0x00][..], &core].concat(), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    #[cfg(feature = "containers")]
+    {
+        let container = [&[0x40, 0x08, 0x03, 0x01, 0x00, 0x03, 0x00, 0x00][..], &core].concat();
+        refused(base, &[&[0x20, 0x05, 0x00][..], &container].concat(), ndelta::Error::Corrupt);
+    }
+}
+
+/// Base64: a header the scan could not have found is corrupt: no runs, a run of fewer than 192
+/// bytes (256 characters), padding where the length needs none, a line length not below the
+/// run's text, a run right at the end of an unpadded one (one run split in two).
+/// Never written by the encoder: it writes the runs its scan finds, and only where some are.
+/// Clean-room/REVIEW5 rows 8 and k2.
+#[cfg(feature = "base64")]
+#[test]
+fn base64_runs_are_ones_the_scan_finds() {
+    let zeros = |n: usize| ndelta::encode(&b""[..], &vec![0u8; n]);
+    let a = |n: usize| vec![b'A'; n];
+    let four = ndelta::encode(&b""[..], b"AAAA");
+    assert_eq!(decoded(b"", &four, ndelta::DecodeOptions::default()), Ok(a(4)));
+    // No runs; a run of 0 bytes.
+    refused(b"", &[&[0x70, 0x04, 0x00][..], &four].concat(), ndelta::Error::Corrupt);
+    refused(b"", &[&[0x70, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00][..], &four].concat(), ndelta::Error::Corrupt);
+    // 192 bytes: padded, or one line of 256 cut into lines of 256, or as they are.
+    refused(b"", &[&[0x70, 0x80, 0x02, 0x01, 0x00, 0xc0, 0x01, 0x00, 0x01][..], &zeros(192)].concat(), ndelta::Error::Corrupt);
+    refused(b"", &[&[0x70, 0x80, 0x02, 0x01, 0x00, 0xc0, 0x01, 0x80, 0x02, 0x02][..], &zeros(192)].concat(), ndelta::Error::Corrupt);
+    // A run of fewer than 192 bytes, in a run table the limit holds.
+    refused(b"", &[&[0x70, 0xff, 0x01, 0x01, 0x00, 0xbf, 0x01, 0x00, 0x00][..], &zeros(191)].concat(), ndelta::Error::Corrupt);
+    let one = [&[0x70, 0x80, 0x02, 0x01, 0x00, 0xc0, 0x01, 0x00, 0x00][..], &zeros(192)].concat();
+    assert_eq!(decoded(b"", &one, ndelta::DecodeOptions::default()), Ok(a(256)));
+    // 384 bytes as two runs of 192 with no gap, or one.
+    refused(b"", &[&[0x70, 0x80, 0x04, 0x02, 0x00, 0xc0, 0x01, 0x00, 0x00, 0x00, 0xc0, 0x01, 0x00, 0x00][..], &zeros(384)].concat(), ndelta::Error::Corrupt);
+    let one = [&[0x70, 0x80, 0x04, 0x01, 0x00, 0x80, 0x03, 0x00, 0x00][..], &zeros(384)].concat();
+    assert_eq!(decoded(b"", &one, ndelta::DecodeOptions::default()), Ok(a(512)));
+    // No gap after a padded run (193 bytes, 258 characters and `==`): as the scan finds them.
+    let two = [&[0x70, 0x84, 0x04, 0x02, 0x00, 0xc1, 0x01, 0x00, 0x01, 0x00, 0xc0, 0x01, 0x00, 0x00][..], &zeros(385)].concat();
+    let mut back = a(258);
+    back.extend_from_slice(b"==");
+    back.extend_from_slice(&a(256));
+    assert_eq!(decoded(b"", &two, ndelta::DecodeOptions::default()), Ok(back));
+}
+
+/// Word layer: an escape before a byte that is no code byte is corrupt.
+/// Never written by the encoder: it escapes only code bytes (others stand as they are).
+/// Clean-room/REVIEW5 row 9.
+#[cfg(feature = "words")]
+#[test]
+fn word_escapes_come_before_code_bytes() {
+    // Code bytes: the escape 0xC0, prefixes 0xC1 and 0xF5-0xFA, then the words' codes 0xFB-0xFE
+    // (hello, world, foo, bar); a space is never one.
+    let base = b"hello world hello world foo bar foo bar\n";
+    let rewritten = b"\xfb \xfc \xfb \xfc \xfd \xfe \xfd \xfe\n";
+    let delta = |text: &[u8]| {
+        // The size difference 3 - 40, zigzagged, then the rewritten text's delta.
+        let mut d = vec![0xa0, 0x49];
+        d.extend_from_slice(&ndelta::encode(&rewritten[..], text));
+        d
+    };
+    assert_eq!(decoded(base, &delta(b"x\xc0 y"), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    assert_eq!(decoded(base, &delta(b"x y"), ndelta::DecodeOptions::default()), Ok(b"x y".to_vec()));
 }

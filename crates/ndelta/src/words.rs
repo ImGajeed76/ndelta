@@ -596,7 +596,8 @@ impl<'a> Dict<'a> {
                 }
                 _ => {
                     i += 2;
-                    if at == len {
+                    // Only code bytes are escaped (FORMAT.md, word layer).
+                    if at == len || self.kind[usize::from(next)] == 0 {
                         return Err(Error::Corrupt);
                     }
                     out[at] = next;

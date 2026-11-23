@@ -1074,7 +1074,7 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
         }
     }
     out.extend_from_slice(rest.get(from..).ok_or(Error::Corrupt)?);
-    let [kinds, .., raw, _, _] = &mut readers;
+    let [.., raw, _, _] = &mut readers;
     let loca = &mut out[loca_place..loca_place + loca_len];
     if rebuilt {
         let entry = if long_loca { 4 } else { 2 };
@@ -1092,12 +1092,32 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
             }
         }
     } else {
-        loca.copy_from_slice(raw.bytes(loca_len)?);
+        let stored = raw.bytes(loca_len)?;
+        // `loca` goes as it is only where the glyphs do not give it (flag bit 1 clear).
+        if loca_given(&offsets, stored, long_loca) {
+            return Err(Error::Corrupt);
+        }
+        loca.copy_from_slice(stored);
     }
-    if !raw.done() || !kinds.done() || (copies.is_some() && readers.iter().any(|r| !r.done())) || out.len() != len {
+    // Every stream read to its end, in both versions (FORMAT.md, the transformed form).
+    if readers.iter().any(|r| !r.done()) || out.len() != len {
         return Err(Error::Corrupt);
     }
     Ok(out)
+}
+
+/// Whether `stored`, a `loca` table (long offsets or halved short ones), is the one the glyph
+/// offsets `offsets` give.
+fn loca_given(offsets: &[usize], stored: &[u8], long_loca: bool) -> bool {
+    let entry = if long_loca { 4 } else { 2 };
+    offsets.len() * entry == stored.len()
+        && offsets.iter().zip(stored.chunks_exact(entry)).all(|(&o, s)| {
+            if long_loca {
+                u32::try_from(o).is_ok_and(|o| o.to_be_bytes() == s)
+            } else {
+                o.is_multiple_of(2) && u16::try_from(o / 2).is_ok_and(|o| o.to_be_bytes() == s)
+            }
+        })
 }
 
 /// A delta of `new` against `base` through the transform, if `new` is a TrueType font it gives
@@ -1340,13 +1360,20 @@ impl GlyphMap {
         let mut r = Reader::new(data);
         let glyphs = r.varint()?;
         let count = r.varint()?;
-        if glyphs > usize::from(u16::MAX) || count > glyphs {
+        // At least one run: a delta copying no glyph is a v1 delta (FORMAT.md, font layer v2).
+        if glyphs > usize::from(u16::MAX) || count == 0 || count > glyphs {
             return Err(Error::Corrupt);
         }
-        let (mut runs, mut end) = (Vec::with_capacity(count), 0usize);
+        let (mut runs, mut end, mut last_z) = (Vec::with_capacity(count), 0usize, None);
         for _ in 0..count {
-            let n = end.checked_add(r.varint()?).ok_or(Error::Corrupt)?;
+            let gap = r.varint()?;
+            let n = end.checked_add(gap).ok_or(Error::Corrupt)?;
             let z = r.varint()? as u64;
+            // A run that goes on from the one before (no gap, the same offset) is part of it.
+            if gap == 0 && last_z == Some(z) {
+                return Err(Error::Corrupt);
+            }
+            last_z = Some(z);
             let b = usize::try_from(n as i128 + (i128::from(z >> 1) ^ -i128::from(z & 1))).map_err(|_| Error::Corrupt)?;
             let run = r.varint()?;
             if run == 0 || n + run > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
@@ -2033,6 +2060,27 @@ mod tests {
         assert!(stored == delta, "font v2 level 4: the encoder now writes other bytes (if intended: NDELTA_BLESS=1)");
         let _ = v2_parts(&stored);
         assert_eq!(crate::decode(&base, &stored).unwrap(), new);
+    }
+
+    /// A v2 glyph map of no runs is corrupt: the delta copies no glyph, a v1 delta's work. Never
+    /// written by the encoder: it writes v2 only where some glyphs run (clean-room/REVIEW5 row
+    /// 20a, the extra rule). The alias (both fonts' reduced forms of all their glyphs) is built
+    /// from the encoder's pieces; the encoder's own delta of the same fonts is its twin.
+    #[test]
+    fn v2_maps_have_runs() {
+        let (base, new) = light_edit();
+        let delta = crate::encode_one(&base, &new, crate::Options::level(4).threads(1));
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+        let (head, _, _) = v2_parts(&delta);
+        let (sb, sn) = (sfnt(&base).unwrap(), sfnt(&new).unwrap());
+        let base_run = min_run_of(&transform(&base).unwrap()).unwrap();
+        let new_run = flags_of(&transform(&new).unwrap()).unwrap() >> 2;
+        let t_base = transform_subset(&base, &sb, base_run, &vec![true; sb.glyphs]).unwrap();
+        let t_new = transform_subset(&new, &sn, new_run, &vec![true; sn.glyphs]).unwrap();
+        let inner = crate::encode_one(&t_base, &t_new, crate::Options::level(3).threads(1));
+        let alias = [&head[..], &map_bytes(sn.glyphs, &[]), &inner].concat();
+        assert_eq!(crate::decode(&base, &alias), Err(Error::Corrupt));
+        assert_eq!(crate::decoded_len(base.len(), &alias), Err(Error::Corrupt));
     }
 
     /// Glyph maps that break the v2 rules (FORMAT.md, font layer v2) are refused, never followed:

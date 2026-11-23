@@ -280,7 +280,8 @@ pub(crate) fn read(delta: &[u8]) -> Result<(Vec<Table>, &[u8]), Error> {
         Ok(v)
     };
     let count = usize::try_from(raw()?).map_err(|_| Error::Corrupt)?;
-    if count > MAX_TABLES {
+    // At least one table: encoders write the filter only where it leaves slots to fill.
+    if count == 0 || count > MAX_TABLES {
         return Err(Error::Corrupt);
     }
     // Positions in the decoded data: past the address space (32-bit targets), too large here.
@@ -310,6 +311,10 @@ pub(crate) fn check(tables: &[Table], size: usize) -> Result<(), Error> {
 /// threads as the work is worth.
 pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
     check(tables, data.len())?;
+    // The encoder zeroed the slots it leaves to the decoder (FORMAT.md, filter 8).
+    if tables.iter().any(|&t| data[t.slot_bytes()].iter().any(|&b| b != 0)) {
+        return Err(Error::Corrupt);
+    }
     // Apart, so in any order.
     for &t in tables {
         let jobs = t.count().div_ceil(CHUNK_PAGES);
@@ -431,6 +436,10 @@ impl<'t> Signing<'t> {
             .min_by_key(|(t, _)| t.slots)
         {
             let (s, e) = (t.slots.max(from), t.slot_bytes().end.min(end));
+            // The encoder zeroed the slots it leaves to the decoder (FORMAT.md, filter 8).
+            if data[s - at..e - at].iter().any(|&b| b != 0) {
+                return Err(corrupt());
+            }
             out(&data[from - at..s - at])?;
             let mut bytes = Vec::with_capacity(e - s + 64);
             let hashes = self.hashes.lock();
@@ -567,7 +576,10 @@ pub(crate) mod tests {
     fn bad_tables_refused() {
         let base = vec![7u8; 9000];
         let new: Vec<u8> = (0..20_000u32).map(|i| (i * 31 % 251) as u8).collect();
-        let inner = crate::encode_inner(&base, &new, crate::Options::level(3)).0;
+        // The good table's 4 slots zeroed, as the encoder leaves them.
+        let mut zeroed = new.clone();
+        zeroed[16_484..16_484 + 4 * 32].fill(0);
+        let inner = crate::encode_inner(&base, &zeroed, crate::Options::level(3)).0;
         // Start, limit, gap to the slots, page log.
         let table = |t: &[&[u64]]| {
             let mut d = vec![crate::filter::FILTER_BYTE, 8];
