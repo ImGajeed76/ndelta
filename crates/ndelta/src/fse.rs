@@ -873,9 +873,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Whether every bit of the stream was read, and no more: read backwards from the marker,
-    /// a stream ends at its first bit (bytes in front of it, unread, are not the encoder's).
+    /// a stream ends at its first bit (bytes in front of it, unread, are not the encoder's),
+    /// and in the state the encoder starts from (`SIZE`, decoded as 0: [`Encoder::new`]).
     pub(crate) fn ended(&self) -> bool {
-        !self.overrun && self.remaining == 0
+        !self.overrun && self.remaining == 0 && self.state == 0
     }
 
     /// The next `count` (at most 32) bits without taking them, if the stream holds them.
@@ -934,10 +935,24 @@ impl<'a> Reader<'a> {
         self.take(states[self.state & (SIZE - 1)])
     }
 
+    #[cfg(test)]
+    pub(crate) fn symbol_entry(&self, table: &Table) -> u32 {
+        table.states().unwrap_or(&[0; SIZE])[self.state & (SIZE - 1)]
+    }
+
     /// The decoding state, which picks the entry of the next symbol.
     #[inline(always)]
     pub(crate) fn state(&self) -> usize {
         self.state & (SIZE - 1)
+    }
+
+    /// The stream's last symbol, whose decoding entry is `entry`, where the encoder coded it
+    /// with [`Encoder::last_symbol`]: its bits, the start state's low bits (zeros), are not
+    /// stored, and none are read.
+    #[inline]
+    pub(crate) fn take_last(&mut self, entry: u32) -> usize {
+        self.state = (entry >> 20) as usize;
+        (entry & 0xffff) as usize
     }
 
     /// The next symbol, whose decoding entry for [`Reader::state`] is `entry`.
@@ -1149,6 +1164,42 @@ mod tests {
                 assert_eq!(entry_without_table(front, *last, &index, u), entry);
             }
         }
+    }
+
+    /// A stream must end in the state the encoder starts from (0): one with another end state
+    /// decodes the same symbols but is not the encoder's. Never written by the encoder: it
+    /// starts every stream at `SIZE`. Clean-room/REVIEW5 row 2.
+    #[test]
+    fn streams_end_in_the_start_state() {
+        let table = Table::new(&[512, 512]);
+        let mut e = Encoder::new();
+        e.symbol(&table, 0);
+        let mut out = Vec::new();
+        e.finish(&mut out);
+        assert_eq!(out, [0x00, 0x08]);
+        let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
+        assert_eq!(r.symbol(&table), 0);
+        assert!(r.ended());
+        // The same symbol 0 from the row below: the bit it reads leaves state 1.
+        let alias = [0x01, 0x08];
+        let mut r = Reader::new(&alias).unwrap_or_else(|_| panic!("reader"));
+        assert_eq!(r.symbol(&table), 0);
+        assert!(!r.ended());
+        // An empty stream: only the start state is the encoder's.
+        let mut out = Vec::new();
+        Encoder::new().finish(&mut out);
+        assert_eq!(out, [0x00, 0x04]);
+        assert!(Reader::new(&out).is_ok_and(|r| r.ended()));
+        assert!(Reader::new(&[0x01, 0x04]).is_ok_and(|r| !r.ended()));
+        // A last symbol whose bits are not stored ends at its row's base.
+        let mut e = Encoder::new();
+        e.last_symbol(&table, 1);
+        let mut out = Vec::new();
+        e.finish(&mut out);
+        let mut r = Reader::new(&out).unwrap_or_else(|_| panic!("reader"));
+        let entry = r.symbol_entry(&table);
+        assert_eq!(r.take_last(entry), 1);
+        assert!(r.ended());
     }
 
     #[test]

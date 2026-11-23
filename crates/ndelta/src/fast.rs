@@ -2339,6 +2339,26 @@ impl<'t> Slot<'t> {
         }
     }
 
+    /// Whether this slot's table codes `value` as a symbol of its own: an escape stands only
+    /// for one it does not (`write`: `table.freq(symbol) == 0`); only static tables have one.
+    #[cold]
+    #[inline(never)]
+    fn codes(&self, value: usize) -> bool {
+        use crate::fse::Pairs as _;
+        let Lazy::Static(t) = self.lazy else { return false };
+        // Pairs are in ascending symbol order.
+        let (mut lo, mut hi) = (0, t.trained.len());
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            match usize::from(t.trained.symbol(mid)).cmp(&value) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return t.trained.freq(mid).is_some_and(|f| f > 0),
+            }
+        }
+        false
+    }
+
     #[inline(never)]
     fn entry(&mut self, state: usize) -> u32 {
         if self.left > 0 {
@@ -2367,13 +2387,17 @@ impl<'t> Slot<'t> {
 #[inline(always)]
 fn escaped(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>, escape: usize, bits: u32) -> usize {
     let s = slot.symbol(r);
-    if s == escape {
-        #[allow(clippy::cast_possible_truncation)]
-        let raw = r.bits(bits) as usize;
-        raw
-    } else {
-        s
-    }
+    if s == escape { escaped_value(r, slot, bits) } else { s }
+}
+
+/// The raw value after an escape of `slot`'s table: `usize::MAX` (refused by the callers) for
+/// one the table codes, which the encoder does not escape.
+#[cold]
+#[inline(never)]
+fn escaped_value(r: &mut crate::fse::Reader<'_>, slot: &Slot<'_>, bits: u32) -> usize {
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = r.bits(bits) as usize;
+    if slot.codes(raw) { usize::MAX } else { raw }
 }
 
 /// A length-like value: its code, then the code's raw bits.
@@ -2397,11 +2421,12 @@ fn read_copy_length(
 ) -> Result<usize, Error> {
     let entry = slot.entry_at(r);
     if last && (entry & 0xffff) as usize == LEN_REST {
+        r.take_last(entry);
         return Ok(rest);
     }
     let s = r.take(entry);
     #[allow(clippy::cast_possible_truncation)]
-    let code = if s == COPY_LEN_CODES { r.bits(LEN_ESC_BITS) as usize } else { s };
+    let code = if s == COPY_LEN_CODES { escaped_value(r, slot, LEN_ESC_BITS) } else { s };
     match code {
         LEN_REST => Ok(rest),
         code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
@@ -2423,11 +2448,11 @@ fn read_source(
 ) -> Result<Option<Src>, Error> {
     let entry = slot.entry_at(r);
     if last && (entry & 0xffff) as usize == SRC_SUFFIX {
+        r.take_last(entry);
         return Ok(None);
     }
     let s = r.take(entry);
-    #[allow(clippy::cast_possible_truncation)]
-    let code = if s == SRC_SYMBOLS { r.bits(SRC_ESC_BITS) as usize } else { s };
+    let code = if s == SRC_SYMBOLS { escaped_value(r, slot, SRC_ESC_BITS) } else { s };
     Ok(Some(match code {
         0..REPS => Src::Rep(code),
         4 => {
@@ -2674,7 +2699,7 @@ struct Literals<'t> {
 
 /// Decodes literals into `out`, each in the context of the two bytes before it, the first
 /// one's being `before` and `earlier`. A function of its own, so that the decoder's state
-/// stays in registers.
+/// stays in registers. Returns whether an escape stood for a byte its table codes (corrupt).
 #[inline(never)]
 fn decode_literals(
     r: &mut crate::fse::Reader<'_>,
@@ -2682,7 +2707,7 @@ fn decode_literals(
     out: &mut [u8],
     mut before: u8,
     mut earlier: u8,
-) {
+) -> bool {
     for slot in out {
         let ctx = usize::from(literals.context[usize::from(earlier_class(earlier) << 8 | u16::from(before))]);
         let symbol = literals.slots[ctx].symbol(r);
@@ -2690,12 +2715,17 @@ fn decode_literals(
         let byte = if symbol < 256 {
             symbol as u8
         } else {
-            r.bits(LIT_ESC_BITS) as u8
+            let v = escaped_value(r, &literals.slots[ctx], LIT_ESC_BITS);
+            if v == usize::MAX {
+                return true;
+            }
+            v as u8
         };
         *slot = byte;
         earlier = before;
         before = byte;
     }
+    false
 }
 
 /// The literal contexts of a delta with dictionary words, their decodings made when first
@@ -2744,7 +2774,11 @@ fn decode_word_literals(
         if symbol < 256 {
             out.push(symbol as u8);
         } else if symbol >= WORD_LITERALS {
-            out.push(r.bits(LIT_ESC_BITS) as u8);
+            let v = escaped_value(r, literals.slot(ctx), LIT_ESC_BITS);
+            if v == usize::MAX {
+                return Err(Error::Corrupt);
+            }
+            out.push(v as u8);
         } else {
             let code = literals.ranks.symbol(r);
             if code >= RANK_CODES {
@@ -2838,7 +2872,9 @@ pub(crate) fn decode_output(
                 let at = buf.len();
                 let before = if at == 0 { 0 } else { buf[at - 1] };
                 let earlier = if at < 2 { 0 } else { buf[at - 2] };
-                decode_literals(&mut r, &mut literals, buf.zeroed(run), before, earlier);
+                if decode_literals(&mut r, &mut literals, buf.zeroed(run), before, earlier) {
+                    return Err(Error::Corrupt);
+                }
             }
             st.push_literals(run);
             tally.literals(run);
@@ -3339,6 +3375,69 @@ mod tests {
             e.finish(&mut data);
             let Ok(mut r) = crate::fse::Reader::new(&data) else { panic!("no stream") };
             assert!(matches!(read_table(&mut r, 256), Err(Error::Corrupt)), "{entries:?}");
+        }
+    }
+
+    /// An escape standing for a symbol its static table codes: the first literal (or the run
+    /// code) of a run of literals coded as the escape and its raw bits. Never written by the
+    /// encoder: it escapes only a symbol of frequency 0 (`write`). Clean-room/REVIEW5 row 15.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn escapes_stand_for_uncoded_symbols() {
+        let t = set_tables(0);
+        let runs = static_table(t, RUNS_GROUP, FastState::at(0).kind()).full();
+        let run = (1..16).find(|&r| runs.freq(r) > 0).unwrap_or_else(|| panic!("a coded run"));
+        let table_at = |out: &[u8]| {
+            let k = out.len();
+            let (before, earlier) = (if k > 0 { out[k - 1] } else { 0 }, if k > 1 { out[k - 2] } else { 0 });
+            let ctx = usize::from(t.literal_context[usize::from(earlier_class(earlier) << 8 | u16::from(before))]);
+            static_table(t, LITERALS_GROUP, ctx).full()
+        };
+        // `first`, then each literal the first byte its context's table codes.
+        let literals = |first: u8| {
+            let mut out = vec![first];
+            while out.len() < run {
+                let table = table_at(&out);
+                out.push((0..=255u8).find(|&s| table.freq(usize::from(s)) > 0).unwrap_or_else(|| panic!("a coded byte")));
+            }
+            out
+        };
+        // Items in reverse decoding order: the literals (the first escaped if `escape_first`),
+        // the run, no fitted tables, set 0.
+        let delta = |out: &[u8], escape_run: bool, escape_first: bool| {
+            let mut e = crate::fse::Encoder::new();
+            for k in (0..run).rev() {
+                let table = table_at(&out[..k]);
+                if k == 0 && escape_first {
+                    e.bits(u64::from(out[0]), LIT_ESC_BITS);
+                    e.symbol(&table.fse, 256);
+                } else {
+                    e.symbol(&table.fse, u16::from(out[k]));
+                }
+            }
+            if escape_run {
+                e.bits(run as u64, LEN_ESC_BITS);
+                e.symbol(&runs.fse, LEN_CODES as u16);
+            } else {
+                e.symbol(&runs.fse, run as u16);
+            }
+            e.bits(0, 1);
+            e.bits(0, SET_BITS);
+            let mut data = Vec::new();
+            e.finish(&mut data);
+            data
+        };
+        let first = table_at(&[]);
+        let coded = (0..=255u8).find(|&s| first.freq(usize::from(s)) > 0).unwrap_or_else(|| panic!("a coded byte"));
+        let out = literals(coded);
+        assert_eq!(decode(b"", &delta(&out, false, false), run, 0).ok(), Some(out.clone()));
+        assert!(matches!(decode(b"", &delta(&out, false, true), run, 0), Err(Error::Corrupt)));
+        assert!(matches!(decode(b"", &delta(&out, true, false), run, 0), Err(Error::Corrupt)));
+        // A byte the table does not code is escaped.
+        let uncoded = (0..=255u8).find(|&u| first.freq(usize::from(u)) == 0);
+        if let Some(u) = uncoded {
+            let out = literals(u);
+            assert_eq!(decode(b"", &delta(&out, false, true), run, 0).ok(), Some(out));
         }
     }
 

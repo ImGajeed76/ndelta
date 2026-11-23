@@ -151,6 +151,11 @@ fn read_table(data: &[u8], pos: &mut usize) -> Result<[u32; 256], Error> {
             let run = usize::from(*data.get(*pos).ok_or(Error::Truncated)?) + 1;
             *pos += 1;
             b += run;
+            // A run is written whole (`write_table`): a zero run right after one is not the
+            // encoder's. (A varint whose first byte is 0 is the value 0.)
+            if b < 256 && data.get(*pos) == Some(&0) {
+                return Err(Error::Corrupt);
+            }
         } else {
             freqs[b] = f;
             sum = sum.checked_add(f).ok_or(Error::Corrupt)?;
@@ -163,6 +168,13 @@ fn read_table(data: &[u8], pos: &mut usize) -> Result<[u32; 256], Error> {
     Ok(freqs)
 }
 
+/// Whether a stored block's bytes are all one (or none): the encoder codes those as one byte
+/// (mode 2), so a stored block of them is not its. Stored blocks are bytes rANS does not make
+/// smaller, which differ early.
+fn all_alike(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| Some(&b) == bytes.first())
+}
+
 /// Where the `len` bytes of the block at `pos` in `data` are, if it stores them as they are
 /// (`pos` then moved past it; else left at the block).
 pub(crate) fn stored_block(data: &[u8], pos: &mut usize, len: usize) -> Result<Option<usize>, Error> {
@@ -170,10 +182,12 @@ pub(crate) fn stored_block(data: &[u8], pos: &mut usize, len: usize) -> Result<O
         return Ok(None);
     }
     let at = *pos + 1;
-    if data.len() < at.checked_add(len).ok_or(Error::Corrupt)? {
-        return Err(Error::Truncated);
+    let end = at.checked_add(len).ok_or(Error::Corrupt)?;
+    let bytes = data.get(at..end).ok_or(Error::Truncated)?;
+    if all_alike(bytes) {
+        return Err(Error::Corrupt);
     }
-    *pos = at + len;
+    *pos = end;
     Ok(Some(at))
 }
 
@@ -184,6 +198,9 @@ pub(crate) fn decode_block(data: &[u8], pos: &mut usize, len: usize, out: &mut V
     match mode {
         MODE_STORED => {
             let bytes = data.get(*pos..*pos + len).ok_or(Error::Truncated)?;
+            if all_alike(bytes) {
+                return Err(Error::Corrupt);
+            }
             out.extend_from_slice(bytes);
             *pos += len;
             Ok(())
@@ -264,6 +281,11 @@ fn decode_rans(data: &[u8], pos: &mut usize, len: usize, out: &mut Vec<u8>) -> R
     states = [x0, x1, x2, x3];
     for (b, x) in rest.iter_mut().zip(&mut states) {
         *b = step(x)?;
+    }
+    // The encoder starts each lane at LOWER and codes the block from its last literal back
+    // (`encode_block`): it ends there, lanes no literal uses included.
+    if states != [LOWER; LANES] {
+        return Err(Error::Corrupt);
     }
     *pos += read;
     Ok(())
@@ -353,6 +375,64 @@ mod tests {
             .map(|i| if i % 97 == 0 { (i % 251) as u8 } else { b' ' })
             .collect();
         roundtrip(&skewed);
+    }
+
+    /// The block the encoder's step makes for "AB" from table A = B = 2048, with `lanes` as its
+    /// four final states: mode, table, states, no renormalization bytes.
+    fn ab_block(table: &[u8], lanes: [[u8; 4]; LANES]) -> Vec<u8> {
+        [&[MODE_RANS][..], table, lanes.as_flattened()].concat()
+    }
+
+    const AB_TABLE: [u8; 8] = [0x00, 0x40, 0x80, 0x10, 0x80, 0x10, 0x00, 0xbc];
+    const AB_LANES: [[u8; 4]; LANES] = [[0, 0, 0, 1], [0, 8, 0, 1], [0, 0, 0x80, 0], [0, 0, 0x80, 0]];
+
+    /// Lanes that end above 2^23, the state each starts from in the encoder: "AB" coded from
+    /// 2^23 + 1 in lane 0, or an unused lane 2 at 2^23 + 1. Never written by the encoder: it
+    /// starts every lane at 2^23 and codes the block from its last literal back. Clean-room/
+    /// REVIEW5 row 3.
+    #[test]
+    fn rans_lanes_end_at_2_23() {
+        let blk = ab_block(&AB_TABLE, AB_LANES);
+        assert_eq!(decode(&blk, &mut 0, 2), Ok(b"AB".to_vec()));
+        let mut lanes = AB_LANES;
+        lanes[0] = [1, 0, 0, 1];
+        assert_eq!(decode(&ab_block(&AB_TABLE, lanes), &mut 0, 2), Err(Error::Corrupt));
+        let mut lanes = AB_LANES;
+        lanes[2] = [1, 0, 0x80, 0];
+        assert_eq!(decode(&ab_block(&AB_TABLE, lanes), &mut 0, 2), Err(Error::Corrupt));
+    }
+
+    /// A zero run followed by another below symbol 256: the "AB" table with its leading run of
+    /// 65 split 1 + 64, or its trailing run of 189 split 188 + 1. Never written by the encoder:
+    /// `write_table` writes each run whole. Clean-room/REVIEW5 row 17.
+    #[test]
+    fn rans_zero_runs_are_whole() {
+        let split_leading = [0x00, 0x00, 0x00, 0x3f, 0x80, 0x10, 0x80, 0x10, 0x00, 0xbc];
+        assert_eq!(decode(&ab_block(&split_leading, AB_LANES), &mut 0, 2), Err(Error::Corrupt));
+        let split_trailing = [0x00, 0x40, 0x80, 0x10, 0x80, 0x10, 0x00, 0xbb, 0x00, 0x00];
+        assert_eq!(decode(&ab_block(&split_trailing, AB_LANES), &mut 0, 2), Err(Error::Corrupt));
+        // A run reaching 256 is followed by the states, whatever their first byte.
+        let mut lanes = AB_LANES;
+        lanes[0] = [0, 0, 0, 1];
+        assert_eq!(decode(&ab_block(&AB_TABLE, lanes), &mut 0, 2), Ok(b"AB".to_vec()));
+    }
+
+    /// A stored block whose literals are all one byte: one literal, or many alike, stored.
+    /// Never written by the encoder: a block of one distinct byte takes mode 2. Clean-room/
+    /// REVIEW5 row 17.
+    #[test]
+    fn rans_stored_blocks_hold_two_bytes() {
+        for data in [&b"A"[..], b"AAAA", b"AB"] {
+            let blk = [&[MODE_STORED][..], data].concat();
+            let alike = data.iter().all(|&b| b == data[0]);
+            let expected = if alike { Err(Error::Corrupt) } else { Ok(data.to_vec()) };
+            assert_eq!(decode(&blk, &mut 0, data.len()), expected, "{data:?}");
+            let stored = stored_block(&blk, &mut 0, data.len());
+            assert_eq!(stored, if alike { Err(Error::Corrupt) } else { Ok(Some(1)) }, "{data:?}");
+        }
+        let mut single = Vec::new();
+        encode(b"AAAA", &mut single);
+        assert_eq!(single, [MODE_SINGLE, b'A']);
     }
 
     #[test]

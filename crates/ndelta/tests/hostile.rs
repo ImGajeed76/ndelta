@@ -1399,3 +1399,30 @@ fn word_escapes_come_before_code_bytes() {
     assert_eq!(decoded(base, &delta(b"x\xc0 y"), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
     assert_eq!(decoded(base, &delta(b"x y"), ndelta::DecodeOptions::default()), Ok(b"x y".to_vec()));
 }
+
+/// A tANS stream that ends in another state than the one encoders start from: the fast layout's
+/// stream with its last-read bit set decodes the same output. Never written by the encoder: it
+/// starts every stream at the state decoded as 0, so each stream ends there. Clean-room/REVIEW5
+/// row 2.
+#[test]
+fn tans_streams_end_in_the_start_state() {
+    let line = |i: usize, alpha: usize| format!("item_{i:04}: alpha={alpha} beta=67890 gamma=abcdef\n");
+    let base: String = (0..2500).map(|i| line(i, 12345)).collect();
+    let new: String = (0..2500).map(|i| line(i, 12345 + i % 97)).collect();
+    let delta = ndelta::encode_with(base.as_bytes(), new.as_bytes(), ndelta::Options::level(1));
+    assert_eq!(&delta[..3], [0x0e, 0x00, 0x04], "a fast layout delta, second form");
+    assert_eq!(decoded(base.as_bytes(), &delta, ndelta::DecodeOptions::default()).as_deref(), Ok(new.as_bytes()));
+    // The stream's first bit, read last, is the last symbol's: set, it ends in state 1.
+    let mut alias = delta.clone();
+    alias[1] |= 1;
+    assert_eq!(decoded(base.as_bytes(), &alias, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+}
+
+/// A stored literal block whose literals are all one byte: the separated layout's one literal
+/// "A" stored (mode 0) instead of as one byte (mode 2). Never written by the encoder: a block of
+/// one distinct byte always takes mode 2. Clean-room/REVIEW5 row 17.
+#[test]
+fn stored_rans_blocks_are_not_one_byte() {
+    assert_eq!(decoded(b"", &[0x26, 0x08, 0x02, 0x41, 0x04], ndelta::DecodeOptions::default()).as_deref(), Ok(&b"A"[..]));
+    assert_eq!(decoded(b"", &[0x26, 0x08, 0x00, 0x41, 0x04], ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+}

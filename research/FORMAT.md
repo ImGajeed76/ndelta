@@ -1019,7 +1019,8 @@ It is read forwards from one byte cursor, and it ends after the last byte its de
 reads. No length or end mark is written, and the next block, or whatever follows the blocks,
 starts at the next byte. A block is a mode byte, then:
 
-- `0`, *stored*: the `m` literals as they are.
+- `0`, *stored*: the `m` literals as they are; corrupt if they are all one byte (that is mode
+  `2`), so a stored block of one literal is corrupt.
 - `2`, *single byte*: one byte, which every one of the `m` literals equals.
 - `1`, *rANS*: a frequency table, four 32-bit states, then the renormalisation bytes,
   decoded by static order-0 rANS with a 12-bit table (`M = 4096`) and four interleaved
@@ -1034,8 +1035,8 @@ covered. It is corrupt if it covers more than 256 (a zero run past symbol 255), 
 frequencies do not sum to exactly 4096, or if one symbol has all 4096 (one distinct byte is
 mode `2`). It is also corrupt the moment the running sum passes `2^32 - 1`, before
 anything more is read. A sum above 4096 that has not wrapped is refused only once the table
-is complete. Zero runs may be split: two runs in a row are valid, though encoders write
-each run whole. Symbols with a nonzero frequency need not occur in the block.
+is complete. A zero run is whole: one that ends below symbol 256 followed by `f = 0` is
+corrupt. Symbols with a nonzero frequency need not occur in the block.
 
 A table varint is read as 32 bits. It is LEB128 of 1 to 5 bytes and must be in its
 shortest form: a varint of more than one byte must not end in a 0 byte, and a 5th byte must
@@ -1067,7 +1068,10 @@ def varint32():                     # table varints only
 
 def block(m):                       # 1 <= m <= 131072
     mode = byte()
-    if mode == 0: return m bytes    # fewer than m left: Truncated
+    if mode == 0:
+        d = m bytes                 # fewer than m left: Truncated
+        if all d equal d[0]: Corrupt
+        return d
     if mode == 2: return [byte()] * m
     if mode != 1: Corrupt
     freq = [0] * 256; s = 0; total = 0
@@ -1075,6 +1079,7 @@ def block(m):                       # 1 <= m <= 131072
         f = varint32()
         if f == 0:
             s += byte() + 1
+            if s < 256 and the next byte is 0: Corrupt
         else:
             freq[s] = f; s += 1
             total += f
@@ -1094,6 +1099,7 @@ def block(m):                       # 1 <= m <= 131072
         while x[j] < 2^23:
             x[j] = (x[j] << 8) | byte()
         out.append(b)
+    if x != [2^23] * 4: Corrupt
     return out
 
 def blocks(n):
@@ -1103,11 +1109,11 @@ def blocks(n):
     return out
 ```
 
-There is no end test inside a block. The final states are not checked, and nothing
-requires that a following byte be left unread or be read. (An encoder starts each state at
-`2^23` and codes the block from its last literal back, so its blocks end with every state
-at `2^23`. A decoder must not require that.) The callers' end tests (the operation stream
-here, the `C` bytes in the fast layout's approximate form) are the only checks.
+After the block's last literal every state must be `2^23` (each state starts there in the
+encoder, which codes the block from its last literal back; states of lanes no literal uses
+included), else the block is corrupt. Nothing requires that a following byte be left unread
+or be read: the callers' end tests (the operation stream here, the `C` bytes in the fast
+layout's approximate form) check that.
 
 Informative, the encoder: a block is rANS unless it has one distinct byte (mode `2`) or the
 stored form is no larger (mode `0`). The fast layout's approximate form stores a block unless
@@ -1322,7 +1328,7 @@ marker:
         if n > R: overrun = true; R = 0; return 0     # the whole field reads as 0, see Errors
         R -= n
         return sum(bit(R + i) << i for i in 0..n)     # bit R+n-1 is the field's top bit
-    ended(): return not overrun and R == 0
+    ended(): return not overrun and R == 0 and state == 0
 
 A field of `n` bits therefore keeps its bit significance: read backwards, its most significant
 bit comes first. (A field longer than 32 bits is written as its low 32 bits, then the rest; read
@@ -1349,9 +1355,9 @@ Decoding a symbol with table `T`:
     return s
 
 There is no other state arithmetic: one `state` (0..1023) per stream is shared by every table
-read from that stream, and raw bits lie between symbols in the same stream. The state after the
-last symbol is not checked (encoders start from the state that decodes as 0; a decoder does not
-look at it). A stream ends where every bit is read: `ended()` must hold at the end (below).
+read from that stream, and raw bits lie between symbols in the same stream. A stream must end in
+the state encoders start from: after its last symbol `state` must be 0, else corrupt. A stream
+ends where every bit is read: `ended()` must hold at the end (below).
 
 **Header.** After `open`, in this order:
 
@@ -1434,6 +1440,10 @@ fitted table if `read_groups` gave one, else its static one; ranks are always st
     value(code, raw) = code if code < 16 else
                        (1 << b) | (((code - 16) & 1) << (b - 1)) | raw,  b = ((code - 16) >> 1) + 4
     escaped(table, A, w):  s = symbol(table); return read(w) if s == A else s
+                           # the value read: Corrupt if a pair (v, f) of the table lists it
+
+An escape stands only for a symbol its table cannot code: a raw value after an escape that the
+table lists is corrupt (here and at every `read(8|9) if s == escape` below).
 
 Operation state: the shared operation model's `reps`, `last_end`, `run`, `kind`, `delta`,
 target distance and older target distances, starting as that section says (`reps[0]` the
@@ -1454,9 +1464,10 @@ diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream
         if left == 0: break
         ctx = 0 if run > 0 else 1 + kind
         (s, nb, base) = sources[ctx].row[state]
-        if last and s == 415: copy base[len(base) - left ..] (Corrupt if left > len(base)); break
+        if last and s == 415:                   # not taken: its bits, zeros, are not stored
+            state = base; copy base[len(base) - left ..] (Corrupt if left > len(base)); break
         state = base + read(nb)                 # the symbol is taken
-        code = read(9) if s == 416 else s
+        code = read(9) if s == 416 else s       # read(9): Corrupt if sources[ctx] lists it
         if code < 4: src = Rep(code)
         elif code == 4: src = diagonal (Corrupt if run == 0)
         elif code == 5: src = Base(reps[0] + delta) (Corrupt if delta == 0 or that is below 0)
@@ -1469,10 +1480,10 @@ diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream
         elif code == 415 and last: copy as above; break     # an escaped 415
         else: raise Corrupt                     # 415 in the approximate layout, 417..511
         (s, nb, base) = lengths[kind_of(src)].row[state]
-        if last and s == 136: len = left        # not taken: no bits read
+        if last and s == 136: len = left; state = base   # not taken: its bits, zeros, are not stored
         else:
             state = base + read(nb)
-            code = read(8) if s == 137 else s
+            code = read(8) if s == 137 else s   # read(8): Corrupt if the table lists it
             if code == 136: len = left
             elif code < 136: len = value(code, read(extra(code))) + 1
             else: raise Corrupt
@@ -1488,7 +1499,7 @@ Literals without words, each in turn:
 
     ctx = literal_context[set][earlier_class(e) * 256 + b]   # fast-literal-contexts.tsv; b, e: the bytes 1 and 2
                                                              # before in out, 0 where none
-    s = symbol(literals[ctx]); byte = read(8) if s == 256 else s
+    s = symbol(literals[ctx]); byte = read(8) if s == 256 else s   # read(8): Corrupt if listed
 
 `earlier_class` (`small-tables.tsv` `codec.EARLIER_CLASS`): ASCII letters 0, space and tab 1,
 newline 3, digits 4, any other byte 2. A byte that is not there (before the first or second byte
@@ -1505,7 +1516,7 @@ decoded as:
         ctx as for a literal (from the last two bytes of out)
         s = symbol(literals[ctx])               # alphabet 268, escape 268
         if s < 256: append s
-        elif s == 268: append read(8)
+        elif s == 268: append read(8)          # Corrupt if literals[ctx] lists it
         else:
             code = symbol(rank table); if code >= 32: raise Corrupt     # its escape: no bits
             rank = value(code, read(extra(code)))
