@@ -104,7 +104,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             print_stdout(&cli::manpage())?;
             return Ok(ExitCode::SUCCESS);
         }
-        Parsed::Run(a) => a,
+        Parsed::Run(a) => *a,
     };
     out::debug_from(a.verbose >= 2);
     if !a.quiet {

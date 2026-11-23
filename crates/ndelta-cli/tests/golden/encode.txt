@@ -21,9 +21,10 @@ Levels (the decoder does not need to know the level):
       high levels (see --xz-high, --zstd-high)
 
 History: EARLIER are the versions before NEW, oldest first, each a file or -d
-DELTA (the delta that rebuilds it from those before). The delta may copy from
-any of the last 16 (the other parent of a merge: list it before the parent
-merged into). NEW may be - (stdin).
+DELTA (the delta that rebuilds it from those before). The encoder considers
+every version given (or the last N, --history-window) and the delta may copy
+from any it names, at any distance (the other parent of a merge: list it before
+the parent merged into). NEW may be - (stdin).
 
 Options:
   -o PATH           write the output to PATH (- for stdout). Default: stdout,
@@ -47,6 +48,19 @@ Options:
   --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
                     below -6, as -6 does: deltas about a third of the size,
                     decoded at a few MB/s
+  --history-window N
+                    after a history, consider only the last N earlier versions
+                    besides the one before (all: every version given, the
+                    default). Bounds the encode's time and memory on long
+                    histories; a delta may name versions at any distance
+  --history-bytes SIZE
+                    after a history, consider earlier versions up to SIZE bytes
+                    in all, nearest first (K, M, G for KiB, MiB, GiB; all for
+                    no limit). Default: 1G, which bounds the encode's memory on
+                    huge files
+  --history-refs N  after a history, name at most N earlier versions besides
+                    the one before (all for no limit). Default: 7; each one
+                    named costs a little in the delta
   --check           end the delta with a check of the new data (5 bytes):
                     decoded against the wrong base or damaged, it fails instead
                     of giving wrong data; for deltas stored or sent without a

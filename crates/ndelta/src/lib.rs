@@ -1050,6 +1050,12 @@ pub struct Options {
     /// Whether text may be rewritten with the base's vocabulary (the word layer, levels 5-6).
     #[cfg_attr(not(feature = "words"), allow(dead_code))]
     words: bool,
+    /// After a history: earlier versions the encoder considers besides the one before, bytes of
+    /// them, and versions a delta names besides the one before (`usize::MAX`: no limit);
+    /// [`Options::history_window`], [`Options::history_bytes`], [`Options::history_refs`].
+    pub(crate) history_window: usize,
+    pub(crate) history_bytes: usize,
+    pub(crate) history_refs: usize,
     /// Whether the delta carries a check value of the new data ([`check`]).
     pub(crate) check: bool,
     /// Offers native dictionary words at identifier parts, including in lower-level trials.
@@ -1112,6 +1118,9 @@ impl Options {
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
             check: false,
+            history_window: usize::MAX,
+            history_bytes: history::DEFAULT_HISTORY_BYTES,
+            history_refs: history::DEFAULT_HISTORY_REFS,
             word_parts: level == 5,
             text: false,
             outer_work: 0,
@@ -1202,6 +1211,40 @@ impl Options {
     #[must_use]
     pub const fn check(self, check: bool) -> Self {
         Self { check, ..self }
+    }
+
+    /// After a history, how many earlier versions besides the one before the encoder considers:
+    /// the last `n` (`Some(0)`: only the version before), or `None`, the default, every version
+    /// given. Each one considered is rebuilt (where given as a delta) and fingerprinted, so a cap
+    /// bounds the encode's time and memory on long histories. A [`Chain`] keeps the versions
+    /// these limits allow, when it writes and when it reads: one that reads deltas needs limits at
+    /// least as large as their encoder's (or `None`), else a delta naming an older version asks
+    /// for it ([`Error::NeedsEarlier`]). The format names versions at any distance: these are
+    /// encoder settings. [`crate::history_window`] gives the count for a set of options.
+    #[must_use]
+    pub const fn history_window(self, n: Option<usize>) -> Self {
+        Self { history_window: unlimited(n), ..self }
+    }
+
+    /// After a history, how many bytes of earlier versions besides the one before the encoder
+    /// considers (and a [`Chain`] keeps), nearest first: it stops before the version that would
+    /// pass them (`Some(0)`: only the version before; `None`: no limit but memory). Default 1 GiB:
+    /// the versions considered are held whole while the delta is made (rebuilt where given as
+    /// deltas), so this bounds the encode's memory on huge files; most histories stay far below it.
+    #[must_use]
+    pub const fn history_bytes(self, n: Option<usize>) -> Self {
+        Self { history_bytes: unlimited(n), ..self }
+    }
+
+    /// After a history, how many earlier versions a delta names at most besides the one before
+    /// (`Some(0)`: none, the delta is against the version before; `None`: no limit). Default 7:
+    /// the encoder codes the new data against the versions it names joined, as well as against
+    /// the version before alone, and keeps the smaller delta, so each one named adds to the
+    /// encode's time and memory, and costs a little in every copy's distance from the others;
+    /// it names a version only where that supplies parts of the new data the others lack.
+    #[must_use]
+    pub const fn history_refs(self, n: Option<usize>) -> Self {
+        Self { history_refs: unlimited(n), ..self }
     }
 
     /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
@@ -1324,6 +1367,14 @@ impl Options {
 impl Default for Options {
     fn default() -> Self {
         Self::level(DEFAULT_LEVEL)
+    }
+}
+
+/// A limit as [`Options`] holds it: `None` is none (`usize::MAX`).
+const fn unlimited(n: Option<usize>) -> usize {
+    match n {
+        Some(n) => n,
+        None => usize::MAX,
     }
 }
 
@@ -1763,16 +1814,20 @@ pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
 /// How many of the most recent earlier versions an encode after a history ([`encode_with`])
 /// with `options` can use: older versions may be omitted without changing the delta, where the
 /// versions kept are given whole ([`Version::Data`]). A caller that stores many versions can
-/// read only these. The count may depend on the options and change in later releases.
+/// read only these. By default every version given (`usize::MAX`), within
+/// [`Options::history_bytes`]; with [`Options::history_window`] `Some(n)`, the last `n + 1`
+/// (the version before and `n` earlier ones).
 ///
 /// ```
 /// use ndelta::{Options, Version};
 /// let versions: Vec<Vec<u8>> = (0..30).map(|k| format!("version {k} of a file\n").repeat(40).into_bytes()).collect();
 /// let history: Vec<Version> = versions.iter().map(|v| Version::Data(v)).collect();
 /// let new = b"version 30 of a file\n".repeat(40);
-/// let options = Options::default();
-/// let recent = &history[history.len() - ndelta::history_window(options)..];
+/// let options = Options::default().history_window(Some(16));
+/// assert_eq!(ndelta::history_window(options), 17);
+/// let recent = &history[history.len().saturating_sub(ndelta::history_window(options))..];
 /// assert_eq!(ndelta::encode_with(recent, &new, options), ndelta::encode_with(&history[..], &new, options));
+/// assert_eq!(ndelta::history_window(Options::default()), usize::MAX);
 /// ```
 #[must_use]
 pub const fn history_window(options: Options) -> usize {
@@ -1783,10 +1838,12 @@ pub const fn history_window(options: Options) -> usize {
 ///
 /// `base` is one earlier version, or a history: the earlier versions, oldest first, each
 /// given whole ([`Version::Data`]) or as the delta that rebuilds it after those before it
-/// ([`Version::Delta`]). After a history the delta may copy from any of the last versions, not
-/// only the one before: the other parent of a merge (list it before the parent the merge was
-/// made on), or text an earlier version had that came back. The encoder rebuilds the last 16 (up
-/// to 1 GiB; [`history_window`]) where given as deltas, and where earlier ones hold parts of `new` that the version
+/// ([`Version::Delta`]). After a history the delta may copy from earlier versions at any
+/// distance, not only the one before: the other parent of a merge (list it before the parent the
+/// merge was made on), or text an earlier version had that came back. The encoder considers the
+/// versions given ([`Options::history_window`], [`Options::history_bytes`]: by default all,
+/// within 1 GiB of earlier versions, nearest first; [`crate::history_window`]), rebuilds those given as
+/// deltas, and where earlier ones hold parts of `new` that the version
 /// before lacks, encodes `new` twice (against the version before, and against it with them) and
 /// keeps the smaller delta; without such parts the delta is the one against the version before.
 /// The delta records how far back it reaches; decode it after a history ending with the same

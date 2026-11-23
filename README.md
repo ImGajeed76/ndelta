@@ -23,7 +23,7 @@ rewrites. It also handles binaries, data files, executables and compressed archi
   `no_std` too. Every target writes the same deltas.
 - **Seven levels**, from raw copies that decode in about 1.6 times a memcpy of the output to
   context mixing for the smallest deltas.
-- **Histories.** A delta can draw on up to 16 earlier versions, not only the one before.
+- **Histories.** A delta can draw on any earlier version given, not only the one before.
 
 ## Quick start
 
@@ -162,9 +162,10 @@ Levels (the decoder does not need to know the level):
       high levels (see --xz-high, --zstd-high)
 
 History: EARLIER are the versions before NEW, oldest first, each a file or -d
-DELTA (the delta that rebuilds it from those before). The delta may copy from
-any of the last 16 (the other parent of a merge: list it before the parent
-merged into). NEW may be - (stdin).
+DELTA (the delta that rebuilds it from those before). The encoder considers
+every version given (or the last N, --history-window) and the delta may copy
+from any it names, at any distance (the other parent of a merge: list it before
+the parent merged into). NEW may be - (stdin).
 
 Options:
   -o PATH           write the output to PATH (- for stdout). Default: stdout,
@@ -188,6 +189,19 @@ Options:
   --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
                     below -6, as -6 does: deltas about a third of the size,
                     decoded at a few MB/s
+  --history-window N
+                    after a history, consider only the last N earlier versions
+                    besides the one before (all: every version given, the
+                    default). Bounds the encode's time and memory on long
+                    histories; a delta may name versions at any distance
+  --history-bytes SIZE
+                    after a history, consider earlier versions up to SIZE bytes
+                    in all, nearest first (K, M, G for KiB, MiB, GiB; all for
+                    no limit). Default: 1G, which bounds the encode's memory on
+                    huge files
+  --history-refs N  after a history, name at most N earlier versions besides
+                    the one before (all for no limit). Default: 7; each one
+                    named costs a little in the delta
   --check           end the delta with a check of the new data (5 bytes):
                     decoded against the wrong base or damaged, it fails instead
                     of giving wrong data; for deltas stored or sent without a
@@ -323,10 +337,15 @@ failed.
 ### Histories
 
 A delta can be made *after a history*: the earlier versions, oldest first, each given whole or as
-the delta that rebuilds it. The encoder looks at the last 16 versions and copies from any of them
-that hold parts the previous version lacks, such as the other parent of a merge or text that came
-back. Each delta records how far back it reaches, and decoding rebuilds only the versions it
-needs. A chain of ordinary deltas is already a history.
+the delta that rebuilds it. The encoder considers every version given and copies from those that
+hold parts the previous version lacks, such as the other parent of a merge or text that came back; a
+delta may name versions at any distance. Its limits are defaults a caller can change: the versions
+considered (all; `Options::history_window`, `--history-window`), the bytes of them (1 GiB, nearest
+first, which bounds memory; `Options::history_bytes`, `--history-bytes`), and the versions a delta
+names besides the one before (7; `Options::history_refs`, `--history-refs`). A `Chain` keeps what
+these limits allow when it reads too: one reading another encoder's deltas needs limits at least as
+large. Each delta records how far back it reaches, and decoding rebuilds only the versions it needs.
+A chain of ordinary deltas is already a history.
 
 ```rust
 use ndelta::Version;

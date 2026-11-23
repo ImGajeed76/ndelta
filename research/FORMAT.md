@@ -3062,11 +3062,13 @@ a version given as a delta that reaches past the history counts from the delta b
 is reported); then the inner delta, with its own grammar (a checked delta inside is corrupt
 only once the versions are there). `describe` walks the whole grammar first.
 
-The encoder names version 1 back and the earlier versions (of the last 16) that hold
-content-defined fingerprints of the new data that version 1 back lacks, greedily by how many
-each adds, at most 7 (fingerprint: a hash of the 16 bytes before each position where a gear
-hash has its top 4 bits zero). It keeps the smaller of this and the ordinary delta against
-version 1 back. The fingerprints are the encoder's choice, not part of the format.
+The encoder names version 1 back and the earlier versions that hold content-defined fingerprints of
+the new data that version 1 back lacks, greedily by how many each adds (fingerprint: a hash of the
+16 bytes before each position where a gear hash has its top 4 bits zero). It keeps the smaller of
+this and the ordinary delta against version 1 back. The fingerprints are the encoder's choice, not
+part of the format, and so are its limits: by default it considers every version given, within 1 GiB
+of earlier versions (nearest first), and names at most 7 besides version 1 back; a caller can change
+or remove each (the format names versions at any distance).
 
 ## Font layer (`0x80`)
 

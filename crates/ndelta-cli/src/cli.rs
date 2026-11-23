@@ -61,6 +61,9 @@ enum Key {
     Layer(Layer),
     ZstdHigh,
     XzHigh,
+    HistoryWindow,
+    HistoryBytes,
+    HistoryRefs,
     Check,
     Json,
     Quiet,
@@ -121,6 +124,9 @@ const OPTS: &[Opt] = &[
     Opt { name: "--stream", value: None, on: E, shown: E, key: Key::Stream, alt: &[], help: "read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file" },
     Opt { name: "--xz-high", value: None, on: E, shown: E, key: Key::XzHigh, alt: &[], help: "also expand xz streams (.tar.xz) at -4 and -5, as -6 does: deltas about a tenth of the size, decoded as slowly as xz compresses" },
     Opt { name: "--zstd-high", value: None, on: E, shown: E, key: Key::ZstdHigh, alt: &[], help: "also expand the zstd tool's levels 16-21 (.pkg.tar.zst) below -6, as -6 does: deltas about a third of the size, decoded at a few MB/s" },
+    Opt { name: "--history-window", value: Some("N"), on: E, shown: E, key: Key::HistoryWindow, alt: &[], help: "after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance" },
+    Opt { name: "--history-bytes", value: Some("SIZE"), on: E, shown: E, key: Key::HistoryBytes, alt: &[], help: "after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G for KiB, MiB, GiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files" },
+    Opt { name: "--history-refs", value: Some("N"), on: E, shown: E, key: Key::HistoryRefs, alt: &[], help: "after a history, name at most N earlier versions besides the one before (all for no limit). Default: 7; each one named costs a little in the delta" },
     Opt { name: "--check", value: None, on: E, shown: E, key: Key::Check, alt: &[], help: "end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own" },
     Opt { name: "--json", value: None, on: ALL, shown: ALL, key: Key::Json, help: "print one JSON object on stdout, errors too", alt: &[
         (E | D, "print a summary as one JSON object on stdout, errors too (the output must then be a file: -o PATH)"),
@@ -176,6 +182,10 @@ pub(crate) struct Args {
     pub(crate) layers_off: Vec<Layer>,
     pub(crate) zstd_high: bool,
     pub(crate) xz_high: bool,
+    /// `--history-window`, `--history-bytes`, `--history-refs` where given.
+    pub(crate) history_window: Option<Limit>,
+    pub(crate) history_bytes: Option<Limit>,
+    pub(crate) history_refs: Option<Limit>,
     pub(crate) check: bool,
     pub(crate) json: bool,
     pub(crate) quiet: bool,
@@ -188,6 +198,33 @@ pub(crate) struct Args {
 }
 
 impl Args {
+    /// `command` with nothing given yet.
+    fn new(command: Command) -> Self {
+        Self {
+            command,
+            paths: Vec::new(),
+            deltas: Vec::new(),
+            out: Out::Default,
+            level: None,
+            stream: false,
+            threads: 0,
+            max_output: usize::MAX,
+            list: None,
+            layers_off: Vec::new(),
+            zstd_high: false,
+            xz_high: false,
+            history_window: None,
+            history_bytes: None,
+            history_refs: None,
+            check: false,
+            json: false,
+            quiet: false,
+            verbose: 0,
+            force: false,
+            notes: Vec::new(),
+        }
+    }
+
     /// The encoder's settings.
     pub(crate) fn options(&self) -> ndelta::Options {
         let mut options = ndelta::Options::level(self.level.unwrap_or(3)).threads(self.threads);
@@ -207,6 +244,9 @@ impl Args {
         // Switched on by level (6), only ever switched on here.
         let options = if self.xz_high { options.xz_high(true) } else { options };
         let options = if self.check { options.check(true) } else { options };
+        let options = self.history_window.map_or(options, |n| options.history_window(n.value()));
+        let options = self.history_bytes.map_or(options, |n| options.history_bytes(n.value()));
+        let options = self.history_refs.map_or(options, |n| options.history_refs(n.value()));
         if self.zstd_high { options.zstd_high(true) } else { options }
     }
 
@@ -215,9 +255,26 @@ impl Args {
     }
 }
 
+/// A history limit given on the command line: a number, or `all` (none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Limit {
+    At(usize),
+    All,
+}
+
+impl Limit {
+    /// As [`ndelta::Options`] takes it: `None` for no limit.
+    const fn value(self) -> Option<usize> {
+        match self {
+            Self::At(n) => Some(n),
+            Self::All => None,
+        }
+    }
+}
+
 /// What the command line asks for.
 pub(crate) enum Parsed {
-    Run(Args),
+    Run(Box<Args>),
     /// A command's help (or the general help), on stdout.
     Help(Option<Command>),
     Version,
@@ -350,26 +407,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
             _ => Err(unknown_command(&args[0].to_string_lossy())),
         };
     };
-    let mut a = Args {
-        command,
-        paths: Vec::new(),
-        deltas: Vec::new(),
-        out: Out::Default,
-        level: None,
-        stream: false,
-        threads: 0,
-        max_output: usize::MAX,
-        list: None,
-        layers_off: Vec::new(),
-        zstd_high: false,
-        xz_high: false,
-        check: false,
-        json: false,
-        quiet: false,
-        verbose: 0,
-        force: false,
-        notes: Vec::new(),
-    };
+    let mut a = Args::new(command);
     // The environment's settings, which options override.
     a.threads = usize::MAX;
     if std::env::var("NDELTA_LOG").is_ok_and(|v| matches!(v.as_str(), "debug" | "trace")) {
@@ -429,7 +467,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
             None => 0,
         };
     }
-    Ok(Parsed::Run(a))
+    Ok(Parsed::Run(Box::new(a)))
 }
 
 /// Applies option `key` (named `name`) with its value to `a`.
@@ -463,6 +501,17 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             Key::Layer(layer) => a.layers_off.push(layer),
             Key::ZstdHigh => a.zstd_high = true,
             Key::XzHigh => a.xz_high = true,
+            Key::HistoryWindow | Key::HistoryRefs => {
+                let v = utf8(&value.unwrap_or_default())?;
+                let name = if key == Key::HistoryWindow { "--history-window" } else { "--history-refs" };
+                let n = if v == "all" { Limit::All } else { Limit::At(v.parse().map_err(|_| Usage::new(format!("{name}: not a number: {v} (or all)"), Some(command)))?) };
+                if key == Key::HistoryWindow { a.history_window = Some(n) } else { a.history_refs = Some(n) }
+            }
+            Key::HistoryBytes => {
+                let v = utf8(&value.unwrap_or_default())?;
+                let n = if v == "all" { Limit::All } else { Limit::At(size(&v).ok_or_else(|| Usage::new(format!("--history-bytes: not a size: {v} (bytes, or with K, M or G; or all)"), Some(command)))?) };
+                a.history_bytes = Some(n);
+            }
             Key::Check => a.check = true,
             Key::Json => a.json = true,
             Key::Quiet => a.quiet = true,
@@ -747,7 +796,7 @@ pub(crate) fn command_help(command: Command, st: Style) -> String {
                 p.row(&st.bold(level), 2, 6, what, false);
             }
             p.blank();
-            p.para("History:", "EARLIER are the versions before NEW, oldest first, each a file or -d DELTA (the delta that rebuilds it from those before). The delta may copy from any of the last 16 (the other parent of a merge: list it before the parent merged into). NEW may be - (stdin).");
+            p.para("History:", "EARLIER are the versions before NEW, oldest first, each a file or -d DELTA (the delta that rebuilds it from those before). The encoder considers every version given (or the last N, --history-window) and the delta may copy from any it names, at any distance (the other parent of a merge: list it before the parent merged into). NEW may be - (stdin).");
         }
         Command::Decode => {
             p.para("", "Rebuilds NEW from BASE and DELTA, or after a history.");

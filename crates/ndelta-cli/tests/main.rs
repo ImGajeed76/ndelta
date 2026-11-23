@@ -104,7 +104,7 @@ mod usage {
             assert!(stdout(&o).contains(form), "{args:?}: {}", stdout(&o));
         }
         let encode = stdout(&ndelta(&["encode", "--help"]));
-        for fact in ["-4  between -3 and -5", "--no-words", "--xz-high", "--zstd-high", "-d DELTA", "last 16", "--stream", "--threads N", "Exit status"] {
+        for fact in ["-4  between -3 and -5", "--no-words", "--xz-high", "--zstd-high", "-d DELTA", "--history-window N", "--history-bytes SIZE", "--history-refs N", "--stream", "--threads N", "Exit status"] {
             assert!(encode.contains(fact), "{fact}: {encode}");
         }
         let decode = stdout(&ndelta(&["decode", "--help"]));
@@ -680,6 +680,54 @@ mod history {
         let o = ndelta(&["info", "--json", p(&bp), p(&dp)]);
         ok(&o);
         assert!(stdout(&o).contains("\"rebuilds_bytes\":null") && stdout(&o).contains("\"versions_needed\":2"), "{}", stdout(&o));
+    }
+}
+
+mod history_limits {
+    use super::*;
+
+    /// --history-window, --history-bytes and --history-refs: 0 leaves the version 2 back out (the
+    /// delta is against the one before), `all` is the default here, other values a usage error.
+    #[test]
+    fn the_history_limits_are_the_options_of_the_library() {
+        let dir = scratch("history-limits");
+        let noise = |seed: u64| -> Vec<u8> {
+            let mut x = seed;
+            (0..60_000).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            }).collect()
+        };
+        let (a, b) = (noise(7), noise(11));
+        let mut c = a.clone();
+        c.extend_from_slice(&b);
+        let (ap, bp, cp, out) = (dir.join("a"), dir.join("b"), dir.join("c"), dir.join("d"));
+        fs::write(&ap, &a).unwrap();
+        fs::write(&bp, &b).unwrap();
+        fs::write(&cp, &c).unwrap();
+        let history = [ndelta::Version::Data(&a[..]), ndelta::Version::Data(&b[..])];
+        let named = ndelta::encode(&history[..], &c).unwrap();
+        let alone = ndelta::encode(&b[..], &c);
+        assert_ne!(named, alone);
+        for (flag, value, expected) in [
+            ("--history-window", "0", &alone),
+            ("--history-window", "1", &named),
+            ("--history-window", "all", &named),
+            ("--history-bytes", "0", &alone),
+            ("--history-bytes", "1M", &named),
+            ("--history-bytes", "all", &named),
+            ("--history-refs", "0", &alone),
+            ("--history-refs", "all", &named),
+        ] {
+            ok(&ndelta(&["encode", "-f", flag, value, p(&ap), p(&bp), p(&cp), "-o", p(&out)]));
+            assert_eq!(&fs::read(&out).unwrap(), expected, "{flag} {value}");
+        }
+        for (flag, value) in [("--history-window", "x"), ("--history-bytes", "1Q"), ("--history-refs", "-1")] {
+            let o = ndelta(&["encode", "-f", flag, value, p(&ap), p(&bp), p(&cp), "-o", p(&out)]);
+            assert_eq!(o.status.code(), Some(2), "{flag} {value}: {}", stderr(&o));
+        }
     }
 }
 
