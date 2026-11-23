@@ -61,6 +61,43 @@ right after it is read, each entry taking a byte at least, and a count they cann
 (a container's skip list, a PNG piece's chunk sizes, a history layer's selectors, level 0's
 segments). The sections give each layer's order.
 
+## Conformance
+
+A conforming decoder decodes every delta this document allows to the bytes it defines, and
+refuses every other with the error the Errors paragraph gives, except for the *reference-crate
+layers*. Those rebuild compressed streams byte for byte as particular encoders write them, which
+this document names but does not define step by step:
+- the container layer (`0x40`, and filter 5, whose inner delta is a container delta): its rebuilt
+  deflate, zlib, gzip, zip, PNG and PDF streams (manifest kinds 3, 4 and 10, by the zlib recipes;
+  5 to 8, by corrections), xz streams (kind 1) and zstd frames (kind 9);
+- the zstd frame after the base (`0x90`), whose compressed blocks follow RFC 8878.
+A decoder may leave them out. It then refuses a delta that needs one exactly as ndelta built
+without that cargo feature does, with *missing feature* and the feature's name, at the points
+the Errors paragraph lists: `containers` (the container layer, filter 5; also the zlib-recipe
+kinds), `corrections` (scan bits 4 and 5), `xz` (scan bit 0, manifest kind 1) and `zstd` (scan
+bit 6, `0x90`). Everything else (every core layout, level 0, filters 1, 6 to 8, 10 to 14 and 16
+on, the history layer, references, base64, font and word layers, checked deltas) is defined here
+and in `research/format-data`, and a conforming decoder implements it.
+
+**Reference crates.** Where this document says how a reference-crate layer rebuilds a stream
+(by a tool's release, a function of `ndelta_deflate`, `ndelta_xz` or `ndelta_zstd`), the
+definition is the bytes those crates write, at the tag of this version:
+
+| crate | version | source tree SHA-256 |
+|---|---|---|
+| `ndelta-deflate` | (at the freeze tag) | (filled in at the freeze tag) |
+| `ndelta-xz` | (at the freeze tag) | (filled in at the freeze tag) |
+| `ndelta-zstd` | (at the freeze tag) | (filled in at the freeze tag) |
+
+A crate's source tree SHA-256 is the SHA-256 of a listing of every file git tracks under
+`crates/<crate>/` at the tag: one line per file, the SHA-256 of its bytes in lower-case hex, two
+spaces, its path relative to `crates/<crate>/` (`/` separators, no leading `./`), and a newline,
+the lines sorted by path in byte order. From a checkout: `cd crates/<crate> && git ls-files -z |
+LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum`; from git alone,
+`research/tools/reference-crates/crate-hash.sh <tag>`. The frozen corpus's cases that need these
+layers are listed in its `REFERENCE` file: they hold ndelta to the crates, and a decoder without
+the layers answers them with *missing feature*.
+
 ## First byte
 
 A delta's first byte says what it is, by its lowest set bit, and shares the byte with what
@@ -2583,6 +2620,10 @@ kinds):
 | 9 | zstd frame | bit 6 | level, libzstd release |
 | 10 | deflate | bit 3 | base stream index, zlib settings, exceptions |
 | 11 and up | kept for later versions: unsupported version | | |
+
+How each kind's stream is rebuilt byte for byte, which the sections below describe by the tools
+and functions that write it, is defined by the reference crates ("Conformance"); a decoder may
+leave the container layer out and refuse it as a missing feature.
 
 The scan flags say which streams of the base the decoder expands (bits 0, 1, 2, 6, with bits 7
 and 8 changing how) and which manifest kinds a delta may use (bits 3 to 6); a kind its flag does

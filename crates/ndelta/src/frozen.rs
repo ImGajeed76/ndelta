@@ -251,6 +251,16 @@ fn frozen_deltas_decode_everywhere() {
     assert!(failures.is_empty(), "{} frozen decodes differ:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// REFERENCE lists exactly the cases that need a reference-crate layer (FORMAT.md, "Conformance"):
+/// those whose features include containers, corrections, xz or zstd.
+#[test]
+fn reference_crate_cases_are_listed() {
+    let layers = ["containers", "corrections", "xz", "zstd"];
+    let mut needing: Vec<String> = cases().into_iter().filter(|c| c.needs.iter().any(|n| layers.contains(&n.as_str()))).map(|c| c.name).collect();
+    needing.sort();
+    assert_eq!(lines("REFERENCE"), needing, "REFERENCE and the cases' features differ");
+}
+
 /// The features `case` needs that this build leaves out.
 fn missing(case: &Case) -> Vec<&'static str> {
     FEATURES.iter().filter(|(f, on)| !on && case.needs.iter().any(|n| n == f)).map(|f| f.0).collect()
