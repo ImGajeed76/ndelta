@@ -30,47 +30,85 @@ You need the `ndelta` CLI ([install it first](./install.md)).
 
 ## 1. Create two versions of a file
 
-Make a working directory and write two versions of an operations handbook:
+These two handbook revisions differ in three lines:
 
-```bash
-mkdir handbook-demo && cd handbook-demo
+!!! diff "handbook-v1.md → handbook-v2.md"
+    ```markdown
+    # Operations Handbook
 
-cat <<'EOF' > handbook-v1.md
-# Operations Handbook
+    ## Deploy checklist
 
-## Deploy checklist
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.4.0`.
+    3. Build the release binary and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
 
-1. Run the test suite on the release branch.
-2. Tag the release as `v1.4.0`.
-3. Build the release binary and upload checksums.
-4. Notify `#ops` before rolling out to eu-west.
-5. Watch error rates for 15 minutes after rollout.
+    ## On-call rotation
 
-## On-call rotation
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 15 minutes.
+    ```
 
-Primary: Maya Chen (maya@example.com)
-Secondary: Jonas Weber (jonas@example.com)
-Escalation window: 15 minutes.
-EOF
+    ```markdown
+    # Operations Handbook
 
-cat <<'EOF' > handbook-v2.md
-# Operations Handbook
+    ## Deploy checklist
 
-## Deploy checklist
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.5.0`.
+    3. Build the release binary, sign it, and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
 
-1. Run the test suite on the release branch.
-2. Tag the release as `v1.5.0`.
-3. Build the release binary, sign it, and upload checksums.
-4. Notify `#ops` before rolling out to eu-west.
-5. Watch error rates for 15 minutes after rollout.
+    ## On-call rotation
 
-## On-call rotation
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 10 minutes.
+    ```
 
-Primary: Maya Chen (maya@example.com)
-Secondary: Jonas Weber (jonas@example.com)
-Escalation window: 10 minutes.
-EOF
-```
+???+ note "Create both files"
+    ```bash
+    mkdir handbook-demo && cd handbook-demo
+
+    cat <<'EOF' > handbook-v1.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.4.0`.
+    3. Build the release binary and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 15 minutes.
+    EOF
+
+    cat <<'EOF' > handbook-v2.md
+    # Operations Handbook
+
+    ## Deploy checklist
+
+    1. Run the test suite on the release branch.
+    2. Tag the release as `v1.5.0`.
+    3. Build the release binary, sign it, and upload checksums.
+    4. Notify `#ops` before rolling out to eu-west.
+    5. Watch error rates for 15 minutes after rollout.
+
+    ## On-call rotation
+
+    Primary: Maya Chen (maya@example.com)
+    Secondary: Jonas Weber (jonas@example.com)
+    Escalation window: 10 minutes.
+    EOF
+    ```
 
 Check their sizes:
 
@@ -98,11 +136,9 @@ ndelta encode handbook-v1.md handbook-v2.md -o v2.nd
     wrote v2.nd: 414 -> 16 bytes (3.9% of new) in 0.7 ms
     ```
 
-To trade size for speed, see [choosing a level](./how-to/choose-a-level.md).
-
 ## 3. Inspect the delta
 
-Pass the base and delta to check rebuilt size, [integrity check](./how-to/untrusted-deltas.md), and [optional features](./reference/cargo-features.md):
+Inspect the rebuilt size, [integrity check](./how-to/untrusted-deltas.md), and [optional features](./reference/cargo-features.md):
 
 ```bash
 ndelta info handbook-v1.md v2.nd
