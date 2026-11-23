@@ -1,0 +1,73 @@
+---
+title: Decode many deltas in one process
+description: Decode batches of deltas without per-file startup overhead using ndelta decode --list on the CLI or a reused Decoder in Rust.
+authors:
+  - handle: imgajeed
+  - name: Gemini
+    url: https://gemini.google.com
+docolin:
+  schema_version: 1
+  kind: tools/ndelta/how-to/batch-decode
+  type: how-to
+  applies_to:
+    - ndelta >= 0.1
+  language: en
+  difficulty: intermediate
+  time_estimate: 4m
+  status: draft
+  aliases:
+    - batch decode
+    - decode list
+    - reuse decoder
+    - decode_into
+  prev: ./untrusted-deltas.md
+  next: ./stream-large-files.md
+---
+
+# Decode many deltas in one process
+
+Skip per-file startup and table setup: batch files in one CLI run or reuse a `Decoder` in Rust.
+
+=== "CLI"
+    Create a tab-separated manifest `batch/items.txt` (`BASE<TAB>DELTA<TAB>OUT`):
+
+    ```text
+    batch/ch1-v1.md	batch/ch1.nd	batch/ch1-out.md
+    batch/ch2-v1.md	batch/ch2.nd	batch/ch2-out.md
+    batch/ch3-v1.md	batch/ch3.nd	batch/ch3-out.md
+    ```
+
+    Decode it across all cores (or `--list -` for stdin):
+
+    ```bash
+    ndelta decode --list batch/items.txt
+    ```
+
+    !!! output
+        ```text
+        decoded 3 items in 0.5 ms
+        ```
+
+    - Overwrites existing outputs without prompting.
+    - All non-empty lines run; failures skip writing `OUT`, print to stderr, and exit `1` at the end.
+
+    Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
+
+=== "Rust"
+    Keep one `Decoder` per thread and reuse a `Vec<u8>` with `decode_into`:
+
+    ```rust
+    use ndelta::{DecodeOptions, Decoder};
+
+    let items: Vec<(&[u8], &[u8])> = load_pairs();
+    let mut decoder = Decoder::new();
+    let mut out = Vec::new();
+    let opts = DecodeOptions::new().max_output(10 << 20);
+
+    for (base, delta) in items {
+        decoder.decode_into(base, delta, opts, &mut out)?;
+        process(&out);
+    }
+    ```
+
+    `Encoder::new()` and `encode_into` work the same way; see [Rust API reference](../reference/rust-api.md#encoder-and-decoder).

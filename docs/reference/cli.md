@@ -1,0 +1,219 @@
+---
+title: CLI reference
+description: Commands, flags, JSON schemas, environment variables, and exit codes for the ndelta CLI.
+authors:
+  - handle: imgajeed
+  - name: Gemini
+    url: https://gemini.google.com
+docolin:
+  schema_version: 1
+  kind: tools/ndelta/reference/cli
+  type: reference
+  applies_to:
+    - ndelta >= 0.1
+  language: en
+  difficulty: intermediate
+  time_estimate: 8m
+  status: draft
+  aliases:
+    - ndelta cli
+    - ndelta flags
+    - ndelta options
+    - ndelta json
+    - ndelta exit codes
+  prev: ../explanation/known-issues.md
+  next: ./rust-api.md
+---
+
+# CLI reference
+
+```text
+ndelta <command> [options] ...
+ndelta help [command]
+ndelta --help | -h
+ndelta --version | -V
+```
+
+| Command | Summary |
+| --- | --- |
+| `encode` | Write a delta from `BASE` (or history) to `NEW`. |
+| `decode` | Rebuild `NEW` from `BASE` (or history) and `DELTA`, or `--list`. |
+| `info` | Print rebuilt size, check status, layers, required features, and history depth. |
+| `completions` | Print `bash`, `zsh`, or `fish` completions (hidden). |
+| `manpage` | Print `ndelta(1)` roff man page (hidden). |
+
+Long options accept `--opt VALUE` or `--opt=VALUE`; `-q`, `-v`, `-f` combine (`-qf`, `-vv`); `--` ends options. Options belonging to another subcommand are accepted with a stderr `note:` unless `-q` is set (they do not exit `2`). By default, `encode` and `decode` print a summary line only when stderr is a TTY.
+
+## `ndelta encode`
+
+```text
+ndelta encode [options] BASE NEW [-o DELTA]
+ndelta encode [options] EARLIER... NEW [-o DELTA]
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-0` .. `-6`, `--level N` | `-3` | Level (`0` fastest decode / raw, `6` smallest). See [Choose a compression level](../how-to/choose-a-level.md). |
+| `-o PATH` | stdout (non-TTY) | Output path (`-` for stdout). |
+| `-f`, `--force` | off | Overwrite existing output without prompting. |
+| `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
+| `--threads N` | all cores | Max worker threads (`0` = all cores); output bytes are identical for any `N`. |
+| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); disables archive/executable layers. `NEW` must be a file; single base only. |
+| `--xz-high` | off (on at `-6`) | Expand xz streams (`.tar.xz`) at `-4` and `-5` (no effect at `-0`–`-3`). |
+| `--zstd-high` | off (on at `-6`) | Expand zstd tool levels 16–21 (`.pkg.tar.zst`) below `-6`. |
+| `--check` | off | Append 5-byte integrity check of `NEW`. |
+| `--json` | off | JSON summary to stdout (requires `-o PATH` pointing to a file, not `-`). |
+| `-q` | off | Suppress stderr summary, progress, and notes (overrides `-v` for summary; `-vv` still prints debug logs). |
+| `-v`, `-vv` | off | `-v`: summary on non-TTY stderr; `-vv`: plus stderr debug logs. |
+| `--color WHEN` | `auto` | `always`, `never`, or `auto`. |
+| `-h`, `--help` | — | Print help; exit `0`. |
+
+### Layer switches
+
+Disable transform layers matching [Cargo features](./cargo-features.md):
+
+| Flag | Feature | Effect |
+| --- | --- | --- |
+| `--no-containers` | `containers` | Leave archives and compressed streams unexpanded. |
+| `--no-xz` | `xz` | Leave xz streams compressed. |
+| `--no-zstd` | `zstd` | Leave zstd frames compressed. |
+| `--no-jvm` | `jvm` | Skip DEX/Java class renumbering. |
+| `--no-corrections` | `corrections` | Expand only zlib-written deflate streams. |
+| `--no-cm` | `cm` | Disable context mixing at `-6`. |
+| `--no-fonts` | `fonts` | Leave TrueType outlines untransformed. |
+| `--no-base64` | `base64` | Leave base64 text encoded. |
+| `--no-words` | `words` | Disable base vocabulary coding (`-5`, `-6`). |
+
+## `ndelta decode`
+
+```text
+ndelta decode [options] BASE DELTA [-o NEW]
+ndelta decode [options] EARLIER... DELTA [-o NEW]
+ndelta decode [options] --list FILE
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-o PATH` | stdout (non-TTY) | Output path (`-` for stdout). |
+| `-f`, `--force` | off | Overwrite existing output without prompting. |
+| `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
+| `--threads N` | adaptive (up to all cores) | Max worker threads (`0` = default); in `--list` mode, worker count (default: all cores). |
+| `--max-output SIZE` | unlimited | Refuse deltas rebuilding `> SIZE` bytes before decoding (per item with `--list`). `SIZE` is bytes or an integer with a case-insensitive `K`/`M`/`G` (1024-based) suffix (`KiB`/`MiB`/`GiB` rejected). |
+| `--list FILE` | — | Decode `BASE<TAB>DELTA<TAB>OUT` lines from `FILE` (`-` for stdin) in one process. |
+| `--json` | off | JSON summary to stdout (requires `-o PATH` pointing to a file, except with `--list`). |
+| `-q` | off | Suppress stderr summary, progress, and notes. |
+| `-v`, `-vv` | off | `-v`: summary on non-TTY stderr; `-vv`: plus stderr debug logs. |
+| `--color WHEN` | `auto` | `always`, `never`, or `auto`. |
+| `-h`, `--help` | — | Print help; exit `0`. |
+
+### Batch list format
+
+- Lines: `BASE<TAB>DELTA<TAB>OUT`, paths resolved relative to the current directory. Trailing `\r` is stripped; only empty lines are skipped (no `#` comments; whitespace-only lines fail).
+- Incompatible with positional paths, `-d`, and `-o`.
+- Overwrites existing `OUT` without prompting via atomic rename (`OUT == BASE` is safe; parent directories of `OUT` must exist).
+- All non-empty lines are attempted (malformed lines count as failed items); failures skip `OUT`, print `LINE: PATH: ERROR` to stderr (or populate `failed` under `--json`), and exit `1`.
+
+## `ndelta info`
+
+```text
+ndelta info [options] BASE DELTA
+ndelta info [options] EARLIER... DELTA
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-d DELTA` | — | Earlier history entry as a delta. |
+| `--threads N` | adaptive (up to all cores) | Max worker threads when decoding history. |
+| `--max-output SIZE` | unlimited | Max rebuilt size when decoding history (bytes, or `K`/`M`/`G` suffix). |
+| `--json` | off | JSON output to stdout. |
+| `-q` | off | Suppress stderr notes (hidden from `info --help`, accepted). |
+| `-v`, `-vv` | off | `-vv` logs debug lines on stderr. |
+| `--color WHEN` | `auto` | `always`, `never`, or `auto`. |
+| `-h`, `--help` | — | Print help; exit `0`. |
+
+Single `BASE` inspects headers without decoding (printing `unknown without the earlier versions` if `DELTA` needs history); with `EARLIER...`, `info` decodes `DELTA` for rebuilt size.
+
+## Input, output, and overwrite rules
+
+- **Stdin (`-`):** `BASE` and `EARLIER...` must be files. Only `NEW` (`encode`, non-`--stream`), `DELTA` (`decode`, `info`), or `--list FILE` may be `-`.
+- **Stdout:** Omitting `-o` writes to non-TTY stdout (TTY exits `2`; `-o -` forces TTY output).
+- **Atomic writes:** Regular outputs write to `.ndelta-PID-K.tmp` in the target directory (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. Non-regular outputs (`/dev/null`, FIFOs) write in place.
+- **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise exits `1`. Non-regular outputs and `--list` overwrite without prompting.
+- **Histories:** `EARLIER...` lists prior versions oldest first, interleaving files and `-d DELTA` (e.g. `v1.txt -d d2 v3.txt NEW`). Encoders may copy from up to the last 16 versions.
+
+## JSON output
+
+`--json` prints one JSON object to stdout (including errors) and disables ANSI color.
+
+=== "encode"
+    ```json
+    {"output":"v2.nd","base_bytes":404,"new_bytes":414,"delta_bytes":16,"ratio":0.038647,"seconds":0.000737,"level":3}
+    ```
+
+    With a history, `base_bytes` is the byte length of the last `EARLIER` entry.
+
+=== "decode"
+    ```json
+    {"output":"rebuilt.md","base_bytes":404,"delta_bytes":16,"new_bytes":414,"seconds":0.000150}
+    ```
+
+    `delta_bytes` is `null` for stdin `DELTA` (`-`); `base_bytes` matches the last `EARLIER` entry for histories.
+
+=== "decode --list"
+    ```json
+    {"items":1,"failed":[],"seconds":0.000379}
+    ```
+
+    `items` is total non-empty lines attempted; each `failed` entry is `{"line": <1-based line>, "error": "<PATH: message>"}`.
+
+=== "info"
+    ```json
+    {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
+    ```
+
+    `delta_bytes` is always populated (including from stdin); `rebuilds_bytes` is `null` if required earlier versions are omitted. `features` lists required [Cargo features](./cargo-features.md).
+
+=== "errors"
+    Runtime error (exit `1`; `decode --list` item failures return the batch object above):
+
+    ```json
+    {"error":"cannot read DELTA 'missing.nd': no such file"}
+    ```
+
+    Usage error (exit `2`):
+
+    ```json
+    {"error":"--json prints a summary on stdout: write the output to a file with -o PATH","usage":true}
+    ```
+
+## Environment variables
+
+CLI options override environment variables; `ndelta` reads no configuration file.
+
+| Variable | Values | Equivalent / behavior |
+| --- | --- | --- |
+| `NDELTA_COLOR` | `always`/`yes`/`force`, `never`/`no`/`none`, `auto`/`tty`/`if-tty` | Same as `--color`; invalid values print a stderr `note:` and are ignored. |
+| `NDELTA_THREADS` | non-negative integer | Same as `--threads`; invalid values fail with exit `2`. |
+| `NDELTA_LOG` | `debug`, `trace` | Same as `-vv` (stderr debug logs); other values ignored. |
+| `NO_COLOR` | non-empty | Disables color under `auto`. |
+| `CLICOLOR_FORCE` | non-empty | Forces color under `auto` if `NO_COLOR` is unset or empty. |
+| `COLUMNS` | integer `>= 20` | Stderr wrap width (default: terminal width or `80`); invalid or `< 20` ignored. |
+
+Color precedence: `--json` (off) > `--color` > `NDELTA_COLOR` > `NO_COLOR` > `CLICOLOR_FORCE` > TTY and `TERM != dumb`.
+
+## Exit status
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (including closed stdout pipe). |
+| `1` | Runtime failure: I/O, refused overwrite, corrupt/truncated/mismatched delta, `--max-output` exceeded, missing feature/history, or failed `--list` item. |
+| `2` | Usage error: unknown command/flag, missing/no arguments, invalid value, or TTY binary output without `-o`. |
+
+## Completions and man page
+
+Writes shell completions or the `ndelta(1)` man page to stdout:
+
+```bash
+ndelta completions bash   # or zsh, fish
+ndelta manpage
+```

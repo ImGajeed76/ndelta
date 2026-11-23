@@ -1,0 +1,61 @@
+---
+title: Known issues and limits
+description: Current stability status, decode-time trade-offs, memory and platform limits, and safety caveats of ndelta.
+authors:
+  - handle: imgajeed
+  - name: Gemini
+    url: https://gemini.google.com
+docolin:
+  schema_version: 1
+  kind: tools/ndelta/explanation/known-issues
+  type: explanation
+  applies_to:
+    - ndelta >= 0.1
+  language: en
+  difficulty: intermediate
+  time_estimate: 4m
+  status: draft
+  aliases:
+    - known issues
+    - ndelta limits
+    - stability
+    - format freeze
+  prev: ./benchmarks.md
+  next: ../reference/cli.md
+---
+
+# Known issues and limits
+
+`ndelta` is pre-freeze (`0.1.0`) and has the following current limits.
+
+## Format and release stability
+
+Format version 2 is still a draft: pre-freeze deltas may not decode on post-freeze releases, and installation is git-only (not crates.io) until freeze. Archiving pre-freeze deltas requires keeping the matching decoder build. The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
+
+## Slow decodes on `xz` and high-level `zstd`
+
+Level 6—and levels 4–5 with `--xz-high` or `--zstd-high`—expands `.xz` streams and `zstd` CLI level 16–21 frames, recompressing changed streams byte-for-byte on decode (roughly `xz -6e` speed for `.xz`, 1–6 MB/s for high-level zstd). Smaller deltas trade off against minutes of CPU work at gigabyte scale.
+
+`--max-output` (`DecodeOptions::max_output`) caps output size, not wall-clock time. Because `--no-xz` and `--no-zstd` are encoder-side flags, services decoding untrusted deltas must pair output caps with a subprocess timeout—or compile the Rust decoder without the `xz` and `zstd` Cargo features so such deltas fail immediately with `Error::MissingFeature`. See [Decode untrusted deltas safely](../how-to/untrusted-deltas.md).
+
+## Wrong base without `--check`
+
+Integrity checks (`--check` / `Options::check(true)`) append a 5-byte hash of the rebuilt output (not of the base up front) and default to off so tiny patches stay minimal. Most wrong-base decodes fail with `Error::Corrupt` or `Error::Truncated`, but single-region splice deltas can succeed and emit silent wrong bytes unless verified by `--check` or an external hash of the rebuilt file.
+
+`decode_stream` verifies the check only after writing all bytes, returning `Error::Mismatch` at the end; callers must stage and discard streamed output on error (the CLI handles this via a temp file).
+
+## Interrupt-safe, not crash-safe
+
+`-o PATH` writes a temp file beside the target and atomically renames it on completion; failed or interrupted runs (`Ctrl+C`, `SIGTERM`) leave no partial output and preserve existing files. The CLI has no `--fsync` flag and omits `fsync` on the file and parent directory, so immediate power loss or a kernel crash after exit can lose the renamed file. Callers requiring power-loss durability must `fsync` the output file and parent directory themselves.
+
+## Memory and platform limits
+
+- **64-bit targets:** In-memory `encode`/`decode` hold `base`, `new`, and encoder index structures in RAM. For multi-gigabyte files, `--stream` / `encode_stream` streams `NEW` in 8 MiB windows and indexes bases over 2 GiB one 2 GiB window at a time while memory-mapping `BASE`.
+- **32-bit targets (`i686`, `wasm32`):** Inputs and encoder memory must fit in the 32-bit address space (~1.3 GB level 1, 0.9 GB level 3, 0.2 GB level 5); oversized inputs fail with `Error::TooLarge` rather than truncating.
+- **`no_std`:** `encode_stream`, `decode_stream`, and `decode_stream_mut` require `std`; `no_std` and `wasm32-unknown-unknown` decode in memory, single-threaded.
+
+## Streaming and CLI input limits
+
+- `--stream` (`encode_stream`) requires a single `BASE` (not a multi-version history) and a regular `NEW` file with a known byte length (not stdin `-`). Above 16 MiB it skips whole-file executable filters and top-level archive expansion, so executable and archive deltas can be larger than in-memory ones.
+- `BASE` is always a file path on the CLI, never stdin (`-`).
+- Early stdout close (`ndelta decode ... | head`) exits `0` by design, affecting `set -o pipefail` scripts.

@@ -1,0 +1,86 @@
+---
+title: Decode untrusted deltas safely
+description: Protect ndelta decoders against oversized outputs, wrong bases, damaged patches, and slow recompression layers.
+authors:
+  - handle: imgajeed
+  - name: Gemini
+    url: https://gemini.google.com
+docolin:
+  schema_version: 1
+  kind: tools/ndelta/how-to/untrusted-deltas
+  type: how-to
+  applies_to:
+    - ndelta >= 0.1
+  language: en
+  difficulty: intermediate
+  time_estimate: 5m
+  status: draft
+  aliases:
+    - untrusted deltas
+    - max-output
+    - delta security
+    - integrity check
+  prev: ./script-with-ndelta.md
+  next: ./batch-decode.md
+---
+
+# Decode untrusted deltas safely
+
+A few bytes of delta can describe gigabytes. Cap output size, verify integrity, and bound CPU time.
+
+## 1. Cap output size
+
+By default, output size is unlimited. Set `--max-output` or `DecodeOptions::max_output` to refuse oversized deltas before decoding (exit `1` / `Error::TooLarge`):
+
+=== "CLI"
+    ```bash
+    ndelta decode --max-output 200 handbook-v1.md v2.nd -o rebuilt.md
+    ```
+
+    !!! output
+        ```text
+        error: 'v2.nd' rebuilds 414 bytes, more than --max-output 200
+        ```
+
+    Suffixes `K`, `M`, `G` mean KiB, MiB, GiB (e.g. `10M`).
+
+=== "Rust"
+    ```rust
+    use ndelta::{DecodeOptions, Error};
+
+    let opts = DecodeOptions::new().max_output(10 << 20);
+    match ndelta::decode_with(&base, &delta, opts) {
+        Ok(new) => { /* use new */ }
+        Err(Error::TooLarge) => { /* reject oversized delta */ }
+        Err(e) => return Err(e),
+    }
+    ```
+
+## 2. Verify authenticity and integrity
+
+Against hostile senders, verify a cryptographic signature or SHA-256 hash of the delta (before decoding) or rebuilt file (after decoding) yourself.
+
+When you control encoding and want to catch accidental corruption or a wrong base, add `--check` or `Options::default().check(true)`. Decoders verify the 5-byte check automatically (`Error::Mismatch` on failure):
+
+```bash
+ndelta encode --check handbook-v1.md handbook-v2.md -o v2-checked.nd
+ndelta decode handbook-v2.md v2-checked.nd -o bad.md
+```
+
+!!! output
+    ```text
+    wrote v2-checked.nd: 414 -> 21 bytes (5.1% of new) in 0.8 ms
+    error: 'v2-checked.nd' rebuilt data that fails its check: it was made from
+           another base, or is damaged; nothing was written
+    ```
+
+With `-o`, a failed check leaves the target untouched. On stdout, unverified bytes stream before the check finishes; discard them if `ndelta` exits `1`.
+
+## 3. Bound CPU time
+
+!!! warning
+    `--max-output` bounds bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits.
+
+- Keep `--max-output` as small as possible.
+- Limit parallelism with `--threads 1` or `DecodeOptions::new().threads(1)`. `ndelta` has no built-in timeout; run untrusted decodes in a subprocess with an external timeout if you need hard cancellation.
+- In Rust, omit the `containers`, `xz`, and `zstd` features unless you need archive expansion ([Build a smaller decoder](./trim-binary-size.md)).

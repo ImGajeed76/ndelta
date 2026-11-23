@@ -1,0 +1,81 @@
+---
+title: Use ndelta in scripts and pipelines
+description: Run ndelta non-interactively with -f overwrites, stdin/stdout pipes, --json output, NDELTA_* environment variables, and exit codes.
+authors:
+  - handle: imgajeed
+  - name: Gemini
+    url: https://gemini.google.com
+docolin:
+  schema_version: 1
+  kind: tools/ndelta/how-to/script-with-ndelta
+  type: how-to
+  applies_to:
+    - ndelta >= 0.1
+  language: en
+  difficulty: intermediate
+  time_estimate: 5m
+  status: draft
+  aliases:
+    - ndelta scripting
+    - ndelta pipes
+    - ndelta json
+    - ndelta ci
+  prev: ./choose-a-level.md
+  next: ./untrusted-deltas.md
+---
+
+# Use ndelta in scripts and pipelines
+
+## Overwrite files non-interactively
+
+Outside a terminal, `encode` and `decode` refuse overwrites (exit `1`); pass `-f` (`--force`):
+
+```bash
+ndelta encode -f handbook-v1.md handbook-v2.md -o v2.nd
+```
+
+Regular file outputs write to a same-directory temp file and rename on completion, leaving no partial files.
+
+## Pipe through stdin and stdout
+
+`BASE` must be a file; `NEW` (`encode`) and `DELTA` (`decode`, `info`) accept `-` for stdin. Omit `-o` (or pass `-o -`) to write to piped or redirected stdout:
+
+```bash
+ndelta encode handbook-v1.md - < handbook-v2.md \
+  | ndelta decode handbook-v1.md - \
+  > rebuilt.md
+```
+
+## Parse `--json` output
+
+`--json` on `encode`, `decode`, or `info` prints one JSON object on stdout—including errors, instead of stderr. `encode` and `decode` require `-o PATH` pointing to a file:
+
+```bash
+ndelta encode --json -f handbook-v1.md handbook-v2.md -o v2.nd
+```
+
+!!! output
+    ```json
+    {"output":"v2.nd","base_bytes":404,"new_bytes":414,"delta_bytes":16,"ratio":0.038647,"seconds":0.000516,"level":3}
+    ```
+
+```bash
+ndelta info --json handbook-v1.md v2.nd
+```
+
+!!! output
+    ```json
+    {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
+    ```
+
+Errors print `{"error":"..."}` (exit `1`) or `{"error":"...","usage":true}` (exit `2`). See [CLI reference](../reference/cli.md#json-output) for all fields.
+
+## Control logs, threads, and exit codes
+
+When stderr is not a terminal, `ndelta` disables color, omits the summary, and prints plain `ndelta: ...` error lines.
+
+- `-v` logs the summary; `-q` silences notes (such as ignored flags); `-vv` (`NDELTA_LOG=debug`) logs debug traces.
+- `NDELTA_THREADS` caps threads (`--threads` wins); `NDELTA_COLOR=never` or `NO_COLOR=1` disables color even on TTYs (`--color` wins). No config file is read.
+- Exit codes: `0` done (or closed stdout pipe), `1` runtime failure, `2` usage error. A closed stdout pipe exits `0` deliberately; under `set -o pipefail`, a failing downstream command still fails the pipeline.
+
+See also: [Decode many deltas in one process](./batch-decode.md).

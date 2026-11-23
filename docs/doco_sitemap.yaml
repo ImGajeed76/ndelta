@@ -1,0 +1,49 @@
+sitemap:
+  - title: Start here
+    children:
+      - title: Overview
+        url: ./index.md
+      - title: Install
+        url: ./install.md
+      - title: Quickstart
+        url: ./quickstart.md
+  - title: Tutorials
+    children:
+      - title: Embed ndelta in Rust
+        url: ./tutorial/rust-library.md
+      - title: Version histories
+        url: ./tutorial/histories.md
+  - title: How-to guides
+    children:
+      - title: Choose a level
+        url: ./how-to/choose-a-level.md
+      - title: Decode untrusted deltas
+        url: ./how-to/untrusted-deltas.md
+      - title: Batch decode many deltas
+        url: ./how-to/batch-decode.md
+      - title: Stream large files
+        url: ./how-to/stream-large-files.md
+      - title: Build a smaller decoder
+        url: ./how-to/trim-binary-size.md
+      - title: Script with ndelta
+        url: ./how-to/script-with-ndelta.md
+      - title: Build a static binary
+        url: ./how-to/build-dist-binary.md
+  - title: Explanations
+    children:
+      - title: How ndelta works
+        url: ./explanation/how-ndelta-works.md
+      - title: Benchmarks
+        url: ./explanation/benchmarks.md
+      - title: Known issues
+        url: ./explanation/known-issues.md
+  - title: Reference
+    children:
+      - title: CLI
+        url: ./reference/cli.md
+      - title: Rust API
+        url: ./reference/rust-api.md
+      - title: Cargo features
+        url: ./reference/cargo-features.md
+      - title: Delta format
+        url: ./reference/format.md
