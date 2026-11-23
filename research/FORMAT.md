@@ -3110,13 +3110,8 @@ glyph:
     simple glyph paragraph below) and the box of its points (the least and greatest running sums
     of x and of y from 0) fits i16 on every side.
   - It is kind 2 when its first flag has bit 6, else 1. Its data ends after the y coordinates.
-  - The forward transform sets no limit on the point count. A glyph whose last end point is
-    65,535 has 65,536 points and is simple if it parses and is canonical, and its points per
-    contour go to stream 3 as the 255UInt16 of each count modulo 2^16: only a single contour can
-    hold 65,536 points, written `FD 00 00`. A decoder rebuilding a glyph refuses more than 65,535
-    points; it never rebuilds the base, so a base transform keeps such a glyph as written here.
-    No encoder writes a delta against such a base: a transformed base must give itself back,
-    and this one does not.
+  - A glyph of more than 65,535 points (its last end point 65,535: one point more than the
+    rebuild takes) is raw, however it parses.
 - a contour count below 0 other than −2: composite (kind 3) if its components end inside the
   glyph, else raw. Its data ends after them. *Components* from byte 10: each a u16 flag word,
   2 bytes (the glyph index), its arguments (4 bytes with flag 1, else 2), then its transform (2

@@ -559,7 +559,8 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
                 Some(()) => {
                     let b = o.bounds;
                     let points_at = o.instructions.0 + o.instructions.1;
-                    if o.canonical(g, min_run) && b.iter().all(|v| i16::try_from(*v).is_ok()) {
+                    // At most 65,535 points, as the rebuild takes (FORMAT.md, Glyphs of a font).
+                    if o.on.len() <= 0xFFFF && o.canonical(g, min_run) && b.iter().all(|v| i16::try_from(*v).is_ok()) {
                         st.contours.extend_from_slice(&g[..2]);
                         for &c in &o.contours {
                             put_u255(&mut st.points, c);
@@ -1566,24 +1567,34 @@ mod tests {
         }
     }
 
-    /// The forward transform, which a decoder runs on the base, sets no limit on a glyph's points
-    /// (FORMAT.md, Glyphs of a font): one contour of 65,536 points (last end point 65,535) is a
-    /// simple glyph, its count written as the 255UInt16 of 65,536 modulo 2^16 (`FD 00 00`), and a
-    /// zero delta takes a set sign bit (class 1 for dx = dy = 0).
+    /// The forward transform, which a decoder runs on the base, keeps a glyph of more than 65,535
+    /// points raw, as the rebuild takes at most that many (FORMAT.md, Glyphs of a font): one
+    /// contour of 65,536 points (last end point 65,535) is raw, one of 65,535 simple, and a zero
+    /// delta takes a set sign bit (class 1 for dx = dy = 0).
     #[test]
-    fn base_outlines_of_65536_points_stay_simple() {
-        let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0];
-        for _ in 0..256 {
-            // 256 points on the curve, both deltas 0 ("same"), as one repeated flag.
-            g.extend_from_slice(&[0x39, 255]);
+    fn base_outlines_of_65536_points_are_raw() {
+        let glyph = |points: usize| {
+            let last = u16::try_from(points - 1).unwrap().to_be_bytes();
+            let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, last[0], last[1], 0, 0];
+            // Points on the curve, both deltas 0 ("same"), as repeated flags (runs of 256).
+            let mut left = points;
+            while left > 0 {
+                let run = left.min(256);
+                g.extend_from_slice(&if run > 1 { vec![0x39, u8::try_from(run - 1).unwrap()] } else { vec![0x31] });
+                left -= run;
+            }
+            g
+        };
+        for (points, kind) in [(65_536, 4), (65_535, 1)] {
+            let d = font(&[glyph(points)], false);
+            let s = sfnt(&d).unwrap();
+            let (st, _) = streams(&d, &s, 2, s.glyphs).unwrap();
+            assert_eq!(st.kinds, [kind], "{points} points");
+            if kind == 1 {
+                assert_eq!(st.points, [253, 0xff, 0xff]);
+                assert!(st.flags.len() == points && st.flags.iter().all(|&f| f == 1), "class 1, on the curve");
+            }
         }
-        let d = font(&[g], false);
-        let s = sfnt(&d).unwrap();
-        let (st, _) = streams(&d, &s, 2, s.glyphs).unwrap();
-        assert_eq!(st.kinds, [1]);
-        assert_eq!(st.points, [253, 0, 0]);
-        assert_eq!(st.flags.len(), 65_536);
-        assert!(st.flags.iter().all(|&f| f == 1), "class 1, on the curve");
     }
 
     /// The base varint's retired value 1 and the values above version 2's are refused as an
