@@ -1311,7 +1311,10 @@ impl Model {
             enc.bit(&mut self.p.is_target_again[s], dist == again);
         }
         if !(TARGET_REP && repeat) && again != Some(dist) {
-            let older = st.older_target(dist);
+            // The decoder reads an older distance's flag and index only while the first is set
+            // (decode_target_dist): a distance of 2^32 or more pushed in as 0 clears it, and an
+            // older index written then would not be read.
+            let older = st.older_target(dist).filter(|_| st.older_targets[0] != 0);
             if st.older_targets[0] != 0 {
                 enc.bit(&mut self.p.is_target_old[s], older.is_some());
             }
@@ -3437,6 +3440,30 @@ mod canon_tests {
             let alias = inline(base, &new, ops, Some((at, f)));
             assert_ne!(alias, canonical);
             assert_eq!(decode(base, &alias, new.len()), Err(Error::Corrupt));
+        }
+    }
+
+    /// A target distance that the older distances hold only behind a cleared first slot (a
+    /// distance of 2^32 or more pushed in as 0): the encoder wrote its older index without the
+    /// flag, which the decoder does not read while the first slot is clear, so the decoder took
+    /// the index's bits for the next fields and lost sync (the second distance came out wrong).
+    /// Now such a distance is coded as any other.
+    #[test]
+    fn older_distances_behind_a_cleared_slot_stay_in_sync() {
+        let mut st = State::at(0);
+        st.target_dist = 5000;
+        st.older_targets = [0, 3000, 0];
+        let out = vec![0u8; 8192];
+        let s = st.ctx();
+        let mut model = Model::new();
+        let mut enc = Encoder::new(Vec::new());
+        for dist in [3000, 7000, 3000] {
+            model.encode_target_dist(&mut enc, &st, s, dist, &out);
+        }
+        let stream = enc.finish(0);
+        let (mut dec, mut p) = (Decoder::new(&stream), Model::new().p);
+        for dist in [3000, 7000, 3000] {
+            assert_eq!(decode_target_dist(&mut dec, (&mut p, None), &st, s, &out), Ok(dist));
         }
     }
 
