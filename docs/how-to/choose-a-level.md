@@ -30,19 +30,47 @@ Pass `-0`–`-6` (`--level N`) to `ndelta encode`, or `Options::level(n)` in Rus
 
 ## Levels
 
-| Level | Use when | Trade-off |
+=== "Source code"
+    | Level | Delta size | Decode time |
+    | --- | --- | --- |
+    | -0 | 1.62 | 0.72 |
+    | -1 | 1.17 | 0.94 |
+    | -2 | 1.01 | 0.96 |
+    | -3 | 1.00 | 1.00 |
+    | -4 | 0.96 | 1.27 |
+    | -5 | 0.94 | 1.90 |
+    | -6 | 0.90 | 3.93 |
+
+    { .chart type=bar title="Source code relative to -3 (1.0 = default; lower is better)" }
+
+=== "Executables"
+    | Level | Delta size | Decode time |
+    | --- | --- | --- |
+    | -0 | 2.59 | 0.15 |
+    | -1 | 1.39 | 0.26 |
+    | -2 | 1.22 | 0.31 |
+    | -3 | 1.00 | 1.00 |
+    | -4 | 0.94 | 1.02 |
+    | -5 | 0.92 | 1.37 |
+    | -6 | 0.92 | 2.31 |
+
+    { .chart type=bar title="Executables relative to -3 (1.0 = default; lower is better)" }
+
+Medians across 209 source-code pairs (`-3`: 1.68 KiB, 0.67 ms) and 33 executable pairs (`-3`: 550 KiB, 54.4 ms), normalized to `-3` (single-threaded CLI); see [Benchmarks](../explanation/benchmarks.md).
+
+| Lvl | Use when | What changes |
 | --- | --- | --- |
 | `-0` | Decode speed first (caches, IPC). | Raw copies and literals; largest delta. |
 | `-1` | Fast encode and decode. | Fastest compressed level. |
-| `-2` | Text, fast decode. | `-3` matching, fast coding; leaves archives unexpanded. |
-| `-3` | Default. | Balanced; expands gzip, zip, and zstd levels 3–4 (other zstd levels stay compressed). |
-| `-4` | Smaller than `-3`. | Faster encode than `-5`; faster font and image decode than `-5`. |
-| `-5` | Small patches (downloads, releases). | Slower encode; adds base vocabulary and ARM64 branch rewriting. |
-| `-6` | Minimum size. | Slower decode (text context mixing); also expands xz and zstd levels 16–21. |
+| `-2` | Fast text decode. | `-3` matching, fast coding; expands archives only when fast enough to pay. |
+| `-3` | Default. | Balanced; expands gzip, zip, PNG/PDF, and default zstd (`3`–`4`). |
+| `-4` | Smaller than `-3`, faster than `-5`. | Deeper matching with `-3` literal coding. |
+| `-5` | Small releases and downloads. | Slower encode; adds text and ARM64 rewriting. |
+| `-6` | Minimum size. | Text context mixing (slower decode); expands xz and high zstd (`16`–`21`). |
 
 ## Compare levels on your files
 
-Test candidate levels on your files (and time `ndelta decode` when decode speed matters). Example on a gzipped archive:
+Test candidate levels on your own files. Example on a gzipped archive:
 
 ```bash
 ndelta encode -2 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l2.nd
@@ -59,11 +87,11 @@ ndelta encode -6 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l6.nd
     wrote v2-l6.nd: 1,644 -> 197 bytes (12.0% of new) in 18 ms
     ```
 
-Container expansion turns on at `-3`.
+Here `-2` skips expansion to protect decode speed, while `-3` expands the archive.
 
 ## Slow archive expansion below `-6`
 
-Use `--xz-high` (effective at `-4` and `-5`) or `--zstd-high` (effective below `-6`) to expand xz or zstd levels 16–21 without `-6`'s text context-mixing cost:
+Use `--xz-high` (effective at `-4` and `-5`) or `--zstd-high` (effective at `-2`–`-5`) to expand xz or zstd levels 16–21 without `-6`'s text context-mixing cost:
 
 ```bash
 ndelta encode -5 --xz-high handbook-v1.tar.xz handbook-v2.tar.xz -o v2.nd
@@ -73,4 +101,4 @@ ndelta encode -5 --zstd-high pkg-v1.tar.zst pkg-v2.tar.zst -o v2.nd
 !!! warning
     Decoders recompress expanded xz and high-level zstd byte for byte (often a few MB/s). Use `--xz-high`, `--zstd-high`, or `-6` only when bandwidth savings outweigh decode CPU.
 
-In Rust: `Options::level(5).xz_high(true)` or `.zstd_high(true)`. For decoders compiled without optional Cargo features (`--no-*`), see [CLI reference](../reference/cli.md#layer-switches).
+In Rust: `Options::level(5).xz_high(true)` or `.zstd_high(true)`. To disable individual layers for minimal decoders, see [CLI reference](../reference/cli.md#layer-switches).
