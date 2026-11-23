@@ -2411,16 +2411,20 @@ fn read_length(r: &mut crate::fse::Reader<'_>, slot: &mut Slot<'_>) -> Result<u6
 }
 
 /// A copy's length: its code and raw bits, or [`LEN_REST`]: `rest`, the output still to come
-/// (where `last`, the last symbol: its state bits are not read).
+/// (where `last`, the last symbol: its state bits are not read). `copies` counts the copies
+/// decoded, this one included.
 #[inline(always)]
 fn read_copy_length(
     r: &mut crate::fse::Reader<'_>,
     slot: &mut Slot<'_>,
     rest: usize,
-    last: bool,
+    (last, copies): (bool, u64),
 ) -> Result<usize, Error> {
     let entry = slot.entry_at(r);
     if last && (entry & 0xffff) as usize == LEN_REST {
+        if !rest_takes_code(rest, last, copies) {
+            return Err(Error::Corrupt);
+        }
         r.take_last(entry);
         return Ok(rest);
     }
@@ -2428,13 +2432,27 @@ fn read_copy_length(
     #[allow(clippy::cast_possible_truncation)]
     let code = if s == COPY_LEN_CODES { escaped_value(r, slot, LEN_ESC_BITS) } else { s };
     match code {
-        LEN_REST => Ok(rest),
-        code if code < LEN_CODES => usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
-            .ok()
-            .and_then(|v| v.checked_add(1))
-            .ok_or(Error::Corrupt),
+        LEN_REST if rest_takes_code(rest, last, copies) => Ok(rest),
+        code if code < LEN_CODES => {
+            let len = usize::try_from(len_value(code, r.bits_long(extra_bits(code))))
+                .ok()
+                .and_then(|v| v.checked_add(1))
+                .ok_or(Error::Corrupt)?;
+            if len == rest && rest_takes_code(rest, last, copies) {
+                return Err(Error::Corrupt);
+            }
+            Ok(len)
+        }
         _ => Err(Error::Corrupt),
     }
+}
+
+/// Whether a copy of `rest` bytes to the end of the output takes [`LEN_REST`] rather than its
+/// length (`write_ops`): where its length's code has [`REST_FROM_BITS`] raw bits or more, and,
+/// outside the approximate layout (`last`), among its first [`FIT_MIN_GROUP`] copies.
+#[cold]
+fn rest_takes_code(rest: usize, last: bool, copies: u64) -> bool {
+    len_code(rest as u64 - 1).1 >= REST_FROM_BITS || (last && copies < FIT_MIN_GROUP)
 }
 
 /// A copy's source, from its code and raw bits; `None` for [`SRC_SUFFIX`] (where `last`, the
@@ -2856,6 +2874,8 @@ pub(crate) fn decode_output(
     let mut st = FastState::at(cursor);
     // Bytes still to decode (the output's length may count holes).
     let mut left = new_len;
+    // Copies decoded: whether a short copy to the end takes 136 depends on it.
+    let mut copies = 0u64;
     while left > 0 {
         if r.overrun() {
             return Err(Error::Truncated);
@@ -2894,13 +2914,19 @@ pub(crate) fn decode_output(
             out.extend_from_base(&base[from..], from);
             break;
         };
-        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], left, !approx_layout)?;
+        copies += 1;
+        let len = read_copy_length(&mut r, &mut lengths[kind_of(src)], left, (!approx_layout, copies))?;
         if len > left {
             return Err(Error::Corrupt);
         }
         // A base copy with differences is placed in `buf`, where they are applied; an exact one
         // (its first decision says so, read first: nothing is read between) as any base copy.
         let offset = st.base_offset(src);
+        // A copy of the base's end to the end of the output is code 415 (`write_ops`), outside
+        // the approximate layout.
+        if !approx_layout && len == left && offset.is_some() && offset == base.len().checked_sub(left) {
+            return Err(Error::Corrupt);
+        }
         let changed = match (approx.as_mut(), offset) {
             (Some(a), Some(_)) => !a.model.exact(&a.probs, &mut a.rc),
             _ => false,
@@ -3442,6 +3468,124 @@ mod tests {
             let out = literals(u);
             assert_eq!(decode(b"", &delta(&out, false, true), run, 0).ok(), Some(out));
         }
+    }
+
+    /// The items `write_ops` writes for `ops` from `base`, after `edit`, coded as `encode_with`
+    /// codes them.
+    fn coded_with(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], edit: impl FnOnce(&mut Vec<Item>)) -> Vec<u8> {
+        let w = write_ops((base.len(), new), ops, &Start::at(0), ops.len(), None, Vec::new());
+        let mut items = w.items;
+        edit(&mut items);
+        let mut out = Vec::new();
+        finish(&[items], &mut out, w.words, 1);
+        out
+    }
+
+    /// Where the `n`th symbol of `group` is in `items`, its context and the symbol.
+    fn nth_symbol(items: &[Item], group: usize, n: usize) -> (usize, u16, usize) {
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, i)| match i.get() {
+                Kind::Symbol { group: g, ctx, symbol } if usize::from(g) == group => Some((k, ctx, usize::from(symbol))),
+                _ => None,
+            })
+            .nth(n)
+            .unwrap_or_else(|| panic!("no such symbol"))
+    }
+
+    /// A length-like value's items in `group`: its code `base + code`, then its raw bits.
+    #[allow(clippy::cast_possible_truncation)]
+    fn coded_value(group: usize, ctx: u16, base: usize, v: u64) -> Vec<Item> {
+        let (code, extra) = len_code(v);
+        let mut items = vec![Item::symbol(group as u8, ctx, (base + code) as u16)];
+        if extra > 0 {
+            push_bits(&mut items, v & mask(extra), extra);
+        }
+        items
+    }
+
+    /// Asserts that `ops` from `base` decode as written, and as `edit` leaves their items do not.
+    fn refuses(base: &[u8], ops: &[(Option<Src>, usize)], new: &[u8], edit: impl FnOnce(&mut Vec<Item>)) {
+        let canonical = coded_with(base, new, ops, |_| {});
+        assert_eq!(canonical, encode_with((base.len(), new), ops, 0, Vec::new(), 1).0.0);
+        assert_eq!(decode(base, &canonical, new.len(), 0).ok().as_deref(), Some(new));
+        let alias = coded_with(base, new, ops, edit);
+        assert_ne!(alias, canonical);
+        assert!(matches!(decode(base, &alias, new.len(), 0), Err(Error::Corrupt)));
+    }
+
+    /// A copy of the base's end to the end of the output by a distance code and 136. Never
+    /// written by the encoder: outside the approximate layout `write_ops` codes it 415.
+    /// Clean-room/REVIEW5 row 14 (the base's-end form).
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn copies_of_the_base_end_take_code_415() {
+        let base: Vec<u8> = (100..140).collect();
+        let ops = [(None, 1), (Some(Src::Base(30)), 10)];
+        let new = [b"X", &base[30..]].concat();
+        refuses(&base, &ops, &new, |items| {
+            let (k, ctx, code) = nth_symbol(items, SOURCES_GROUP, 0);
+            assert_eq!(code, SRC_SUFFIX);
+            let mut copy = coded_value(SOURCES_GROUP, ctx, SRC_DISTANCES, 29);
+            copy.push(Item::symbol(LENGTHS_GROUP as u8, kind_of(Src::Base(30)) as u16, LEN_REST as u16));
+            items.splice(k..=k, copy);
+        });
+    }
+
+    /// A copy to the end of the output of more than 16 bytes by its length. Never written by
+    /// the encoder: `write_ops` codes it 136. Clean-room/REVIEW5 row 14.
+    #[test]
+    fn copies_to_the_end_take_code_136() {
+        let base: Vec<u8> = (100..164).collect();
+        let ops = [(None, 1), (Some(Src::Rep(0)), 20)];
+        let new = [b"X", &base[..20]].concat();
+        refuses(&base, &ops, &new, |items| {
+            let (k, ctx, code) = nth_symbol(items, LENGTHS_GROUP, 0);
+            assert_eq!(code, LEN_REST);
+            items.splice(k..=k, coded_value(LENGTHS_GROUP, ctx, 0, 19));
+        });
+        // The approximate layout codes a copy to the end of 16 bytes or fewer by its length.
+        let ops = [(None, 1), (Some(Src::Rep(0)), 8)];
+        let new = [b"X", &base[..8]].concat();
+        let delta = encode_approx(&base, &new, &ops, 0, false);
+        assert_eq!(decode(&base, &delta, new.len(), 0).ok(), Some(new));
+    }
+
+    /// A copy to the end of the output of 16 bytes or fewer by its length among the first 256
+    /// copies, or by 136 after them (outside the approximate layout). Never written by the
+    /// encoder: `write_ops` codes the first 136, the others by their length (`FIT_MIN_GROUP`).
+    /// Clean-room/REVIEW5 row 14.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn short_copies_to_the_end_follow_the_copy_count() {
+        let base: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let ops = [(None, 1), (Some(Src::Rep(0)), 8)];
+        let new = [b"X", &base[..8]].concat();
+        refuses(&base, &ops, &new, |items| {
+            let (k, ctx, code) = nth_symbol(items, LENGTHS_GROUP, 0);
+            assert_eq!(code, LEN_REST);
+            items.splice(k..=k, coded_value(LENGTHS_GROUP, ctx, 0, 7));
+        });
+        // 301 copies, the last 8 bytes to the end.
+        let (mut ops, mut new) = (Vec::new(), Vec::new());
+        for i in 1..=300 {
+            let o = i * 37 % 4000;
+            ops.extend([(None, 1), (Some(Src::Base(o)), 4)]);
+            new.push(b'X');
+            new.extend_from_slice(&base[o..o + 4]);
+        }
+        ops.push((Some(Src::Base(100)), 8));
+        new.extend_from_slice(&base[100..108]);
+        refuses(&base, &ops, &new, |items| {
+            let k = items
+                .iter()
+                .rposition(|i| matches!(i.get(), Kind::Symbol { group, .. } if usize::from(group) == LENGTHS_GROUP))
+                .unwrap_or_else(|| panic!("a length"));
+            let Kind::Symbol { ctx, symbol, .. } = items[k].get() else { unreachable!() };
+            assert_eq!(usize::from(symbol), 7);
+            items[k] = Item::symbol(LENGTHS_GROUP as u8, ctx, LEN_REST as u16);
+        });
     }
 
     #[test]

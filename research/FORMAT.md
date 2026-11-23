@@ -1496,6 +1496,7 @@ diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream
         elif code == 415 and last: copy as above; break     # an escaped 415
         else: raise Corrupt                     # 415 in the approximate layout, 417..511
         (s, nb, base) = lengths[kind_of(src)].row[state]
+        copies += 1                             # copies decoded, from 0, this one included
         if last and s == 136: len = left; state = base   # not taken: its bits, zeros, are not stored
         else:
             state = base + read(nb)
@@ -1503,7 +1504,11 @@ diagonal, 2 another repeat, 4 a base copy, 5 a target copy. `out` is this stream
             if code == 136: len = left
             elif code < 136: len = value(code, read(extra(code))) + 1
             else: raise Corrupt
+        rest_code = left > 16 or (last and copies < 256)
+        if 136 was read (either way) and not rest_code: raise Corrupt
+        if an explicit len == left and rest_code: raise Corrupt
         if len > left: raise Corrupt
+        if last and len == left and src is a base copy from len(base) - left: raise Corrupt   # 415 codes it
         copy len bytes from src                 # Target(d): 1 <= d <= len(out), else Corrupt;
                                                 # base copy: within the base, else Corrupt
         (approximate layout: its decisions and fields for a base copy, before the update)
