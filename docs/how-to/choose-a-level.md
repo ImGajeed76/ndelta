@@ -20,8 +20,8 @@ docolin:
     - ndelta levels
     - xz-high
     - zstd-high
-  prev: ../quickstart.md
-  next: ./script-with-ndelta.md
+  prev: ../tutorial/histories.md
+  next: ./untrusted-deltas.md
 ---
 
 # Choose a compression level

@@ -20,8 +20,8 @@ docolin:
     - ndelta pipes
     - ndelta json
     - ndelta ci
-  prev: ./choose-a-level.md
-  next: ./untrusted-deltas.md
+  prev: ./trim-binary-size.md
+  next: ./build-dist-binary.md
 ---
 
 # Use ndelta in scripts and pipelines

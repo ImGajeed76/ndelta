@@ -20,7 +20,7 @@ docolin:
     - max-output
     - delta security
     - integrity check
-  prev: ./script-with-ndelta.md
+  prev: ./choose-a-level.md
   next: ./batch-decode.md
 ---
 
