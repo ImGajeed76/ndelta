@@ -229,9 +229,11 @@ pub(crate) fn write_maps(maps: &Maps, out: &mut Vec<u8>) {
 }
 
 /// Reads maps for `base`'s constant pool from `data`: their runs must cover its count
-/// exactly, and use up the bytes.
+/// exactly, and use up the bytes; as [`write_maps`] writes them (no run empty, none after one
+/// of its value, 0 at slots that are no entry) and for maps that change an index.
 pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
-    let count = Pool::read(base).ok_or(Error::Corrupt)?.count();
+    let pool = Pool::read(base).ok_or(Error::Corrupt)?;
+    let count = pool.count();
     let mut pos = 0;
     let next = |pos: &mut usize| -> Result<u64, Error> {
         let (v, used) = read_varint(data.get(*pos..).ok_or(Error::Truncated)?)?;
@@ -240,13 +242,20 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
     };
     let mut map = Vec::with_capacity(count);
     let runs = next(&mut pos)?;
+    let mut last = None;
     for _ in 0..runs {
         let len = usize::try_from(next(&mut pos)?).map_err(|_| Error::Corrupt)?;
         let v = next(&mut pos)?;
-        if len > count - map.len() {
+        // Runs as write_maps merges them: none empty, none after one of its value.
+        if len == 0 || last == Some(v) || len > count - map.len() {
             return Err(Error::Corrupt);
         }
+        last = Some(v);
         for _ in 0..len {
+            // A slot that is no entry (index 0, after a long or double) has no key: 0.
+            if v != 0 && pool.offsets[map.len()] == NONE {
+                return Err(Error::Corrupt);
+            }
             let i = i64::try_from(map.len()).map_err(|_| Error::Corrupt)?;
             map.push(match v {
                 0 => None,
@@ -261,7 +270,12 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
     if map.len() != count || pos != data.len() {
         return Err(Error::Corrupt);
     }
-    Ok(Maps(map))
+    // Maps that change no index are never written (class_pairs).
+    let maps = Maps(map);
+    if maps.is_identity() {
+        return Err(Error::Corrupt);
+    }
+    Ok(maps)
 }
 
 /// Bytes of each instruction by opcode (0: variable or not an instruction).
@@ -694,4 +708,43 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
     r.pool_entries();
     let _ = r.class();
     r.out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Class maps as `write_maps` writes them: no empty run, no run after one of its value, 0 at
+    /// the slots that are no pool entry (index 0, after a long), and a change to some index;
+    /// others are corrupt. Never written by the encoder: `write_maps` merges runs, `maps` gives
+    /// slots without an entry no key, `class_pairs` drops identity maps. Clean-room/REVIEW5 row 21.
+    #[test]
+    fn class_maps_are_as_written() {
+        // Pool count 3: index 0, then UTF-8 entries "A" and "B".
+        let base = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34, 0, 3, 1, 0, 1, b'A', 1, 0, 1, b'B'];
+        let read = |table: &[u8]| read_maps(table, &base).map(|m| m.0);
+        assert_eq!(read(&[2, 1, 0, 2, 3]), Ok(vec![None, Some(2), Some(3)]));
+        // Values 0 and 1 at an entry both leave it as it is (the encoder writes both).
+        assert_eq!(read(&[3, 1, 0, 1, 1, 1, 3]), Ok(vec![None, Some(1), Some(3)]));
+        assert_eq!(read(&[2, 2, 0, 1, 3]), Ok(vec![None, None, Some(3)]));
+        let mut table = Vec::new();
+        write_maps(&Maps(vec![None, Some(2), Some(3)]), &mut table);
+        assert_eq!(table, [2, 1, 0, 2, 3]);
+        for bad in [
+            // An empty run first; two runs of value 3; index 0 mapped; maps changing nothing.
+            &[3, 0, 5, 1, 0, 2, 3][..],
+            &[3, 1, 0, 1, 3, 1, 3],
+            &[2, 1, 1, 2, 3],
+            &[2, 1, 0, 2, 1],
+            &[1, 3, 0],
+        ] {
+            assert_eq!(read(bad), Err(Error::Corrupt), "{bad:x?}");
+        }
+        // Pool count 4: index 0, a long (two slots), "A".
+        let long = [0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34, 0, 4, 5, 0, 0, 0, 0, 0, 0, 0, 7, 1, 0, 1, b'A'];
+        assert_eq!(read_maps(&[4, 1, 0, 1, 3, 1, 0, 1, 3], &long).map(|m| m.0), Ok(vec![None, Some(2), None, Some(4)]));
+        assert_eq!(read_maps(&[3, 1, 0, 2, 3, 1, 5], &long).map(|m| m.0), Err(Error::Corrupt));
+        assert_eq!(read_maps(&[2, 1, 0, 3, 3], &long).map(|m| m.0), Err(Error::Corrupt));
+    }
 }

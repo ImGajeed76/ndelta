@@ -2530,9 +2530,12 @@ filter 4 is retired.
 
 *Java class maps* (`jclass.rs`), read against the base stream's plain text, which must be a
 class file (`ca fe ba be`): a varint count of runs, then per run a varint length and a varint
-value, covering the constant pool's entries 1..count−1 (long and double take two slots). The
-value is 0 for an entry without a counterpart, else the zigzagged shift (new index minus base
-index) plus one. Rewriting a base class keeps its length. Every constant-pool index whose entry
+value, covering the constant pool's indexes 0 to count − 1 exactly (index 0 and the slot after
+each long and double included; a pool count of 0 has the one index 0). The value is 0 for an
+entry without a counterpart, else the zigzagged shift (new index minus base index) plus one. No
+run may be empty, no two adjacent runs may have the same value, the value at a slot that is no
+entry (index 0, the slot after a long or double) must be 0, and a table whose every value is 0
+or 1 (changing no index) is corrupt. Rewriting a base class keeps its length. Every constant-pool index whose entry
 has a counterpart is replaced by the new index (an `ldc` operand only if the new index fits in
 8 bits):
 - in the pool's own references;
@@ -2639,8 +2642,8 @@ and 8 changing how) and which manifest kinds a delta may use (bits 3 to 6); a ki
 not allow is corrupt. A stream of the new data needs no scan flag of its kind: an xz stream (kind 1)
 with none, a PNG stream (kinds 4, 6, 8) without bit 2.
 
-`0x40`, a varint of flags, a varint `new_len`, a varint `count`, then `count` manifest entries
-(a varint `gap`, a kind byte, a varint `plain`, a varint `extra`: the length of the entry's extra
+`0x40`, a varint of flags, a varint `new_len`, a varint `count` (at least 1: a layer that expands
+no stream is corrupt), then `count` manifest entries (a varint `gap`, a kind byte, a varint `plain`, a varint `extra`: the length of the entry's extra
 bytes), then, with bit 8, the skip list (below), then the inner delta, to the end of the delta.
 The extra bytes are not in the header: as in version 1, the inner delta rebuilds the *expanded
 new data*, which is, for each entry in order, `gap` bytes as they are and `plain` bytes of plain
@@ -2649,8 +2652,9 @@ manifest order (`extra` bytes each; a plain text reaching into them is corrupt).
 in this order (filter 5 first reads its own fields, then this from the first byte): the first
 byte (`0x40`; none at all, filter 5's maps ending the delta: truncated; else corrupt); the flags (bits kept for later versions: unsupported version; a
 feature left out: missing feature); `new_len`, then the limit (too large); the manifest, entry by
-entry and field by field (a kind byte retired or kept for later versions: unsupported version; a
-kind its flag does not allow: corrupt); the skip list; the inner delta's grammar; the base's
+entry and field by field (a count of 0: corrupt, as read; a kind byte retired or kept for later
+versions: unsupported version; a kind its flag does not allow: corrupt), then bits 3 to 5 against
+the entries (corrupt); the skip list; the inner delta's grammar; the base's
 streams (expanded as the scan finds them) and filter 5's maps; the inner delta (its own errors);
 then the entries' places in the expanded new data (a plain text past the extras: corrupt), every
 entry's extra bytes for values kept for later versions (unsupported version), the raw parts and
@@ -2667,7 +2671,9 @@ whose data joined is a zlib header as above, a complete raw deflate stream and 4
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
 Bit 3 (8) allows manifest kinds 3, 4 and 10, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
-(below); they do not change the scan. Bit 6 (64) adds zstd frames to the scan and allows
+(below); they do not change the scan. Bits 3, 4 and 5 are set only where an entry needs them: bit 3
+with an entry of kind 3, 4 or 10, bit 4 with one of kinds 5 to 8, bit 5 with one of kinds 7 or 8;
+otherwise the layer is corrupt (checked once the manifest is read). Bit 6 (64) adds zstd frames to the scan and allows
 manifest kind 9 (below). Bit 7 (128) raises the deflate limits to 4 GiB of plain text over
 all (64-bit decoders; others keep the version 1 limits); a zip entry's stream (at `PK 03 04`)
 may then have as much plain text as its local header states (the 32-bit size, or the ZIP64
@@ -2690,13 +2696,16 @@ varints:
   kept; the first run may be empty, the others are not. The candidates after the runs
   written take the mark the next run would have.
 
-A kept index of `n` or more, runs adding up to more than `n`, or an empty run after the first
-are corrupt. Decoders check in this order: the varint `(count << 1) | form` (cut short:
-truncated); then `count` against the bytes left after it, each entry taking a byte at least: a
-larger `count` is truncated before any entry is read (nothing is held for a count the delta cannot
-hold); then the entries in order (one cut short: truncated; a varint not in its shortest form, a
-sum past the address space, or in form 1 an empty run after the first: corrupt, as read); then,
-against the base's candidates, a kept index of `n` or more or runs past `n` (corrupt). The scan
+A kept index of `n` or more, form 1 runs adding up to `n` or more, an empty run after the first,
+form 1 with no run, and a list that skips no candidate are corrupt; either form is accepted
+whatever its length. Decoders check in this order: the varint
+`(count << 1) | form` (cut short: truncated); then `count` against the bytes left after it, each
+entry taking a byte at least: a larger `count` is truncated before any entry is read (nothing is
+held for a count the delta cannot hold); then form 1 with a count of 0 (corrupt); then the entries
+in order (one cut short: truncated; a varint not in its shortest form, a sum past the address
+space, or in form 1 an empty run after the first: corrupt, as read); then, against the base's
+candidates, a kept index of `n` or more, form 1 runs reaching `n` and a list that skips nothing
+(corrupt). The scan
 of the base (not of the new data) tries a stream only at its kept
 candidates. A position that is not a candidate never starts a stream (its tests come before
 any inflating), so the skipped streams are neither inflated nor in the expanded base, and
@@ -2750,7 +2759,11 @@ default, 1 filtered, 2 Huffman only, 3 RLE, 4 fixed), byte 1: `(memLevel − 1) 
 gzip's with `--rsyncable` and 11 that of earlier gzip builds (below; level 1–9, strategy 0,
 windowBits 15 only), 12 Chromium's zlib and 13 its earlier variant (below; memLevel 8, any
 level, strategy and windowBits); low nibbles 14 and 15 are kept for later tools, flags above 1
-for later piece kinds; other values are invalid. The decoder deflates the
+for later piece kinds; other values are invalid. Of the valid settings encoders write only these,
+and the others are corrupt (each writes the same stream as one of these): level 0 only as `00 67`
+(memLevel 8, windowBits 15, default strategy, zlib) and without pieces; Huffman-only and RLE only at
+level 1; filtered only at levels 4–9. A recipe with pieces must have a piece size no larger than
+the plain text; else the stream is corrupt. The decoder deflates the
 plain text as zlib 1.3.1's `deflateInit2(level, Z_DEFLATED, −windowBits, memLevel,
 strategy)` and `deflate(Z_FINISH)` with all input and output at once write it (the raw deflate
 data, no zlib header): `ndelta_deflate::zlib::deflate`, which makes zlib's decisions in each of
@@ -3045,11 +3058,13 @@ of the new data, to the end of the delta, with its content size declared and no 
 field (`Dictionary_ID_flag` 0), whose matches may reach back past the frame's start into the
 base: the frame is decoded as if the base were output already, and the new data is what it
 appends (as `zstd --patch-from` writes; libzstd decodes it with the base as reference prefix).
-Matches may reach back to the start of the base whatever window the frame declares, and within
-the new data as far as its start (ndelta's encoder writes single-segment frames, whose window is
-the content size alone); a frame declaring a window above 2 GiB (none does: a window field
-appears only in frames that are not single-segment) is corrupt, as is any frame a zstd decoder
-refuses. Level 2 writes it for mostly new binary data
+The frame is single segment (descriptor bit 5 set), with no checksum (bit 2 clear), bit 4 clear,
+no dictionary ID, and its content size `S` in the field libzstd picks: 1 byte below 256,
+2 bytes (`S − 256`) below 65,792, 4 bytes below 2^32 − 1, else 8; the descriptor is thus `0x20`,
+`0x60`, `0xA0` or `0xE0`, and any other is corrupt. Every block gives at least one byte, but the
+one last raw block of an empty frame; any other block is corrupt, as is any frame a zstd decoder
+refuses. Matches may reach back to the start of the base, and within the new data as far as its
+start. Level 2 writes it for mostly new binary data
 of 1 to 32 MiB where it is clearly smaller than the coded delta. Optional: decoders built
 without the `zstd` feature refuse `0x90`.
 

@@ -503,8 +503,13 @@ fn zstd_blocks_stay_within_the_content_size() {
         rle.extend_from_slice(&((128 << 10 << 3) | 1 << 1 | last).to_le_bytes()[..3]);
         rle.push(0x41);
     }
+    // Single segment (as encoders write it), a content size of 2, RLE blocks of 2.
+    let mut single = vec![0x90, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 2];
+    for last in [0u8, 0, 1] {
+        single.extend_from_slice(&[0x12 | last, 0, 0, 0x41]);
+    }
     let raw = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0x20, 2, 0x19, 0, 0, b'a', b'b', b'c'];
-    for delta in [&rle[..], &raw] {
+    for delta in [&rle[..], &single, &raw] {
         for options in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(1 << 20)] {
             assert_eq!(decoded(b"", delta, options), Err(ndelta::Error::Corrupt));
         }
@@ -567,7 +572,8 @@ fn describe_agrees_with_the_decoders() {
     let (layers, _, back) = ndelta::describe(4, &delta).unwrap();
     assert_eq!((layers.len(), layers[1].as_str(), back), (2, "word layer", 2), "{layers:?}");
     let checked = [&[0xb0u8][..], &core(), &[0, 0, 0, 0]].concat();
-    let container = [&[0x04u8, 0x20, 5, 0, 0x40, 0, 1, 0][..], &checked].concat();
+    // Scan flags 8, one kind 3 entry (a container's header that reads), the checked delta inside.
+    let container = [&[0x04u8, 0x20, 5, 0, 0x40, 8, 1, 1, 0, 3, 0, 0][..], &checked].concat();
     assert_eq!(ndelta::decode(&history[..], &container), Err(ndelta::Error::Corrupt));
     assert_eq!(ndelta::describe(0, &container).map(|d| d.2), Err(ndelta::Error::Corrupt));
 }
@@ -680,7 +686,9 @@ fn the_grammar_walk_leaves_headers_to_the_decoders() {
     segmented.extend_from_slice(&[1, 2, 0]);
     segmented.extend_from_slice(&reserved);
     let font = [&[0x80u8, 10, 2][..], &reserved].concat();
-    let container = [&[0x40u8, 0x80, 0x02, 0, 0, 1, 5][..], &reserved].concat();
+    // Scan flags zlib and skips, one kind 3 entry, a skip list keeping candidate 5 (an empty base
+    // has none: corrupt to the decoders).
+    let container = [&[0x40u8, 0x88, 0x02, 0, 1, 0, 3, 0, 0, 2, 5][..], &reserved].concat();
     for delta in [&segmented, &font, &container] {
         let refused = decoded(b"", delta, ndelta::DecodeOptions::default());
         assert!(matches!(refused, Err(ndelta::Error::Corrupt | ndelta::Error::Truncated)), "{delta:x?}: {refused:?}");
@@ -694,7 +702,8 @@ fn the_grammar_walk_leaves_headers_to_the_decoders() {
 #[cfg(feature = "containers")]
 #[test]
 fn describe_lists_a_scan_feature_left_out() {
-    let (_, features, _) = ndelta::describe(0, &[0x40, 0x01, 0, 0, 0x02]).unwrap();
+    // Scan flags xz and zlib, one kind 3 entry (a manifest names a stream, and bit 3 an entry).
+    let (_, features, _) = ndelta::describe(0, &[0x40, 0x09, 0, 1, 0, 3, 0, 0, 0x02]).unwrap();
     assert!(features.contains(&"containers") && (cfg!(feature = "xz") || features.contains(&"xz")), "{features:?}");
 }
 
@@ -992,4 +1001,164 @@ fn segmented_log_is_the_least() {
     refused_in_body(b"abc", &[0x5a, 0x10]);
     rebuilds(b"", &[0x15], b"");
     rebuilds(b"abc", &[0x5d], b"");
+}
+
+/// A stored file of the frozen corpus (`.z`: zlib-compressed).
+#[cfg(feature = "corrections")]
+fn frozen(name: &str) -> Vec<u8> {
+    let data = std::fs::read(format!("{}/tests/data/frozen/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    if std::path::Path::new(name).extension().is_some_and(|e| e == "z") { miniz_oxide::inflate::decompress_to_vec_zlib(&data).unwrap() } else { data }
+}
+
+/// A `0x90` frame header other than `compress_after`'s (a content size in a wider field, not
+/// single segment, a checksum, descriptor bit 4) is corrupt to every entry point, `decoded_len`
+/// and `describe` too. Never written by the encoder: `frame::header` writes one shape, single
+/// segment (its window covers base and new data), no checksum, libzstd's field width.
+/// Clean-room/REVIEW5 rows 10, 13a, 13d.
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_after_header_is_the_one_the_encoder_writes() {
+    let magic = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd];
+    let delta = |rest: &[u8]| [&magic[..], rest].concat();
+    // Single segment, content size 1, one last raw block "A".
+    let good = delta(&[0x20, 0x01, 0x09, 0x00, 0x00, 0x41]);
+    assert_eq!(decoded(b"", &good, ndelta::DecodeOptions::default()).unwrap(), b"A");
+    assert_eq!(ndelta::decoded_len(0, &good), Ok(1));
+    for rest in [
+        // The content size in 4 bytes.
+        &[0xa0, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x41][..],
+        // Not single segment (a window of 1 KiB, a 4-byte content size).
+        &[0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x41],
+        // A checksum (XXH64("A") low 32 bits).
+        &[0x24, 0x01, 0x09, 0x00, 0x00, 0x41, 0x84, 0xb6, 0x95, 0xd0],
+        // Descriptor bit 4.
+        &[0x30, 0x01, 0x09, 0x00, 0x00, 0x41],
+    ] {
+        refused(b"", &delta(rest), ndelta::Error::Corrupt);
+    }
+    // Content sizes of 256 and up in 2 bytes (less 256), as libzstd writes them.
+    let mut two = delta(&[0x60, 0x2c, 0x00, 0x61, 0x09, 0x00]);
+    two.extend_from_slice(&[b'z'; 300]);
+    assert_eq!(decoded(b"", &two, ndelta::DecodeOptions::default()).unwrap(), [b'z'; 300]);
+    two[5] = 0xa0;
+    two.splice(6..8, [0x2c, 0x01, 0x00, 0x00]);
+    refused(b"", &two, ndelta::Error::Corrupt);
+}
+
+/// A `0x90` block that gives no byte (an empty raw block, RLE block or compressed block) is
+/// corrupt, but the one last raw block of an empty frame. Never written by the encoder:
+/// `Blocks::compress` cuts blocks of at least one byte, `compress_after` writes `01 00 00` only
+/// for empty new data. Clean-room/REVIEW5 row k7 (13b).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_after_blocks_give_a_byte() {
+    let magic = [0x90u8, 0x28, 0xb5, 0x2f, 0xfd, 0x20];
+    let delta = |rest: &[u8]| [&magic[..], rest].concat();
+    assert_eq!(decoded(b"", &delta(&[0x00, 0x01, 0x00, 0x00]), ndelta::DecodeOptions::default()).unwrap(), b"");
+    for rest in [
+        // An empty raw block first, an empty last raw block after the content.
+        &[0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x41][..],
+        &[0x01, 0x08, 0x00, 0x00, 0x41, 0x01, 0x00, 0x00],
+        // An empty RLE block first, and an empty frame's last block as RLE.
+        &[0x01, 0x02, 0x00, 0x00, 0x41, 0x09, 0x00, 0x00, 0x41],
+        &[0x00, 0x03, 0x00, 0x00, 0x41],
+    ] {
+        let delta = delta(rest);
+        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{delta:x?}");
+    }
+}
+
+/// A container layer whose manifest names no stream is corrupt to every entry point. Never
+/// written by the encoder: `encode_with` gives up where it expands no stream. Clean-room/REVIEW5
+/// row k3.
+#[cfg(feature = "containers")]
+#[test]
+fn container_manifests_name_a_stream() {
+    let inner = ndelta::encode(&b"abc"[..], b"xyz");
+    assert_eq!(decoded(b"abc", &inner, ndelta::DecodeOptions::default()).unwrap(), b"xyz");
+    refused(b"abc", &[&[0x40u8, 0x00, 0x03, 0x00][..], &inner].concat(), ndelta::Error::Corrupt);
+    // With a skip list too.
+    refused(b"abc", &[&[0x40u8, 0x80, 0x02, 0x03, 0x00, 0x00][..], &inner].concat(), ndelta::Error::Corrupt);
+}
+
+/// Container scan bits 3, 4 and 5 (zlib, corrections, followed corrections) without a manifest
+/// entry that uses them are corrupt to every entry point. Never written by the encoder:
+/// `encode_with` sets each only while pushing an entry of those kinds. Clean-room/REVIEW5 row k6b.
+#[cfg(feature = "corrections")]
+#[test]
+fn container_scan_bits_name_their_entries() {
+    // Frozen case corrections-kind-5.hand: scan flags 16, one kind 5 entry.
+    let (delta, new) = (frozen("corrections-kind-5.hand.delta"), frozen("x-5e5c41a04a744e02"));
+    assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()).unwrap(), new);
+    for flags in [0x18, 0x30] {
+        let mut bad = delta.clone();
+        assert_eq!(bad[1], 0x10);
+        bad[1] = flags;
+        refused(b"", &bad, ndelta::Error::Corrupt);
+    }
+}
+
+/// Java class maps with an empty run, two adjacent runs of the same value, or a value at index 0
+/// (no pool entry) are corrupt to every decoder. Never written by the encoder: `write_maps` merges
+/// equal values into runs of at least one, and a slot with no entry has no key (value 0).
+/// Clean-room/REVIEW5 row 21.
+#[cfg(all(feature = "corrections", feature = "jvm"))]
+#[test]
+fn class_map_runs_are_as_the_encoder_merges_them() {
+    // Frozen case jar.L3: filter 5, one pair (k 0, kind 1), a table of 88 bytes and 43 runs, the
+    // first (1, 0) and (39, 1).
+    let (base, new, delta) = (frozen("x-2fcf54a8f67e9a31"), frozen("x-0a0978d818258fee"), frozen("jar.L3.delta"));
+    assert_eq!(delta[..11], [0x20, 0x05, 0x01, 0x00, 0x01, 0x58, 0x2b, 0x01, 0x00, 0x27, 0x01]);
+    assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap(), new);
+    let with = |head: &[u8]| [&[0x20u8, 0x05, 0x01, 0x00, 0x01][..], head, &delta[11..]].concat();
+    for bad in [
+        // An empty run first.
+        with(&[0x5a, 0x2c, 0x00, 0x05, 0x01, 0x00, 0x27, 0x01]),
+        // (1, 0), (1, 1), (38, 1).
+        with(&[0x5a, 0x2c, 0x01, 0x00, 0x01, 0x01, 0x26, 0x01]),
+        // (40, 1): index 0 mapped.
+        with(&[0x56, 0x2a, 0x28, 0x01]),
+    ] {
+        assert_eq!(decoded(&base, &bad, ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt));
+    }
+}
+
+/// A zlib recipe with settings the encoder never tries (Huffman-only above level 1, level 0 at
+/// another memory level), or pieces larger than the plain text, is corrupt to every decoder.
+/// Never written by the encoder: recipes come from `candidates()` at levels 1-9, the stored-only
+/// `00 67`, and pieces sized at a marker inside the plain text. Clean-room/REVIEW5 row 22.
+#[cfg(feature = "containers")]
+#[test]
+fn zlib_recipes_are_among_the_encoders() {
+    // Scan flags 8, one kind 3 entry of empty plain text whose extra is the recipe.
+    let delta = |recipe: &[u8], new_len: u8| {
+        let inner = ndelta::encode(&b""[..], recipe);
+        [&[0x40u8, 0x08, new_len, 0x01, 0x00, 0x03, 0x00, u8::try_from(recipe.len()).unwrap()][..], &inner].concat()
+    };
+    for (bad, twin, stream) in [
+        (&[0x29u8, 0x67][..], &[0x21u8, 0x67][..], &[0x03u8, 0x00][..]),
+        (&[0x00, 0x68], &[0x00, 0x67], &[0x01, 0x00, 0x00, 0xff, 0xff]),
+        (&[0x06, 0x67, 0x00, 0x80, 0x80, 0x04], &[0x06, 0x67], &[0x03, 0x00]),
+    ] {
+        let len = u8::try_from(stream.len()).unwrap();
+        assert_eq!(decoded(b"", &delta(twin, len), ndelta::DecodeOptions::default()).unwrap(), stream);
+        assert_eq!(decoded(b"", &delta(bad, len), ndelta::DecodeOptions::default()), Err(ndelta::Error::Corrupt), "{bad:x?}");
+    }
+}
+
+/// A skip list in form 1 with no run is corrupt to every entry point; form 1 as long as form 0
+/// stays valid (that rule is not taken: decoder size). Never written by the encoder: `skip_list`
+/// writes a list only to skip a stream.
+/// Clean-room/REVIEW5 row 24.
+#[cfg(feature = "corrections")]
+#[test]
+fn skip_lists_are_as_the_encoder_writes_them() {
+    // Frozen case zip-skipped.L3: its skip list `02 00` (form 0, candidate 0 kept).
+    let (base, delta) = (frozen("x-74508a2c1fab28fb.z"), frozen("zip-skipped.L3.delta"));
+    assert_eq!(delta[..15], [0x40, 0xb0, 0x02, 0x8a, 0xd4, 0x1a, 0x01, 0x23, 0x07, 0xe9, 0xfa, 0x0b, 0x3a, 0x02, 0x00]);
+    assert_eq!(decoded(&base, &delta, ndelta::DecodeOptions::default()).map(|d| d.len()), Ok(436_746));
+    let with = |list: &[u8]| [&delta[..13], list, &delta[15..]].concat();
+    refused(&base, &with(&[0x01]), ndelta::Error::Corrupt);
+    // The same marks in runs (form 1, as long as form 0): either form is accepted.
+    assert_eq!(decoded(&base, &with(&[0x03, 0x01]), ndelta::DecodeOptions::default()).map(|d| d.len()), Ok(436_746));
 }

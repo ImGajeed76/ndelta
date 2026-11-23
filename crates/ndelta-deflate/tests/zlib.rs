@@ -198,6 +198,21 @@ fn settings_bytes() {
     }
 }
 
+/// The settings ndelta's encoder writes (`Settings::canonical`) are those `candidates` lists at
+/// levels 1-9, and level 0 only as zlib's defaults (the stored-only recipe `00 67`).
+#[test]
+fn canonical_settings_are_the_candidates() {
+    let stored = Settings { level: 0, ..Settings::default() };
+    let candidates: std::collections::HashSet<Settings> = ndelta_deflate::zlib::candidates().collect();
+    for bytes in 0..=u16::MAX {
+        if let Some(s) = Settings::from_bytes(bytes.to_le_bytes()) {
+            let written = if s.level == 0 { s == stored } else { candidates.contains(&s) };
+            assert_eq!(s.canonical(), written, "{s:?}");
+        }
+    }
+    assert_eq!(stored.to_bytes(), [0x00, 0x67]);
+}
+
 #[test]
 fn level_zero_and_empty() {
     for input in [Vec::new(), generated(1, 70000)] {

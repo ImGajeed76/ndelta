@@ -120,14 +120,14 @@ refuse-archive-codesign-across-filter-1	one	x-e3b0c44298fc1c14	refuse-archive-co
 refuse-archive-checked-in-filter-1	one	x-ca978112ca1bbdca	refuse-archive-checked-in-filter-1.delta	error=Corrupt	-	headers=Corrupt/Corrupt
 refuse-archive-checked-in-filter-10	one	x-ca978112ca1bbdca	refuse-archive-checked-in-filter-10.delta	error=Corrupt	jvm	headers=Corrupt/Corrupt
 refuse-archive-checked-in-words	one	x-ca978112ca1bbdca	refuse-archive-checked-in-words.delta	error=Corrupt	words	headers=Corrupt/Corrupt
-refuse-zstd-rle-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-rle-past-content-size.delta	error=Corrupt	zstd	headers=Ok/Ok
+refuse-zstd-rle-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-rle-past-content-size.delta	error=Corrupt	zstd	headers=Corrupt/Corrupt
 refuse-zstd-raw-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-raw-past-content-size.delta	error=Corrupt	zstd	headers=Ok/Ok
 refuse-range-empty-inline-tail	one	x-e3b0c44298fc1c14	refuse-range-empty-inline-tail.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-range-empty-inline-zero	one	x-e3b0c44298fc1c14	refuse-range-empty-inline-zero.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-range-empty-separated-tail	one	x-e3b0c44298fc1c14	refuse-range-empty-separated-tail.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-codesign-cut-in-tables	one	x-011777bf0ee7db1a	refuse-codesign-cut-in-tables.delta	error=Truncated	-	headers=Truncated/Truncated
 refuse-history-needs-6	history	x-e3b0c44298fc1c14,x-e3b0c44298fc1c14,x-e3b0c44298fc1c14	refuse-history-needs-6.delta	error=NeedsEarlier(6)	-	headers=NeedsEarlier(6)/Ok
-refuse-history-checked-in-filter-5	history	x-02897cea70bc7439,x-8950abfda7b72763	refuse-history-checked-in-filter-5.delta	error=Corrupt	containers	headers=NeedsEarlier(2)/Corrupt
+refuse-history-checked-in-filter-5	history	x-02897cea70bc7439,x-8950abfda7b72763	refuse-history-checked-in-filter-5.delta	error=Corrupt	containers	headers=NeedsEarlier(2)/Ok
 refuse-order-scan-flags-before-length	one	x-e3b0c44298fc1c14	refuse-order-scan-flags-before-length.delta	error=UnsupportedVersion	containers	headers=UnsupportedVersion/UnsupportedVersion
 refuse-order-entry-before-trailing	one	x-e3b0c44298fc1c14	refuse-order-entry-before-trailing.delta	error=UnsupportedVersion	-	headers=Ok/Ok
 refuse-order-entry-before-trailing-in-filter-1	one	x-e3b0c44298fc1c14	refuse-order-entry-before-trailing-in-filter-1.delta	error=UnsupportedVersion	-	headers=Ok/Ok
@@ -149,7 +149,7 @@ refuse-order-segment-fault-before-cut-entry	one	x-e3b0c44298fc1c14	refuse-order-
 refuse-order-segment-fault-before-cut-entry-2	one	x-e3b0c44298fc1c14	refuse-order-segment-fault-before-cut-entry-2.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-walk-leaves-header-segmented	one	x-e3b0c44298fc1c14	refuse-walk-leaves-header-segmented.delta	error=Corrupt	-	headers=Ok/Ok
 refuse-walk-leaves-header-font	one	x-e3b0c44298fc1c14	refuse-walk-leaves-header-font.delta	error=Corrupt	fonts	headers=Ok/Ok
-refuse-walk-leaves-header-container	one	x-e3b0c44298fc1c14	refuse-walk-leaves-header-container.delta	error=Truncated	containers	headers=Ok/Ok
+refuse-walk-leaves-header-container	one	x-e3b0c44298fc1c14	refuse-walk-leaves-header-container.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
 refuse-history-version-needs-12	history	d:x-d2f53d5dac1b0aa9,x-2d711642b726b044	refuse-history-version-needs-12.delta	error=NeedsEarlier(12)	-	headers=NeedsEarlier(2)/Ok
 refuse-corrections-last-byte	one	x-e3b0c44298fc1c14	refuse-corrections-last-byte.delta	error=Corrupt	containers,corrections	headers=Ok/Ok
 refuse-approx-literal-left-in-block	one	x-4284061665737fd2	refuse-approx-literal-left-in-block.delta	error=Corrupt	-	headers=Ok/Ok

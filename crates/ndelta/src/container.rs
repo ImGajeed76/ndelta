@@ -880,14 +880,15 @@ fn skip_list(base: &[u8], scan: Scan, streams: &[Stream], skip: &[bool]) -> Vec<
 /// candidates are walked up to the one after the last the list names; the memory taken is in
 /// proportion to the list.
 fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<Vec<core::ops::Range<usize>>, Error> {
-    let flips = skip_flips(delta, pos)?;
+    let (flips, runs) = skip_flips(delta, pos)?;
     let mut ranges = Vec::new();
     let mut candidates = Candidates::new(base, scan);
     let (mut f, mut j, mut start) = (0, 0, None);
     while f < flips.len() {
         let Some(c) = candidates.next() else {
-            // Past the last candidate: only a flip at the count of candidates is valid.
-            if flips[f..].iter().any(|&at| at != j) {
+            // Past the last candidate: only a flip at the count of candidates is valid, in form
+            // 0 (form 1's runs end before it: the mark after the last run is implied).
+            if runs || flips[f..].iter().any(|&at| at != j) {
                 return Err(Error::Corrupt);
             }
             break;
@@ -904,18 +905,26 @@ fn read_skips(delta: &[u8], pos: &mut usize, base: &[u8], scan: Scan) -> Result<
     if let Some(from) = start {
         ranges.push(from..base.len());
     }
+    // Encoders write a list only to skip a stream.
+    if ranges.is_empty() {
+        return Err(Error::Corrupt);
+    }
     Ok(ranges)
 }
 
 /// The skip list of a container header as the candidate indexes where the mark changes, from
 /// kept at the first (no base needed: [`read_skips`] matches them with the base's candidates).
-fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<Vec<usize>, Error> {
+fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error> {
     let head = read_varint_at(delta, pos)?;
     trace!("skip list form", head & 1);
     let count = usize::try_from(head >> 1).map_err(|_| Error::Corrupt)?;
     // Each entry takes a byte at least.
     if count > delta.len().saturating_sub(*pos) {
         return Err(Error::Truncated);
+    }
+    // Form 1 with no run skips nothing (form 0 keeping none is the list skipping all).
+    if head & 1 == 1 && count == 0 {
+        return Err(Error::Corrupt);
     }
     // The candidate indexes where the mark changes, from kept at the first.
     let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1));
@@ -948,7 +957,7 @@ fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<Vec<usize>, Error> {
             flips.push(at);
         }
     }
-    Ok(flips)
+    Ok((flips, head & 1 == 1))
 }
 
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
@@ -2267,6 +2276,15 @@ fn png_corrections(compressed: &[u8], plain: &[u8], source: Source<'_>, threads:
     Some((kind, out, (0, None)))
 }
 
+/// The zlib recipe in `these` for `plain` bytes of plain text, as encoders write it: settings
+/// among those they try (`Settings::canonical`), pieces only at a level above 0 and no larger
+/// than the plain text.
+fn recipe_for(these: &[u8], plain: usize) -> Option<Recipe> {
+    let r = Recipe::from_bytes(these)?;
+    let pieces = r.chunks.is_none_or(|c| r.settings.level > 0 && c.size <= plain);
+    (r.settings.canonical() && pieces).then_some(r)
+}
+
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
 /// new data of `new_len` bytes (12 for each chunk at least).
 fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
@@ -2275,7 +2293,7 @@ fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Opt
     let header = these.get(pos..pos + 2)?;
     let data = these.get(pos + 2..)?;
     let deflate = if zlib {
-        zlib_rebuild(plain, Recipe::from_bytes(data)?, crate::decode_cores())
+        zlib_rebuild(plain, recipe_for(data, plain.len())?, crate::decode_cores())
     } else {
         corrections_rebuild(plain, data, base)?
     };
@@ -2377,7 +2395,7 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
     };
     match kind {
         Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
-        Kind::Zlib => Some(zlib_rebuild(plain, Recipe::from_bytes(these)?, crate::decode_cores())),
+        Kind::Zlib => Some(zlib_rebuild(plain, recipe_for(these, plain.len())?, crate::decode_cores())),
         Kind::Corrected => corrections_rebuild(plain, these, None),
         Kind::Followed => corrections_rebuild(plain, these, follow.as_ref()),
         _ => None,
@@ -2581,6 +2599,10 @@ type Entry = (usize, Kind, usize, usize);
 /// The manifest of a container header ([`Entry`] per stream).
 fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>, Error> {
     let count = read_usize(delta, pos)?;
+    // The layer is written only for a stream expanded (encode_with): none is corrupt.
+    if count == 0 {
+        return Err(Error::Corrupt);
+    }
     let mut manifest = Vec::new();
     for _ in 0..count {
         let gap = read_usize(delta, pos)?;
@@ -2613,6 +2635,14 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
         if *pos > delta.len() {
             return Err(Error::Truncated);
         }
+    }
+    // Scan bits 3, 4 and 5 change no scan: encode_with sets each only for an entry that needs it.
+    let has = |f: fn(Kind) -> bool| manifest.iter().any(|e| f(e.1));
+    if (scan.zlib && !has(|k| matches!(k, Kind::Zlib | Kind::ZlibPng | Kind::ZlibFollowed)))
+        || (scan.correct && !has(Kind::corrected))
+        || (scan.follow && !has(|k| matches!(k, Kind::Followed | Kind::FollowedPng)))
+    {
+        return Err(Error::Corrupt);
     }
     Ok(manifest)
 }
@@ -3189,7 +3219,8 @@ mod tests {
         assert_eq!(ranges, Vec::from_iter(core::iter::once(0..1000 * 13)));
     }
 
-    // Damaged or hostile skip lists fail cleanly, and the empty ones are all kept or all skipped.
+    // Damaged or hostile skip lists fail cleanly; a list skipping nothing, form 1 without runs or
+    // with a run ending at the last candidate, and form 1 no shorter than form 0 are corrupt.
     #[test]
     fn skip_lists_read_back_or_fail() {
         use super::{Scan, read_skips};
@@ -3205,12 +3236,19 @@ mod tests {
         assert_eq!(read(&[1 << 1, 2]).unwrap(), one(starts[0]..starts[2]));
         assert!(matches!(read(&[1 << 1, 3]), Err(Error::Corrupt)));
         assert!(matches!(read(&[2 << 1, 1, 1]), Err(Error::Corrupt)));
-        // Form 1: none (all kept); skipped from the first; runs to the end; past it; a later empty run.
-        assert_eq!(read(&[1]).unwrap(), []);
+        // Form 0: the first kept; the first and the last kept; all kept (skipping nothing).
+        assert_eq!(read(&[1 << 1, 0]).unwrap(), one(starts[1]..base.len()));
+        assert_eq!(read(&[2 << 1, 0, 1]).unwrap(), one(starts[1]..starts[2]));
+        assert!(matches!(read(&[3 << 1, 0, 0, 0]), Err(Error::Corrupt)));
+        // Form 1: none (all kept); skipped from the first; runs to the end; past it; a later empty
+        // run; kept, skipped, kept.
+        assert!(matches!(read(&[1]), Err(Error::Corrupt)));
+        assert!(matches!(super::skip_flips(&[1], &mut 0), Err(Error::Corrupt)));
         assert_eq!(read(&[1 << 1 | 1, 0]).unwrap(), one(starts[0]..base.len()));
-        assert_eq!(read(&[2 << 1 | 1, 1, 2]).unwrap(), one(starts[1]..base.len()));
+        assert!(matches!(read(&[2 << 1 | 1, 1, 2]), Err(Error::Corrupt)));
         assert!(matches!(read(&[2 << 1 | 1, 1, 3]), Err(Error::Corrupt)));
         assert!(matches!(read(&[3 << 1 | 1, 1, 0, 1]), Err(Error::Corrupt)));
+        assert_eq!(read(&[2 << 1 | 1, 1, 1]).unwrap(), one(starts[1]..starts[2]));
         // A count past the bytes left, and a count beyond any delta, allocate nothing.
         assert!(matches!(read(&[9 << 1, 1, 1]), Err(Error::Truncated)));
         assert!(read(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]).is_err());

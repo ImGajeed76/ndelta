@@ -100,12 +100,13 @@ pub fn decode(data: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
 /// As [`decode`].
 pub fn decode_frame(data: &[u8], limit: usize, out: &mut Vec<u8>) -> Result<usize, Error> {
     let start = out.len();
-    decode_frame_from(data, limit, out, start)
+    decode_frame_from(data, limit, out, start, false)
 }
 
 /// Decodes the zstd frame `data` whose matches may also reach into `prefix`, the content the
-/// frame was compressed after (as `zstd --patch-from` and [`compress_after`] write): the
-/// content, at most `limit` bytes.
+/// frame was compressed after (as `zstd --patch-from` does), as [`compress_after`] writes it
+/// (its header as [`after_size`] takes it, every block giving a byte but an empty frame's one
+/// last raw block): the content, at most `limit` bytes.
 ///
 /// # Errors
 ///
@@ -116,7 +117,7 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
     let mut out = Vec::new();
     out.try_reserve(prefix.len().saturating_add(data.len().saturating_mul(3))).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(prefix);
-    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0)?;
+    let used = decode_frame_from(data, limit.saturating_add(prefix.len()), &mut out, 0, true)?;
     if used != data.len() {
         return Err(Error::Corrupt);
     }
@@ -124,7 +125,8 @@ pub fn decode_after(prefix: &[u8], data: &[u8], limit: usize) -> Result<Vec<u8>,
 }
 
 /// The content size of `data` as [`decode_after`] takes it: one zstd frame (not a skippable
-/// frame) declaring its content size and no dictionary ID (as [`compress_after`] writes).
+/// frame) with the header [`compress_after`] writes: single segment, no checksum, no
+/// dictionary ID, and the content size in the field libzstd picks for it.
 ///
 /// # Errors
 ///
@@ -133,7 +135,14 @@ pub fn after_size(data: &[u8]) -> Result<u64, Error> {
     if u32_le(data, 0)? != MAGIC || data.get(4).is_some_and(|d| d & 3 != 0) {
         return Err(Error::Corrupt);
     }
-    frame_header(data)?.content_size.ok_or(Error::Corrupt)
+    let size = frame_header(data)?.content_size.ok_or(Error::Corrupt)?;
+    // As compress_after writes it: single segment, no checksum, bit 4 clear, the content size
+    // in the smallest field (8 bytes from 2^32 - 1 on, as libzstd has it).
+    let w = u8::from(size >= 256) + u8::from(size >= 65_792) + u8::from(size >= 0xFFFF_FFFF);
+    if data[4] != 0x20 | w << 6 {
+        return Err(Error::Corrupt);
+    }
+    Ok(size)
 }
 
 /// The content size the zstd frame at the start of `data` declares, if it does.
@@ -148,8 +157,9 @@ pub fn content_size(data: &[u8]) -> Result<Option<u64>, Error> {
     Ok(frame_header(data)?.content_size)
 }
 
-/// [`decode_frame`] with matches reaching back to `out[refs..]`.
-fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) -> Result<usize, Error> {
+/// [`decode_frame`] with matches reaching back to `out[refs..]`; `after`: with the blocks
+/// [`compress_after`] writes (each gives a byte, but an empty frame's one last raw block).
+fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize, after: bool) -> Result<usize, Error> {
     let magic = u32_le(data, 0)?;
     if magic & 0xFFFF_FFF0 == SKIPPABLE {
         let size = u32_le(data, 4)? as usize;
@@ -193,6 +203,7 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
         at += 3;
         let last = header & 1 == 1;
         let size = (header >> 3) as usize;
+        let before = out.len();
         match (header >> 1) & 3 {
             0 => {
                 if size > block_max {
@@ -223,6 +234,11 @@ fn decode_frame_from(data: &[u8], limit: usize, out: &mut Vec<u8>, refs: usize) 
                 at += size;
             }
             _ => return Err(Error::Corrupt),
+        }
+        // A 0x90 frame's blocks as compress_after writes them: each gives a byte, but an empty
+        // frame's one last raw block.
+        if after && out.len() == before && !(last && header & 6 == 0 && before == start) {
+            return Err(Error::Corrupt);
         }
         if last {
             break;

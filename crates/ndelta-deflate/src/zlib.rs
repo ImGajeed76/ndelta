@@ -130,6 +130,22 @@ impl Settings {
         s.valid().then_some(s)
     }
 
+    /// Whether ndelta's encoder writes these settings: those [`candidates`] lists, level 0 only
+    /// as the default's (the others write the same streams as one of these).
+    #[must_use]
+    pub fn canonical(self) -> bool {
+        if self.level == 0 {
+            return self == Self { level: 0, ..Self::default() };
+        }
+        match self.strategy {
+            Strategy::Default | Strategy::Fixed => true,
+            // Only lazy matching (levels 4-9) drops short matches.
+            Strategy::Filtered => self.level >= 4,
+            // The same output at every level.
+            Strategy::HuffmanOnly | Strategy::Rle => self.level == 1,
+        }
+    }
+
     fn valid(self) -> bool {
         self.level <= 9
             && (1..=9).contains(&self.mem_level)
