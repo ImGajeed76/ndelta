@@ -1,6 +1,6 @@
 ---
 title: Delta format
-description: Overview and pointer to the draft ndelta format version 2 wire specification and conformance rules.
+description: Overview and pointer to the draft ndelta format version 1 wire specification and conformance rules.
 authors:
   - handle: imgajeed
   - name: Gemini
@@ -26,7 +26,7 @@ docolin:
 # Delta format
 
 !!! warning "Draft format — not yet frozen"
-    `ndelta` format version 2 is a draft and may change before freeze. Format v1 is retired; decoders do not need to support it.
+    `ndelta` format version 1 is a draft and may change before freeze.
 
 Authoritative wire specification: [`research/FORMAT.md`](../../research/FORMAT.md). Static trained tables live in `research/format-data` in the repository.
 

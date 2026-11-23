@@ -1,4 +1,4 @@
-# ndelta delta format, version 2 (draft, not frozen)
+# ndelta delta format, version 1 (draft, not frozen)
 
 A delta turns a *base* into a *new* byte string. The decoder knows the base. All integers
 called *varint* are unsigned LEB128 (7 bits per byte, least significant group first,

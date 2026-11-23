@@ -30,7 +30,7 @@ docolin:
 
 ## Format and release stability
 
-Format version 2 is still a draft: pre-freeze deltas may not decode on post-freeze releases, and installation is git-only (not crates.io) until freeze. Archiving pre-freeze deltas requires keeping the matching decoder build. The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
+Format version 1 is still a draft: pre-freeze deltas may not decode on post-freeze releases, and installation is git-only (not crates.io) until freeze. Archiving pre-freeze deltas requires keeping the matching decoder build. The CLI and Rust library APIs are also `0.1.0` pre-release; fuzz targets and 146 stored golden deltas guard round-trip correctness. See [Delta format](../reference/format.md).
 
 ## Slow decodes on `xz` and high-level `zstd`
 

@@ -674,7 +674,7 @@ delta never grows past the input by more than a few bytes.
 ## Format
 
 A delta's first byte names what it is and also starts its header, so a small delta pays no
-separate version byte (format version 2; [research/FORMAT.md](research/FORMAT.md)). Decoders
+separate version byte (format version 1; [research/FORMAT.md](research/FORMAT.md)). Decoders
 refuse first bytes they do not know. A core delta is either
 
 - **coded**: a varint header with the size difference and layout, then literals inline or as a
