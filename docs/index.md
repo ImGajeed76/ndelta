@@ -52,7 +52,7 @@ docolin:
 
 - **Pure Rust, zero external dependencies.** Runs on 64-bit, 32-bit, `wasm32`, and `no_std` (with `alloc`).
 - **Seven [compression levels](./how-to/choose-a-level.md).** Decoders do not need to know the level.
-- **[Multi-version histories](./tutorial/histories.md).** A delta can copy from up to 16 earlier versions.
+- **[Multi-version histories](./tutorial/histories.md).** A delta can copy from any earlier version given.
 - **Reproducible output.** Same inputs and options produce the same bytes across platforms and thread counts.
 
 ## Where to start

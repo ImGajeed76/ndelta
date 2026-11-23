@@ -51,6 +51,7 @@ Integrity checks (`--check` / `Options::check(true)`) append a 5-byte hash of th
 ## Memory and platform limits
 
 - **64-bit targets:** In-memory `encode`/`decode` hold `base`, `new`, and encoder index structures in RAM. For multi-gigabyte files, `--stream` / `encode_stream` streams `NEW` in 8 MiB windows and indexes bases over 2 GiB one 2 GiB window at a time while memory-mapping `BASE`.
+- **Multi-version histories:** By default, history encoding and `Chain` hold the latest version plus up to 1 GiB of earlier versions in RAM; set `--history-window` or `--history-bytes` (`Options::history_window`, `Options::history_bytes`) to bound memory on long chains.
 - **32-bit targets (`i686`, `wasm32`):** Inputs and encoder memory must fit in the 32-bit address space (~1.3 GB level 1, 0.9 GB level 3, 0.2 GB level 5); oversized inputs fail with `Error::TooLarge` rather than truncating.
 - **`no_std`:** `encode_stream`, `decode_stream`, and `decode_stream_mut` require `std`; `no_std` and `wasm32-unknown-unknown` decode in memory, single-threaded.
 

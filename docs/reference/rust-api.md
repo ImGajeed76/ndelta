@@ -39,7 +39,7 @@ All items are exported at the crate root (`ndelta::*`). Pure Rust (1.92+, editio
 | `decode` | `fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error>` | Rebuild `new` from `base` and `delta` (default `DecodeOptions`). |
 | `decode_with` | `fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Rebuild `new` with `options`. |
 | `decoded_len` | `fn decoded_len(base_len: usize, delta: &[u8]) -> Result<usize, Error>` | Rebuilt byte length from headers without decoding; `Error::NeedsEarlier` for multi-version deltas. |
-| `history_window` | `const fn history_window(options: Options) -> usize` | Recent versions `encode_with` inspects (currently `17`: base + 16 earlier); omitting older whole versions leaves output unchanged. |
+| `history_window` | `const fn history_window(options: Options) -> usize` | Recent versions `encode_with` can inspect (`usize::MAX` by default, or `n + 1` with `Options::history_window(Some(n))`); encoding is also bounded by `Options::history_bytes`, and omitting older whole versions leaves output unchanged. |
 
 ### Streaming functions (`std` feature)
 
@@ -64,6 +64,9 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | --- | --- | --- |
 | `threads(usize)` | `0` (all cores) | Max worker threads (ignored without `std`); identical output for any count. |
 | `check(bool)` | `false` | Append 5-byte integrity check of `new` (verified automatically on decode when present). |
+| `history_window(Option<usize>)` | `None` (all given) | Earlier versions considered besides the one before (`Some(0)`: only the one before; `None`: all). Bounds encode time and memory; also caps `Chain` retention. |
+| `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
+| `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
 | `containers(bool)` | `true` | Permit gzip, zip, PNG, PDF stream expansion (`containers` feature). |
 | `corrections(bool)` | `true` | Permit non-zlib deflate rebuild via corrections (`corrections` feature). |
 | `xz(bool)` | `true` | Permit xz expansion (`xz` feature; level 6, or levels 4–5 with `xz_high(true)`). |
@@ -116,14 +119,14 @@ Passed oldest first; each `Version::Delta` rebuilds from preceding entries.
 
 ### `Chain`
 
-Stateful multi-version encoder/decoder (`Clone`, `Debug`) retaining the look-back window without rebuilding earlier deltas.
+Stateful multi-version encoder/decoder (`Clone`, `Debug`) retaining earlier versions allowed by `Options::history_window` and `Options::history_bytes` without rebuilding earlier deltas. A reader needs limits at least as large as the encoder's (or `None`), or `read` returns `Error::NeedsEarlier`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
 | `new` | `fn new(options: Options) -> Self` | Empty history. |
-| `after` | `fn after(history: &[Version], options: Options, decode: DecodeOptions) -> Result<Self, Error>` | Continue `history`, rebuilding only the trailing window once. |
-| `push` | `fn push(&mut self, new: &[u8]) -> Vec<u8>` | Encode `new` against window and append it. |
-| `read` | `fn read(&mut self, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Decode `delta` against window and append rebuilt version. |
+| `after` | `fn after(history: &[Version], options: Options, decode: DecodeOptions) -> Result<Self, Error>` | Continue `history`, rebuilding only the retained versions once. |
+| `push` | `fn push(&mut self, new: &[u8]) -> Vec<u8>` | Encode `new` against retained versions and append it. |
+| `read` | `fn read(&mut self, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error>` | Decode `delta` against retained versions and append rebuilt version. |
 
 ## `Error`
 

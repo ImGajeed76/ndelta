@@ -73,7 +73,7 @@ Level 1 leaves archives compressed; levels 2–3 expand deflate streams only whe
 
 Large inputs split into independent windows for parallel decode. In streaming mode (which skips whole-file executable filters and top-level archive expansion above 16 MiB), `NEW` streams in 8 MiB segments while bases over 2 GiB are indexed one 2 GiB window at a time; memory-mapping `BASE` keeps RAM bounded to the index and active segments rather than the whole base.
 
-Multi-version histories sample content-defined fingerprints across up to 16 earlier versions beyond the previous one, letting reverts and merges copy directly; decoding rebuilds only the earlier versions a delta actually references and drops them once no later step needs them.
+Multi-version histories sample content-defined fingerprints across every earlier version given (within overridable count and byte limits) and may name earlier versions at any distance (up to a configurable reference limit) for reverts and merges; decoding rebuilds only the versions a delta actually references and drops them once no later step needs them.
 
 Every delta is reproducible: identical inputs, level, and options yield byte-identical output across 64-bit, 32-bit, `wasm32`, `no_std`, and any thread count because large inputs always partition into a fixed 8-job layout executed in parallel or sequentially.
 

@@ -61,6 +61,9 @@ ndelta encode [options] EARLIER... NEW [-o DELTA]
 | `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); disables archive/executable layers. `NEW` must be a file; single base only. |
 | `--xz-high` | off (on at `-6`) | Expand xz streams (`.tar.xz`) at `-4` and `-5` (no effect at `-0`–`-3`). |
 | `--zstd-high` | off (on at `-6`) | Expand zstd tool levels 16–21 (`.pkg.tar.zst`) below `-6`. |
+| `--history-window N\|all` | `all` | Earlier versions considered besides the one before (`0`: only the version before; `all`: every version given). Bounds encode time and memory on long histories. |
+| `--history-bytes SIZE\|all` | `1G` | Max total bytes of earlier versions considered besides the one before, nearest first (`0`: only the version before; bytes or case-insensitive `K`/`M`/`G` 1024-based suffix; `all`: unlimited). Bounds encode memory on huge files. |
+| `--history-refs N\|all` | `7` | Max earlier versions a delta may name besides the one before (`0`: none; `all`: unlimited). Bounds joined-encode cost and per-copy overhead. |
 | `--check` | off | Append 5-byte integrity check of `NEW`. |
 | `--json` | off | JSON summary to stdout (requires `-o PATH` pointing to a file, not `-`). |
 | `-q` | off | Suppress stderr summary, progress, and notes (overrides `-v` for summary; `-vv` still prints debug logs). |
@@ -139,7 +142,7 @@ Single `BASE` inspects headers without decoding (printing `unknown without the e
 - **Stdout:** Omitting `-o` writes to non-TTY stdout (TTY exits `2`; `-o -` forces TTY output).
 - **Atomic writes:** Regular outputs write to `.ndelta-PID-K.tmp` in the target directory (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. Non-regular outputs (`/dev/null`, FIFOs) write in place.
 - **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise exits `1`. Non-regular outputs and `--list` overwrite without prompting.
-- **Histories:** `EARLIER...` lists prior versions oldest first, interleaving files and `-d DELTA` (e.g. `v1.txt -d d2 v3.txt NEW`). Encoders may copy from up to the last 16 versions.
+- **Histories:** `EARLIER...` lists prior versions oldest first, interleaving files and `-d DELTA` (e.g. `v1.txt -d d2 v3.txt NEW`). The encoder considers every version given (within `--history-window` and `--history-bytes`), and a delta may name up to `--history-refs` earlier versions at any distance.
 
 ## JSON output
 

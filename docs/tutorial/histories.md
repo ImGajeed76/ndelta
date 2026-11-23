@@ -26,7 +26,7 @@ docolin:
 
 # Delta-compress a version history
 
-Pass earlier versions (files or deltas) to `ndelta` so reverts, restores, and merges copy from up to 17 prior versions.
+Pass earlier versions (files or deltas) to `ndelta`; the encoder considers the versions given, and deltas may name any earlier version for reverts, restores, and merges.
 
 ## 1. Create a four-version history
 
@@ -322,7 +322,7 @@ ndelta info /dev/null v4-history.nd
     needs     the 2 versions before it; no optional parts
     ```
 
-An exact revert within the look-back window encodes in 1 byte:
+An exact revert to `v1.md` encodes in 1 byte:
 
 ```bash
 ndelta encode v1.md -d v2.nd -d v3.nd -d v4-history.nd v1.md -o v5-revert.nd
@@ -360,7 +360,7 @@ ndelta decode v3.md v4-history.nd -o v4-rebuilt.md
 
 ## 4. Stream a history in Rust with `Chain`
 
-For sequential encoding or decoding without rebuilding earlier deltas on every call, use `ndelta::Chain` to keep the rolling 17-version window in memory:
+For sequential encoding or decoding without rebuilding earlier deltas on every call, use `ndelta::Chain` to keep earlier versions in memory according to `Options` (up to 1 GiB beyond the latest by default):
 
 ```rust
 use ndelta::{Chain, DecodeOptions, Options, Version};
@@ -379,7 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         deltas.push(d);
     }
 
-    // Decoding ignores encode levels; Options only sizes the window.
+    // Decoding ignores encode levels; Options only sizes retention.
     let mut reader = Chain::new(Options::default());
     let mut rebuilt = Vec::new();
     for d in &deltas {
@@ -410,6 +410,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     resumed Chain::after wrote identical 12-byte v4 delta
     ```
 
-In a long-lived history, save periodic full snapshots (`Version::Data`) and pass only the slice from the nearest snapshot; `Chain::after` rebuilds that window once.
+In a long-lived history, save periodic full snapshots (`Version::Data`) and pass only the slice from the nearest snapshot; `Chain::after` rebuilds the retained versions once.
 
-See the [Rust API reference](../reference/rust-api.md) for `history_window`, `Version`, and `Error::NeedsEarlier`.
+See the [Rust API reference](../reference/rust-api.md) for `Options::history_window`, `history_bytes`, `history_refs`, `Version`, and `Error::NeedsEarlier`.
