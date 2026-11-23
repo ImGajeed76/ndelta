@@ -2475,11 +2475,14 @@ fn read_source(
                 .checked_add(1)
                 .ok_or(Error::Corrupt)?;
             let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
-            match group {
-                0 => Src::Base(st.reps[0].checked_add(value).ok_or(Error::Corrupt)?),
-                1 => Src::Base(st.reps[0].checked_sub(value).ok_or(Error::Corrupt)?),
-                _ => Src::Target(value),
-            }
+            // A distance code where code 5 or 6 would do is valid here (FORMAT.md, "Canonical
+            // forms": checking it cost the first form's decoding more than it is worth).
+            let offset = match group {
+                0 => st.reps[0].checked_add(value).ok_or(Error::Corrupt)?,
+                1 => st.reps[0].checked_sub(value).ok_or(Error::Corrupt)?,
+                _ => return Ok(Some(Src::Target(value))),
+            };
+            Src::Base(offset)
         }
         SRC_SUFFIX if last => return Ok(None),
         _ => return Err(Error::Corrupt),

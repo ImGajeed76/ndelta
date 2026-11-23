@@ -340,11 +340,8 @@ history-one-selector.hand	history	x-f27361f09ac094f2,x-f948cfb76e9dc49d,x-e486e3
 reference-with-delta.hand	history	x-f27361f09ac094f2,x-f948cfb76e9dc49d,x-e486e3e031a9e24d	reference-with-delta.hand.delta	new=x-52ec741e8162edb9	-
 level0-segments-negative.hand	one	x-9af4ae7a278cd3ea	level0-segments-negative.hand.delta	new=x-be609b1584e03fc0	-
 png-without-scan-flag.hand	one	x-e3b0c44298fc1c14	png-without-scan-flag.hand.delta	new=x-1db26232d6df0bae	containers
-near-small-distances.L3	one	x-e3b0c44298fc1c14	near-small-distances.L3.delta	new=x-4d966ad5beccb634	-
-near-small-distances.L5	one	x-e3b0c44298fc1c14	near-small-distances.L5.delta	new=x-4d966ad5beccb634	-
 go-offsets-past-2-63.hand	one	x-32b16f80c9f7e023	go-offsets-past-2-63.hand.delta	new=x-b5f70042d927019c	-
 archive-entry-in-filter-1.hand	one	x-e3b0c44298fc1c14	archive-entry-in-filter-1.hand.delta	new=x-2d711642b726b044	-
 history-words-shrinking.hand	history	x-02897cea70bc7439,x-8950abfda7b72763	history-words-shrinking.hand.delta	new=x-85bee5775eab826d	words
 inline-zero-stream.hand	one	x-e3b0c44298fc1c14	inline-zero-stream.hand.delta	new=x-0f213d3640098605	-
-separated-zero-stream.hand	one	x-bb1ad6769d214f1d	separated-zero-stream.hand.delta	new=x-4ed888d00f92efe3	-
 corrections-kind-5.hand	one	x-e3b0c44298fc1c14	corrections-kind-5.hand.delta	new=x-5e5c41a04a744e02	containers,corrections

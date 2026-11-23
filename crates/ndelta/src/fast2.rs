@@ -1103,11 +1103,11 @@ fn read_source(
             if d == 0 {
                 return Err(Error::Corrupt);
             }
-            Src::Target(if which % 2 == 1 {
-                d.checked_sub(gap).ok_or(Error::Corrupt)?
-            } else {
-                d + gap
-            })
+            let v = if which % 2 == 1 { d.checked_sub(gap).ok_or(Error::Corrupt)? } else { d + gap };
+            if short_target_code(&recent, v) != Some(code) {
+                return Err(Error::Corrupt);
+            }
+            Src::Target(v)
         }
         SRC_DISTANCES..SRC_CODES => {
             let rel = code - SRC_DISTANCES;
@@ -1116,14 +1116,45 @@ fn read_source(
                 .checked_add(1)
                 .ok_or(Error::Corrupt)?;
             let value = usize::try_from(value).map_err(|_| Error::Corrupt)?;
-            match group {
-                0 => Src::Base(st.cursor().checked_add(value).ok_or(Error::Corrupt)?),
-                1 => Src::Base(st.cursor().checked_sub(value).ok_or(Error::Corrupt)?),
-                _ => Src::Target(value),
+            let offset = match group {
+                0 => st.cursor().checked_add(value).ok_or(Error::Corrupt)?,
+                1 => st.cursor().checked_sub(value).ok_or(Error::Corrupt)?,
+                _ if short_target_code(&recent, value).is_some() => return Err(Error::Corrupt),
+                _ => return Ok(Src::Target(value)),
+            };
+            // The repeat delta's position is code 5 (`source_code`).
+            if Some(offset) == st.repeat_delta() {
+                return Err(Error::Corrupt);
             }
+            Src::Base(offset)
         }
         _ => return Err(Error::Corrupt),
     })
+}
+
+/// The code short of a distance code that [`source_code`] gives a target copy at `d`, if any:
+/// 6 for the target distance, 7 to 9 for an older one, else the closest near code (the
+/// smallest gap, then the lowest index). A distance or near code for a target copy is valid
+/// only where this gives none, or that very near code.
+#[cold]
+#[inline(never)]
+fn short_target_code(recent: &[usize; 4], d: usize) -> Option<usize> {
+    if d == recent[0] {
+        return Some(SRC_REPEAT_TARGET);
+    }
+    // A plain loop, not an iterator chain: a cold check, kept small.
+    let mut near = None;
+    for (k, &r) in recent.iter().enumerate() {
+        if k > 0 && r == d {
+            return Some(SRC_OLDER + k - 1);
+        }
+        let gap = r.abs_diff(d);
+        // The smallest gap, then the lowest index (the first met).
+        if r >= NEAR_MIN_DIST && (1..=NEAR_GAP).contains(&gap) && near.is_none_or(|(g, _)| gap < g) {
+            near = Some((gap, SRC_NEAR + (k * 2 + usize::from(d < r)) * NEAR_GAP + gap - 1));
+        }
+    }
+    near.map(|(_, code)| code)
 }
 
 /// Decodes a delta written by [`encode_below`], whose header `r` has read up to the tables.
@@ -1312,6 +1343,139 @@ fn decode_ops<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The items `write_ops` writes for `ops` from `base`, after `edit`, coded as `encode_in`
+    /// codes them in one stream.
+    fn coded_with(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], edit: impl FnOnce(&mut Vec<Item>)) -> Vec<u8> {
+        let (mut items, words) = write_ops(base, new, ops, &Start::at(0), ops.len(), Vec::new());
+        edit(&mut items);
+        let items = vec![items];
+        let set = Item::bits(crate::fast::APPROX_SET as u64, crate::fast::SET_BITS);
+        let mut header = vec![set, set];
+        let (fits, _) = fit(&items, &mut header, (false, words), 1);
+        let tables: Tables = fits.into_iter().map(Fit::group).collect();
+        header.push(Item::bits(0, 1));
+        let mut enc = crate::fse::Encoder::new();
+        code_into(&mut enc, items[0].iter(), &tables);
+        code_into(&mut enc, header.iter(), &tables);
+        let mut out = Vec::new();
+        enc.finish(&mut out);
+        out
+    }
+
+    /// The `n`th source symbol of `items`: where it is, its context and code, and how many raw
+    /// bits items follow it.
+    fn nth_source(items: &[Item], n: usize) -> (usize, u16, usize, usize) {
+        let (k, ctx, code) = items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, i)| match i.get() {
+                Kind::Symbol { group, ctx, symbol } if usize::from(group) == SOURCES => Some((k, ctx, usize::from(symbol))),
+                _ => None,
+            })
+            .nth(n)
+            .unwrap_or_else(|| panic!("no such source"));
+        let bits = items[k + 1..].iter().take_while(|i| matches!(i.get(), Kind::Bits(..))).count();
+        (k, ctx, code, bits)
+    }
+
+    /// A target copy's source code `code` (raw bits none) or its distance code for `dist`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn source(ctx: u16, code: Option<usize>, kind: usize, v: u64) -> Vec<Item> {
+        if let Some(code) = code {
+            return vec![Item::symbol(SOURCES as u8, ctx, code as u16)];
+        }
+        let (code, extra) = crate::fast::len_code(v);
+        let mut items = vec![Item::symbol(SOURCES as u8, ctx, (SRC_DISTANCES + kind * crate::fast::LEN_CODES + code) as u16)];
+        bits(&mut items, v, extra);
+        items
+    }
+
+    /// Asserts that `ops` from `base` decode as written, and that source `n` replaced by
+    /// `replace` (given its context) does not; returns the source's code as written.
+    fn refuses(base: &[u8], ops: &[(Option<Src>, usize)], n: usize, replace: impl Fn(u16) -> Vec<Item>) -> usize {
+        let new = rebuilt(base, ops);
+        let canonical = coded_with(base, &new, ops, |_| {});
+        assert_eq!(Some(canonical.clone()), encode_in(base, &new, ops, (0, false), (Some(false), Vec::new(), None), None, 1).map(|c| c.0));
+        assert_eq!(crate::fast::decode(base, &canonical, new.len(), 0).ok(), Some(new.clone()));
+        let mut written = 0;
+        let alias = coded_with(base, &new, ops, |items| {
+            let (k, ctx, code, bits) = nth_source(items, n);
+            written = code;
+            items.splice(k..=k + bits, replace(ctx));
+        });
+        assert_ne!(alias, canonical);
+        assert_eq!(crate::fast::decode(base, &alias, new.len(), 0), Err(Error::Corrupt));
+        written
+    }
+
+    /// The output of `ops` (literals `L` bytes of noise) from `base`.
+    fn rebuilt(base: &[u8], ops: &[(Option<Src>, usize)]) -> Vec<u8> {
+        let (mut out, mut st, mut x) = (Vec::new(), State::at(0), 0x9e37_79b9_7f4a_7c15u64);
+        for &(src, len) in ops {
+            match src {
+                None => {
+                    for _ in 0..len {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        out.push((x >> 56) as u8);
+                    }
+                    st.push_literals(len);
+                }
+                Some(Src::Target(d)) => {
+                    (0..len).for_each(|_| out.push(out[out.len() - d]));
+                    st.apply(Src::Target(d), len);
+                }
+                Some(src) => {
+                    let o = st.base_offset(src).unwrap_or_else(|| panic!("a base copy"));
+                    out.extend_from_slice(&base[o..o + len]);
+                    st.apply(src, len);
+                }
+            }
+        }
+        out
+    }
+
+    /// Target distances coded in a later form than the first that codes them: a distance code
+    /// for the target distance or for one a near code gives, a near code that is not the closest
+    /// (a tie goes to the lowest index) or from a recent distance below 1024. Never written by
+    /// the encoder: `source_code` takes 6, 7 to 9, the closest near code, a distance code, in
+    /// that order. Clean-room/REVIEW5 row 13.
+    #[test]
+    fn target_distances_take_the_first_code() {
+        let t = |d| Some(Src::Target(d));
+        let near = |k: usize, below: bool, gap: usize| Some(SRC_NEAR + (k * 2 + usize::from(below)) * NEAR_GAP + gap - 1);
+        // Code 6 as a distance code.
+        let written = refuses(b"", &[(None, 3), (t(3), 3), (None, 1), (t(3), 3)], 1, |ctx| source(ctx, None, 2, 2));
+        assert_eq!(written, SRC_REPEAT_TARGET);
+        // An older distance as a distance code.
+        let ops = [(None, 3), (t(3), 3), (None, 1), (t(4), 4), (None, 1), (t(3), 3)];
+        assert_eq!(refuses(b"", &ops, 2, |ctx| source(ctx, None, 2, 2)), SRC_OLDER);
+        // Near (0, above, 2) as a distance code.
+        let ops = [(None, 1100), (t(1050), 8), (None, 1), (t(1052), 8)];
+        assert_eq!(Some(refuses(b"", &ops, 1, |ctx| source(ctx, None, 2, 1051))), near(0, false, 2));
+        // Recents [1056, 1050]: 1053 is 3 from both; the lower index is the code.
+        let ops = [(None, 1100), (t(1050), 8), (None, 1), (t(1056), 8), (None, 1), (t(1053), 8)];
+        assert_eq!(Some(refuses(b"", &ops, 2, |ctx| source(ctx, near(1, false, 3), 0, 0))), near(0, true, 3));
+        // A near code from 1000, below 1024.
+        let ops = [(None, 1100), (t(1000), 8), (None, 1), (t(1002), 8)];
+        assert!(refuses(b"", &ops, 1, |ctx| source(ctx, near(0, false, 2), 0, 0)) >= SRC_DISTANCES);
+    }
+
+    /// A base copy from the repeat delta's position by a distance code. Never written by the
+    /// encoder: `source_code` codes it 5. Clean-room/REVIEW5 row 14.
+    #[test]
+    fn repeat_delta_positions_take_code_5() {
+        let base: Vec<u8> = (0..100).collect();
+        let ops = [(Some(Src::Base(10)), 4), (None, 1), (Some(Src::Base(24)), 4)];
+        let mut st = State::at(0);
+        st.apply(Src::Base(10), 4);
+        st.push_literals(1);
+        assert_eq!(st.repeat_delta(), Some(24));
+        let v = (24 - st.reps[0] - 1) as u64;
+        assert_eq!(refuses(&base, &ops, 1, |ctx| source(ctx, None, 0, v)), SRC_REPEAT_DELTA);
+    }
 
     #[test]
     #[allow(clippy::cast_possible_truncation)]

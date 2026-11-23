@@ -845,6 +845,9 @@ pub(crate) struct Model {
     predicting: bool,
     /// Length of the stream coded, where copies to its end say so ([`REST_MIN`]); 0: they do not.
     rest_len: usize,
+    /// Decoding: the length the last base copy's flag said it does not have (the rest, where
+    /// `len_rest` read 0), else 0 ([`Model::decode_predicted`]).
+    not_rest: usize,
     /// Target copies may be dictionary words ([`InlineModels::words`]).
     pub(crate) words: bool,
     word_p: WordProbs,
@@ -886,6 +889,7 @@ impl Model {
             searches: [None; 2],
             predicting: true,
             rest_len: 0,
+            not_rest: 0,
             words: false,
             word_p: WordProbs { is_word: [0; STATES], rank: NumCoder::new(), form: BitTree::new() },
             soft: None,
@@ -1170,8 +1174,14 @@ impl Model {
         (class, min): (usize, usize),
     ) -> Result<Option<usize>, Error> {
         let rest = self.rest_len.saturating_sub(st.pos);
-        if rest >= REST_MIN && dec.bit(&mut self.p.len_rest[class]) {
-            return Ok(Some(rest));
+        // Lengths are at least 1: 0 forbids none.
+        self.not_rest = 0;
+        if rest >= REST_MIN {
+            if dec.bit(&mut self.p.len_rest[class]) {
+                return Ok(Some(rest));
+            }
+            // A copy to the end says so (`Model::encode_predicted`): its length is not the rest.
+            self.not_rest = rest;
         }
         for (i, prediction) in self.predictions(base, st, offset, min).into_iter().enumerate() {
             if let Some(prediction) = prediction
@@ -2560,22 +2570,30 @@ fn decode_target_dist(
     s: usize,
     out: &[u8],
 ) -> Result<u64, Error> {
-    Ok(if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
-        st.target_dist as u64
-    } else if let Some(again) = st.target_again()
+    if TARGET_REP && dec.bit(&mut p.is_target_rep[s]) {
+        return Ok(st.target_dist as u64);
+    }
+    let again = st.target_again();
+    if let Some(again) = again
         && dec.bit(&mut p.is_target_again[s])
     {
-        again as u64
-    } else if st.older_targets[0] != 0 && dec.bit(&mut p.is_target_old[s]) {
+        return Ok(again as u64);
+    }
+    let older_on = st.older_targets[0] != 0;
+    if older_on && dec.bit(&mut p.is_target_old[s]) {
         let k = p.target_old_index.decode(dec);
-        match st.older_targets.get(k) {
-            Some(&d) if d != 0 => u64::from(d),
-            _ => return Err(Error::Corrupt),
-        }
-    } else if p.near && st.target_dist != 0 && dec.bit(&mut p.is_target_near[s]) {
+        return match st.older_targets.get(k) {
+            // Never the target distance (`State`'s older distances leave it out); the again
+            // distance has its own flag (`Model::encode_target_dist`).
+            Some(&d) if d != 0 && again != Some(d as usize) => Ok(u64::from(d)),
+            _ => Err(Error::Corrupt),
+        };
+    }
+    let near_on = p.near && st.target_dist != 0;
+    let (v, near) = if near_on && dec.bit(&mut p.is_target_near[s]) {
         let k = p.target_near_index.decode(dec);
         let below = dec.bit(&mut p.target_near_below);
-        let gap = p.target_near_gap.decode(dec) as u64 + 1;
+        let gap = p.target_near_gap.decode(dec);
         let recent = match k {
             0 => st.target_dist as u64,
             k => u64::from(st.older_targets[k - 1]),
@@ -2583,17 +2601,30 @@ fn decode_target_dist(
         if recent == 0 {
             return Err(Error::Corrupt);
         }
-        if below {
-            recent.checked_sub(gap).ok_or(Error::Corrupt)?
+        let v = if below {
+            recent.checked_sub(gap as u64 + 1).ok_or(Error::Corrupt)?
         } else {
-            recent + gap
-        }
+            recent + gap as u64 + 1
+        };
+        (v, Some((k, gap, below)))
     } else if let Some(soft) = soft {
         let at = Candidates { src: out, from: out.len(), back: true, before: before(out) };
-        decode_soft(dec, (&mut p.target_dist, soft), at)? as u64
+        (decode_soft(dec, (&mut p.target_dist, soft), at)? as u64, None)
     } else {
-        p.target_dist.decode(dec) + 1
-    })
+        (p.target_dist.decode(dec) + 1, None)
+    };
+    // The encoder's order (`Model::encode_target_dist`): no earlier form codes `v`, and a near
+    // code is the one `State::near_target` picks. A value beyond the address space is past the
+    // output, corrupt anyway.
+    let d = usize::try_from(v).map_err(|_| Error::Corrupt)?;
+    if d == st.target_dist
+        || again == Some(d)
+        || (older_on && st.older_target(d).is_some())
+        || (near_on && st.near_target(d) != near)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(v)
 }
 
 /// How many distances of `ops`, coded from base cursor `cursor` (with near target codes if
@@ -2739,13 +2770,17 @@ fn decode_copy(
         };
         // Beyond the address space (32-bit targets): past any base, so corrupt below.
         let offset = usize::try_from(offset.min(u64::MAX >> 1)).unwrap_or(usize::MAX >> 1);
+        // The repeat delta's position has its own flag (`Model::encode_copy_body`).
+        if Some(offset) == st.repeat_delta() {
+            return Err(Error::Corrupt);
+        }
         let len = match model.decode_predicted(dec, (st, base), offset, (2, MIN_BASE_COPY))? {
             Some(len) => len as u64,
             None => model.p.len[2].decode(dec).saturating_add(MIN_BASE_COPY as u64),
         };
         (Src::Base(offset), len)
     };
-    if len > remaining {
+    if len > remaining || len == model.not_rest as u64 {
         return Err(Error::Corrupt);
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -3238,4 +3273,235 @@ fn decode_separated_ops(
     }
     let _ = tally;
     if dec.ended() { Ok(()) } else { Err(Error::Corrupt) }
+}
+
+/// Operations coded in a form the encoder does not write (CANON-1, clean-room/REVIEW5 rows 13
+/// and 14): built here by hand from the model's coders, as `Model::encode_copy` codes them but
+/// for the form forced.
+#[cfg(test)]
+#[allow(clippy::cast_possible_truncation)]
+mod canon_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Force {
+        /// A target copy by an older distance's index.
+        Older(usize),
+        /// A target copy by a near code: index, gap less one, below.
+        Near(usize, usize, bool),
+        /// A target copy by its distance.
+        Fresh,
+        /// A base copy by its distance from the cursor.
+        BaseFresh,
+        /// A repeat-0 copy whose rest flag reads 0, then its length.
+        NotRest,
+    }
+
+    fn forced(model: &mut Model, enc: &mut Encoder, st: &mut State, (copy, len): (Src, usize), ctx: u16, base: &[u8], force: Force) {
+        let s = st.ctx();
+        let last = st.last();
+        enc.bit(model.p.copy_flag(st, ctx), true);
+        let p = &mut model.p;
+        enc.bit(&mut p.is_rep0[s], matches!(force, Force::NotRest));
+        match (copy, force) {
+            (Src::Target(dist), Force::Older(_) | Force::Near(..) | Force::Fresh) => {
+                enc.bit(&mut p.is_rep[s], false);
+                enc.bit(&mut p.is_target[s], true);
+                enc.bit(&mut p.is_target_rep[s], false);
+                if st.target_again().is_some() {
+                    enc.bit(&mut p.is_target_again[s], false);
+                }
+                if st.older_targets[0] != 0 {
+                    enc.bit(&mut p.is_target_old[s], matches!(force, Force::Older(_)));
+                }
+                if let Force::Older(k) = force {
+                    p.target_old_index.encode(enc, k);
+                } else {
+                    if p.near && st.target_dist != 0 {
+                        enc.bit(&mut p.is_target_near[s], matches!(force, Force::Near(..)));
+                    }
+                    if let Force::Near(k, gap, below) = force {
+                        p.target_near_index.encode(enc, k);
+                        enc.bit(&mut p.target_near_below, below);
+                        p.target_near_gap.encode(enc, gap);
+                    } else {
+                        p.target_dist.encode(enc, dist as u64 - 1);
+                    }
+                }
+                if st.repeats_target(dist) {
+                    p.len_target_rep.encode(enc, len as u64 - 1);
+                } else {
+                    p.len[3].encode(enc, (len - MIN_TARGET_COPY) as u64);
+                }
+            }
+            (Src::Base(offset), Force::BaseFresh) => {
+                enc.bit(&mut p.is_rep[s], false);
+                enc.bit(&mut p.is_target[s], false);
+                if st.repeat_delta().is_some() {
+                    enc.bit(&mut p.is_delta_rep[s], false);
+                }
+                let cursor = st.reps[0];
+                enc.bit(&mut p.sign[usize::from(last == Class::Lit as usize)], offset < cursor);
+                p.base_dist.encode(enc, offset.abs_diff(cursor) as u64 - 1);
+                if !model.encode_predicted(enc, (st, base), (offset, len), (2, MIN_BASE_COPY)) {
+                    model.p.len[2].encode(enc, (len - MIN_BASE_COPY) as u64);
+                }
+            }
+            (Src::Rep(0), Force::NotRest) => {
+                assert!(model.rest_len.saturating_sub(st.pos) >= REST_MIN);
+                enc.bit(&mut p.len_rest[0], false);
+                let mut hit = false;
+                for (i, prediction) in model.predictions(base, st, st.reps[0], 1).into_iter().enumerate() {
+                    if let Some(prediction) = prediction {
+                        hit = Model::is_predicted(base, prediction, len);
+                        enc.bit(&mut model.p.len_predicted[i][0], hit);
+                        if hit {
+                            break;
+                        }
+                    }
+                }
+                if !hit {
+                    model.p.len[0].encode(enc, len as u64 - 1);
+                }
+            }
+            _ => panic!("no such form"),
+        }
+        st.apply(copy, len);
+        model.after_copy();
+    }
+
+    /// `ops` coded inline as `write_inline` codes them with the plain models, operation `at`
+    /// in the form `force`.
+    fn inline(base: &[u8], new: &[u8], ops: &[(Option<Src>, usize)], force: Option<(usize, Force)>) -> Vec<u8> {
+        let mut enc = Encoder::new(Vec::new());
+        let mut model = Model::new();
+        model.set_up(InlineModels::PLAIN, base, new.len());
+        model.seed_encoder_literals(base);
+        model.predict_lengths(true);
+        let mut st = State::at(0);
+        let mut i = 0;
+        for (k, &(src, len)) in ops.iter().enumerate() {
+            match src {
+                None => {
+                    for p in i..i + len {
+                        let matched = st.match_byte(base, &new[..p]);
+                        let key = (lit_pair(new, p), model.literal_slot(new, p), older_bytes(new, p));
+                        model.encode_literal(&mut enc, &mut st, key, new[p], matched);
+                    }
+                }
+                Some(src) => match force {
+                    Some((at, f)) if at == k => forced(&mut model, &mut enc, &mut st, (src, len), lit_pair(new, i), base, f),
+                    _ => model.encode_copy(&mut enc, &mut st, (src, len), lit_pair(new, i), (base, &new[..i])),
+                },
+            }
+            i += len;
+        }
+        assert_eq!(i, new.len());
+        enc.finish(0)
+    }
+
+    fn decode(base: &[u8], stream: &[u8], new_len: usize) -> Result<Vec<u8>, Error> {
+        decode_plain(Vec::new(), new_len, |out| decode_output(base, stream, new_len, 0, out, &mut Spare::default()))
+    }
+
+    /// The output of `ops` from `base`.
+    fn rebuilt(base: &[u8], ops: &[(Option<Src>, usize)], literals: &[u8]) -> Vec<u8> {
+        let (mut out, mut lit, mut st) = (Vec::new(), literals.iter(), State::at(0));
+        for &(src, len) in ops {
+            match src {
+                None => out.extend(lit.by_ref().take(len)),
+                Some(Src::Target(d)) => (0..len).for_each(|_| out.push(out[out.len() - d])),
+                Some(src) => {
+                    let o = st.base_offset(src).unwrap_or_else(|| panic!("a base copy"));
+                    out.extend_from_slice(&base[o..o + len]);
+                }
+            }
+            match src {
+                None => st.push_literals(len),
+                Some(src) => st.apply(src, len),
+            }
+        }
+        out
+    }
+
+    /// Asserts that `ops` decode as coded and that operation `at` forced into each of
+    /// `refused` is corrupt, into each of `same` the encoder's own bytes.
+    fn check(base: &[u8], ops: &[(Option<Src>, usize)], literals: &[u8], at: usize, refused: &[Force], same: &[Force]) {
+        let new = rebuilt(base, ops, literals);
+        let canonical = inline(base, &new, ops, None);
+        assert_eq!(decode(base, &canonical, new.len()).as_deref(), Ok(&new[..]));
+        for &f in same {
+            assert_eq!(inline(base, &new, ops, Some((at, f))), canonical, "the encoder's form");
+        }
+        for &f in refused {
+            let alias = inline(base, &new, ops, Some((at, f)));
+            assert_ne!(alias, canonical);
+            assert_eq!(decode(base, &alias, new.len()), Err(Error::Corrupt));
+        }
+    }
+
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 56) as u8
+            })
+            .collect()
+    }
+
+    /// Target distances coded in a later form than the first that codes them: a fresh distance
+    /// equal to the target distance, to the again distance or to an older one, an older index
+    /// equal to the again distance, near codes that are not the closest or that `near_target`
+    /// does not give (a recent distance below 1024, a value equal to the target distance), and
+    /// a fresh distance a near code gives. Never written by the encoder: `encode_target_dist`
+    /// takes repeat, again, older, near, fresh in that order. Clean-room/REVIEW5 row 13.
+    #[test]
+    fn target_distances_take_the_first_form() {
+        let t = |d| Some(Src::Target(d));
+        // Fresh = target distance (3), again 4.
+        check(b"", &[(None, 3), (t(3), 3), (None, 1), (t(3), 3)], b"abcX", 3, &[Force::Fresh], &[]);
+        // Fresh = again (4).
+        check(b"", &[(None, 3), (t(3), 3), (None, 1), (t(4), 4)], b"abcX", 3, &[Force::Fresh], &[]);
+        // Older 4 = again 4; then again 5, where older is the form and fresh 4 is refused.
+        check(b"", &[(None, 4), (t(4), 4), (None, 2), (t(6), 3), (None, 1), (t(4), 4)], b"abcdXYZ", 5, &[Force::Older(0)], &[]);
+        check(b"", &[(None, 4), (t(4), 4), (None, 2), (t(6), 3), (None, 2), (t(4), 4)], b"abcdXYZW", 5, &[Force::Fresh], &[Force::Older(0)]);
+        // Near codes, after 1100 literals.
+        let lits = noise(1103);
+        let near = |first: usize, then: usize| vec![(None, 1100), (t(first), 8), (None, 1), (t(then), 8)];
+        check(b"", &near(1050, 1052), &lits, 3, &[Force::Fresh], &[Force::Near(0, 1, false)]);
+        check(b"", &near(1000, 1002), &lits, 3, &[Force::Near(0, 1, false)], &[Force::Fresh]);
+        let mut three = near(1050, 1060);
+        three.extend([(None, 1), (t(1056), 8)]);
+        check(b"", &three, &lits, 5, &[Force::Near(1, 5, false), Force::Fresh], &[Force::Near(0, 3, true)]);
+        // A near code (from 1050) for the target distance 1060.
+        let mut again = near(1050, 1060);
+        again.extend([(None, 1), (t(1060), 8)]);
+        check(b"", &again, &lits, 5, &[Force::Near(1, 9, false), Force::Fresh], &[]);
+    }
+
+    /// A base copy by its distance from the cursor to the repeat delta's position. Never
+    /// written by the encoder: `encode_copy_body` codes that position by `is_delta_rep`.
+    /// Clean-room/REVIEW5 row 14.
+    #[test]
+    fn repeat_delta_positions_take_their_flag() {
+        let base: Vec<u8> = (0..100).collect();
+        let b = |o| Some(Src::Base(o));
+        check(&base, &[(b(10), 4), (None, 1), (b(24), 4)], b"X", 2, &[Force::BaseFresh], &[]);
+        // Elsewhere the distance is the form.
+        check(&base, &[(b(10), 4), (None, 1), (b(30), 4)], b"X", 2, &[], &[Force::BaseFresh]);
+    }
+
+    /// A base-sourced copy to the end of the stream whose rest flag reads 0 and whose length is
+    /// the rest. Never written by the encoder: `encode_predicted` codes such a length by the
+    /// flag. Clean-room/REVIEW5 row 14.
+    #[test]
+    fn copies_to_the_end_take_the_rest_flag() {
+        let base = noise(40);
+        check(&base, &[(Some(Src::Rep(0)), 16)], b"", 0, &[Force::NotRest], &[]);
+        // Short of the end, the length is coded.
+        check(&base, &[(Some(Src::Rep(0)), 15), (None, 1)], b"!", 0, &[], &[Force::NotRest]);
+    }
 }

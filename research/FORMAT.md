@@ -710,6 +710,7 @@ copy():
         dist = number_above(base_dist) with soft, else number(base_dist) + 1
         if back: if dist > reps[0]: corrupt;  o = reps[0] − dist
         else: o = reps[0] + dist
+        if the repeat delta position exists and o is it: corrupt    # is_delta_rep codes it
         src = Base(o)
         n = predicted(o, 2, 4);  if n is none: n = number(len[2]) + 4
     if n > rem: corrupt
@@ -727,7 +728,7 @@ target_distance():
     if the again distance a exists and bit(is_target_again[s]): return a
     if older[0] ≠ 0 and bit(is_target_old[s]):
         k = tree(target_old_index, 2)
-        if k == 3 or older[k] == 0: corrupt
+        if k == 3 or older[k] == 0 or older[k] is the again distance: corrupt
         return older[k]
     if near and target_dist ≠ 0 and bit(is_target_near[s]):
         k = tree(target_near_index, 2)
@@ -737,11 +738,23 @@ target_distance():
         if r == 0: corrupt
         if below: if g > r: corrupt;  return r − g      # 0 is corrupt after the length
         return r + g
-    if soft: return number_above(target_dist)            # candidates of bit 6 in the output
-    return number(target_dist) + 1
+    if soft: d = number_above(target_dist)               # candidates of bit 6 in the output
+    else: d = number(target_dist) + 1
+    (a near code's value, r ∓ g, is then d too)
+    if d == target_dist or d is the again distance
+       or (older[0] ≠ 0 and d is in older)
+       or (near and target_dist ≠ 0 and near_target(d) is not the code read: (k, g − 1, below)
+           for a near code, none for a fresh distance): corrupt
+    return d
 ```
 
-Encoders use near codes only for recent distances of at least 1024; decoders take any.
+A target distance takes the first form in the order repeat, again, older, near, fresh that is
+available and codes it: an older code equal to the again distance is corrupt, and so is a near
+or fresh distance equal to `target_dist`, to the again distance or (with `older[0] ≠ 0`) to an
+older one. `near_target(d)` is the recent distance `r` (`target_dist`, then `older[0..2]`, index
+`k` 0 to 3) of at least 1024 with `1 ≤ |r − d| ≤ 16`, the smallest `|r − d|` and then the lowest
+`k`; a near code is valid only where it is that one, and a fresh distance only where there is
+none.
 
 **Predicted lengths.** `predicted(o, c, m)` is read for every base-sourced copy from `o`,
 after its source and before its length (`c` its class: 0 cursor, 1 other repeat or diagonal,
@@ -767,6 +780,9 @@ predicted(o, c, m):
             return j + x − o
     return none
 ```
+
+Where `rest_on` and `rest ≥ 16` and `len_rest[c]` read 0, a copy whose length (predicted or
+coded) is `rest` is corrupt.
 
 The removed text `r` is what `removed` would become for this copy: the copy ends where that
 text (with `x` bytes before it) occurs next, so an edit made again further on costs one flag.
@@ -1647,8 +1663,11 @@ base copy from `o` (none past the base's end, none before the first copy).
         first form; 6..9: d = recent[code - 6], Corrupt if 0, Target(d);
         10..41: w, gap = divmod(code - 10, 4); d = recent[w // 2]; Corrupt if d == 0;
                 Target(d - gap - 1) if w odd (Corrupt if below 0) else Target(d + gap + 1);
+                Corrupt unless short(that distance) == code
         42..449: k, lc = divmod(code - 42, 136); v = value(lc, read(extra(lc))) + 1;
                 Base(reps[0] + v) / Base(reps[0] - v) / Target(v) for k = 0 / 1 / 2;
+                Target(v): Corrupt if short(v) exists; Base(o): Corrupt if o is the repeat
+                delta position (5 codes it)
         anything else: Corrupt
         code = symbol(lengths[length context]); if code >= 528: raise Corrupt
         len = value2(code, read(extra2(code))) + 1
@@ -1658,8 +1677,12 @@ base copy from `o` (none past the base's end, none before the first copy).
     if any stream overrun: raise Truncated
     if not every stream ended(): raise Corrupt
 
-The decoder accepts a near code for any recent distance that is not 0 (encoders use them only
-for recent distances of at least 1024, `gap` the smallest, then the lowest `r`). Errors take
+A target copy takes code 6, else 7 to 9, else the near code, else a distance code, whichever
+first codes its distance: `short(d)` is 6 if `d == recent[0]`, else `7 + k` for the first
+`k` with `recent[1 + k] == d`, else the near code of the recent distance of at least 1024 with
+`1 ≤ |r − d| ≤ 4`, the smallest gap and then the lowest index, else none. A near code is valid
+only where it is `short` of its distance, a distance code for a target copy only where `short`
+gives none; anything else is corrupt. Errors take
 the first form's order (its list, steps 2–5, the main stream's `open` included).
 
 Dictionary words: where the literal group's shared-table flag is set and its entry count is 258
