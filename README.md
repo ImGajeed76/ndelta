@@ -92,12 +92,13 @@ The decoder does not need to know the level.
   prints what the tool does and why: inputs and how they were read, the settings in effect, the
   delta's layers, and the time of each step.
 - **JSON.** `--json` prints one JSON object on stdout, errors too: `ndelta info --json`
-  (`delta_bytes`, `rebuilds_bytes`, `layers`, `features`, `versions_needed`), and for encode and
+  (`delta_bytes`, `rebuilds_bytes`, `checked`, `layers`, `features`, `versions_needed`), and for encode and
   decode a summary (`output`, the sizes, `ratio`, `seconds`, `level`), which needs the output in
   a file (`-o PATH`).
 - **Color** only where a person reads it: `--color=always|never|auto` (default auto), else
   `NO_COLOR` (none) or `CLICOLOR_FORCE` (color), else color where the stream is a terminal and
-  `TERM` is not `dumb`. Never in JSON. Help is 79 columns wide.
+  `TERM` is not `dumb`. Never in JSON, and never in an error written to a pipe or log (one plain
+  `ndelta:` line, as above). Help is 79 columns wide.
 - **Environment:** `NDELTA_COLOR` (as `--color`), `NDELTA_THREADS` (as `--threads`),
   `NDELTA_LOG=debug` (as `-vv`); options win. There is no config file: what a command does never
   depends on hidden per-user settings.
@@ -446,7 +447,7 @@ gzipped).
 A decoder built without a feature refuses deltas that need it with `Error::MissingFeature`. To
 write deltas for such a decoder, switch the feature off in the encoder: `Options::containers`,
 `::corrections`, `::xz`, `::zstd`, `::jvm`, `::base64`, `::cm`, `::fonts` and `::words`, or
-`--no-…` on the command line (for all but `words`). `knobs`, off by default, reads research
+the matching `--no-…` switch on the command line (`--no-containers` … `--no-words`, one for each). `knobs`, off by default, reads research
 switches from `NDT_*` environment variables.
 
 ### Platforms

@@ -1096,6 +1096,37 @@ mod docs {
         }
     }
 
+    /// Every option the README names is one of the tool's (other tools' options listed here), and
+    /// its environment variables are the man page's.
+    #[test]
+    fn the_readme_names_only_options_and_variables_the_tool_has() {
+        let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+        let help: String = SCREENS.iter().map(|(_, args)| screen(args)).collect();
+        // cargo's, the zstd and gzip tools', the linker's, and the README's `--name=value` pattern.
+        let others = ["--bin", "--path", "--profile", "--target", "--patch-from", "--ultra", "--rsyncable", "--symbol-ordering-file", "--name"];
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        let mut named = std::collections::BTreeSet::new();
+        for (at, _) in readme.match_indices("--") {
+            let before = readme[..at].chars().next_back();
+            let rest: String = readme[at + 2..].chars().take_while(|&c| word(c)).collect();
+            if before.is_some_and(word) || !rest.starts_with(|c: char| c.is_ascii_lowercase()) {
+                continue;
+            }
+            named.insert(format!("--{rest}"));
+        }
+        for option in &named {
+            // `--no-…` names a family: some option starts with it.
+            let family = option.ends_with('-');
+            let shown = help.match_indices(option.as_str()).any(|(at, _)| family || !help[at + option.len()..].starts_with(word));
+            assert!(shown || others.contains(&option.as_str()), "README names {option}, which the tool's help does not");
+        }
+        let man = stdout(&ndelta(&["manpage"]));
+        let vars = |text: &str| -> std::collections::BTreeSet<String> {
+            text.match_indices("NDELTA_").map(|(at, _)| text[at..].chars().take_while(|&c| c.is_ascii_uppercase() || c == '_').collect()).collect()
+        };
+        assert_eq!(vars(&readme), vars(&man[man.find(".SH ENVIRONMENT").unwrap()..]), "README's NDELTA_ variables and the man page's");
+    }
+
     fn has_escapes(o: &Output) -> bool {
         o.stdout.contains(&0x1b) || o.stderr.contains(&0x1b)
     }
