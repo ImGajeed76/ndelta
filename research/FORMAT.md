@@ -61,6 +61,44 @@ right after it is read, each entry taking a byte at least, and a count they cann
 (a container's skip list, a PNG piece's chunk sizes, a history layer's selectors, level 0's
 segments). The sections give each layer's order.
 
+**Canonical forms** (2026-11-23, decision D15). Syntax is canonical where this document states
+it; the parse, the tables and the layout are the encoder's choice. Where one structure has several
+byte forms and ndelta's encoder writes only one, decoders refuse the others as corrupt, and the
+sections state each rule:
+- splice padding and form ("Header");
+- level 0 operations and segments ("Level 0");
+- separated mode 7 and the segmented `log` ("Separated layout", "Segmented layout");
+- tANS and rANS end states, rANS stored blocks and zero runs, and escapes ("Fast layout",
+  "Literal blocks");
+- the precedence of copy forms ("Inline layout", "Fast layout", "Second form");
+- font streams, `loca`, glyph-map runs ("Font layer");
+- filter 5, 8 and 14 counts and filter 8's slots ("Filter layer");
+- base64 runs, the word layer's escape and the history layer's single-version forms;
+- the `0x90` frame header and blocks;
+- container manifests, scan bits 3 to 5, class maps, zlib recipes and skip lists ("Version 3").
+
+Non-canonical by design (several forms, all valid, because the encoder writes more than one of
+them, or because refusing the others would cost a recount or more decoder than it is worth):
+- level 0 base copies that go on from the one before (the encoder writes a base copy at the cursor
+  right after one), and target copies repeating the distance before;
+- container scan bits 0, 1, 2, 6 and 7 with no effect on the decode (the encoder sets them for
+  streams found in the new data only, bit 7 for every archive entry);
+- in the fast layout's first form, a copy coded with a full distance code where the one-symbol
+  code 5 (the repeat delta's position) or 6 (the target distance) would do: checking it cost that
+  form's decoding more than it is worth; the same rules stay in force for the inline and separated
+  layouts and the second form;
+- skip list form 0 where form 1 would be shorter, and form 1 where it is no shorter than form 0;
+- corrections parameters giving the lengths of one of zlib's levels outright (that level's byte
+  names them);
+- class-map values 0 and 1 (both "no counterpart");
+- range-coded streams whose end drops 5 to 8 zero bytes (the encoder drops up to 8): another
+  stream may decode to the same data ("Range coder");
+- the contents of entropy tables (frequencies a different count would also give);
+- the order of filter 8's tables (the encoder writes a universal binary's order, not ascending
+  starts);
+- a zlib recipe in pieces whose piece size equals its plain text;
+- zstd's choice between RLE and raw blocks.
+
 ## Conformance
 
 A conforming decoder decodes every delta this document allows to the bytes it defines, and
