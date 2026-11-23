@@ -1,0 +1,28 @@
+# Sidebar for How-to guides (cascading per-folder pattern). The top-level order
+# is fixed and identical across every category's sitemap; only How-to guides is
+# expanded here, and the other categories stay as leaf links.
+sitemap:
+  - title: Start here
+    url: ../index.md
+  - title: Tutorials
+    url: ../tutorial/rust-library.md
+  - title: How-to guides
+    children:
+      - title: Choose a level
+        url: ./choose-a-level.md
+      - title: Decode untrusted deltas
+        url: ./untrusted-deltas.md
+      - title: Batch decode many deltas
+        url: ./batch-decode.md
+      - title: Stream large files
+        url: ./stream-large-files.md
+      - title: Build a smaller decoder
+        url: ./trim-binary-size.md
+      - title: Script with ndelta
+        url: ./script-with-ndelta.md
+      - title: Build a static binary
+        url: ./build-dist-binary.md
+  - title: Explanations
+    url: ../explanation/how-ndelta-works.md
+  - title: Reference
+    url: ../reference/cli.md

@@ -1,0 +1,22 @@
+# Sidebar for Reference (cascading per-folder pattern). The top-level order is
+# fixed and identical across every category's sitemap; only Reference is
+# expanded here, and the other categories stay as leaf links.
+sitemap:
+  - title: Start here
+    url: ../index.md
+  - title: Tutorials
+    url: ../tutorial/rust-library.md
+  - title: How-to guides
+    url: ../how-to/choose-a-level.md
+  - title: Explanations
+    url: ../explanation/how-ndelta-works.md
+  - title: Reference
+    children:
+      - title: CLI
+        url: ./cli.md
+      - title: Rust API
+        url: ./rust-api.md
+      - title: Cargo features
+        url: ./cargo-features.md
+      - title: Delta format
+        url: ./format.md

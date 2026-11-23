@@ -1,0 +1,18 @@
+# Sidebar for Tutorials (cascading per-folder pattern). The top-level order is
+# fixed and identical across every category's sitemap; only Tutorials is
+# expanded here, and the other categories stay as leaf links.
+sitemap:
+  - title: Start here
+    url: ../index.md
+  - title: Tutorials
+    children:
+      - title: Embed ndelta in Rust
+        url: ./rust-library.md
+      - title: Version histories
+        url: ./histories.md
+  - title: How-to guides
+    url: ../how-to/choose-a-level.md
+  - title: Explanations
+    url: ../explanation/how-ndelta-works.md
+  - title: Reference
+    url: ../reference/cli.md

@@ -1,0 +1,20 @@
+# Sidebar for Explanations (cascading per-folder pattern). The top-level order
+# is fixed and identical across every category's sitemap; only Explanations is
+# expanded here, and the other categories stay as leaf links.
+sitemap:
+  - title: Start here
+    url: ../index.md
+  - title: Tutorials
+    url: ../tutorial/rust-library.md
+  - title: How-to guides
+    url: ../how-to/choose-a-level.md
+  - title: Explanations
+    children:
+      - title: How ndelta works
+        url: ./how-ndelta-works.md
+      - title: Benchmarks
+        url: ./benchmarks.md
+      - title: Known issues
+        url: ./known-issues.md
+  - title: Reference
+    url: ../reference/cli.md
