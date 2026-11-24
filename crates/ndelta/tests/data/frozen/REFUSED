@@ -252,3 +252,11 @@ refuse-zstd-rle-blocks-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-rle-
 refuse-canon-class-map-identity	one	x-2fcf54a8f67e9a31	refuse-canon-class-map-identity.delta	error=Corrupt	containers,corrections,jvm	headers=Ok/Ok
 refuse-canon-skip-list-runs-reach-n	one	x-74508a2c1fab28fb.z	refuse-canon-skip-list-runs-reach-n.delta	error=Corrupt	containers,corrections	headers=Ok/Ok
 refuse-canon-skip-list-skips-nothing	one	x-74508a2c1fab28fb.z	refuse-canon-skip-list-skips-nothing.delta	error=Corrupt	containers,corrections	headers=Ok/Ok
+refuse-archive-entry-declares-more-level0	one	x-e3b0c44298fc1c14	refuse-archive-entry-declares-more-level0.delta	error=TooLarge	-	headers=Ok/Ok
+refuse-archive-entry-declares-more-splice	one	x-e3b0c44298fc1c14	refuse-archive-entry-declares-more-splice.delta	error=TooLarge	-	headers=Ok/Ok
+refuse-archive-entry-rebuilds-fewer	one	x-e3b0c44298fc1c14	refuse-archive-entry-rebuilds-fewer.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-order-level0-after-1-byte-copy-cut-t	one	x-ba7816bf8f01cfea	refuse-order-level0-after-1-byte-copy-cut-t.delta	error=Truncated	-	headers=Ok/Ok
+refuse-order-level0-after-1-byte-copy-whole-t	one	x-ba7816bf8f01cfea	refuse-order-level0-after-1-byte-copy-whole-t.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-order-level0-long-copy-ends-short	one	x-ba7816bf8f01cfea	refuse-order-level0-long-copy-ends-short.delta	error=Truncated	-	headers=Ok/Ok
+refuse-order-group-count-0-then-cut	one	x-e3b0c44298fc1c14	refuse-order-group-count-0-then-cut.delta	error=Truncated	-	headers=Ok/Ok
+refuse-filter14-rows-cut	one	x-ba7816bf8f01cfea	refuse-filter14-rows-cut.delta	error=Corrupt	-	headers=Ok/Ok

@@ -1508,3 +1508,18 @@ fn transforming_layers_bound_their_inner_data() {
         assert_eq!(decoded(&base[..], &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::TooLarge));
     }
 }
+
+/// A byte length whose end would pass 2^64 (filter 10's maps, 2^64 − 1 bytes): a 64-bit decoder
+/// reads on and finds the delta truncated, whatever the length; a 32-bit one refuses a length past
+/// its address space as corrupt (FORMAT.md, "Errors"; clean room round 4, Q4-8).
+#[test]
+fn filter10_map_length_reads_on_to_2_pow_64() {
+    let expected = if cfg!(target_pointer_width = "64") { ndelta::Error::Truncated } else { ndelta::Error::Corrupt };
+    // 2^64 − 1, and the largest length whose end still fits in 64 bits (truncated before too).
+    for len in [u64::MAX, u64::MAX - 11] {
+        let mut delta = vec![0x20, 10];
+        varint(&mut delta, len);
+        delta.push(1);
+        refused(&[], &delta, expected);
+    }
+}

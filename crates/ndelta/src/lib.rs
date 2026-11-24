@@ -4242,10 +4242,9 @@ pub(crate) fn decode_one_into(
         }
         if choice == filter::DEX_OFFSETS {
             let (len, used) = read_varint(inner)?;
-            let end = usize::try_from(len)
-                .ok()
-                .and_then(|len| used.checked_add(len))
-                .ok_or(Error::Corrupt)?;
+            // A length past the address space is corrupt (32-bit targets); a 64-bit decoder reads
+            // on and finds the delta truncated, whatever the length (FORMAT.md, "Errors").
+            let end = usize::try_from(len).map_err(|_| Error::Corrupt)?.saturating_add(used);
             let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
             let inner = core_inner(&inner[end..])?;
             let data = decode_one_with(&dex::remap(base, &maps), inner, limit, spare)?;

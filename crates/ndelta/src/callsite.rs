@@ -278,7 +278,8 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error
     let stream = crate::decode_one(&all_rows(base), rows, total + 10)?;
     let mut used = 0;
     let mut next = || -> Result<usize, Error> {
-        let (v, n) = crate::read_varint(&stream[used..])?;
+        // Rebuilt data, not the delta: any fault in it is corrupt, a varint it cuts short too.
+        let (v, n) = crate::read_varint(&stream[used..]).map_err(|_| Error::Corrupt)?;
         used += n;
         usize::try_from(v).map_err(|_| Error::Corrupt)
     };

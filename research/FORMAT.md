@@ -24,7 +24,8 @@ decode, to wrong data.
 There are two allowances. On 32-bit targets a count or length past the address space is corrupt
 (too large, for a declared output length) where a 64-bit decoder reads on and finds the delta
 truncated or a value kept for later versions further on (unsupported version): no valid delta
-holds such a count. A delta that declares more output than a decoder can hold and is
+holds such a count. A 64-bit decoder reads on whatever the length, one whose end would pass 2^64
+included (a byte length up to 2^64 − 1 is past the end of any delta: truncated). A delta that declares more output than a decoder can hold and is
 damaged as well may be too large to decoders that hold the whole output and corrupt or truncated
 to stream decoders, which meet the damage first.
 
@@ -32,7 +33,7 @@ The other errors: *mismatch*, a checked delta whose data has another check value
 earlier*, with a count, a delta made after more versions than the decoder was given (history layer,
 below); *missing feature*, with the name of the cargo feature a decoder was built without where the
 delta needs it, at the point its decoder meets it in the order below: `containers` at a container
-layer's or filter 5's first byte, `fonts`, `base64`, `zstd` and `words` at those layers' first
+layer's first byte or filter 5's filter number (its first byte, `0x20`, is every filter's), `fonts`, `base64`, `zstd` and `words` at those layers' first
 bytes, `xz`, `zstd` and `corrections` at the container header's scan flags (bits 0, 6, and 4 or 5)
 and `xz` at a manifest entry of kind 1, `jvm` at filter 5's and filter 10's maps, `cm` at the
 separated layout's model flags (bit 4, context mixing). A decoder with every feature never names
@@ -40,12 +41,13 @@ one. **Limits:** the caller's output limit bounds the length each layer declares
 transforming layer rebuilds on the way is bounded by that layer, not by the caller's limit: the
 container layer's inner delta by the scan's plain-text limit plus the new length, the font
 layer's by twice its length plus 64 KiB, the word layer's by twice its length, the base64
-layer's by its length. These bounds are the format's, the same for every decoder: an inner delta
-declaring more than its layer's bound is too large, as one past the caller's limit is, though a
-larger limit does not change it. No encoder writes one: the font layer is written only where the
-transformed font fits its bound (a font that does not is coded as it is), and the word layer's
-rewritten text (an escape before a byte at most) and the base64 layer's expanded data (decoded
-runs) fit theirs by construction. A caller's limit bounds them in turn, through the declared
+layer's by its length, an archive entry's delta (segmented layout) by its group's bytes. These
+bounds are the format's, the same for every decoder: an inner delta declaring more than its layer's
+bound is too large, as one past the caller's limit is, though a larger limit does not change it. No
+encoder writes one: the font layer is written only where the transformed font fits its bound (a
+font that does not is coded as it is), and the word layer's rewritten text (an escape before a byte
+at most), the base64 layer's expanded data (decoded runs) and an archive entry's delta (of exactly
+its group's bytes) fit theirs by construction. A caller's limit bounds them in turn, through the declared
 length they are computed from.
 
 **Order.** Where a delta breaks more than one rule, the error is that of the first check its
@@ -54,19 +56,25 @@ truncated where it is read, a value is checked as it is read), compares its decl
 limit (too large) as soon as that length is read, walks its inner delta's grammar (a layer that may
 wrap any delta; a core-only layer checks only its inner delta's first byte: "Layers inside layers"),
 does its own work on the base, decodes its inner delta (whose errors are its own) and checks what it
-rebuilds. So in every layer the limit is compared right after the length is read: in a core delta's
-header (a splice: after its header bits), level 0 and the word layer (after the size difference),
-the container layer (after `new_len`, before the manifest), the font layer (after the length, before
-the base value, where the caller set a limit: see "Font layer"), the base64 layer (after `new_len`,
-before the run table) and a zstd frame (after its frame header). An inner delta that is absent (the
-layer's header ends the delta) is truncated everywhere, where it must be a core delta too (ordinary
-filters, filter 10, the word layer, filter 14's rows): its first byte is read past the end. A nested
-layer of a kind already open is refused by its first byte (for filters 5, 8 and 14, its filter
-number) before its header is read: corrupt, even where that header does not read (a container inside
-a container whose header is cut short). A declared count of entries is compared with the bytes left
-right after it is read, each entry taking a byte at least, and a count they cannot hold is truncated
-(a container's skip list, a PNG piece's chunk sizes, a history layer's selectors, level 0's
-segments). The sections give each layer's order.
+rebuilds. Four rules follow from it, numbered so that they can be cited:
+- **P1.** In every layer the limit is compared right after the length is read: in a core delta's
+  header (a splice: after its header bits), level 0 and the word layer (after the size difference),
+  the container layer (after `new_len`, before the manifest), the font layer (after the length,
+  before the base value, where the caller set a limit: see "Font layer"), the base64 layer (after
+  `new_len`, before the run table) and a zstd frame (after its frame header).
+- **P2.** An inner delta that is absent (the layer's header ends the delta) is truncated everywhere,
+  where it must be a core delta too (ordinary filters, filter 10, the word layer, filter 14's rows):
+  its first byte is read past the end.
+- **P3.** A nested layer of a kind already open is refused by its first byte (for filters 5, 8 and
+  14, its filter number) before its header is read: corrupt, even where that header does not read (a
+  container inside a container whose header is cut short).
+- **P4.** These declared counts of entries are compared with the bytes left right after each is
+  read, each entry taking a byte at least, and a count they cannot hold is truncated: a
+  container's skip list, a PNG piece's chunk sizes, a history layer's selectors and level 0's
+  segments. Other counts are checked as their sections say (filter 8's `count`, for one, against
+  its range 1 to 64 first: corrupt).
+
+The sections give each layer's order.
 
 **Canonical forms** (2026-11-23, decision D15). Syntax is canonical where this document states
 it; the parse, the tables and the layout are the encoder's choice. Where one structure has several
@@ -2077,8 +2085,10 @@ least `log` that holds the new data, and empty new data is not segmented. The ne
 into segments of `1 << log` bytes. Then per entry: varint starting cursor (at most the base's length), varint
 `(body_len << 2) | layout`, and the body in that layout
 (inline, separated or fast), for one segment. Layout `2` marks an entry for a group of
-segments coded as one stream: two more varints follow, the number of segments it covers (at
-least 2, no more than are left) and the body's layout (0, 1 or 3), then the body. Entries
+segments coded as one stream: two more varints follow, the number of segments it covers (no more
+than are left, checked as it is read) and the body's layout (0, 1 or 3; an archive entry's 2,
+below), then the body. The number is checked against the layout once both are read: at least 2,
+or at least 1 for an archive entry (corrupt otherwise; a delta cut at the layout is truncated). Entries
 cover the segments in order, and the delta ends with the last one. An entry's body takes at
 most `2 * (1 << log) + 2^20` bytes per segment it covers (more is corrupt): a decoder that
 streams holds a body before it decodes it, and no coding of a segment takes more. Entries are
@@ -2093,9 +2103,12 @@ depend on the thread count or the machine that wrote it (from 2026-11-12).
 groups it may cover a single segment (at least one, no more than are left): its cursor is the start
 of a base slice, its body a varint, the slice's length, then a complete delta (from its version byte
 on) of the group's bytes against that slice. It is decoded as a delta of its own against
-`base[cursor..cursor + length]` (its errors are its own: a first byte kept for later versions is an
-unsupported version, see "Layers inside layers"); encoders use it for a deflated zip entry whose
-counterpart lies in that slice, with a container-layer delta inside.
+`base[cursor..cursor + length]`, with the group's bytes as its output limit (its errors are its own:
+a first byte kept for later versions is an unsupported version, see "Layers inside layers"). It
+must rebuild exactly the group's bytes: a delta declaring more is refused as too large as soon as
+its length is read ("Limits", P1), whatever the caller's limit, and one rebuilding fewer is
+corrupt. Encoders use it for a deflated zip entry whose counterpart lies in that slice, with a
+container-layer delta inside.
 
 ## Container layer (`0x40`; versions 1 and 2, `0x10` and `0x30`, retired)
 
@@ -2443,7 +2456,10 @@ indices, rising, of the tables taken among the result's call-site tables), then 
 rows. Decoding: decode the inner delta; list the call-site tables of the result and of the base;
 decode the rows' delta against the base's rows (at most 10 + the sum over the result's tables of 4
 times their length plus 10 bytes); write the rows into the taken tables in order, each filled
-exactly to its end, the rows ending with the last. Else the delta is corrupt. The rows' delta's
+exactly to its end, the rows ending with the last. Else the delta is corrupt: every fault in the
+decoded rows is, a varint they cut short included (they are rebuilt data, not the delta). The
+indices are all read before any is compared with the result's tables (one past them: corrupt).
+The rows' delta's
 first byte is checked when the rows are decoded, after the inner delta (a rows' delta of no
 bytes is truncated, another first byte corrupt), so a fault of the inner delta is named first.
 
@@ -3120,7 +3136,11 @@ the cursor (all of it in the base, or the delta is corrupt), copies from the out
 same `dist`. The operations must be the encoder's, else the delta is corrupt: a kind-2 offset `d`
 is not 0 (that copy is kind 1); no literal operation follows a literal operation; a copy of 1 byte
 is the last operation; and the last operation, where it is a copy, is of 1 byte (a copy that
-reaches `new_len` is written as one that goes on). A base copy may continue the one right before
+reaches `new_len` is written as one that goes on). These are checked as the operations are read:
+after a copy of 1 byte with bytes left in the delta, the next operation's `t` is read (cut short:
+truncated) and refused by its kind (corrupt), before its payload; a copy of more bytes that ends
+the delta short of `new_len` is truncated (the next `t` is read past the end); one that reaches
+`new_len` is corrupt. A base copy may continue the one right before
 it (kind 1 right after a base copy), and a copy from the output may repeat the `dist` of the one
 right before it. Almost every delta ends with a copy of
 the common suffix, whose length took 2-3 varint bytes. (The encoder writes other one-byte base
