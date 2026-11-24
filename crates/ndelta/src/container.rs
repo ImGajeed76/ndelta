@@ -2657,6 +2657,8 @@ fn decode_body(
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
     let threads = crate::decode_cores();
+    // Read on this thread and passed to the rebuilds' workers.
+    let xz_memory = crate::asked_more()[1];
     let mut base_streams = streams(base, scan, threads, None, skips);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
@@ -2708,7 +2710,7 @@ fn decode_body(
         return Err(Error::Corrupt);
     }
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
-        rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), threads)
+        rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), (threads, xz_memory))
     });
     drop(base_places);
     drop(base_plain);
@@ -2797,11 +2799,11 @@ fn trace_piece(kind: Kind, these: &[u8], rest: &[u8]) {
 
 /// The stream of a piece of kind `kind` rebuilt from its plain text and its own bytes (in new
 /// data of `new_len` bytes; `base` and `places` for those that guess from or follow the base's).
-fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (base, places): (&[u8], &[Place<'_>]), threads: usize) -> Option<Vec<u8>> {
+fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (base, places): (&[u8], &[Place<'_>]), (threads, xz_memory): (usize, usize)) -> Option<Vec<u8>> {
     #[cfg(feature = "knobs")]
     let start = std::time::Instant::now();
     let out = match kind {
-        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads, crate::limits::XZ_MEMORY),
+        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads, xz_memory),
         Kind::Zstd => zstd_deflate(plain, these, threads),
         _ => rebuild_stream(kind, plain, these, new_len, (base, places)),
     };

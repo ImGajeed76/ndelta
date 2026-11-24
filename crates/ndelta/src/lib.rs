@@ -803,7 +803,30 @@ std::thread_local! {
     // The decode threads asked for ([`DecodeOptions::threads`]) by the decode this thread runs
     // or works for ([`ThreadsScope`]); 0: by the work.
     static DECODE_THREADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    // The decoded bytes a stream decoder holds ahead of its writing and the memory for more
+    // threads rebuilding an xz stream, as the decode this thread runs asked
+    // ([`DecodeOptions::stream_ahead`], [`DecodeOptions::xz_memory`]); read on this thread and
+    // passed down from it.
+    static DECODE_MORE: core::cell::Cell<[usize; 2]> = const { core::cell::Cell::new(DECODE_MORE_DEFAULT) };
 }
+
+/// [`DECODE_MORE`]'s defaults.
+const DECODE_MORE_DEFAULT: [usize; 2] = [DECODE_AHEAD, limits::XZ_MEMORY];
+
+/// The stream read-ahead and xz threading memory the decode this thread runs asked for.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn asked_more() -> [usize; 2] {
+    #[cfg(feature = "std")]
+    return DECODE_MORE.get();
+    #[cfg(not(feature = "std"))]
+    DECODE_MORE_DEFAULT
+}
+
+/// Decoded segments a stream decoder holds ahead of its writing, beyond one a thread: about this
+/// many bytes, at least a segment ([`DecodeOptions::stream_ahead`]). Two segments a thread (as
+/// before) held most of the output of large deltas, whose segments are large: a 600 MB tar
+/// (32 MiB segments, 8 threads) 550 MiB; a 19 GB pair about 16 GiB (32 threads).
+const DECODE_AHEAD: usize = 64 << 20;
 
 /// The decode threads asked for by the decode this thread runs or works for (0: by the work).
 pub(crate) fn asked_threads() -> usize {
@@ -823,6 +846,17 @@ impl ThreadsScope {
         return Self(DECODE_THREADS.replace(threads));
         #[cfg(not(feature = "std"))]
         Self(threads)
+    }
+}
+
+/// [`DECODE_MORE`] as it was, set back when dropped.
+#[cfg(feature = "std")]
+struct MoreScope([usize; 2]);
+
+#[cfg(feature = "std")]
+impl Drop for MoreScope {
+    fn drop(&mut self) {
+        DECODE_MORE.set(self.0);
     }
 }
 
@@ -846,6 +880,8 @@ impl Drop for ThreadsScope {
 pub struct DecodeOptions {
     max_output: usize,
     threads: usize,
+    /// [`DecodeOptions::stream_ahead`] and [`DecodeOptions::xz_memory`].
+    more: [usize; 2],
 }
 
 impl Default for DecodeOptions {
@@ -858,7 +894,7 @@ impl DecodeOptions {
     /// Any size, threads by the work.
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_output: usize::MAX, threads: 0 }
+        Self { max_output: usize::MAX, threads: 0, more: DECODE_MORE_DEFAULT }
     }
 
     /// Refuse deltas that would rebuild more than `bytes` (the delta's own output, or a version
@@ -887,6 +923,26 @@ impl DecodeOptions {
         Self { threads, ..self }
     }
 
+    /// The decoded bytes a stream decoder ([`decode_stream`] and the others writing as they
+    /// decode) holds ahead of its writing, beyond a segment a thread (default 64 MiB, at least a
+    /// segment; `None`: a segment more a thread): they let threads that finish early go on while
+    /// an earlier segment is still decoding, but each holds its output until it is written.
+    /// Where writing is the bottleneck (a copy into the file cache) more gains nothing; on many
+    /// cores with uneven segments more can keep threads busy, at that much more memory.
+    #[must_use]
+    pub const fn stream_ahead(self, bytes: Option<usize>) -> Self {
+        Self { more: [unlimited(bytes), self.more[1]], ..self }
+    }
+
+    /// Memory for more threads rebuilding an xz stream (default 1 GiB; `None`: any): at the
+    /// xz tools' high presets each takes some 700 MiB, so the default rebuilds `xz -9`
+    /// streams on one thread. The output is the same on any number of threads.
+    /// [`Limits::xz_memory`] is the encoder's.
+    #[must_use]
+    pub const fn xz_memory(self, bytes: Option<usize>) -> Self {
+        Self { more: [self.more[0], unlimited(bytes)], ..self }
+    }
+
     /// The most output to accept.
     pub(crate) const fn limit(self) -> usize {
         self.max_output
@@ -895,6 +951,8 @@ impl DecodeOptions {
     /// Runs `f` with this thread's decodes using the threads asked for.
     pub(crate) fn run<T>(self, f: impl FnOnce() -> T) -> T {
         let _scope = ThreadsScope::new(self.threads);
+        #[cfg(feature = "std")]
+        let _more = MoreScope(DECODE_MORE.replace(self.more));
         f()
     }
 }

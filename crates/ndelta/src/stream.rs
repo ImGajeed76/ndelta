@@ -1543,19 +1543,11 @@ fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
     sign.map_or(0, |_| crate::codesign::HASH_WORK * len as u64 / 1000)
 }
 
-/// Decoded segments not written yet, beyond one a thread decoding, take up to about this many
-/// bytes, at least a segment: they let threads that finish early go on while an earlier
-/// segment is still decoding, but each holds its output until it is written. Two segments a
-/// thread (as before) held most of the output of large deltas, whose segments are large: a
-/// 600 MB tar (32 MiB segments, 8 threads) 550 MiB; a 19 GB pair about 16 GiB (32 threads).
-/// Where writing is the bottleneck (a copy into the file cache, on one thread) the extra
-/// segments gain nothing. `NDT_DSLACK` (research) sets the bytes.
-const DECODE_SLACK: usize = 64 << 20;
-
-/// How many segments of `segment` bytes `threads` threads decode ahead of the writing
-/// ([`DECODE_SLACK`]).
+/// How many segments of `segment` bytes `threads` threads decode ahead of the writing: a
+/// thread's, and decoded segments not written yet up to the bytes asked for
+/// ([`crate::DecodeOptions::stream_ahead`]), at least one. `NDT_DSLACK` (research) sets the bytes.
 fn decode_ahead(threads: usize, segment: usize) -> usize {
-    threads + threads.min(crate::tune::get("DSLACK", DECODE_SLACK) / segment.max(1)).max(1)
+    threads + threads.min(crate::tune::get("DSLACK", crate::asked_more()[0]) / segment.max(1)).max(1)
 }
 
 /// Decodes the segments `next` reads (`segments` of `segment` bytes), in parallel, writing them
@@ -1894,6 +1886,22 @@ mod tests {
         let options = Options::default().threads(2);
         assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
+    }
+
+    /// The decoded bytes held ahead of the writing follow [`DecodeOptions::stream_ahead`]: a
+    /// segment more a thread at the most, one at the least; the xz memory reaches the decode.
+    #[test]
+    fn decode_settings_reach_the_decode() {
+        let ahead = |options: DecodeOptions| options.run(|| decode_ahead(4, 1 << 20));
+        assert_eq!(ahead(DecodeOptions::new()), 8);
+        assert_eq!(ahead(DecodeOptions::new().stream_ahead(Some(2 << 20))), 6);
+        assert_eq!(ahead(DecodeOptions::new().stream_ahead(Some(0))), 5);
+        assert_eq!(ahead(DecodeOptions::new().stream_ahead(None)), 8);
+        assert_eq!(DecodeOptions::new().run(|| decode_ahead(4, 64 << 20)), 5);
+        assert_eq!(DecodeOptions::new().stream_ahead(None).run(|| decode_ahead(4, 64 << 20)), 8);
+        assert_eq!(DecodeOptions::new().xz_memory(Some(5 << 30)).run(|| crate::asked_more()[1]), 5 << 30);
+        assert_eq!(DecodeOptions::new().xz_memory(None).run(|| crate::asked_more()[1]), usize::MAX);
+        assert_eq!(crate::asked_more()[1], crate::limits::XZ_MEMORY);
     }
 
     /// The stream encoder's limits ([`crate::Limits`]) change what it writes: no expanded entry

@@ -117,6 +117,8 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `pub const fn new() -> Self` | — | Default settings. |
 | `pub const fn max_output(self, bytes: usize) -> Self` | `usize::MAX` | Cap output and rebuilt history versions at `bytes` (`Error::TooLarge`). |
 | `pub const fn threads(self, threads: usize) -> Self` | `0` (adaptive, up to all cores) | Max worker threads (ignored without `std`). |
+| `pub const fn stream_ahead(self, bytes: Option<usize>) -> Self` | 64 MiB | Decoded bytes a stream decoder holds ahead of its writing, beyond a segment a thread (at least one segment; `None`: a segment more a thread). More can keep many cores busy at that much more memory. |
+| `pub const fn xz_memory(self, bytes: Option<usize>) -> Self` | 1 GiB | Memory for more threads rebuilding xz streams (`None`: any); same output on any count. |
 
 ## `Encoder` and `Decoder`
 
