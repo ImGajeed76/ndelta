@@ -344,3 +344,4 @@ archive-entry-in-filter-1.hand	one	x-e3b0c44298fc1c14	archive-entry-in-filter-1.
 history-words-shrinking.hand	history	x-02897cea70bc7439,x-8950abfda7b72763	history-words-shrinking.hand.delta	new=x-85bee5775eab826d	words
 inline-zero-stream.hand	one	x-e3b0c44298fc1c14	inline-zero-stream.hand.delta	new=x-0f213d3640098605	-
 corrections-kind-5.hand	one	x-e3b0c44298fc1c14	corrections-kind-5.hand.delta	new=x-5e5c41a04a744e02	containers,corrections
+separated-zero-end.hand	one	x-8febf31867ef1d64	separated-zero-end.hand.delta	new=x-390177942f150944	-
