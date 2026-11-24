@@ -101,6 +101,10 @@ them, or because refusing the others would cost a recount or more decoder than i
 - range-coded streams whose end drops 5 to 8 zero bytes (the encoder drops up to 8): another
   stream may decode to the same data ("Range coder");
 - the contents of entropy tables (frequencies a different count would also give);
+- a filter on a base that lacks what it rewrites (filters 1, 6, 7, 11, 12, 13 and 16 and the
+  +32, +64 and +128 bits; the encoder writes a filter only where both sides have its tables): the
+  filter finds nothing to rewrite in the base and decodes as specified all the same; refusing it
+  would take the decoder to the limit of its size budget;
 - the order of filter 8's tables (the encoder writes a universal binary's order, not ascending
   starts);
 - a zlib recipe in pieces whose piece size equals its plain text;
