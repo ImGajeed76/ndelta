@@ -13,9 +13,10 @@ and a zlib recipe's piece size are shortest too.)
 for later versions or retired (below) is an *unsupported version*; a value the format allows but
 not where it stands (a layer the grammar of layers inside layers refuses, a varint past 64 bits
 or not in its shortest form, a byte after a delta's end) is *corrupt*; a delta the decoder reads
-past the end of is *truncated*; a declared length past the caller's limit or the address space
-is *too large*. So a delta cut short is truncated where the decoder then reads past its end, and
-corrupt where what is left breaks a rule first: a cut zstd frame (`0x90`, whose frame is the
+past the end of is *truncated*; a declared length past the caller's limit, past the address
+space, or past a transforming layer's bound on its inner data (**Limits**, below) is *too large*.
+So a delta cut short is truncated where the decoder then reads past its end, and corrupt where
+what is left breaks a rule first: a cut zstd frame (`0x90`, whose frame is the
 rest of the delta) is corrupt, a cut range-coded stream (whose missing bytes read as zero)
 either, as "Inline layout" says (truncated only where, about to decode an operation, the decoder
 has read more than 8 bytes past its end); without a check value a cut or damaged delta can even
@@ -39,7 +40,13 @@ one. **Limits:** the caller's output limit bounds the length each layer declares
 transforming layer rebuilds on the way is bounded by that layer, not by the caller's limit: the
 container layer's inner delta by the scan's plain-text limit plus the new length, the font
 layer's by twice its length plus 64 KiB, the word layer's by twice its length, the base64
-layer's by its length.
+layer's by its length. These bounds are the format's, the same for every decoder: an inner delta
+declaring more than its layer's bound is too large, as one past the caller's limit is, though a
+larger limit does not change it. No encoder writes one: the font layer is written only where the
+transformed font fits its bound (a font that does not is coded as it is), and the word layer's
+rewritten text (an escape before a byte at most) and the base64 layer's expanded data (decoded
+runs) fit theirs by construction. A caller's limit bounds them in turn, through the declared
+length they are computed from.
 
 **Order.** Where a delta breaks more than one rule, the error is that of the first check its
 decoders make, in this order. Each layer reads its header field by field (a field cut short is
@@ -3054,6 +3061,11 @@ Text is rewritten with the base's own vocabulary, and the delta is taken of the 
 text: words the base uses often become one- or two-byte codes, so new text made of them codes
 as short literals rather than short copies. The dictionary is built from the base, by the
 decoder exactly as by the encoder (this is part of the format), and costs nothing to send.
+The layer is defined for bases of fewer than 2^32 bytes: the dictionary records word positions,
+lengths and counts in 32 bits. Against a base of 2^32 bytes or more it is corrupt, and encoders
+do not write it there. (A 32-bit dictionary keeps the layer's decoding memory at about five
+times the base; with 64-bit fields it would grow by about a further base's size for prose. A
+base past 2^32 bytes would need over 20 GB to decode this way.)
 
 **Words:** maximal runs of `A–Z a–z 0–9 _` at least 3 bytes long without a digit (a run with
 a digit is no word, and none of its parts is).
@@ -3081,8 +3093,8 @@ word of that rank (a rank without a word is refused), the escape and the next by
 other byte itself. The result must be `new_len` bytes. All of these refusals are corrupt, as is an
 escape or a prefix with no byte after it (the inner delta's own errors are its own). In order: the
 size difference, the limit (too large), the inner delta, which must be a core delta (absent: truncated;
-another first byte: corrupt), the base's code bytes and dictionary (fewer than 16 code bytes, or no word
-twice: corrupt), the inner delta decoded, and the read-back. The byte after the escape must be a
+another first byte: corrupt), the base's code bytes and dictionary (a base of 2^32 bytes or more, fewer than 16 code bytes, or
+no word twice: corrupt), the inner delta decoded, and the read-back. The byte after the escape must be a
 code byte (corrupt otherwise).
 
 ## Level 0: raw operations (`0x50`)

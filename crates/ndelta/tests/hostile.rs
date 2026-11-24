@@ -1457,3 +1457,54 @@ fn history_references_that_give_the_version_back_are_the_byte_alone() {
     let other = ndelta::encode(&b"abc"[..], b"abd");
     assert_eq!(ndelta::decode(&history[..], &[&[0x04][..], &other].concat()), Ok(b"abd".to_vec()));
 }
+
+/// The word layer is defined for bases below 2^32 bytes (FORMAT.md, word layer): against a larger
+/// base it is corrupt when the dictionary is built, while `decoded_len` (which does not build it)
+/// answers the length. The base is allocated zeroed and never touched (the size is checked first).
+#[cfg(all(feature = "words", target_pointer_width = "64"))]
+#[test]
+fn word_layer_bases_are_below_4_gib() {
+    let base = vec![0u8; 1 << 32];
+    // Size difference 0, then a core delta (the unchanged data).
+    let delta = [0xa0, 0x00, 0x15];
+    assert_eq!(ndelta::decode_with(&base[..], &delta, ndelta::DecodeOptions::default().threads(1)), Err(ndelta::Error::Corrupt));
+    assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(1 << 32));
+}
+
+/// A transforming layer's inner delta declaring more than the layer's bound (FORMAT.md, Errors:
+/// limits) is too large to every entry point, whatever the caller's limit: the font layer's twice
+/// its length plus 64 KiB, the word layer's twice its length.
+#[test]
+fn transforming_layers_bound_their_inner_data() {
+    #[cfg(feature = "fonts")]
+    {
+        let level0 = |declared: u64| {
+            let mut d = vec![0x50];
+            varint(&mut d, declared << 1);
+            d
+        };
+        // A font of 4,096 bytes, the base as it is (empty): the inner delta may rebuild at most
+        // 2 * 4096 + 65536 bytes.
+        let mut delta = vec![0x80];
+        varint(&mut delta, 4096);
+        delta.push(0);
+        delta.extend_from_slice(&level0(2 * 4096 + 65_536 + 1));
+        assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::TooLarge));
+        let mut at = vec![0x80];
+        varint(&mut at, 4096);
+        at.push(0);
+        at.extend_from_slice(&level0(2 * 4096 + 65_536));
+        assert_ne!(decoded(b"", &at, ndelta::DecodeOptions::default()), Err(ndelta::Error::TooLarge));
+    }
+    #[cfg(feature = "words")]
+    {
+        // The same length as the base (138 bytes with words twice): the inner delta may rebuild
+        // at most 276 bytes, here 1,200 at least (the rewritten base's length plus 1,200).
+        // The inner delta is a core one: a coded delta (inline layout) whose header declares 1,200
+        // bytes more than the rewritten base.
+        let base = b"alpha beta gamma delta alpha beta gamma delta ".repeat(3);
+        let mut delta = vec![0xa0, 0x00];
+        varint(&mut delta, ((1200 << 1) << 4) | 2);
+        assert_eq!(decoded(&base[..], &delta, ndelta::DecodeOptions::default()), Err(ndelta::Error::TooLarge));
+    }
+}
