@@ -1408,6 +1408,13 @@ impl Options {
         self.level | (self.single as u8) << 3
     }
 
+    /// [`Options::xz_high`] for this encode's bodies and sides at `level`: on where this level
+    /// takes xz streams and `level` is above the default (as the switch was a level's setting,
+    /// copied to them, which levels 1-3 never applied).
+    const fn xz_high_at(self, level: u8) -> bool {
+        Self::layer(self.switch(SW_XZ_HIGH), self.level >= Self::MAX_LEVEL) && level > DEFAULT_LEVEL
+    }
+
     /// Layer switch `k` ([`SW_CONTAINERS`] and the others): `None` where the level decides.
     pub(crate) const fn switch(self, k: u32) -> Option<bool> {
         match (self.switches >> (2 * k)) & 3 {
@@ -1495,10 +1502,11 @@ impl Options {
     /// body is smaller with them, at a third of level 6's encode). Research: `NDT_LOWERSAME=0` as
     /// before (this level's settings), `2` also the lower level's literal contexts.
     fn lower(self, level: u8) -> Self {
+        let this = self.with_switch(SW_XZ_HIGH, self.xz_high_at(level));
         match tune::get("LOWERSAME", 1) {
-            0 => Self { level, fallback: true, ..self },
-            2 => Self { level, fallback: true, order2: level > 5, word_parts: self.word_parts || level == 5, ..self },
-            _ => Self { level, fallback: true, word_parts: self.word_parts || level == 5, ..self },
+            0 => Self { level, fallback: true, ..this },
+            2 => Self { level, fallback: true, order2: level > 5, word_parts: self.word_parts || level == 5, ..this },
+            _ => Self { level, fallback: true, word_parts: self.word_parts || level == 5, ..this },
         }
     }
 
@@ -2290,7 +2298,7 @@ fn level_below_own(options: Options, new: &[u8]) -> Option<(Options, Options)> {
     };
     let flags = Weigh::SIDE | if mode >= 2 { Weigh::OWN_ONLY } else { 0 } | if own_parse { 0 } else { Weigh::NO_OWN_PARSE };
     let flags = flags | if mode == 2 { Weigh::NO_DEFAULT } else { 0 };
-    let below = Options { level: 5, order2: false, zstd_high: false, word_parts: true, weighed: Weigh::SIDE, ..options };
+    let below = Options { level: 5, order2: false, zstd_high: false, word_parts: true, weighed: Weigh::SIDE, ..options.with_switch(SW_XZ_HIGH, options.xz_high_at(5)) };
     Some((below, Options { weighed: flags, ..options }))
 }
 
@@ -3006,7 +3014,7 @@ fn level4_inside(new: &[u8], level: u8, own: bool) -> Level4 {
 /// Level 4's options ([`Options::level`]) with the caller's (level 5's or 6's) other settings:
 /// from level 6 also without its order-2 text model and zstd's high levels.
 const fn level4_options(options: Options) -> Options {
-    Options { level: 5, single: true, order2: false, zstd_high: false, word_parts: true, ..options }
+    Options { level: 5, single: true, order2: false, zstd_high: false, word_parts: true, ..options.with_switch(SW_XZ_HIGH, options.xz_high_at(5)) }
 }
 
 /// The levels [`encode_chain`] codes for `options` at `level`, highest first (the smallest delta
