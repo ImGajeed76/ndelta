@@ -16,6 +16,8 @@ sitemap:
         url: ./cli.md
       - title: Rust API
         url: ./rust-api.md
+      - title: Limits
+        url: ./limits.md
       - title: Cargo features
         url: ./cargo-features.md
       - title: Delta format

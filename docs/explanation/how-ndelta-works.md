@@ -47,7 +47,7 @@ Levels 0–6 share one format family trading encode cost, decode speed, and size
 - **Fast tANS (levels 1–3):** Codes each operation as three symbols (literal run, copy source, length) plus raw bits using static trained or compact fitted tANS tables—one lookup per symbol on decode. A segment falls back to the adaptive range coder when that is clearly smaller.
 - **Adaptive binary range coding (levels 4–6, and fallback from levels 1–3):** Updates bit probabilities per decision from trained priors, avoiding warmup overhead on small patches. Literals use a base-seeded order-1 context model steered after copies by the byte the copy would have continued with (matched-literal coding); literal-heavy deltas can split literals into an interleaved rANS block stream for faster decode.
 
-Level 1 parses greedily; levels 2–6 combine hash buckets, suffix arrays, and dynamic programming over live model prices, skipping unchanged stretches as one copy.
+Level 1 parses greedily; levels 2–6 combine hash buckets, dynamic programming over live model prices, and (at levels 4–6) suffix arrays, skipping unchanged stretches as one copy.
 
 ## Binaries and renumbered tables
 
@@ -65,13 +65,13 @@ Format filters rewrite structured layouts before diffing:
 Any edit inside a `.tar.gz`, `.zip`, `.jar`, `.apk`, `.docx`, `.png`, `.pdf`, `.tar.xz`, or `.pkg.tar.zst` scrambles subsequent compressed bytes. `ndelta` inflates matching streams, diffs the uncompressed data, and records exact recompression recipes using three internal workspace crates:
 
 - **Deflate (`ndelta-deflate`):** Recognizes common encoders (zlib, `gzip`, Chromium/Node.js zlib) in two bytes; for other deflate streams, stores minimal corrections against a zlib-like token prediction. When settings match, decoding reuses base deflate tokens on unchanged spans and recompresses only around edits.
-- **xz (`ndelta-xz`) and zstd (`ndelta-zstd`):** Recovers exact encoder parameters at level 6 (or when explicitly enabled) and rebuilds changed frames byte for byte, paying full recompression cost on decode.
+- **xz (`ndelta-xz`) and zstd (`ndelta-zstd`):** Recovers exact encoder parameters and rebuilds changed frames byte for byte—zstd levels 3–4 from level 2, and `.xz` plus zstd levels 16–21 at level 6 (or when explicitly enabled)—paying full recompression cost on decode.
 
-Level 1 leaves archives compressed; levels 2–3 expand deflate streams only when a fitted decode-time model predicts savings outweigh recompression time; levels 4–6 expand deflate streams whenever smaller.
+Level 1 leaves archives compressed; levels 2–3 expand deflate streams only when a fitted decode-time model predicts savings outweigh recompression time; levels 4–6 expand them whenever smaller within the level's decode-time cap (`--max-slowdown`).
 
 ## Streaming, histories, and reproducibility
 
-Large inputs split into independent windows for parallel decode. In streaming mode (which skips whole-file executable filters and top-level archive expansion above 16 MiB), `NEW` streams in 8 MiB segments while bases over 2 GiB are indexed one 2 GiB window at a time; memory-mapping `BASE` keeps RAM bounded to the index and active segments rather than the whole base.
+Large inputs split into independent windows for parallel decode. In streaming mode (which skips whole-file executable filters and container layers above two segments, 16 MiB by default, while still expanding changed zip entries up to `archive-max-plain`), `NEW` streams in 8 MiB segments while bases over 2 GiB are indexed one 2 GiB window at a time (all tunable via [Limits](../reference/limits.md)); memory-mapping `BASE` keeps RAM bounded to the index and active segments rather than the whole base.
 
 Multi-version histories sample content-defined fingerprints across every earlier version given (within overridable count and byte limits) and may name earlier versions at any distance (up to a configurable reference limit) for reverts and merges; decoding rebuilds only the versions a delta actually references and drops them once no later step needs them.
 

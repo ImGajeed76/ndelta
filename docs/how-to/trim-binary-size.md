@@ -49,11 +49,11 @@ See [Cargo features and platforms](../reference/cargo-features.md) for each feat
 
 ## 2. Disable matching layers in the encoder
 
-Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted from the decoder, or decoding returns `Error::MissingFeature("<name>")`. These six flags cover all optional layers across every level (disabling `containers` also disables `corrections`, `xz`, and `zstd`):
+Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted from the decoder, or decoding returns `Error::MissingFeature("<name>")`. These seven flags cover all optional layers across every level (disabling `containers` disables `corrections` and `xz`; `--no-zstd` also disables standalone `zstd` frames at `-2` or with `--zstd-after`):
 
 === "CLI"
     ```bash
-    ndelta encode --no-containers --no-jvm --no-fonts --no-base64 --no-words --no-cm \
+    ndelta encode --no-containers --no-zstd --no-jvm --no-fonts --no-base64 --no-words --no-cm \
       handbook-v1.tar.gz handbook-v2.tar.gz -o handbook-nocont.nd
     ```
 
@@ -68,6 +68,7 @@ Cargo feature names map 1:1 to encoder flags. Disable every feature you omitted 
 
     let opts = Options::level(3)
         .containers(false)
+        .zstd(false)
         .jvm(false)
         .fonts(false)
         .base64(false)
@@ -81,7 +82,7 @@ Notice the trade-off on `.tar.gz`: without `containers`, compressed archives dif
 
 ## 3. Verify with `ndelta info`
 
-Pass the base file (used to compute rebuilt size) and delta to check required features before shipping—or add `--json` in CI to assert the `features` array matches your decoder build:
+Pass the base file (used to compute rebuilt size) and delta to check required features before shipping—or add `--json` in CI to assert the `features` array matches your decoder build. Against a default encode (`ndelta encode handbook-v1.tar.gz handbook-v2.tar.gz -o handbook-tar-l3.nd`):
 
 ```bash
 ndelta info handbook-v1.tar.gz handbook-tar-l3.nd

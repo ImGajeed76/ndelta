@@ -42,7 +42,7 @@ By default, output size is unlimited. Set `--max-output` or `DecodeOptions::max_
         error: 'v2.nd' rebuilds 414 bytes, more than --max-output 200
         ```
 
-    Suffixes `K`, `M`, `G` mean KiB, MiB, GiB (e.g. `10M`).
+    Suffixes `K`, `M`, `G`, `T` mean KiB, MiB, GiB, TiB (e.g. `10M`).
 
 === "Rust"
     ```rust

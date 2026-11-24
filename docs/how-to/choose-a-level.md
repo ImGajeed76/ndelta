@@ -89,9 +89,9 @@ ndelta encode -6 handbook-v1.tar.gz handbook-v2.tar.gz -o v2-l6.nd
 
 Here `-2` skips expansion to protect decode speed, while `-3` expands the archive.
 
-## Slow archive expansion below `-6`
+## Slow archive expansion
 
-Use `--xz-high` (effective at `-4` and `-5`) or `--zstd-high` (effective at `-2`–`-5`) to expand xz or zstd levels 16–21 without `-6`'s text context-mixing cost:
+Both `--xz-high` and `--zstd-high` work from `-2` (`-2`–`-5`, since `-0` and `-1` leave archives compressed) without `-6`'s text context-mixing cost; pass `--no-xz-high` or `--no-zstd-high` at `-6` for the reverse:
 
 ```bash
 ndelta encode -5 --xz-high handbook-v1.tar.xz handbook-v2.tar.xz -o v2.nd
@@ -101,4 +101,4 @@ ndelta encode -5 --zstd-high pkg-v1.tar.zst pkg-v2.tar.zst -o v2.nd
 !!! warning
     Decoders recompress expanded xz and high-level zstd byte for byte (often a few MB/s). Use `--xz-high`, `--zstd-high`, or `-6` only when bandwidth savings outweigh decode CPU.
 
-In Rust: `Options::level(5).xz_high(true)` or `.zstd_high(true)`. To disable individual layers for minimal decoders, see [CLI reference](../reference/cli.md#layer-switches).
+In Rust: `Options::level(5).xz_high(true)` / `.zstd_high(true)` (or `false` at level 6). For decode-time caps (`--max-slowdown`) and limits, see [Limits](../reference/limits.md); for minimal decoders, see [CLI reference](../reference/cli.md#layer-switches).

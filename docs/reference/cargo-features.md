@@ -22,7 +22,7 @@ docolin:
     - wasm32
     - ndelta platforms
     - decoder size
-  prev: ./rust-api.md
+  prev: ./limits.md
   next: ./format.md
 ---
 
@@ -38,12 +38,12 @@ Pure Rust (MSRV 1.92, edition 2024); zero third-party/C dependencies. Internal w
 | `containers` | `ndelta-deflate` | yes | `containers(false)` / `--no-containers` | Zlib-written gzip, zip, PNG, PDF stream expansion | ~386 KB (with `corrections`, `xz`, `zstd`) |
 | `corrections` | `containers` | yes | `corrections(false)` / `--no-corrections` | Non-zlib deflate rebuild via token corrections | ~67 KB |
 | `xz` | `containers`, `ndelta-xz` | yes | `xz(false)` / `--no-xz` | xz expansion (liblzma 5.8 rebuild) | ~81 KB |
-| `zstd` | `containers`, `ndelta-zstd` | yes | `zstd(false)` / `--no-zstd` | zstd tool frame expansion (levels 3–4, 16–21; libzstd 1.5.6–1.5.7) | ~122 KB |
+| `zstd` | `containers`, `ndelta-zstd` | yes | `zstd(false)` / `--no-zstd` | zstd tool frame expansion (levels 3–4, 16–21; libzstd 1.5.6–1.5.7) and standalone `--zstd-after` frames | ~122 KB |
 | `jvm` | — | yes | `jvm(false)` / `--no-jvm` | DEX (Android) and Java class renumbering | ~42 KB |
 | `fonts` | — | yes | `fonts(false)` / `--no-fonts` | TrueType `glyf`/`loca` outline field splitting (WOFF2-style) | ~43 KB |
 | `base64` | — | yes | `base64(false)` / `--no-base64` | Pre-diff decoding of long base64 runs (notebooks, HTML, attachments) | ~8 KB |
-| `cm` | — | yes | `cm(false)` / `--no-cm` | Level 6 context-mixing literal coder (off: level 6 encodes like level 5) | ~17 KB |
-| `words` | — | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (levels 5–6) | ~9 KB |
+| `cm` | — | yes | `cm(false)` / `--no-cm` | Level 6 context-mixing literal coder (off: level 6 uses level 5's literal coder) | ~17 KB |
+| `words` | — | yes | `words(false)` / `--no-words` | Base-vocabulary text rewriting (default at levels 5–6; any level with `--words` / `Options::words(true)`) | ~9 KB |
 | `knobs` | `std` | no | — | Research `NDT_*` env switches (also on `ndelta-cli`) | ~10 KB |
 | `research` | `knobs` | no | — | Internal benchmark/diagnostic helpers (`#[doc(hidden)]`) | — |
 
@@ -66,5 +66,5 @@ Missing decoder features return `Error::MissingFeature("<name>")` on deltas usin
 
 - **Targets:** 64-bit, 32-bit (`i686`), `wasm32`, bare-metal `no_std` + `alloc` (tested: `x86_64-unknown-none`).
 - **`no_std` and `wasm32`:** Disable `std` (including `wasm32-unknown-unknown`); requires `alloc`, single-threaded, in-memory only.
-- **32-bit limits:** Address-space caps (~1.3 GB level 1, ~0.9 GB level 3, ~0.2 GB level 5); larger inputs return `Error::TooLarge` (no truncation).
+- **32-bit limits:** Address-space caps (~1.3 GB level 1, ~0.9 GB level 3, ~0.2 GB level 5); larger inputs return `Error::TooLarge` (no truncation). `index-bits` and `stream-segment-log` cap at `26`, and expanded streams stay at 256 MiB even with `--big-streams` ([Limits](./limits.md)).
 - **Reproducibility:** Same inputs, level, and options yield byte-identical deltas across architectures, `std`/`no_std`, and `--threads`/`Options::threads` counts (fixed 8-job segment layout on large inputs).

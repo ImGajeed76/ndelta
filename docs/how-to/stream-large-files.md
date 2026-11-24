@@ -26,7 +26,7 @@ docolin:
 
 # Stream large files with bounded memory
 
-Stream large files window by window instead of holding `NEW` in RAM.
+Stream large files window by window instead of holding `NEW` in RAM (defaults: 8 MiB segments, 2 GiB base window; files under 16 MiB encode in memory—all tunable in [Limits](../reference/limits.md)).
 
 === "CLI"
     The CLI memory-maps `BASE` automatically. Encode with `--stream`:
@@ -51,7 +51,7 @@ Stream large files window by window instead of holding `NEW` in RAM.
         wrote runbooks-stream-out.md: 19,342 bytes from a 166-byte delta in 0.4 ms
         ```
 
-    See [`--stream` in the CLI reference](../reference/cli.md#ndelta-encode) for limits (file-only `NEW`, single `BASE`, disabled layers).
+    See [`--stream` in the CLI reference](../reference/cli.md#ndelta-encode) for constraints (file-only `NEW`, single `BASE`, disabled layers) and [Limits](../reference/limits.md) to tune segment and window sizes.
 
 === "Rust"
     Requires the default `std` feature. Pass `base` as `&[u8]` (memory-map it if it exceeds RAM):
@@ -76,4 +76,4 @@ Stream large files window by window instead of holding `NEW` in RAM.
     ```
 
     - Interoperates with in-memory `encode` and `decode`.
-    - See [Rust API reference](../reference/rust-api.md#streaming-functions-std-feature) for `decode_stream_mut`, windowing, and errors.
+    - See [Rust API reference](../reference/rust-api.md#streaming-functions-std-feature) for `decode_stream_mut` and errors, and [Limits](../reference/limits.md) for `stream_segment_log`, `stream_window`, and `DecodeOptions::stream_ahead`.
