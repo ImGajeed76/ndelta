@@ -186,10 +186,21 @@ fn settings(a: &Args) -> String {
         let off: Vec<String> = a.layers_off.iter().map(|l| format!("{l:?}").to_lowercase()).collect();
         parts.push(format!("without {}", off.join(", ")));
     }
-    for (on, what) in [(a.xz_high, "xz-high"), (a.zstd_high, "zstd-high"), (a.stream, "streamed")] {
+    for (on, what) in [(a.xz_high, "xz-high"), (a.zstd_high, "zstd-high")] {
+        if let Some(on) = on {
+            parts.push(if on { what.to_owned() } else { format!("no {what}") });
+        }
+    }
+    for (on, what) in [(a.words, "words"), (a.zstd_after, "zstd-after"), (a.big_streams, "big streams"), (a.stream, "streamed")] {
         if on {
             parts.push(what.to_owned());
         }
+    }
+    if let Some(cap) = a.max_slowdown {
+        parts.push(cap.value().map_or_else(|| "no slowdown cap".to_owned(), |p| format!("max slowdown {p}%")));
+    }
+    if !a.limits_given.is_empty() {
+        parts.push(format!("limits {}", a.limits_given.join(", ")));
     }
     parts.join(", ")
 }

@@ -65,16 +65,37 @@ the same as \-N
 read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file
 .TP
 .B \-\-xz\-high
-also expand xz streams (.tar.xz) at \-4 and \-5, as \-6 does: deltas about a tenth of the size, decoded as slowly as xz compresses
+also expand xz streams (.tar.xz) below \-6, as \-6 does (from \-2: archives are left compressed at \-0 and \-1): deltas about a tenth of the size, decoded as slowly as xz compresses
 .TP
 .B \-\-zstd\-high
 also expand the zstd tool's levels 16\-21 (.pkg.tar.zst) below \-6, as \-6 does: deltas about a third of the size, decoded at a few MB/s
+.TP
+.B \-\-no\-xz\-high
+\-6 without expanding xz streams: decoding at the speed of the other levels
+.TP
+.B \-\-no\-zstd\-high
+\-6 without expanding the zstd tool's high levels (levels 3 and 4 still are)
+.TP
+.B \-\-words
+rewrite text with the base's own vocabulary below \-5 too, where that makes the delta smaller
+.TP
+.B \-\-zstd\-after
+from \-1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as \-2 does
+.TP
+.B \-\-big\-streams
+expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode
+.TP
+.BI \-\-max\-slowdown " PCT"
+take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at \-1 to \-3, 150 at \-4, 400 at \-5, 1000 at \-6. \-1 to \-3 also price slower codings in size; for size first, use \-5 or \-6 with none
+.TP
+.BI \-\-limit " NAME=VALUE"
+raise, lower or remove one of the encoder's limits (below); repeatable
 .TP
 .BI \-\-history\-window " N"
 after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance
 .TP
 .BI \-\-history\-bytes " SIZE"
-after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G for KiB, MiB, GiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files
+after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files
 .TP
 .BI \-\-history\-refs " N"
 after a history, name at most N earlier versions besides the one before (all for no limit). Default: 7; each one named costs a little in the delta
@@ -138,7 +159,7 @@ an earlier version of a history, given as the delta that rebuilds it
 use up to N threads (default: one per few milliseconds of decoding work, up to every core)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit
+refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit
 .TP
 .BI \-\-list " FILE"
 decode each line BASE<TAB>DELTA<TAB>OUT of FILE (\- for stdin) in one process, on \-\-threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking
@@ -166,7 +187,7 @@ an earlier version of a history, given as the delta that rebuilds it
 use up to N threads to decode after a history (default as for decode)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit
+refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit
 .TP
 .B \-\-json
 print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), checked, layers, features, versions_needed

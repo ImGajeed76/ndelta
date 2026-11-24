@@ -264,17 +264,54 @@ pub(crate) mod win {
     const ACCESS_VIOLATION: u32 = 0xC000_0005;
 
     /// The views of input files now mapped, as start and length (0: free), for the handler to
-    /// tell a failed input page from any other fault; the tool maps at most a few at once.
-    static VIEWS: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 4] =
-        [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 4];
+    /// tell a failed input page from any other fault: chunks of slots (one file, or every
+    /// version of a history), more added as needed and never freed, which the handler walks
+    /// without allocating or locking.
+    struct Views {
+        slots: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 16],
+        next: std::sync::atomic::AtomicPtr<Views>,
+    }
 
-    /// Records a mapped view (unrecorded if every slot is taken: its faults then go unreported).
+    impl Views {
+        const fn new() -> Self {
+            Self {
+                slots: [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 16],
+                next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            }
+        }
+    }
+
+    static VIEWS: Views = Views::new();
+
+    /// The chunks of views, first to last.
+    fn views() -> impl Iterator<Item = &'static Views> {
+        let mut at: *const Views = &raw const VIEWS;
+        std::iter::from_fn(move || {
+            // SAFETY: `at` is null or a chunk that lives forever (`VIEWS`, or leaked).
+            #[allow(unsafe_code)]
+            let chunk = unsafe { at.as_ref() }?;
+            at = chunk.next.load(std::sync::atomic::Ordering::Acquire);
+            Some(chunk)
+        })
+    }
+
+    /// Records a mapped view (a chunk is added where every slot is taken).
     pub(crate) fn add_view(start: usize, len: usize) {
         use std::sync::atomic::Ordering;
-        for (s, l) in &VIEWS {
-            if s.compare_exchange(0, start, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                l.store(len, Ordering::Release);
-                return;
+        loop {
+            for (s, l) in views().flat_map(|v| v.slots.iter()) {
+                if s.compare_exchange(0, start, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    l.store(len, Ordering::Release);
+                    return;
+                }
+            }
+            let fresh: &'static mut Views = Box::leak(Box::new(Views::new()));
+            let mut tail = views().last().unwrap_or(&VIEWS);
+            while let Err(next) = tail.next.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                #[allow(unsafe_code)]
+                // SAFETY: another thread linked a chunk in: it lives forever.
+                let next = unsafe { &*next };
+                tail = next;
             }
         }
     }
@@ -282,7 +319,7 @@ pub(crate) mod win {
     /// Forgets a view recorded by [`add_view`].
     pub(crate) fn remove_view(start: usize) {
         use std::sync::atomic::Ordering;
-        for (s, l) in &VIEWS {
+        for (s, l) in views().flat_map(|v| v.slots.iter()) {
             if s.load(Ordering::Acquire) == start {
                 l.store(0, Ordering::Release);
                 s.store(0, Ordering::Release);
@@ -292,7 +329,7 @@ pub(crate) mod win {
 
     fn in_view(address: usize) -> bool {
         use std::sync::atomic::Ordering;
-        VIEWS.iter().any(|(s, l)| {
+        views().flat_map(|v| v.slots.iter()).any(|(s, l)| {
             let start = s.load(Ordering::Acquire);
             start != 0 && address.wrapping_sub(start) < l.load(Ordering::Acquire)
         })
@@ -564,24 +601,74 @@ pub(crate) mod temps {
     use std::cell::UnsafeCell;
     use std::ffi::{c_char, c_int};
     use std::path::Path;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
-    /// Slots (outputs written at once: one, or one per `--list` worker beyond these goes
-    /// unrecorded and is only removed on a normal error), and their length (`PATH_MAX`).
+    /// Slots a chunk holds (outputs written at once: one, or one per `--list` worker; more
+    /// chunks are added as needed, never freed), and a slot's length (`PATH_MAX`).
     const SLOTS: usize = 16;
     const LEN: usize = 4096;
     const FREE: u8 = 0;
     const WRITING: u8 = 1;
     const LIVE: u8 = 2;
 
-    struct Paths([UnsafeCell<[u8; LEN]>; SLOTS]);
+    /// A chunk of slots, and the next one (null at the end). The handler walks the chunks
+    /// without allocating or locking: a chunk is linked in whole, once, and stays.
+    struct Chunk {
+        state: [AtomicU8; SLOTS],
+        paths: [UnsafeCell<[u8; LEN]>; SLOTS],
+        next: AtomicPtr<Chunk>,
+    }
+
     // SAFETY: a slot's bytes are written only by the thread that claimed it (FREE -> WRITING)
     // and read (by a signal handler) only while it is LIVE.
     #[allow(unsafe_code)]
-    unsafe impl Sync for Paths {}
+    unsafe impl Sync for Chunk {}
 
-    static STATE: [AtomicU8; SLOTS] = [const { AtomicU8::new(FREE) }; SLOTS];
-    static PATHS: Paths = Paths([const { UnsafeCell::new([0; LEN]) }; SLOTS]);
+    impl Chunk {
+        // 64 KiB: built in place in `FIRST`, else on the stack once and moved into its box.
+        #[allow(clippy::large_stack_arrays)]
+        const fn new() -> Self {
+            Self {
+                state: [const { AtomicU8::new(FREE) }; SLOTS],
+                paths: [const { UnsafeCell::new([0; LEN]) }; SLOTS],
+                next: AtomicPtr::new(std::ptr::null_mut()),
+            }
+        }
+    }
+
+    static FIRST: Chunk = Chunk::new();
+
+    /// The chunks, first to last.
+    fn chunks() -> impl Iterator<Item = &'static Chunk> {
+        let mut at: *const Chunk = &raw const FIRST;
+        std::iter::from_fn(move || {
+            // SAFETY: `at` is null or a chunk that lives forever (`FIRST`, or leaked).
+            #[allow(unsafe_code)]
+            let chunk = unsafe { at.as_ref() }?;
+            at = chunk.next.load(Ordering::Acquire);
+            Some(chunk)
+        })
+    }
+
+    /// A free slot claimed (WRITING), as its chunk and index, and its number in all chunks;
+    /// a chunk is added where every slot is taken.
+    fn claim() -> (&'static Chunk, usize, usize) {
+        loop {
+            for (n, chunk) in chunks().enumerate() {
+                if let Some(k) = (0..SLOTS).find(|&k| chunk.state[k].compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok()) {
+                    return (chunk, k, n * SLOTS + k);
+                }
+            }
+            let fresh: &'static mut Chunk = Box::leak(Box::new(Chunk::new()));
+            let mut tail = chunks().last().unwrap_or(&FIRST);
+            while let Err(next) = tail.next.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                #[allow(unsafe_code)]
+                // SAFETY: another thread linked a chunk in: it lives forever.
+                let next = unsafe { &*next };
+                tail = next;
+            }
+        }
+    }
 
     #[allow(unsafe_code)]
     unsafe extern "C" {
@@ -602,33 +689,35 @@ pub(crate) mod temps {
         if bytes.len() >= LEN || bytes.contains(&0) {
             return None;
         }
-        let slot = (0..SLOTS).find(|&k| STATE[k].compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok())?;
+        let (chunk, k, slot) = claim();
         // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and the
         // handler reads it only once it is LIVE.
         #[allow(unsafe_code)]
-        let buf = unsafe { &mut *PATHS.0[slot].get() };
+        let buf = unsafe { &mut *chunk.paths[k].get() };
         buf[..bytes.len()].copy_from_slice(bytes);
         buf[bytes.len()] = 0;
-        STATE[slot].store(LIVE, Ordering::Release);
+        chunk.state[k].store(LIVE, Ordering::Release);
         install();
         Some(slot)
     }
 
     /// Forgets the path in `slot` (its file was renamed into place or removed).
     pub(crate) fn remove(slot: Option<usize>) {
-        if let Some(k) = slot {
-            STATE[k].store(FREE, Ordering::Release);
+        if let Some(chunk) = slot.and_then(|n| chunks().nth(n / SLOTS)) {
+            chunk.state[slot.unwrap_or(0) % SLOTS].store(FREE, Ordering::Release);
         }
     }
 
     /// Removes every recorded file (from a signal handler: no allocation, no locks).
     pub(crate) fn remove_all() {
-        for (k, state) in STATE.iter().enumerate() {
-            if state.load(Ordering::Acquire) == LIVE {
-                // SAFETY: a LIVE slot holds a NUL-terminated path; unlink only reads it.
-                #[allow(unsafe_code)]
-                unsafe {
-                    unlink(PATHS.0[k].get().cast::<c_char>());
+        for chunk in chunks() {
+            for (k, state) in chunk.state.iter().enumerate() {
+                if state.load(Ordering::Acquire) == LIVE {
+                    // SAFETY: a LIVE slot holds a NUL-terminated path; unlink only reads it.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        unlink(chunk.paths[k].get().cast::<c_char>());
+                    }
                 }
             }
         }
@@ -643,6 +732,24 @@ pub(crate) mod temps {
         unsafe {
             _exit(128 + sig);
         }
+    }
+
+    /// More outputs at once than a chunk holds (a `--list` run on many cores) all get a slot,
+    /// each its own, and are forgotten again.
+    #[cfg(test)]
+    #[test]
+    fn slots_grow_past_a_chunk() {
+        let paths: Vec<std::path::PathBuf> = (0..3 * SLOTS + 5).map(|k| format!("ndelta-no-such-temp-{k}").into()).collect();
+        let slots: Vec<usize> = paths.iter().map(|p| add(p).expect("a slot")).collect();
+        let mut distinct = slots.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), slots.len());
+        assert!(chunks().count() >= 4);
+        for &slot in &slots {
+            remove(Some(slot));
+        }
+        assert!(chunks().all(|c| c.state.iter().all(|s| s.load(Ordering::Acquire) != LIVE)));
     }
 
     fn install() {

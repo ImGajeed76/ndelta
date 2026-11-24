@@ -27,9 +27,9 @@ Options:
                     rebuilds it
   --threads N       use up to N threads (default: one per few milliseconds of
                     decoding work, up to every core)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
-                    for KiB, MiB, GiB) before decoding it: for deltas from
-                    untrusted sources. Default: no limit
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
+                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
+                    from untrusted sources. Default: no limit
   --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
                     stdin) in one process, on --threads workers. Every item is
                     tried; a failure is reported as LINE: PATH: ERROR, its

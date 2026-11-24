@@ -183,12 +183,35 @@ Options:
   --stream          read NEW window by window: bounded memory for huge files,
                     without the archive and executable layers. NEW must be a
                     file
-  --xz-high         also expand xz streams (.tar.xz) at -4 and -5, as -6 does:
-                    deltas about a tenth of the size, decoded as slowly as xz
+  --xz-high         also expand xz streams (.tar.xz) below -6, as -6 does (from
+                    -2: archives are left compressed at -0 and -1): deltas
+                    about a tenth of the size, decoded as slowly as xz
                     compresses
   --zstd-high       also expand the zstd tool's levels 16-21 (.pkg.tar.zst)
                     below -6, as -6 does: deltas about a third of the size,
                     decoded at a few MB/s
+  --no-xz-high      -6 without expanding xz streams: decoding at the speed of
+                    the other levels
+  --no-zstd-high    -6 without expanding the zstd tool's high levels (levels 3
+                    and 4 still are)
+  --words           rewrite text with the base's own vocabulary below -5 too,
+                    where that makes the delta smaller
+  --zstd-after      from -1 up, code mostly new binary data (fonts with new
+                    outlines) as one zstd frame after the base where clearly
+                    smaller, as -2 does
+  --big-streams     expand compressed streams of up to 4 GiB of plain text, 4
+                    GiB in all (default 256 MiB, 1 GiB in all): smaller deltas
+                    of large archives, using a few times their plain size in
+                    memory to encode and to decode
+  --max-slowdown PCT
+                    take a smaller coding only where it decodes within PCT
+                    percent of the fastest one's time (at least 100; none for
+                    no cap). Default: 125 at -1 to -3, 150 at -4, 400 at -5,
+                    1000 at -6. -1 to -3 also price slower codings in size; for
+                    size first, use -5 or -6 with none
+  --limit NAME=VALUE
+                    raise, lower or remove one of the encoder's limits (below);
+                    repeatable
   --history-window N
                     after a history, consider only the last N earlier versions
                     besides the one before (all: every version given, the
@@ -196,9 +219,9 @@ Options:
                     histories; a delta may name versions at any distance
   --history-bytes SIZE
                     after a history, consider earlier versions up to SIZE bytes
-                    in all, nearest first (K, M, G for KiB, MiB, GiB; all for
-                    no limit). Default: 1G, which bounds the encode's memory on
-                    huge files
+                    in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB;
+                    all for no limit). Default: 1G, which bounds the encode's
+                    memory on huge files
   --history-refs N  after a history, name at most N earlier versions besides
                     the one before (all for no limit). Default: 7; each one
                     named costs a little in the delta
@@ -225,6 +248,38 @@ For decoders built without a part (--no-PART; ndelta info names the parts):
   --no-fonts        TrueType outlines left as they are
   --no-base64       base64 text left encoded
   --no-words        -5 and -6 without the base's own vocabulary
+
+Limits (--limit NAME=VALUE; sizes with K, M, G, T; * takes none):
+Each bounds encoding time or memory, never what a delta can hold; the defaults
+are what the levels were tuned with.
+  suffix-array-max       levels 4-6: suffix array over base and new data up to
+                         this size (default 256M)
+  suffix-array-budget*   suffix array inside an expanded layer: the input's
+                         size and this much more (default 96M)
+  index-bits             hashed index tables hold 2^N positions (default 26)
+  stream-window*         stream encoder: base indexed whole up to this size,
+                         else a window (default 2G)
+  stream-segment-log     stream encoder: segments of 2^N bytes (default 23)
+  archive-stream-from*   archives this large are coded by the stream encoder
+                         (default 1G)
+  one-stream-max*        binary data up to this size may be parsed as one
+                         stream (default 32M)
+  self-stream-max*       level 3: self-repeating binary data up to this size as
+                         one stream (default 8M)
+  random-parse-max*      levels 5-6: random-looking data searched in full up to
+                         this size (default 8M)
+  archive-max-plain      stream encoder: zip entries expanded up to this plain
+                         size (default 2G)
+  corrections-full-max*  non-zlib deflate streams up to this plain size get the
+                         full trials (default 8M)
+  deflate-analysis-max*  big streams: deflate streams beyond this plain size
+                         get the direct recipe only (default 256M)
+  xz-memory*             memory for more threads rebuilding an xz stream
+                         (default 1G)
+  zstd-after-max*        zstd frame after the base tried up to this base and
+                         new size (default 8M)
+  base64-share*          base64 layer tried where runs are at least 1/N of the
+                         new data (default 32)
 
 Exit status: 0 done, 1 failed (an input, the delta or the output), 2 usage
 error.
@@ -262,9 +317,9 @@ Options:
                     rebuilds it
   --threads N       use up to N threads (default: one per few milliseconds of
                     decoding work, up to every core)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
-                    for KiB, MiB, GiB) before decoding it: for deltas from
-                    untrusted sources. Default: no limit
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
+                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
+                    from untrusted sources. Default: no limit
   --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
                     stdin) in one process, on --threads workers. Every item is
                     tried; a failure is reported as LINE: PATH: ERROR, its
@@ -302,9 +357,9 @@ Options:
                     rebuilds it
   --threads N       use up to N threads to decode after a history (default as
                     for decode)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
-                    for KiB, MiB, GiB) before decoding it: for deltas from
-                    untrusted sources. Default: no limit
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
+                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
+                    from untrusted sources. Default: no limit
   --json            print one JSON object, errors too: delta_bytes,
                     rebuilds_bytes (null where earlier versions are needed),
                     checked, layers, features, versions_needed
@@ -434,6 +489,30 @@ carry a check value of the new data (`Options::check`, `--check`; 5 bytes, off b
 decoded against the wrong file or damaged, they fail (`Error::Mismatch` where nothing else finds
 it). A stream decoder finds that at the end, after writing the data, which must then be
 discarded (the CLI then leaves no file). The check costs a decode about 0.05 ms per MB.
+
+### Limits and switches
+
+None of the encoder's limits is the format's: each bounds encoding time or memory, and is a
+documented default that can be raised, lowered or removed. In the library they are `Limits`,
+given to `Options::limits`; on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
+G or T, `none` where a limit can be removed), and `ndelta encode --help` lists every name with its
+default. Among them: the suffix array's input (256 MiB at levels 4-6), the index tables (2^26
+positions each), the stream encoder's window and segments (2 GiB, 8 MiB), binary data parsed as one
+stream (32 MiB), and the memory for rebuilding xz streams on several threads (1 GiB). A value
+outside a limit's range is a usage error (the library's builders clamp to it).
+
+```
+ndelta encode -6 --limit suffix-array-max=1000M --limit index-bits=28 old.img new.img -o d
+```
+
+Levels cap a delta's modelled decoding time against the fastest candidate's (1.25x at levels 1-3,
+1.5x at 4, 4x at 5, 10x at 6): `Options::max_slowdown`, `--max-slowdown PCT`, where `none` removes
+the cap. Levels 1-3 also price a slower coding against its size, which defines them; for the
+smallest delta whatever its decoding time, use `-6 --max-slowdown none`. Layers that a level
+switches on or off follow an explicit switch at any level: `--xz-high` and `--no-xz-high`,
+`--zstd-high` and `--no-zstd-high`, `--words`, `--zstd-after` (from `-1`), `--big-streams`
+(compressed streams up to 4 GiB of plain text), and in the library also `Options::containers`,
+`::fonts`, `::base64`, `::codesign`, `::call_sites` and `::search_depth`.
 
 ### Features
 

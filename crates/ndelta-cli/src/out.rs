@@ -114,7 +114,11 @@ pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Pa
         ndelta::Error::Truncated => format!("{d} is cut short, or was made from another base: decode it against the file it was made from"),
         ndelta::Error::Corrupt => format!("{d} is damaged, or was made from another base: decode it against the file it was made from"),
         ndelta::Error::TooLarge => match rebuilds {
-            Some(n) => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(limit as u64)),
+            Some(n) if n > limit => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(limit as u64)),
+            // Within the caller's limit: a layer inside declares more than the format lets it
+            // hold (FORMAT.md, Limits), which no limit raises.
+            Some(n) => format!("{d} rebuilds {} bytes, but a layer inside it declares more data than the format allows it: it is damaged or was not made by ndelta", thousands(n as u64)),
+            None if limit == usize::MAX => format!("{d} declares more data than the format allows: it is damaged or was not made by ndelta"),
             None => format!("{d} rebuilds more than --max-output {} bytes", thousands(limit as u64)),
         },
         ndelta::Error::UnsupportedVersion => format!("{d} is not an ndelta delta, or was made by a newer ndelta"),

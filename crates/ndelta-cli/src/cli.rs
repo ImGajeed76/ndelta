@@ -61,6 +61,13 @@ enum Key {
     Layer(Layer),
     ZstdHigh,
     XzHigh,
+    NoZstdHigh,
+    NoXzHigh,
+    Words,
+    ZstdAfter,
+    BigStreams,
+    MaxSlowdown,
+    Limit,
     HistoryWindow,
     HistoryBytes,
     HistoryRefs,
@@ -118,14 +125,21 @@ const OPTS: &[Opt] = &[
         (D, "use up to N threads (default: one per few milliseconds of decoding work, up to every core)"),
         (I, "use up to N threads to decode after a history (default as for decode)"),
     ] },
-    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, alt: &[], help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G for KiB, MiB, GiB) before decoding it: for deltas from untrusted sources. Default: no limit" },
+    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, alt: &[], help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit" },
     Opt { name: "--list", value: Some("FILE"), on: D, shown: D, key: Key::List, alt: &[], help: "decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for stdin) in one process, on --threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking" },
     Opt { name: "--level", value: Some("N"), on: E, shown: E, key: Key::Level, alt: &[], help: "the same as -N" },
     Opt { name: "--stream", value: None, on: E, shown: E, key: Key::Stream, alt: &[], help: "read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file" },
-    Opt { name: "--xz-high", value: None, on: E, shown: E, key: Key::XzHigh, alt: &[], help: "also expand xz streams (.tar.xz) at -4 and -5, as -6 does: deltas about a tenth of the size, decoded as slowly as xz compresses" },
+    Opt { name: "--xz-high", value: None, on: E, shown: E, key: Key::XzHigh, alt: &[], help: "also expand xz streams (.tar.xz) below -6, as -6 does (from -2: archives are left compressed at -0 and -1): deltas about a tenth of the size, decoded as slowly as xz compresses" },
     Opt { name: "--zstd-high", value: None, on: E, shown: E, key: Key::ZstdHigh, alt: &[], help: "also expand the zstd tool's levels 16-21 (.pkg.tar.zst) below -6, as -6 does: deltas about a third of the size, decoded at a few MB/s" },
+    Opt { name: "--no-xz-high", value: None, on: E, shown: E, key: Key::NoXzHigh, alt: &[], help: "-6 without expanding xz streams: decoding at the speed of the other levels" },
+    Opt { name: "--no-zstd-high", value: None, on: E, shown: E, key: Key::NoZstdHigh, alt: &[], help: "-6 without expanding the zstd tool's high levels (levels 3 and 4 still are)" },
+    Opt { name: "--words", value: None, on: E, shown: E, key: Key::Words, alt: &[], help: "rewrite text with the base's own vocabulary below -5 too, where that makes the delta smaller" },
+    Opt { name: "--zstd-after", value: None, on: E, shown: E, key: Key::ZstdAfter, alt: &[], help: "from -1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as -2 does" },
+    Opt { name: "--big-streams", value: None, on: E, shown: E, key: Key::BigStreams, alt: &[], help: "expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode" },
+    Opt { name: "--max-slowdown", value: Some("PCT"), on: E, shown: E, key: Key::MaxSlowdown, alt: &[], help: "take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at -1 to -3, 150 at -4, 400 at -5, 1000 at -6. -1 to -3 also price slower codings in size; for size first, use -5 or -6 with none" },
+    Opt { name: "--limit", value: Some("NAME=VALUE"), on: E, shown: E, key: Key::Limit, alt: &[], help: "raise, lower or remove one of the encoder's limits (below); repeatable" },
     Opt { name: "--history-window", value: Some("N"), on: E, shown: E, key: Key::HistoryWindow, alt: &[], help: "after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance" },
-    Opt { name: "--history-bytes", value: Some("SIZE"), on: E, shown: E, key: Key::HistoryBytes, alt: &[], help: "after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G for KiB, MiB, GiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files" },
+    Opt { name: "--history-bytes", value: Some("SIZE"), on: E, shown: E, key: Key::HistoryBytes, alt: &[], help: "after a history, consider earlier versions up to SIZE bytes in all, nearest first (K, M, G, T for KiB, MiB, GiB, TiB; all for no limit). Default: 1G, which bounds the encode's memory on huge files" },
     Opt { name: "--history-refs", value: Some("N"), on: E, shown: E, key: Key::HistoryRefs, alt: &[], help: "after a history, name at most N earlier versions besides the one before (all for no limit). Default: 7; each one named costs a little in the delta" },
     Opt { name: "--check", value: None, on: E, shown: E, key: Key::Check, alt: &[], help: "end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own" },
     Opt { name: "--json", value: None, on: ALL, shown: ALL, key: Key::Json, help: "print one JSON object on stdout, errors too", alt: &[
@@ -180,8 +194,17 @@ pub(crate) struct Args {
     pub(crate) max_output: usize,
     pub(crate) list: Option<PathBuf>,
     pub(crate) layers_off: Vec<Layer>,
-    pub(crate) zstd_high: bool,
-    pub(crate) xz_high: bool,
+    /// `--xz-high`/`--no-xz-high`, `--zstd-high`/`--no-zstd-high` where given (the last wins).
+    pub(crate) zstd_high: Option<bool>,
+    pub(crate) xz_high: Option<bool>,
+    pub(crate) words: bool,
+    pub(crate) zstd_after: bool,
+    pub(crate) big_streams: bool,
+    /// `--max-slowdown` where given (`Limit::All`: none).
+    pub(crate) max_slowdown: Option<Limit>,
+    /// The encoder's limits, with every `--limit` applied, and the names given.
+    pub(crate) limits: ndelta::Limits,
+    pub(crate) limits_given: Vec<String>,
     /// `--history-window`, `--history-bytes`, `--history-refs` where given.
     pub(crate) history_window: Option<Limit>,
     pub(crate) history_bytes: Option<Limit>,
@@ -211,8 +234,14 @@ impl Args {
             max_output: usize::MAX,
             list: None,
             layers_off: Vec::new(),
-            zstd_high: false,
-            xz_high: false,
+            zstd_high: None,
+            xz_high: None,
+            words: false,
+            zstd_after: false,
+            big_streams: false,
+            max_slowdown: None,
+            limits: ndelta::Limits::new(),
+            limits_given: Vec::new(),
             history_window: None,
             history_bytes: None,
             history_refs: None,
@@ -241,13 +270,17 @@ impl Args {
                 Layer::Words => options.words(false),
             };
         }
-        // Switched on by level (6), only ever switched on here.
-        let options = if self.xz_high { options.xz_high(true) } else { options };
+        let options = self.xz_high.map_or(options, |on| options.xz_high(on));
+        let options = self.zstd_high.map_or(options, |on| options.zstd_high(on));
+        let options = if self.words { options.words(true) } else { options };
+        let options = if self.zstd_after { options.zstd_after(true) } else { options };
+        let options = if self.big_streams { options.big_streams(true) } else { options };
+        let options = self.max_slowdown.map_or(options, |cap| options.max_slowdown(cap.value().map(|p| u16::try_from(p).unwrap_or(u16::MAX))));
+        let options = options.limits(self.limits);
         let options = if self.check { options.check(true) } else { options };
         let options = self.history_window.map_or(options, |n| options.history_window(n.value()));
         let options = self.history_bytes.map_or(options, |n| options.history_bytes(n.value()));
-        let options = self.history_refs.map_or(options, |n| options.history_refs(n.value()));
-        if self.zstd_high { options.zstd_high(true) } else { options }
+        self.history_refs.map_or(options, |n| options.history_refs(n.value()))
     }
 
     pub(crate) fn decode_options(&self) -> ndelta::DecodeOptions {
@@ -264,7 +297,7 @@ pub(crate) enum Limit {
 
 impl Limit {
     /// As [`ndelta::Options`] takes it: `None` for no limit.
-    const fn value(self) -> Option<usize> {
+    pub(crate) const fn value(self) -> Option<usize> {
         match self {
             Self::At(n) => Some(n),
             Self::All => None,
@@ -490,7 +523,7 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             }
             Key::MaxOutput => {
                 let v = utf8(&value.unwrap_or_default())?;
-                a.max_output = size(&v).ok_or_else(|| Usage::new(format!("--max-output: not a size: {v} (bytes, or with K, M or G)"), Some(command)))?;
+                a.max_output = size(&v).ok_or_else(|| Usage::new(format!("--max-output: not a size: {v} (bytes, or with K, M, G or T)"), Some(command)))?;
             }
             Key::List => a.list = Some(value.unwrap_or_default().into()),
             Key::Level => {
@@ -499,8 +532,25 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             }
             Key::Stream => a.stream = true,
             Key::Layer(layer) => a.layers_off.push(layer),
-            Key::ZstdHigh => a.zstd_high = true,
-            Key::XzHigh => a.xz_high = true,
+            Key::ZstdHigh => a.zstd_high = Some(true),
+            Key::XzHigh => a.xz_high = Some(true),
+            Key::NoZstdHigh => a.zstd_high = Some(false),
+            Key::NoXzHigh => a.xz_high = Some(false),
+            Key::Words => a.words = true,
+            Key::ZstdAfter => a.zstd_after = true,
+            Key::BigStreams => a.big_streams = true,
+            Key::MaxSlowdown => {
+                let v = utf8(&value.unwrap_or_default())?;
+                a.max_slowdown = Some(if v == "none" {
+                    Limit::All
+                } else {
+                    Limit::At(v.parse::<u16>().ok().filter(|&p| p >= 100).ok_or_else(|| Usage::new(format!("--max-slowdown: a percentage from 100 to 65535, or none, not {v}"), Some(command)))?.into())
+                });
+            }
+            Key::Limit => {
+                let v = utf8(&value.unwrap_or_default())?;
+                set_limit(a, &v)?;
+            }
             Key::HistoryWindow | Key::HistoryRefs => {
                 let v = utf8(&value.unwrap_or_default())?;
                 let name = if key == Key::HistoryWindow { "--history-window" } else { "--history-refs" };
@@ -509,7 +559,7 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             }
             Key::HistoryBytes => {
                 let v = utf8(&value.unwrap_or_default())?;
-                let n = if v == "all" { Limit::All } else { Limit::At(size(&v).ok_or_else(|| Usage::new(format!("--history-bytes: not a size: {v} (bytes, or with K, M or G; or all)"), Some(command)))?) };
+                let n = if v == "all" { Limit::All } else { Limit::At(size(&v).ok_or_else(|| Usage::new(format!("--history-bytes: not a size: {v} (bytes, or with K, M, G or T; or all)"), Some(command)))?) };
                 a.history_bytes = Some(n);
             }
             Key::Check => a.check = true,
@@ -523,6 +573,51 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// `--limit NAME=VALUE`: the limit named set to VALUE (a size with K, M, G or T, a number, or
+/// `none`), within its range.
+fn set_limit(a: &mut Args, text: &str) -> Result<(), Usage> {
+    let command = Some(a.command);
+    let names = || ndelta::Limits::ALL.iter().map(|l| l.name).collect::<Vec<_>>().join(", ");
+    let Some((name, value)) = text.split_once('=') else {
+        return Err(Usage::new(format!("--limit takes NAME=VALUE, not '{text}' (names: {})", names()), command));
+    };
+    let Some(limit) = ndelta::Limits::ALL.iter().find(|l| l.name == name) else {
+        let hint = nearest(name, ndelta::Limits::ALL.iter().map(|l| l.name)).map_or_else(String::new, |n| format!(" (did you mean {n}?)"));
+        return Err(Usage::new(format!("--limit: no limit named '{name}'{hint}"), command));
+    };
+    let parsed = if value == "none" {
+        None
+    } else if limit.bytes {
+        // Past the address space (32-bit targets): as large as it goes.
+        Some(size_u64(value).ok_or_else(|| Usage::new(format!("--limit {name}: not a size: {value} (bytes, or with K, M, G or T; or none)"), command))?.min(u64::try_from(usize::MAX).unwrap_or(u64::MAX)))
+    } else {
+        Some(value.parse::<u64>().map_err(|_| Usage::new(format!("--limit {name}: not a number: {value}"), command))?)
+    };
+    let range = |(lo, hi): (u64, u64)| {
+        let show = |n: u64| if limit.bytes { human(n) } else { n.to_string() };
+        if hi == u64::MAX { format!("at least {}", show(lo)) } else { format!("{} to {}", show(lo), show(hi)) }
+    };
+    a.limits = a.limits.set(name, parsed).map_err(|e| {
+        let why = match e {
+            ndelta::LimitError::NotRemovable => format!("cannot be none: {}", range(limit.range)),
+            _ => format!("{value} is outside {}", range(limit.range)),
+        };
+        Usage::new(format!("--limit {name}: {why}"), command)
+    })?;
+    a.limits_given.push(text.to_owned());
+    Ok(())
+}
+
+/// A size as help and errors write it: whole KiB, MiB, GiB or TiB where it is one.
+fn human(n: u64) -> String {
+    for (shift, unit) in [(40, "T"), (30, "G"), (20, "M"), (10, "K")] {
+        if n >= 1 << shift && n.trailing_zeros() >= shift {
+            return format!("{}{unit}", n >> shift);
+        }
+    }
+    n.to_string()
 }
 
 #[cold]
@@ -552,15 +647,22 @@ fn article(what: &str) -> String {
     }
 }
 
-/// A byte count, with an optional K, M or G suffix (powers of 1024).
+/// A byte count, with an optional K, M, G or T suffix (powers of 1024); past the address space
+/// (on 32-bit targets) as large as it goes, which no input reaches.
 fn size(s: &str) -> Option<usize> {
+    Some(usize::try_from(size_u64(s)?).unwrap_or(usize::MAX))
+}
+
+/// [`size`] as a 64-bit count.
+fn size_u64(s: &str) -> Option<u64> {
     let (digits, shift) = match s.as_bytes().last()? {
         b'K' | b'k' => (&s[..s.len() - 1], 10),
         b'M' | b'm' => (&s[..s.len() - 1], 20),
         b'G' | b'g' => (&s[..s.len() - 1], 30),
+        b'T' | b't' => (&s[..s.len() - 1], 40),
         _ => (s, 0),
     };
-    digits.parse::<usize>().ok()?.checked_mul(1 << shift)
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
 #[cold]
@@ -830,6 +932,13 @@ pub(crate) fn command_help(command: Command, st: Style) -> String {
         for opt in OPTS.iter().filter(shown).filter(|o| matches!(o.key, Key::Layer(_))) {
             option_row(&mut p, opt, command);
         }
+        p.blank();
+        p.heading("Limits (--limit NAME=VALUE; sizes with K, M, G, T; * takes none):");
+        p.para("", "Each bounds encoding time or memory, never what a delta can hold; the defaults are what the levels were tuned with.");
+        for limit in ndelta::Limits::ALL {
+            let mark = if limit.none { "*" } else { "" };
+            p.row(&format!("{}{mark}", limit.name), limit.name.len() + mark.len(), LIMIT_COLUMN, &format!("{} (default {})", limit.about, limit.default), false);
+        }
     }
     p.blank();
     p.para(EXIT.0, EXIT.1);
@@ -849,6 +958,9 @@ const LEVELS: [(&str, &str); 7] = [
 
 /// Where option descriptions start.
 const OPTION_COLUMN: usize = 20;
+
+/// Where limit descriptions start (after the longest name).
+const LIMIT_COLUMN: usize = 25;
 
 fn option_row(p: &mut Page, opt: &Opt, command: Command) {
     let head = match opt.value {

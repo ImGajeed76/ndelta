@@ -14,9 +14,9 @@ Options:
                     rebuilds it
   --threads N       use up to N threads to decode after a history (default as
                     for decode)
-  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G
-                    for KiB, MiB, GiB) before decoding it: for deltas from
-                    untrusted sources. Default: no limit
+  --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
+                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
+                    from untrusted sources. Default: no limit
   --json            print one JSON object, errors too: delta_bytes,
                     rebuilds_bytes (null where earlier versions are needed),
                     checked, layers, features, versions_needed

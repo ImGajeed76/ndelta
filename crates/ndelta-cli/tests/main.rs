@@ -153,11 +153,20 @@ mod usage {
         usage_error(&["decode"], "decode needs BASE and DELTA (or a history: EARLIER... DELTA); given: none", "ndelta decode --help");
         usage_error(&["decode", "a", "b", "-o"], "-o needs a path (- for stdout)", "ndelta decode --help");
         usage_error(&["decode", "--threads", "x", "a", "b"], "--threads: not a number: x", "ndelta decode --help");
-        usage_error(&["decode", "--max-output", "3Q", "a", "b"], "--max-output: not a size: 3Q (bytes, or with K, M or G)", "ndelta decode --help");
+        usage_error(&["decode", "--max-output", "3Q", "a", "b"], "--max-output: not a size: 3Q (bytes, or with K, M, G or T)", "ndelta decode --help");
         usage_error(&["encode", "--stream=yes", "a", "b"], "--stream takes no value", "ndelta encode --help");
         usage_error(&["decode", "-", "b"], "BASE must be a file, not stdin", "ndelta decode --help");
         usage_error(&["decode", "--list", "x", "a"], "--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] --list FILE", "ndelta decode --help");
         usage_error(&["completions", "tcsh"], "completions for bash, zsh or fish, not 'tcsh'", "ndelta --help");
+        usage_error(&["encode", "--limit", "index-bits=40", "a", "b"], "--limit index-bits: 40 is outside 16 to 30", "ndelta encode --help");
+        usage_error(&["encode", "--limit", "index-bits=none", "a", "b"], "--limit index-bits: cannot be none: 16 to 30", "ndelta encode --help");
+        usage_error(&["encode", "--limit", "suffix-array-max=2G", "a", "b"], "--limit suffix-array-max: 2G is outside 1M to 1073741823", "ndelta encode --help");
+        usage_error(&["encode", "--limit", "idex-bits=20", "a", "b"], "--limit: no limit named 'idex-bits' (did you mean index-bits?)", "ndelta encode --help");
+        usage_error(&["encode", "--limit", "xz-memory=lots", "a", "b"], "--limit xz-memory: not a size: lots (bytes, or with K, M, G or T; or none)", "ndelta encode --help");
+        usage_error(&["encode", "--max-slowdown", "50", "a", "b"], "--max-slowdown: a percentage from 100 to 65535, or none, not 50", "ndelta encode --help");
+        let o = ndelta(&["encode", "--limit", "index-bits", "a", "b"]);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(stderr(&o).starts_with("ndelta: --limit takes NAME=VALUE, not 'index-bits' (names: suffix-array-max, "), "{}", stderr(&o));
     }
 
     #[test]
@@ -419,6 +428,37 @@ mod streams {
         ok(&ndelta(&["encode", "-f", "--level=5", p(&base), p(&new), "-o", p(&d)]));
     }
 
+    /// The switches and limits added for any level are the library's options: the same delta.
+    #[test]
+    fn switches_and_limits_are_the_options_of_the_library() {
+        let dir = scratch("limits");
+        let (base, new, _) = pair(&dir);
+        let d = dir.join("d");
+        let (b, n) = (fs::read(&base).unwrap(), fs::read(&new).unwrap());
+        let level = |l: u8| ndelta::Options::level(l);
+        let limits = ndelta::Limits::new();
+        let cases: Vec<(Vec<&str>, ndelta::Options)> = vec![
+            (vec!["--limit", "index-bits=16"], level(3).limits(limits.index_bits(16))),
+            (vec!["-5", "--limit", "random-parse-max=none", "--limit", "one-stream-max=1M"], level(5).limits(limits.random_parse_max(None).one_stream_max(Some(1 << 20)))),
+            (vec!["--limit", "xz-memory=1T", "--limit", "base64-share=none"], level(3).limits(limits.xz_memory(Some(usize::try_from(1u64 << 40).unwrap_or(usize::MAX))).base64_share(None))),
+            (vec!["-6", "--limit", "suffix-array-max=512M"], level(6).limits(limits.suffix_array_max(512 << 20))),
+            (vec!["--words"], level(3).words(true)),
+            (vec!["-1", "--zstd-after"], level(1).zstd_after(true)),
+            (vec!["--big-streams"], level(3).big_streams(true)),
+            (vec!["--max-slowdown", "none"], level(3).max_slowdown(None)),
+            (vec!["-5", "--max-slowdown", "200"], level(5).max_slowdown(Some(200))),
+            (vec!["-6", "--no-xz-high", "--no-zstd-high"], level(6).xz_high(false).zstd_high(false)),
+            (vec!["-3", "--xz-high", "--no-xz-high"], level(3).xz_high(false)),
+        ];
+        for (args, options) in cases {
+            ok(&ndelta(&[&["encode", "-qf"], &args[..], &[p(&base), p(&new), "-o", p(&d)]].concat()));
+            assert_eq!(fs::read(&d).unwrap(), ndelta::encode_with(&b[..], &n, options), "{args:?}");
+        }
+        // The T suffix, on decode too.
+        ok(&ndelta(&["decode", "-qf", "--max-output", "1T", p(&base), p(&d), "-o", p(&dir.join("back"))]));
+        assert_eq!(fs::read(dir.join("back")).unwrap(), n);
+    }
+
     #[test]
     fn xz_high_expands_xz_streams_at_levels_4_and_5() {
         let dir = scratch("xz-high");
@@ -437,7 +477,8 @@ mod streams {
             delta
         };
         let six = size(&["-6"]);
-        for level in ["-4", "-5"] {
+        assert!(size(&["-6", "--no-xz-high"]).len() > 5 * six.len());
+        for level in ["-3", "-4", "-5"] {
             // Without the flag the stream stays compressed: a delta of its bytes, many times larger.
             let plain = size(&[level]);
             assert_eq!(plain, ndelta::encode_with(&b[..], &n, ndelta::Options::level(level[1..].parse().unwrap())), "{level}");
