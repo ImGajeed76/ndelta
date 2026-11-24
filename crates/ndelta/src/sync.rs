@@ -213,7 +213,7 @@ pub(crate) fn parallel<T: Send>(count: usize, threads: usize, work: impl Fn(usiz
 fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
     let next = core::sync::atomic::AtomicUsize::new(1);
     // The decode threads asked for, as in the thread that starts these.
-    let asked = crate::asked_threads();
+    let asked = crate::asked();
     let work = || {
         let _scope = crate::ThreadsScope::new(asked);
         loop {
@@ -241,7 +241,7 @@ pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> 
     if THREADS && jobs.len() > 1 {
         let mut jobs = jobs;
         let last = jobs.pop();
-        let asked = crate::asked_threads();
+        let asked = crate::asked();
         return std::thread::scope(|scope| {
             let workers: Vec<_> = jobs
                 .into_iter()

@@ -1285,7 +1285,7 @@ fn undo_in_order(
                     if workers < threads {
                         workers += 1;
                         let (queue, results, decode) = (&queue, results.clone(), &decode);
-                        let asked = crate::asked_threads();
+                        let asked = crate::asked();
                         scope.spawn(move || {
                             let _threads = crate::ThreadsScope::new(asked);
                             loop {
@@ -1547,7 +1547,7 @@ fn hash_work(sign: Option<&Signing>, len: usize) -> u64 {
 /// thread's, and decoded segments not written yet up to the bytes asked for
 /// ([`crate::DecodeOptions::stream_ahead`]), at least one. `NDT_DSLACK` (research) sets the bytes.
 fn decode_ahead(threads: usize, segment: usize) -> usize {
-    threads + threads.min(crate::tune::get("DSLACK", crate::asked_more()[0]) / segment.max(1)).max(1)
+    threads + threads.min(crate::tune::get("DSLACK", crate::asked_ahead()) / segment.max(1)).max(1)
 }
 
 /// Decodes the segments `next` reads (`segments` of `segment` bytes), in parallel, writing them
@@ -1641,7 +1641,7 @@ fn decode_in_order<'a>(
                         if workers < threads {
                             workers += 1;
                             let (queue, results) = (&queue, results.clone());
-                            let asked = crate::asked_threads();
+                            let asked = crate::asked();
                             scope.spawn(move || {
                                 let _threads = crate::ThreadsScope::new(asked);
                                 let _scope = release.then(crate::ReleaseScope::new);
@@ -1899,9 +1899,57 @@ mod tests {
         assert_eq!(ahead(DecodeOptions::new().stream_ahead(None)), 8);
         assert_eq!(DecodeOptions::new().run(|| decode_ahead(4, 64 << 20)), 5);
         assert_eq!(DecodeOptions::new().stream_ahead(None).run(|| decode_ahead(4, 64 << 20)), 8);
-        assert_eq!(DecodeOptions::new().xz_memory(Some(5 << 30)).run(|| crate::asked_more()[1]), 5 << 30);
-        assert_eq!(DecodeOptions::new().xz_memory(None).run(|| crate::asked_more()[1]), usize::MAX);
-        assert_eq!(crate::asked_more()[1], crate::limits::XZ_MEMORY);
+        assert_eq!(DecodeOptions::new().xz_memory(Some(5 << 30)).run(crate::asked_xz_memory), 5 << 30);
+        assert_eq!(DecodeOptions::new().xz_memory(Some((5 << 20) + 9)).run(crate::asked_xz_memory), 5 << 20);
+        assert_eq!(DecodeOptions::new().xz_memory(None).run(crate::asked_xz_memory), usize::MAX);
+        assert_eq!(crate::asked_xz_memory(), crate::limits::XZ_MEMORY);
+        // The thread count keeps its own value beside it.
+        assert_eq!(DecodeOptions::new().threads(7).xz_memory(None).run(crate::asked_threads), 7);
+    }
+
+    /// The xz memory reaches the decode's worker threads, and container decodes wherever they
+    /// run: a streamed zip whose changed entry is a container group, decoded on several threads,
+    /// as a stream and in memory.
+    #[test]
+    #[cfg(feature = "containers")]
+    #[allow(clippy::manual_assert_eq)] // the data is megabytes
+    fn decode_settings_reach_the_workers() {
+        let (left, right) = (noise(3 << 20, 1), noise(2 << 20, 2));
+        let old_text = text(60_000, 3);
+        let mut new_text = old_text.clone();
+        new_text.splice(500_000..500_000, b"a few new words here\n".iter().copied());
+        let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, true), ("right.bin", &right, false)]);
+        let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
+        let mut delta = Vec::new();
+        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2)).unwrap();
+        let options = DecodeOptions::new().threads(4).xz_memory(Some(12 << 20));
+        let seen = |decode: &dyn Fn()| {
+            crate::container::SEEN_XZ_MEMORY.lock().unwrap().clear();
+            decode();
+            let seen = core::mem::take(&mut *crate::container::SEEN_XZ_MEMORY.lock().unwrap());
+            // Where it runs depends on timing; it gets the setting either way. (Other tests may
+            // decode containers meanwhile, with the default.)
+            assert!(seen.iter().any(|&(_, memory)| memory == 12 << 20), "{seen:?}");
+        };
+        // The threads a decode starts get it: jobs on them see it, and some run elsewhere.
+        let jobs = options.run(|| crate::sync::run_all((0..4).map(|_| || (std::thread::current().id(), crate::asked_xz_memory())).collect()));
+        let indexed = options.run(|| {
+            parallel(16, 4, |_| {
+                // Long enough that the workers take some.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                (std::thread::current().id(), crate::asked_xz_memory())
+            })
+        });
+        for on in [jobs, indexed] {
+            assert!(on.iter().any(|&(thread, _)| thread != std::thread::current().id()));
+            assert!(on.iter().all(|&(_, memory)| memory == 12 << 20), "{on:?}");
+        }
+        seen(&|| {
+            let mut back = Vec::new();
+            decode_stream(&base, &delta[..], &mut back, options).unwrap();
+            assert!(back == new);
+        });
+        seen(&|| assert!(crate::decode_with(&base, &delta, options).unwrap() == new));
     }
 
     /// The stream encoder's limits ([`crate::Limits`]) change what it writes: no expanded entry

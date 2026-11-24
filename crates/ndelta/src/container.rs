@@ -2658,7 +2658,9 @@ fn decode_body(
 ) -> Result<Vec<u8>, Error> {
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
-    let xz_memory = crate::asked_more()[1];
+    let xz_memory = crate::asked_xz_memory();
+    #[cfg(all(test, feature = "std"))]
+    SEEN_XZ_MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((std::thread::current().id(), xz_memory));
     let mut base_streams = streams(base, scan, threads, None, skips);
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
@@ -2796,6 +2798,10 @@ fn trace_piece(kind: Kind, these: &[u8], rest: &[u8]) {
         _ => {}
     }
 }
+
+/// The xz memory each container decode saw, and on which thread (tests).
+#[cfg(all(test, feature = "std"))]
+pub(crate) static SEEN_XZ_MEMORY: std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// The stream of a piece of kind `kind` rebuilt from its plain text and its own bytes (in new
 /// data of `new_len` bytes; `base` and `places` for those that guess from or follow the base's).

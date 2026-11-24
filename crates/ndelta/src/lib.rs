@@ -802,24 +802,45 @@ pub(crate) fn decode_cores() -> usize {
 std::thread_local! {
     // The decode threads asked for ([`DecodeOptions::threads`]) by the decode this thread runs
     // or works for ([`ThreadsScope`]); 0: by the work.
-    static DECODE_THREADS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
-    // The decoded bytes a stream decoder holds ahead of its writing and the memory for more
-    // threads rebuilding an xz stream, as the decode this thread runs asked
-    // ([`DecodeOptions::stream_ahead`], [`DecodeOptions::xz_memory`]); read on this thread and
-    // passed down from it.
-    static DECODE_MORE: core::cell::Cell<[usize; 2]> = const { core::cell::Cell::new(DECODE_MORE_DEFAULT) };
+    // With them, in the high 32 bits, the memory for more threads rebuilding an xz stream in MiB
+    // ([`DecodeOptions::xz_memory`]; all ones: any): one value, which the threads a decode starts
+    // copy as they did the threads alone.
+    static DECODE_THREADS: core::cell::Cell<u64> = const { core::cell::Cell::new(ASKED_DEFAULT) };
+    // The decoded bytes a stream decoder holds ahead of its writing, as the decode this thread
+    // runs asked ([`DecodeOptions::stream_ahead`]): read on that thread only.
+    static DECODE_AHEAD_ASKED: core::cell::Cell<usize> = const { core::cell::Cell::new(DECODE_AHEAD) };
 }
 
-/// [`DECODE_MORE`]'s defaults.
-const DECODE_MORE_DEFAULT: [usize; 2] = [DECODE_AHEAD, limits::XZ_MEMORY];
+/// [`asked`] where nothing was asked: threads by the work, 1 GiB for xz threads.
+const ASKED_DEFAULT: u64 = (XZ_MEMORY_MIB as u64) << 32;
 
-/// The stream read-ahead and xz threading memory the decode this thread runs asked for.
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
-pub(crate) fn asked_more() -> [usize; 2] {
+/// [`limits::XZ_MEMORY`] in MiB.
+#[allow(clippy::cast_possible_truncation)] // 1024
+const XZ_MEMORY_MIB: u32 = (limits::XZ_MEMORY >> 20) as u32;
+
+/// The decode threads and xz memory the decode this thread runs or works for asked for, as one
+/// value (`DECODE_THREADS`): the threads in the low 32 bits (0: by the work).
+#[cfg_attr(not(feature = "std"), allow(clippy::missing_const_for_fn))]
+pub(crate) fn asked() -> u64 {
     #[cfg(feature = "std")]
-    return DECODE_MORE.get();
+    return DECODE_THREADS.get();
     #[cfg(not(feature = "std"))]
-    DECODE_MORE_DEFAULT
+    ASKED_DEFAULT
+}
+
+/// The memory for more threads rebuilding an xz stream that decode asked for, bytes
+/// (`usize::MAX`: any).
+#[cfg_attr(not(feature = "containers"), allow(dead_code))]
+pub(crate) fn asked_xz_memory() -> usize {
+    let mib = asked() >> 32;
+    if mib == u64::from(u32::MAX) { usize::MAX } else { usize::try_from(mib << 20).unwrap_or(usize::MAX) }
+}
+
+/// The decoded bytes a stream decoder may hold ahead of its writing, as the decode this thread
+/// runs asked.
+#[cfg(feature = "std")]
+pub(crate) fn asked_ahead() -> usize {
+    DECODE_AHEAD_ASKED.get()
 }
 
 /// Decoded segments a stream decoder holds ahead of its writing, beyond one a thread: about this
@@ -829,34 +850,33 @@ pub(crate) fn asked_more() -> [usize; 2] {
 const DECODE_AHEAD: usize = 64 << 20;
 
 /// The decode threads asked for by the decode this thread runs or works for (0: by the work).
+#[allow(clippy::cast_possible_truncation)] // the low 32 bits
 pub(crate) fn asked_threads() -> usize {
-    #[cfg(feature = "std")]
-    return DECODE_THREADS.get();
-    #[cfg(not(feature = "std"))]
-    0
+    asked() as u32 as usize
 }
 
 /// While it lives, this thread's decodes use the threads `threads` asks for
 /// ([`DecodeOptions::threads`]); a decode sets it, and the threads it starts set it to the same.
-pub(crate) struct ThreadsScope(#[cfg_attr(not(feature = "std"), allow(dead_code))] usize);
+pub(crate) struct ThreadsScope(#[cfg_attr(not(feature = "std"), allow(dead_code))] u64);
 
 impl ThreadsScope {
-    pub(crate) fn new(threads: usize) -> Self {
+    /// For `asked` as [`asked`] gives it.
+    pub(crate) fn new(asked: u64) -> Self {
         #[cfg(feature = "std")]
-        return Self(DECODE_THREADS.replace(threads));
+        return Self(DECODE_THREADS.replace(asked));
         #[cfg(not(feature = "std"))]
-        Self(threads)
+        Self(asked)
     }
 }
 
-/// [`DECODE_MORE`] as it was, set back when dropped.
+/// `DECODE_AHEAD_ASKED` as it was, set back when dropped.
 #[cfg(feature = "std")]
-struct MoreScope([usize; 2]);
+struct AheadScope(usize);
 
 #[cfg(feature = "std")]
-impl Drop for MoreScope {
+impl Drop for AheadScope {
     fn drop(&mut self) {
-        DECODE_MORE.set(self.0);
+        DECODE_AHEAD_ASKED.set(self.0);
     }
 }
 
@@ -880,8 +900,10 @@ impl Drop for ThreadsScope {
 pub struct DecodeOptions {
     max_output: usize,
     threads: usize,
-    /// [`DecodeOptions::stream_ahead`] and [`DecodeOptions::xz_memory`].
-    more: [usize; 2],
+    /// [`DecodeOptions::stream_ahead`].
+    ahead: usize,
+    /// [`DecodeOptions::xz_memory`], MiB (all ones: any).
+    xz_mib: u32,
 }
 
 impl Default for DecodeOptions {
@@ -894,7 +916,7 @@ impl DecodeOptions {
     /// Any size, threads by the work.
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_output: usize::MAX, threads: 0, more: DECODE_MORE_DEFAULT }
+        Self { max_output: usize::MAX, threads: 0, ahead: DECODE_AHEAD, xz_mib: XZ_MEMORY_MIB }
     }
 
     /// Refuse deltas that would rebuild more than `bytes` (the delta's own output, or a version
@@ -931,16 +953,23 @@ impl DecodeOptions {
     /// cores with uneven segments more can keep threads busy, at that much more memory.
     #[must_use]
     pub const fn stream_ahead(self, bytes: Option<usize>) -> Self {
-        Self { more: [unlimited(bytes), self.more[1]], ..self }
+        Self { ahead: unlimited(bytes), ..self }
     }
 
     /// Memory for more threads rebuilding an xz stream (default 1 GiB; `None`: any): at the
     /// xz tools' high presets each takes some 700 MiB, so the default rebuilds `xz -9`
-    /// streams on one thread. The output is the same on any number of threads.
-    /// [`Limits::xz_memory`] is the encoder's.
+    /// streams on one thread. The output is the same on any number of threads. Kept in whole
+    /// MiB; it applies to the decode's own threads too (a container inside a streamed archive's
+    /// entry, versions of a history). [`Limits::xz_memory`] is the encoder's.
     #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // checked
     pub const fn xz_memory(self, bytes: Option<usize>) -> Self {
-        Self { more: [self.more[0], unlimited(bytes)], ..self }
+        let mib = match bytes {
+            Some(b) if ((b >> 20) as u64) < u32::MAX as u64 => (b >> 20) as u32,
+            Some(_) => u32::MAX - 1,
+            None => u32::MAX,
+        };
+        Self { xz_mib: mib, ..self }
     }
 
     /// The most output to accept.
@@ -950,9 +979,11 @@ impl DecodeOptions {
 
     /// Runs `f` with this thread's decodes using the threads asked for.
     pub(crate) fn run<T>(self, f: impl FnOnce() -> T) -> T {
-        let _scope = ThreadsScope::new(self.threads);
+        // The threads' full range on 32-bit targets (more than 2^32 on 64-bit: as many).
+        let threads = u32::try_from(self.threads).unwrap_or(u32::MAX);
+        let _scope = ThreadsScope::new(u64::from(threads) | u64::from(self.xz_mib) << 32);
         #[cfg(feature = "std")]
-        let _more = MoreScope(DECODE_MORE.replace(self.more));
+        let _ahead = AheadScope(DECODE_AHEAD_ASKED.replace(self.ahead));
         f()
     }
 }
