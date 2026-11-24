@@ -17,7 +17,7 @@ const MIN_RUN: usize = 256;
 const MIN_PLAIN: usize = MIN_RUN / 4 * 3;
 /// The layer is tried when the new data has at least this many characters in runs that look
 /// encoded ([`looks_encoded`]) and that the base does not hold as they are, and they are at
-/// least 1 / `MIN_SHARE` of it. Trying costs a second whole encode. Where the layer paid
+/// least 1 / `share` of it ([`crate::Limits::base64_share`], default 32). Trying costs a second whole encode. Where the layer paid
 /// (notebooks, SVG images; 392 pairs, level 3) such runs were 15-100% of the new data; in
 /// executables and large JSON at most 0.6%, and their 1-8% "gains" came from shifted segment
 /// boundaries (yq: +-6% from zero padding alone). Runs the base holds as they are cost the plain
@@ -25,7 +25,6 @@ const MIN_PLAIN: usize = MIN_RUN / 4 * 3;
 /// 48 whose encoded runs were all in the base lost with it (bip-0174: 34 against 358 bytes),
 /// and all 49 wins had 6-3,092 KB of runs the base did not hold.
 const MIN_TOTAL: usize = 4096;
-const MIN_SHARE: usize = 32;
 /// Bits per character (order 0) from which a run looks like encoded data: base64 of binary
 /// data is near 6 (notebooks 5.7-6.0, SVG images 5.9, JSON 5.4-6.0), while the string tables
 /// of executables that happen to be canonical base64 (`StructPtrHeadOmitEmpty...`, lists of
@@ -373,11 +372,11 @@ const SAMPLE_BLOCK: usize = 4096;
 const SAMPLE_STRIDE: usize = 1 << 16;
 
 /// Whether `data` may have enough base64 for the layer: false when blocks sampled from large
-/// data hold less than half of `1 / MIN_SHARE` in stretches of `SAMPLE_STRETCH` characters.
+/// data hold less than half of `1 / share` in stretches of `SAMPLE_STRETCH` characters.
 /// Finding runs reads every byte on one thread before the encode (about 0.5 GB/s on text);
 /// where the layer paid, encoded runs were at least 15% of the data, elsewhere below 1%.
-fn may_have_enough(data: &[u8]) -> bool {
-    if data.len() < SAMPLE_FROM {
+fn may_have_enough(data: &[u8], share: usize) -> bool {
+    if data.len() < SAMPLE_FROM || share == usize::MAX {
         return true;
     }
     let (mut sampled, mut inside) = (0, 0);
@@ -398,7 +397,7 @@ fn may_have_enough(data: &[u8]) -> bool {
             inside += stretch;
         }
     }
-    inside * 2 * MIN_SHARE >= sampled
+    inside.saturating_mul(2).saturating_mul(share) >= sampled
 }
 
 /// The bytes a run can hold: characters, padding and the separators'.
@@ -474,13 +473,14 @@ pub(crate) struct Plan {
     base_runs: Vec<Run>,
 }
 
-/// The runs of `base` and `new` if `new` has enough encoded runs the base does not hold.
-pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
+/// The runs of `base` and `new` if `new` has enough encoded runs the base does not hold: at
+/// least 1 / `share` of it ([`crate::Limits::base64_share`]; `usize::MAX`: any share).
+pub(crate) fn plan(base: &[u8], new: &[u8], share: usize) -> Option<Plan> {
     // The runs are part of `new`.
-    if new.len() < MIN_TOTAL || !may_have_enough(new) || !may_reach(new, MIN_TOTAL.max(new.len() / MIN_SHARE)) {
+    if new.len() < MIN_TOTAL || !may_have_enough(new, share) || !may_reach(new, MIN_TOTAL.max(new.len() / share)) {
         return None;
     }
-    let enough = |chars: usize| chars >= MIN_TOTAL && chars >= new.len() / MIN_SHARE;
+    let enough = |chars: usize| chars >= MIN_TOTAL && chars >= new.len() / share;
     let new_runs = runs(new);
     let encoded: Vec<&[u8]> = new_runs
         .iter()
@@ -794,7 +794,7 @@ mod tests {
         };
         let (base, new) = (doc(&image, "first"), doc(&changed, "second"));
         let options = Options::level(3);
-        let layered = encode_planned(&base, &new, &plan(&base, &new).unwrap(), options.base64(false));
+        let layered = encode_planned(&base, &new, &plan(&base, &new, crate::limits::BASE64_SHARE).unwrap(), options.base64(false));
         assert_eq!(layered[0], BASE64_BYTE);
         assert_eq!(decoded_len(&layered), Ok(new.len()));
         assert_eq!(decode(&base, &layered, usize::MAX, &mut crate::codec::Spare::default()).unwrap(), new);

@@ -67,6 +67,9 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `history_window(Option<usize>)` | `None` (all given) | Earlier versions considered besides the one before (`Some(0)`: only the one before; `None`: all). Bounds encode time and memory; also caps `Chain` retention. |
 | `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
 | `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
+| `limits(Limits)` | `Limits::new()` | The encoder's size and memory limits (see [`Limits`](#limits)). |
+| `max_slowdown(Option<u16>)` | the level's: `125` at levels 1–3, `150` at 4, `400` at 5, `1000` at 6 | Cap on modelled decoding time, percent of the fastest candidate's (at least `100`; `None`: no cap). The cap only refuses: levels 1–3 also price a slower coding against its size, and that price stays. Size first at any decoding cost: level 5 or 6 with `None`. |
+| `big_streams(bool)` | `false` | Container streams up to 4 GiB of plain text, 4 GiB in all (else 256 MiB and 1 GiB); more memory when encoding and decoding. |
 | `containers(bool)` | `true` | Permit gzip, zip, PNG, PDF stream expansion (`containers` feature). |
 | `corrections(bool)` | `true` | Permit non-zlib deflate rebuild via corrections (`corrections` feature). |
 | `xz(bool)` | `true` | Permit xz expansion (`xz` feature; level 6, or levels 4–5 with `xz_high(true)`). |
@@ -78,6 +81,27 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `base64(bool)` | `true` | Permit long base64 run decoding from level 2 (`base64` feature). |
 | `words(bool)` | `level >= 5` | Permit base-vocabulary text rewriting at levels 5–6 (`words` feature). |
 | `cm(bool)` | `true` | Permit context-mixing literals at level 6 (`cm` feature). |
+
+## `Limits`
+
+`Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Default` (`Limits::new()`). Every limit bounds encoding time or memory; none is needed by the format. Builders taking `Option` accept `None` for no limit; the others take a value in a range and clamp to it. `pub fn set(self, name: &str, value: Option<u64>) -> Result<Self, LimitError>` sets a limit by name (`LimitError::Unknown`, `OutOfRange`, `NotRemovable`); `Limits::ALL: &[Limit]` lists each name, default, range, whether it is a size, and whether `None` is taken.
+
+| Builder method (`set` name) | Default | Range | Bounds |
+| --- | --- | --- | --- |
+| `suffix_array_max(usize)` (`suffix-array-max`) | 256 MiB | 1 MiB – 1 GiB − 1 (whole MiB) | Levels 4–6: suffix array over base and new data together up to this size (about 10 bytes of memory per byte at its peak). |
+| `suffix_array_budget(Option<usize>)` (`suffix-array-budget`) | 96 MiB | any, `None` | Inside an expanded layer: the suffix array covers the input's size plus this. |
+| `index_bits(u32)` (`index-bits`) | 26 | 16 – 30 | Hashed index tables hold `2^N` positions (4 bytes each); larger inputs are indexed more sparsely from twice that size. |
+| `stream_window(Option<usize>)` (`stream-window`) | 2 GiB | ≥ 1 MiB, `None` | Stream encoder: base indexed whole up to this size, else a window this large around the new data. |
+| `stream_segment_log(u32)` (`stream-segment-log`) | 23 (8 MiB) | 16 – 30 | Stream encoder: segments of `2^N` bytes; new data under two segments is coded in memory. |
+| `archive_stream_from(Option<usize>)` (`archive-stream-from`) | 1 GiB | any, `None` (never) | Archives in memory this large with a changed entry the stream encoder can group are coded by it. |
+| `one_stream_max(Option<usize>)` (`one-stream-max`) | 32 MiB | any, `None` | Binary data up to this size may be parsed as one stream (decodes on one thread). |
+| `self_stream_max(Option<usize>)` (`self-stream-max`) | 8 MiB | any, `None` | Level 3: self-repeating binary data up to this size as one stream. |
+| `random_parse_max(Option<usize>)` (`random-parse-max`) | 8 MiB | any, `None` | Levels 5–6: random-looking data the base does not match is searched in full up to this size. |
+| `archive_max_plain(u64)` (`archive-max-plain`) | 2 GiB | 0 – 4 GiB | Stream encoder: changed zip entries expanded up to this plain size (about 4 bytes of memory per byte). |
+| `corrections_full_max(Option<usize>)` (`corrections-full-max`) | 8 MiB | any, `None` | Non-zlib deflate streams up to this plain size get the best three settings coded in full and loose following. |
+| `deflate_analysis_max(Option<usize>)` (`deflate-analysis-max`) | 256 MiB | any, `None` | With `big_streams`: deflate streams beyond this plain size get only zlib's settings read from the stream. |
+| `xz_memory(Option<usize>)` (`xz-memory`) | 1 GiB | any, `None` | Memory for more threads when rebuilding xz streams (about 700 MiB a thread at the high presets); same output on any count. |
+| `base64_share(Option<usize>)` (`base64-share`) | 32 | ≥ 1, `None` | Base64 layer tried where base64 runs are at least `1/N` of the new data (and 4 KiB). |
 
 ## `DecodeOptions`
 

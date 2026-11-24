@@ -1,6 +1,6 @@
 //! Streaming encode and decode, for new data too large to hold in memory.
 //!
-//! A base up to `BASE_WINDOW` bytes is indexed once, in full, before any new data is read,
+//! A base up to `Limits::stream_window` bytes is indexed once, in full, before any new data is read,
 //! so every window of the new data can copy from anywhere in it. A larger base is indexed a
 //! window of it at a time, around where a sparse locator finds the new data's windows in it,
 //! so the encoder reads only that part of the base (and the page cache holds it). The new
@@ -21,12 +21,9 @@ use crate::{
     write_varint,
 };
 
-/// Each streamed segment covers `1 << STREAM_SEGMENT_LOG` bytes of new data: as in memory,
-/// enough windows to keep every thread busy, and each picks its own layout (in tests 1 MiB).
-const STREAM_SEGMENT_LOG: u32 = if cfg!(test) { 20 } else { 23 };
-
-/// New data shorter than this is not streamed: [`encode_stream`] codes it in memory.
-pub(crate) const MIN_STREAMED: usize = 2 << STREAM_SEGMENT_LOG;
+// Each streamed segment covers `2^Limits::stream_segment_log` bytes of new data: as in memory,
+// enough windows to keep every thread busy, and each picks its own layout (in tests 1 MiB).
+// New data shorter than two segments is not streamed: `encode_stream` codes it in memory.
 
 fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
@@ -108,9 +105,8 @@ impl<'a> Source<'a, '_> {
     }
 }
 
-/// Bases up to this size are indexed whole; larger ones a window this large at a time, and at
-/// least `ROUNDS_PER_WINDOW` rounds of new data (in tests 8 MiB, so small inputs take that path).
-const BASE_WINDOW: usize = if cfg!(test) { 1 << 23 } else { 1 << 31 };
+/// Bases up to [`crate::Limits::stream_window`] are indexed whole; larger ones a window this
+/// large at a time, and at least `ROUNDS_PER_WINDOW` rounds of new data.
 const ROUNDS_PER_WINDOW: usize = 4;
 
 /// Where the windows of new data lie in a base too large to index whole: 32-byte blocks of
@@ -352,6 +348,8 @@ struct Walker<'a> {
     /// A local header the segments read so far end in the middle of.
     waiting: Option<usize>,
     segment: usize,
+    /// Plain text an expanded entry may have ([`crate::Limits::archive_max_plain`]).
+    max_plain: u64,
     groups: VecDeque<Group>,
 }
 
@@ -359,11 +357,10 @@ struct Walker<'a> {
 /// lose little (in tests 4 KiB).
 const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 
-/// Plain text an expanded archive entry may have: the group is coded in memory, at about 4 bytes
-/// per byte of plain text (both plain texts, then the in-memory delta of one against the other):
-/// the 1.7 GB kernel tar of a 7 GB deflate zip peaked at 6.7 GB (its decode at 4.4 GB). Larger
-/// entries stay compressed until entries are expanded segment by segment.
-const ARCHIVE_MAX_PLAIN: u64 = 2 << 30;
+// Plain text an expanded archive entry may have: [`crate::Limits::archive_max_plain`]; the group
+// is coded in memory, at about 4 bytes per byte of plain text (both plain texts, then the
+// in-memory delta of one against the other). Larger entries stay compressed until entries are
+// expanded segment by segment.
 
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], options: Options) -> Self {
@@ -377,7 +374,8 @@ impl<'a> Walker<'a> {
             next: (!by_name.is_empty()).then_some(0),
             waiting: None,
             by_name,
-            segment: 1 << STREAM_SEGMENT_LOG,
+            segment: 1 << options.limits.stream_segment_log,
+            max_plain: options.limits.archive_max_plain,
             groups: VecDeque::new(),
         }
     }
@@ -446,7 +444,7 @@ impl<'a> Walker<'a> {
         let old = self.by_name.get(&entry.name).or_else(|| self.in_order.get(self.index))?;
         let changed = old.crc != entry.crc || old.compressed != entry.compressed;
         let fits = matches!(entry.method, 0 | 8) && matches!(old.method, 0 | 8) && entry.compressed >= ARCHIVE_MIN
-            && entry.size <= ARCHIVE_MAX_PLAIN && old.size <= ARCHIVE_MAX_PLAIN;
+            && entry.size <= self.max_plain && old.size <= self.max_plain;
         if !changed || !fits {
             return None;
         }
@@ -867,10 +865,11 @@ fn encode_stream_from(
     options: Options,
 ) -> io::Result<u64> {
     let _large = encode::LargeSpares::on();
-    let segment = 1usize << STREAM_SEGMENT_LOG;
+    let log = options.limits.stream_segment_log;
+    let segment = 1usize << log;
     let total =
         usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    if total < MIN_STREAMED {
+    if total < options.limits.min_streamed() {
         let data = match whole {
             Some(whole) => whole.to_vec(),
             None => read_window(&mut new, total)?,
@@ -889,12 +888,12 @@ fn encode_stream_from(
     let cfg = options.tuned().config();
     // Research (core round 33): the window and the rounds a window holds can be made small
     // (`NDT_STREAMWIN` bytes, `NDT_STREAMROUNDS`), so that a small base takes the located path.
-    let base_window = crate::tune::get("STREAMWIN", BASE_WINDOW);
+    let base_window = crate::tune::get("STREAMWIN", options.limits.stream_window);
     let span = base_window.max(crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW) * plan * segment);
     let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);
-    write_varint(&mut head, u64::from(STREAM_SEGMENT_LOG));
+    write_varint(&mut head, u64::from(log));
     out.write_all(&head)?;
     let mut written = head.len() as u64;
     // Workers live for the whole stream: each keeps its spare index tables (a segment's
@@ -1894,6 +1893,55 @@ mod tests {
         let options = Options::default().threads(2);
         assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
+    }
+
+    /// The stream encoder's limits ([`crate::Limits`]) change what it writes: no expanded entry
+    /// past `archive_max_plain`, archives in memory not streamed without `archive_stream_from`,
+    /// other segment sizes, a windowed base past `stream_window`.
+    #[test]
+    #[cfg(feature = "containers")]
+    #[allow(clippy::manual_assert_eq)] // the data is megabytes
+    fn stream_limits_change_the_stream() {
+        use crate::Limits;
+        let (left, right) = (noise(3 << 20, 4), noise(2 << 20, 5));
+        let old_text = text(60_000, 6);
+        let mut new_text = old_text.clone();
+        new_text.splice(700_000..700_000, b"inserted words\n".iter().copied());
+        let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, true), ("right.bin", &right, false)]);
+        let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
+        let encode = |limits: Limits| {
+            let mut delta = Vec::new();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(limits)).unwrap();
+            let mut back = Vec::new();
+            decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
+            assert!(back == new);
+            delta
+        };
+        let default = encode(Limits::new());
+        let unexpanded = encode(Limits::new().archive_max_plain(1 << 20));
+        assert!(default.len() * 20 < unexpanded.len(), "{} vs {}", default.len(), unexpanded.len());
+        let larger = encode(Limits::new().stream_segment_log(21));
+        assert!(larger != default);
+        let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(limits));
+        assert!(in_memory(Limits::new()) == default);
+        let whole = in_memory(Limits::new().archive_stream_from(None));
+        assert!(whole != default);
+        assert!(crate::decode(&base, &whole).unwrap() == new);
+        // Segments of 64 KiB: rounds of new data span 2 MiB; a 1 MiB window then places windows
+        // of the 6 MiB base around it, where the whole base is indexed by default.
+        let small = Limits::new().stream_segment_log(16);
+        let mut text_base = text(100_000, 9);
+        text_base.truncate(6 << 20);
+        let mut text_new = text_base.clone();
+        text_new.splice(4_000_000..4_000_000, b"a few new words\n".iter().copied());
+        text_new.extend_from_slice(&text_base[..300_000]);
+        let streamed = |limits: Limits| {
+            let mut delta = Vec::new();
+            encode_stream(&text_base, &text_new[..], text_new.len() as u64, &mut delta, Options::level(1).threads(2).limits(limits)).unwrap();
+            assert!(crate::decode(&text_base, &delta).unwrap() == text_new);
+            delta
+        };
+        assert!(streamed(small) != streamed(small.stream_window(Some(1 << 20))));
     }
 
     /// An ELF64 image: a RELA table of `(offset, addend)` entries, `filler`, the section headers.

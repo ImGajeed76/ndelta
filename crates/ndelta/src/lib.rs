@@ -113,6 +113,8 @@ mod soft;
 mod dict;
 mod fast_words;
 mod sa;
+mod limits;
+pub use limits::{Limit, LimitError, Limits};
 #[cfg(feature = "std")]
 mod stream;
 mod math;
@@ -1068,6 +1070,13 @@ pub struct Options {
     pub(crate) history_window: usize,
     pub(crate) history_bytes: usize,
     pub(crate) history_refs: usize,
+    /// The size and memory limits ([`Options::limits`]).
+    pub(crate) limits: Limits,
+    /// The cap on modelled decoding time, percent of the fastest candidate's ([`Options::max_slowdown`]):
+    /// `None` the level's, `Some(0)` none.
+    max_slowdown: Option<u16>,
+    /// How many times as far the parser searches ([`Options::search_depth`]; 1: the level's).
+    search_depth: u8,
     /// Whether the delta carries a check value of the new data ([`check`]).
     pub(crate) check: bool,
     /// Offers native dictionary words at identifier parts, including in lower-level trials.
@@ -1133,6 +1142,9 @@ impl Options {
             history_window: usize::MAX,
             history_bytes: history::DEFAULT_HISTORY_BYTES,
             history_refs: history::DEFAULT_HISTORY_REFS,
+            limits: Limits::new(),
+            max_slowdown: None,
+            search_depth: 1,
             word_parts: level == 5,
             text: false,
             outer_work: 0,
@@ -1259,6 +1271,55 @@ impl Options {
         Self { history_refs: unlimited(n), ..self }
     }
 
+    /// Whether the container layer may expand streams of up to 4 GiB of plain text, 4 GiB over
+    /// all (the format's big-streams flag), rather than 256 MiB and 1 GiB over all (default
+    /// `false`): large compressed streams then shrink to the delta of their contents, at up to
+    /// a few times their plain size in memory, while encoding and while decoding. The stream
+    /// encoder sets it for the zip entries it expands ([`Limits::archive_max_plain`]); an
+    /// archive encoded with it is coded in memory whatever its size
+    /// ([`Limits::archive_stream_from`] does not apply).
+    #[must_use]
+    pub const fn big_streams(self, big_streams: bool) -> Self {
+        Self { big_streams, ..self }
+    }
+
+    /// The parser searches `depth` times as far as the level does (1 to 16, clamped; default
+    /// 1): more ways in its hashed indexes, more suffix array candidates, a longer match before
+    /// it stops looking, more misses before it skips ahead. Encoding takes up to about that many
+    /// times as long and the index tables' ways that much memory each; deltas become slightly
+    /// smaller on repetitive data, and decode as fast.
+    #[must_use]
+    pub const fn search_depth(self, depth: u8) -> Self {
+        let depth = if depth == 0 { 1 } else if depth > 16 { 16 } else { depth };
+        Self { search_depth: depth, ..self }
+    }
+
+    /// The encoder's size and memory limits ([`Limits`]; default [`Limits::new`]): each bounds
+    /// encoding time or memory, and can be raised or removed.
+    #[must_use]
+    pub const fn limits(self, limits: Limits) -> Self {
+        Self { limits, ..self }
+    }
+
+    /// The cap on a delta's decoding time: a smaller coding (context mixing, approximate copies,
+    /// a layer, one stream rather than segments) is taken only where its modelled decoding time
+    /// is at most `percent` of the fastest candidate's (at least 100). `None` takes it whatever
+    /// its decoding time. Default: the level's cap, 125 at levels 1-3 (decoding speed first),
+    /// 150 at level 4, 400 at level 5 and 1000 at level 6.
+    ///
+    /// The cap only refuses: at levels 1-3 a slower coding must also pay for its time in size,
+    /// at a price that defines those levels and stays. For size first whatever the decoding
+    /// time, take level 5 or 6 with no cap.
+    #[must_use]
+    pub const fn max_slowdown(self, percent: Option<u16>) -> Self {
+        let cap = match percent {
+            Some(p) if p < 100 => 100,
+            Some(p) => p,
+            None => 0,
+        };
+        Self { max_slowdown: Some(cap), ..self }
+    }
+
     /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
     /// without it level 6 codes them as level 5 does, decoding faster). Off for receivers
     /// built without `cm`.
@@ -1367,12 +1428,21 @@ impl Options {
     }
 
     fn config(self) -> encode::Config {
-        let cfg = encode::Config::level(self.level).with_word_parts(self.word_parts).with_outer_work(self.outer_work).with_expansion(self.expanded_from);
+        let cfg = encode::Config::level(self.level)
+            .with_limits(&self.limits)
+            .with_word_parts(self.word_parts)
+            .with_outer_work(self.outer_work)
+            .with_expansion(self.expanded_from, self.limits.suffix_array_budget);
         let cfg = if self.single { cfg.single() } else { cfg };
         let cfg = if self.fallback { cfg.fallback() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };
-        if self.order2 { cfg.with_text_order2() } else { cfg }
+        let cfg = if self.order2 { cfg.with_text_order2() } else { cfg };
+        let cfg = if self.search_depth > 1 { cfg.with_search_depth(usize::from(self.search_depth)) } else { cfg };
+        match self.max_slowdown {
+            Some(cap) => cfg.with_slowdown_cap(cap),
+            None => cfg,
+        }
     }
 }
 
@@ -2019,7 +2089,7 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     if !options.base64 || options.tuned().level < 2 {
         return None;
     }
-    let runs = base64::plan(base, new)?;
+    let runs = base64::plan(base, new, options.limits.base64_share)?;
     let inner = options.base64(false);
     // Both deltas at once, as for fonts (notebooks took 3.25x the time with the layer).
     let level = options.tuned().level;
@@ -2032,21 +2102,15 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     Some(if layered.len() < plain.len() { layered } else { plain })
 }
 
-/// Archives at least this large whose changed entries the stream encoder codes as groups
-/// ([`stream::plans_groups`]) are encoded by it in memory too: the group codes the changed
-/// entry against its counterpart alone, where the whole-input parse thins its index over all
-/// the others: a 5 GB stored zip whose 1.7 GB kernel tar changed took 4,555,312 bytes in memory
-/// and takes 3,871,120 (the tars alone 3,879,240), CPU 75 -> 55 s, peak heap 1.4 -> 5.5 GB (the
-/// entry on both sides). Smaller archives are not measured; `NDT_ARCHSTREAM` sets the size.
-#[cfg(feature = "std")]
-const ARCHIVE_STREAM_FROM: usize = if cfg!(test) { 1 << 22 } else { 1 << 30 };
-
-/// The stream encoder's delta of an archive [`ARCHIVE_STREAM_FROM`] or larger with a changed
+/// The stream encoder's delta of an archive [`Limits::archive_stream_from`] or larger (the
+/// group codes the changed entry against its counterpart alone, where the whole-input parse
+/// thins its index over all the others; smaller archives are not measured; `NDT_ARCHSTREAM`
+/// sets the size) with a changed
 /// entry it codes as a group, else `None`. Groups' own encodes (`big_streams`) never stream.
 #[cfg(feature = "std")]
 fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    let from = tune::get("ARCHSTREAM", ARCHIVE_STREAM_FROM);
-    if new.len() < from.max(stream::MIN_STREAMED) || options.big_streams || !stream::plans_groups(base, new, options) {
+    let from = tune::get("ARCHSTREAM", options.limits.archive_stream_from);
+    if new.len() < from.max(options.limits.min_streamed()) || options.big_streams || !stream::plans_groups(base, new, options) {
         return None;
     }
     let mut out = Vec::new();

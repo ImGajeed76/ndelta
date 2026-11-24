@@ -1074,7 +1074,7 @@ const fn as_guess(t: Token) -> Option<(usize, usize)> {
 /// The make-up of the corrections of `stream` (research).
 #[must_use]
 pub fn stats(stream: &Stream) -> Stats {
-    let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream, &|_| true)[0] };
+    let best = Params { miniz_trees: miniz_trees(stream), ..choose(stream, &|_| true, FULL_TRY_MAX)[0] };
     let mut st = Stats { settings: alloc::format!("{best:?}"), ..Stats::default() };
     encode_inner(stream, best, &mut st);
     st
@@ -1585,7 +1585,7 @@ fn encode_header(e: &mut Encoder, m: &mut Model, trees: &mut Trees, h: &Header, 
 #[allow(clippy::too_many_lines)]
 /// None where, after the first ranking, `pays` says corrections of an estimated size (from
 /// the best's wrong guesses on the short stretches) would not pay.
-fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
+fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Vec<Params> {
     // Stretches spread over the text (a stream can change its ways after its start): short
     // ones to rank the settings, longer ones to pick among the best few.
     let n = stream.plain.len();
@@ -1731,7 +1731,7 @@ fn choose(stream: &Stream, pays: &dyn Fn(usize) -> bool) -> Vec<Params> {
     // short stretches only), ranked on the long ones (a short stream's are all of it: they
     // are left to the full codings).
     let mut finalists: Vec<(usize, Params)> = Vec::new();
-    let kept = if n <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
+    let kept = if n <= full_try_max { FULL_TRIES } else { 1 };
     for p in ranked.iter().take(RANKED).map(|r| r.1).chain(untuned) {
         if !finalists.iter().any(|f| f.1 == p) {
             let w = if n <= SHORT_STREAM { 0 } else { wrong(p, &long, kth_best(&finalists, kept)) };
@@ -1825,19 +1825,27 @@ pub fn corrections_reusing(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>)
 /// (estimated early, before most of the work) would not pay.
 #[must_use]
 pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool) -> Option<Vec<u8>> {
+    corrections_if_up_to(stream, raw, base, pays, FULL_TRY_MAX)
+}
+
+/// As [`corrections_if`], with the full trials (the best few settings coded in full, and loose
+/// following of the base's stream) for streams of up to `full_try_max` bytes of plain text
+/// rather than the default 8 MiB: each try takes a whole pass over the stream.
+#[must_use]
+pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Option<Vec<u8>> {
     // The corrections code a copy's length, not its code: such a stream cannot come back.
     if stream.long_258 {
         return None;
     }
     let dbg = crate::research_switch("NDCHOOSE");
     let miniz_trees = miniz_trees(stream);
-    let finalists: Vec<Params> = choose(stream, pays).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
+    let finalists: Vec<Params> = choose(stream, pays, full_try_max).into_iter().map(|p| Params { miniz_trees, ..p }).collect();
     // A short stream's finalists are all coded (the best `FULL_TRIES` so far in wrong
     // guesses going on to the end); a longer one's best few, each stopped at a quarter more
     // wrong guesses than the best's.
     let n = stream.plain.len();
     let short = n <= SHORT_STREAM;
-    let tries = if short { usize::MAX } else if n <= FULL_TRY_MAX { FULL_TRIES } else { 1 };
+    let tries = full_tries(n, full_try_max);
     let mut best: Option<(Vec<u8>, Params)> = None;
     let mut counts: Vec<(usize, Params)> = Vec::new();
     for p in finalists.into_iter().take(tries) {
@@ -1859,7 +1867,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
         // Guesses from the base pay in decoding time: they are taken where they make the
         // corrections smaller, or where they are many and cost no more than a little. Strict
         // following is tried first; loose following too (the smaller taken) in streams up to
-        // `FULL_TRY_MAX` (in larger ones it was always worse).
+        // the full-trials bound (`FULL_TRY_MAX` by default) (in larger ones it was always worse).
         let most = out.len() + out.len() / FOLLOW_COST + 8;
         let mut chosen: Option<Vec<u8>> = None;
         for way in [STRICT, LOOSE] {
@@ -1875,7 +1883,7 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
                 followed.extend_from_slice(&body);
                 chosen = Some(followed);
             }
-            if st.followed + st.untrusted[0] + st.untrusted[1] == 0 || n > FULL_TRY_MAX {
+            if st.followed + st.untrusted[0] + st.untrusted[1] == 0 || n > full_try_max {
                 break;
             }
         }
@@ -1886,6 +1894,18 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
         }
     }
     (rebuild(&stream.plain, &out).ok()? == raw).then_some(out)
+}
+
+/// How many finalists a stream of `n` bytes of plain text has coded in full: all of a short
+/// stream's, the best `FULL_TRIES` up to `full_try_max`, else the best.
+const fn full_tries(n: usize, full_try_max: usize) -> usize {
+    if n <= SHORT_STREAM {
+        usize::MAX
+    } else if n <= full_try_max {
+        FULL_TRIES
+    } else {
+        1
+    }
 }
 
 /// Whether more of the stream's dynamic blocks have the codes miniz builds than zlib's.
@@ -2415,6 +2435,34 @@ mod tests {
             assert_eq!(rebuild_reusing_with(text, &c, None, 1 << 16, one_by_one).as_ref(), Ok(raw), "stream {k}");
         }
         assert!(ahead_used > 0, "no stream was rebuilt with guesses ahead");
+    }
+
+    /// Streams up to the full-trials bound have their best few settings coded in full, larger
+    /// ones the best only; either way the corrections rebuild the stream.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn full_trials_follow_their_bound() {
+        let mut x = 5u32;
+        let text: Vec<u8> = (0..1_500_000u32)
+            .map(|i| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                if x >> 28 == 0 { (x >> 20) as u8 } else { b"acgtn"[((i / 3 + (x >> 29)) % 5) as usize] }
+            })
+            .collect();
+        let raw = miniz_oxide::deflate::compress_to_vec(&text, 6);
+        let stream = inflate_tokens(&raw, 1 << 24).expect("inflates");
+        let mut lens = Vec::new();
+        for bound in [0, usize::MAX] {
+            let c = corrections_if_up_to(&stream, &raw, None, &|_| true, bound).expect("corrections");
+            assert_eq!(rebuild(&text, &c), Ok(raw.clone()));
+            lens.push(c.len());
+        }
+        assert!(lens[1] <= lens[0], "{lens:?}");
+        let n = stream.plain.len();
+        assert!(n > SHORT_STREAM && n <= FULL_TRY_MAX);
+        assert_eq!((full_tries(n, FULL_TRY_MAX), full_tries(n, 0), full_tries(n, usize::MAX)), (FULL_TRIES, 1, FULL_TRIES));
+        assert_eq!(full_tries(n << 4, FULL_TRY_MAX), 1);
+        assert_eq!(full_tries(n << 4, usize::MAX), FULL_TRIES);
     }
 
     #[test]

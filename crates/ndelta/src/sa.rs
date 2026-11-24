@@ -10,8 +10,9 @@
 use crate::encode::prefetch;
 use crate::prelude::*;
 
-/// About 9 bytes of memory per input byte are needed; larger inputs use hashing only. The
-/// levels may hold the array to less (`Config::sa_max`).
+/// About 9 bytes of memory per input byte are needed; larger inputs use hashing only: the
+/// default of [`crate::Limits::suffix_array_max`]. The levels may hold the array to less
+/// (`Config::sa_max`).
 pub(crate) const MAX_INPUT: usize = 1 << 28;
 
 /// Inputs from this size on start loading a search's lines early ([`SaIndex::prefetch`]):
@@ -273,10 +274,10 @@ impl Drop for SaIndex {
 impl SaIndex {
     /// Builds the index over the base and the new data but the stretches `left` (as
     /// [`unchanged`] finds them, in order), or returns `None` if the input is larger than
-    /// `max_input` (at most [`MAX_INPUT`]).
+    /// `max_input` (at most [`crate::limits::SUFFIX_ARRAY_MAX`], the builder's own bound).
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn build(base: &[u8], new: &[u8], left: &[(usize, usize, usize)], max_input: usize) -> Option<Self> {
-        if base.len() + new.len() > max_input.min(MAX_INPUT) {
+        if base.len() + new.len() > max_input.min(crate::limits::SUFFIX_ARRAY_MAX) {
             return None;
         }
         let mut held = Vec::with_capacity(left.len() + 1);

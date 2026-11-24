@@ -167,7 +167,19 @@ fn split_product<const LEN: usize, const MIN: usize>(product: u64, bits: u32) ->
 /// needed over 1.5 GB (2.2-2.3 GB: 1.9-2.0 MB PDFs expanding to about 177 MB) and now take
 /// 0.45-0.86 GB; plain inputs are not bounded (a coreutils tar, 66 MB, keeps its 2.0 GB and its
 /// delta: a flat 96 MiB made it 4.7-11% larger, texinfo's 11-17%) (LOG hist round 36).
-const SA_BUDGET: usize = 96 << 20;
+pub(crate) const SA_BUDGET: usize = 96 << 20;
+
+/// A size limit in whole MiB as [`Config`] keeps it, `u16::MAX` for none (or 64 GiB and more).
+#[allow(clippy::cast_possible_truncation)]
+const fn mib(bytes: usize) -> u16 {
+    let m = bytes >> 20;
+    if bytes == usize::MAX || m >= u16::MAX as usize { u16::MAX } else { m as u16 }
+}
+
+/// [`mib`]'s size back in bytes (`usize::MAX`: none).
+const fn bytes(mib: u16) -> usize {
+    if mib == u16::MAX { usize::MAX } else { (mib as usize) << 20 }
+}
 
 /// [`crate::sa::MAX_INPUT`] in MiB ([`Config::sa_max_mib`]).
 #[allow(clippy::cast_possible_truncation)]
@@ -178,7 +190,9 @@ const TAG_BITS: u32 = 8;
 
 /// Index tables hold at most `1 << MAX_SLOTS_LOG2` positions (256 MiB at 4 bytes each); larger
 /// inputs overwrite older entries instead of growing memory further.
-const MAX_SLOTS_LOG2: u32 = 26;
+pub(crate) const MAX_SLOTS_LOG2: u32 = 26;
+#[allow(clippy::cast_possible_truncation)]
+const DEFAULT_INDEX_BITS: u8 = MAX_SLOTS_LOG2 as u8;
 
 /// Indexes of at least this many positions are filled by several threads. Below, one
 /// thread was faster: the positions handed over between threads fill buffers as large as the
@@ -192,8 +206,6 @@ const FILL_ROUND: usize = 1 << 24;
 /// go to: (bucket within the range, value).
 type Sorted = Vec<Vec<Vec<(u32, u32)>>>;
 
-/// Bases larger than `1 << HUGE_SHIFT` bytes are indexed proportionally more sparsely.
-const HUGE_SHIFT: u32 = 27;
 
 /// Positions are stored as `u32`, up to this many; longer data is indexed at multiples of a
 /// power of two ([`index_shift`]).
@@ -738,21 +750,22 @@ impl<const LEN: usize, const TAG_MIN: usize> Index<LEN, TAG_MIN> {
 
     /// An empty index for `span` positions of data `len` bytes long, which the parse fills
     /// only where it goes (a target index).
-    fn new(span: usize, ways: usize, len: usize) -> Self {
-        Self::made(span, ways, len, false, true)
+    fn new(span: usize, ways: usize, len: usize, max_log2: u32) -> Self {
+        Self::made(span, ways, len, false, true, max_log2)
     }
 
     /// [`Index::new`], filled whole, with tags if `tags` and the type keeps them.
-    fn with_tags(span: usize, ways: usize, len: usize, tags: bool) -> Self {
-        Self::made(span, ways, len, tags, false)
+    fn with_tags(span: usize, ways: usize, len: usize, tags: bool, max_log2: u32) -> Self {
+        Self::made(span, ways, len, tags, false, max_log2)
     }
 
     /// [`Index::new`] (`sparse`) or [`Index::with_tags`].
-    fn made(span: usize, ways: usize, len: usize, tags: bool, sparse: bool) -> Self {
+    fn made(span: usize, ways: usize, len: usize, tags: bool, sparse: bool, max_log2: u32) -> Self {
         const { assert!(TAG_MIN <= LEN && TAG_MIN <= 8) };
-        // Research (`NDT_SLOTSLOG2`, 8-30): another largest size; at least 256 slots a way.
-        let slots_log2 = crate::tune::get("SLOTSLOG2", MAX_SLOTS_LOG2 as usize).clamp(8, 30);
-        let cap = u32::try_from(slots_log2).unwrap_or(MAX_SLOTS_LOG2).saturating_sub(ways.next_power_of_two().ilog2()).max(8);
+        // At most `2^max_log2` positions ([`crate::Limits::index_bits`]); research
+        // (`NDT_SLOTSLOG2`, 8-30): another largest size; at least 256 slots a way.
+        let slots_log2 = crate::tune::get("SLOTSLOG2", max_log2 as usize).clamp(8, 30);
+        let cap = u32::try_from(slots_log2).unwrap_or(max_log2).saturating_sub(ways.next_power_of_two().ilog2()).max(8);
         let bits = (usize::BITS - span.max(1).leading_zeros()).clamp(8, cap + 1) - 1;
         let size = ways << bits;
         let (mut slots, used, used_mask) = with_spare(|spare| {
@@ -1504,10 +1517,11 @@ type LongIndex = Index<LONG_HASH_LEN, MIN_BASE_COPY>;
 const LONG_HASH_LEN: usize = 16;
 const LONG_STRIDE: usize = 8;
 
-/// The long index's stride over `len` bytes of base: `LONG_STRIDE` up to 512 MiB, beyond that
-/// no more positions than its table holds (more were overwritten, after costing the time).
-const fn long_stride(len: usize) -> usize {
-    let fit = len >> MAX_SLOTS_LOG2;
+/// The long index's stride over `len` bytes of base: `LONG_STRIDE` up to 512 MiB (with tables
+/// of `2^index_bits` positions, the default [`MAX_SLOTS_LOG2`]), beyond that no more positions
+/// than its table holds (more were overwritten, after costing the time).
+const fn long_stride(len: usize, index_bits: u32) -> usize {
+    let fit = len >> index_bits;
     if fit > LONG_STRIDE { fit } else { LONG_STRIDE }
 }
 /// Changed regions of the base from this size on get the long index.
@@ -1576,6 +1590,15 @@ pub(crate) struct Config {
     /// Percent of the fastest candidate's modelled decoding time a coding that
     /// `slowdown_price` weighs may take at most ([`Price::cap`]); 0: no cap.
     slowdown_cap: u16,
+    /// The hashed index tables' largest size, log2 of positions ([`crate::Limits::index_bits`]).
+    index_bits: u8,
+    /// Binary data parsed as one stream up to this size, MiB ([`crate::Limits::one_stream_max`];
+    /// `u16::MAX`: any), and at level 3 self-repeating binary data
+    /// ([`crate::Limits::self_stream_max`]); random-looking data searched in full at levels 5-6
+    /// ([`crate::Limits::random_parse_max`]).
+    one_stream_mib: u16,
+    self_stream_mib: u16,
+    random_parse_mib: u16,
     /// Modelled cycles (thousands) of the decoding around this delta that every coding of it
     /// shares (a layer's own work: the container layer's inflating and rebuilding,
     /// `Options::outer_work`), which the cap counts on both sides: it caps the whole decode.
@@ -1601,14 +1624,14 @@ pub(crate) struct Config {
     adaptive_prices: bool,
     /// Percent by which the fast layout may be larger than the adaptive one and still win;
     /// [`FAST_ALWAYS`]: kept without coding the adaptive one.
-    fast_slack: usize,
+    fast_slack: u16,
     /// Whether this is a lower level's body for a higher level, which keeps the smallest
     /// (`Options::fallback`): the fast/adaptive layout choice by size alone.
     fallback: bool,
     /// Whether the greedy parser looks one position ahead before taking a match.
     lazy: bool,
     /// Percent by which a separated-literal delta may be larger and still be preferred.
-    separate_slack: usize,
+    separate_slack: u16,
     /// Whether the base away from the edits is indexed too.
     far: bool,
     /// Whether long strings of the base are indexed too.
@@ -1887,7 +1910,7 @@ const BINARY_SELF_STREAM: bool = true;
 /// [`Config::binary_self_stream`] applies up to this size of new data: eight of level 2's
 /// segments (level 1's are a quarter of that, decoded on up to four threads; one stream there
 /// decoded the changed pairs of 2-8 MiB 9% slower).
-const SELF_STREAM_MAX: usize = 8 << 20;
+pub(crate) const SELF_STREAM_MAX: usize = 8 << 20;
 
 /// See [`Shared::one_stream`].
 const ONE_STREAM_UNMATCHED: usize = 75;
@@ -1998,11 +2021,12 @@ fn repeats_before(new: &[u8], samples: &[usize], len: usize) -> usize {
 /// `new`, before the window of `segment` bytes they are in: what windows parsed apart cannot
 /// copy. Positions at multiples of 8 are kept in a table, first occurrences only, so a
 /// sample's 16 bytes are found through the 8-byte key at one of its first 8 positions.
-/// (Slots are below the table size; positions below `ONE_STREAM_MAX` fit 32 bits.)
+/// (Slots are below the table size; positions fit 32 bits: longer data, past any default
+/// [`crate::Limits::one_stream_max`], is not measured.)
 #[allow(clippy::cast_possible_truncation)]
 fn self_share(new: &[u8], segment: usize) -> usize {
     let last = new.len().saturating_sub(16);
-    if last == 0 || segment == 0 {
+    if last == 0 || segment == 0 || new.len() >= u32::MAX as usize {
         return 0;
     }
     let key = |p: usize| new[p..].first_chunk::<8>().map_or(0, |k| u64::from_le_bytes(*k));
@@ -2085,7 +2109,7 @@ const TEXT_SA_MIN: usize = 6;
 const TEXT_SA_STRUCTURED: usize = 50;
 /// Binary data larger than this keeps its windows on all threads (one thread parses about
 /// 1 MB/s at that level).
-const ONE_STREAM_MAX: usize = 32 << 20;
+pub(crate) const ONE_STREAM_MAX: usize = 32 << 20;
 
 /// Whether the byte frequencies over a sample of `data` are nearly uniform: at least
 /// `RANDOM_BITS` bits of order-0 entropy per byte (random 1 MiB: 7.99).
@@ -2177,6 +2201,58 @@ impl Config {
         Self { fast_trial: true, ..self }
     }
 
+    /// The same within `limits` ([`crate::Limits`]): the suffix array's bound, the index tables'
+    /// size, and the one-stream and random-data cut-offs.
+    #[allow(clippy::cast_possible_truncation)] // below 1 GiB: 1023 MiB at most; bits at most 30
+    pub(crate) const fn with_limits(self, limits: &crate::Limits) -> Self {
+        Self {
+            sa_max_mib: (limits.suffix_array_max >> 20) as u16,
+            index_bits: limits.index_bits as u8,
+            one_stream_mib: mib(limits.one_stream_max),
+            self_stream_mib: mib(limits.self_stream_max),
+            random_parse_mib: mib(limits.random_parse_max),
+            ..self
+        }
+    }
+
+    /// The index tables' largest size, log2 (tests).
+    #[cfg(test)]
+    pub(crate) fn index_bits(self) -> u32 {
+        self.index_bits.into()
+    }
+
+    /// The one-stream, self-stream and random-parse bounds (tests).
+    #[cfg(test)]
+    pub(crate) const fn stream_maxima(self) -> (usize, usize, usize) {
+        (bytes(self.one_stream_mib), bytes(self.self_stream_mib), bytes(self.random_parse_mib))
+    }
+
+    /// The cap on decoding time (tests).
+    #[cfg(test)]
+    pub(crate) const fn slowdown_cap(self) -> u16 {
+        self.slowdown_cap
+    }
+
+    /// The same searching `depth` times as far ([`crate::Options::search_depth`]): ways in the
+    /// hashed indexes, the suffix array's candidates on each side and steps, the match length
+    /// that ends a search, and the misses before the parser skips ahead.
+    pub(crate) const fn with_search_depth(self, depth: usize) -> Self {
+        Self {
+            base_ways: self.base_ways.saturating_mul(depth),
+            target_ways: self.target_ways.saturating_mul(depth),
+            sa_side: self.sa_side.saturating_mul(depth),
+            sa_steps: self.sa_steps.saturating_mul(depth),
+            nice: self.nice.saturating_mul(depth),
+            skip_after: self.skip_after.saturating_mul(depth),
+            ..self
+        }
+    }
+
+    /// The same with the cap on decoding time `cap` ([`Config::slowdown_cap`], 0: none).
+    pub(crate) const fn with_slowdown_cap(self, cap: u16) -> Self {
+        Self { slowdown_cap: cap, ..self }
+    }
+
     /// The same with words offered at identifier parts.
     pub(crate) fn with_word_parts(self, word_parts: bool) -> Self {
         Self { word_parts: crate::tune::get("WORD_PARTS", usize::from(word_parts)) == 1, ..self }
@@ -2196,14 +2272,14 @@ impl Config {
 
     /// The same for data a layer expanded from `input` bytes of the caller's input (0: the input
     /// itself, [`Options::expanded_from`](crate::Options)): levels 4-6 build the suffix array
-    /// over at most the input and [`SA_BUDGET`] more (down to a MiB). Its memory follows the input's size, as
+    /// over at most the input and `budget` more ([`crate::Limits::suffix_array_budget`], down to a MiB). Its memory follows the input's size, as
     /// the hashed indexes' does, and not what a container holds inside it: a 1.9 MB PDF's
     /// images expand to 177 MB, whose array took 2.2 GB. Research: `NDT_SABUDGET` (bytes).
-    pub(crate) fn with_expansion(self, input: usize) -> Self {
+    pub(crate) fn with_expansion(self, input: usize, budget: usize) -> Self {
         if input == 0 || !self.suffix_array {
             return self;
         }
-        let max = input.saturating_add(crate::tune::get("SABUDGET", SA_BUDGET)) >> 20;
+        let max = input.saturating_add(crate::tune::get("SABUDGET", budget)) >> 20;
         Self { sa_max_mib: self.sa_max_mib.min(u16::try_from(max).unwrap_or(u16::MAX)), ..self }
     }
 
@@ -2280,6 +2356,10 @@ impl Config {
                 suffix_array: false,
                 text_suffix_array: false,
                 sa_max_mib: SA_WHOLE_MIB,
+                index_bits: DEFAULT_INDEX_BITS,
+                one_stream_mib: mib(ONE_STREAM_MAX),
+                self_stream_mib: mib(SELF_STREAM_MAX),
+                random_parse_mib: mib(RANDOM_PARSED_MAX),
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 64,
@@ -2394,6 +2474,10 @@ impl Config {
                 suffix_array: false,
                 text_suffix_array: false,
                 sa_max_mib: SA_WHOLE_MIB,
+                index_bits: DEFAULT_INDEX_BITS,
+                one_stream_mib: mib(ONE_STREAM_MAX),
+                self_stream_mib: mib(SELF_STREAM_MAX),
+                random_parse_mib: mib(RANDOM_PARSED_MAX),
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 128,
@@ -2508,7 +2592,7 @@ impl Config {
         c.skip_after = t("SKIP_AFTER", c.skip_after);
         c.greedy = t("GREEDY", usize::from(c.greedy)) == 1;
         c.fast = t("FAST", usize::from(c.fast)) == 1;
-        c.fast_slack = t("FSLACK", c.fast_slack);
+        c.fast_slack = u16::try_from(t("FSLACK", c.fast_slack.into())).unwrap_or(FAST_ALWAYS);
         c.words = t("WORDS", usize::from(c.words)) == 1;
         c.slowdown_price = t("SLOWPRICE", c.slowdown_price);
         c.slowdown_cap = u16::try_from(t("SLOWCAP", c.slowdown_cap.into())).unwrap_or(u16::MAX);
@@ -2516,7 +2600,7 @@ impl Config {
         c.mixed_priced = t("MIXPRICED", usize::from(c.mixed_priced)) == 1;
         c.price_joins = t("PRICEJOINS", usize::from(c.price_joins)) == 1;
         c.lazy = t("LAZY", usize::from(c.lazy)) == 1;
-        c.separate_slack = t("SLACK", c.separate_slack);
+        c.separate_slack = u16::try_from(t("SLACK", c.separate_slack.into())).unwrap_or(u16::MAX);
         c.index_shrink = u8::try_from(t("SHRINK", c.index_shrink.into())).unwrap_or(0);
         c.long = t("LONG", usize::from(c.long)) == 1;
         c.long_target = t("LONG_TARGET", usize::from(c.long_target)) == 1;
@@ -2969,7 +3053,7 @@ impl Near {
             .min(1 << NEAR_SPAN_LOG)
             .min((changed * NEAR_SPAN_CHANGED / dense).max(NEAR_SPAN_MIN));
         Self {
-            index: Index::with_tags(span, 4, base.len(), tags),
+            index: Index::with_tags(span, 4, base.len(), tags, MAX_SLOTS_LOG2),
             touched: vec![0; (base.len() >> NEAR_BLOCK_LOG) / 64 + 1],
             last: [usize::MAX; 2],
             dense,
@@ -4780,13 +4864,13 @@ struct Slide {
 
 impl Slide {
     /// The window from `lo` to `hi`, its base index `dense` apart, as `build_in` filled it.
-    fn new((lo, hi): (usize, usize), dense: usize) -> Self {
+    fn new((lo, hi): (usize, usize), dense: usize, index_bits: u32) -> Self {
         // The first grid position past the last one each index took.
         let next = |stride: usize, len: usize| {
             let last = hi.saturating_sub(len);
             if last < lo { lo } else { lo + ((last - lo) / stride + 1) * stride }
         };
-        let long = long_stride(hi - lo);
+        let long = long_stride(hi - lo, index_bits);
         Self {
             span: hi - lo,
             lo,
@@ -4879,7 +4963,7 @@ impl<'a> Shared<'a> {
             && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
         let region = hi - lo;
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
-        let scale = (window.map_or(base.len(), |(lo, hi)| hi - lo) >> HUGE_SHIFT).max(1);
+        let scale = (window.map_or(base.len(), |(lo, hi)| hi - lo) >> (u32::from(cfg.index_bits) + 1)).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         // At the fast levels, small edits in a large base index the rest of it more sparsely:
         // the far index cost more than the parse (1 MB changelog, 2 KB edit: level 0 encodes
@@ -4905,7 +4989,7 @@ impl<'a> Shared<'a> {
         // Not where the greedy parser takes binary data, which it looks up untagged
         // ([`Index::untagged_bucket_of`]): at the greedy levels binary data is scanned.
         let tags = textual == Some(false) && (cfg.scan || !cfg.greedy);
-        let mut base_index = BaseIndex::with_tags(span >> cfg.index_shrink, cfg.base_ways, base.len(), tags);
+        let mut base_index = BaseIndex::with_tags(span >> cfg.index_shrink, cfg.base_ways, base.len(), tags, cfg.index_bits.into());
         let runs = if base.len() >= BASE_HASH_LEN {
             stepped_runs(first, last, (lo, hi), dense, far)
         } else {
@@ -4922,8 +5006,8 @@ impl<'a> Shared<'a> {
                 } else {
                     (first, last)
                 };
-                let stride = long_stride(hi - lo);
-                let mut index = LongIndex::with_tags((hi - lo) / stride, 2, base.len(), tags);
+                let stride = long_stride(hi - lo, cfg.index_bits.into());
+                let mut index = LongIndex::with_tags((hi - lo) / stride, 2, base.len(), tags, cfg.index_bits.into());
                 let end = hi.min(base.len() - LONG_HASH_LEN);
                 let count = if end < lo {
                     0
@@ -4966,7 +5050,7 @@ impl<'a> Shared<'a> {
             x86: crate::filter::x86_code_ranges(base),
             x86_targets: crate::filter::x86_target_end(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
-            slide: window.map(|window| Slide::new(window, dense)),
+            slide: window.map(|window| Slide::new(window, dense, cfg.index_bits.into())),
             threads,
         };
         match new {
@@ -5341,10 +5425,10 @@ impl<'a> Shared<'a> {
             1 => true,
             _ => self.cfg.binary_self_stream,
         };
-        new.len() <= ONE_STREAM_MAX
+        new.len() <= bytes(self.cfg.one_stream_mib)
             && (joined && crate::decodes_on_one_thread(new, segment)
                 || repeats
-                    && new.len() <= SELF_STREAM_MAX
+                    && new.len() <= bytes(self.cfg.self_stream_mib)
                     && !crate::filter::executable(new)
                     && self_share(new, segment) >= ONE_STREAM_SELF
                 || self.cfg.text_one_stream
@@ -5458,10 +5542,11 @@ impl<'a> Shared<'a> {
                 target_span,
                 if cfg.scan { 1 } else { cfg.target_ways },
                 new.len(),
+                cfg.index_bits.into(),
             ),
             long_target: cfg
                 .long_target
-                .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len())),
+                .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len(), cfg.index_bits.into())),
             costs: Vec::new(),
             links: Vec::new(),
             states: Vec::new(),
@@ -5652,7 +5737,7 @@ impl<'a> Shared<'a> {
         // keeps a few percent of structure (a PNG of level 9 deflate output 5% smaller).
         if !cfg.greedy
             && !cfg.scan
-            && (!cfg.mixes_literals() || new.len() > RANDOM_PARSED_MAX)
+            && (!cfg.mixes_literals() || new.len() > bytes(cfg.random_parse_mib))
             && !self.looks_textual(new)
             && self.unmatched_reaches(new, crate::tune::get("UNMATCHEDGREEDY", UNMATCHED_GREEDY))
             && looks_random(new)
@@ -6483,7 +6568,7 @@ impl<'a> Shared<'a> {
             let faster = Some((fast.len(), fast_work.cost(fast.len())));
             let (adaptive, adaptive_work, passed) = approximate(adaptive, None, faster, cfg.greedy);
             let fast_len = fast.len();
-            let wins = |other: usize| forced(3, fast_len <= other + other / 100 * cfg.fast_slack + FAST_SLACK_BYTES);
+            let wins = |other: usize| forced(3, fast_len <= other + other / 100 * usize::from(cfg.fast_slack) + FAST_SLACK_BYTES);
             if wins(adaptive.0.len()) {
                 let time = fast_work.segment_cost(fast_len);
                 return ((fast, Layout::Fast), Some(Timed { time, without: None }));
@@ -6541,7 +6626,7 @@ impl<'a> Shared<'a> {
         let (inline, inline_layout) = inline();
         let separated = (literals >= SEPARATE_MIN_LITERALS).then(|| encode_separated(base, new, ops, literals, cursor));
         let best = match separated {
-            Some(separated) if separated.len() <= inline.len() + inline.len() / 100 * cfg.separate_slack => (separated, Layout::Separated),
+            Some(separated) if separated.len() <= inline.len() + inline.len() / 100 * usize::from(cfg.separate_slack) => (separated, Layout::Separated),
             _ => (inline, inline_layout),
         };
         let chosen = approximate(best, None, None, false);
@@ -7160,7 +7245,7 @@ fn byte_classes(chunk: &[u8]) -> (usize, usize, usize) {
 
 /// Random-looking binary data up to this size is still parsed optimally at level 5 (about
 /// 2 MB/s, as level 5 parses other binaries).
-const RANDOM_PARSED_MAX: usize = 8 << 20;
+pub(crate) const RANDOM_PARSED_MAX: usize = 8 << 20;
 
 /// [`Config::structured_nice`] at level 5, and the share of digits and structure (`"`, `,`,
 /// `:`, brackets, braces, `<>=;|`, tab) from which it applies: JSON, CSV and YAML data has
@@ -8535,7 +8620,7 @@ const FAST_SLACK_BYTES: usize = 2;
 /// [`Config::fast_slack`] of level 2: text always in the fast layout, which decodes about
 /// three times as fast as the adaptive one (records of a 6 MB CSV: 411 KB in 12 ms against
 /// 259 KB in 28 ms).
-const FAST_ALWAYS: usize = usize::MAX;
+const FAST_ALWAYS: u16 = u16::MAX;
 
 /// [`Config::copy_price`] at level 2: 2 bits.
 const COPY_PRICE: u32 = 2 << crate::rc::PRICE_FRAC;
@@ -9089,7 +9174,7 @@ pub mod stats {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
-    use super::{BaseIndex, Config, MAX_INDEXED, MIN_BASE_COPY, NEAR_BATCH, REPEAT_LEN, SA_BUDGET, TargetIndex};
+    use super::{BaseIndex, Config, MAX_INDEXED, MAX_SLOTS_LOG2, MIN_BASE_COPY, NEAR_BATCH, REPEAT_LEN, SA_BUDGET, TargetIndex};
 
     /// Inside a layer that expanded its input, levels 4-6 (the configurations with the suffix
     /// array) build it over at most the input and `SA_BUDGET` more; plain inputs and the text
@@ -9098,12 +9183,12 @@ mod tests {
     fn an_expansion_bounds_the_suffix_array() {
         let whole = crate::sa::MAX_INPUT;
         for level in [5, 6] {
-            assert_eq!(Config::level(level).with_expansion(0).sa_max(), whole);
-            assert_eq!(Config::level(level).with_expansion(1 << 20).sa_max(), (1 << 20) + SA_BUDGET);
-            assert_eq!(Config::level(level).with_expansion((3 << 20) - 1).sa_max(), (2 << 20) + SA_BUDGET);
-            assert_eq!(Config::level(level).with_expansion(whole).sa_max(), whole);
+            assert_eq!(Config::level(level).with_expansion(0, SA_BUDGET).sa_max(), whole);
+            assert_eq!(Config::level(level).with_expansion(1 << 20, SA_BUDGET).sa_max(), (1 << 20) + SA_BUDGET);
+            assert_eq!(Config::level(level).with_expansion((3 << 20) - 1, SA_BUDGET).sa_max(), (2 << 20) + SA_BUDGET);
+            assert_eq!(Config::level(level).with_expansion(whole, SA_BUDGET).sa_max(), whole);
         }
-        assert_eq!(Config::level(3).with_expansion(1 << 20).sa_max(), whole);
+        assert_eq!(Config::level(3).with_expansion(1 << 20, SA_BUDGET).sa_max(), whole);
     }
 
     /// Level 4 refuses a smaller body beyond its cap of the fastest, unless it is the default
@@ -9162,8 +9247,8 @@ mod tests {
         for (dense, far) in [(1, 8), (1, 2), (4, 16), (3, 10), (2, usize::MAX), (5, 7)] {
             for tags in [false, true] {
                 for (start, end) in [(0, 512), (513, 4000), (19_000, 20_000), (7, 7)] {
-                    let mut direct = BaseIndex::with_tags(4096, 4, data.len(), tags);
-                    let mut batched = BaseIndex::with_tags(4096, 4, data.len(), tags);
+                    let mut direct = BaseIndex::with_tags(4096, 4, data.len(), tags, MAX_SLOTS_LOG2);
+                    let mut batched = BaseIndex::with_tags(4096, 4, data.len(), tags, MAX_SLOTS_LOG2);
                     assert!(direct.insert_direct(&data, (start, end), dense, far));
                     for from in (start..end).step_by(NEAR_BATCH * dense) {
                         batched.insert_block(&data, (from, (from + NEAR_BATCH * dense).min(end)), dense, far);
@@ -9171,8 +9256,8 @@ mod tests {
                     let same = (0..data.len() - 8).all(|p| direct.bucket(&data, p).eq(batched.bucket(&data, p)));
                     assert!(same, "{dense} {far} {tags} {start}");
                     for span in [4096, 1 << 17] {
-                        let mut spaced = BaseIndex::with_tags(span, 4, data.len(), tags);
-                        let mut batched = BaseIndex::with_tags(span, 4, data.len(), tags);
+                        let mut spaced = BaseIndex::with_tags(span, 4, data.len(), tags, MAX_SLOTS_LOG2);
+                        let mut batched = BaseIndex::with_tags(span, 4, data.len(), tags, MAX_SLOTS_LOG2);
                         assert!(spaced.insert_spaced(&data, (start, end), dense, far));
                         for from in (start..end).step_by(NEAR_BATCH * dense) {
                             batched.insert_block(&data, (from, (from + NEAR_BATCH * dense).min(end)), dense, far);
@@ -9183,8 +9268,8 @@ mod tests {
             }
         }
         for (ways, span) in [1, 2, 4, 8].into_iter().flat_map(|ways| [(ways, 2048), (ways, 1 << 17)]) {
-            let mut direct = TargetIndex::new(span, ways, data.len());
-            let mut single = TargetIndex::new(span, ways, data.len());
+            let mut direct = TargetIndex::new(span, ways, data.len(), MAX_SLOTS_LOG2);
+            let mut single = TargetIndex::new(span, ways, data.len(), MAX_SLOTS_LOG2);
             for range in [(1, 300), (300, 301), (5000, 4000), (19_990, 20_000)] {
                 super::insert_path_range(&mut direct, &data, range);
                 for p in range.0..range.1 {
@@ -9217,8 +9302,8 @@ mod tests {
                 .into_iter()
                 .flat_map(|ways| [(ways, 1 << 10, false), (ways, 1 << 10, true), (ways, 1 << 17, false), (ways, 1 << 17, true)])
             {
-                let mut filled = BaseIndex::with_tags(span, ways, len, tags);
-                let mut single = BaseIndex::with_tags(span, ways, len, tags);
+                let mut filled = BaseIndex::with_tags(span, ways, len, tags, MAX_SLOTS_LOG2);
+                let mut single = BaseIndex::with_tags(span, ways, len, tags, MAX_SLOTS_LOG2);
                 filled.fill(data, &runs, 1);
                 for &(start, step, count) in &runs {
                     for k in 0..count {
@@ -9280,7 +9365,7 @@ mod tests {
         let data: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
         for len in [data.len(), MAX_INDEXED / 3, MAX_INDEXED / 300] {
             for round in 0..12 {
-                let mut index = BaseIndex::with_tags(1024, 4, len, round % 3 != 0);
+                let mut index = BaseIndex::with_tags(1024, 4, len, round % 3 != 0, MAX_SLOTS_LOG2);
                 assert!(
                     (0..data.len() - 8).all(|p| index.bucket(&data, p).next().is_none()
                         && index.bucket_tagged(&data, p).next().is_none()),
@@ -9313,8 +9398,8 @@ mod tests {
         let runs = [(0, 3, (data.len() - 8) / 3)];
         let (mut kept, mut passed) = (0, 0);
         for (round, span) in [1 << 10, 1 << 10, 1 << 17, 1 << 17].into_iter().enumerate() {
-            let mut plain = BaseIndex::new(span, 4, data.len());
-            let mut tagged = BaseIndex::with_tags(span, 4, data.len(), round % 2 == 1);
+            let mut plain = BaseIndex::new(span, 4, data.len(), MAX_SLOTS_LOG2);
+            let mut tagged = BaseIndex::with_tags(span, 4, data.len(), round % 2 == 1, MAX_SLOTS_LOG2);
             plain.fill(&data, &runs, 1);
             tagged.fill(&data, &runs, 1);
             for i in (0..data.len() - 8).step_by(5) {

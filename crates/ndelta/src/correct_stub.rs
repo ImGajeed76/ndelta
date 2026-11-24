@@ -13,7 +13,7 @@ impl<'a> Base<'a> {
     }
 }
 
-pub(crate) fn corrections_if<S>(_: &S, _: &[u8], _: Option<&Base<'_>>, _: &dyn Fn(usize) -> bool) -> Option<Vec<u8>> {
+pub(crate) fn corrections_if_up_to<S>(_: &S, _: &[u8], _: Option<&Base<'_>>, _: &dyn Fn(usize) -> bool, _: usize) -> Option<Vec<u8>> {
     None
 }
 

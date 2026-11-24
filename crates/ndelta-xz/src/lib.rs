@@ -274,9 +274,15 @@ pub fn encode(plain: &[u8], params: Params) -> Option<Vec<u8>> {
 #[must_use]
 pub fn encode_threads(plain: &[u8], params: Params, threads: usize, memory: usize) -> Option<Vec<u8>> {
     let options = encode::Options::preset(params.level, params.extreme);
-    let per_block = mf::MatchFinder::memory(options.mf, options.dict_size, plain.len().min(usize::try_from(params.block_size).unwrap_or(usize::MAX).max(1)));
-    let threads = threads.min(memory / per_block.max(1)).max(1);
-    encode_with(plain, options, (params.check, params.block_size), threads)
+    encode_with(plain, options, (params.check, params.block_size), threads_within(plain.len(), params, threads, memory))
+}
+
+/// The threads [`encode_threads`] codes `plain_len` bytes on: up to `threads`, as many as the
+/// match finders' tables of a block each fit in `memory`, at least one.
+fn threads_within(plain_len: usize, params: Params, threads: usize, memory: usize) -> usize {
+    let options = encode::Options::preset(params.level, params.extreme);
+    let per_block = mf::MatchFinder::memory(options.mf, options.dict_size, plain_len.min(usize::try_from(params.block_size).unwrap_or(usize::MAX).max(1)));
+    threads.min(memory / per_block.max(1)).max(1)
 }
 
 /// The dictionary size byte of the LZMA2 filter [`encode`] writes at a preset.
@@ -417,3 +423,19 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod threads_tests {
+    use super::*;
+
+    /// At the high presets each thread's tables take hundreds of MiB: 1 GiB holds one, more
+    /// memory more threads.
+    #[test]
+    fn memory_bounds_the_threads() {
+        let params = Params { level: 9, extreme: false, check: 1, block_size: 1 << 28 };
+        assert_eq!(threads_within(1 << 30, params, 8, 1 << 30), 1);
+        // Four threads' tables (about 2.3 GB) fit in any address space.
+        assert_eq!(threads_within(1 << 30, params, 4, usize::MAX), 4);
+        assert_eq!(threads_within(1 << 30, Params { level: 1, ..params }, 8, 1 << 30), 8);
+    }
+}
