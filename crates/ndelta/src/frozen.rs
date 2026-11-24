@@ -3,7 +3,8 @@
 //! files are never rewritten (there is no bless path): MANIFEST holds the sha256 of each, CASES
 //! says what each delta decodes to, REFUSED which error each refused delta gets, and VALUES lists
 //! every value the decoder accepts, each of which some stored delta must use. Later format
-//! additions only append files and lines.
+//! additions only append files and lines, and FREEZE holds the corpus to that: what it pins of the
+//! day of the freeze stays as it was.
 //!
 //! A unit test, not an integration test, so that it can see which values each decode reads
 //! ([`crate::trace`], test builds only).
@@ -249,6 +250,104 @@ fn frozen_deltas_decode_everywhere() {
     // All of them at once, so that an intended change of an error kind (before the freeze) is
     // one look at the list.
     assert!(failures.is_empty(), "{} frozen decodes differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The files that list the others (MANIFEST's lines for them change with every append).
+const INDEX_FILES: [&str; 6] = ["MANIFEST", "CASES", "REFUSED", "VALUES", "REFERENCE", "FREEZE"];
+
+/// A stored text file's lines with their numbers, without comments; MANIFEST's without its lines
+/// for the index files, which FREEZE holds by their own sections.
+fn numbered(name: &str) -> Vec<(usize, String)> {
+    String::from_utf8(raw(name))
+        .unwrap()
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.starts_with('#') && !l.is_empty())
+        .filter(|(_, l)| name != "MANIFEST" || !INDEX_FILES.contains(&l.split_once("  ").map_or("", |x| x.1)))
+        .map(|(k, l)| (k + 1, l.to_string()))
+        .collect()
+}
+
+/// A line as FREEZE pins it. A REFUSED line is pinned without the columns that hold error kinds,
+/// which are the library's API, not the format's (FORMAT.md, "Compatibility"): `error=`, the
+/// features whose absence it names (*missing feature*), and the `decoded_len` and `describe`
+/// answers (`headers=`). What is refused (name, inputs, delta, limit) and that it is refused stay.
+/// A release that changes an error kind updates those columns, and
+/// `frozen_deltas_decode_everywhere` holds them to the decoder.
+fn pinned_form(name: &str, line: &str) -> String {
+    let mut fields: Vec<&str> = line.split('\t').collect();
+    if name == "REFUSED" && fields.len() >= 7 && fields[4].starts_with("error=") && fields[6].starts_with("headers=") {
+        fields[4] = "error=";
+        fields[5] = "";
+        fields[6] = "headers=";
+    }
+    fields.join("\t")
+}
+
+/// The corpus only grows (FORMAT.md, "Compatibility"). Every line FREEZE pins of MANIFEST, CASES,
+/// REFUSED and VALUES is still there, unchanged and in its place: later lines are appended.
+/// REFERENCE, kept sorted, keeps every pinned line in the same order. So an accepted case is
+/// never removed or changed, a refused one never removed or turned accepted, a stored file never
+/// rewritten. REFUSED's error kinds may change: they are left out of its pins ([`pinned_form`]). The built-in data's files
+/// (research/format-data) are unchanged. The first line that breaks this is named for each file.
+#[test]
+fn frozen_corpus_only_grows() {
+    let freeze = lines("FREEZE");
+    let mut rows = freeze.iter();
+    let mut wrong = Vec::new();
+    while let Some(row) = rows.next() {
+        let fields: Vec<&str> = row.split('\t').collect();
+        match fields[..] {
+            [mode @ ("grows" | "keeps"), name, count, sha] => {
+                let count: usize = count.parse().unwrap();
+                let pinned: Vec<&String> = rows.by_ref().take(count).collect();
+                let now: Vec<(usize, String, String)> = numbered(name).into_iter().map(|(n, l)| (n, pinned_form(name, &l), l)).collect();
+                let line_hash = |l: &str| hex(&ndelta_sha256::sha256(l.as_bytes()))[..16].to_string();
+                // The lines now standing for the pinned ones: the first `count` (grows), or the
+                // pinned ones found in order (keeps).
+                let mut kept: Vec<&str> = Vec::new();
+                let mut at = 0;
+                for (k, p) in pinned.iter().enumerate() {
+                    let found = if mode == "grows" {
+                        now.get(k).filter(|(_, l, _)| line_hash(l) == **p)
+                    } else {
+                        now[at..].iter().position(|(_, l, _)| line_hash(l) == **p).map(|i| {
+                            at += i + 1;
+                            &now[at - 1]
+                        })
+                    };
+                    if let Some((_, l, _)) = found {
+                        kept.push(l);
+                        continue;
+                    }
+                    wrong.push(match (mode, now.get(k)) {
+                        ("grows", Some((n, _, l))) => std::format!("{name}: the freeze's line {} is changed or removed (line {n} now: {l})", k + 1),
+                        ("grows", None) => std::format!("{name}: {} lines, the freeze had {count}: its line {} is gone", now.len(), k + 1),
+                        _ => std::format!("{name}: the freeze's line {} is gone or out of order", k + 1),
+                    });
+                    break;
+                }
+                let mut all = String::new();
+                for l in &kept {
+                    all.push_str(l);
+                    all.push('\n');
+                }
+                if kept.len() == count && hex(&ndelta_sha256::sha256(all.as_bytes())) != sha {
+                    wrong.push(std::format!("{name}: the freeze's lines differ from its SHA-256"));
+                }
+            }
+            ["data", name, sha] => {
+                let path = std::format!("{}/../../research/format-data/{name}", env!("CARGO_MANIFEST_DIR"));
+                match std::fs::read(&path) {
+                    Ok(data) if hex(&ndelta_sha256::sha256(&data)) == sha => {}
+                    Ok(_) => wrong.push(std::format!("research/format-data/{name} changed since the freeze")),
+                    Err(e) => wrong.push(std::format!("research/format-data/{name}: {e}")),
+                }
+            }
+            _ => panic!("FREEZE: {row}"),
+        }
+    }
+    assert!(wrong.is_empty(), "the frozen corpus may only grow:\n{}", wrong.join("\n"));
 }
 
 /// REFERENCE lists exactly the cases that need a reference-crate layer (FORMAT.md, "Conformance"):
