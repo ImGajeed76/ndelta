@@ -249,3 +249,6 @@ refuse-canon-fast-escaped-coded-run	one	x-e3b0c44298fc1c14	refuse-canon-fast-esc
 refuse-canon-font-v2-no-runs	one	x-90a5d8036a2672c4.z	refuse-canon-font-v2-no-runs.delta	error=Corrupt	fonts	headers=Corrupt/Corrupt
 refuse-canon-history-reference-gives-the-version	history	x-ba7816bf8f01cfea,x-3608bca1e44ea6c4	refuse-canon-history-reference-gives-the-version.delta	error=Corrupt	-	headers=NeedsEarlier(2)/Ok
 refuse-zstd-rle-blocks-past-content-size	one	x-e3b0c44298fc1c14	refuse-zstd-rle-blocks-past-content-size.delta	error=Corrupt	zstd	headers=Ok/Ok
+refuse-canon-class-map-identity	one	x-2fcf54a8f67e9a31	refuse-canon-class-map-identity.delta	error=Corrupt	containers,corrections,jvm	headers=Ok/Ok
+refuse-canon-skip-list-runs-reach-n	one	x-74508a2c1fab28fb.z	refuse-canon-skip-list-runs-reach-n.delta	error=Corrupt	containers,corrections	headers=Ok/Ok
+refuse-canon-skip-list-skips-nothing	one	x-74508a2c1fab28fb.z	refuse-canon-skip-list-skips-nothing.delta	error=Corrupt	containers,corrections	headers=Ok/Ok

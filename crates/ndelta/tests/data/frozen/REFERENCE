@@ -43,12 +43,15 @@ recipe-pieces.L3-check
 recipe-pieces.L5-check
 recipe-pieces.L6
 refuse-canon-class-map-empty-run
+refuse-canon-class-map-identity
 refuse-canon-class-map-runs-not-merged
 refuse-canon-class-map-value-at-no-entry
 refuse-canon-container-manifest-empty
 refuse-canon-filter5-count-0
 refuse-canon-scan-bit-3-unused
 refuse-canon-skip-list-no-run
+refuse-canon-skip-list-runs-reach-n
+refuse-canon-skip-list-skips-nothing
 refuse-canon-zlib-recipe-not-a-candidate
 refuse-canon-zlib-recipe-pieces-past-the-plain-text
 refuse-canon-zstd-after-checksum
