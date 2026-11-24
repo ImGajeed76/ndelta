@@ -35,6 +35,7 @@ pub struct Limits {
     pub(crate) corrections_full_max: usize,
     pub(crate) deflate_analysis_max: usize,
     pub(crate) xz_memory: usize,
+    pub(crate) zstd_after_max: usize,
     pub(crate) base64_share: usize,
 }
 
@@ -62,6 +63,9 @@ pub(crate) const CORRECTIONS_FULL_MAX: usize = 8 << 20;
 pub(crate) const DEFLATE_ANALYSIS_MAX: usize = 256 << 20;
 /// Memory the multithreaded xz encoder may use for more threads ([`Limits::xz_memory`]).
 pub(crate) const XZ_MEMORY: usize = 1 << 30;
+/// The zstd frame after the base is tried for base and new data up to this size
+/// ([`Limits::zstd_after_max`]): about 0.2 s per MiB.
+pub(crate) const ZSTD_AFTER_MAX: usize = 8 << 20;
 /// The base64 layer's least share of the new data, `1 / BASE64_SHARE` ([`Limits::base64_share`]).
 pub(crate) const BASE64_SHARE: usize = 32;
 
@@ -113,6 +117,7 @@ impl Limits {
             corrections_full_max: CORRECTIONS_FULL_MAX,
             deflate_analysis_max: DEFLATE_ANALYSIS_MAX,
             xz_memory: XZ_MEMORY,
+            zstd_after_max: ZSTD_AFTER_MAX,
             base64_share: BASE64_SHARE,
         }
     }
@@ -240,6 +245,15 @@ impl Limits {
         Self { xz_memory: some_or_max(bytes), ..self }
     }
 
+    /// The zstd frame after the base ([`Options::zstd_after`](crate::Options::zstd_after)) is
+    /// tried where base and new data together are at most `bytes` (default 8 MiB; `None`: up to
+    /// the zstd encoder's own 1 GiB): it takes about 0.2 s per MiB, and above 8 MiB it lost on
+    /// every executable measured while winning about 10% on some large fonts.
+    #[must_use]
+    pub const fn zstd_after_max(self, bytes: Option<usize>) -> Self {
+        Self { zstd_after_max: some_or_max(bytes), ..self }
+    }
+
     /// The base64 layer is tried where base64 runs make up at least `1 / n` of the new data
     /// (default 32; `None`: any share) and 4 KiB: trying it costs a second whole encode.
     /// Files of 1 MiB or more are sampled for that.
@@ -274,6 +288,7 @@ impl Limits {
                     "corrections-full-max" => self.corrections_full_max(None),
                     "deflate-analysis-max" => self.deflate_analysis_max(None),
                     "xz-memory" => self.xz_memory(None),
+                    "zstd-after-max" => self.zstd_after_max(None),
                     _ => self.base64_share(None),
                 })
             } else {
@@ -300,6 +315,7 @@ impl Limits {
             "corrections-full-max" => self.corrections_full_max(Some(n)),
             "deflate-analysis-max" => self.deflate_analysis_max(Some(n)),
             "xz-memory" => self.xz_memory(Some(n)),
+            "zstd-after-max" => self.zstd_after_max(Some(n)),
             _ => self.base64_share(Some(n)),
         })
     }
@@ -319,6 +335,7 @@ impl Limits {
         Limit::bytes("corrections-full-max", "8M", (0, u64::MAX), true, "non-zlib deflate streams up to this plain size get the full trials"),
         Limit::bytes("deflate-analysis-max", "256M", (0, u64::MAX), true, "big streams: deflate streams beyond this plain size get the direct recipe only"),
         Limit::bytes("xz-memory", "1G", (0, u64::MAX), true, "memory for more threads rebuilding an xz stream"),
+        Limit::bytes("zstd-after-max", "8M", (0, u64::MAX), true, "zstd frame after the base tried up to this base and new size"),
         Limit::number("base64-share", "32", (1, u64::MAX), true, "base64 layer tried where runs are at least 1/N of the new data"),
     ];
 }

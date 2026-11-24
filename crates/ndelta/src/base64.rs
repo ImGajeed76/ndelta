@@ -779,6 +779,32 @@ mod tests {
         assert!(runs(&words).is_empty());
     }
 
+    /// The base64 layer at level 1 when asked for, and not at level 3 when turned off.
+    #[test]
+    fn base64_switch_wins_over_the_level() {
+        let image = sample(60_000, 1);
+        let mut changed = image.clone();
+        for i in (0..changed.len()).step_by(997) {
+            changed[i] ^= 0x55;
+        }
+        let doc = |img: &[u8]| {
+            let mut d = b"{\"outputs\": {\"image/png\": \"".to_vec();
+            write_run(img, 76, Separator::Escaped, true, &mut d);
+            d.extend_from_slice(b"\"}}\n");
+            d
+        };
+        let (base, new) = (doc(&image), doc(&changed));
+        let layered = |options: Options| {
+            let delta = crate::encode_one(&base, &new, options);
+            assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+            delta[0] == BASE64_BYTE
+        };
+        assert!(!layered(Options::level(1)));
+        assert!(layered(Options::level(1).base64(true)));
+        assert!(layered(Options::level(3)));
+        assert!(!layered(Options::level(3).base64(false)));
+    }
+
     #[test]
     fn layer_roundtrips_and_shrinks_changed_images() {
         let image = sample(60_000, 1);

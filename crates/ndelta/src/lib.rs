@@ -1029,24 +1029,27 @@ pub struct Options {
     /// Whether the container layer may expand streams of up to 4 GiB plain text (else 256 MiB,
     /// 1 GiB over all): for a stream's changed archive entries.
     pub(crate) big_streams: bool,
-    containers: bool,
+    /// The layer switches: `None` where the level decides, else as asked ([`Options::containers`],
+    /// [`Options::base64`], [`Options::xz_high`], [`Options::fonts`], [`Options::codesign`],
+    /// [`Options::call_sites`], [`Options::zstd_after`]).
+    containers: Option<bool>,
     /// Text literals with seeded order-2 contexts: level 6, also in the lower levels' parses
     /// it tries.
     order2: bool,
-    /// Whether long base64 runs are decoded before the delta (the `base64` feature).
-    base64: bool,
+    base64: Option<bool>,
     /// Whether xz streams are expanded (the `xz` feature, from level 4: see `xz_high`).
     xz: bool,
-    /// Whether xz streams are expanded at levels 4 and 5 too (level 6, or asked for).
-    xz_high: bool,
+    xz_high: Option<bool>,
     /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
     /// Whether zstd frames of the tool's high levels are expanded too (level 6, or asked for).
     zstd_high: bool,
     /// Whether DEX and class files are renumbered (the `jvm` feature).
     jvm: bool,
-    /// Whether TrueType outlines are transformed (the `fonts` feature).
-    fonts: bool,
+    fonts: Option<bool>,
+    codesign: Option<bool>,
+    call_sites: Option<bool>,
+    zstd_after: Option<bool>,
     /// Whether deflate streams zlib did not write are rebuilt from corrections (the
     /// `corrections` feature).
     corrections: bool,
@@ -1126,15 +1129,18 @@ impl Options {
             fallback: false,
             threads: 0,
             big_streams: false,
-            containers: true,
+            containers: None,
             order2: level > 5,
-            base64: true,
+            base64: None,
             xz: true,
-            xz_high: level >= Self::MAX_LEVEL,
+            xz_high: None,
             zstd: true,
             zstd_high: level >= Self::MAX_LEVEL,
             jvm: true,
-            fonts: true,
+            fonts: None,
+            codesign: None,
+            call_sites: None,
+            zstd_after: None,
             corrections: true,
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
@@ -1154,11 +1160,12 @@ impl Options {
     }
 
     /// Whether long runs of base64 text (images in notebooks and HTML, e-mail attachments) are
-    /// decoded before the delta and encoded again after it (on by default with the `base64`
-    /// feature, from level 2).
+    /// decoded before the delta and encoded again after it, where that makes it smaller (the
+    /// `base64` feature). By default from level 2; `true` at any level, `false` at none.
+    /// [`Limits::base64_share`] bounds where it is tried.
     #[must_use]
     pub const fn base64(self, base64: bool) -> Self {
-        Self { base64, ..self }
+        Self { base64: Some(base64), ..self }
     }
 
     /// Whether xz streams are delta-coded by their contents (on by default with the `xz`
@@ -1189,13 +1196,14 @@ impl Options {
         Self { zstd_high, ..self }
     }
 
-    /// Whether xz streams are delta-coded by their contents at levels 4 and 5 too: on at level
-    /// 6, off below unless asked for (levels 1 to 3 never expand them). As with the zstd tool's
-    /// high levels ([`Options::zstd_high`]), the decoder compresses the streams again as the xz
-    /// tools did, at their slow presets, which pays only on slow links. Needs [`Options::xz`].
+    /// Whether xz streams are delta-coded by their contents: by default at level 6 only;
+    /// `true` wherever containers are expanded ([`Options::containers`]), `false` at none. As with the zstd
+    /// tool's high levels ([`Options::zstd_high`]), the decoder compresses the streams again as
+    /// the xz tools did, at their slow presets, which pays only on slow links. Needs
+    /// [`Options::xz`].
     #[must_use]
     pub const fn xz_high(self, xz_high: bool) -> Self {
-        Self { xz_high, ..self }
+        Self { xz_high: Some(xz_high), ..self }
     }
 
     /// Whether DEX files (Android) and Java class files (in jars and apks) have the base's
@@ -1335,11 +1343,41 @@ impl Options {
     }
 
     /// Whether TrueType fonts have their outlines (`glyf` and `loca`) turned into streams by
-    /// field, as WOFF2 does, before the delta (on by default with the `fonts` feature; kept
-    /// only where the delta comes out smaller). Off for receivers built without `fonts`.
+    /// field, as WOFF2 does, before the delta (the `fonts` feature; kept only where the delta
+    /// comes out smaller). By default from level 3; `true` at any level, `false` at none. Off
+    /// for receivers built without `fonts`.
     #[must_use]
     pub const fn fonts(self, fonts: bool) -> Self {
-        Self { fonts, ..self }
+        Self { fonts: Some(fonts), ..self }
+    }
+
+    /// Whether the page hashes of signed Mach-O executables are left out of the delta and
+    /// computed again by the decoder (filter 8), where that saves bytes: SHA-256 over the
+    /// whole image, about as long as decoding a level 3 delta of it. By default from level 3
+    /// (at level 3 weighed against its decoding time, by size alone above); `true` at any level
+    /// (by size alone where the level would not take it), `false` at none.
+    #[must_use]
+    pub const fn codesign(self, codesign: bool) -> Self {
+        Self { codesign: Some(codesign), ..self }
+    }
+
+    /// Whether executables' tables of call sites (exception handling's call-site records) are
+    /// coded against the base's (the call-site layer). By default from level 3; `true` at any
+    /// level, `false` at none.
+    #[must_use]
+    pub const fn call_sites(self, call_sites: bool) -> Self {
+        Self { call_sites: Some(call_sites), ..self }
+    }
+
+    /// Whether mostly new binary data (fonts with new outlines, variable fonts) may be coded as
+    /// one zstd frame compressed after the base where that is clearly smaller than the delta
+    /// (the `zstd` feature; the frame decodes about as fast as level 1's delta). By default at
+    /// level 2; `true` at any level from 1 (level 0 writes raw operations only), `false` at
+    /// none. Tried for base and new data together up to [`Limits::zstd_after_max`]; needs
+    /// [`Options::zstd`].
+    #[must_use]
+    pub const fn zstd_after(self, zstd_after: bool) -> Self {
+        Self { zstd_after: Some(zstd_after), ..self }
     }
 
     /// Whether the DEX and class maps may be used: asked for and built in.
@@ -1348,12 +1386,22 @@ impl Options {
     }
 
     /// Whether the contents of compressed containers (gzip members, zip entries such as in
-    /// `.jar`, `.apk` and `.docx` files) are delta-coded instead of their compressed bytes
-    /// (on by default with the `containers` feature, from level 3). Rebuilding them costs about as much
-    /// time as compressing them again.
+    /// `.jar`, `.apk` and `.docx` files) are delta-coded instead of their compressed bytes (the
+    /// `containers` feature). By default from level 2, but in executables from level 3:
+    /// rebuilding the streams costs about as much time as compressing them again. `true` at
+    /// any level from 1 (level 0 writes raw operations only), `false` at none.
     #[must_use]
     pub const fn containers(self, containers: bool) -> Self {
-        Self { containers, ..self }
+        Self { containers: Some(containers), ..self }
+    }
+
+    /// Whether a layer switch is on: as asked, else `level_on` (the level's choice).
+    #[cfg_attr(not(feature = "containers"), allow(dead_code))]
+    pub(crate) const fn layer(switch: Option<bool>, level_on: bool) -> bool {
+        match switch {
+            Some(on) => on,
+            None => level_on,
+        }
     }
 
     /// The options for a delta inside a layer whose own decoding takes `cycles` (modelled), on
@@ -2044,7 +2092,7 @@ fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut c
 #[cfg(feature = "fonts")]
 fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // From level 3: the transform costs decoding time (about 70 MB/s each way).
-    if !options.fonts || options.tuned().level < 3 {
+    if !Options::layer(options.fonts, options.tuned().level >= 3) {
         return None;
     }
     if !font::may_be_font(new) {
@@ -2086,7 +2134,7 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 /// smaller than the one without it.
 #[cfg(feature = "base64")]
 fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    if !options.base64 || options.tuned().level < 2 {
+    if !Options::layer(options.base64, options.tuned().level >= 2) {
         return None;
     }
     let runs = base64::plan(base, new, options.limits.base64_share)?;
@@ -2221,7 +2269,7 @@ fn encode_inner_at(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// The plan of the call-site layer ([`callsite::plan`]) for `base` and `new`, from the default
 /// level on.
 fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Plan> {
-    (options.tuned().level >= DEFAULT_LEVEL && tune::get("CALLSITES", 1) == 1)
+    (Options::layer(options.call_sites, options.tuned().level >= DEFAULT_LEVEL) && tune::get("CALLSITES", 1) == 1)
         .then(|| callsite::plan(base, new))
         .flatten()
 }
@@ -2396,7 +2444,7 @@ impl Signed {
     /// `new`'s signatures, where the level recomputes them ([`Signed::price`]) and they would
     /// save more than they take to describe.
     fn of(base: &[u8], new: &[u8], options: Options) -> Option<Self> {
-        Self::price(options.tuned().level)?;
+        Self::price(options.tuned().level, options.codesign)?;
         let tables = codesign::tables(new);
         if tables.is_empty() {
             return None;
@@ -2414,12 +2462,14 @@ impl Signed {
     /// ([`encode::SLOWDOWN_PRICE`]); levels 0-2 leave the hashes in the delta (`None`):
     /// under level 2's size times decode time rule they would have to be most of the delta.
     /// `NDT_CODESIGN` (research): 0 never, 2 at every level by size alone.
-    fn price(level: u8) -> Option<u64> {
-        match tune::get("CODESIGN", 1) {
-            0 => None,
-            2 | 3 => Some(0),
+    /// [`Options::codesign`] as asked: `Some(false)` never, `Some(true)` by size alone where
+    /// the level would not.
+    fn price(level: u8, asked: Option<bool>) -> Option<u64> {
+        match (tune::get("CODESIGN", 1), asked) {
+            (0, _) | (_, Some(false)) => None,
+            (2 | 3, _) => Some(0),
             _ => match level {
-                0..=2 => None,
+                0..=2 => asked.map(|_| 0),
                 DEFAULT_LEVEL => Some(encode::SLOWDOWN_PRICE as u64),
                 _ => Some(0),
             },
@@ -2438,7 +2488,7 @@ impl Signed {
     /// slices then lost their filter over the cap (ruff, uv: +27%) where with SHA-NI they decode
     /// 1.03x as slowly as without it. Off until that rate is settled.
     fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Timed) -> Option<Vec<u8>> {
-        let price = Self::price(options.tuned().level)?;
+        let price = Self::price(options.tuned().level, options.codesign)?;
         let kept = codesign::zero(new, &self.tables);
         let mut zeroed = InPlace::new(&mut *new, |new| codesign::restore(new, &self.tables, &kept));
         let (inner, inner_time) = encode(&mut zeroed);
@@ -2602,9 +2652,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // paid for their rebuild there (0 of 162 matrix pairs smaller, 37% of the CPU time;
         // gitea 28.0.0 -> 28.1.0 11.0 -> 2.8 s for the same bytes); level 3 keeps them (11 of
         // 162 smaller, gitea 1.93x).
-        let expand = options.containers
-            && options.tuned().level > 1
-            && !(options.tuned().level == 2 && filter::executable(new))
+        let expand = Options::layer(options.containers, options.tuned().level > 1 && !(options.tuned().level == 2 && filter::executable(new)))
             && tune::get("CONTAINERS", 1) == 1
             && (container::has_control_bytes(new) || container::has_control_bytes(base));
         #[cfg(not(feature = "containers"))]
@@ -2684,6 +2732,9 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
             let delta = raw_if_faster(base, new, delta, options);
             Unfiltered::Done((zstd_after(base, new, options, &delta).unwrap_or(delta), None))
         }
+        // Asked for at another level ([`Options::zstd_after`]): a frame decodes about as fast as
+        // level 1's delta, and its time is not modelled.
+        None if options.zstd_after == Some(true) => Unfiltered::Done(zstd_after(base, new, options, &delta).map_or((delta, delta_time), |frame| (frame, None))),
         None => Unfiltered::Done((delta, delta_time)),
     }
 }
@@ -2724,9 +2775,10 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Timed {
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
     let _phase = phases::enter("zstd_after", 0);
     if !options.zstd
+        || options.zstd_after == Some(false)
         || tune::get("ZSTDAFTER", 1) == 0
         || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
-        || base.len() + new.len() > ZSTD_AFTER_MAX
+        || base.len().saturating_add(new.len()) > options.limits.zstd_after_max
         || delta.len() * ZSTD_AFTER_SHARE < new.len()
         || delta.len() >= new.len() - new.len() / ZSTD_AFTER_FRESH
         || encode::looks_textual(new)
@@ -2754,8 +2806,8 @@ fn zstd_after(_: &[u8], _: &[u8], _: Options, _: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// [`zstd_after`] is tried for new data of at least `ZSTD_AFTER_MIN` bytes (with the base at
-/// most `ZSTD_AFTER_MAX`: the tables grow with the window) whose delta is at least
+/// [`zstd_after`] is tried for new data of at least `ZSTD_AFTER_MIN` bytes (with the base and new
+/// data at most [`Limits::zstd_after_max`], default 8 MiB: the tables grow with the window) whose delta is at least
 /// `1 / ZSTD_AFTER_SHARE` of it, and less than all but `1 / ZSTD_AFTER_FRESH` (nearly all of it
 /// new and already compressed: on 760 matrix pairs the frame won on none of the 51 above 0.8),
 /// and kept if at most `ZSTD_AFTER_PERCENT` percent of the delta. Its frames were kept for
@@ -2772,8 +2824,6 @@ const ZSTD_AFTER_MIN: usize = 1 << 20;
 /// for 0.89-0.96x encode speed.
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_MIN_FONT: usize = 32 << 10;
-#[cfg(feature = "zstd")]
-const ZSTD_AFTER_MAX: usize = 8 << 20;
 #[cfg(feature = "zstd")]
 const ZSTD_AFTER_SHARE: usize = 8;
 #[cfg(feature = "zstd")]
@@ -3091,7 +3141,7 @@ pub(crate) fn encode_text_timed(base: &[u8], new: &[u8], options: Options) -> (V
     // caps it is weighed under could not apply (a lockfile kept at 5.8x the decoding time for
     // 0.5%; consolidation C9).
     #[cfg(feature = "containers")]
-    let containers = options.containers && !options.text && (container::has_control_bytes(new) || container::has_control_bytes(base));
+    let containers = options.containers != Some(false) && !options.text && (container::has_control_bytes(new) || container::has_control_bytes(base));
     #[cfg(not(feature = "containers"))]
     let containers = false;
     if level < DEFAULT_LEVEL || containers || filter::choice(base, new, level, options.jvm_maps()).is_some() {
@@ -4170,6 +4220,50 @@ mod tests {
         }
         let _ = decode(&base[..10], &delta);
         assert!(decode_one(&base, &delta, new.len() - 1).is_err());
+    }
+
+    /// The zstd frame after the base as asked, whatever the level: at level 1 with
+    /// `zstd_after(true)` (kept, as at level 2, only where clearly smaller), not at level 2 with
+    /// `zstd_after(false)` or past its limit.
+    #[cfg(feature = "zstd")]
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn zstd_after_switch_wins_over_the_level() {
+        let outlines = |seed: u64, n: usize| -> Vec<u8> {
+            let mut x = seed;
+            let mut out = vec![0, 1, 0, 0];
+            while out.len() < n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Points: small deltas, flags, now and then a longer value.
+                out.extend_from_slice(&[(x & 7) as u8, ((x >> 8) & 3) as u8 + 1, if x >> 60 == 0 { (x >> 24) as u8 } else { (x >> 16 & 15) as u8 }]);
+            }
+            out
+        };
+        let (base, new) = (outlines(1, 120_000), outlines(2, 120_000));
+        let framed = |options: Options| {
+            let delta = encode_one(&base, &new, options.threads(1));
+            assert_eq!(decode(&base, &delta).unwrap(), new);
+            delta[0] == ZSTD_AFTER_BYTE
+        };
+        assert!(framed(Options::level(2)));
+        assert!(!framed(Options::level(2).zstd_after(false)));
+        assert!(!framed(Options::level(1)));
+        assert!(framed(Options::level(1).zstd_after(true)));
+        assert!(!framed(Options::level(2).limits(Limits::new().zstd_after_max(Some(1 << 17)))));
+    }
+
+    /// Signature hashing as asked: by size alone at levels that leave the hashes in the delta,
+    /// never where turned off.
+    #[test]
+    fn codesign_switch_wins_over_the_level() {
+        assert_eq!(Signed::price(2, None), None);
+        assert_eq!(Signed::price(2, Some(true)), Some(0));
+        assert_eq!(Signed::price(3, None), Some(encode::SLOWDOWN_PRICE as u64));
+        assert_eq!(Signed::price(3, Some(true)), Some(encode::SLOWDOWN_PRICE as u64));
+        assert_eq!(Signed::price(5, None), Some(0));
+        assert_eq!(Signed::price(5, Some(false)), None);
     }
 
     /// Whether a segment of `layout` coded as `body` codes its literals by context mixing.

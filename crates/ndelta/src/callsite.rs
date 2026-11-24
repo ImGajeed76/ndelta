@@ -467,6 +467,20 @@ pub(crate) mod tests {
         d
     }
 
+    /// The call-site layer as asked, whatever the level: at level 2 with `call_sites(true)`,
+    /// never with `call_sites(false)`.
+    #[test]
+    fn call_site_switch_wins_over_the_level() {
+        let (base, new) = (elf(80, 80, 0), elf(80, 30, 40));
+        let delta = |options: crate::Options| {
+            let d = crate::encode_with(&base, &new, options.threads(1));
+            assert_eq!(crate::decode(&base, &d).unwrap(), new);
+            d
+        };
+        assert_ne!(delta(crate::Options::level(2)), delta(crate::Options::level(2).call_sites(true)));
+        assert_ne!(delta(crate::Options::level(3)), delta(crate::Options::level(3).call_sites(false)));
+    }
+
     /// Mach-O images' tables are found through `__unwind_info`, and come back.
     #[test]
     fn macho_tables_come_back() {

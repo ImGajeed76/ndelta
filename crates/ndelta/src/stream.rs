@@ -364,7 +364,7 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], options: Options) -> Self {
-        let on = options.containers && options.tuned().level >= 2 && cfg!(feature = "containers");
+        let on = Options::layer(options.containers, options.tuned().level >= 2) && cfg!(feature = "containers");
         let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {

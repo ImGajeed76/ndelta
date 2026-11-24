@@ -673,7 +673,7 @@ pub(crate) fn with_words(base: &[u8], new: &[u8], options: Options) -> Option<(V
     if trial == Trial::Skip {
         return None;
     }
-    let inner = Options { words: false, text: true, base64: false, ..options };
+    let inner = Options { words: false, text: true, base64: Some(false), ..options };
     // With its modelled decoding time: the inner delta's and the layer's own.
     let layered = || {
         let (inner, time) = crate::encode_text_timed(&rewritten_base, &dict.rewrite(new), inner);
@@ -828,7 +828,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
 #[must_use]
 pub fn research_encode(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     let (dict, rewritten_base) = Dict::new(base)?;
-    let inner = Options { words: false, text: true, base64: false, ..options };
+    let inner = Options { words: false, text: true, base64: Some(false), ..options };
     let mut out = header(base.len(), new.len());
     out.extend_from_slice(&crate::encode_one(&rewritten_base, &dict.rewrite(new), inner));
     Some(out)

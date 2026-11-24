@@ -58,7 +58,7 @@ Types `io::Read`, `io::Write`, and `io::Result` are from `std::io`.
 - `pub const MAX_LEVEL: u8 = 6`
 - `pub const fn level(level: u8) -> Self` — Levels `0`..=`6` (`> 6` clamps to `6`).
 
-Every builder method has signature `pub const fn <name>(self, value: <T>) -> Self`. Feature toggles permit or suppress optional layers where they run; features omitted at compile time are skipped during encoding.
+Every builder method has signature `pub const fn <name>(self, value: <T>) -> Self`. Feature toggles permit or suppress optional layers; features omitted at compile time are skipped during encoding. The layer switches marked *level* are decided by the level unless set: `true` then turns the layer on at any level, `false` off at every level.
 
 | Builder method | Default | Description |
 | --- | --- | --- |
@@ -68,17 +68,21 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
 | `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
 | `limits(Limits)` | `Limits::new()` | The encoder's size and memory limits (see [`Limits`](#limits)). |
+| `search_depth(u8)` | `1` | The parser searches this many times as far (1–16): more index ways and suffix array candidates, longer matches before stopping; encodes up to that many times as long, decodes as fast. |
 | `max_slowdown(Option<u16>)` | the level's: `125` at levels 1–3, `150` at 4, `400` at 5, `1000` at 6 | Cap on modelled decoding time, percent of the fastest candidate's (at least `100`; `None`: no cap). The cap only refuses: levels 1–3 also price a slower coding against its size, and that price stays. Size first at any decoding cost: level 5 or 6 with `None`. |
 | `big_streams(bool)` | `false` | Container streams up to 4 GiB of plain text, 4 GiB in all (else 256 MiB and 1 GiB); more memory when encoding and decoding. |
-| `containers(bool)` | `true` | Permit gzip, zip, PNG, PDF stream expansion (`containers` feature). |
+| `containers(bool)` | *level*: from level 2 (executables from 3) | Gzip, zip, PNG, PDF stream expansion (`containers` feature); `true` works from level 1 (level 0 writes raw operations only). |
 | `corrections(bool)` | `true` | Permit non-zlib deflate rebuild via corrections (`corrections` feature). |
-| `xz(bool)` | `true` | Permit xz expansion (`xz` feature; level 6, or levels 4–5 with `xz_high(true)`). |
-| `xz_high(bool)` | `level >= 6` | Enable xz at levels 4–5, or disable at level 6 when `false` (requires `xz(true)`). |
+| `xz(bool)` | `true` | Permit xz expansion (`xz` feature; at level 6, or wherever `xz_high(true)`). |
+| `xz_high(bool)` | *level*: level 6 | xz streams rebuilt at the xz tools' slow presets (requires `xz(true)` and containers). |
 | `zstd(bool)` | `true` | Permit zstd tool frames (zstd levels 3–4; 16–21 with `zstd_high(true)`; `zstd` feature). |
 | `zstd_high(bool)` | `level >= 6` | Enable zstd levels 16–21 below level 6, or disable at level 6 when `false` (requires `zstd(true)`). |
 | `jvm(bool)` | `true` | Permit DEX and Java class renumbering (`jvm` feature). |
-| `fonts(bool)` | `true` | Permit TrueType `glyf`/`loca` outline transforms (`fonts` feature). |
-| `base64(bool)` | `true` | Permit long base64 run decoding from level 2 (`base64` feature). |
+| `fonts(bool)` | *level*: from level 3 | TrueType `glyf`/`loca` outline transforms (`fonts` feature). |
+| `codesign(bool)` | *level*: from level 3 | Mach-O page hashes left out and recomputed by the decoder (filter 8); where set at levels 0–2, taken by size alone. |
+| `call_sites(bool)` | *level*: from level 3 | Executables' call-site tables coded against the base's. |
+| `zstd_after(bool)` | *level*: level 2 | One zstd frame compressed after the base for mostly new binary data, where clearly smaller (`zstd` feature; up to `Limits::zstd_after_max`); `true` works from level 1. |
+| `base64(bool)` | *level*: from level 2 | Long base64 runs decoded before the delta (`base64` feature; tried as `Limits::base64_share` says). |
 | `words(bool)` | `level >= 5` | Permit base-vocabulary text rewriting at levels 5–6 (`words` feature). |
 | `cm(bool)` | `true` | Permit context-mixing literals at level 6 (`cm` feature). |
 
@@ -101,6 +105,7 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `corrections_full_max(Option<usize>)` (`corrections-full-max`) | 8 MiB | any, `None` | Non-zlib deflate streams up to this plain size get the best three settings coded in full and loose following. |
 | `deflate_analysis_max(Option<usize>)` (`deflate-analysis-max`) | 256 MiB | any, `None` | With `big_streams`: deflate streams beyond this plain size get only zlib's settings read from the stream. |
 | `xz_memory(Option<usize>)` (`xz-memory`) | 1 GiB | any, `None` | Memory for more threads when rebuilding xz streams (about 700 MiB a thread at the high presets); same output on any count. |
+| `zstd_after_max(Option<usize>)` (`zstd-after-max`) | 8 MiB | any, `None` (up to the zstd encoder's 1 GiB) | The zstd frame after the base is tried for base and new data up to this size (about 0.2 s per MiB). |
 | `base64_share(Option<usize>)` (`base64-share`) | 32 | ≥ 1, `None` | Base64 layer tried where base64 runs are at least `1/N` of the new data (and 4 KiB). |
 
 ## `DecodeOptions`

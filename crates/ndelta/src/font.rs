@@ -1977,6 +1977,22 @@ mod tests {
         }
     }
 
+    /// The font layer as asked, whatever the level: at level 2 with `fonts(true)`, never with
+    /// `fonts(false)`.
+    #[test]
+    fn font_switch_wins_over_the_level() {
+        let (base, new) = light_edit();
+        let layered = |options: crate::Options| {
+            let delta = crate::encode_one(&base, &new, options.threads(1));
+            assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+            delta[0] == FONT_BYTE
+        };
+        assert!(!layered(crate::Options::level(2)));
+        assert!(layered(crate::Options::level(2).fonts(true)));
+        assert!(layered(crate::Options::level(3)));
+        assert!(!layered(crate::Options::level(3).fonts(false)));
+    }
+
     /// A light edit of a large font: a few glyphs changed, the rest copied whole.
     fn light_edit() -> (Vec<u8>, Vec<u8>) {
         let mut g = glyphs(31, 1000, 3);

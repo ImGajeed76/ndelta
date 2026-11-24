@@ -1562,10 +1562,8 @@ enum Failed {
 fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, bool), budget: Option<(usize, u64)>) -> Result<(Vec<u8>, u64, bool), Failed> {
     let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: at
-    // level 6, and at levels 4 and 5 only where asked (`Options::xz_high`), as the zstd tool's
-    // high levels; never below, where encoding is fast.
-    let slow = options.tuned().level > crate::DEFAULT_LEVEL;
-    let xz = cfg!(feature = "xz") && options.xz && options.xz_high && slow;
+    // level 6, and below only where asked (`Options::xz_high`), as the zstd tool's high levels.
+    let xz = cfg!(feature = "xz") && options.xz && Options::layer(options.xz_high, options.tuned().level >= Options::MAX_LEVEL);
     // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
@@ -2997,6 +2995,40 @@ mod tests {
                 assert!(if level < 5 { kind == 10 } else { matches!(kind, 3 | 10) }, "{tool:?} level {level}: kind {kind}");
                 assert_eq!(crate::decode(&base, &delta).unwrap(), target, "{tool:?} level {level}");
             }
+        }
+    }
+
+    // An explicit switch wins over the level: containers at level 1, none at level 3; xz streams
+    // at level 3 with `xz_high`.
+    #[cfg(feature = "corrections")]
+    #[test]
+    fn container_switches_win_over_the_level() {
+        let old = text(1, 200_000);
+        let mut new = old.clone();
+        new.splice(1000..1000, b"inserted words here".iter().copied());
+        let (base, target) = (gzip(&old, 6), gzip(&new, 6));
+        let expanded = |options: crate::Options| {
+            let delta = crate::encode_one(&base, &target, options);
+            assert_eq!(crate::decode(&base, &delta).unwrap(), target);
+            delta[0] == super::CONTAINER_SCAN_BYTE
+        };
+        assert!(!expanded(crate::Options::level(1)));
+        assert!(expanded(crate::Options::level(1).containers(true)));
+        assert!(expanded(crate::Options::level(3)));
+        assert!(!expanded(crate::Options::level(3).containers(false)));
+        #[cfg(feature = "xz")]
+        {
+            use super::{XzParams, xz_deflate};
+            let params = XzParams { preset: 3, check: 1, block_size: 0 };
+            let (base, target) = (xz_deflate(&old, params, 1, usize::MAX).unwrap(), xz_deflate(&new, params, 1, usize::MAX).unwrap());
+            let xz = |options: crate::Options| {
+                let delta = crate::encode_one(&base, &target, options);
+                assert_eq!(crate::decode(&base, &delta).unwrap(), target);
+                delta[0] == super::CONTAINER_SCAN_BYTE && crate::read_varint(&delta[1..]).unwrap().0 & super::Scan::XZ != 0
+            };
+            assert!(!xz(crate::Options::level(3)));
+            assert!(xz(crate::Options::level(3).xz_high(true)));
+            assert!(!xz(crate::Options::level(6).xz_high(false)));
         }
     }
 
