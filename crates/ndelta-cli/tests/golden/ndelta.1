@@ -83,7 +83,7 @@ rewrite text with the base's own vocabulary below \-5 too, where that makes the 
 from \-1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as \-2 does
 .TP
 .B \-\-big\-streams
-expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode
+expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all; 32\-bit builds stay at 256 MiB): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode
 .TP
 .BI \-\-max\-slowdown " PCT"
 take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at \-1 to \-3, 150 at \-4, 400 at \-5, 1000 at \-6. \-1 to \-3 also price slower codings in size; for size first, use \-5 or \-6 with none
@@ -200,6 +200,53 @@ always, never or auto (the default: color on a terminal, unless NO_COLOR is set)
 .TP
 .B \-h
 this help (also \-\-help)
+.SH LIMITS
+The encoder's limits, for \fB\-\-limit\fR \fINAME\fR=\fIVALUE\fR (sizes with K, M, G or T; \fBnone\fR removes those marked *). Each bounds encoding time or memory, never what a delta can hold.
+.TP
+.B suffix\-array\-max
+levels 4\-6: suffix array over base and new data up to this size (default 256M)
+.TP
+.B suffix\-array\-budget*
+suffix array inside an expanded layer: the input's size and this much more (default 96M)
+.TP
+.B index\-bits
+hashed index tables hold 2^N positions (default 26)
+.TP
+.B stream\-window*
+stream encoder: base indexed whole up to this size, else a window (default 2G)
+.TP
+.B stream\-segment\-log
+stream encoder: segments of 2^N bytes (default 23)
+.TP
+.B archive\-stream\-from*
+archives this large are coded by the stream encoder (default 1G)
+.TP
+.B one\-stream\-max*
+binary data up to this size may be parsed as one stream (default 32M)
+.TP
+.B self\-stream\-max*
+level 3: self\-repeating binary data up to this size as one stream (default 8M)
+.TP
+.B random\-parse\-max*
+levels 5\-6: random\-looking data searched in full up to this size (default 8M)
+.TP
+.B archive\-max\-plain
+stream encoder: zip entries expanded up to this plain size (default 2G)
+.TP
+.B corrections\-full\-max*
+non\-zlib deflate streams up to this plain size get the full trials (default 8M)
+.TP
+.B deflate\-analysis\-max*
+deflate streams past this plain size get zlib's read settings only (default 256M)
+.TP
+.B xz\-memory*
+memory for more threads rebuilding an xz stream (default 1G)
+.TP
+.B zstd\-after\-max*
+zstd frame after the base tried up to this base and new size (default 8M)
+.TP
+.B base64\-share*
+base64 layer tried where runs are at least 1/N of the new data (default 32)
 .SH ENVIRONMENT
 NDELTA_COLOR (as \-\-color), NDELTA_THREADS (as \-\-threads), NDELTA_LOG=debug (as \-vv), NO_COLOR, CLICOLOR_FORCE. Options win over the environment. There is no config file: what a command does never depends on hidden per\-user settings.
 .SH EXIT STATUS

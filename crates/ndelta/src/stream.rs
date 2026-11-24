@@ -364,7 +364,7 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], options: Options) -> Self {
-        let on = Options::layer(options.containers, options.tuned().level >= 2) && cfg!(feature = "containers");
+        let on = Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
         let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {
@@ -374,8 +374,8 @@ impl<'a> Walker<'a> {
             next: (!by_name.is_empty()).then_some(0),
             waiting: None,
             by_name,
-            segment: 1 << options.limits.stream_segment_log,
-            max_plain: options.limits.archive_max_plain,
+            segment: 1 << options.lim().get(crate::limits::at::STREAM_SEGMENT_LOG),
+            max_plain: options.lim().get_u64(crate::limits::at::ARCHIVE_MAX_PLAIN),
             groups: VecDeque::new(),
         }
     }
@@ -646,6 +646,7 @@ impl<'a> Placer<'a> {
         drop(self.indexed.take());
     }
 
+    #[inline]
     fn new(base: &'a [u8], span: usize, new_len: usize, cfg: encode::Config, threads: usize) -> Self {
         let whole = base.len() <= span;
         Self {
@@ -865,11 +866,11 @@ fn encode_stream_from(
     options: Options,
 ) -> io::Result<u64> {
     let _large = encode::LargeSpares::on();
-    let log = options.limits.stream_segment_log;
+    let log = options.lim().get(crate::limits::at::STREAM_SEGMENT_LOG);
     let segment = 1usize << log;
     let total =
         usize::try_from(new_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    if total < options.limits.min_streamed() {
+    if total < options.lim().min_streamed() {
         let data = match whole {
             Some(whole) => whole.to_vec(),
             None => read_window(&mut new, total)?,
@@ -888,12 +889,12 @@ fn encode_stream_from(
     let cfg = options.tuned().config();
     // Research (core round 33): the window and the rounds a window holds can be made small
     // (`NDT_STREAMWIN` bytes, `NDT_STREAMROUNDS`), so that a small base takes the located path.
-    let base_window = crate::tune::get("STREAMWIN", options.limits.stream_window);
+    let base_window = crate::tune::get("STREAMWIN", options.lim().get(crate::limits::at::STREAM_WINDOW));
     let span = base_window.max(crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW) * plan * segment);
     let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);
-    write_varint(&mut head, u64::from(log));
+    write_varint(&mut head, log as u64);
     out.write_all(&head)?;
     let mut written = head.len() as u64;
     // Workers live for the whole stream: each keeps its spare index tables (a segment's
@@ -1911,7 +1912,7 @@ mod tests {
         let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
         let encode = |limits: Limits| {
             let mut delta = Vec::new();
-            encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(limits)).unwrap();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(crate::leak(limits))).unwrap();
             let mut back = Vec::new();
             decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
             assert!(back == new);
@@ -1922,7 +1923,7 @@ mod tests {
         assert!(default.len() * 20 < unexpanded.len(), "{} vs {}", default.len(), unexpanded.len());
         let larger = encode(Limits::new().stream_segment_log(21));
         assert!(larger != default);
-        let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(limits));
+        let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(crate::leak(limits)));
         assert!(in_memory(Limits::new()) == default);
         let whole = in_memory(Limits::new().archive_stream_from(None));
         assert!(whole != default);
@@ -1937,7 +1938,7 @@ mod tests {
         text_new.extend_from_slice(&text_base[..300_000]);
         let streamed = |limits: Limits| {
             let mut delta = Vec::new();
-            encode_stream(&text_base, &text_new[..], text_new.len() as u64, &mut delta, Options::level(1).threads(2).limits(limits)).unwrap();
+            encode_stream(&text_base, &text_new[..], text_new.len() as u64, &mut delta, Options::level(1).threads(2).limits(crate::leak(limits))).unwrap();
             assert!(crate::decode(&text_base, &delta).unwrap() == text_new);
             delta
         };

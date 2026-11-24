@@ -1563,7 +1563,7 @@ fn encode_with(base: &[u8], new: &[u8], options: Options, (png, skips): (bool, b
     let _phase = crate::phases::enter("pass", crate::phases::key(&[], &[u64::from(png), u64::from(skips)]));
     // Rebuilding an xz stream means compressing it again at the xz tools' slow presets: at
     // level 6, and below only where asked (`Options::xz_high`), as the zstd tool's high levels.
-    let xz = cfg!(feature = "xz") && options.xz && Options::layer(options.xz_high, options.tuned().level >= Options::MAX_LEVEL);
+    let xz = cfg!(feature = "xz") && options.xz && Options::layer(options.switch(crate::SW_XZ_HIGH), options.tuned().level >= Options::MAX_LEVEL);
     // zstd frames as well (the tool's high levels only where asked: `zstd_params`).
     let zstd = cfg!(feature = "zstd") && options.zstd;
     let big = options.big_streams;
@@ -1939,7 +1939,7 @@ fn analyse(s: &Stream, (base, base_streams): (&[u8], &[Stream]), new: &[u8], (op
         2..=4 => Follow::Any,
         _ => Follow::Exact,
     };
-    let (kind, data, time) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged, &options.limits), &pays)?;
+    let (kind, data, time) = corrections(s, raw, other.map(|k| (k, base, &base_streams[k])), (threads, slow, follow, &charged, options.lim()), &pays)?;
     (!charged(time) && (!kind.corrected() || pays(data.len()))).then_some((kind, data, time))
 }
 
@@ -2034,7 +2034,7 @@ fn corrections(s: &Stream, compressed: &[u8], other: Option<(usize, &[u8], &Stre
     match s.kind {
         Kind::Xz => {
             let mut params = Vec::new();
-            xz_params(compressed, &s.plain, threads, limits.xz_memory)?.write(&mut params);
+            xz_params(compressed, &s.plain, threads, limits.get(crate::limits::at::XZ_MEMORY))?.write(&mut params);
             Some(timed((Kind::Xz, params, (0, None))))
         }
         Kind::Zstd => {
@@ -2114,7 +2114,7 @@ fn with_base(plain: Kind, followed_kind: Kind, followed: Option<usize>, data: Ve
 fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: usize, pays: &dyn Fn(usize) -> bool, follow: Option<(Follow, &dyn Fn(u64) -> bool)>, limits: &crate::Limits) -> Option<Rebuilt> {
     // Larger streams (with big streams only) get the direct recipe alone
     // ([`crate::Limits::deflate_analysis_max`]).
-    if plain.len() > limits.deflate_analysis_max {
+    if plain.len() > limits.get(crate::limits::at::DEFLATE_ANALYSIS_MAX) {
         return direct_recipe(deflate, plain, threads).map(|recipe| Rebuilt::Zlib(recipe.to_bytes(), (recipe.settings.level, None)));
     }
     let mut tokens = source.and_then(|(_, base, start, len, png, plain)| Some((plain, base_tokens(base, start, len, png)?)));
@@ -2214,7 +2214,7 @@ fn deflate_rebuild(deflate: &[u8], plain: &[u8], source: Source<'_>, threads: us
     let _correct = crate::phases::enter("correct", 0);
     let tokens = tokens.or_else(|| following.map(|(p, f)| (p, f.into_tokens())));
     let base = tokens.and_then(|(plain, tokens)| correct::Base::from_packed(plain, tokens));
-    let data = correct::corrections_if_up_to(&inflated, deflate, base.as_ref(), pays, limits.corrections_full_max)?;
+    let data = correct::corrections_if_up_to(&inflated, deflate, base.as_ref(), pays, limits.get(crate::limits::at::CORRECTIONS_FULL_MAX))?;
     let followed = source.filter(|_| correct::reuses(&data)).map(|s| s.0);
     Some(Rebuilt::Corrected(data, followed))
 }
@@ -3041,7 +3041,7 @@ mod tests {
         let mut new = old.clone();
         new.splice(1000..1000, b"inserted words here".iter().copied());
         let (base, target) = (gzip(&old, 6), gzip(&new, 6));
-        let delta = |limits: crate::Limits| crate::encode_one(&base, &target, crate::Options::default().limits(limits));
+        let delta = |limits: crate::Limits| crate::encode_one(&base, &target, crate::Options::default().limits(crate::leak(limits)));
         let (analysed, direct) = (delta(crate::Limits::new()), delta(crate::Limits::new().deflate_analysis_max(Some(0))));
         assert!(analysed.len() * 20 < direct.len(), "{} vs {}", analysed.len(), direct.len());
         assert_eq!(crate::decode(&base, &direct).unwrap(), target);

@@ -200,9 +200,10 @@ Options:
                     outlines) as one zstd frame after the base where clearly
                     smaller, as -2 does
   --big-streams     expand compressed streams of up to 4 GiB of plain text, 4
-                    GiB in all (default 256 MiB, 1 GiB in all): smaller deltas
-                    of large archives, using a few times their plain size in
-                    memory to encode and to decode
+                    GiB in all (default 256 MiB, 1 GiB in all; 32-bit builds
+                    stay at 256 MiB): smaller deltas of large archives, using a
+                    few times their plain size in memory to encode and to
+                    decode
   --max-slowdown PCT
                     take a smaller coding only where it decodes within PCT
                     percent of the fastest one's time (at least 100; none for
@@ -272,8 +273,8 @@ are what the levels were tuned with.
                          size (default 2G)
   corrections-full-max*  non-zlib deflate streams up to this plain size get the
                          full trials (default 8M)
-  deflate-analysis-max*  big streams: deflate streams beyond this plain size
-                         get the direct recipe only (default 256M)
+  deflate-analysis-max*  deflate streams past this plain size get zlib's read
+                         settings only (default 256M)
   xz-memory*             memory for more threads rebuilding an xz stream
                          (default 1G)
   zstd-after-max*        zstd frame after the base tried up to this base and
@@ -494,12 +495,13 @@ discarded (the CLI then leaves no file). The check costs a decode about 0.05 ms 
 
 None of the encoder's limits is the format's: each bounds encoding time or memory, and is a
 documented default that can be raised, lowered or removed. In the library they are `Limits`,
-given to `Options::limits`; on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
+given to `Options::limits` by reference (a `static`, as `Limits` builds in `const`); on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
 G or T, `none` where a limit can be removed), and `ndelta encode --help` lists every name with its
 default. Among them: the suffix array's input (256 MiB at levels 4-6), the index tables (2^26
 positions each), the stream encoder's window and segments (2 GiB, 8 MiB), binary data parsed as one
 stream (32 MiB), and the memory for rebuilding xz streams on several threads (1 GiB). A value
-outside a limit's range is a usage error (the library's builders clamp to it).
+outside a limit's range is a usage error (the library's builders clamp to it; 32-bit builds have
+narrower ranges for the index tables and segments).
 
 ```
 ndelta encode -6 --limit suffix-array-max=1000M --limit index-bits=28 old.img new.img -o d

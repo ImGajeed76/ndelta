@@ -135,7 +135,7 @@ const OPTS: &[Opt] = &[
     Opt { name: "--no-zstd-high", value: None, on: E, shown: E, key: Key::NoZstdHigh, alt: &[], help: "-6 without expanding the zstd tool's high levels (levels 3 and 4 still are)" },
     Opt { name: "--words", value: None, on: E, shown: E, key: Key::Words, alt: &[], help: "rewrite text with the base's own vocabulary below -5 too, where that makes the delta smaller" },
     Opt { name: "--zstd-after", value: None, on: E, shown: E, key: Key::ZstdAfter, alt: &[], help: "from -1 up, code mostly new binary data (fonts with new outlines) as one zstd frame after the base where clearly smaller, as -2 does" },
-    Opt { name: "--big-streams", value: None, on: E, shown: E, key: Key::BigStreams, alt: &[], help: "expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode" },
+    Opt { name: "--big-streams", value: None, on: E, shown: E, key: Key::BigStreams, alt: &[], help: "expand compressed streams of up to 4 GiB of plain text, 4 GiB in all (default 256 MiB, 1 GiB in all; 32-bit builds stay at 256 MiB): smaller deltas of large archives, using a few times their plain size in memory to encode and to decode" },
     Opt { name: "--max-slowdown", value: Some("PCT"), on: E, shown: E, key: Key::MaxSlowdown, alt: &[], help: "take a smaller coding only where it decodes within PCT percent of the fastest one's time (at least 100; none for no cap). Default: 125 at -1 to -3, 150 at -4, 400 at -5, 1000 at -6. -1 to -3 also price slower codings in size; for size first, use -5 or -6 with none" },
     Opt { name: "--limit", value: Some("NAME=VALUE"), on: E, shown: E, key: Key::Limit, alt: &[], help: "raise, lower or remove one of the encoder's limits (below); repeatable" },
     Opt { name: "--history-window", value: Some("N"), on: E, shown: E, key: Key::HistoryWindow, alt: &[], help: "after a history, consider only the last N earlier versions besides the one before (all: every version given, the default). Bounds the encode's time and memory on long histories; a delta may name versions at any distance" },
@@ -276,7 +276,8 @@ impl Args {
         let options = if self.zstd_after { options.zstd_after(true) } else { options };
         let options = if self.big_streams { options.big_streams(true) } else { options };
         let options = self.max_slowdown.map_or(options, |cap| options.max_slowdown(cap.value().map(|p| u16::try_from(p).unwrap_or(u16::MAX))));
-        let options = options.limits(self.limits);
+        // Kept for the process: one encode per run.
+        let options = if self.limits_given.is_empty() { options } else { options.limits(Box::leak(Box::new(self.limits))) };
         let options = if self.check { options.check(true) } else { options };
         let options = self.history_window.map_or(options, |n| options.history_window(n.value()));
         let options = self.history_bytes.map_or(options, |n| options.history_bytes(n.value()));
@@ -1006,6 +1007,11 @@ pub(crate) fn manpage() -> String {
             let head = opt.value.map_or_else(|| format!(".B {}", esc(opt.name)), |v| format!(".BI {} \" {}\"", esc(opt.name), v));
             let _ = writeln!(s, ".TP\n{head}\n{}", esc(opt.help_for(command)));
         }
+    }
+    s.push_str(".SH LIMITS\nThe encoder's limits, for \\fB\\-\\-limit\\fR \\fINAME\\fR=\\fIVALUE\\fR (sizes with K, M, G or T; \\fBnone\\fR removes those marked *). Each bounds encoding time or memory, never what a delta can hold.\n");
+    for limit in ndelta::Limits::ALL {
+        let mark = if limit.none { "*" } else { "" };
+        let _ = writeln!(s, ".TP\n.B {}{mark}\n{} (default {})", esc(limit.name), esc(limit.about), limit.default);
     }
     let _ = writeln!(s, ".SH ENVIRONMENT\n{}\n.SH EXIT STATUS\n{}", esc(ENV.1), esc(EXIT.1));
     s

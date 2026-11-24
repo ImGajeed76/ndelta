@@ -158,9 +158,11 @@ mod usage {
         usage_error(&["decode", "-", "b"], "BASE must be a file, not stdin", "ndelta decode --help");
         usage_error(&["decode", "--list", "x", "a"], "--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] --list FILE", "ndelta decode --help");
         usage_error(&["completions", "tcsh"], "completions for bash, zsh or fish, not 'tcsh'", "ndelta --help");
-        usage_error(&["encode", "--limit", "index-bits=40", "a", "b"], "--limit index-bits: 40 is outside 16 to 30", "ndelta encode --help");
-        usage_error(&["encode", "--limit", "index-bits=none", "a", "b"], "--limit index-bits: cannot be none: 16 to 30", "ndelta encode --help");
-        usage_error(&["encode", "--limit", "suffix-array-max=2G", "a", "b"], "--limit suffix-array-max: 2G is outside 1M to 1073741823", "ndelta encode --help");
+        // 32-bit builds take index tables up to 2^26 positions.
+        let bits = if cfg!(target_pointer_width = "64") { "16 to 30" } else { "16 to 26" };
+        usage_error(&["encode", "--limit", "index-bits=40", "a", "b"], &format!("--limit index-bits: 40 is outside {bits}"), "ndelta encode --help");
+        usage_error(&["encode", "--limit", "index-bits=none", "a", "b"], &format!("--limit index-bits: cannot be none: {bits}"), "ndelta encode --help");
+        usage_error(&["encode", "--limit", "suffix-array-max=2G", "a", "b"], "--limit suffix-array-max: 2G is outside 1M to 1G", "ndelta encode --help");
         usage_error(&["encode", "--limit", "idex-bits=20", "a", "b"], "--limit: no limit named 'idex-bits' (did you mean index-bits?)", "ndelta encode --help");
         usage_error(&["encode", "--limit", "xz-memory=lots", "a", "b"], "--limit xz-memory: not a size: lots (bytes, or with K, M, G or T; or none)", "ndelta encode --help");
         usage_error(&["encode", "--max-slowdown", "50", "a", "b"], "--max-slowdown: a percentage from 100 to 65535, or none, not 50", "ndelta encode --help");
@@ -438,10 +440,10 @@ mod streams {
         let level = |l: u8| ndelta::Options::level(l);
         let limits = ndelta::Limits::new();
         let cases: Vec<(Vec<&str>, ndelta::Options)> = vec![
-            (vec!["--limit", "index-bits=16"], level(3).limits(limits.index_bits(16))),
-            (vec!["-5", "--limit", "random-parse-max=none", "--limit", "one-stream-max=1M"], level(5).limits(limits.random_parse_max(None).one_stream_max(Some(1 << 20)))),
-            (vec!["--limit", "xz-memory=1T", "--limit", "base64-share=none"], level(3).limits(limits.xz_memory(Some(usize::try_from(1u64 << 40).unwrap_or(usize::MAX))).base64_share(None))),
-            (vec!["-6", "--limit", "suffix-array-max=512M"], level(6).limits(limits.suffix_array_max(512 << 20))),
+            (vec!["--limit", "index-bits=16"], level(3).limits(Box::leak(Box::new(limits.index_bits(16))))),
+            (vec!["-5", "--limit", "random-parse-max=none", "--limit", "one-stream-max=1M"], level(5).limits(Box::leak(Box::new(limits.random_parse_max(None).one_stream_max(Some(1 << 20)))))),
+            (vec!["--limit", "xz-memory=1T", "--limit", "base64-share=none"], level(3).limits(Box::leak(Box::new(limits.xz_memory(Some(usize::try_from(1u64 << 40).unwrap_or(usize::MAX))).base64_share(None))))),
+            (vec!["-6", "--limit", "suffix-array-max=512M"], level(6).limits(Box::leak(Box::new(limits.suffix_array_max(512 << 20))))),
             (vec!["--words"], level(3).words(true)),
             (vec!["-1", "--zstd-after"], level(1).zstd_after(true)),
             (vec!["--big-streams"], level(3).big_streams(true)),

@@ -191,8 +191,8 @@ const TAG_BITS: u32 = 8;
 /// Index tables hold at most `1 << MAX_SLOTS_LOG2` positions (256 MiB at 4 bytes each); larger
 /// inputs overwrite older entries instead of growing memory further.
 pub(crate) const MAX_SLOTS_LOG2: u32 = 26;
-#[allow(clippy::cast_possible_truncation)]
-const DEFAULT_INDEX_BITS: u8 = MAX_SLOTS_LOG2 as u8;
+/// [`Config::limited`] at the defaults.
+const DEFAULT_LIMITED: u64 = Config::limited_of(MAX_SLOTS_LOG2, [mib(ONE_STREAM_MAX), mib(SELF_STREAM_MAX), mib(RANDOM_PARSED_MAX)]);
 
 /// Indexes of at least this many positions are filled by several threads. Below, one
 /// thread was faster: the positions handed over between threads fill buffers as large as the
@@ -1533,6 +1533,36 @@ type LongTargetIndex = Index<LONG_TARGET_LEN>;
 const LONG_TARGET_LEN: usize = 12;
 const LONG_TARGET_WAYS: usize = 2;
 
+/// The values of a [`Config`] that [`crate::Options::config`] sets from the options' limits, search
+/// depth and cap on decoding time ([`Config::tunable`], [`Config::tuned`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Tunable {
+    pub(crate) slowdown_cap: u16,
+    sa_max_mib: u16,
+    limited: u64,
+    pub(crate) depth: usize,
+}
+
+impl Tunable {
+    /// `limits` applied ([`crate::Limits`]), within an expansion of `expanded_from` bytes: the
+    /// suffix array's bound, the index tables' size, and the one-stream and random-data cut-offs.
+    /// A limit left at its default leaves the level's value (and a research knob's) alone.
+    #[allow(clippy::cast_possible_truncation)] // below 1 GiB: 1023 MiB at most; bits at most 30
+    pub(crate) fn limit(&mut self, limits: &crate::Limits, expanded_from: usize) {
+        use crate::limits::at;
+        let field = |at: usize, k: u32, own: u64| if limits.changed(at) { u64::from(mib(limits.get(at))) } else { (own >> k) & 0xffff };
+        let own = self.limited;
+        let bits = if limits.changed(at::INDEX_BITS) { limits.get(at::INDEX_BITS) as u64 } else { own & 0xff };
+        self.limited = bits | field(at::ONE_STREAM_MAX, 8, own) << 8 | field(at::SELF_STREAM_MAX, 24, own) << 24 | field(at::RANDOM_PARSE_MAX, 40, own) << 40;
+        if limits.changed(at::SUFFIX_ARRAY_MAX) {
+            // Within an expansion's bound as [`Config::with_expansion`] gives it.
+            let mib = (limits.get(at::SUFFIX_ARRAY_MAX) >> 20) as u16;
+            let bound = expanded_from.saturating_add(limits.get(at::SUFFIX_ARRAY_BUDGET)) >> 20;
+            self.sa_max_mib = if expanded_from == 0 { mib } else { mib.min(u16::try_from(bound).unwrap_or(u16::MAX)) };
+        }
+    }
+}
+
 /// Encoder effort settings derived from a compression level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -1590,15 +1620,12 @@ pub(crate) struct Config {
     /// Percent of the fastest candidate's modelled decoding time a coding that
     /// `slowdown_price` weighs may take at most ([`Price::cap`]); 0: no cap.
     slowdown_cap: u16,
-    /// The hashed index tables' largest size, log2 of positions ([`crate::Limits::index_bits`]).
-    index_bits: u8,
-    /// Binary data parsed as one stream up to this size, MiB ([`crate::Limits::one_stream_max`];
-    /// `u16::MAX`: any), and at level 3 self-repeating binary data
-    /// ([`crate::Limits::self_stream_max`]); random-looking data searched in full at levels 5-6
-    /// ([`crate::Limits::random_parse_max`]).
-    one_stream_mib: u16,
-    self_stream_mib: u16,
-    random_parse_mib: u16,
+    /// The limits a level's coding follows ([`crate::Limits`]), in one field (four took 2.7 KB
+    /// of code more): bits 0-7 the index tables' largest size, log2 of positions
+    /// ([`crate::Limits::index_bits`]); 8-23, 24-39 and 40-55 the one-stream, self-stream and
+    /// random-parse bounds in MiB (`u16::MAX`: none; [`crate::Limits::one_stream_max`] and the
+    /// others).
+    limited: u64,
     /// Modelled cycles (thousands) of the decoding around this delta that every coding of it
     /// shares (a layer's own work: the container layer's inflating and rebuilding,
     /// `Options::outer_work`), which the cap counts on both sides: it caps the whole decode.
@@ -2201,30 +2228,21 @@ impl Config {
         Self { fast_trial: true, ..self }
     }
 
-    /// The same within `limits` ([`crate::Limits`]): the suffix array's bound, the index tables'
-    /// size, and the one-stream and random-data cut-offs.
-    #[allow(clippy::cast_possible_truncation)] // below 1 GiB: 1023 MiB at most; bits at most 30
-    pub(crate) const fn with_limits(self, limits: &crate::Limits) -> Self {
-        Self {
-            sa_max_mib: (limits.suffix_array_max >> 20) as u16,
-            index_bits: limits.index_bits as u8,
-            one_stream_mib: mib(limits.one_stream_max),
-            self_stream_mib: mib(limits.self_stream_max),
-            random_parse_mib: mib(limits.random_parse_max),
-            ..self
-        }
+    /// [`Config::limited`] of index bits and the three bounds in MiB.
+    const fn limited_of(bits: u32, [one, own, random]: [u16; 3]) -> u64 {
+        bits as u64 | (one as u64) << 8 | (own as u64) << 24 | (random as u64) << 40
     }
 
-    /// The index tables' largest size, log2 (tests).
-    #[cfg(test)]
-    pub(crate) fn index_bits(self) -> u32 {
-        self.index_bits.into()
+    /// The index tables' largest size, log2 ([`crate::Limits::index_bits`]).
+    #[allow(clippy::cast_possible_truncation)] // a field of 8 bits
+    pub(crate) const fn index_bits(self) -> u32 {
+        (self.limited & 0xff) as u32
     }
 
-    /// The one-stream, self-stream and random-parse bounds (tests).
-    #[cfg(test)]
+    /// The one-stream, self-stream and random-parse bounds in bytes (`usize::MAX`: none).
+    #[allow(clippy::cast_possible_truncation)] // fields of 16 bits
     pub(crate) const fn stream_maxima(self) -> (usize, usize, usize) {
-        (bytes(self.one_stream_mib), bytes(self.self_stream_mib), bytes(self.random_parse_mib))
+        (bytes((self.limited >> 8) as u16), bytes((self.limited >> 24) as u16), bytes((self.limited >> 40) as u16))
     }
 
     /// The cap on decoding time (tests).
@@ -2233,24 +2251,28 @@ impl Config {
         self.slowdown_cap
     }
 
-    /// The same searching `depth` times as far ([`crate::Options::search_depth`]): ways in the
-    /// hashed indexes, the suffix array's candidates on each side and steps, the match length
-    /// that ends a search, and the misses before the parser skips ahead.
-    pub(crate) const fn with_search_depth(self, depth: usize) -> Self {
-        Self {
-            base_ways: self.base_ways.saturating_mul(depth),
-            target_ways: self.target_ways.saturating_mul(depth),
-            sa_side: self.sa_side.saturating_mul(depth),
-            sa_steps: self.sa_steps.saturating_mul(depth),
-            nice: self.nice.saturating_mul(depth),
-            skip_after: self.skip_after.saturating_mul(depth),
-            ..self
-        }
+    /// The values [`crate::Options::config`] tunes ([`Tunable`]).
+    pub(crate) const fn tunable(&self) -> Tunable {
+        Tunable { slowdown_cap: self.slowdown_cap, sa_max_mib: self.sa_max_mib, limited: self.limited, depth: 1 }
     }
 
-    /// The same with the cap on decoding time `cap` ([`Config::slowdown_cap`], 0: none).
-    pub(crate) const fn with_slowdown_cap(self, cap: u16) -> Self {
-        Self { slowdown_cap: cap, ..self }
+    /// The same with `t` (from [`Config::tunable`]): its cap, suffix array bound and limits, and
+    /// searching `t.depth` times as far ([`crate::Options::search_depth`]): ways in the hashed
+    /// indexes, the suffix array's candidates on each side and steps, the match length that ends
+    /// a search, and the misses before the parser skips ahead.
+    pub(crate) const fn with_tunable(self, t: Tunable) -> Self {
+        Self {
+            slowdown_cap: t.slowdown_cap,
+            sa_max_mib: t.sa_max_mib,
+            limited: t.limited,
+            base_ways: self.base_ways.saturating_mul(t.depth),
+            target_ways: self.target_ways.saturating_mul(t.depth),
+            sa_side: self.sa_side.saturating_mul(t.depth),
+            sa_steps: self.sa_steps.saturating_mul(t.depth),
+            nice: self.nice.saturating_mul(t.depth),
+            skip_after: self.skip_after.saturating_mul(t.depth),
+            ..self
+        }
     }
 
     /// The same with words offered at identifier parts.
@@ -2356,10 +2378,7 @@ impl Config {
                 suffix_array: false,
                 text_suffix_array: false,
                 sa_max_mib: SA_WHOLE_MIB,
-                index_bits: DEFAULT_INDEX_BITS,
-                one_stream_mib: mib(ONE_STREAM_MAX),
-                self_stream_mib: mib(SELF_STREAM_MAX),
-                random_parse_mib: mib(RANDOM_PARSED_MAX),
+                limited: DEFAULT_LIMITED,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 64,
@@ -2474,10 +2493,7 @@ impl Config {
                 suffix_array: false,
                 text_suffix_array: false,
                 sa_max_mib: SA_WHOLE_MIB,
-                index_bits: DEFAULT_INDEX_BITS,
-                one_stream_mib: mib(ONE_STREAM_MAX),
-                self_stream_mib: mib(SELF_STREAM_MAX),
-                random_parse_mib: mib(RANDOM_PARSED_MAX),
+                limited: DEFAULT_LIMITED,
                 sa_side: 0,
                 sa_steps: 0,
                 nice: 128,
@@ -4963,7 +4979,7 @@ impl<'a> Shared<'a> {
             && (!binary || hi - lo > BINARY_TOUCH_RATIO * new_len || base.len() >= BINARY_TOUCH_MIN);
         let region = hi - lo;
         let (lo, hi) = if touch { (0, 0) } else { (lo, hi) };
-        let scale = (window.map_or(base.len(), |(lo, hi)| hi - lo) >> (u32::from(cfg.index_bits) + 1)).max(1);
+        let scale = (window.map_or(base.len(), |(lo, hi)| hi - lo) >> (cfg.index_bits() + 1)).max(1);
         let (dense, far) = (cfg.dense_stride * scale, cfg.far_stride * scale);
         // At the fast levels, small edits in a large base index the rest of it more sparsely:
         // the far index cost more than the parse (1 MB changelog, 2 KB edit: level 0 encodes
@@ -4989,7 +5005,7 @@ impl<'a> Shared<'a> {
         // Not where the greedy parser takes binary data, which it looks up untagged
         // ([`Index::untagged_bucket_of`]): at the greedy levels binary data is scanned.
         let tags = textual == Some(false) && (cfg.scan || !cfg.greedy);
-        let mut base_index = BaseIndex::with_tags(span >> cfg.index_shrink, cfg.base_ways, base.len(), tags, cfg.index_bits.into());
+        let mut base_index = BaseIndex::with_tags(span >> cfg.index_shrink, cfg.base_ways, base.len(), tags, cfg.index_bits());
         let runs = if base.len() >= BASE_HASH_LEN {
             stepped_runs(first, last, (lo, hi), dense, far)
         } else {
@@ -5006,8 +5022,8 @@ impl<'a> Shared<'a> {
                 } else {
                     (first, last)
                 };
-                let stride = long_stride(hi - lo, cfg.index_bits.into());
-                let mut index = LongIndex::with_tags((hi - lo) / stride, 2, base.len(), tags, cfg.index_bits.into());
+                let stride = long_stride(hi - lo, cfg.index_bits());
+                let mut index = LongIndex::with_tags((hi - lo) / stride, 2, base.len(), tags, cfg.index_bits());
                 let end = hi.min(base.len() - LONG_HASH_LEN);
                 let count = if end < lo {
                     0
@@ -5050,7 +5066,7 @@ impl<'a> Shared<'a> {
             x86: crate::filter::x86_code_ranges(base),
             x86_targets: crate::filter::x86_target_end(base),
             index_step: if cfg.far { dense.max(far) } else { dense },
-            slide: window.map(|window| Slide::new(window, dense, cfg.index_bits.into())),
+            slide: window.map(|window| Slide::new(window, dense, cfg.index_bits())),
             threads,
         };
         match new {
@@ -5425,10 +5441,10 @@ impl<'a> Shared<'a> {
             1 => true,
             _ => self.cfg.binary_self_stream,
         };
-        new.len() <= bytes(self.cfg.one_stream_mib)
+        new.len() <= self.cfg.stream_maxima().0
             && (joined && crate::decodes_on_one_thread(new, segment)
                 || repeats
-                    && new.len() <= bytes(self.cfg.self_stream_mib)
+                    && new.len() <= self.cfg.stream_maxima().1
                     && !crate::filter::executable(new)
                     && self_share(new, segment) >= ONE_STREAM_SELF
                 || self.cfg.text_one_stream
@@ -5542,11 +5558,11 @@ impl<'a> Shared<'a> {
                 target_span,
                 if cfg.scan { 1 } else { cfg.target_ways },
                 new.len(),
-                cfg.index_bits.into(),
+                cfg.index_bits(),
             ),
             long_target: cfg
                 .long_target
-                .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len(), cfg.index_bits.into())),
+                .then(|| Index::new(target_span, LONG_TARGET_WAYS, new.len(), cfg.index_bits())),
             costs: Vec::new(),
             links: Vec::new(),
             states: Vec::new(),
@@ -5737,7 +5753,7 @@ impl<'a> Shared<'a> {
         // keeps a few percent of structure (a PNG of level 9 deflate output 5% smaller).
         if !cfg.greedy
             && !cfg.scan
-            && (!cfg.mixes_literals() || new.len() > bytes(cfg.random_parse_mib))
+            && (!cfg.mixes_literals() || new.len() > cfg.stream_maxima().2)
             && !self.looks_textual(new)
             && self.unmatched_reaches(new, crate::tune::get("UNMATCHEDGREEDY", UNMATCHED_GREEDY))
             && looks_random(new)

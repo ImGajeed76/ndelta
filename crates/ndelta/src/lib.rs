@@ -1029,27 +1029,21 @@ pub struct Options {
     /// Whether the container layer may expand streams of up to 4 GiB plain text (else 256 MiB,
     /// 1 GiB over all): for a stream's changed archive entries.
     pub(crate) big_streams: bool,
-    /// The layer switches: `None` where the level decides, else as asked ([`Options::containers`],
-    /// [`Options::base64`], [`Options::xz_high`], [`Options::fonts`], [`Options::codesign`],
-    /// [`Options::call_sites`], [`Options::zstd_after`]).
-    containers: Option<bool>,
+    /// The layer switches ([`Options::containers`], [`Options::base64`], [`Options::xz_high`],
+    /// [`Options::fonts`], [`Options::codesign`], [`Options::call_sites`],
+    /// [`Options::zstd_after`]), two bits each ([`SW_CONTAINERS`]).
+    switches: u16,
     /// Text literals with seeded order-2 contexts: level 6, also in the lower levels' parses
     /// it tries.
     order2: bool,
-    base64: Option<bool>,
     /// Whether xz streams are expanded (the `xz` feature, from level 4: see `xz_high`).
     xz: bool,
-    xz_high: Option<bool>,
     /// Whether zstd frames are expanded (the `zstd` feature, from level 2).
     zstd: bool,
     /// Whether zstd frames of the tool's high levels are expanded too (level 6, or asked for).
     zstd_high: bool,
     /// Whether DEX and class files are renumbered (the `jvm` feature).
     jvm: bool,
-    fonts: Option<bool>,
-    codesign: Option<bool>,
-    call_sites: Option<bool>,
-    zstd_after: Option<bool>,
     /// Whether deflate streams zlib did not write are rebuilt from corrections (the
     /// `corrections` feature).
     corrections: bool,
@@ -1073,13 +1067,14 @@ pub struct Options {
     pub(crate) history_window: usize,
     pub(crate) history_bytes: usize,
     pub(crate) history_refs: usize,
-    /// The size and memory limits ([`Options::limits`]).
-    pub(crate) limits: Limits,
-    /// The cap on modelled decoding time, percent of the fastest candidate's ([`Options::max_slowdown`]):
-    /// `None` the level's, `Some(0)` none.
-    max_slowdown: Option<u16>,
-    /// How many times as far the parser searches ([`Options::search_depth`]; 1: the level's).
-    search_depth: u8,
+    /// The size and memory limits ([`Options::limits`]; `None`: the defaults). Out of line:
+    /// `Options` is passed by value throughout the encoder.
+    limits: Option<&'static Limits>,
+    /// [`Options::max_slowdown`] and [`Options::search_depth`], packed (one field: `Options` is
+    /// copied by value throughout the encoder): bits 0-15 the cap asked for (percent of the
+    /// fastest candidate's; 0 none), 16-22 the level it was asked at ([`Options::own_level`]),
+    /// 23 whether one was asked for, 24-31 how many times as far the parser searches (0: 1).
+    tuning: u32,
     /// Whether the delta carries a check value of the new data ([`check`]).
     pub(crate) check: bool,
     /// Offers native dictionary words at identifier parts, including in lower-level trials.
@@ -1129,18 +1124,12 @@ impl Options {
             fallback: false,
             threads: 0,
             big_streams: false,
-            containers: None,
+            switches: 0,
             order2: level > 5,
-            base64: None,
             xz: true,
-            xz_high: None,
             zstd: true,
             zstd_high: level >= Self::MAX_LEVEL,
             jvm: true,
-            fonts: None,
-            codesign: None,
-            call_sites: None,
-            zstd_after: None,
             corrections: true,
             cm: true,
             words: level >= 5 && !single && cfg!(feature = "words"),
@@ -1148,9 +1137,8 @@ impl Options {
             history_window: usize::MAX,
             history_bytes: history::DEFAULT_HISTORY_BYTES,
             history_refs: history::DEFAULT_HISTORY_REFS,
-            limits: Limits::new(),
-            max_slowdown: None,
-            search_depth: 1,
+            limits: None,
+            tuning: 0,
             word_parts: level == 5,
             text: false,
             outer_work: 0,
@@ -1165,7 +1153,7 @@ impl Options {
     /// [`Limits::base64_share`] bounds where it is tried.
     #[must_use]
     pub const fn base64(self, base64: bool) -> Self {
-        Self { base64: Some(base64), ..self }
+        self.with_switch(SW_BASE64, base64)
     }
 
     /// Whether xz streams are delta-coded by their contents (on by default with the `xz`
@@ -1203,7 +1191,7 @@ impl Options {
     /// [`Options::xz`].
     #[must_use]
     pub const fn xz_high(self, xz_high: bool) -> Self {
-        Self { xz_high: Some(xz_high), ..self }
+        self.with_switch(SW_XZ_HIGH, xz_high)
     }
 
     /// Whether DEX files (Android) and Java class files (in jars and apks) have the base's
@@ -1299,14 +1287,31 @@ impl Options {
     #[must_use]
     pub const fn search_depth(self, depth: u8) -> Self {
         let depth = if depth == 0 { 1 } else if depth > 16 { 16 } else { depth };
-        Self { search_depth: depth, ..self }
+        Self { tuning: self.tuning & 0x00ff_ffff | (depth as u32) << 24, ..self }
     }
 
     /// The encoder's size and memory limits ([`Limits`]; default [`Limits::new`]): each bounds
-    /// encoding time or memory, and can be raised or removed.
+    /// encoding time or memory, and can be raised or removed. Taken by reference, as `Options`
+    /// is copied throughout the encoder: [`Limits`] are built in `const` contexts, so a `static`
+    /// holds fixed ones; limits read at run time (a command line, a configuration file) can be
+    /// kept for the process with `Box::leak`.
+    ///
+    /// ```
+    /// static LIMITS: ndelta::Limits = ndelta::Limits::new().index_bits(28);
+    /// let options = ndelta::Options::level(5).limits(&LIMITS);
+    /// # let _ = options;
+    /// ```
     #[must_use]
-    pub const fn limits(self, limits: Limits) -> Self {
-        Self { limits, ..self }
+    pub const fn limits(self, limits: &'static Limits) -> Self {
+        Self { limits: Some(limits), ..self }
+    }
+
+    /// The limits in force.
+    pub(crate) const fn lim(self) -> &'static Limits {
+        match self.limits {
+            Some(limits) => limits,
+            None => &DEFAULT_LIMITS,
+        }
     }
 
     /// The cap on a delta's decoding time: a smaller coding (context mixing, approximate copies,
@@ -1317,7 +1322,9 @@ impl Options {
     ///
     /// The cap only refuses: at levels 1-3 a slower coding must also pay for its time in size,
     /// at a price that defines those levels and stays. For size first whatever the decoding
-    /// time, take level 5 or 6 with no cap.
+    /// time, take level 5 or 6 with no cap. It applies to the level's own codings: the lower
+    /// levels' bodies a level weighs against them keep their own caps, so passing the level's
+    /// default changes nothing.
     #[must_use]
     pub const fn max_slowdown(self, percent: Option<u16>) -> Self {
         let cap = match percent {
@@ -1325,7 +1332,7 @@ impl Options {
             Some(p) => p,
             None => 0,
         };
-        Self { max_slowdown: Some(cap), ..self }
+        Self { tuning: self.tuning & 0xff00_0000 | 1 << 23 | (self.own_level() as u32) << 16 | cap as u32, ..self }
     }
 
     /// Whether level 6 codes literals by context mixing (on by default with the `cm` feature;
@@ -1348,7 +1355,7 @@ impl Options {
     /// for receivers built without `fonts`.
     #[must_use]
     pub const fn fonts(self, fonts: bool) -> Self {
-        Self { fonts: Some(fonts), ..self }
+        self.with_switch(SW_FONTS, fonts)
     }
 
     /// Whether the page hashes of signed Mach-O executables are left out of the delta and
@@ -1358,7 +1365,7 @@ impl Options {
     /// (by size alone where the level would not take it), `false` at none.
     #[must_use]
     pub const fn codesign(self, codesign: bool) -> Self {
-        Self { codesign: Some(codesign), ..self }
+        self.with_switch(SW_CODESIGN, codesign)
     }
 
     /// Whether executables' tables of call sites (exception handling's call-site records) are
@@ -1366,7 +1373,7 @@ impl Options {
     /// level, `false` at none.
     #[must_use]
     pub const fn call_sites(self, call_sites: bool) -> Self {
-        Self { call_sites: Some(call_sites), ..self }
+        self.with_switch(SW_CALL_SITES, call_sites)
     }
 
     /// Whether mostly new binary data (fonts with new outlines, variable fonts) may be coded as
@@ -1377,7 +1384,7 @@ impl Options {
     /// [`Options::zstd`].
     #[must_use]
     pub const fn zstd_after(self, zstd_after: bool) -> Self {
-        Self { zstd_after: Some(zstd_after), ..self }
+        self.with_switch(SW_ZSTD_AFTER, zstd_after)
     }
 
     /// Whether the DEX and class maps may be used: asked for and built in.
@@ -1392,7 +1399,27 @@ impl Options {
     /// any level from 1 (level 0 writes raw operations only), `false` at none.
     #[must_use]
     pub const fn containers(self, containers: bool) -> Self {
-        Self { containers: Some(containers), ..self }
+        self.with_switch(SW_CONTAINERS, containers)
+    }
+
+    /// The level as a user picks it (4 is level 5's parse once, [`Options::single`]).
+    #[allow(clippy::cast_lossless)] // const
+    const fn own_level(self) -> u8 {
+        self.level | (self.single as u8) << 3
+    }
+
+    /// Layer switch `k` ([`SW_CONTAINERS`] and the others): `None` where the level decides.
+    pub(crate) const fn switch(self, k: u32) -> Option<bool> {
+        match (self.switches >> (2 * k)) & 3 {
+            0 => None,
+            v => Some(v == 3),
+        }
+    }
+
+    /// The same with switch `k` set to `on`.
+    #[allow(clippy::cast_lossless)] // const
+    const fn with_switch(self, k: u32, on: bool) -> Self {
+        Self { switches: self.switches & !(3 << (2 * k)) | (2 + on as u16) << (2 * k), ..self }
     }
 
     /// Whether a layer switch is on: as asked, else `level_on` (the level's choice).
@@ -1477,20 +1504,33 @@ impl Options {
 
     fn config(self) -> encode::Config {
         let cfg = encode::Config::level(self.level)
-            .with_limits(&self.limits)
             .with_word_parts(self.word_parts)
             .with_outer_work(self.outer_work)
-            .with_expansion(self.expanded_from, self.limits.suffix_array_budget);
+            .with_expansion(self.expanded_from, self.lim().get(limits::at::SUFFIX_ARRAY_BUDGET));
         let cfg = if self.single { cfg.single() } else { cfg };
         let cfg = if self.fallback { cfg.fallback() } else { cfg };
         let cfg = if self.cm && cfg!(feature = "cm") { cfg } else { cfg.without_cm() };
         let cfg = if self.text { cfg.as_text() } else { cfg };
         let cfg = if self.order2 { cfg.with_text_order2() } else { cfg };
-        let cfg = if self.search_depth > 1 { cfg.with_search_depth(usize::from(self.search_depth)) } else { cfg };
-        match self.max_slowdown {
-            Some(cap) => cfg.with_slowdown_cap(cap),
-            None => cfg,
+        cfg.with_tunable(self.tunable(cfg.tunable()))
+    }
+
+    /// [`Options::limits`], [`Options::search_depth`] and [`Options::max_slowdown`] applied to
+    /// a configuration's `tunable` values (outside [`Options::config`]'s chain, which a call
+    /// with the whole configuration would make larger): the cap only at the level asked for
+    /// (lower levels' bodies and sides keep their own).
+    #[inline(never)]
+    #[allow(clippy::cast_possible_truncation)] // the cap's 16 bits of `tuning`
+    fn tunable(self, mut t: encode::Tunable) -> encode::Tunable {
+        if let Some(limits) = self.limits {
+            t.limit(limits, self.expanded_from);
         }
+        t.depth = ((self.tuning >> 24) as usize).max(1);
+        let asked = self.tuning & 1 << 23 != 0 && (self.tuning >> 16) & 0x7f == u32::from(self.own_level());
+        if asked && !self.fallback {
+            t.slowdown_cap = self.tuning as u16;
+        }
+        t
     }
 }
 
@@ -1499,6 +1539,25 @@ impl Default for Options {
         Self::level(DEFAULT_LEVEL)
     }
 }
+
+/// [`Options`]'s layer switches ([`Options::switch`]), two bits each in one field (`Options` is
+/// copied by value throughout the encoder): 0 the level decides, 2 off, 3 on.
+pub(crate) const SW_CONTAINERS: u32 = 0;
+pub(crate) const SW_BASE64: u32 = 1;
+pub(crate) const SW_XZ_HIGH: u32 = 2;
+pub(crate) const SW_FONTS: u32 = 3;
+pub(crate) const SW_CODESIGN: u32 = 4;
+pub(crate) const SW_CALL_SITES: u32 = 5;
+pub(crate) const SW_ZSTD_AFTER: u32 = 6;
+
+/// `limits` kept for the process, as [`Options::limits`] takes them (tests).
+#[cfg(test)]
+pub(crate) fn leak(limits: Limits) -> &'static Limits {
+    Box::leak(Box::new(limits))
+}
+
+/// [`Limits::new`], for [`Options::lim`].
+static DEFAULT_LIMITS: Limits = Limits::new();
 
 /// A limit as [`Options`] holds it: `None` is none (`usize::MAX`).
 const fn unlimited(n: Option<usize>) -> usize {
@@ -2092,7 +2151,7 @@ fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut c
 #[cfg(feature = "fonts")]
 fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
     // From level 3: the transform costs decoding time (about 70 MB/s each way).
-    if !Options::layer(options.fonts, options.tuned().level >= 3) {
+    if !Options::layer(options.switch(SW_FONTS), options.tuned().level >= 3) {
         return None;
     }
     if !font::may_be_font(new) {
@@ -2134,10 +2193,10 @@ fn with_fonts(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 /// smaller than the one without it.
 #[cfg(feature = "base64")]
 fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    if !Options::layer(options.base64, options.tuned().level >= 2) {
+    if !Options::layer(options.switch(SW_BASE64), options.tuned().level >= 2) {
         return None;
     }
-    let runs = base64::plan(base, new, options.limits.base64_share)?;
+    let runs = base64::plan(base, new, options.lim().get(limits::at::BASE64_SHARE))?;
     let inner = options.base64(false);
     // Both deltas at once, as for fonts (notebooks took 3.25x the time with the layer).
     let level = options.tuned().level;
@@ -2157,8 +2216,8 @@ fn with_base64(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
 /// entry it codes as a group, else `None`. Groups' own encodes (`big_streams`) never stream.
 #[cfg(feature = "std")]
 fn as_stream(base: &[u8], new: &[u8], options: Options) -> Option<Vec<u8>> {
-    let from = tune::get("ARCHSTREAM", options.limits.archive_stream_from);
-    if new.len() < from.max(options.limits.min_streamed()) || options.big_streams || !stream::plans_groups(base, new, options) {
+    let from = tune::get("ARCHSTREAM", options.lim().get(limits::at::ARCHIVE_STREAM_FROM));
+    if new.len() < from.max(options.lim().min_streamed()) || options.big_streams || !stream::plans_groups(base, new, options) {
         return None;
     }
     let mut out = Vec::new();
@@ -2269,7 +2328,7 @@ fn encode_inner_at(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// The plan of the call-site layer ([`callsite::plan`]) for `base` and `new`, from the default
 /// level on.
 fn call_sites(base: &[u8], new: &[u8], options: Options) -> Option<callsite::Plan> {
-    (Options::layer(options.call_sites, options.tuned().level >= DEFAULT_LEVEL) && tune::get("CALLSITES", 1) == 1)
+    (Options::layer(options.switch(SW_CALL_SITES), options.tuned().level >= DEFAULT_LEVEL) && tune::get("CALLSITES", 1) == 1)
         .then(|| callsite::plan(base, new))
         .flatten()
 }
@@ -2444,7 +2503,7 @@ impl Signed {
     /// `new`'s signatures, where the level recomputes them ([`Signed::price`]) and they would
     /// save more than they take to describe.
     fn of(base: &[u8], new: &[u8], options: Options) -> Option<Self> {
-        Self::price(options.tuned().level, options.codesign)?;
+        Self::price(options.tuned().level, options.switch(SW_CODESIGN))?;
         let tables = codesign::tables(new);
         if tables.is_empty() {
             return None;
@@ -2488,7 +2547,7 @@ impl Signed {
     /// slices then lost their filter over the cap (ruff, uv: +27%) where with SHA-NI they decode
     /// 1.03x as slowly as without it. Off until that rate is settled.
     fn encode(self, new: &mut [u8], options: Options, encode: impl FnOnce(&mut [u8]) -> Timed) -> Option<Vec<u8>> {
-        let price = Self::price(options.tuned().level, options.codesign)?;
+        let price = Self::price(options.tuned().level, options.switch(SW_CODESIGN))?;
         let kept = codesign::zero(new, &self.tables);
         let mut zeroed = InPlace::new(&mut *new, |new| codesign::restore(new, &self.tables, &kept));
         let (inner, inner_time) = encode(&mut zeroed);
@@ -2652,7 +2711,7 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
         // paid for their rebuild there (0 of 162 matrix pairs smaller, 37% of the CPU time;
         // gitea 28.0.0 -> 28.1.0 11.0 -> 2.8 s for the same bytes); level 3 keeps them (11 of
         // 162 smaller, gitea 1.93x).
-        let expand = Options::layer(options.containers, options.tuned().level > 1 && !(options.tuned().level == 2 && filter::executable(new)))
+        let expand = Options::layer(options.switch(SW_CONTAINERS), options.tuned().level > 1 && !(options.tuned().level == 2 && filter::executable(new)))
             && tune::get("CONTAINERS", 1) == 1
             && (container::has_control_bytes(new) || container::has_control_bytes(base));
         #[cfg(not(feature = "containers"))]
@@ -2727,14 +2786,13 @@ fn unfiltered(base: &[u8], new: &[u8], options: Options) -> Unfiltered {
     };
     match choice {
         Some(choice) => Unfiltered::Filter(choice, (delta, delta_time), priced),
-        None if options.tuned().level == 2 => {
-            // No layer above level 2 weighs times.
-            let delta = raw_if_faster(base, new, delta, options);
-            Unfiltered::Done((zstd_after(base, new, options, &delta).unwrap_or(delta), None))
+        // Level 2's choices, and the zstd frame where asked for at another level
+        // ([`Options::zstd_after`]: a frame decodes about as fast as level 1's delta, and its time
+        // is not modelled). No layer above level 2 weighs times.
+        None if options.tuned().level == 2 || options.switch(SW_ZSTD_AFTER) == Some(true) => {
+            let (delta, time) = if options.tuned().level == 2 { (raw_if_faster(base, new, delta, options), None) } else { (delta, delta_time) };
+            Unfiltered::Done(zstd_after(base, new, options, &delta).map_or((delta, time), |frame| (frame, None)))
         }
-        // Asked for at another level ([`Options::zstd_after`]): a frame decodes about as fast as
-        // level 1's delta, and its time is not modelled.
-        None if options.zstd_after == Some(true) => Unfiltered::Done(zstd_after(base, new, options, &delta).map_or((delta, delta_time), |frame| (frame, None))),
         None => Unfiltered::Done((delta, delta_time)),
     }
 }
@@ -2775,10 +2833,10 @@ fn plain_delta(base: &[u8], new: &[u8], options: Options) -> Timed {
 fn zstd_after(base: &[u8], new: &[u8], options: Options, delta: &[u8]) -> Option<Vec<u8>> {
     let _phase = phases::enter("zstd_after", 0);
     if !options.zstd
-        || options.zstd_after == Some(false)
+        || options.switch(SW_ZSTD_AFTER) == Some(false)
         || tune::get("ZSTDAFTER", 1) == 0
         || new.len() < if is_sfnt(new) { ZSTD_AFTER_MIN_FONT } else { ZSTD_AFTER_MIN }
-        || base.len().saturating_add(new.len()) > options.limits.zstd_after_max
+        || base.len().saturating_add(new.len()) > options.lim().get(limits::at::ZSTD_AFTER_MAX)
         || delta.len() * ZSTD_AFTER_SHARE < new.len()
         || delta.len() >= new.len() - new.len() / ZSTD_AFTER_FRESH
         || encode::looks_textual(new)
@@ -3141,7 +3199,7 @@ pub(crate) fn encode_text_timed(base: &[u8], new: &[u8], options: Options) -> (V
     // caps it is weighed under could not apply (a lockfile kept at 5.8x the decoding time for
     // 0.5%; consolidation C9).
     #[cfg(feature = "containers")]
-    let containers = options.containers != Some(false) && !options.text && (container::has_control_bytes(new) || container::has_control_bytes(base));
+    let containers = options.switch(SW_CONTAINERS) != Some(false) && !options.text && (container::has_control_bytes(new) || container::has_control_bytes(base));
     #[cfg(not(feature = "containers"))]
     let containers = false;
     if level < DEFAULT_LEVEL || containers || filter::choice(base, new, level, options.jvm_maps()).is_some() {
@@ -4251,7 +4309,7 @@ mod tests {
         assert!(!framed(Options::level(2).zstd_after(false)));
         assert!(!framed(Options::level(1)));
         assert!(framed(Options::level(1).zstd_after(true)));
-        assert!(!framed(Options::level(2).limits(Limits::new().zstd_after_max(Some(1 << 17)))));
+        assert!(!framed(Options::level(2).limits(leak(Limits::new().zstd_after_max(Some(1 << 17))))));
     }
 
     /// Signature hashing as asked: by size alone at levels that leave the hashes in the delta,
