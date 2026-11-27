@@ -58,7 +58,7 @@ ndelta encode [options] EARLIER... NEW [-o DELTA]
 | `-f`, `--force` | off | Overwrite existing output without prompting. |
 | `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
 | `--threads N` | all cores | Max worker threads (`0` = all cores); output bytes are identical for any `N`. |
-| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); skips whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand). `NEW` must be a regular file (not stdin or a pipe such as `<(cmd)`: its length is needed first); single base only. Segment and window defaults are tunable via `--limit`. |
+| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); skips whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand from `-2`). `NEW` must be a regular file (not stdin or a pipe such as `<(cmd)`: its length is needed first); single base only. Segment and window defaults are tunable via `--limit`. |
 | `--xz-high` | off (on at `-6`) | Expand xz streams (`.tar.xz`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
 | `--zstd-high` | off (on at `-6`) | Expand zstd tool levels 16–21 (`.pkg.tar.zst`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
 | `--no-xz-high` | off | `-6` without expanding xz streams (decodes at the speed of lower levels). |
