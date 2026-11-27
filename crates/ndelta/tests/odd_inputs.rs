@@ -178,7 +178,7 @@ fn programs_with_embedded_streams_round_trip() {
         ("none", &|_| Vec::new()),
         ("gzip", &|e| gzip(&[&pixels[..], if e { b"x" } else { b"" }].concat())),
         ("base64", &|e| [&b"\n"[..], &base64(&[&bytes[..], if e { b"x" } else { b"" }].concat()), b"\n"].concat()),
-        ("png", &|e| png(&[&pixels[..], if e { b"x" } else { b"" }].concat(), 40)),
+        ("png", &|e| png(&[&pixels[..], if e { b"x" } else { b"" }].concat(), 0)),
         ("program", &|e| gzip(&inner_program(if e { &[1, 2, 3, 6] } else { &[1, 2, 3, 4] }))),
     ];
     let tables: [(&[u8], &[u8]); 3] = [(&[1, 2, 3, 4], &[1, 2, 3, 5]), (&[1, 2, 3, 4, 9, 8, 7, 6], &[1, 2, 3, 4, 9, 8, 7, 5]), (&[1, 2, 3, 4], &[1, 2, 3, 4])];
@@ -191,6 +191,35 @@ fn programs_with_embedded_streams_round_trip() {
                 }
                 let forced = ndelta::Options::level(1).call_sites(true).containers(true).base64(true).codesign(true);
                 round_trip(&base, &new, forced, &format!("{name} table {k} edit {edit} forced"));
+            }
+        }
+    }
+}
+
+/// A PNG whose first IDAT chunk holds 0 or 1 bytes, its zlib header running into the next chunk:
+/// the container scan took it, the skip list's candidates did not, so a skip list could miss
+/// it, count none, or leave encoder and decoder different expanded bases (release review 2,
+/// finding 2). Three PNGs with first chunks of 0, 1, 2 or 40 bytes, each edited or not, at the
+/// levels taking containers.
+#[test]
+fn pngs_with_short_first_chunks_round_trip() {
+    let pixels: Vec<Vec<u8>> = (0..3).map(|k| text(40 + k, [4000, 4000, 2000][k as usize])).collect();
+    for firsts in [[0, 40, 40], [40, 0, 40], [1, 40, 40], [0, 1, 40], [0, 0, 0], [2, 1, 0], [40, 40, 1]] {
+        for edits in 0..8 {
+            let file = |edited: bool| -> Vec<u8> {
+                (0..3)
+                    .flat_map(|k| {
+                        let mut p = pixels[k].clone();
+                        if edited && edits >> k & 1 == 1 {
+                            p[100] ^= 1;
+                        }
+                        png(&p, firsts[k])
+                    })
+                    .collect()
+            };
+            let (base, new) = (file(false), file(true));
+            for level in [2, 3, 5] {
+                round_trip(&base, &new, ndelta::Options::level(level), &format!("firsts {firsts:?} edits {edits:03b} level {level}"));
             }
         }
     }

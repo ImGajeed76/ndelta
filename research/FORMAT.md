@@ -2792,7 +2792,9 @@ header (as in version 1) that ends before the base does; `PK 03 04` at least 30 
 the base's end, with method 8 and a local header that ends before the base does; with bit 0
 the xz magic; with bit 6 the zstd magic; with bit 1 `stream`, an optional `\r`, `\n` and a
 zlib header; with bit 2 `IDAT` followed by a zlib header (the first two bytes of that chunk's
-data). Listing them takes no inflating. After the manifest comes a varint `(count << 1) | form`, then `count`
+data; where its length, the 4 bytes before `IDAT`, is 0 or 1, the first two bytes of the data of
+the IDAT chunks from it on joined, as the scan reads them: not a candidate if they hold fewer than
+two bytes in all or a chunk's data runs past the base's end first). Listing them takes no inflating. After the manifest comes a varint `(count << 1) | form`, then `count`
 varints:
 
 - form 0, the kept candidates: the first one's index, then each next one's index less the

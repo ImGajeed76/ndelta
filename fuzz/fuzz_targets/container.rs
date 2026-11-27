@@ -52,7 +52,7 @@ fn deflate(plain: &[u8], level: u8) -> Vec<u8> {
 
 /// A PNG's IDAT chunks of `chunk` bytes holding the zlib stream of `plain` (a wrong CRC in
 /// the second chunk when `bad`).
-fn png(plain: &[u8], level: u8, chunk: usize, bad: bool) -> Vec<u8> {
+fn png(plain: &[u8], level: u8, first: usize, chunk: usize, bad: bool) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let zlib = if level >= 10 {
         let mut z = vec![0x78, 0x9c];
@@ -62,10 +62,12 @@ fn png(plain: &[u8], level: u8, chunk: usize, bad: bool) -> Vec<u8> {
     } else {
         miniz_oxide::deflate::compress_to_vec_zlib(plain, level)
     };
-    for (k, part) in zlib
-        .chunks(chunk)
-        .enumerate()
-    {
+    let split = first.min(zlib.len());
+    let parts = (first < 3)
+        .then_some(&zlib[..split])
+        .into_iter()
+        .chain(zlib[if first < 3 { split } else { 0 }..].chunks(chunk.max(1)));
+    for (k, part) in parts.enumerate() {
         out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(0).to_be_bytes());
         let typed = [b"IDAT".as_slice(), part].concat();
         out.extend_from_slice(&typed);
@@ -80,7 +82,7 @@ fn png(plain: &[u8], level: u8, chunk: usize, bad: bool) -> Vec<u8> {
 /// when `kind` says so.
 fn wrap(plain: &[u8], level: u8, zip: bool, kind: u8) -> Vec<u8> {
     if kind & 2 != 0 {
-        return png(plain, level, 64 + usize::from(kind >> 2) * 61, kind & 0x0c == 0x0c);
+        return png(plain, level, usize::from(kind >> 5), 1 + usize::from((kind >> 2) & 7) * 61, kind & 0x0c == 0x0c);
     }
     let data = deflate(plain, level);
     if zip {

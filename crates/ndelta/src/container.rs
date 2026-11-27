@@ -145,24 +145,47 @@ fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
     // The chunks are walked first and joined only if their data starts as a zlib stream: the
     // text `IDAT` in other data (executables in a 5 GB zip) is followed by any length, and
     // joining gigabytes for each took the scan over half an hour.
+    if !idat_zlib_start(data, i) {
+        return None;
+    }
     let mut at = i.checked_sub(4)?;
-    let (mut spans, mut head) = (Vec::new(), Vec::with_capacity(2));
+    let mut spans = Vec::new();
     while data.get(at + 4..at + 8) == Some(b"IDAT") {
         let len = u32_be(data, at)?;
         let end = (at + 8).checked_add(len)?;
-        let chunk = data.get(at + 8..end)?;
-        head.extend(chunk.iter().take(2 - head.len()));
+        data.get(at + 8..end)?;
         spans.push((at + 8, len));
         at = end.checked_add(4).filter(|&e| e <= data.len())?;
-    }
-    if head.len() == 2 && !zlib_header(head[0], head[1]) {
-        return None;
     }
     let mut joined = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
     for &(from, len) in &spans {
         joined.extend_from_slice(&data[from..from + len]);
     }
     Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
+}
+
+/// Whether the IDAT chunk whose type is at `i` starts a zlib stream, as far as can be told
+/// before joining the chunks: the first two bytes of its data are a zlib header; where it holds
+/// fewer (a length of 0 or 1), the first two of the data of the IDAT chunks from it on, joined
+/// (false if they hold fewer than two bytes in all or a chunk's data runs past the end first).
+/// The test of [`idat_chunks`] before joining, and of a skip list's candidates ([`may_start`]).
+fn idat_zlib_start(data: &[u8], i: usize) -> bool {
+    let first = i.checked_sub(4).and_then(|at| u32_be(data, at));
+    if first.is_none_or(|len| len >= 2) {
+        return data.get(i + 4..i + 6).is_some_and(|h| zlib_header(h[0], h[1]));
+    }
+    let (mut at, mut head, mut n) = (i - 4, [0u8; 2], 0);
+    while n < 2 && data.get(at + 4..at + 8) == Some(b"IDAT") {
+        let Some(chunk) = u32_be(data, at).and_then(|len| data.get(at + 8..(at + 8).checked_add(len)?)) else {
+            return false;
+        };
+        for &b in chunk.iter().take(2 - n) {
+            head[n] = b;
+            n += 1;
+        }
+        at += 12 + chunk.len();
+    }
+    n == 2 && zlib_header(head[0], head[1])
 }
 
 /// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
@@ -716,7 +739,7 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
         return true;
     }
     if scan.png && rest.starts_with(b"IDAT") {
-        return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
+        return idat_zlib_start(data, i);
     }
     if scan.pdf && rest.starts_with(b"stream") {
         return pdf_zlib_start(data, i).is_some();
