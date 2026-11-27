@@ -188,7 +188,7 @@ pub(crate) mod malloc {
         let Some(page) = page() else { return };
         let (start, end) = (part.as_ptr() as usize, part.as_ptr() as usize + part.len());
         let (from, to) = inside(start, part.len(), page);
-        if to < from + (16 << 10) {
+        if to.saturating_sub(from) < (16 << 10) {
             return;
         }
         let mapped = MAPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -422,11 +422,11 @@ fn info_rebuilds(result: Result<usize, ndelta::Error>) -> Result<(Option<usize>,
 
 fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     debug(|| settings(a));
-    // A regular file's length, else (a pipe) the bytes it gives.
-    let (base_file, base_len) = sys::open_input(base_path).map_err(|e| cannot_read("BASE", base_path, &e))?;
+    // A regular file's length, else (a pipe) the bytes it gives, counted without buffering.
+    let (mut base_file, base_len) = sys::open_input(base_path).map_err(|e| cannot_read("BASE", base_path, &e))?;
     let base_len = match base_len {
         Some(len) => len,
-        None => sys::read_from(&base_file, None).map_err(|e| cannot_read("BASE", base_path, &e))?.len() as u64,
+        None => io::copy(&mut base_file, &mut io::sink()).map_err(|e| cannot_read("BASE", base_path, &e))?,
     };
     let base_len = usize::try_from(base_len).map_err(|_| Failure::Failed(format!("BASE {} is too large for this system", quoted(base_path))))?;
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
