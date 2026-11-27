@@ -1215,7 +1215,7 @@ fn container_manifests_name_a_stream() {
     refused(b"abc", &[&[0x40u8, 0x80, 0x02, 0x03, 0x00, 0x00][..], &inner].concat(), ndelta::Error::Corrupt);
 }
 
-#[cfg(feature = "corrections")]
+#[cfg(any(feature = "corrections", feature = "fonts"))]
 fn packaged() -> bool {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
 }
@@ -1688,9 +1688,13 @@ fn words_past_a_segment_end_are_refused() {
 
 /// A v2 font glyph map whose run length overflows `n + run` is corrupt, not an overflow panic
 /// (found by `fuzz/decode`: `GlyphMap::read` checked `b.checked_add(run)` after unchecked `n + run`).
+#[cfg(feature = "fonts")]
 #[test]
 fn font_v2_glyph_map_run_overflow_is_corrupt() {
-    let base = include_bytes!("data/golden/font-v2-base.ttf");
+    if packaged() {
+        return;
+    }
+    let base = std::fs::read(format!("{}/tests/data/golden/font-v2-base.ttf", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mut delta = vec![0x80u8];
     for v in [
         1024u64,       // new_len
@@ -1707,7 +1711,7 @@ fn font_v2_glyph_map_run_overflow_is_corrupt() {
         varint(&mut delta, v);
     }
     assert_eq!(
-        decoded(base, &delta, ndelta::DecodeOptions::default()),
+        decoded(&base, &delta, ndelta::DecodeOptions::default()),
         Err(ndelta::Error::Corrupt)
     );
 }

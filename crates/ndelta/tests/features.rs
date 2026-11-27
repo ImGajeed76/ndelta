@@ -7,6 +7,10 @@
 
 use std::path::PathBuf;
 
+fn packaged() -> bool {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
+}
+
 fn frozen(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/frozen").join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -30,6 +34,10 @@ fn missing_feature_errors_match_disabled_features() {
         needs: &'static [(&'static str, bool)],
         /// Whether `decoded_len` also reports `MissingFeature` (header-level feature gate).
         len_missing: Option<&'static str>,
+    }
+
+    if packaged() {
+        return;
     }
 
     let cases = [
@@ -183,8 +191,10 @@ fn encode_matches_std_golden_deltas_without_std() {
     for (name, base, new) in [("edits", &text_base, &text_edits), ("binary", &bin_base, &bin_new)] {
         for level in 0..=5 {
             let delta = ndelta::encode_with(base, new, ndelta::Options::level(level).threads(1));
-            let stored = golden(&format!("{name}-{level}.delta"));
-            assert_eq!(delta, stored, "{name}-{level}: no_std/feature-subset delta diverged from std golden");
+            if !packaged() {
+                let stored = golden(&format!("{name}-{level}.delta"));
+                assert_eq!(delta, stored, "{name}-{level}: no_std/feature-subset delta diverged from std golden");
+            }
             assert_eq!(ndelta::decode(base, &delta).unwrap(), *new, "{name}-{level}: round-trip");
         }
     }
