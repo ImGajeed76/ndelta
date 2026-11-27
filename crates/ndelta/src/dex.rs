@@ -243,17 +243,18 @@ impl Offsets {
     /// (items shared by several others, as debug info): a run starts at each anchor whose shift
     /// differs from the one before.
     #[allow(clippy::cast_possible_truncation)]
-    fn from_anchors(mut anchors: Vec<u64>) -> Self {
-        anchors.sort_unstable();
-        let mut kept: Vec<(u64, usize)> = Vec::new();
-        for same in anchors.chunk_by(|a, b| a == b) {
+    fn from_anchors(mut anchors: Vec<(u64, u32)>) -> Self {
+        anchors.sort_unstable_by_key(|&(a, _)| a);
+        let mut kept: Vec<(u64, u64)> = Vec::new();
+        for same in anchors.chunk_by(|a, b| a.0 == b.0) {
+            let count = same.iter().fold(0u64, |acc, &(_, w)| acc.saturating_add(u64::from(w)));
             match kept.last_mut() {
-                Some(last) if last.0 >> 32 == same[0] >> 32 => {
-                    if same.len() > last.1 {
-                        *last = (same[0], same.len());
+                Some(last) if last.0 >> 32 == same[0].0 >> 32 => {
+                    if count > last.1 {
+                        *last = (same[0].0, count);
                     }
                 }
-                _ => kept.push((same[0], same.len())),
+                _ => kept.push((same[0].0, count)),
             }
         }
         let mut runs = Vec::new();
@@ -305,33 +306,34 @@ impl Offsets {
 struct Anchors<'a> {
     base: &'a [u8],
     new: &'a [u8],
-    /// The base offset in the high half, the new one in the low.
-    found: Vec<u64>,
+    /// The base offset in the high half, the new one in the low, with multiplicity.
+    found: Vec<(u64, u32)>,
     /// The new class's methods or annotations being paired: key and offset, sorted.
     keyed: Vec<(u64, u32)>,
-    /// Already-walked `[base_off, new_off, kind]` keys for `class_data_item` (0) and ann dirs (1).
+    /// Count of `[base_off, new_off, kind]` pairs for `class_data_item` (0) and ann dirs (1),
+    /// walked once in [`finish`] with their exact multiplicity.
     seen: BTreeMap<[u32; 3], u32>,
 }
 
 impl Anchors<'_> {
     /// Notes the offsets at `b` in the base and `n` in the new file, if both are items.
-    fn at(&mut self, b: usize, n: usize) {
-        self.pair(u32_at(self.base, b), u32_at(self.new, n));
+    fn at(&mut self, b: usize, n: usize, weight: u32) {
+        self.pair(u32_at(self.base, b), u32_at(self.new, n), weight);
     }
 
-    fn pair(&mut self, b: Option<u32>, n: Option<u32>) {
+    fn pair(&mut self, b: Option<u32>, n: Option<u32>, weight: u32) {
         if let (Some(b), Some(n)) = (b, n)
             && b != 0
             && n != 0
         {
-            self.found.push(u64::from(b) << 32 | u64::from(n));
+            self.found.push((u64::from(b) << 32 | u64::from(n), weight));
         }
     }
 
     /// Pairs the entries of the offset lists (u32 count, then u32 offsets) at `b` and `n` one by
     /// one if they are as long: annotation sets, or with `depth` 1 set lists, whose sets are
     /// paired in turn.
-    fn lists(&mut self, b: Option<u32>, n: Option<u32>, depth: u32) {
+    fn lists(&mut self, b: Option<u32>, n: Option<u32>, depth: u32, weight: u32) {
         let (Some(b), Some(n)) = (b.and_then(|b| usize::try_from(b).ok()), n.and_then(|n| usize::try_from(n).ok())) else {
             return;
         };
@@ -342,42 +344,37 @@ impl Anchors<'_> {
             let (Some(x), Some(y)) = (u32_at(self.base, b + 4 + 4 * k), u32_at(self.new, n + 4 + 4 * k)) else {
                 return;
             };
-            self.pair(Some(x), Some(y));
+            self.pair(Some(x), Some(y), weight);
             if depth > 0 {
-                self.lists(Some(x), Some(y), depth - 1);
+                self.lists(Some(x), Some(y), depth - 1, weight);
             }
         }
     }
 
     /// The class definitions at `b` and `n` (of the same class): their type lists, class data,
     /// static values, code items, debug info and annotations.
-    fn class(&mut self, b: usize, n: usize, maps: &Maps) {
+    fn class(&mut self, b: usize, n: usize) {
         let (base, new) = (self.base, self.new);
         for f in [12, 20, 24, 28] {
-            self.at(b + f, n + f);
+            self.at(b + f, n + f, 1);
         }
+        if let (Some(bo), Some(no)) = (u32_at(base, b + 24).filter(|&d| d != 0), u32_at(new, n + 24).filter(|&d| d != 0)) {
+            let e = self.seen.entry([bo, no, 0]).or_insert(0);
+            *e = e.saturating_add(1);
+        }
+        if let (Some(pb), Some(pn)) = (u32_at(base, b + 20).filter(|&d| d != 0), u32_at(new, n + 20).filter(|&d| d != 0)) {
+            let e = self.seen.entry([pb, pn, 1]).or_insert(0);
+            *e = e.saturating_add(1);
+        }
+    }
+
+    /// Walks each distinct `class_data_item` and annotation-directory pair once with its exact
+    /// multiplicity from [`class`].
+    fn finish(&mut self, maps: &Maps) {
+        let (base, new) = (self.base, self.new);
         let mut keyed = core::mem::take(&mut self.keyed);
+        let seen = core::mem::take(&mut self.seen);
         let find = |keyed: &[(u64, u32)], key: u64| keyed.binary_search_by_key(&key, |e| e.0).ok().map(|k| keyed[k].1);
-        if let (Some(bo_u32), Some(no_u32)) = (u32_at(base, b + 24).filter(|&d| d != 0), u32_at(new, n + 24).filter(|&d| d != 0))
-            && let (Ok(bo), Ok(no)) = (usize::try_from(bo_u32), usize::try_from(no_u32))
-            && self.seen.insert([bo_u32, no_u32, 0], 0).is_none()
-        {
-            keyed.clear();
-            class_methods(new, no, |m, code, _, _| keyed.push((u64::from(m), code)));
-            keyed.sort_unstable();
-            class_methods(base, bo, |m, code, _, _| {
-                let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
-                if code != 0 && to != 0 {
-                    self.pair(Some(code), Some(to));
-                    if let (Some(code), Some(to)) = (
-                        usize::try_from(code).ok().and_then(|c| c.checked_add(8)),
-                        usize::try_from(to).ok().and_then(|c| c.checked_add(8)),
-                    ) {
-                        self.at(code, to);
-                    }
-                }
-            });
-        }
         // Annotation directories: the class's set, then per field, method and parameter list
         // (keyed by kind and index).
         let entries = |data: &[u8], p: usize, f: &mut dyn FnMut(u64, usize)| -> Option<()> {
@@ -393,24 +390,41 @@ impl Anchors<'_> {
             }
             Some(())
         };
-        let dir = |data: &[u8], e: usize| u32_at(data, e + 20).filter(|&d| d != 0);
-        if let (Some(pb_u32), Some(pn_u32)) = (dir(base, b), dir(new, n))
-            && let (Ok(pb), Ok(pn)) = (usize::try_from(pb_u32), usize::try_from(pn_u32))
-            && self.seen.insert([pb_u32, pn_u32, 1], 0).is_none()
-        {
-            self.lists(u32_at(base, pb), u32_at(new, pn), 0);
-            keyed.clear();
-            entries(new, pn, &mut |key, at| keyed.extend(u32_at(new, at).map(|off| (key, off))));
-            keyed.sort_unstable();
-            entries(base, pb, &mut |key, at| {
-                let space = if key >> 32 == 0 { FIELD } else { METHOD };
-                #[allow(clippy::cast_possible_truncation)]
-                let Some(to) = maps.get(space, key as u32).and_then(|i| find(&keyed, key >> 32 << 32 | u64::from(i))) else {
-                    return;
-                };
-                self.pair(u32_at(base, at), Some(to));
-                self.lists(u32_at(base, at), Some(to), u32::from(key >> 32 == 2));
-            });
+        for ([bo_u32, no_u32, kind], weight) in seen {
+            let (Ok(bo), Ok(no)) = (usize::try_from(bo_u32), usize::try_from(no_u32)) else {
+                continue;
+            };
+            if kind == 0 {
+                keyed.clear();
+                class_methods(new, no, |m, code, _, _| keyed.push((u64::from(m), code)));
+                keyed.sort_unstable();
+                class_methods(base, bo, |m, code, _, _| {
+                    let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
+                    if code != 0 && to != 0 {
+                        self.pair(Some(code), Some(to), weight);
+                        if let (Some(code), Some(to)) = (
+                            usize::try_from(code).ok().and_then(|c| c.checked_add(8)),
+                            usize::try_from(to).ok().and_then(|c| c.checked_add(8)),
+                        ) {
+                            self.at(code, to, weight);
+                        }
+                    }
+                });
+            } else {
+                self.lists(u32_at(base, bo), u32_at(new, no), 0, weight);
+                keyed.clear();
+                entries(new, no, &mut |key, at| keyed.extend(u32_at(new, at).map(|off| (key, off))));
+                keyed.sort_unstable();
+                entries(base, bo, &mut |key, at| {
+                    let space = if key >> 32 == 0 { FIELD } else { METHOD };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let Some(to) = maps.get(space, key as u32).and_then(|i| find(&keyed, key >> 32 << 32 | u64::from(i))) else {
+                        return;
+                    };
+                    self.pair(u32_at(base, at), Some(to), weight);
+                    self.lists(u32_at(base, at), Some(to), u32::from(key >> 32 == 2), weight);
+                });
+            }
         }
         self.keyed = keyed;
     }
@@ -510,21 +524,22 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
     };
     for i in 0..tb.counts[STRING] {
         if let Some(n) = maps.get(STRING, i as u32) {
-            anchors.at(tb.entry(STRING, i), tn.entry(STRING, n as usize));
+            anchors.at(tb.entry(STRING, i), tn.entry(STRING, n as usize), 1);
         }
     }
     for i in 0..tb.counts[PROTO] {
         if let Some(n) = maps.get(PROTO, i as u32) {
-            anchors.at(tb.entry(PROTO, i) + 8, tn.entry(PROTO, n as usize) + 8);
+            anchors.at(tb.entry(PROTO, i) + 8, tn.entry(PROTO, n as usize) + 8, 1);
         }
     }
     let classes = index((0..tn.classes).map(|k| u32_at(new, tn.classes_off + 32 * k)));
     for k in 0..tb.classes {
         let e = tb.classes_off + 32 * k;
         if let Some(&n) = u32_at(base, e).and_then(|c| classes.get(&Some(maps.get(TYPE, c)?))) {
-            anchors.class(e, tn.classes_off + 32 * n as usize, &maps);
+            anchors.class(e, tn.classes_off + 32 * n as usize);
         }
     }
+    anchors.finish(&maps);
     maps.1 = Offsets::from_anchors(anchors.found);
     Some(maps)
 }
