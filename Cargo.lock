@@ -218,7 +218,9 @@ name = "ndelta-cli"
 version = "0.1.0"
 dependencies = [
  "ndelta",
+ "ndelta-deflate",
  "ndelta-xz",
+ "ndelta-zstd",
 ]
 
 [[package]]

@@ -404,7 +404,7 @@ mod streams {
         let o = ndelta(&["encode", "-v", p(&base), p(&new), "-o", p(&dir.join("d"))]);
         assert_eq!(o.status.code(), Some(0));
         let line = stderr(&o);
-        let new_len = format_thousands(size);
+        let new_len = thousands(size);
         assert!(line.starts_with(&format!("wrote {}: {new_len} -> ", dir.join("d").display())) && line.contains("% of new) in ") && line.lines().count() == 1, "{line}");
         let o = ndelta(&["decode", "-v", p(&base), p(&delta), "-o", p(&dir.join("o"))]);
         let line = stderr(&o);
@@ -413,25 +413,13 @@ mod streams {
         ok(&ndelta(&["decode", "-qf", p(&base), p(&delta), "-o", p(&dir.join("o"))]));
     }
 
-    fn format_thousands(n: u64) -> String {
-        let s = n.to_string();
-        let mut out = String::new();
-        for (i, c) in s.chars().enumerate() {
-            if i > 0 && (s.len() - i).is_multiple_of(3) {
-                out.push(',');
-            }
-            out.push(c);
-        }
-        out
-    }
-
     #[test]
     fn an_output_over_the_limit_names_both_sizes() {
         let dir = scratch("limit");
         let (base, new, delta) = pair(&dir);
         let o = ndelta(&["decode", "--max-output", "1K", p(&base), p(&delta), "-o", p(&dir.join("o"))]);
         assert_eq!(o.status.code(), Some(1));
-        let n = format_thousands(fs::metadata(&new).unwrap().len());
+        let n = thousands(fs::metadata(&new).unwrap().len());
         assert_eq!(stderr(&o), format!("ndelta: '{}' rebuilds {n} bytes, more than --max-output 1,024\n", delta.display()));
         assert!(!dir.join("o").exists());
     }
@@ -512,6 +500,339 @@ mod streams {
             assert_eq!(high, ndelta::encode_with(&b[..], &n, ndelta::Options::level(level[1..].parse().unwrap()).xz_high(true)), "{level}");
             assert!(plain.len() > 5 * high.len() && plain.len() > 5 * six.len(), "{level}: {} {} {}", plain.len(), high.len(), six.len());
         }
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+
+    fn gzip_member(plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+        out.extend(ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()));
+        out.extend_from_slice(&crc32(plain).to_le_bytes());
+        out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let nlen = name.len() as u16;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&nlen.to_le_bytes());
+            central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_start = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    fn prose(seed: u64, sentences: usize) -> Vec<u8> {
+        let syllables = ["ka", "lo", "mi", "ren", "dor", "sa", "vel", "tum", "ri", "on", "pa", "ste", "gu", "lin", "ar", "be"];
+        let words: Vec<String> = (0..400).map(|k| (0..2 + k % 2).map(|j| syllables[(k * 7 + j * 5 + k / 16) % syllables.len()]).collect()).collect();
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let mut out = Vec::new();
+        for s in 0..sentences {
+            let count = 5 + next() as usize % 10;
+            for w in 0..count {
+                let r = next() as usize % 400;
+                let word = &words[r * r / 400];
+                if w == 0 {
+                    out.extend_from_slice(word[..1].to_uppercase().as_bytes());
+                    out.extend_from_slice(&word.as_bytes()[1..]);
+                } else {
+                    out.push(b' ');
+                    out.extend_from_slice(word.as_bytes());
+                }
+            }
+            out.extend_from_slice(if s % 4 == 3 { b".\n" } else { b". " });
+        }
+        out
+    }
+
+    fn synthetic_font(glyph_count: usize, insert_at: Option<(usize, usize)>) -> Vec<u8> {
+        let make_glyph = |mut seed: u64| -> Vec<u8> {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let n = 10 + (next() % 18) as usize;
+            let (mut xs, mut ys) = (Vec::with_capacity(n), Vec::with_capacity(n));
+            let (mut x, mut y, mut x_min, mut y_min, mut x_max, mut y_max) = (0i32, 0i32, i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for _ in 0..n {
+                let dx = 1 + (next() % 200) as u8;
+                let dy = 1 + (next() % 200) as u8;
+                xs.push(dx);
+                ys.push(dy);
+                x += i32::from(dx);
+                y += i32::from(dy);
+                x_min = x_min.min(x);
+                y_min = y_min.min(y);
+                x_max = x_max.max(x);
+                y_max = y_max.max(y);
+            }
+            let mut g = Vec::new();
+            g.extend_from_slice(&1i16.to_be_bytes());
+            for b in [x_min, y_min, x_max, y_max] {
+                g.extend_from_slice(&(b as i16).to_be_bytes());
+            }
+            g.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+            g.extend_from_slice(&0u16.to_be_bytes());
+            // Repeat-encoded flag 0x37 (on-curve, positive 1-byte dx and dy).
+            g.extend_from_slice(&[0x37 | 8, (n - 1) as u8]);
+            g.extend_from_slice(&xs);
+            g.extend_from_slice(&ys);
+            g
+        };
+        let mut glyphs: Vec<Vec<u8>> = (0..glyph_count).map(|k| make_glyph(0x9e37_79b9 + k as u64)).collect();
+        if let Some((at, extra)) = insert_at {
+            let added: Vec<Vec<u8>> = (0..extra).map(|k| make_glyph(0x517c_c1b7 + k as u64)).collect();
+            glyphs.splice(at..at, added);
+        }
+        let mut glyf = Vec::new();
+        let mut offsets = vec![0usize];
+        for g in &glyphs {
+            glyf.extend_from_slice(g);
+            if glyf.len() % 2 == 1 {
+                glyf.push(0);
+            }
+            offsets.push(glyf.len());
+        }
+        let mut loca = Vec::new();
+        for o in offsets {
+            loca.extend_from_slice(&((o / 2) as u16).to_be_bytes());
+        }
+        let head = vec![0u8; 54];
+        let tables: [(&[u8; 4], &Vec<u8>); 3] = [(b"glyf", &glyf), (b"head", &head), (b"loca", &loca)];
+        let mut out = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+        let mut at = 12 + 16 * tables.len();
+        for (tag, t) in tables {
+            out.extend_from_slice(&tag[..]);
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&(at as u32).to_be_bytes());
+            out.extend_from_slice(&(t.len() as u32).to_be_bytes());
+            at += t.len().next_multiple_of(4);
+        }
+        for (_, t) in tables {
+            out.extend_from_slice(t);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn no_containers_leaves_gzip_streams_compressed() {
+        let dir = scratch("no-containers");
+        let old = text(5, 3000);
+        let mut changed = old.clone();
+        changed.splice(8000..8000, text(6, 30));
+        let (b, n) = (gzip_member(&old), gzip_member(&changed));
+        let (base, new, d_on, d_off) = (dir.join("base.gz"), dir.join("new.gz"), dir.join("on"), dir.join("off"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        ok(&ndelta(&["encode", "-q", "-3", p(&base), p(&new), "-o", p(&d_on)]));
+        ok(&ndelta(&["encode", "-q", "-3", "--no-containers", p(&base), p(&new), "-o", p(&d_off)]));
+        let (on, off) = (fs::read(&d_on).unwrap(), fs::read(&d_off).unwrap());
+        assert_eq!(on, ndelta::encode_with(&b[..], &n, ndelta::Options::level(3)));
+        assert_eq!(off, ndelta::encode_with(&b[..], &n, ndelta::Options::level(3).containers(false)));
+        assert_ne!(on, off);
+        assert!(off.len() > 3 * on.len(), "expected --no-containers to leave gzip compressed: {} vs {}", on.len(), off.len());
+        assert!(stdout(&ndelta(&["info", p(&base), p(&d_on)])).contains("containers"));
+        assert!(!stdout(&ndelta(&["info", p(&base), p(&d_off)])).contains("containers"));
+    }
+
+    #[test]
+    fn no_words_suppresses_word_layer_on_prose() {
+        let dir = scratch("no-words");
+        let b = prose(61, 400);
+        let mut n = b.clone();
+        n.extend_from_slice(&prose(62, 120));
+        let (base, new, d_on, d_off) = (dir.join("base.txt"), dir.join("new.txt"), dir.join("on"), dir.join("off"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        ok(&ndelta(&["encode", "-q", "-5", p(&base), p(&new), "-o", p(&d_on)]));
+        ok(&ndelta(&["encode", "-q", "-5", "--no-words", p(&base), p(&new), "-o", p(&d_off)]));
+        let (on, off) = (fs::read(&d_on).unwrap(), fs::read(&d_off).unwrap());
+        assert_eq!(on, ndelta::encode_with(&b[..], &n, ndelta::Options::level(5)));
+        assert_eq!(off, ndelta::encode_with(&b[..], &n, ndelta::Options::level(5).words(false)));
+        assert_ne!(on, off);
+        assert!(stdout(&ndelta(&["info", p(&base), p(&d_on)])).contains("words"));
+        assert!(!stdout(&ndelta(&["info", p(&base), p(&d_off)])).contains("words"));
+    }
+
+    #[test]
+    fn no_fonts_and_max_slowdown_change_font_deltas() {
+        let dir = scratch("fonts-slowdown");
+        let b = synthetic_font(500, None);
+        let n = synthetic_font(500, Some((250, 30)));
+        let (base, new, d_on, d_off) = (dir.join("base.ttf"), dir.join("new.ttf"), dir.join("on"), dir.join("off"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        // CLI-03: --no-fonts suppresses the font layer at -5.
+        ok(&ndelta(&["encode", "-q", "-5", p(&base), p(&new), "-o", p(&d_on)]));
+        ok(&ndelta(&["encode", "-q", "-5", "--no-fonts", p(&base), p(&new), "-o", p(&d_off)]));
+        let (on, off) = (fs::read(&d_on).unwrap(), fs::read(&d_off).unwrap());
+        assert_eq!(on, ndelta::encode_with(&b[..], &n, ndelta::Options::level(5)));
+        assert_eq!(off, ndelta::encode_with(&b[..], &n, ndelta::Options::level(5).fonts(false)));
+        assert_ne!(on, off);
+        assert!(stdout(&ndelta(&["info", p(&base), p(&d_on)])).contains("fonts"));
+        assert!(!stdout(&ndelta(&["info", p(&base), p(&d_off)])).contains("fonts"));
+        // CLI-06: --max-slowdown 100 vs none changes whether -6 takes the slower CM/words coding on prose.
+        let (pb, pn) = (dir.join("pbase.txt"), dir.join("pnew.txt"));
+        let pbase = prose(61, 400);
+        let mut pnew = pbase.clone();
+        pnew.extend_from_slice(&prose(62, 120));
+        fs::write(&pb, &pbase).unwrap();
+        fs::write(&pn, &pnew).unwrap();
+        let (d_cap, d_none) = (dir.join("cap"), dir.join("none"));
+        ok(&ndelta(&["encode", "-q", "-6", "--max-slowdown", "100", p(&pb), p(&pn), "-o", p(&d_cap)]));
+        ok(&ndelta(&["encode", "-q", "-6", "--max-slowdown", "none", p(&pb), p(&pn), "-o", p(&d_none)]));
+        let (cap, none) = (fs::read(&d_cap).unwrap(), fs::read(&d_none).unwrap());
+        assert_eq!(cap, ndelta::encode_with(&pbase[..], &pnew, ndelta::Options::level(6).max_slowdown(Some(100))));
+        assert_eq!(none, ndelta::encode_with(&pbase[..], &pnew, ndelta::Options::level(6).max_slowdown(None)));
+        assert_ne!(cap, none, "--max-slowdown must change the chosen coding");
+    }
+
+    #[test]
+    fn zstd_high_expands_high_zstd_frames() {
+        let dir = scratch("zstd-high");
+        let old = text(7, 4000);
+        let mut changed = old.clone();
+        changed.splice(10_000..10_000, text(8, 30));
+        let b = ndelta_zstd::compress_stream(&old, 19, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+        let n = ndelta_zstd::compress_stream(&changed, 19, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+        let (base, new, d) = (dir.join("base.zst"), dir.join("new.zst"), dir.join("d"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        let encode = |args: &[&str]| {
+            ok(&ndelta(&[&["encode", "-qf"], args, &[p(&base), p(&new), "-o", p(&d)]].concat()));
+            let delta = fs::read(&d).unwrap();
+            assert_eq!(ndelta::decode(&b[..], &delta).unwrap(), n, "{args:?}");
+            delta
+        };
+        let l3 = encode(&["-3"]);
+        let l3_high = encode(&["-3", "--zstd-high"]);
+        assert_eq!(l3_high, ndelta::encode_with(&b[..], &n, ndelta::Options::level(3).zstd_high(true)));
+        assert!(l3.len() > 3 * l3_high.len(), "-3 vs -3 --zstd-high: {} vs {}", l3.len(), l3_high.len());
+        let l6 = encode(&["-6"]);
+        let l6_no = encode(&["-6", "--no-zstd-high"]);
+        assert_eq!(l6_no, ndelta::encode_with(&b[..], &n, ndelta::Options::level(6).zstd_high(false)));
+        assert!(l6_no.len() > 3 * l6.len(), "-6 vs -6 --no-zstd-high: {} vs {}", l6.len(), l6_no.len());
+    }
+
+    #[test]
+    fn big_streams_bypasses_archive_streaming() {
+        let dir = scratch("big-streams");
+        let mut old_entry = vec![0u8; 1_100_000];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for b in &mut old_entry {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        let mut new_entry = old_entry.clone();
+        new_entry.splice(500_000..500_000, b"archive entry edit in the middle".iter().copied());
+        let b = stored_zip(&[("payload.bin", &old_entry)]);
+        let n = stored_zip(&[("payload.bin", &new_entry)]);
+        let (base, new, d_stream, d_big) = (dir.join("base.zip"), dir.join("new.zip"), dir.join("stream"), dir.join("big"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        // Level 3 enables archive streaming when archive-stream-from is crossed; --big-streams bypasses it.
+        let lim = ["--limit", "archive-stream-from=512K", "--limit", "stream-segment-log=16"];
+        ok(&ndelta(&[&["encode", "-q", "-3"], &lim[..], &[p(&base), p(&new), "-o", p(&d_stream)]].concat()));
+        ok(&ndelta(&[&["encode", "-q", "-3", "--big-streams"], &lim[..], &[p(&base), p(&new), "-o", p(&d_big)]].concat()));
+        let (streamed, big) = (fs::read(&d_stream).unwrap(), fs::read(&d_big).unwrap());
+        let limits = ndelta::Limits::new().archive_stream_from(Some(512 << 10)).stream_segment_log(16);
+        assert_eq!(streamed, ndelta::encode_with(&b[..], &n, ndelta::Options::level(3).limits(limits)));
+        assert_eq!(big, ndelta::encode_with(&b[..], &n, ndelta::Options::level(3).limits(limits).big_streams(true)));
+        assert_ne!(streamed, big, "--big-streams must bypass archive streaming");
+    }
+
+    #[test]
+    fn limit_and_stream_options_reach_the_encoder() {
+        let dir = scratch("limit-and-stream");
+        // CLI-07: scattered out-of-order copies from a 3 MiB base rely on the hash index, so
+        // --limit index-bits=16 (heavy table collisions) produces a different delta than default.
+        let mut b = Vec::with_capacity(3 << 20);
+        let mut x = 0xfeed_face_cafe_babe_u64;
+        while b.len() < (3 << 20) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        let mut n = Vec::with_capacity(200_000);
+        for i in 0..800usize {
+            let at = ((i * 7919) % (b.len() - 256)) & !7;
+            n.extend_from_slice(&b[at..at + 200]);
+            n.extend_from_slice(&[b'X', (i & 0xff) as u8]);
+        }
+        let (base, new, d_def, d_lim) = (dir.join("base.bin"), dir.join("new.bin"), dir.join("def"), dir.join("lim"));
+        fs::write(&base, &b).unwrap();
+        fs::write(&new, &n).unwrap();
+        ok(&ndelta(&["encode", "-q", "-1", p(&base), p(&new), "-o", p(&d_def)]));
+        ok(&ndelta(&["encode", "-q", "-1", "--limit", "index-bits=16", p(&base), p(&new), "-o", p(&d_lim)]));
+        let (def, lim) = (fs::read(&d_def).unwrap(), fs::read(&d_lim).unwrap());
+        let lim16 = ndelta::Limits::new().index_bits(16);
+        assert_eq!(lim, ndelta::encode_with(&b[..], &n, ndelta::Options::level(1).limits(lim16)));
+        assert_ne!(def, lim, "--limit index-bits=16 must change the encoded delta");
+        // RB-1 CLI: --stream with explicit small segment/window actually streams and matches encode_stream.
+        let (sb, sn) = (&b[..300_000], &b[..300_000]);
+        let mut sn = sn.to_vec();
+        sn.splice(100_000..100_000, b"streamed edit".iter().copied());
+        let (sbase, snew, d_mem, d_str) = (dir.join("sbase"), dir.join("snew"), dir.join("smem"), dir.join("sstr"));
+        fs::write(&sbase, sb).unwrap();
+        fs::write(&snew, &sn).unwrap();
+        ok(&ndelta(&["encode", "-q", "-1", p(&sbase), p(&snew), "-o", p(&d_mem)]));
+        ok(&ndelta(&["encode", "-q", "-1", "--stream", "--limit", "stream-segment-log=16", "--limit", "stream-window=1M", p(&sbase), p(&snew), "-o", p(&d_str)]));
+        let stream_lim = ndelta::Limits::new().stream_segment_log(16).stream_window(Some(1 << 20));
+        let mut expected = Vec::new();
+        ndelta::encode_stream(sb, std::io::Cursor::new(&sn), sn.len() as u64, &mut expected, ndelta::Options::level(1).limits(stream_lim)).unwrap();
+        let streamed = fs::read(&d_str).unwrap();
+        assert_eq!(streamed, expected);
+        assert_ne!(streamed, fs::read(&d_mem).unwrap(), "--stream must actually run the streaming encoder");
     }
 }
 
@@ -897,6 +1218,41 @@ mod list {
         ok(&run(&["decode", "--list", "-"], list.as_bytes()));
         assert_eq!(fs::read(&items[0][0]).unwrap(), fs::read(&items[0][3]).unwrap());
     }
+
+    #[test]
+    fn list_json_reports_success_and_failures() {
+        use super::info::json;
+        let dir = scratch("list-json");
+        let (items, list) = items(&dir);
+        let list_path = dir.join("items");
+        fs::write(&list_path, &list).unwrap();
+        // All-pass: exit 0, failed is empty, every output written.
+        let o = ndelta(&["decode", "--list", p(&list_path), "--json"]);
+        ok(&o);
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert_eq!(v.get("items"), Some(&json::Value::Number(3.0)));
+        assert_eq!(v.get("failed"), Some(&json::Value::Array(Vec::new())));
+        assert!(matches!(v.get("seconds"), Some(json::Value::Number(_))));
+        assert!(items.iter().all(decoded));
+        // Partial failure: corrupt item 2, clear outputs, expect exit 1 and 1-based line number in JSON.
+        for item in &items {
+            fs::remove_file(&item[2]).unwrap();
+        }
+        let mut bad = fs::read(&items[1][1]).unwrap();
+        let half = bad.len() / 2;
+        bad[half..].iter_mut().for_each(|b| *b = !*b);
+        fs::write(&items[1][1], bad).unwrap();
+        let o = ndelta(&["decode", "--list", p(&list_path), "--json"]);
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert_eq!(stderr(&o), "");
+        let v = json::parse(&stdout(&o)).unwrap();
+        assert_eq!(v.get("items"), Some(&json::Value::Number(3.0)));
+        let Some(json::Value::Array(failed)) = v.get("failed") else { panic!("no failed array: {}", stdout(&o)) };
+        assert_eq!(failed.len(), 1, "{}", stdout(&o));
+        assert_eq!(failed[0].get("line"), Some(&json::Value::Number(2.0)));
+        assert!(matches!(failed[0].get("error"), Some(json::Value::String(s)) if !s.is_empty()), "{}", stdout(&o));
+        assert!(decoded(&items[0]) && decoded(&items[2]) && !items[1][2].exists());
+    }
 }
 
 mod review {
@@ -1151,6 +1507,7 @@ mod review {
         fn a_read_only_target_is_refused() {
             let dir = scratch("read-only");
             if !bound(&dir) {
+                eprintln!("skipped: running as root (permissions do not bind)");
                 return;
             }
             let (base, _, delta) = pair(&dir);
@@ -1183,6 +1540,7 @@ mod review {
         fn a_folder_without_room_for_a_temporary_file_is_written_in_place_unless_an_input() {
             let dir = scratch("read-only-folder");
             if !bound(&dir) {
+                eprintln!("skipped: running as root (permissions do not bind)");
                 return;
             }
             let (base, new, delta) = pair(&dir);
@@ -1200,6 +1558,126 @@ mod review {
             assert_eq!(o2.status.code(), Some(1));
             assert!(stderr(&o2).contains("it is also an input"), "{}", stderr(&o2));
             assert_eq!(fs::read(&inner_base).unwrap(), fs::read(&base).unwrap(), "the input is intact");
+        }
+
+        #[test]
+        fn overwriting_preserves_unix_permissions() {
+            let dir = scratch("preserve-mode");
+            let (base, new, delta) = pair(&dir);
+            let out = dir.join("out");
+            fs::write(&out, b"old").unwrap();
+            fs::set_permissions(&out, fs::Permissions::from_mode(0o640)).unwrap();
+            ok(&ndelta(&["decode", "-f", p(&base), p(&delta), "-o", p(&out)]));
+            assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
+            assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o640);
+        }
+
+        /// Runs `ndelta` attached to a fresh 80x24 PTY via `python3 -I`, sending `reply` once
+        /// `wait_for` appears (if non-empty). Returns `(exit_code, pty_output)`.
+        fn run_pty(args: &[&str], env: &[(&str, &str)], wait_for: &str, reply: &str) -> (i32, String) {
+            const DRIVER: &str = r#"
+import errno, fcntl, os, pty, select, struct, sys, termios
+
+wait_for = sys.argv[1].encode()
+reply = sys.argv[2].encode()
+n_env = int(sys.argv[3])
+child_env = {}
+for item in sys.argv[4:4 + n_env]:
+    k, v = item.split("=", 1)
+    child_env[k] = v
+cmd = sys.argv[4 + n_env:]
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.setsid()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass
+    for fd in (0, 1, 2):
+        os.dup2(slave, fd)
+    if slave > 2:
+        os.close(slave)
+    os.execve(cmd[0], cmd, child_env)
+
+os.close(slave)
+buf = bytearray()
+sent = not reply
+while True:
+    if not sent and (not wait_for or wait_for in buf):
+        os.write(master, reply)
+        sent = True
+    r, _, _ = select.select([master], [], [], 5.0)
+    if not r:
+        break
+    try:
+        chunk = os.read(master, 4096)
+    except OSError as e:
+        if e.errno == errno.EIO:
+            break
+        raise
+    if not chunk:
+        break
+    buf.extend(chunk)
+os.close(master)
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+sys.stdout.buffer.write(f"{code}\n".encode() + bytes(buf))
+"#;
+            let mut c = Command::new("python3");
+            c.env_clear();
+            c.args(["-I", "-c", DRIVER, wait_for, reply, &env.len().to_string()]);
+            for (k, v) in env {
+                c.arg(format!("{k}={v}"));
+            }
+            c.arg(env!("CARGO_BIN_EXE_ndelta"));
+            c.args(args);
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "pty driver failed: {}", stderr(&out));
+            let text = String::from_utf8_lossy(&out.stdout);
+            let (code, rest) = text.split_once('\n').unwrap();
+            (code.parse().unwrap(), rest.to_owned())
+        }
+
+        #[test]
+        fn pty_refuses_binary_stdout_unless_dash_and_prompts_before_overwrite() {
+            let dir = scratch("pty-tty");
+            let (base, new, delta) = pair(&dir);
+            let expected = fs::read(&new).unwrap();
+            // Refuses binary stdout to a terminal (exit 2); `-o -` overrides it (exit 0).
+            let (code, out) = run_pty(&["encode", p(&base), p(&new)], &[("NO_COLOR", "1")], "", "");
+            assert_eq!(code, 2, "{out}");
+            assert!(out.contains("-o -"), "{out}");
+            let (code, _) = run_pty(&["encode", "-q", p(&base), p(&new), "-o", "-"], &[("NO_COLOR", "1")], "", "");
+            assert_eq!(code, 0);
+            // Interactive [y/N] overwrite prompt: y and yes overwrite; n, empty, and EOF keep old.
+            let target = dir.join("out");
+            for (reply, want_code, overwrites) in [("y\n", 0, true), ("yes\n", 0, true), ("n\n", 1, false), ("\n", 1, false), ("\x04", 1, false)] {
+                fs::write(&target, b"kept").unwrap();
+                let (code, out) = run_pty(&["decode", p(&base), p(&delta), "-o", p(&target)], &[("NO_COLOR", "1")], "[y/N] ", reply);
+                assert_eq!(code, want_code, "reply {reply:?}: {out}");
+                assert!(out.contains("exists; overwrite? [y/N]"), "reply {reply:?}: {out}");
+                if overwrites {
+                    assert_eq!(fs::read(&target).unwrap(), expected, "reply {reply:?}");
+                } else {
+                    assert_eq!(fs::read(&target).unwrap(), b"kept", "reply {reply:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn pty_wraps_errors_to_columns_and_ignores_tiny_columns() {
+            let (c30, out30) = run_pty(&["encode", "--limit", "index-bits", "a", "b"], &[("NO_COLOR", "1"), ("COLUMNS", "30")], "", "");
+            let (c10, out10) = run_pty(&["encode", "--limit", "index-bits", "a", "b"], &[("NO_COLOR", "1"), ("COLUMNS", "10")], "", "");
+            assert_eq!((c30, c10), (2, 2));
+            let lines30: Vec<&str> = out30.lines().filter(|l| !l.trim().is_empty()).collect();
+            let lines10: Vec<&str> = out10.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert!(out30.contains("error:"), "{out30}");
+            // COLUMNS=30 wraps into more lines than COLUMNS=10 (which is < 20 and ignored -> 80).
+            assert!(lines30.len() > lines10.len(), "COLUMNS=30 ({lines30:?}) should wrap more than ignored COLUMNS=10 ({lines10:?})");
         }
     }
 }
@@ -1402,6 +1880,7 @@ mod docs {
         for o in [
             ndelta(&["encode", "-vv", p(&base), p(&new), "-o", p(&d)]),
             with_env(&["encode", "-f", p(&base), p(&new), "-o", p(&d)], &[("NDELTA_LOG", "debug")]),
+            with_env(&["encode", "-f", p(&base), p(&new), "-o", p(&d)], &[("NDELTA_LOG", "trace")]),
         ] {
             assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
             let err = stderr(&o);
