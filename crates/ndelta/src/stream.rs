@@ -294,9 +294,14 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
     /// twice its size).
     fn take_until(&mut self, end: usize) -> io::Result<Cow<'w, [u8]>> {
         let from = self.pending.front().map_or(self.start, |p| p.0);
+        let end = end.min(self.total);
         // Segments start at multiples of `segment`: at least one is taken, the last ending at
         // the first multiple from `end` on, or at the end of the data.
-        let to = end.next_multiple_of(self.segment).max(from + self.segment).min(self.total);
+        let to = end
+            .checked_next_multiple_of(self.segment)
+            .unwrap_or(self.total)
+            .max(from.saturating_add(self.segment))
+            .min(self.total);
         if let Some(whole) = self.whole {
             while self.pending.front().is_some_and(|p| p.0 < to) {
                 self.pending.pop_front();
@@ -304,7 +309,7 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
             self.start = self.start.max(to);
             return Ok(Cow::Borrowed(&whole[from..to]));
         }
-        let mut out = Vec::with_capacity(to - from);
+        let mut out = Vec::with_capacity(to.saturating_sub(from));
         loop {
             if self.pending.is_empty() {
                 self.fill(1)?;
@@ -338,6 +343,7 @@ struct Group {
 /// or not a zip at all).
 struct Walker<'a> {
     base: &'a [u8],
+    total: usize,
     by_name: HashMap<Vec<u8>, crate::zip::Entry>,
     /// The base's entries in directory order, for entries renamed (a version in the name).
     in_order: Vec<crate::zip::Entry>,
@@ -363,12 +369,13 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 // expanded segment by segment.
 
 impl<'a> Walker<'a> {
-    fn new(base: &'a [u8], options: Options) -> Self {
+    fn new(base: &'a [u8], total: usize, options: Options) -> Self {
         let on = Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
         let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {
             base,
+            total,
             in_order,
             index: 0,
             next: (!by_name.is_empty()).then_some(0),
@@ -401,6 +408,10 @@ impl<'a> Walker<'a> {
                 self.next = None;
                 return;
             };
+            if at.checked_add(len).is_none_or(|e| e > self.total) {
+                self.next = None;
+                return;
+            }
             let Some(full) = gather(pending, at, len) else {
                 self.waiting = Some(at);
                 return;
@@ -409,7 +420,12 @@ impl<'a> Walker<'a> {
                 self.next = None;
                 return;
             };
-            let Ok(data_end) = usize::try_from(at as u64 + len as u64 + entry.compressed) else {
+            let Some(data_end) = (at as u64)
+                .checked_add(len as u64)
+                .and_then(|n| n.checked_add(entry.compressed))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&e| e > at && e <= self.total)
+            else {
                 self.next = None;
                 return;
             };
@@ -451,7 +467,7 @@ impl<'a> Walker<'a> {
         let base_header = usize::try_from(old.header).ok()?;
         let base_head = crate::zip::local_header_len(self.base.get(base_header..)?)?;
         let base_len = base_head.checked_add(usize::try_from(old.compressed).ok()?)?;
-        (base_header + base_len <= self.base.len()).then_some(Group {
+        base_header.checked_add(base_len).is_some_and(|end| end <= self.base.len()).then_some(Group {
             start: at / self.segment * self.segment,
             end: data_end,
             header: at,
@@ -464,14 +480,19 @@ impl<'a> Walker<'a> {
 /// Whether streaming `new` would code a changed archive entry of it as a group: the walk of
 /// [`Walker::walk`] over data already in memory.
 pub(crate) fn plans_groups(base: &[u8], new: &[u8], options: Options) -> bool {
-    let mut walker = Walker::new(base, options);
+    let mut walker = Walker::new(base, new.len(), options);
     let mut at = 0;
     while walker.next.is_some() {
         let Some(len) = new.get(at..).and_then(crate::zip::local_header_len) else { return false };
-        let Some(entry) = new.get(at..at + len).and_then(|head| crate::zip::local_entry(head, at as u64)) else {
+        let Some(head_end) = at.checked_add(len) else { return false };
+        let Some(entry) = new.get(at..head_end).and_then(|head| crate::zip::local_entry(head, at as u64)) else {
             return false;
         };
-        let Some(data_end) = usize::try_from(entry.compressed).ok().and_then(|n| (at + len).checked_add(n)) else {
+        let Some(data_end) = usize::try_from(entry.compressed)
+            .ok()
+            .and_then(|n| head_end.checked_add(n))
+            .filter(|&e| e > at && e <= new.len())
+        else {
             return false;
         };
         if walker.plan(&entry, at, data_end).is_some() {
@@ -508,10 +529,15 @@ fn gather(pending: &VecDeque<(usize, Cow<'_, [u8]>)>, at: usize, len: usize) -> 
 fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> Vec<u8> {
     // The base around the counterpart as far as the segments reach around the entry, so the
     // neighbouring entries they hold (in the same order) copy too.
-    let before = group.header - first;
-    let after = (first + range.len()).saturating_sub(group.end);
-    let lo = group.base_header.saturating_sub(before + ARCHIVE_SLACK);
-    let hi = (group.base_header + group.base_len + after + ARCHIVE_SLACK).min(base.len());
+    let before = group.header.saturating_sub(first);
+    let after = first.saturating_add(range.len()).saturating_sub(group.end);
+    let lo = group.base_header.saturating_sub(before.saturating_add(ARCHIVE_SLACK));
+    let hi = group
+        .base_header
+        .saturating_add(group.base_len)
+        .saturating_add(after)
+        .saturating_add(ARCHIVE_SLACK)
+        .min(base.len());
     let delta = crate::encode_one(&base[lo..hi], range, Options { big_streams: true, ..options });
     let mut body = Vec::with_capacity(delta.len() + 10);
     write_varint(&mut body, (hi - lo) as u64);
@@ -918,7 +944,7 @@ fn encode_stream_from(
         let here = (!crate::sync::THREADS).then(|| done.clone());
         drop(done);
         let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
-        let mut walker = Walker::new(base, options);
+        let mut walker = Walker::new(base, total, options);
         loop {
             reader.fill(plan)?;
             let Some(&(first, _)) = reader.pending.front() else { break };
@@ -931,9 +957,9 @@ fn encode_stream_from(
                 // The headers after the entry, up to a segment on, are walked first: the next
                 // one is often in its last segment, which goes with it. Entries whose headers
                 // that segment holds are coded with it, unexpanded.
-                reader.fill_past(group.end + segment)?;
+                reader.fill_past(group.end.saturating_add(segment))?;
                 walker.walk(&reader.pending);
-                let reach = group.end.div_ceil(segment) * segment;
+                let reach = group.end.checked_next_multiple_of(segment).unwrap_or(usize::MAX);
                 walker.groups.retain(|g| g.header >= reach);
                 let range = reader.take_until(group.end)?;
                 // The entry is coded in memory: the workers' spare tables and the stream's base
@@ -2091,5 +2117,126 @@ mod tests {
                 assert!(back == whole && changing == *base, "{threads} threads, {} bytes", new.len());
             }
         }
+    }
+
+    /// Crafted ZIP64 local and central headers (wrapping `at + len + compressed`, wrapping
+    /// `base_header + base_len`, `data_end` near `usize::MAX`, or `data_end > total`) must neither
+    /// panic, infinite-loop, nor fail to round-trip (release review 1 RB-3 / review 2 #3).
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn hostile_zip64_headers_stream_and_round_trip() {
+        let local_zip64 = |name: &[u8], crc: u32, compressed: u64, size: u64| -> Vec<u8> {
+            let mut h = Vec::new();
+            h.extend_from_slice(b"PK\x03\x04");
+            h.extend_from_slice(&45u16.to_le_bytes()); // version
+            h.extend_from_slice(&0u16.to_le_bytes()); // flags
+            h.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+            h.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            h.extend_from_slice(&crc.to_le_bytes());
+            h.extend_from_slice(&u32::MAX.to_le_bytes());
+            h.extend_from_slice(&u32::MAX.to_le_bytes());
+            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&20u16.to_le_bytes()); // zip64 extra len
+            h.extend_from_slice(name);
+            h.extend_from_slice(&1u16.to_le_bytes());
+            h.extend_from_slice(&16u16.to_le_bytes());
+            h.extend_from_slice(&size.to_le_bytes());
+            h.extend_from_slice(&compressed.to_le_bytes());
+            h
+        };
+        let make_base = |header_at: usize, name: &[u8], crc: u32, compressed: u64, size: u64| -> Vec<u8> {
+            let mut base = vec![0x22u8; 256 << 10];
+            // Put a minimal valid local header at `header_at` (len = 30 + name.len()).
+            let mut lh = Vec::new();
+            lh.extend_from_slice(b"PK\x03\x04");
+            lh.extend_from_slice(&20u16.to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&crc.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(name);
+            base[header_at..header_at + lh.len()].copy_from_slice(&lh);
+            // Central directory entry with ZIP64 fields for size/compressed/header.
+            let cd_off = base.len();
+            let mut cd = Vec::new();
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&u32::MAX.to_le_bytes());
+            cd.extend_from_slice(&u32::MAX.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&28u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external
+            cd.extend_from_slice(&u32::MAX.to_le_bytes()); // local header offset -> zip64
+            cd.extend_from_slice(name);
+            cd.extend_from_slice(&1u16.to_le_bytes());
+            cd.extend_from_slice(&24u16.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&compressed.to_le_bytes());
+            cd.extend_from_slice(&(header_at as u64).to_le_bytes());
+            let cd_len = cd.len();
+            base.extend_from_slice(&cd);
+            // EOCD
+            base.extend_from_slice(b"PK\x05\x06");
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base.extend_from_slice(&1u16.to_le_bytes());
+            base.extend_from_slice(&1u16.to_le_bytes());
+            base.extend_from_slice(&(cd_len as u32).to_le_bytes());
+            base.extend_from_slice(&(cd_off as u32).to_le_bytes());
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base
+        };
+
+        let limits = crate::leak(crate::Limits::new().stream_segment_log(16).archive_stream_from(Some(1 << 17)));
+        let options = Options::level(3).threads(2).limits(limits);
+        let check_pair = |label: &str, base: &[u8], new: &[u8]| {
+            let mut delta = Vec::new();
+            encode_stream(base, new, new.len() as u64, &mut delta, options).unwrap();
+            let mut back = Vec::new();
+            decode_stream(base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
+            assert!(back == new, "{label}: encode_stream round trip");
+            let mem = crate::encode_with(base, new, options);
+            assert!(crate::decode(base, &mem).as_deref() == Ok(new), "{label}: encode_with round trip");
+        };
+
+        // 1. Local header at 0 (len = 51) with compressed = u64::MAX - 50 -> wraps to 0 (infinite loop / overflow).
+        let base_ok = make_base(0, b"a", 1, 8192, 8192);
+        let mut new_wrap = vec![0x33u8; 256 << 10];
+        let h_wrap = local_zip64(b"a", 2, u64::MAX - 50, 8192);
+        assert_eq!(h_wrap.len(), 51);
+        new_wrap[..51].copy_from_slice(&h_wrap);
+        check_pair("local_wrap_to_zero", &base_ok, &new_wrap);
+
+        // 2. Base central directory wraps base_header + base_len to 0 <= base.len() -> OOB slice in archive_group.
+        let base_head_at = 200_000usize;
+        let base_wrap = make_base(base_head_at, b"a", 1, (usize::MAX - base_head_at - 30) as u64, 8192);
+        let mut new_normal = vec![0x44u8; 256 << 10];
+        let h_norm = local_zip64(b"a", 2, 16_384, 16_384);
+        new_normal[..h_norm.len()].copy_from_slice(&h_norm);
+        check_pair("base_header_len_wrap", &base_wrap, &new_normal);
+
+        // 3. Local header with data_end near usize::MAX -> overflows group.end + segment / next_multiple_of.
+        let mut new_near_max = vec![0x55u8; 256 << 10];
+        let h_max = local_zip64(b"a", 2, (usize::MAX - 61) as u64, 8192);
+        new_near_max[..h_max.len()].copy_from_slice(&h_max);
+        check_pair("local_near_usize_max", &base_ok, &new_near_max);
+
+        // 4. Local header claiming compressed > total (must not plan or buffer past total).
+        let mut new_past_eof = vec![0x66u8; 256 << 10];
+        let h_eof = local_zip64(b"a", 2, 10 << 20, 8192);
+        new_past_eof[..h_eof.len()].copy_from_slice(&h_eof);
+        check_pair("local_past_total", &base_ok, &new_past_eof);
     }
 }
