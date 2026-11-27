@@ -56,19 +56,42 @@ fn has_avx2() -> bool {
     }
 }
 
-/// AVX2 by `cpuid` (leaf 7 EBX bit 5), with AVX and OS-saved YMM state (leaf 1 ECX bits 27
-/// and 28, `xgetbv` bits 1 and 2).
+/// Whether CPUID leaf 0/1/7 and XCR0 report AVX2 with OS-saved YMM state, checking
+/// `max_leaf >= 7` before touching leaf 7.
+#[cfg(any(all(target_arch = "x86_64", not(feature = "std")), test))]
+fn avx2_from_cpuid(
+    max_leaf: u32,
+    basic_ecx: impl FnOnce() -> u32,
+    xcr0: impl FnOnce() -> u64,
+    ext_ebx: impl FnOnce() -> u32,
+) -> bool {
+    if max_leaf < 7 {
+        return false;
+    }
+    let ecx = basic_ecx();
+    if ecx & (1 << 27) == 0 || ecx & (1 << 28) == 0 {
+        return false;
+    }
+    xcr0() & 6 == 6 && ext_ebx() & (1 << 5) != 0
+}
+
+/// AVX2 by `cpuid` (leaf 0 max leaf >= 7, leaf 7 EBX bit 5), with AVX and OS-saved YMM state
+/// (leaf 1 ECX bits 27 and 28, `xgetbv` bits 1 and 2).
 #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
 fn detect_avx2() -> bool {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    let leaf1 = __cpuid(1);
-    if leaf1.ecx & (1 << 27) == 0 || leaf1.ecx & (1 << 28) == 0 {
-        return false;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: OSXSAVE (leaf 1 ECX bit 27, checked above) means `xgetbv` is available.
-    let xcr0 = unsafe { _xgetbv(0) };
-    xcr0 & 6 == 6 && __cpuid_count(7, 0).ebx & (1 << 5) != 0
+    avx2_from_cpuid(
+        __cpuid(0).eax,
+        || __cpuid(1).ecx,
+        || {
+            #[allow(unsafe_code)]
+            // SAFETY: OSXSAVE (leaf 1 ECX bit 27, checked before invoking this) means `xgetbv` is available.
+            unsafe {
+                _xgetbv(0)
+            }
+        },
+        || __cpuid_count(7, 0).ebx,
+    )
 }
 
 /// Calls the version of a search for this processor.
@@ -425,5 +448,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cpuid_max_leaf_guarded() {
+        let osxsave_avx = (1 << 27) | (1 << 28);
+        let avx2 = 1 << 5;
+        for max_leaf in [0, 1, 6] {
+            assert!(!super::avx2_from_cpuid(
+                max_leaf,
+                || panic!("leaf 1 queried when max_leaf={max_leaf} < 7"),
+                || panic!("xgetbv called when max_leaf={max_leaf} < 7"),
+                || panic!("leaf 7 queried when max_leaf={max_leaf} < 7"),
+            ));
+        }
+        assert!(!super::avx2_from_cpuid(
+            7,
+            || 1 << 28,
+            || panic!("xgetbv called without OSXSAVE"),
+            || panic!("leaf 7 queried without OSXSAVE"),
+        ));
+        assert!(!super::avx2_from_cpuid(
+            7,
+            || osxsave_avx,
+            || 2,
+            || panic!("leaf 7 queried when YMM state not OS-saved"),
+        ));
+        assert!(!super::avx2_from_cpuid(7, || osxsave_avx, || 6, || 0));
+        assert!(super::avx2_from_cpuid(7, || osxsave_avx, || 6, || avx2));
     }
 }

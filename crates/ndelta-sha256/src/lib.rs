@@ -75,8 +75,24 @@ fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
     portable(h, blocks);
 }
 
-/// Whether the processor has SHA-NI, SSSE3 and SSE4.1 (`cpuid` leaf 7 EBX bit 29, leaf 1 ECX
-/// bits 9 and 19), detected once.
+/// Whether CPUID leaf 0/1/7 reports SHA-NI, SSSE3 and SSE4.1 (checking `max_leaf >= 7` before
+/// touching leaf 7, since older x86 CPUs return the highest supported leaf's data for unsupported
+/// leaves).
+#[cfg(any(target_arch = "x86_64", test))]
+fn sha_ni_from_cpuid(
+    max_leaf: u32,
+    basic_ecx: impl FnOnce() -> u32,
+    ext_ebx: impl FnOnce() -> u32,
+) -> bool {
+    if max_leaf < 7 {
+        return false;
+    }
+    let ecx = basic_ecx();
+    ecx & (1 << 9) != 0 && ecx & (1 << 19) != 0 && ext_ebx() & (1 << 29) != 0
+}
+
+/// Whether the processor has SHA-NI, SSSE3 and SSE4.1 (`cpuid` leaf 0 max leaf >= 7, leaf 1 ECX
+/// bits 9 and 19, leaf 7 EBX bit 29), detected once.
 #[cfg(target_arch = "x86_64")]
 fn has_sha_ni() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
@@ -85,8 +101,11 @@ fn has_sha_ni() -> bool {
     match KNOWN.load(Ordering::Relaxed) {
         0 => {
             use core::arch::x86_64::{__cpuid, __cpuid_count};
-            let ecx = __cpuid(1).ecx;
-            let yes = ecx & (1 << 9) != 0 && ecx & (1 << 19) != 0 && __cpuid_count(7, 0).ebx & (1 << 29) != 0;
+            let yes = sha_ni_from_cpuid(
+                __cpuid(0).eax,
+                || __cpuid(1).ecx,
+                || __cpuid_count(7, 0).ebx,
+            );
             KNOWN.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
             yes
         }
@@ -281,5 +300,22 @@ mod tests {
         for len in (0..300).chain([4095, 4096, 4097, 5000]) {
             assert_eq!(super::sha256(&data[..len]), super::digest(&data[..len], super::portable), "{len}");
         }
+    }
+
+    #[test]
+    fn cpuid_max_leaf_guarded() {
+        let ssse3_sse41 = (1 << 9) | (1 << 19);
+        let sha_ni = 1 << 29;
+        for max_leaf in [0, 1, 6] {
+            assert!(!super::sha_ni_from_cpuid(
+                max_leaf,
+                || panic!("leaf 1 queried when max_leaf={max_leaf} < 7"),
+                || panic!("leaf 7 queried when max_leaf={max_leaf} < 7"),
+            ));
+        }
+        assert!(super::sha_ni_from_cpuid(7, || ssse3_sse41, || sha_ni));
+        assert!(!super::sha_ni_from_cpuid(7, || 1 << 9, || panic!("leaf 7 queried without SSE4.1")));
+        assert!(!super::sha_ni_from_cpuid(7, || 1 << 19, || panic!("leaf 7 queried without SSSE3")));
+        assert!(!super::sha_ni_from_cpuid(7, || ssse3_sse41, || 0));
     }
 }
