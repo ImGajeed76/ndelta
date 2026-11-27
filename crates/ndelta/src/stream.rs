@@ -551,9 +551,30 @@ fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment
     frame
 }
 
+/// Notifies the coordinating thread if a worker unwinds so channel `recv()` cannot deadlock
+/// while sibling workers (or the main thread) still hold a sender clone.
+struct PanicGuard<'a, T>(&'a mpsc::Sender<Option<T>>);
+
+impl<T> Drop for PanicGuard<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(None);
+        }
+    }
+}
+
 /// A stream worker: codes the segments it is sent until the queue closes; drops its spare
 /// tables when told to.
 fn work(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
+    struct EncodeGuard<'a>(&'a mpsc::Sender<Done>);
+    impl Drop for EncodeGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.0.send((0, None));
+            }
+        }
+    }
+    let _guard = EncodeGuard(done);
     let _large = encode::LargeSpares::on();
     loop {
         let job = match queue.lock() {
@@ -1243,6 +1264,11 @@ impl filter::Bytes for Decoded<'_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WORKER_PANIC: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
 /// Decodes the segments `parts` of `size` bytes of filtered data against `base` (filtered),
 /// writing the data to `out` with `choice` undone. The segments the filter's headers are in go
 /// first; until those are read nothing is written. Filters [`filter::Undo`] cannot undo as the
@@ -1312,12 +1338,17 @@ fn undo_in_order(
                         workers += 1;
                         let (queue, results, decode) = (&queue, results.clone(), &decode);
                         let asked = crate::asked();
+                        #[cfg(test)]
+                        let panic_on = TEST_WORKER_PANIC.get();
                         scope.spawn(move || {
                             let _threads = crate::ThreadsScope::new(asked);
+                            let _guard = PanicGuard(&results);
                             loop {
                                 let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
                                 let Ok(k) = job else { break };
-                                if results.send((k, decode(k))).is_err() {
+                                #[cfg(test)]
+                                assert_ne!(panic_on, Some(k), "injected undo worker panic on segment {k}");
+                                if results.send(Some((k, decode(k)))).is_err() {
                                     break;
                                 }
                             }
@@ -1327,7 +1358,9 @@ fn undo_in_order(
                     let _ = jobs.send(k);
                     decoding += 1;
                 }
-                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
+                    return Err(invalid(Error::Corrupt));
+                };
                 decoding -= 1;
                 let part = part.map_err(|e| first_fault(k, e, &ready, next))?;
                 ready.insert(k, part);
@@ -1603,6 +1636,7 @@ fn read_ahead<'a>(
     (first, work, None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_in_order<'a>(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
@@ -1668,9 +1702,12 @@ fn decode_in_order<'a>(
                             workers += 1;
                             let (queue, results) = (&queue, results.clone());
                             let asked = crate::asked();
+                            #[cfg(test)]
+                            let panic_on = TEST_WORKER_PANIC.get();
                             scope.spawn(move || {
                                 let _threads = crate::ThreadsScope::new(asked);
                                 let _scope = release.then(crate::ReleaseScope::new);
+                                let _guard = PanicGuard(&results);
                                 loop {
                                     let job = queue
                                         .lock()
@@ -1679,6 +1716,8 @@ fn decode_in_order<'a>(
                                     let Ok((k, at, (cursor, layout, body, len, slice))) = job else {
                                         break;
                                     };
+                                    #[cfg(test)]
+                                    assert_ne!(panic_on, Some(k), "injected decode worker panic on segment {k}");
                                     let part = crate::decode_segment_output(
                                         &base[slice.clone()],
                                         &body,
@@ -1692,7 +1731,7 @@ fn decode_in_order<'a>(
                                     if let (Some(sign), Ok(part)) = (sign, &part) {
                                         sign.hash_inside(at, &part.buf, false);
                                     }
-                                    if results.send((k, part.map(|p| (p, slice)))).is_err() {
+                                    if results.send(Some((k, part.map(|p| (p, slice))))).is_err() {
                                         break;
                                     }
                                 }
@@ -1710,7 +1749,9 @@ fn decode_in_order<'a>(
                 return failed.map_or(Ok(()), Err);
             }
             while !ready.contains_key(&written) {
-                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
+                    return Err(invalid(Error::Corrupt));
+                };
                 ready.insert(k, part);
             }
             let part = ready.remove(&written).unwrap_or(Err(Error::Corrupt));
@@ -2238,5 +2279,74 @@ mod tests {
         let h_eof = local_zip64(b"a", 2, 10 << 20, 8192);
         new_past_eof[..h_eof.len()].copy_from_slice(&h_eof);
         check_pair("local_past_total", &base_ok, &new_past_eof);
+    }
+
+    /// A worker panic or panicking writer during parallel `decode_in_order` or `undo_in_order`
+    /// must unwind cleanly rather than deadlocking on `decoded.recv()` (1-safety RB-7).
+    #[test]
+    fn worker_and_writer_panics_do_not_deadlock() {
+        struct PanicOnWrite(usize);
+        impl Write for PanicOnWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert_ne!(self.0, 0, "injected writer panic");
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct ResetPanic;
+        impl Drop for ResetPanic {
+            fn drop(&mut self) {
+                TEST_WORKER_PANIC.set(None);
+            }
+        }
+
+        // 1 MiB of noise across 16 x 64 KiB segments so `decode_threads` spawns >= 2 workers.
+        let base = noise(1 << 20, 41);
+        let new = noise(1 << 20, 42);
+        let limits = crate::leak(crate::Limits::new().stream_segment_log(16));
+        let mut seg = Vec::new();
+        encode_stream(&base, &new[..], new.len() as u64, &mut seg, Options::level(3).threads(2).limits(limits)).unwrap();
+        let decode_opts = DecodeOptions::default().threads(2);
+
+        // 1. Worker panic in `decode_in_order` (threads >= 2).
+        {
+            let _reset = ResetPanic;
+            TEST_WORKER_PANIC.set(Some(1));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = decode_stream(&base, &seg[..], io::sink(), decode_opts);
+            }));
+            assert!(res.is_err(), "decode_in_order worker panic must propagate");
+        }
+
+        // 2. Worker panic in `undo_in_order` (in-place filter wrapping segmented delta, threads >= 2).
+        let mut filtered = Vec::with_capacity(2 + seg.len());
+        filtered.extend_from_slice(&[filter::FILTER_BYTE, 1]);
+        filtered.extend_from_slice(&seg);
+        {
+            let _reset = ResetPanic;
+            TEST_WORKER_PANIC.set(Some(1));
+            let mut base_mut = base.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = decode_stream_mut(&mut base_mut, &filtered[..], io::sink(), decode_opts);
+            }));
+            assert!(res.is_err(), "undo_in_order worker panic must propagate");
+            assert!(base_mut == base, "InPlace must restore base even after worker panic");
+        }
+
+        // 3. Panicking `Write` sink in both `decode_in_order` and `undo_in_order`.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = decode_stream(&base, &seg[..], PanicOnWrite(1), decode_opts);
+        }));
+        assert!(res.is_err(), "decode_in_order writer panic must propagate");
+
+        let mut base_mut = base.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = decode_stream_mut(&mut base_mut, &filtered[..], PanicOnWrite(0), decode_opts);
+        }));
+        assert!(res.is_err(), "undo_in_order writer panic must propagate");
+        assert!(base_mut == base, "InPlace must restore base after writer panic");
     }
 }
