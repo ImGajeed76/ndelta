@@ -58,7 +58,7 @@ ndelta encode [options] EARLIER... NEW [-o DELTA]
 | `-f`, `--force` | off | Overwrite existing output without prompting. |
 | `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
 | `--threads N` | all cores | Max worker threads (`0` = all cores); output bytes are identical for any `N`. |
-| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); skips whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand). `NEW` must be a file; single base only. Segment and window defaults are tunable via `--limit`. |
+| `--stream` | off | Windowed bounded-memory read of `NEW` (`BASE` is memory-mapped copy-on-write on 64-bit Unix and Windows); skips whole-file archive/executable layers (changed zip entries up to `archive-max-plain` still expand). `NEW` must be a regular file (not stdin or a pipe such as `<(cmd)`: its length is needed first); single base only. Segment and window defaults are tunable via `--limit`. |
 | `--xz-high` | off (on at `-6`) | Expand xz streams (`.tar.xz`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
 | `--zstd-high` | off (on at `-6`) | Expand zstd tool levels 16–21 (`.pkg.tar.zst`) below `-6` (from `-2`: archives stay compressed at `-0` and `-1`). |
 | `--no-xz-high` | off | `-6` without expanding xz streams (decodes at the speed of lower levels). |
@@ -146,6 +146,7 @@ Single `BASE` inspects headers without decoding (printing `unknown without the e
 ## Input, output, and overwrite rules
 
 - **Stdin (`-`):** `BASE` and `EARLIER...` must be files. Only `NEW` (`encode`, non-`--stream`), `DELTA` (`decode`, `info`), or `--list FILE` may be `-`.
+- **Pipes:** any input may be a named pipe or a process substitution (`<(cmd)`), except `NEW` with `--stream`; it is read to its end, never mapped.
 - **Stdout:** Omitting `-o` writes to non-TTY stdout (TTY exits `2`; `-o -` forces TTY output).
 - **Atomic writes:** Regular outputs write to `.ndelta-PID-K.tmp` in the target directory (following symlinks, preserving permissions), then rename after inputs close; temp files are removed on failure, panic, `SIGINT`, `SIGTERM`, or `SIGHUP`. Non-regular outputs (`/dev/null`, FIFOs) write in place.
 - **Overwrites:** Without `-f`, an existing regular file (including a symlink target) prompts `[y/N]` on stderr if stdin and stderr are TTYs and no input is `-`; otherwise exits `1`. Non-regular outputs and `--list` overwrite without prompting.

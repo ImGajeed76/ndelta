@@ -158,9 +158,26 @@ fn is_stdin(path: &Path) -> bool {
 /// The input at `path` (in the role `role`), mapped or read.
 fn input(role: &str, path: &Path) -> Result<Input, Failure> {
     let (file, len) = sys::open_input(path).map_err(|e| cannot_read(role, path, &e))?;
-    let input = sys::input_from(&file, len).map_err(|e| cannot_read(role, path, &e))?;
-    debug(|| format!("{role} {}: {} bytes, {}", quoted(path), thousands(len), input.how()));
+    let mut input = sys::input_from(&file, len).map_err(|e| cannot_read(role, path, &e))?;
+    debug(|| format!("{role} {}: {} bytes, {}", quoted(path), thousands(input.bytes().len() as u64), input.how()));
     Ok(input)
+}
+
+/// Deltas above this size are not opened a second time for `-vv` or progress totals, nor read
+/// into memory on 32-bit targets when `TooLarge` asks for the declared output size.
+const INSPECT_READ_MAX: u64 = 64 << 20;
+
+/// The delta file at `path`, mapped or read a second time to look at its headers (`-vv`, the
+/// progress line's total, a too-large delta's size), if it is a regular file (a pipe cannot be
+/// read twice). Mapped from `MAP_MIN` bytes on on 64-bit targets, so a large one is not read
+/// into memory; on 32-bit targets files over `INSPECT_READ_MAX` are left unread.
+fn delta_again(path: &Path) -> Option<Input> {
+    let (file, len) = sys::open_input(path).ok()?;
+    let len = len?;
+    if !sys::CAN_MAP && len > INSPECT_READ_MAX {
+        return None;
+    }
+    sys::input_from(&file, Some(len)).ok()
 }
 
 /// All of stdin (for `-` as NEW or DELTA).
@@ -230,7 +247,7 @@ fn encoded(a: &Args, name: &str, sizes: (u64, u64, u64), seconds: f64) -> Result
 }
 
 /// The summary of a decode: human (on a terminal or with -v) or JSON.
-fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), seconds: f64) -> Result<(), Failure> {
+fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), from_stdin: bool, seconds: f64) -> Result<(), Failure> {
     let (base_len, delta_len, written) = sizes;
     if a.json {
         let delta = delta_len.map_or_else(|| "null".to_owned(), |d| d.to_string());
@@ -240,7 +257,10 @@ fn decoded(a: &Args, name: &str, sizes: (u64, Option<u64>, u64), seconds: f64) -
         ));
     }
     if out::summary_wanted(a.quiet, a.verbose > 0) {
-        let from = delta_len.map_or_else(|| "a delta from stdin".to_owned(), |d| format!("a {}-byte delta", thousands(d)));
+        let from = delta_len.map_or_else(
+            || if from_stdin { "a delta from stdin" } else { "a delta from a pipe" }.to_owned(),
+            |d| format!("a {}-byte delta", thousands(d)),
+        );
         out::wrote("wrote", name, &format!("{} bytes from {from}", thousands(written)), &format!(" in {}", out::elapsed(std::time::Duration::from_secs_f64(seconds))));
     }
     Ok(())
@@ -258,10 +278,17 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
         }
         None
     } else {
-        Some(sys::open_input(new_path).map_err(|e| cannot_read("NEW", new_path, &e))?)
+        let (file, len) = sys::open_input(new_path).map_err(|e| cannot_read("NEW", new_path, &e))?;
+        if a.stream && len.is_none() {
+            return Err(Failure::Usage(
+                format!("--stream reads NEW from a regular file (it needs its length first), not from a pipe: {}", quoted(new_path)),
+                Some(Command::Encode),
+            ));
+        }
+        Some((file, len))
     };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    sys::malloc::tune(base.len() as u64 + new_input.as_ref().map_or(0, |n| n.1));
+    sys::malloc::tune(base.len() as u64 + new_input.as_ref().and_then(|n| n.1).unwrap_or(0));
     let mut out = Output::open(&a.out, Command::Encode, &[base_path, new_path], a.force)?;
     debug(|| format!("output: {}", out.how()));
     // Research (knobs builds): a panic with the temporary output open and partly written, to check that
@@ -275,15 +302,16 @@ fn encode(a: &Args, base_path: &Path, new_path: &Path) -> Result<(), Failure> {
     let mut progress = Progress::start(!a.quiet, format!("encoding at level {}", a.level.unwrap_or(3)), Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
     let start = Instant::now();
     let (new_len, size) = match new_input {
-        Some((file, new_len)) if a.stream => {
+        Some((file, Some(new_len))) if a.stream => {
             debug(|| format!("NEW {}: {} bytes, streamed", quoted(new_path), thousands(new_len)));
             let size = ndelta::encode_stream(&*base, io::BufReader::new(file), new_len, Box::new(&mut out) as Box<dyn Write + '_>, options).map_err(|e| {
                 if out.closed() || out.write_failed() { out.failure(&e) } else { cannot_read("NEW", new_path, &e) }
             })?;
             (new_len, size)
         }
-        Some((file, new_len)) => {
-            let mut new_file = sys::input_from(&file, new_len).map_err(|e| cannot_read("NEW", new_path, &e))?;
+        Some((file, len)) => {
+            let mut new_file = sys::input_from(&file, len).map_err(|e| cannot_read("NEW", new_path, &e))?;
+            let new_len = new_file.bytes().len() as u64;
             debug(|| format!("NEW {}: {} bytes, {}", quoted(new_path), thousands(new_len), new_file.how()));
             let delta = ndelta::encode_with_mut(base, new_file.bytes(), options);
             debug(|| format!("encoded in {}: {} bytes; {}", out::elapsed(start.elapsed()), thousands(delta.len() as u64), layers_of(base.len(), &delta)));
@@ -315,11 +343,16 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     } else {
         Some(fs::File::open(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))?)
     };
-    let delta_len = delta_file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len());
+    // A regular file's length (a pipe's is not known, and it is read once, as stdin).
+    let delta_len = delta_file.as_ref().and_then(|f| f.metadata().ok()).filter(fs::Metadata::is_file).map(|m| m.len());
     if let Some(len) = delta_len {
         debug(|| {
-            let layers = fs::read(delta_path).ok().filter(|_| len <= 64 << 20).map_or_else(|| "not read twice".to_owned(), |d| layers_of(base.bytes().len(), &d));
-            format!("DELTA {}: {} bytes, {}; {layers}", quoted(delta_path), thousands(len), if len >= 64 << 10 { "mapped" } else { "read" })
+            let base_len = base.bytes().len();
+            let layers = (len <= INSPECT_READ_MAX)
+                .then(|| delta_again(delta_path))
+                .flatten()
+                .map_or_else(|| "not read twice".to_owned(), |mut d| layers_of(base_len, d.bytes()));
+            format!("DELTA {}: {} bytes, {}; {layers}", quoted(delta_path), thousands(len), if sys::CAN_MAP && len >= sys::MAP_MIN { "mapped" } else { "read" })
         });
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -334,9 +367,9 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
     let written_so_far = Arc::new(AtomicU64::new(0));
     out.count_into(Arc::clone(&written_so_far));
     // How much the delta rebuilds, found only once the line shows (a delta read a second time).
-    let total = delta_len.filter(|&len| len <= 64 << 20).map(|_| {
+    let total = delta_len.filter(|&len| len <= INSPECT_READ_MAX).map(|_| {
         let path = delta_path.to_path_buf();
-        Box::new(move || fs::read(path).ok().and_then(|d| ndelta::decoded_len(base_len, &d).ok()).map(|n| n as u64)) as progress::Total
+        Box::new(move || delta_again(&path).and_then(|mut d| ndelta::decoded_len(base_len, d.bytes()).ok()).map(|n| n as u64)) as progress::Total
     });
     let mut progress = Progress::start(!a.quiet, "decoding".to_owned(), written_so_far, total, Unit::Bytes);
     let start = Instant::now();
@@ -349,8 +382,9 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
             return Failure::Closed;
         }
         if let Some(le) = library_error(&e) {
-            let rebuilds = (matches!(le, ndelta::Error::TooLarge) && delta_file.is_some())
-                .then(|| fs::read(delta_path).ok().and_then(|d| ndelta::decoded_len(base_len, &d).ok()))
+            // Mapped, not read: a delta of several gigabytes stays out of memory.
+            let rebuilds = (matches!(le, ndelta::Error::TooLarge) && delta_len.is_some())
+                .then(|| delta_again(delta_path).and_then(|mut d| ndelta::decoded_len(base_len, d.bytes()).ok()))
                 .flatten();
             let mut message = decode_error(le, (Some(base_path), delta_path), rebuilds, a.max_output);
             if matches!(le, ndelta::Error::Mismatch) {
@@ -361,6 +395,7 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
         if out.write_failed() { out.failure(&e) } else { cannot_read("DELTA", delta_path, &e) }
     })?;
     debug(|| format!("decoded in {}: {} bytes", out::elapsed(start.elapsed()), thousands(written)));
+    let from_stdin = delta_file.is_none();
     drop(base);
     drop(delta_file);
     let name = out.name.clone();
@@ -371,12 +406,17 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
         say(&format!("NDTWORK {}", ndelta::research_decode_work()));
     }
     debug(|| format!("written and in place after {}", out::elapsed(start.elapsed())));
-    decoded(a, &name, (base_len as u64, delta_len, written), start.elapsed().as_secs_f64())
+    decoded(a, &name, (base_len as u64, delta_len, written), from_stdin, start.elapsed().as_secs_f64())
 }
 
 fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     debug(|| settings(a));
-    let base_len = fs::metadata(base_path).map_err(|e| cannot_read("BASE", base_path, &e))?.len();
+    // A regular file's length, else (a pipe) the bytes it gives.
+    let (base_file, base_len) = sys::open_input(base_path).map_err(|e| cannot_read("BASE", base_path, &e))?;
+    let base_len = match base_len {
+        Some(len) => len,
+        None => sys::read_from(&base_file, None).map_err(|e| cannot_read("BASE", base_path, &e))?.len() as u64,
+    };
     let base_len = usize::try_from(base_len).map_err(|_| Failure::Failed(format!("BASE {} is too large for this system", quoted(base_path))))?;
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
     let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, usize::MAX));
@@ -546,7 +586,7 @@ fn after_history(a: &Args) -> Result<(), Failure> {
             let name = out.name.clone();
             out.finish()?;
             progress.finish();
-            decoded(a, &name, (base_len, Some(last_data.len() as u64), data.len() as u64), start.elapsed().as_secs_f64())
+            decoded(a, &name, (base_len, Some(last_data.len() as u64), data.len() as u64), false, start.elapsed().as_secs_f64())
         }
     }
 }

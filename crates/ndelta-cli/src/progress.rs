@@ -43,7 +43,10 @@ impl Progress {
         }
         let shared = Arc::new(Shared { stop: AtomicBool::new(false), done });
         let seen = Arc::clone(&shared);
-        let handle = std::thread::Builder::new().name("progress".into()).stack_size(64 << 10).spawn(move || draw(&seen, &what, total, unit));
+        // The default stack (touched pages only are resident): the total reads a delta's
+        // headers (`ndelta::decoded_len`), more than 64 KiB allowed for in a debug build, and
+        // some systems refuse so small a stack.
+        let handle = std::thread::Builder::new().name("progress".into()).spawn(move || draw(&seen, &what, total, unit));
         Self { inner: handle.ok().map(|h| (shared, h)) }
     }
 

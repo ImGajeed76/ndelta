@@ -1331,3 +1331,66 @@ mod docs {
         assert_eq!(ndelta(&["encode", "-qx", p(&base), p(&new)]).status.code(), Some(2));
     }
 }
+
+/// A named pipe at `dir/name` giving `data` once to its first reader (a thread writes it).
+#[cfg(unix)]
+fn fifo(dir: &Path, name: &str, data: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
+    let path = dir.join(name);
+    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let at = path.clone();
+    let writer = std::thread::spawn(move || {
+        // The reader may stop early (a refusal): a broken pipe is fine.
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&at) {
+            let _ = f.write_all(&data);
+        }
+    });
+    (path, writer)
+}
+
+/// Inputs that are pipes (a FIFO, as `<(cmd)` gives) have no length to trust (0): they are read
+/// to their end, never mapped, and `--stream`, which needs NEW's length first, refuses one
+/// (release review 3 RB-5: it wrote a delta of 0 bytes and exited 0; decode -vv read the delta
+/// twice and failed; info took the base for empty).
+#[cfg(unix)]
+#[test]
+fn pipes_are_read_to_their_end() {
+    let dir = scratch("pipes");
+    let base: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let mut new = base.clone();
+    new.splice(1000..1000, b"inserted".iter().copied());
+    fs::write(dir.join("base"), &base).unwrap();
+    fs::write(dir.join("new"), &new).unwrap();
+    let p = |name: &str| dir.join(name).into_os_string();
+    // --stream from a pipe: refused, nothing written.
+    let (pipe, writer) = fifo(&dir, "new-stream", new.clone());
+    let o = ndelta(&["encode".into(), "--stream".into(), p("base"), pipe.into_os_string(), "-o".into(), p("streamed")]);
+    writer.join().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(stderr(&o).contains("not from a pipe"), "{}", stderr(&o));
+    assert!(!dir.join("streamed").exists());
+    // NEW from a pipe: all of it, and its length reported.
+    let (pipe, writer) = fifo(&dir, "new-pipe", new.clone());
+    let o = ndelta(&["encode".into(), "--json".into(), p("base"), pipe.into_os_string(), "-o".into(), p("delta")]);
+    writer.join().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains(&format!("\"new_bytes\":{}", new.len())), "{}", stdout(&o));
+    // DELTA from a pipe, with -vv (which reads a regular delta twice): decoded, and says pipe (not stdin).
+    let delta = fs::read(dir.join("delta")).unwrap();
+    let (pipe, writer) = fifo(&dir, "delta-pipe", delta.clone());
+    let o = ndelta(&["decode".into(), "-vv".into(), p("base"), pipe.into_os_string(), "-o".into(), p("out")]);
+    writer.join().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("from a pipe"), "{}", stderr(&o));
+    assert_eq!(fs::read(dir.join("out")).unwrap(), new);
+    // BASE and DELTA from pipes for info: both read to their end.
+    let (base_pipe, w1) = fifo(&dir, "base-pipe", base.clone());
+    let (delta_pipe, w2) = fifo(&dir, "info-delta-pipe", delta.clone());
+    let o = ndelta(&["info".into(), "--json".into(), base_pipe.into_os_string(), delta_pipe.into_os_string()]);
+    w1.join().unwrap();
+    w2.join().unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains(&format!("\"rebuilds_bytes\":{}", new.len())), "{}", stdout(&o));
+    // Non-regular output (/dev/null): writes in place without prompting or failing.
+    let o = ndelta(&["decode".into(), p("base"), p("delta"), "-o".into(), "/dev/null".into()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+}

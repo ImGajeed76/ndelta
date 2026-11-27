@@ -596,12 +596,14 @@ impl Input {
     }
 }
 
+/// Whether this target maps files of `MAP_MIN` bytes or more instead of reading them whole.
+pub(crate) const CAN_MAP: bool = cfg!(any(all(unix, target_pointer_width = "64"), windows));
+
 /// Files below this size are read: mapping them cost more than copying (documents of 20–70
 /// KB decoded 3% slower, 2026-10). Re-measured 2026-10-29 at level 2 (36 pairs, fonts, images,
 /// documents, source): from 64 KiB mapping pays (base 64–256 KiB decode 4% faster, 256 KiB–1
 /// MiB 14%: the copy's page faults; encode 0.4–1.5% faster), below it neither way.
-#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
-const MAP_MIN: u64 = 64 << 10;
+pub(crate) const MAP_MIN: u64 = 64 << 10;
 
 /// Decodes the delta `file` against `base` into `sink`: the output's length. A delta file of
 /// `MAP_MIN` bytes or more is mapped: decoded where it is, not read into memory, and its parts
@@ -612,9 +614,9 @@ const MAP_MIN: u64 = 64 << 10;
 pub(crate) fn decode_file(base: &mut [u8], file: &fs::File, sink: Box<dyn Write + '_>, options: ndelta::DecodeOptions) -> io::Result<u64> {
     #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
     {
-        let len = file.metadata()?.len();
-        if len >= MAP_MIN {
-            let mut mapped = Mapped::from_file(file, len)?;
+        let meta = file.metadata()?;
+        if meta.is_file() && meta.len() >= MAP_MIN {
+            let mut mapped = Mapped::from_file(file, meta.len())?;
             let delta = mapped.bytes();
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let _release = malloc::MappedDelta::new(delta);
@@ -630,26 +632,29 @@ pub(crate) fn decode_stream(base: &mut [u8], delta: Box<dyn io::Read + '_>, sink
 }
 
 /// `path` opened, and its length from the open file (one path lookup: a separate stat walked
-/// the path again, a twentieth of a fresh 21-record history read's cycles).
-pub(crate) fn open_input(path: &Path) -> io::Result<(fs::File, u64)> {
+/// the path again, a twentieth of a fresh 21-record history read's cycles) if it is a regular
+/// file. A pipe, a process substitution (`<(cmd)`) or a device has no length to trust (0 for a
+/// pipe): it is read to its end, never mapped.
+pub(crate) fn open_input(path: &Path) -> io::Result<(fs::File, Option<u64>)> {
     let file = fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let len = meta.is_file().then_some(meta.len());
     Ok((file, len))
 }
 
-/// The input `file` (`len` bytes), mapped or read.
-pub(crate) fn input_from(file: &fs::File, len: u64) -> io::Result<Input> {
+/// The input `file` (`len` bytes if a regular file), mapped or read.
+pub(crate) fn input_from(file: &fs::File, len: Option<u64>) -> io::Result<Input> {
     #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
-    if len >= MAP_MIN {
+    if let Some(len) = len.filter(|&len| len >= MAP_MIN) {
         return Mapped::from_file(file, len).map(Input::Mapped);
     }
     read_from(file, len).map(Input::Read)
 }
 
-/// The contents of `file` (`len` bytes).
-pub(crate) fn read_from(mut file: &fs::File, len: u64) -> io::Result<Vec<u8>> {
+/// The contents of `file` (`len` bytes if known), read to its end.
+pub(crate) fn read_from(mut file: &fs::File, len: Option<u64>) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    let mut data = Vec::with_capacity(len.and_then(|len| usize::try_from(len).ok()).unwrap_or(0));
     file.read_to_end(&mut data)?;
     Ok(data)
 }
