@@ -779,9 +779,10 @@ pub(crate) fn read_from(mut file: &fs::File, len: Option<u64>) -> io::Result<Vec
 #[cfg(unix)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_void};
+    use std::io;
     use std::path::Path;
-    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
     /// Slots a chunk holds (outputs written at once: one, or one per `--list` worker; more
     /// chunks are added as needed, never freed), and a slot's length (`PATH_MAX`).
@@ -791,6 +792,10 @@ pub(crate) mod temps {
     const WRITING: u8 = 1;
     const LIVE: u8 = 2;
     const UNLINKING: u8 = 3;
+
+    /// Set first thing when a signal or panic begins tearing down temporary outputs, so no worker
+    /// creates or keeps a new temporary file after `remove_all` started scanning.
+    static EXITING: AtomicBool = AtomicBool::new(false);
 
     /// A chunk of slots, and the next one (null at the end). The handler walks the chunks
     /// without allocating or locking: a chunk is linked in whole, once, and stays.
@@ -854,6 +859,7 @@ pub(crate) mod temps {
 
     #[allow(unsafe_code)]
     unsafe extern "C" {
+        fn sigaction(signum: c_int, act: *const c_void, oldact: *mut c_void) -> c_int;
         fn signal(signum: c_int, handler: usize) -> usize;
         fn raise(signum: c_int) -> c_int;
         fn unlink(path: *const c_char) -> c_int;
@@ -866,29 +872,70 @@ pub(crate) mod temps {
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
 
-    /// Records `path` (absolute or relative to the working directory, which the tool never
-    /// changes) and installs the signal handlers: its slot, if the path fits.
-    pub(crate) fn add(path: &Path) -> Option<usize> {
+    /// Word offset of `sa_handler` in `struct sigaction`: 0 on every Unix except Linux MIPS,
+    /// where `sa_flags` precedes `sa_handler`.
+    #[cfg(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6"))]
+    const HANDLER_WORD: usize = 1;
+    #[cfg(not(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
+    const HANDLER_WORD: usize = 0;
+
+    /// Reserves a slot for `path` (absolute or relative to the working directory, which the tool
+    /// never changes) and installs the signal handlers before creating the file. The slot stays in
+    /// `WRITING` until [`activate`] marks it `LIVE` after `create_new` succeeds, so `remove_all`
+    /// never unlinks a pre-existing file that this process did not create. Fails with
+    /// `Interrupted` if teardown has already begun.
+    pub(crate) fn reserve(path: &Path) -> io::Result<Option<usize>> {
         use std::os::unix::ffi::OsStrExt;
-        let bytes = path.as_os_str().as_bytes();
-        if bytes.len() >= LEN || bytes.contains(&0) {
-            return None;
+        if EXITING.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         install();
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.len() >= LEN || bytes.contains(&0) {
+            return Ok(None);
+        }
         let (chunk, k, slot) = claim();
-        // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and the
-        // handler reads it only after taking it from LIVE to UNLINKING.
+        // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and
+        // `remove_all` reads it only after taking it from LIVE to UNLINKING.
         #[allow(unsafe_code)]
         let buf = unsafe { &mut *chunk.paths[k].get() };
         buf[..bytes.len()].copy_from_slice(bytes);
         buf[bytes.len()] = 0;
-        chunk.state[k].store(LIVE, Ordering::Release);
-        Some(slot)
+        if EXITING.load(Ordering::Acquire) {
+            chunk.state[k].store(FREE, Ordering::Release);
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(Some(slot))
+    }
+
+    /// Marks a reserved slot `LIVE` after `create_new` succeeded. Re-checks `EXITING` with
+    /// `SeqCst` ordering paired with `remove_all`: either `remove_all` sees `LIVE` and unlinks the
+    /// file, or this call sees `EXITING` and returns `Interrupted` so the caller unlinks it.
+    pub(crate) fn activate(slot: Option<usize>) -> io::Result<()> {
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            chunk.state[n % SLOTS].store(LIVE, Ordering::SeqCst);
+        }
+        if EXITING.load(Ordering::SeqCst) {
+            remove(slot);
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(())
+    }
+
+    /// Releases a reserved (`WRITING`) slot when `create_new` failed.
+    pub(crate) fn cancel(slot: Option<usize>) {
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            chunk.state[n % SLOTS].store(FREE, Ordering::Release);
+        }
     }
 
     /// Forgets the path in `slot` (its file was renamed into place or removed). Only a `LIVE`
     /// slot is returned to `FREE`: if `remove_all` already moved it to `UNLINKING`, it stays
-    /// claimed so no concurrent `add` can overwrite its bytes while `unlink` reads them.
+    /// claimed so no concurrent `reserve` can overwrite its bytes while `unlink` reads them.
     pub(crate) fn remove(slot: Option<usize>) {
         if let Some(n) = slot
             && let Some(chunk) = chunks().nth(n / SLOTS)
@@ -899,9 +946,10 @@ pub(crate) mod temps {
 
     /// Removes every recorded file (from a signal handler: no allocation, no locks).
     pub(crate) fn remove_all() {
+        EXITING.store(true, Ordering::SeqCst);
         for chunk in chunks() {
             for (k, state) in chunk.state.iter().enumerate() {
-                if state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if state.compare_exchange(LIVE, UNLINKING, Ordering::SeqCst, Ordering::Acquire).is_ok() {
                     // SAFETY: this call owns the transition LIVE -> UNLINKING, so `remove`
                     // cannot free the slot and no thread can write `paths[k]` while `unlink`
                     // reads the NUL-terminated path.
@@ -917,6 +965,7 @@ pub(crate) mod temps {
     /// Ends the process by `sig`, its temporary files removed, so the parent sees signal death
     /// (`WIFSIGNALED`) rather than an exit status.
     extern "C" fn on_signal(sig: c_int) {
+        EXITING.store(true, Ordering::SeqCst);
         remove_all();
         // SAFETY: `signal` is async-signal-safe; restoring `SIG_DFL` lets `raise` end the
         // process by `sig`.
@@ -938,13 +987,24 @@ pub(crate) mod temps {
         }
     }
 
+    #[cfg(test)]
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// More outputs at once than a chunk holds (a `--list` run on many cores) all get a slot,
     /// each its own, and are forgotten again.
     #[cfg(test)]
     #[test]
     fn slots_grow_past_a_chunk() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths: Vec<std::path::PathBuf> = (0..3 * SLOTS + 5).map(|k| format!("ndelta-no-such-temp-{k}").into()).collect();
-        let slots: Vec<usize> = paths.iter().map(|p| add(p).expect("a slot")).collect();
+        let slots: Vec<usize> = paths
+            .iter()
+            .map(|p| {
+                let slot = reserve(p).expect("not exiting").expect("a slot");
+                activate(Some(slot)).expect("activated");
+                slot
+            })
+            .collect();
         let mut distinct = slots.clone();
         distinct.sort_unstable();
         distinct.dedup();
@@ -957,29 +1017,63 @@ pub(crate) mod temps {
     }
 
     /// A slot claimed by `remove_all` (UNLINKING) is not freed by a racing `remove`, so no
-    /// concurrent `add` can overwrite its path while `unlink` reads it (release review RB-5).
+    /// concurrent `reserve` can overwrite its path while `unlink` reads it (release review RB-5).
     #[cfg(test)]
     #[test]
     fn remove_does_not_free_an_unlinking_slot() {
-        let slot = add(Path::new("ndelta-no-such-unlinking-temp")).expect("a slot");
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = reserve(Path::new("ndelta-no-such-unlinking-temp")).expect("not exiting").expect("a slot");
+        activate(Some(slot)).expect("activated");
         let chunk = chunks().nth(slot / SLOTS).expect("chunk");
         let state = &chunk.state[slot % SLOTS];
         assert_eq!(state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire), Ok(LIVE));
         remove(Some(slot));
         assert_eq!(state.load(Ordering::Acquire), UNLINKING);
-        // Release the test slot so parallel unit tests can reuse it.
+        // Release the test slot so subsequent unit tests can reuse it.
         state.store(FREE, Ordering::Release);
     }
 
+    /// Once `EXITING` is set, `reserve` and `activate` fail with `Interrupted`, and a `WRITING`
+    /// slot reserved before `create_new` is never unlinked by `remove_all` (review SF-4, nit 5).
+    #[cfg(test)]
+    #[test]
+    fn exiting_blocks_new_temps_and_writing_slot_is_not_unlinked() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writing = reserve(Path::new("ndelta-no-such-writing-temp")).expect("not exiting").expect("a slot");
+        let chunk = chunks().nth(writing / SLOTS).expect("chunk");
+        assert_eq!(chunk.state[writing % SLOTS].load(Ordering::Acquire), WRITING);
+        remove_all();
+        assert!(EXITING.load(Ordering::Acquire));
+        // A WRITING slot is not LIVE, so remove_all must leave it alone (not unlink a file we did
+        // not create yet).
+        assert_eq!(chunk.state[writing % SLOTS].load(Ordering::Acquire), WRITING);
+        // Once exiting, both reserve and activate fail cleanly with Interrupted.
+        assert_eq!(reserve(Path::new("ndelta-no-such-late-temp")).expect_err("exiting").kind(), io::ErrorKind::Interrupted);
+        assert_eq!(activate(Some(writing)).expect_err("exiting").kind(), io::ErrorKind::Interrupted);
+        assert_eq!(chunk.state[writing % SLOTS].load(Ordering::Acquire), FREE);
+        EXITING.store(false, Ordering::SeqCst);
+    }
+
     fn install() {
+        #[repr(C, align(8))]
+        struct OldAction([usize; 64]);
+
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             for sig in [SIGHUP, SIGINT, SIGTERM] {
+                let mut old = OldAction([0; 64]);
+                // SAFETY: `sigaction` with a null `act` only reads the current disposition into
+                // `old`, whose 256+ byte aligned buffer exceeds `struct sigaction` on every Unix.
+                #[allow(unsafe_code)]
+                let rc = unsafe { sigaction(sig, std::ptr::null(), (&raw mut old).cast()) };
+                if rc == 0 && old.0[HANDLER_WORD] == SIG_IGN {
+                    continue;
+                }
                 // SAFETY: `on_signal` has the signature a signal handler needs.
                 #[allow(unsafe_code)]
                 let previous = unsafe { signal(sig, on_signal as extern "C" fn(c_int) as usize) };
                 if previous == SIG_IGN {
-                    // SAFETY: puts back an inherited `SIG_IGN` (such as under `nohup`).
+                    // SAFETY: fallback restoring an inherited `SIG_IGN` if `sigaction` failed.
                     #[allow(unsafe_code)]
                     unsafe {
                         signal(sig, SIG_IGN);
@@ -997,9 +1091,10 @@ pub(crate) mod temps {
 #[cfg(windows)]
 pub(crate) mod temps {
     use std::cell::UnsafeCell;
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
     const SLOTS: usize = 16;
     const LEN: usize = 4096;
@@ -1007,6 +1102,11 @@ pub(crate) mod temps {
     const WRITING: u8 = 1;
     const LIVE: u8 = 2;
     const UNLINKING: u8 = 3;
+
+    /// Set first thing when a console control event, in-page error, or panic begins tearing down
+    /// temporary outputs, so no worker thread creates a new temporary file after `remove_all`
+    /// started scanning.
+    static EXITING: AtomicBool = AtomicBool::new(false);
 
     struct Chunk {
         state: [AtomicU8; SLOTS],
@@ -1080,19 +1180,23 @@ pub(crate) mod temps {
         });
     }
 
-    /// Records `path` as a NUL-terminated UTF-16 string and installs the console control
-    /// handler: its slot, if the path fits.
-    pub(crate) fn add(path: &Path) -> Option<usize> {
+    /// Reserves a UTF-16 slot for `path` and installs the console control handler before
+    /// `create_new`; stays in `WRITING` until [`activate`] marks it `LIVE`. Fails with
+    /// `Interrupted` if teardown has already begun.
+    pub(crate) fn reserve(path: &Path) -> io::Result<Option<usize>> {
+        if EXITING.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        install();
         let mut units = [0u16; LEN];
         let mut len = 0usize;
         for u in path.as_os_str().encode_wide() {
             if u == 0 || len + 1 >= LEN {
-                return None;
+                return Ok(None);
             }
             units[len] = u;
             len += 1;
         }
-        install();
         let (chunk, k, slot) = claim();
         // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and
         // `remove_all` reads it only after taking it from LIVE to UNLINKING.
@@ -1100,8 +1204,35 @@ pub(crate) mod temps {
         let buf = unsafe { &mut *chunk.paths[k].get() };
         buf[..len].copy_from_slice(&units[..len]);
         buf[len] = 0;
-        chunk.state[k].store(LIVE, Ordering::Release);
-        Some(slot)
+        if EXITING.load(Ordering::Acquire) {
+            chunk.state[k].store(FREE, Ordering::Release);
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(Some(slot))
+    }
+
+    /// Marks a reserved slot `LIVE` after `create_new` succeeded; fails with `Interrupted` if
+    /// teardown began concurrently so the caller removes the file.
+    pub(crate) fn activate(slot: Option<usize>) -> io::Result<()> {
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            chunk.state[n % SLOTS].store(LIVE, Ordering::SeqCst);
+        }
+        if EXITING.load(Ordering::SeqCst) {
+            remove(slot);
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(())
+    }
+
+    /// Releases a reserved (`WRITING`) slot when `create_new` failed.
+    pub(crate) fn cancel(slot: Option<usize>) {
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            chunk.state[n % SLOTS].store(FREE, Ordering::Release);
+        }
     }
 
     pub(crate) fn remove(slot: Option<usize>) {
@@ -1114,9 +1245,10 @@ pub(crate) mod temps {
 
     /// Removes every recorded temporary file without locking or allocating.
     pub(crate) fn remove_all() {
+        EXITING.store(true, Ordering::SeqCst);
         for chunk in chunks() {
             for (k, state) in chunk.state.iter().enumerate() {
-                if state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if state.compare_exchange(LIVE, UNLINKING, Ordering::SeqCst, Ordering::Acquire).is_ok() {
                     // SAFETY: this call owns LIVE -> UNLINKING, so `remove` cannot free the
                     // slot and no thread can write `paths[k]` while `DeleteFileW` reads it.
                     #[allow(unsafe_code)]
@@ -1130,6 +1262,7 @@ pub(crate) mod temps {
 
     /// Removes the temporary files and ends the process (status 130, as for Ctrl+C on Unix).
     extern "system" fn on_ctrl(_: u32) -> i32 {
+        EXITING.store(true, Ordering::SeqCst);
         remove_all();
         std::process::exit(130)
     }
@@ -1138,9 +1271,16 @@ pub(crate) mod temps {
 /// Elsewhere (WebAssembly): no signals to catch.
 #[cfg(not(any(unix, windows)))]
 pub(crate) mod temps {
-    pub(crate) const fn add(_: &std::path::Path) -> Option<usize> {
-        None
+    use std::io;
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) const fn reserve(_: &std::path::Path) -> io::Result<Option<usize>> {
+        Ok(None)
     }
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) const fn activate(_: Option<usize>) -> io::Result<()> {
+        Ok(())
+    }
+    pub(crate) const fn cancel(_: Option<usize>) {}
     pub(crate) const fn remove(_: Option<usize>) {}
 }
 

@@ -347,19 +347,27 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
-/// the target's name (a name near the file system's limit still has room). Registers the path
-/// and installs the signal handlers before creating the file so a signal arriving as soon as
-/// the file appears removes it.
+/// the target's name (a name near the file system's limit still has room). Reserves a slot and
+/// installs the signal handlers before creating the file, then marks the slot live only after
+/// `create_new` succeeds so a pre-existing file is never unlinked; fails cleanly if teardown has
+/// already started.
 fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     for attempt in 0..=1000u32 {
         let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = dir.join(format!(".ndelta-{}-{k}.tmp", std::process::id()));
-        let slot = crate::sys::temps::add(&temp);
+        let slot = crate::sys::temps::reserve(&temp)?;
         match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => return Ok((file, temp, slot)),
+            Ok(file) => {
+                if let Err(e) = crate::sys::temps::activate(slot) {
+                    drop(file);
+                    let _ = fs::remove_file(&temp);
+                    return Err(e);
+                }
+                return Ok((file, temp, slot));
+            }
             Err(e) => {
-                crate::sys::temps::remove(slot);
+                crate::sys::temps::cancel(slot);
                 if e.kind() != io::ErrorKind::AlreadyExists || attempt == 1000 {
                     return Err(e);
                 }
