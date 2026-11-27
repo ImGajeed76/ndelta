@@ -1798,6 +1798,13 @@ mod tests {
         }
     }
 
+    /// Small stream/archive limits so unit tests exercise the windowed and archive-stream paths
+    /// without multi-gigabyte inputs.
+    const TEST_STREAM_LIMITS: crate::Limits = crate::Limits::new()
+        .stream_window(Some(1 << 23))
+        .stream_segment_log(20)
+        .archive_stream_from(Some(1 << 22));
+
     /// A base larger than the window: the new data, the base with 100 KB inserted in the middle
     /// and scattered edits, is placed by the locator and copied from moving windows.
     #[test]
@@ -1812,7 +1819,7 @@ mod tests {
             new[at] ^= 0x5a;
         }
         let mut delta = Vec::new();
-        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2)).unwrap();
+        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(&TEST_STREAM_LIMITS)).unwrap();
         assert!(delta.len() < 200_000, "{}", delta.len());
         let mut back = Vec::new();
         decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
@@ -1911,7 +1918,7 @@ mod tests {
             let new = zip(&[("left.bin", &left, false), (name, &new_text, true), ("right.bin", &right, false)]);
             let encode = |options: Options| {
                 let mut delta = Vec::new();
-                encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+                encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2).limits(&TEST_STREAM_LIMITS)).unwrap();
                 delta
             };
             let with = encode(Options::default());
@@ -1937,7 +1944,7 @@ mod tests {
         let new = zip(&[("left.bin", &left, false), ("notes-2.txt", &new_text, false), ("right.bin", &right, false)]);
         let encode = |options: Options| {
             let mut delta = Vec::new();
-            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2).limits(&TEST_STREAM_LIMITS)).unwrap();
             delta
         };
         let (with, without) = (encode(Options::default()), encode(Options::default().containers(false)));
@@ -1948,9 +1955,9 @@ mod tests {
         // Near ties either way since copies to the end need no length (here 120 vs 115: the
         // plain delta's segments each end with such a copy, which costs no bits).
         assert!(with.len() <= without.len() + 8, "{} vs {}", with.len(), without.len());
-        // In memory the archive takes the same path (it is above the test's
-        // `ARCHIVE_STREAM_FROM`).
-        let options = Options::default().threads(2);
+        // In memory the archive takes the same path (it is above `TEST_STREAM_LIMITS`'s
+        // `archive_stream_from`).
+        let options = Options::default().threads(2).limits(&TEST_STREAM_LIMITS);
         assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
     }
@@ -1988,27 +1995,33 @@ mod tests {
         let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, true), ("right.bin", &right, false)]);
         let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
         let mut delta = Vec::new();
-        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2)).unwrap();
+        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(&TEST_STREAM_LIMITS)).unwrap();
         let options = DecodeOptions::new().threads(4).xz_memory(Some(12 << 20));
         let seen = |decode: &dyn Fn()| {
-            crate::container::SEEN_XZ_MEMORY.lock().unwrap().clear();
+            let start = crate::container::SEEN_XZ_MEMORY.lock().unwrap().len();
             decode();
-            let seen = core::mem::take(&mut *crate::container::SEEN_XZ_MEMORY.lock().unwrap());
+            let guard = crate::container::SEEN_XZ_MEMORY.lock().unwrap();
+            let recent = &guard[start..];
             // Where it runs depends on timing; it gets the setting either way. (Other tests may
-            // decode containers meanwhile, with the default.)
-            assert!(seen.iter().any(|&(_, memory)| memory == 12 << 20), "{seen:?}");
+            // decode containers meanwhile, with the default, so we scan from our snapshot.)
+            assert!(recent.iter().any(|&(_, memory)| memory == 12 << 20), "{recent:?}");
         };
         // The threads a decode starts get it: jobs on them see it, and some run elsewhere.
         let jobs = options.run(|| crate::sync::run_all((0..4).map(|_| || (std::thread::current().id(), crate::asked_xz_memory())).collect()));
+        let barrier = std::sync::Barrier::new(4);
         let indexed = options.run(|| {
-            parallel(16, 4, |_| {
-                // Long enough that the workers take some.
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            parallel(16, 4, |i| {
+                // Force all four threads (main + 3 workers) onto indices 0..4 deterministically.
+                if crate::sync::THREADS && i < 4 {
+                    barrier.wait();
+                }
                 (std::thread::current().id(), crate::asked_xz_memory())
             })
         });
         for on in [jobs, indexed] {
-            assert!(on.iter().any(|&(thread, _)| thread != std::thread::current().id()));
+            if crate::sync::THREADS {
+                assert!(on.iter().any(|&(thread, _)| thread != std::thread::current().id()));
+            }
             assert!(on.iter().all(|&(_, memory)| memory == 12 << 20), "{on:?}");
         }
         seen(&|| {
@@ -2041,14 +2054,14 @@ mod tests {
             assert!(back == new);
             delta
         };
-        let default = encode(Limits::new());
-        let unexpanded = encode(Limits::new().archive_max_plain(1 << 20));
+        let default = encode(TEST_STREAM_LIMITS);
+        let unexpanded = encode(TEST_STREAM_LIMITS.archive_max_plain(1 << 20));
         assert!(default.len() * 20 < unexpanded.len(), "{} vs {}", default.len(), unexpanded.len());
-        let larger = encode(Limits::new().stream_segment_log(21));
+        let larger = encode(TEST_STREAM_LIMITS.stream_segment_log(21));
         assert!(larger != default);
         let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(crate::leak(limits)));
-        assert!(in_memory(Limits::new()) == default);
-        let whole = in_memory(Limits::new().archive_stream_from(None));
+        assert!(in_memory(TEST_STREAM_LIMITS) == default);
+        let whole = in_memory(TEST_STREAM_LIMITS.archive_stream_from(None));
         assert!(whole != default);
         assert!(crate::decode(&base, &whole).unwrap() == new);
         // Segments of 64 KiB: rounds of new data span 2 MiB; a 1 MiB window then places windows

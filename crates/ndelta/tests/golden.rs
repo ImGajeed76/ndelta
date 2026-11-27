@@ -1085,6 +1085,9 @@ fn dex_deltas_tell_their_size_and_layers() {
 /// jobs, not for the threads), on every platform the tests run on.
 #[test]
 fn stored_large_deltas_decode_and_are_written_again() {
+    static STREAM_LIMITS: ndelta::Limits = ndelta::Limits::new()
+        .stream_segment_log(19)
+        .stream_window(Some(1 << 20));
     let base = binary(51, 3 << 20);
     let mut new = base.clone();
     for at in (10_000..base.len() - 100).step_by(70_000) {
@@ -1095,6 +1098,7 @@ fn stored_large_deltas_decode_and_are_written_again() {
     for at in (5_000..text_base.len() - 100).step_by(40_009) {
         text_new.splice(at..at + 4, b"an edited line\n".iter().copied());
     }
+    let mut windowed_ref: Option<Vec<u8>> = None;
     for threads in [1, 2, 4, 8, 16] {
         let options = ndelta::Options::level(3).threads(threads);
         let delta = ndelta::encode_with(&base, &new, options);
@@ -1104,6 +1108,27 @@ fn stored_large_deltas_decode_and_are_written_again() {
         ndelta::encode_stream(&base, &new[..], new.len() as u64, &mut streamed, options).unwrap();
         let stored = check("large-stream-3.delta", &streamed);
         assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
+        // With a smaller segment/window limit, `encode_stream` takes the real windowed streaming
+        // path (not the in-memory shortcut above) and stays byte-identical across thread counts.
+        let mut windowed = Vec::new();
+        ndelta::encode_stream(
+            &base,
+            &new[..],
+            new.len() as u64,
+            &mut windowed,
+            options.limits(&STREAM_LIMITS),
+        )
+        .unwrap();
+        assert_ne!(windowed, delta, "{threads} threads: streaming must not fall back to in-memory");
+        if let Some(first) = &windowed_ref {
+            assert_eq!(&windowed, first, "{threads} threads: windowed stream determinism");
+        } else {
+            assert_eq!(ndelta::decode(&base, &windowed).unwrap(), new);
+            let mut back = Vec::new();
+            ndelta::decode_stream(&base, &windowed[..], &mut back, ndelta::DecodeOptions::default()).unwrap();
+            assert_eq!(back, new);
+            windowed_ref = Some(windowed);
+        }
         let delta = ndelta::encode_with(&text_base, &text_new, options);
         let stored = check("large-text-3.delta", &delta);
         assert_eq!(ndelta::decode(&text_base, &stored).unwrap(), text_new, "{threads} threads");
