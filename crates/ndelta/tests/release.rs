@@ -2,6 +2,10 @@
 //! read for the last time (`set_input_release`), and read none of them again: here the pages
 //! really are given back (Linux: they read as zeros after), and every round trip still holds.
 //! A test binary of its own: the function is set for the whole process.
+//!
+//! Fault injection: zeroing pages behind the decoder's `&[u8]` is what `set_input_release`
+//! forbids a real hook (the command-line tool gives back only mapped delta files, which read
+//! back unchanged); here it shows any read after the release.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, unsafe_code)]
@@ -12,12 +16,17 @@ static RELEASED: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" {
     fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: core::ffi::c_int) -> core::ffi::c_int;
+    fn sysconf(name: core::ffi::c_int) -> core::ffi::c_long;
 }
 
-/// The whole pages of `part` given back (`MADV_DONTNEED`), as the command-line tool does.
+/// The whole pages of `part` given back (`MADV_DONTNEED`), as the command-line tool does: pages
+/// of the system's size (the kernel rounds the length up to them).
 fn release(part: &[u8]) {
-    let from = (part.as_ptr() as usize).next_multiple_of(4096);
-    let to = (part.as_ptr() as usize + part.len()) & !4095;
+    // SAFETY: sysconf(_SC_PAGESIZE) only reads a system value.
+    let page = usize::try_from(unsafe { sysconf(30) }).unwrap();
+    assert!(page.is_power_of_two());
+    let from = (part.as_ptr() as usize).next_multiple_of(page);
+    let to = (part.as_ptr() as usize + part.len()) & !(page - 1);
     if to > from {
         RELEASED.fetch_add(to - from, Ordering::Relaxed);
         // SAFETY: whole pages inside `part`, which the decoder does not read again; the memory

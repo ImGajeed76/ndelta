@@ -1024,10 +1024,16 @@ std::thread_local! {
 /// a function the stream decoders ([`decode_stream`] and the others) call on parts of a
 /// delta they have read into memory of their own, once the decode has read them for the last
 /// time (the literal blocks of a one-stream fast-layout delta, as it is decoded); the first
-/// call sets it, later ones change nothing. The memory is the decoder's and is dropped after the
-/// decode, so the program may give those pages back to the system at once (on Linux,
-/// `madvise(MADV_DONTNEED)`): a one-stream delta of compressed data is mostly literals, held
-/// with the whole output until the end. Deltas the program passes in memory are never given.
+/// call sets it, later ones change nothing. The decoder does not read those parts again, so the
+/// program may give their pages back to the system at once: a one-stream delta of compressed data
+/// is mostly literals, held with the whole output until the end. Deltas the program passes in
+/// memory are never given ([`decode_mapped_mut`]'s are).
+///
+/// The function must leave the bytes of `part` as they are: they are still borrowed (`&[u8]`),
+/// and changing them is undefined behaviour. It may drop pages that read back unchanged, such as
+/// those of a private mapping of a file that was never written (the command-line tool's mapped
+/// delta, `madvise(MADV_DONTNEED)` on Linux), not anonymous memory (which would read back as
+/// zeros).
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub fn set_input_release(release: fn(&[u8])) {

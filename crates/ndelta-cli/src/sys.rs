@@ -81,8 +81,9 @@ pub(crate) mod unix {
 /// saved (documents 7-11% slower). Larger blocks are still mapped and given back when freed.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) mod malloc {
-    use std::ffi::{c_int, c_void};
+    use std::ffi::{c_int, c_long, c_void};
     use std::mem::MaybeUninit;
+    use std::sync::{Mutex, OnceLock};
 
     const M_TOP_PAD: c_int = -2;
     const M_MMAP_THRESHOLD: c_int = -3;
@@ -93,6 +94,56 @@ pub(crate) mod malloc {
     unsafe extern "C" {
         fn mallopt(param: c_int, value: c_int) -> c_int;
         fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+
+    /// `_SC_PAGESIZE` (glibc, every Linux architecture).
+    const SC_PAGESIZE: c_int = 30;
+
+    /// The system's page size: 4 KiB on x86-64, 4, 16 or 64 KiB on ARM64, 64 KiB on POWER. The
+    /// kernel rounds an advice's length up to whole pages, so ranges are cut to these, not to 4
+    /// KiB. `None` (nothing is advised) if the system gives no power of two.
+    fn page() -> Option<usize> {
+        static PAGE: OnceLock<Option<usize>> = OnceLock::new();
+        *PAGE.get_or_init(|| {
+            // SAFETY: sysconf only reads a system value.
+            #[allow(unsafe_code)]
+            let size = unsafe { sysconf(SC_PAGESIZE) };
+            usize::try_from(size).ok().filter(|p| p.is_power_of_two())
+        })
+    }
+
+    /// The whole pages of `page` bytes inside `start..start + len`, as (from, to); empty when
+    /// `to <= from`.
+    pub(super) const fn inside(start: usize, len: usize, page: usize) -> (usize, usize) {
+        (start.next_multiple_of(page), (start + len) & !(page - 1))
+    }
+
+    /// The delta files now decoded where they are mapped, as (start, end): the only memory
+    /// [`release`] gives back. A page of a private file mapping that was never written is
+    /// dropped and read back from the file unchanged, whereas an anonymous page (a delta read
+    /// into memory) would read back as zeros: its bytes would change behind the decoder's `&[u8]`.
+    static MAPPED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// While it lives, `delta` (a private mapping of a delta file, never written) may be given
+    /// back as it is decoded.
+    pub(crate) struct MappedDelta(usize, usize);
+
+    impl MappedDelta {
+        pub(crate) fn new(delta: &[u8]) -> Self {
+            let range = (delta.as_ptr() as usize, delta.as_ptr() as usize + delta.len());
+            MAPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(range);
+            Self(range.0, range.1)
+        }
+    }
+
+    impl Drop for MappedDelta {
+        fn drop(&mut self) {
+            let mut mapped = MAPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(k) = mapped.iter().position(|&r| r == (self.0, self.1)) {
+                mapped.swap_remove(k);
+            }
+        }
     }
 
     /// Output buffers from this size are populated.
@@ -117,23 +168,31 @@ pub(crate) mod malloc {
 
     const MADV_DONTNEED: c_int = 4;
 
-    /// Gives back the whole pages of `part`, a stretch of this decode's delta (read into memory
-    /// once, decoded once) the decoder has read for the last time: the literal blocks of a
-    /// one-stream delta were held with the whole output to the end (compressed data: as much
-    /// again as the output). Stretches under 16 KiB are left (a system call each; the decoder
-    /// gives back one literal block, at most 128 KiB, at a time).
+    /// Gives back the whole pages of `part`, a stretch of a mapped delta ([`MappedDelta`]) the
+    /// decoder has read for the last time: the literal blocks of a one-stream delta were held
+    /// with the whole output to the end (compressed data: as much again as the output). Parts
+    /// of other memory (a delta read into memory) are left. Stretches under 16 KiB are left too
+    /// (a system call each; the decoder gives back one literal block, at most 128 KiB, at a
+    /// time).
     #[allow(unsafe_code)]
-    fn release(part: &[u8]) {
+    pub(super) fn release(part: &[u8]) {
         // Research (`NDT_RELEASE=0`): nothing given back.
         #[cfg(feature = "knobs")]
         if std::env::var_os("NDT_RELEASE").is_some_and(|v| v == "0") {
             return;
         }
-        let from = (part.as_ptr() as usize).next_multiple_of(4096);
-        let to = (part.as_ptr() as usize + part.len()) & !4095;
-        if to >= from + (16 << 10) {
-            // SAFETY: whole pages inside `part`, memory this process owns that is not read again
-            // (`ndelta::set_input_release`); they read as zeros if it were.
+        let Some(page) = page() else { return };
+        let (start, end) = (part.as_ptr() as usize, part.as_ptr() as usize + part.len());
+        let (from, to) = inside(start, part.len(), page);
+        if to < from + (16 << 10) {
+            return;
+        }
+        let mapped = MAPPED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mapped.iter().any(|&(lo, hi)| lo <= start && end <= hi) {
+            // SAFETY: whole pages inside `part`, of a private mapping of a delta file that this
+            // process never writes (`MappedDelta`): the pages are dropped and, if read again,
+            // read back from the file unchanged. The decoder does not read them again
+            // (`ndelta::set_input_release`).
             unsafe {
                 madvise(from as *mut c_void, to - from, MADV_DONTNEED);
             }
@@ -158,11 +217,12 @@ pub(crate) mod malloc {
         if std::env::var_os("NDT_THPEDGE").is_some_and(|v| v == "0") {
             return;
         }
+        let Some(page) = page() else { return };
         let start = room.as_mut_ptr() as usize;
         let end = start + room.len();
         let (full_from, full_to) = (start.next_multiple_of(HUGE), end & !(HUGE - 1));
         let advise = |from: usize, to: usize| {
-            let (from, to) = (from & !4095, to.next_multiple_of(4096));
+            let (from, to) = (from & !(page - 1), to.next_multiple_of(page));
             if to > from {
                 // SAFETY: the advice covers whole pages this process has mapped (those `room`
                 // is in); it only says how to back them, which leaves their contents.
@@ -185,8 +245,8 @@ pub(crate) mod malloc {
         if room.len() < POPULATE_MIN {
             return;
         }
-        let start = (room.as_mut_ptr() as usize).next_multiple_of(4096);
-        let end = (room.as_mut_ptr() as usize + room.len()) & !4095;
+        let Some(page) = page() else { return };
+        let (start, end) = inside(room.as_mut_ptr() as usize, room.len(), page);
         if end > start {
             // SAFETY: the advice covers whole pages inside `room`, memory this process owns;
             // it only backs them with memory (holding what was there), as writing would.
@@ -555,7 +615,10 @@ pub(crate) fn decode_file(base: &mut [u8], file: &fs::File, sink: Box<dyn Write 
         let len = file.metadata()?.len();
         if len >= MAP_MIN {
             let mut mapped = Mapped::from_file(file, len)?;
-            return ndelta::decode_mapped_mut(base, mapped.bytes(), sink, options);
+            let delta = mapped.bytes();
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let _release = malloc::MappedDelta::new(delta);
+            return ndelta::decode_mapped_mut(base, delta, sink, options);
         }
     }
     decode_stream(base, Box::new(io::BufReader::new(file)), sink, options)
@@ -890,4 +953,50 @@ pub(crate) fn terminal_width() -> Option<usize> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) const fn terminal_width() -> Option<usize> {
     None
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    /// The pages advised lie inside the part on 4, 16 and 64 KiB-page systems, after the
+    /// kernel rounds the length up to whole pages (release review RB-4: with 4 KiB assumed, a
+    /// part starting on a 64 KiB page lost up to 60 KiB past its end).
+    #[test]
+    fn advised_pages_stay_inside_the_part() {
+        for page in [4 << 10, 16 << 10, 64 << 10] {
+            for start in [0x10_0000, 0x10_1000, 0x10_4000, 0x10_ffff] {
+                for len in [0, 1, 20 << 10, 64 << 10, 100 << 10, 1 << 20] {
+                    let (from, to) = super::malloc::inside(start, len, page);
+                    if to > from {
+                        let rounded = from + (to - from).next_multiple_of(page);
+                        assert!(start <= from && rounded <= start + len, "page {page} start {start:#x} len {len}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Memory that is not a mapped delta file keeps its bytes: an anonymous page given back
+    /// would read as zeros behind the decoder's `&[u8]`.
+    #[test]
+    fn release_leaves_memory_read_in() {
+        let data = vec![0xaa_u8; 1 << 20];
+        super::malloc::release(&data);
+        assert!(data.iter().all(|&b| b == 0xaa));
+    }
+
+    /// A mapped delta file's pages are given back and read back unchanged (the test binary as
+    /// the file).
+    #[test]
+    fn release_keeps_a_mapped_file_as_it_is() {
+        let path = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let expected = std::fs::read(&path).unwrap();
+        let mut mapped = super::Mapped::from_file(&file, expected.len() as u64).unwrap();
+        let delta = mapped.bytes();
+        let _release = super::malloc::MappedDelta::new(delta);
+        super::malloc::release(&delta[4096..]);
+        assert!(delta.iter().eq(expected.iter()), "the mapped file changed");
+    }
 }
