@@ -10,29 +10,64 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct CountingAlloc;
 
 static ALLOCATED_BYTES: AtomicUsize = AtomicUsize::new(0);
+static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: forwards directly to std::alloc::System while recording requested bytes.
+fn record_live(live: usize) {
+    let mut peak = PEAK_BYTES.load(Ordering::Relaxed);
+    while live > peak {
+        match PEAK_BYTES.compare_exchange_weak(peak, live, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(cur) => peak = cur,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn reset_peak() {
+    PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+fn peak_delta() -> usize {
+    PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(LIVE_BYTES.load(Ordering::Relaxed))
+}
+
+// SAFETY: forwards directly to std::alloc::System while recording requested and peak live bytes.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        record_live(live);
         // SAFETY: delegated to System with identical layout.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
         // SAFETY: delegated to System with identical pointer and layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCATED_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+        let live = LIVE_BYTES.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        record_live(live);
         // SAFETY: delegated to System with identical layout.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
+        let live = if new_size >= layout.size() {
+            let diff = new_size - layout.size();
+            LIVE_BYTES.fetch_add(diff, Ordering::Relaxed) + diff
+        } else {
+            let diff = layout.size() - new_size;
+            LIVE_BYTES.fetch_sub(diff, Ordering::Relaxed) - diff
+        };
+        record_live(live);
         // SAFETY: delegated to System with identical arguments.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -49,8 +84,11 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(u8::try_from(v).unwrap());
 }
 
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn container_max_output_bounds_heap_allocations() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Path A: 18-byte container delta with small new_len and inner 128 MiB L0 delta (or forged
     // manifest plain/corrections lengths). Must reject with < 64 KiB allocated.
     let target = 128u64 << 20;
@@ -109,3 +147,174 @@ fn container_max_output_bounds_heap_allocations() {
         }
     }
 }
+
+/// Release review 1 SF-1: aliased Java class constant-pool entries (`MethodHandle` -> `Methodref`
+/// -> 16 KiB `Utf8`) and aliased DEX `type_list` / `class_data_item` offsets must not blow up
+/// quadratically in memory during encode or decode.
+#[cfg(all(feature = "jvm", feature = "corrections"))]
+fn build_aliased_class_jar(prepend_extra: bool) -> Vec<u8> {
+    let handles = 2000u16;
+    let shift = u16::from(prepend_extra);
+    let count = 5 + shift + handles;
+    let mut cls = vec![0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 55];
+    cls.extend_from_slice(&count.to_be_bytes());
+    if prepend_extra {
+        cls.push(1);
+        cls.extend_from_slice(&3u16.to_be_bytes());
+        cls.extend_from_slice(b"pad");
+    }
+    cls.push(1);
+    cls.extend_from_slice(&16_000u16.to_be_bytes());
+    cls.resize(cls.len() + 16_000, b'A');
+    let utf = 1 + shift;
+    let cidx = 2 + shift;
+    let nat = 3 + shift;
+    let mref = 4 + shift;
+    cls.push(7);
+    cls.extend_from_slice(&utf.to_be_bytes());
+    cls.push(12);
+    cls.extend_from_slice(&utf.to_be_bytes());
+    cls.extend_from_slice(&utf.to_be_bytes());
+    cls.push(10);
+    cls.extend_from_slice(&cidx.to_be_bytes());
+    cls.extend_from_slice(&nat.to_be_bytes());
+    for _ in 0..handles {
+        cls.push(15);
+        cls.push(6);
+        cls.extend_from_slice(&mref.to_be_bytes());
+    }
+    cls.extend_from_slice(&[0, 1]);
+    cls.extend_from_slice(&cidx.to_be_bytes());
+    cls.extend_from_slice(&[0u8; 10]);
+
+    let data = miniz_oxide::deflate::compress_to_vec(&cls, 6);
+    let name = b"Bomb.class";
+    let mut out = b"PK\x03\x04".to_vec();
+    out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&u32::try_from(cls.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&u16::try_from(name.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(name);
+    out.extend_from_slice(&data);
+    out
+}
+
+#[cfg(all(feature = "jvm", feature = "corrections"))]
+fn build_aliased_dex(extra_string: bool) -> Vec<u8> {
+    let str_count = if extra_string { 3usize } else { 2 };
+    let type_count = 2usize;
+    let proto_count = 3000usize;
+    let class_count = 2000usize;
+    let mut out = vec![0u8; 0x70];
+    out[..8].copy_from_slice(b"dex\n035\0");
+    let str_ids_off = out.len();
+    out.resize(out.len() + str_count * 4, 0);
+    let type_ids_off = out.len();
+    out.resize(out.len() + type_count * 4, 0);
+    let proto_ids_off = out.len();
+    out.resize(out.len() + proto_count * 12, 0);
+    let class_defs_off = out.len();
+    out.resize(out.len() + class_count * 32, 0);
+
+    let put32 = |buf: &mut [u8], at: usize, v: usize| {
+        buf[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap().to_le_bytes());
+    };
+    let strs: &[&[u8]] = if extra_string { &[b"AA", b"LA;", b"LB;"] } else { &[b"LA;", b"LB;"] };
+    for (i, s) in strs.iter().enumerate() {
+        let off = out.len();
+        out.push(u8::try_from(s.len()).unwrap());
+        out.extend_from_slice(s);
+        out.push(0);
+        put32(&mut out, str_ids_off + 4 * i, off);
+    }
+    let s_shift = usize::from(extra_string);
+    put32(&mut out, type_ids_off, s_shift);
+    put32(&mut out, type_ids_off + 4, s_shift + 1);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    let tlist_off = out.len();
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    for k in 0..2000u16 {
+        out.extend_from_slice(&(k & 1).to_le_bytes());
+    }
+    for i in 0..proto_count {
+        let e = proto_ids_off + 12 * i;
+        put32(&mut out, e, s_shift);
+        put32(&mut out, e + 4, i & 1);
+        put32(&mut out, e + 8, tlist_off);
+    }
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    let code_off = out.len();
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 2]);
+    let cdata_off = out.len();
+    varint(&mut out, 0);
+    varint(&mut out, 0);
+    varint(&mut out, 500);
+    varint(&mut out, 0);
+    for m in 0..500u64 {
+        varint(&mut out, u64::from(m > 0));
+        varint(&mut out, 1);
+        varint(&mut out, code_off as u64);
+    }
+    for i in 0..class_count {
+        let e = class_defs_off + 32 * i;
+        put32(&mut out, e, i & 1);
+        put32(&mut out, e + 8, 0xffff_ffff);
+        put32(&mut out, e + 16, 0xffff_ffff);
+        put32(&mut out, e + 24, cdata_off);
+    }
+    put32(&mut out, 0x38, str_count);
+    put32(&mut out, 0x3c, str_ids_off);
+    put32(&mut out, 0x40, type_count);
+    put32(&mut out, 0x44, type_ids_off);
+    put32(&mut out, 0x48, proto_count);
+    put32(&mut out, 0x4c, proto_ids_off);
+    put32(&mut out, 0x60, class_count);
+    put32(&mut out, 0x64, class_defs_off);
+    out
+}
+
+#[cfg(all(feature = "jvm", feature = "corrections"))]
+#[test]
+fn jvm_remaps_bound_allocations_on_aliased_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let base_jar = build_aliased_class_jar(false);
+    let new_jar = build_aliased_class_jar(true);
+    reset_peak();
+    let delta = ndelta::encode_with(&base_jar, &new_jar, ndelta::Options::level(5).threads(1));
+    let peak_jar = peak_delta();
+    assert_eq!(ndelta::decode(&base_jar, &delta).unwrap(), new_jar);
+    assert!(
+        peak_jar < 32 << 20,
+        "jclass::maps peaked at {peak_jar} live bytes on a {} B jar",
+        base_jar.len()
+    );
+
+    let base_dex = build_aliased_dex(false);
+    let new_dex = build_aliased_dex(true);
+    reset_peak();
+    let delta = ndelta::encode_with(&base_dex, &new_dex, ndelta::Options::level(5).threads(1));
+    let peak_enc = peak_delta();
+    reset_peak();
+    let back = ndelta::decode(&base_dex, &delta).unwrap();
+    let peak_dec = peak_delta();
+    assert_eq!(back, new_dex);
+    assert!(
+        peak_enc < 32 << 20,
+        "dex encode peaked at {peak_enc} live bytes on a {} B dex",
+        base_dex.len()
+    );
+    assert!(
+        peak_dec < 8 << 20,
+        "dex decode peaked at {peak_dec} live bytes on a {} B dex",
+        base_dex.len()
+    );
+}
+

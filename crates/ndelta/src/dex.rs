@@ -106,46 +106,64 @@ impl Tables {
     }
 }
 
-/// The type indices of the type list at `off` (none for 0).
-fn type_list(data: &[u8], off: usize) -> Option<Vec<u32>> {
+/// The raw little-endian `u16` type-index bytes of the type list at `off` (empty for 0).
+fn type_list(data: &[u8], off: usize) -> Option<&[u8]> {
     if off == 0 {
-        return Some(Vec::new());
+        return Some(&[]);
     }
     let n = at(data, off)?;
-    if off.checked_add(4)?.checked_add(n.checked_mul(2)?)? > data.len() {
-        return None;
-    }
-    (0..n).map(|k| u16_at(data, off + 4 + 2 * k)).collect()
+    let start = off.checked_add(4)?;
+    let end = start.checked_add(n.checked_mul(2)?)?;
+    data.get(start..end)
 }
 
 /// Content keys of every entry of each table, as needed to match them: a string's bytes; a
-/// type's string; a proto's return and parameter types; a field's class, type and name; a
-/// method's class, proto and name. References are indices of the same file.
+/// type's string; a proto's return type, parameter-list offset and borrowed parameter bytes;
+/// a field's class, type and name; a method's class, proto and name. References are indices of
+/// the same file.
 struct Keys<'a> {
     strings: Vec<&'a [u8]>,
     types: Vec<u32>,
-    protos: Vec<(u32, Vec<u32>)>,
+    protos: Vec<(u32, u32, &'a [u8])>,
     fields: Vec<[u32; 3]>,
     methods: Vec<[u32; 3]>,
 }
 
 impl<'a> Keys<'a> {
     fn read(data: &'a [u8], t: &Tables) -> Option<Self> {
-        let strings = (0..t.counts[STRING])
-            .map(|i| {
-                let off = at(data, t.entry(STRING, i))?;
+        let scan_budget = data.len().saturating_mul(4);
+        let mut scanned = 0usize;
+        let mut str_cache: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut strings: Vec<&'a [u8]> = Vec::with_capacity(t.counts[STRING]);
+        for i in 0..t.counts[STRING] {
+            let off_u32 = u32_at(data, t.entry(STRING, i))?;
+            let s = if let Some(&prev) = str_cache.get(&off_u32) {
+                strings[prev as usize]
+            } else {
+                let off = usize::try_from(off_u32).ok()?;
                 let (_, start) = uleb(data, off)?;
-                let len = data.get(start..)?.iter().position(|&b| b == 0)?;
-                Some(&data[start..start + len])
-            })
-            .collect::<Option<Vec<_>>>()?;
+                let tail = data.get(start..)?;
+                let len = tail.iter().position(|&b| b == 0)?;
+                scanned = scanned.saturating_add(len.saturating_add(1));
+                if scanned > scan_budget {
+                    return None;
+                }
+                let s = &tail[..len];
+                #[allow(clippy::cast_possible_truncation)]
+                str_cache.insert(off_u32, strings.len() as u32);
+                s
+            };
+            strings.push(s);
+        }
         let types = (0..t.counts[TYPE])
             .map(|i| u32_at(data, t.entry(TYPE, i)))
             .collect::<Option<Vec<_>>>()?;
         let protos = (0..t.counts[PROTO])
             .map(|i| {
                 let e = t.entry(PROTO, i);
-                Some((u32_at(data, e + 4)?, type_list(data, at(data, e + 8)?)?))
+                let off_u32 = u32_at(data, e + 8)?;
+                let off = usize::try_from(off_u32).ok()?;
+                Some((u32_at(data, e + 4)?, off_u32, type_list(data, off)?))
             })
             .collect::<Option<Vec<_>>>()?;
         let triple = |space: usize, i: usize| {
@@ -289,6 +307,8 @@ struct Anchors<'a> {
     found: Vec<u64>,
     /// The new class's methods or annotations being paired: key and offset, sorted.
     keyed: Vec<(u64, u32)>,
+    /// Already-walked `[base_off, new_off, kind]` keys for `class_data_item` (0) and ann dirs (1).
+    seen: BTreeMap<[u32; 3], u32>,
 }
 
 impl Anchors<'_> {
@@ -335,14 +355,15 @@ impl Anchors<'_> {
             self.at(b + f, n + f);
         }
         let mut keyed = core::mem::take(&mut self.keyed);
-        keyed.clear();
-        if let Some(off) = at(new, n + 24).filter(|&d| d != 0) {
-            class_methods(new, off, |m, code, _, _| keyed.push((u64::from(m), code)));
-        }
-        keyed.sort_unstable();
         let find = |keyed: &[(u64, u32)], key: u64| keyed.binary_search_by_key(&key, |e| e.0).ok().map(|k| keyed[k].1);
-        if let Some(off) = at(base, b + 24).filter(|&d| d != 0) {
-            class_methods(base, off, |m, code, _, _| {
+        if let (Some(bo_u32), Some(no_u32)) = (u32_at(base, b + 24).filter(|&d| d != 0), u32_at(new, n + 24).filter(|&d| d != 0))
+            && let (Ok(bo), Ok(no)) = (usize::try_from(bo_u32), usize::try_from(no_u32))
+            && self.seen.insert([bo_u32, no_u32, 0], 0).is_none()
+        {
+            keyed.clear();
+            class_methods(new, no, |m, code, _, _| keyed.push((u64::from(m), code)));
+            keyed.sort_unstable();
+            class_methods(base, bo, |m, code, _, _| {
                 let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
                 if code != 0 && to != 0 {
                     self.pair(Some(code), Some(to));
@@ -364,8 +385,11 @@ impl Anchors<'_> {
             }
             Some(())
         };
-        let dir = |data: &[u8], e: usize| at(data, e + 20).filter(|&d| d != 0);
-        if let (Some(pb), Some(pn)) = (dir(base, b), dir(new, n)) {
+        let dir = |data: &[u8], e: usize| u32_at(data, e + 20).filter(|&d| d != 0);
+        if let (Some(pb_u32), Some(pn_u32)) = (dir(base, b), dir(new, n))
+            && let (Ok(pb), Ok(pn)) = (usize::try_from(pb_u32), usize::try_from(pn_u32))
+            && self.seen.insert([pb_u32, pn_u32, 1], 0).is_none()
+        {
             self.lists(u32_at(base, pb), u32_at(new, pn), 0);
             keyed.clear();
             entries(new, pn, &mut |key, at| keyed.extend(u32_at(new, at).map(|off| (key, off))));
@@ -413,15 +437,48 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         .map(|&name| types.get(&s(name)?).copied())
         .collect();
     let t = |i: u32| tmap.get(i as usize).copied().flatten();
-    let protos = index(kn.protos.iter().cloned());
-    let pmap: Vec<Option<u32>> = kb
-        .protos
-        .iter()
-        .map(|(ret, params)| {
-            let params = params.iter().map(|&p| t(p)).collect::<Option<Vec<_>>>()?;
-            protos.get(&(t(*ret)?, params)).copied()
-        })
-        .collect();
+    // Deduplicate aliased type_list offsets on both sides so protos sharing a large parameter
+    // list stay O(N) in memory and time.
+    let mut new_param_ids: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut param_intern: BTreeMap<&[u8], u32> = BTreeMap::new();
+    let mut protos: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+    for (i, &(ret, off, slice)) in kn.protos.iter().enumerate() {
+        let pid = *new_param_ids.entry(off).or_insert_with(|| {
+            let next = param_intern.len() as u32;
+            *param_intern.entry(slice).or_insert(next)
+        });
+        protos.entry([ret, pid, 0]).or_insert(i as u32);
+    }
+    let mut base_param_ids: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut translated = Vec::new();
+    let mut translate_budget = base.len().saturating_mul(4);
+    let mut pmap = Vec::with_capacity(kb.protos.len());
+    for &(ret, off, slice) in &kb.protos {
+        let raw_pid = if let Some(&cached) = base_param_ids.get(&off) {
+            cached
+        } else {
+            if slice.len() > translate_budget {
+                return None;
+            }
+            translate_budget -= slice.len();
+            translated.clear();
+            translated.reserve(slice.len());
+            let mut ok = true;
+            for &[lo, hi] in slice.as_chunks::<2>().0 {
+                let old = u32::from(u16::from_le_bytes([lo, hi]));
+                let Some(mapped) = t(old).and_then(|m| u16::try_from(m).ok()) else {
+                    ok = false;
+                    break;
+                };
+                translated.extend_from_slice(&mapped.to_le_bytes());
+            }
+            let id = if ok { param_intern.get(translated.as_slice()).copied().unwrap_or(NO_INDEX) } else { NO_INDEX };
+            base_param_ids.insert(off, id);
+            id
+        };
+        let pid = (raw_pid != NO_INDEX).then_some(raw_pid);
+        pmap.push(t(ret).zip(pid).and_then(|(r, p)| protos.get(&[r, p, 0]).copied()));
+    }
     let p = |i: u32| pmap.get(i as usize).copied().flatten();
     let fields = index(kn.fields.iter().copied());
     let fmap = kb
@@ -436,7 +493,13 @@ pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
         .map(|&[c, pr, n]| methods.get(&[t(c)?, p(pr)?, s(n)?]).copied())
         .collect();
     let mut maps = Maps([smap, tmap, pmap, fmap, mmap], Offsets::default());
-    let mut anchors = Anchors { base, new, found: Vec::new(), keyed: Vec::new() };
+    let mut anchors = Anchors {
+        base,
+        new,
+        found: Vec::new(),
+        keyed: Vec::new(),
+        seen: BTreeMap::new(),
+    };
     for i in 0..tb.counts[STRING] {
         if let Some(n) = maps.get(STRING, i as u32) {
             anchors.at(tb.entry(STRING, i), tn.entry(STRING, n as usize));
@@ -677,6 +740,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
     let mut codes: Vec<u32> = Vec::new();
     // The class data's code offsets for the offset map: where each ULEB128 starts.
     let mut ulebs: Vec<u32> = Vec::new();
+    let mut class_data: Vec<u32> = Vec::new();
     let offsets = &maps.1;
     for i in 0..t.classes {
         let e = t.classes_off + 32 * i;
@@ -688,19 +752,22 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
         if u32_at(base, e + 16) != Some(NO_INDEX) {
             put(strings, e + 16, true);
         }
-        if let Some(data) = at(base, e + 24).filter(|&d| d != 0) {
-            class_methods(base, data, |_, code, pos, _| {
-                if code != 0 {
-                    codes.push(code);
-                    if !offsets.0.is_empty() {
-                        ulebs.extend(u32::try_from(pos).ok());
-                    }
-                }
-            });
+        if let Some(data) = u32_at(base, e + 24).filter(|&d| d != 0) {
+            class_data.push(data);
         }
     }
-    sort(&mut lists);
-    lists.dedup();
+    sort_dedup(&mut class_data);
+    for data in class_data.into_iter().filter_map(|d| usize::try_from(d).ok()) {
+        class_methods(base, data, |_, code, pos, _| {
+            if code != 0 {
+                codes.push(code);
+                if !offsets.0.is_empty() {
+                    ulebs.extend(u32::try_from(pos).ok());
+                }
+            }
+        });
+    }
+    sort_dedup(&mut lists);
     for list in lists.into_iter().filter_map(|l| usize::try_from(l).ok()).filter(|&l| l != 0) {
         let n = at(base, list).unwrap_or(0);
         if list.saturating_add(4).saturating_add(n.saturating_mul(2)) <= base.len() {
@@ -709,8 +776,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
             }
         }
     }
-    sort(&mut codes);
-    codes.dedup();
+    sort_dedup(&mut codes);
     // The tables by an opcode's operand bits: none, then each table.
     let by_operand: [&[Option<u32>]; 8] = [&[], strings, types, protos, by_space[FIELD], by_space[METHOD], &[], &[]];
     for &code in &codes {
@@ -739,8 +805,16 @@ fn put_index<const N: usize>(base: &[u8], out: &mut [u8], map: &[Option<u32>], o
     }
 }
 
+/// Sorts and deduplicates `keys`.
+#[inline(never)]
+fn sort_dedup(keys: &mut Vec<u32>) {
+    sort(keys);
+    keys.dedup();
+}
+
 /// Sorts `keys` (a radix sort, at most 12 bits at a time from the lowest, in as few passes as the
 /// largest key needs: items' offsets come in no order the library's sorts gain from).
+#[inline(never)]
 fn sort(keys: &mut Vec<u32>) {
     let bits = 32 - keys.iter().fold(0, |m, &k| m | k).leading_zeros();
     if bits == 0 {
