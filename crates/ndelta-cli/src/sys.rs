@@ -18,7 +18,11 @@ pub(crate) mod unix {
     /// Linux charges a private writable mapping its whole length against the memory it will
     /// commit unless told not to: a 20 GB base was refused on an 11 GB machine (ENOMEM). Only
     /// pages a filter rewrites need memory. Elsewhere 0 (macOS ignores the flag).
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
+    pub(crate) const MAP_NORESERVE: c_int = 0x0400;
+    #[cfg(all(target_os = "linux", any(target_arch = "sparc", target_arch = "sparc64")))]
+    pub(crate) const MAP_NORESERVE: c_int = 0x0040;
+    #[cfg(all(target_os = "linux", not(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
     pub(crate) const MAP_NORESERVE: c_int = 0x4000;
     #[cfg(not(target_os = "linux"))]
     pub(crate) const MAP_NORESERVE: c_int = 0;
@@ -34,9 +38,9 @@ pub(crate) mod unix {
         fn _exit(status: c_int) -> !;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
     const SIGBUS: c_int = 7;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(not(target_os = "linux"), target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))]
     const SIGBUS: c_int = 10;
 
     /// A mapped input that shrinks while it is read (another program truncating or rewriting
@@ -678,6 +682,7 @@ pub(crate) mod temps {
     const FREE: u8 = 0;
     const WRITING: u8 = 1;
     const LIVE: u8 = 2;
+    const UNLINKING: u8 = 3;
 
     /// A chunk of slots, and the next one (null at the end). The handler walks the chunks
     /// without allocating or locking: a chunk is linked in whole, once, and stays.
@@ -687,8 +692,9 @@ pub(crate) mod temps {
         next: AtomicPtr<Chunk>,
     }
 
-    // SAFETY: a slot's bytes are written only by the thread that claimed it (FREE -> WRITING)
-    // and read (by a signal handler) only while it is LIVE.
+    // SAFETY: a slot's bytes are written only by the thread that claimed it (FREE -> WRITING),
+    // and read by `remove_all` only after moving it from LIVE to UNLINKING (so `remove`, which
+    // only frees LIVE slots, cannot release it while `unlink` reads it).
     #[allow(unsafe_code)]
     unsafe impl Sync for Chunk {}
 
@@ -741,38 +747,45 @@ pub(crate) mod temps {
     #[allow(unsafe_code)]
     unsafe extern "C" {
         fn signal(signum: c_int, handler: usize) -> usize;
+        fn raise(signum: c_int) -> c_int;
         fn unlink(path: *const c_char) -> c_int;
         fn _exit(status: c_int) -> !;
     }
 
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
     const SIGHUP: c_int = 1;
     const SIGINT: c_int = 2;
     const SIGTERM: c_int = 15;
 
     /// Records `path` (absolute or relative to the working directory, which the tool never
-    /// changes): its slot, if one is free and the path fits.
+    /// changes) and installs the signal handlers: its slot, if the path fits.
     pub(crate) fn add(path: &Path) -> Option<usize> {
         use std::os::unix::ffi::OsStrExt;
         let bytes = path.as_os_str().as_bytes();
         if bytes.len() >= LEN || bytes.contains(&0) {
             return None;
         }
+        install();
         let (chunk, k, slot) = claim();
         // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and the
-        // handler reads it only once it is LIVE.
+        // handler reads it only after taking it from LIVE to UNLINKING.
         #[allow(unsafe_code)]
         let buf = unsafe { &mut *chunk.paths[k].get() };
         buf[..bytes.len()].copy_from_slice(bytes);
         buf[bytes.len()] = 0;
         chunk.state[k].store(LIVE, Ordering::Release);
-        install();
         Some(slot)
     }
 
-    /// Forgets the path in `slot` (its file was renamed into place or removed).
+    /// Forgets the path in `slot` (its file was renamed into place or removed). Only a `LIVE`
+    /// slot is returned to `FREE`: if `remove_all` already moved it to `UNLINKING`, it stays
+    /// claimed so no concurrent `add` can overwrite its bytes while `unlink` reads them.
     pub(crate) fn remove(slot: Option<usize>) {
-        if let Some(chunk) = slot.and_then(|n| chunks().nth(n / SLOTS)) {
-            chunk.state[slot.unwrap_or(0) % SLOTS].store(FREE, Ordering::Release);
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            let _ = chunk.state[n % SLOTS].compare_exchange(LIVE, FREE, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 
@@ -780,8 +793,10 @@ pub(crate) mod temps {
     pub(crate) fn remove_all() {
         for chunk in chunks() {
             for (k, state) in chunk.state.iter().enumerate() {
-                if state.load(Ordering::Acquire) == LIVE {
-                    // SAFETY: a LIVE slot holds a NUL-terminated path; unlink only reads it.
+                if state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    // SAFETY: this call owns the transition LIVE -> UNLINKING, so `remove`
+                    // cannot free the slot and no thread can write `paths[k]` while `unlink`
+                    // reads the NUL-terminated path.
                     #[allow(unsafe_code)]
                     unsafe {
                         unlink(chunk.paths[k].get().cast::<c_char>());
@@ -791,14 +806,27 @@ pub(crate) mod temps {
         }
     }
 
-    /// Ends the process for `sig` as the shell reports a signal (128 + its number), its
-    /// temporary files removed.
+    /// Ends the process by `sig`, its temporary files removed, so the parent sees signal death
+    /// (`WIFSIGNALED`) rather than an exit status.
     extern "C" fn on_signal(sig: c_int) {
         remove_all();
-        // SAFETY: ends the process at once (async-signal-safe).
+        // SAFETY: `signal` is async-signal-safe; restoring `SIG_DFL` lets `raise` end the
+        // process by `sig`.
         #[allow(unsafe_code)]
         unsafe {
-            _exit(128 + sig);
+            signal(sig, SIG_DFL);
+        }
+        // SAFETY: `raise` is async-signal-safe. Where `signal()` blocks `sig` during the
+        // handler (glibc, macOS), `raise` leaves it pending and returning from the handler
+        // unblocks and delivers it with `SIG_DFL` at once.
+        #[allow(unsafe_code)]
+        let raised = unsafe { raise(sig) };
+        if raised != 0 {
+            // SAFETY: ends the process at once (async-signal-safe).
+            #[allow(unsafe_code)]
+            unsafe {
+                _exit(128 + sig);
+            }
         }
     }
 
@@ -820,14 +848,34 @@ pub(crate) mod temps {
         assert!(chunks().all(|c| c.state.iter().all(|s| s.load(Ordering::Acquire) != LIVE)));
     }
 
+    /// A slot claimed by `remove_all` (UNLINKING) is not freed by a racing `remove`, so no
+    /// concurrent `add` can overwrite its path while `unlink` reads it (release review RB-5).
+    #[cfg(test)]
+    #[test]
+    fn remove_does_not_free_an_unlinking_slot() {
+        let slot = add(Path::new("ndelta-no-such-unlinking-temp")).expect("a slot");
+        let chunk = chunks().nth(slot / SLOTS).expect("chunk");
+        let state = &chunk.state[slot % SLOTS];
+        assert_eq!(state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire), Ok(LIVE));
+        remove(Some(slot));
+        assert_eq!(state.load(Ordering::Acquire), UNLINKING);
+        // Release the test slot so parallel unit tests can reuse it.
+        state.store(FREE, Ordering::Release);
+    }
+
     fn install() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             for sig in [SIGHUP, SIGINT, SIGTERM] {
                 // SAFETY: `on_signal` has the signature a signal handler needs.
                 #[allow(unsafe_code)]
-                unsafe {
-                    signal(sig, on_signal as extern "C" fn(c_int) as usize);
+                let previous = unsafe { signal(sig, on_signal as extern "C" fn(c_int) as usize) };
+                if previous == SIG_IGN {
+                    // SAFETY: puts back an inherited `SIG_IGN` (such as under `nohup`).
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        signal(sig, SIG_IGN);
+                    }
                 }
             }
         });
@@ -906,9 +954,9 @@ pub(crate) fn terminal_width() -> Option<usize> {
         x: u16,
         y: u16,
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
     const TIOCGWINSZ: c_ulong = 0x5413;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(any(not(any(target_os = "linux", target_os = "android")), target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))]
     const TIOCGWINSZ: c_ulong = 0x4008_7468;
     #[allow(unsafe_code)]
     unsafe extern "C" {

@@ -296,12 +296,11 @@ pub(crate) fn prepare(path: &Path, inputs: &[&Path], force: bool) -> Result<Prep
     // The target's folder ("" for the current one: the temporary file's name has no "./").
     let dir = target.parent().unwrap_or(Path::new(""));
     match temp_in(dir) {
-        Ok((file, temp)) => {
+        Ok((file, temp, slot)) => {
             if let Some(m) = &existing {
                 // The replaced file's permissions (a decoded executable stays executable).
                 let _ = fs::set_permissions(&temp, m.permissions());
             }
-            let slot = crate::sys::temps::add(&temp);
             Ok(Prepared::Temp(file, Temp { path: temp, target, slot, live: true }))
         }
         // A writable file in a folder that takes no new file: written in place, as before,
@@ -348,17 +347,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// A new file in `dir` (where a rename puts it in place): `.ndelta-PID-K.tmp`, short whatever
-/// the target's name (a name near the file system's limit still has room).
-fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf)> {
-    let mut k = 0u32;
-    loop {
+/// the target's name (a name near the file system's limit still has room). Registers the path
+/// and installs the signal handlers before creating the file so a signal arriving as soon as
+/// the file appears removes it.
+fn temp_in(dir: &Path) -> io::Result<(fs::File, PathBuf, Option<usize>)> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for attempt in 0..=1000u32 {
+        let k = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temp = dir.join(format!(".ndelta-{}-{k}.tmp", std::process::id()));
+        let slot = crate::sys::temps::add(&temp);
         match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => return Ok((file, temp)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
-            Err(e) => return Err(e),
+            Ok(file) => return Ok((file, temp, slot)),
+            Err(e) => {
+                crate::sys::temps::remove(slot);
+                if e.kind() != io::ErrorKind::AlreadyExists || attempt == 1000 {
+                    return Err(e);
+                }
+            }
         }
     }
+    unreachable!()
 }
 
 impl Output {

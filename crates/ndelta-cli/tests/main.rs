@@ -1026,26 +1026,75 @@ mod review {
             assert!(!dir.join("tgt").exists());
         }
 
+        /// Waits until a `-vv` child has logged its temporary output line (handlers installed,
+        /// temp file created, now waiting on stdin).
+        fn wait_for_temp_line(stderr: std::process::ChildStderr) -> (String, std::io::BufReader<std::process::ChildStderr>) {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "ndelta exited before opening its temporary output");
+                if line.contains("output:") && line.contains("through") {
+                    return (line, reader);
+                }
+            }
+        }
+
         #[test]
         fn sigterm_removes_the_temporary_file() {
+            use std::os::unix::process::ExitStatusExt;
             let dir = scratch("sigterm");
-            let big: Vec<u8> = (0..400_000u32).flat_map(|i| format!("{i} {} line\n", i.wrapping_mul(2_654_435_761) % 1_000_003).into_bytes()).collect();
-            let mut new = big.clone();
-            new.iter_mut().step_by(97).for_each(|b| *b = b'#');
-            fs::write(dir.join("a"), &big).unwrap();
-            fs::write(dir.join("b"), &new).unwrap();
-            let child = command().current_dir(&dir).args(["encode", "-6", "--threads", "1", "a", "b", "-o", "out"]).stderr(Stdio::piped()).spawn().unwrap();
-            let start = std::time::Instant::now();
-            while temps(&dir).is_empty() && start.elapsed().as_secs() < 30 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let base = dir.join("a");
+            fs::write(&base, b"base data for signal test\n").unwrap();
+            for (name, sig) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
+                let mut child = command()
+                    .current_dir(&dir)
+                    .args(["encode", "-vv", "a", "-", "-o", "out"])
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let _stdin = child.stdin.take().unwrap();
+                let err = child.stderr.take().unwrap();
+                let (line, _err) = wait_for_temp_line(err);
+                assert!(!temps(&dir).is_empty(), "{name}: expected temp file ({line})");
+                Command::new("kill").args([&format!("-{name}"), &child.id().to_string()]).status().unwrap();
+                let status = child.wait().unwrap();
+                assert_eq!(status.signal(), Some(sig), "{name}: expected signal death, got {status:?}");
+                assert!(temps(&dir).is_empty(), "{name}: {:?}", temps(&dir));
+                assert!(!dir.join("out").exists(), "{name}: target should not exist");
             }
-            assert!(!temps(&dir).is_empty(), "the encode wrote its temporary file");
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
-            let o = child.wait_with_output().unwrap();
-            assert_eq!(o.status.code(), Some(128 + 15), "{:?}", o.status);
-            assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
-            assert!(!dir.join("out").exists());
+        }
+
+        #[test]
+        fn sighup_ignored_at_start_stays_ignored() {
+            use std::io::Read;
+            let dir = scratch("nohup");
+            let base = dir.join("a");
+            fs::write(&base, b"base data for nohup\n").unwrap();
+            let new = b"base data for nohup, changed\n";
+            let mut child = Command::new("sh")
+                .current_dir(&dir)
+                .args(["-c", "trap '' HUP; exec \"$0\" encode -vv a - -o out", env!("CARGO_BIN_EXE_ndelta")])
+                .env_clear()
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let err = child.stderr.take().unwrap();
+            let (_, mut err) = wait_for_temp_line(err);
+            Command::new("kill").args(["-HUP", &child.id().to_string()]).status().unwrap();
+            stdin.write_all(new).unwrap();
+            drop(stdin);
+            let mut rest = String::new();
+            let _ = err.read_to_string(&mut rest);
+            let status = child.wait().unwrap();
+            assert_eq!(status.code(), Some(0), "inherited SIG_IGN for SIGHUP must survive: {status:?}\n{rest}");
+            let delta = fs::read(dir.join("out")).unwrap();
+            assert_eq!(ndelta::decode(b"base data for nohup\n", &delta).unwrap(), new);
         }
 
         #[test]
