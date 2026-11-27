@@ -364,7 +364,7 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 
 impl<'a> Walker<'a> {
     fn new(base: &'a [u8], options: Options) -> Self {
-        let on = Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
+        let on = options.level > 0 && Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
         let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {
@@ -731,7 +731,8 @@ fn read_window(reader: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
 /// Encodes the `new_len` bytes read from `new` as a delta against `base`, writing it to
 /// `out`, with bounded memory. Returns the delta's size. Inputs small enough to be worth
 /// comparing as a whole are encoded in memory, exactly as [`crate::encode_with`] would; larger
-/// ones window by window, without the archive and executable layers.
+/// ones window by window, without the archive and executable layers (level 0 writes segmented
+/// level-1 deltas without container expansion).
 ///
 /// # Errors
 ///
@@ -2091,5 +2092,30 @@ mod tests {
                 assert!(back == whole && changing == *base, "{threads} threads, {} bytes", new.len());
             }
         }
+    }
+
+    /// `encode_stream` at level 0 does not expand ZIP archive groups even when `containers(true)`
+    /// is set (2-encoder nit #7).
+    #[cfg(feature = "containers")]
+    #[test]
+    fn level_zero_stream_does_not_expand_zip_entries() {
+        let old_text = text(4000, 12);
+        let mut new_text = old_text.clone();
+        new_text.splice(50_000..50_000, b"inserted line\n".iter().copied());
+        let pad = noise(100_000, 3);
+        let base = zip(&[("pad.bin", &pad, false), ("notes.txt", &old_text, true)]);
+        let new = zip(&[("pad.bin", &pad, false), ("notes.txt", &new_text, true)]);
+        let lim = crate::Limits::new().stream_segment_log(16);
+        assert!(new.len() >= lim.min_streamed());
+        let run = |containers: bool| {
+            let mut delta = Vec::new();
+            let opts = Options::level(0).containers(containers).threads(1).limits(lim);
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, opts).unwrap();
+            let mut back = Vec::new();
+            decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
+            assert_eq!(back, new);
+            delta
+        };
+        assert_eq!(run(true), run(false), "level 0 encode_stream must not expand zip entries");
     }
 }

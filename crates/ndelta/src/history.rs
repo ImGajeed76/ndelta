@@ -896,6 +896,9 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
     let Some(&before) = window.last() else {
         return encode_one(&[], new, options);
     };
+    if options.history_refs == 0 {
+        return encode_one(before, new, options);
+    }
     let versions: Vec<Option<Cow<'_, [u8]>>> = window.iter().map(|&v| Some(Cow::Borrowed(v))).collect();
     let wanted: Vec<usize> = (0..n).rev().collect();
     // The new data is an earlier version again (a revert): one byte names it.
@@ -1325,6 +1328,9 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
         }
     }
     let mut best = encode_one(data(n - 1), new, options);
+    if options.history_refs == 0 {
+        return best;
+    }
     for &k in &distinct[1..] {
         let delta = layered(&[n - k], &encode_one(data(k), new, options));
         if delta.len() < best.len() {
@@ -1340,8 +1346,9 @@ fn small(versions: &[Option<Cow<'_, [u8]>>], wanted: &[usize], others: &[usize],
             best = delta;
         }
     }
-    if distinct.len() > 2 {
-        let backs: Vec<usize> = distinct.iter().map(|&k| n - k).collect();
+    let cap = distinct.len().min(options.history_refs.saturating_add(1));
+    if cap > 2 {
+        let backs: Vec<usize> = distinct[..cap].iter().map(|&k| n - k).collect();
         let delta = layered(&backs, &encode_joined(versions, &backs, new, options));
         if delta.len() < best.len() {
             best = delta;
@@ -1881,5 +1888,41 @@ mod tests {
             decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), usize::MAX),
             Err(Error::NeedsEarlier(6))
         );
+    }
+
+    /// `Options::history_refs(Some(0))` forbids naming earlier versions even on a revert or a
+    /// small input (`<= SMALL_TRY`), and `Some(n)` bounds `small()`'s joined refs too (2-encoder #4).
+    #[test]
+    fn history_refs_is_honored_on_reverts_and_small_inputs() {
+        // 1. Revert shortcut (8 KiB > SMALL_TRY): v2 == v0 must still decode against v1 alone.
+        let v0 = text(11, 200);
+        let v1 = text(22, 200);
+        let history = [Version::Data(&v0), Version::Data(&v1)];
+        let none = Options::default().history_refs(Some(0)).threads(1);
+        let delta = encode(&history, &v0, none).unwrap();
+        assert_eq!(crate::decode(&v1[..], &delta).unwrap(), v0, "encode revert must not ref v0");
+        let mut chain = Chain::new(none);
+        let _ = chain.push(&v0);
+        let _ = chain.push(&v1);
+        let chain_delta = chain.push(&v0);
+        assert_eq!(chain_delta, delta);
+        assert_eq!(crate::decode(&v1[..], &chain_delta).unwrap(), v0, "Chain revert must not ref v0");
+
+        // 2. Small input (<= SMALL_TRY) mixing chunks of 4 distinct versions.
+        let parts: Vec<Vec<u8>> = (0..4).map(|k| text(30 + k, 12)).collect();
+        let small_new: Vec<u8> = parts.iter().flat_map(|p| p[..200].iter().copied()).collect();
+        assert!(small_new.len() <= SMALL_TRY);
+        let small_hist: Vec<Version> = parts.iter().map(|p| Version::Data(p)).collect();
+        let d0 = encode(&small_hist, &small_new, none).unwrap();
+        assert_eq!(crate::decode(&parts[3][..], &d0).unwrap(), small_new, "small with history_refs(Some(0))");
+        for cap in [1usize, 2] {
+            let d = encode(&small_hist, &small_new, Options::default().history_refs(Some(cap)).threads(1)).unwrap();
+            assert_eq!(decode(&small_hist, &d, usize::MAX).unwrap(), small_new);
+            if is_layer(&d) {
+                let (backs, _) = refs(&d).unwrap();
+                let earlier = backs.iter().filter(|&&b| b > 1).count();
+                assert!(earlier <= cap, "history_refs(Some({cap})) named {earlier} earlier versions: {backs:?}");
+            }
+        }
     }
 }
