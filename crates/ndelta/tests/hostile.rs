@@ -1523,3 +1523,57 @@ fn filter10_map_length_reads_on_to_2_pow_64() {
         refused(&[], &delta, expected);
     }
 }
+
+/// Splits a single delta's head: its length change, layout and kind, and the body after it.
+fn single_parts(delta: &[u8]) -> (u64, u64, &[u8]) {
+    let (mut head, mut used) = (0u64, 0);
+    for (i, &b) in delta.iter().enumerate() {
+        head |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            used = i + 1;
+            break;
+        }
+    }
+    (head >> 4, head >> 2 & 3, &delta[used..])
+}
+
+/// A dictionary word that does not fit its segment is refused (release review 1, RB-1): a segment
+/// has no room after its end, so the word's write fails; the word forms once read the byte that
+/// was never written (a panic), or went on with nothing written (a loop that never ended).
+/// Every layout a level writes words with, its body moved into a one-segment delta of 1-8 bytes.
+#[test]
+fn words_past_a_segment_end_are_refused() {
+    let mut text = Vec::new();
+    for i in 0..80 {
+        text.extend_from_slice(format!("Data information system world number {i} and more text about the data. ").as_bytes());
+    }
+    // The fast second form: approximate copies of a base with a byte changed every 13.
+    let mut edited = text.clone();
+    for i in (5..edited.len()).step_by(13) {
+        edited[i] ^= 1;
+    }
+    let mut layouts = std::collections::BTreeSet::new();
+    for (level, base, new) in (1..=6).map(|l| (l, &b""[..], &text)).chain((1..=3).map(|l| (l, &text[..], &edited))) {
+        let delta = ndelta::encode_with(base, new, ndelta::Options::level(level));
+        let (_, layout, body) = single_parts(&delta);
+        if layout == 2 {
+            continue;
+        }
+        layouts.insert(layout);
+        for new_len in 1..=8u64 {
+            let mut seg = Vec::new();
+            let change = i64::try_from(new_len).unwrap() - i64::try_from(base.len()).unwrap();
+            varint(&mut seg, ((change << 1) ^ (change >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+            varint(&mut seg, 16);
+            varint(&mut seg, 0);
+            varint(&mut seg, (body.len() as u64) << 2 | layout);
+            seg.extend_from_slice(body);
+            assert_eq!(
+                decoded(base, &seg, ndelta::DecodeOptions::default()),
+                Err(ndelta::Error::Corrupt),
+                "level {level}, {new_len} bytes"
+            );
+        }
+    }
+    assert!(layouts.contains(&1) && layouts.contains(&3), "{layouts:?}");
+}

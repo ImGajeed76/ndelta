@@ -185,8 +185,9 @@ pub(crate) fn word(rank: usize) -> Option<Word> {
     Some(out)
 }
 
-/// Appends form `form` of `word` to `out`; false (nothing appended) where the form does not
-/// exist: case forms only of words that start with, or hold, a lower-case letter.
+/// Appends form `form` of `word` to `out`; false where the form does not exist (nothing
+/// appended): case forms only of words that start with, or hold, a lower-case letter; or where
+/// it does not fit `out`.
 pub(crate) fn put_form(word: &[u8], form: usize, out: &mut impl crate::codec::Sink) -> bool {
     let (space_before, case, space_after) = (form / 6 == 1, form / 2 % 3, form % 2 == 1);
     if form >= FORMS
@@ -198,20 +199,23 @@ pub(crate) fn put_form(word: &[u8], form: usize, out: &mut impl crate::codec::Si
     {
         return false;
     }
+    let start = out.len();
     if space_before {
         out.push(b' ');
     }
     let at = out.len();
     out.extend_from_slice(word);
-    match case {
-        1 => out[at] = out[at].to_ascii_uppercase(),
-        2 => out[at..].make_ascii_uppercase(),
-        _ => {}
-    }
     if space_after {
         out.push(b' ');
     }
-    true
+    // A full [`crate::codec::Buf`] takes nothing more: false where the form did not fit.
+    let Some(written) = out.get_mut(at..at + word.len()) else { return false };
+    match case {
+        1 => written[0].make_ascii_uppercase(),
+        2 => written.make_ascii_uppercase(),
+        _ => {}
+    }
+    out.len() == start + usize::from(space_before) + word.len() + usize::from(space_after)
 }
 
 /// Whether a word may start at `i` of `text`: not inside a word (a space before it is taken

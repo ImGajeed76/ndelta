@@ -3703,6 +3703,28 @@ mod tests {
         (new, ops)
     }
 
+    /// A word past the end of a segment (no room after it) is corrupt, never a panic or a loop
+    /// (release review 1, RB-1): both fast forms' bodies in one-segment deltas of 1-8 bytes.
+    #[test]
+    fn words_past_a_segment_end_are_corrupt() {
+        let pattern = b"fn main() { let x = 1; }\n";
+        let base: Vec<u8> = pattern.iter().copied().cycle().take(4096).collect();
+        let (new, ops) = words_text(&base, 1200);
+        for body in [encode(&new, &ops, 0).0, crate::fast2::encode(&base, &new, &ops, 0, true).0] {
+            for new_len in 1..=8i64 {
+                let d = new_len - i64::try_from(base.len()).unwrap_or(0);
+                let mut delta = Vec::new();
+                #[allow(clippy::cast_sign_loss)]
+                crate::write_varint(&mut delta, (((d << 1) ^ (d >> 63)) as u64) << 4 | 2 << 2 | 0b10);
+                crate::write_varint(&mut delta, 16);
+                crate::write_varint(&mut delta, 0);
+                crate::write_varint(&mut delta, (body.len() as u64) << 2 | 3);
+                delta.extend_from_slice(&body);
+                assert_eq!(crate::decode(&base, &delta), Err(Error::Corrupt), "{new_len}");
+            }
+        }
+    }
+
     #[test]
     fn dictionary_words_roundtrip_and_survive_corruption() {
         let pattern = b"fn main() { let x = 1; }\n";
