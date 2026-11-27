@@ -57,6 +57,7 @@ pub mod zlib;
 
 /// Why a stream could not be inflated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The data ends inside the stream.
     Truncated,

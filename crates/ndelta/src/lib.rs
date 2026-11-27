@@ -1192,6 +1192,12 @@ impl Options {
     /// Highest level.
     pub const MAX_LEVEL: u8 = 6;
 
+    /// Default options (`Options::level(3)`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::level(DEFAULT_LEVEL)
+    }
+
     /// Effort: 0 decodes fastest (raw operations, about half of gdelta's size), 1 is the
     /// fastest of the compressed levels, 2 parses as 3 but codes for fast decoding as level 1
     /// does (deltas 5–20% larger than level 3's, decoded about three times as fast), 3 is the
@@ -1200,7 +1206,8 @@ impl Options {
     /// times as fast), 5 makes small deltas (it also rewrites ARM64 branches) and 6 the smallest,
     /// coding text literals by context mixing (deltas of changed text about 4% smaller, decoded
     /// two to six times as slowly) and expanding xz archives and the zstd tool's high levels
-    /// (levels 4 and 5 with [`Options::xz_high`] and [`Options::zstd_high`]). Above 6 means 6.
+    /// (below level 6 with [`Options::xz_high`] and [`Options::zstd_high`], wherever containers
+    /// are expanded). Above 6 means 6.
     /// The decoder does not need to know the level.
     #[must_use]
     pub const fn level(level: u8) -> Self {
@@ -1251,8 +1258,8 @@ impl Options {
     }
 
     /// Whether xz streams are delta-coded by their contents (on by default with the `xz`
-    /// feature: at level 6, and at levels 4 and 5 with [`Options::xz_high`]). Off for receivers
-    /// built with `containers` but without `xz`.
+    /// feature: at level 6, and below level 6 wherever containers are expanded with
+    /// [`Options::xz_high`]). Off for receivers built with `containers` but without `xz`.
     #[must_use]
     pub const fn xz(self, xz: bool) -> Self {
         Self { xz, ..self }
@@ -2073,6 +2080,36 @@ base_as_slice! {
     ['a, const N: usize] [Version<'a>; N] => [Version<'a>]
 }
 
+/// Blanket delegations for references and boxed values so callers iterating over `&[&[u8]]` or
+/// holding `Box<[u8]>` do not need `&**base`.
+macro_rules! base_deref {
+    ($([$($generics:tt)*] $wrapper:ty),*) => {$(
+        impl<$($generics)*> Base for $wrapper {
+            type Encoded = T::Encoded;
+            fn encode_after(&self, new: &[u8], options: Options, token: history::Token) -> Self::Encoded {
+                (**self).encode_after(new, options, token)
+            }
+            fn decode_after(&self, delta: &[u8], limit: usize, token: history::Token) -> Result<Vec<u8>, Error> {
+                (**self).decode_after(delta, limit, token)
+            }
+            #[allow(private_interfaces)]
+            fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, token: history::Token) -> Result<(), Error> {
+                (**self).decode_reusing(delta, limit, out, spare, token)
+            }
+            fn encode_reusing(&self, new: &[u8], options: Options, token: history::Token) -> Result<Vec<u8>, Error> {
+                (**self).encode_reusing(new, options, token)
+            }
+        }
+        impl<$($generics)*> history::Sealed for $wrapper {}
+    )*};
+}
+
+base_deref! {
+    [T: Base + ?Sized] &T,
+    [T: Base + ?Sized] &mut T,
+    [T: Base + ?Sized] Box<T>
+}
+
 /// Encodes `new` as a delta against `base` at the default level: one earlier version, or a
 /// history of them (see [`Base`] and [`encode_with`]).
 ///
@@ -2080,6 +2117,7 @@ base_as_slice! {
 /// let delta = ndelta::encode(b"hello", b"hello, world");
 /// assert_eq!(ndelta::decode(b"hello", &delta).unwrap(), b"hello, world");
 /// ```
+#[must_use]
 pub fn encode<B: Base + ?Sized>(base: &B, new: &[u8]) -> B::Encoded {
     base.encode_after(new, Options::default(), history::Token(()))
 }
@@ -2125,6 +2163,7 @@ pub const fn history_window(options: Options) -> usize {
 /// # Errors
 ///
 /// For a history, as [`decode`] for the deltas in it.
+#[must_use]
 pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> B::Encoded {
     base.encode_after(new, options, history::Token(()))
 }
@@ -2136,9 +2175,9 @@ pub fn encode_with<B: Base + ?Sized>(base: &B, new: &[u8], options: Options) -> 
 /// next, so a repacker, archiver or backup that encodes many small deltas does not allocate,
 /// map and clear that memory each time. Deltas are those of [`encode_with`].
 ///
-/// Keep one per thread (encodes take `&mut self`); with [`Options::threads`] above 1 the work
-/// on other threads sets up its own memory, as plain encodes do. It holds on to the memory of
-/// the largest encodes it did until it is dropped.
+/// Keep one per thread (encodes take `&mut self`; `Encoder` is `Send`, not `Sync`); with
+/// [`Options::threads`] above 1 the work on other threads sets up its own memory, as plain
+/// encodes do. It holds on to the memory of the largest encodes it did until it is dropped.
 ///
 /// ```
 /// let versions: [&[u8]; 3] = [b"one\n", b"one\ntwo\n", b"one\ntwo\nthree\n"];
@@ -2166,7 +2205,8 @@ impl Encoder {
         Self::default()
     }
 
-    /// [`encode_with`] into `out`: what it held is replaced by the delta.
+    /// [`encode_with`] into `out`: what it held is replaced by the delta, reusing `out`'s
+    /// capacity where it is large enough.
     ///
     /// # Errors
     ///
@@ -2174,7 +2214,12 @@ impl Encoder {
     pub fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error> {
         match encode::lending(&mut self.kept, || base.encode_reusing(new, options, history::Token(()))) {
             Ok(delta) => {
-                *out = delta;
+                if out.capacity() >= delta.len() {
+                    out.clear();
+                    out.extend_from_slice(&delta);
+                } else {
+                    *out = delta;
+                }
                 Ok(())
             }
             Err(e) => {
@@ -2490,6 +2535,7 @@ fn encode_rest(base: &[u8], new: &[u8], options: Options) -> Timed {
 /// tables is applied to them in place rather than to copies (Chrome 155, 600 MB of input:
 /// copies of both made most of the difference to the peak memory of a delta without the
 /// filter). Both are as they were when this returns.
+#[must_use]
 pub fn encode_with_mut(base: &mut [u8], new: &mut [u8], options: Options) -> Vec<u8> {
     let delta = encode_mut(base, new, options);
     check::wrap(delta, new, options)
@@ -4065,8 +4111,8 @@ pub fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOpti
 /// stays with it for the next, so a store that reads many small deltas does not allocate, map
 /// and fill that memory each time. Results are those of [`decode_with`].
 ///
-/// Keep one per thread (decodes take `&mut self`). It holds on to the memory of the largest
-/// decodes it did until it is dropped.
+/// Keep one per thread (decodes take `&mut self`; `Decoder` is `Send`, not `Sync`). It holds on
+/// to the memory of the largest decodes it did until it is dropped.
 ///
 /// ```
 /// let versions: [&[u8]; 3] = [b"one\n", b"one\ntwo\n", b"one\ntwo\nthree\n"];
@@ -4671,5 +4717,69 @@ mod tests {
         let (layers, ..) = describe(base.len(), &encode_with(&base[..], &new, Options::level(0))).unwrap();
         assert!(layers[0].starts_with("level 0") || layers[0] == "splice", "{layers:?}");
         assert_eq!(describe(0, &[0xf0, 1]), Err(Error::UnsupportedVersion));
+    }
+
+    /// Public value/state trait bounds, `Options::new()`, `LimitError: core::error::Error`,
+    /// `Version` equality, `Base` blanket impls (`&T`, `&mut T`, `Box<T>`), and
+    /// `Encoder::encode_into` capacity reuse.
+    #[test]
+    fn public_api_traits_and_delegations() {
+        const DEFAULT_OPTIONS: Options = Options::new();
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        fn assert_error<T: core::error::Error>() {}
+        assert_eq!(DEFAULT_OPTIONS, Options::default());
+
+        assert_send::<Error>();
+        assert_sync::<Error>();
+        assert_error::<Error>();
+        assert_send::<LimitError>();
+        assert_sync::<LimitError>();
+        assert_error::<LimitError>();
+        assert_send::<Limit>();
+        assert_sync::<Limit>();
+        assert_send::<Limits>();
+        assert_sync::<Limits>();
+        assert_send::<Options>();
+        assert_sync::<Options>();
+        assert_send::<DecodeOptions>();
+        assert_sync::<DecodeOptions>();
+        assert_send::<Version<'_>>();
+        assert_sync::<Version<'_>>();
+        assert_send::<Encoder>();
+        assert_send::<Decoder>();
+        assert_send::<Chain>();
+
+        // `Version` implements `PartialEq, Eq`.
+        assert_eq!(Version::Data(b"abc"), Version::Data(b"abc"));
+        assert_ne!(Version::Data(b"abc"), Version::Delta(b"abc"));
+
+        // `Base` blanket impls for `&T`, `&mut T`, and `Box<T>`.
+        let bases: Vec<&[u8]> = vec![b"hello world", b"goodbye world"];
+        let new = b"hello, brave new world!";
+        for base in &bases {
+            let delta = encode(base, new);
+            assert_eq!(decode(base, &delta).unwrap(), new);
+        }
+        let mut slice: &[u8] = b"hello world";
+        let mut_ref = &mut slice;
+        let delta_mut = encode(&mut_ref, new);
+        assert_eq!(decode(&mut_ref, &delta_mut).unwrap(), new);
+        let boxed: Box<[u8]> = b"hello world".to_vec().into_boxed_slice();
+        let delta_box = encode(&boxed, new);
+        assert_eq!(decode(&boxed, &delta_box).unwrap(), new);
+        let hist: Box<[Version<'_>]> = vec![Version::Data(b"one"), Version::Data(b"two")].into_boxed_slice();
+        let delta_hist = encode(&hist, b"one two").unwrap();
+        assert_eq!(decode(&hist, &delta_hist).unwrap(), b"one two");
+
+        // `Encoder::encode_into` reuses `out`'s existing capacity when large enough.
+        let mut enc = Encoder::new();
+        let mut out = Vec::with_capacity(4096);
+        let ptr_before = out.as_ptr();
+        let cap_before = out.capacity();
+        enc.encode_into(b"hello world", new, Options::new(), &mut out).unwrap();
+        assert_eq!(out.as_ptr(), ptr_before);
+        assert_eq!(out.capacity(), cap_before);
+        assert_eq!(decode(b"hello world", &out).unwrap(), new);
     }
 }

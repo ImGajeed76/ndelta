@@ -43,7 +43,7 @@ impl Sealed for [u8] {}
 impl Sealed for [Version<'_>] {}
 
 /// An earlier version of the data, as the caller has it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Version<'a> {
     /// The version itself.
     Data(&'a [u8]),
@@ -932,7 +932,8 @@ fn encode_window(window: &[&[u8]], new: &[u8], options: Options, pick: impl FnOn
 /// looks back at (by default every one, within 1 GiB beyond the latest: [`Options::history_window`],
 /// [`Options::history_bytes`]) and their fingerprints, so
 /// each step costs one delta, not a rebuild of the history. Its deltas are those
-/// [`crate::encode`] makes after the same history.
+/// [`crate::encode`] makes after the same history. `Chain` is `Send` (not `Sync`: keep one per
+/// thread or wrap it in a `Mutex` to share).
 ///
 /// ```
 /// let mut writer = ndelta::Chain::new(ndelta::Options::default());
@@ -984,6 +985,7 @@ impl Chain {
     }
 
     /// The delta of `new` after the versions so far; `new` becomes the latest.
+    #[must_use]
     pub fn push(&mut self, new: &[u8]) -> Vec<u8> {
         let window: Vec<&[u8]> = self.versions.iter().map(|v| &v[..]).collect();
         let prints = self.prints.get_or_insert_with(|| Window::of(&window));

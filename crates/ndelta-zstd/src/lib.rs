@@ -34,6 +34,7 @@ pub use xxhash::xxh64;
 
 /// Why data could not be decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The data ends inside a frame.
     Truncated,
@@ -54,7 +55,7 @@ impl core::fmt::Display for Error {
             Self::Truncated => "zstd data is truncated",
             Self::Corrupt => "zstd data is corrupt",
             Self::TooLarge => "zstd output exceeds the allowed size",
-            Self::Unsupported => "zstd frame needs a dictionary",
+            Self::Unsupported => "zstd frame is unsupported (needs a dictionary or window above 2 GiB)",
             Self::Checksum => "zstd content checksum does not match",
         })
     }

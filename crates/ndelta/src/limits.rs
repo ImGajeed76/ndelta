@@ -325,6 +325,7 @@ impl Default for Limits {
 
 /// One of [`Limits::ALL`]: a limit's name for [`Limits::set`], its default and range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limit {
     /// The name [`Limits::set`] takes (the builder's, with `-` for `_`).
     pub name: &'static str,
@@ -386,8 +387,7 @@ impl fmt::Display for LimitError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LimitError {}
+impl core::error::Error for LimitError {}
 
 // The defaults are within their ranges, and kept exactly.
 const _: () = {

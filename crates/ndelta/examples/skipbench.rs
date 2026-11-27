@@ -29,7 +29,7 @@ fn main() {
         let size = |base: usize, k: usize| ndelta::encode_with(&versions[base][..], &versions[k], options).len();
         let chain: usize = (1..n).map(|k| size(k - 1, k)).sum();
         let mut pushed = ndelta::Chain::new(options);
-        pushed.push(&versions[0]);
+        let _ = pushed.push(&versions[0]);
         let history: usize = (1..n).map(|k| pushed.push(&versions[k]).len()).sum();
         print!("{} n={n} chain {chain} history {:.3}", dir.file_name().unwrap().to_string_lossy(), history as f64 / chain as f64);
         for &b in &schemes {

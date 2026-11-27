@@ -53,9 +53,10 @@ Types `io::Read`, `io::Write`, and `io::Result` are from `std::io`.
 
 ## `Options`
 
-`Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Default` (`Options::level(3)`).
+`Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, `Default` (`Options::new()`, level 3).
 
 - `pub const MAX_LEVEL: u8 = 6`
+- `pub const fn new() -> Self` — Default options (`Options::level(3)`).
 - `pub const fn level(level: u8) -> Self` — Levels `0`..=`6` (`> 6` clamps to `6`).
 
 Every builder method has signature `pub const fn <name>(self, value: <T>) -> Self`. Feature toggles permit or suppress optional layers; features omitted at compile time are skipped during encoding. The layer switches marked *level* are decided by the level unless set: `true` then turns the layer on at any level, `false` off at every level.
@@ -128,6 +129,7 @@ Metadata and errors (`Limits::ALL: &'static [Limit]`):
 
 ```rust
 // Clone, Copy, Debug, PartialEq, Eq
+#[non_exhaustive]
 pub struct Limit {
     pub name: &'static str,    // name Limits::set takes (kebab-case)
     pub default: &'static str, // default formatted as CLI value (e.g. "256M")
@@ -137,7 +139,7 @@ pub struct Limit {
     pub about: &'static str,   // one-line description
 }
 
-// Clone, Copy, Debug, PartialEq, Eq, Display, std::error::Error (with `std`)
+// Clone, Copy, Debug, PartialEq, Eq, Display, core::error::Error
 #[non_exhaustive]
 pub enum LimitError {
     Unknown,       // no limit has that name
@@ -160,22 +162,22 @@ pub enum LimitError {
 
 ## `Encoder` and `Decoder`
 
-Reusable per-thread state (`Debug`, `Default`) retaining model tables and scratch memory across calls.
+Reusable per-thread state (`Debug`, `Default`, `Send`, not `Sync` — keep one per thread or wrap in a `Mutex`) retaining model tables and scratch memory across calls.
 
 | Type | Methods | Notes |
 | --- | --- | --- |
-| `Encoder` | `fn new() -> Self`<br>`fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error>` | Replaces `out` with delta; clears on history error. |
+| `Encoder` | `fn new() -> Self`<br>`fn encode_into<B: Base + ?Sized>(&mut self, base: &B, new: &[u8], options: Options, out: &mut Vec<u8>) -> Result<(), Error>` | Replaces `out` with delta (reusing `out`'s capacity when large enough); clears on history error. |
 | `Decoder` | `fn new() -> Self`<br>`fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], options: DecodeOptions, out: &mut Vec<u8>) -> Result<(), Error>` | Replaces `out` while reusing capacity; clears on error. |
 
 ## `Base`, `Version`, and `Chain`
 
 ### `Base` (sealed trait)
 
-Impls: single bases (`[u8]`, `Vec<u8>`, `[u8; N]`; `Encoded = Vec<u8>`) and histories (`[Version<'_>]`, `Vec<Version<'_>>`, `[Version<'_>; N]`; `Encoded = Result<Vec<u8>, Error>`).
+Impls: single bases (`[u8]`, `Vec<u8>`, `[u8; N]`; `Encoded = Vec<u8>`), histories (`[Version<'_>]`, `Vec<Version<'_>>`, `[Version<'_>; N]`; `Encoded = Result<Vec<u8>, Error>`), and blanket delegations for `&T`, `&mut T`, and `Box<T>` where `T: Base + ?Sized`.
 
 ### `Version<'a>`
 
-`Clone`, `Copy`, `Debug`.
+`Clone`, `Copy`, `Debug`, `PartialEq`, `Eq`.
 
 ```rust
 pub enum Version<'a> {
@@ -188,7 +190,7 @@ Passed oldest first; each `Version::Delta` rebuilds from preceding entries.
 
 ### `Chain`
 
-Stateful multi-version encoder/decoder (`Clone`, `Debug`) retaining earlier versions allowed by `Options::history_window` and `Options::history_bytes` without rebuilding earlier deltas. A reader needs limits at least as large as the encoder's (or `None`), or `read` returns `Error::NeedsEarlier`.
+Stateful multi-version encoder/decoder (`Clone`, `Debug`, `Send`, not `Sync`) retaining earlier versions allowed by `Options::history_window` and `Options::history_bytes` without rebuilding earlier deltas. A reader needs limits at least as large as the encoder's (or `None`), or `read` returns `Error::NeedsEarlier`.
 
 | Method | Signature | Description |
 | --- | --- | --- |
