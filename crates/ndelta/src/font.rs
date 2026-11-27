@@ -506,13 +506,13 @@ fn components_len(c: &[u8]) -> Option<usize> {
 /// The glyphs of `d` as streams, with simple glyphs written again with runs from `min_run`:
 /// in pieces of `STREAM_PIECE` glyphs on all threads, joined stream by stream (each glyph's
 /// part depends on it alone; a 15.7 MB CJK font's base took 14% of its level 4 decoding).
-fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize) -> Option<(Streams, Vec<usize>)> {
+fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) -> Option<(Streams, Vec<usize>)> {
     let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
     let pieces = glyphs.div_ceil(piece);
-    if pieces < 2 {
+    if pieces < 2 || threads < 2 {
         return streams_of(d, s, min_run, 0..glyphs);
     }
-    let parts = crate::parallel(pieces, crate::decode_cores(), |k| {
+    let parts = crate::parallel(pieces, threads, |k| {
         streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs))
     });
     let mut parts = parts.into_iter();
@@ -632,21 +632,26 @@ pub(crate) fn may_be_font(d: &[u8]) -> bool {
     d.len() >= MIN_FONT && sfnt(d).is_some()
 }
 
+#[cfg(test)]
 pub(crate) fn transform(d: &[u8]) -> Option<Vec<u8>> {
-    let out = transform_with(d, None)?;
-    (untransform(&out, d.len()).ok()? == d).then_some(out)
+    transform_threads(d, crate::decode_cores())
+}
+
+fn transform_threads(d: &[u8], threads: usize) -> Option<Vec<u8>> {
+    let out = transform_with(d, None, threads)?;
+    (rebuild(&out, d.len(), None, threads).ok()? == d).then_some(out)
 }
 
 /// [`transform`] without the check that it gives the font back (the decoder's, for a base the
 /// encoder checked: the same bytes either way).
 #[cfg(test)]
 fn transform_unchecked(d: &[u8]) -> Option<Vec<u8>> {
-    transform_with(d, None)
+    transform_with(d, None, crate::decode_cores())
 }
 
 /// [`transform`] without the check, with the repeat threshold `min_run` if known (else found
 /// by probing the first glyphs).
-fn transform_with(d: &[u8], min_run: Option<usize>) -> Option<Vec<u8>> {
+fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Vec<u8>> {
     if d.len() < MIN_FONT {
         return None;
     }
@@ -658,11 +663,11 @@ fn transform_with(d: &[u8], min_run: Option<usize>) -> Option<Vec<u8>> {
         Some(m) => m,
         None => [3usize, 2]
             .into_iter()
-            .filter_map(|m| streams(d, &s, m, probe).map(|(st, _)| (st.raw.len(), m)))
+            .filter_map(|m| streams(d, &s, m, probe, threads).map(|(st, _)| (st.raw.len(), m)))
             .min()?
             .1,
     };
-    let (mut st, lengths) = streams(d, &s, min_run, s.glyphs)?;
+    let (mut st, lengths) = streams(d, &s, min_run, s.glyphs, threads)?;
     // `loca` from the lengths, where that gives it back.
     let mut loca = Vec::with_capacity(s.loca.1);
     let mut at = 0usize;
@@ -933,10 +938,16 @@ const GLYF_RESERVE: usize = 64 << 20;
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread). Appended to
 /// `glyf` (the font being rebuilt: no copy of the table of its own); the glyphs' starts from
 /// where they begin there.
-fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize, glyf_len: usize, glyf: &mut Vec<u8>) -> Result<Vec<usize>, Error> {
+fn glyphs_back_parallel(
+    r: &mut [Reader<'_>; 13],
+    glyphs: usize,
+    min_run: usize,
+    glyf_len: usize,
+    glyf: &mut Vec<u8>,
+    threads: usize,
+) -> Result<Vec<usize>, Error> {
     let piece = crate::tune::get("GLYPHPIECE", GLYPH_PIECE);
     let pieces = glyphs.div_ceil(piece);
-    let threads = crate::decode_cores();
     let start = glyf.len();
     let mut offsets = Vec::with_capacity(glyphs + 1);
     if pieces < 2 || threads < 2 {
@@ -980,9 +991,8 @@ fn glyphs_back_parallel(r: &mut [Reader<'_>; 13], glyphs: usize, min_run: usize,
 const GLYPH_PIECE: usize = STREAM_PIECE;
 
 /// The font a transformed form `t` gives back, at most `limit` bytes.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    rebuild(t, limit, None)
+    rebuild(t, limit, None, crate::decode_cores())
 }
 
 /// The glyphs a v2 delta copies ([`decode_v2`]): from `base` (its tables `sb`), the runs, and
@@ -992,7 +1002,8 @@ type Copies<'a> = (&'a [u8], &'a Sfnt, &'a [(usize, usize, usize)], usize);
 /// The font of a transformed form `t` ([`untransform`]); with `copies`, of a v2 delta's reduced
 /// form (FORMAT.md, font layer v2): the runs' glyphs copied from the base between the rebuilt
 /// ones, `loca` rebuilt, every stream read to its end.
-fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>, Error> {
+#[allow(clippy::too_many_lines)]
+fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>, threads: usize) -> Result<Vec<u8>, Error> {
     // The form is data the inner delta rebuilt, not the delta: a varint it cuts short is corrupt
     // there, as every other fault of it (truncated is for deltas cut short).
     let mut h = Reader::new(t);
@@ -1037,11 +1048,12 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
     // Reserved with the glyphs up to `GLYF_RESERVE`: a corrupt transform may declare any length
     // when no limit is set, and the glyphs check theirs as they grow.
     let mut out = Vec::with_capacity(rest.len() + loca_len + glyf_len.min(GLYF_RESERVE));
-    let (mut from, mut offsets, mut loca_place) = (0, Vec::new(), 0);
+    let (mut from, mut offsets, mut loca_place) = (0usize, Vec::new(), 0);
     for (at, glyf) in parts {
         let take = at.checked_sub(out.len()).ok_or(Error::Corrupt)?;
-        out.extend_from_slice(rest.get(from..from + take).ok_or(Error::Corrupt)?);
-        from += take;
+        let end = from.checked_add(take).ok_or(Error::Corrupt)?;
+        out.extend_from_slice(rest.get(from..end).ok_or(Error::Corrupt)?);
+        from = end;
         if glyf {
             let start = out.len();
             let (mut i, mut next) = (0, 0);
@@ -1049,14 +1061,18 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>) -> Result<Vec<u8>
                 if let (Some(&(n, b, run)), Some((base, sb, ..))) = (runs.get(next).filter(|r| r.0 == i), copies) {
                     next += 1;
                     for g in b..b + run {
+                        let glyph = glyph_of(base, sb, g).ok_or(Error::Corrupt)?;
+                        if glyph.len() > glyf_len - (out.len() - start) {
+                            return Err(Error::Corrupt);
+                        }
                         offsets.push(out.len() - start);
-                        out.extend_from_slice(glyph_of(base, sb, g).ok_or(Error::Corrupt)?);
+                        out.extend_from_slice(glyph);
                     }
                     i = n + run;
                 } else {
                     let stop = runs.get(next).map_or(glyphs, |r| r.0);
                     let shift = out.len() - start;
-                    let more = glyphs_back_parallel(&mut readers, stop - i, min_run, glyf_len, &mut out)?;
+                    let more = glyphs_back_parallel(&mut readers, stop - i, min_run, glyf_len, &mut out, threads)?;
                     offsets.extend(more.into_iter().map(|x| x + shift));
                     i = stop;
                 }
@@ -1123,8 +1139,9 @@ fn loca_given(offsets: &[usize], stored: &[u8], long_loca: bool) -> bool {
 /// A delta of `new` against `base` through the transform, if `new` is a TrueType font it gives
 /// back (`inner` codes the transformed forms).
 pub(crate) fn encode(base: &[u8], new: &[u8], inner: crate::Options) -> Option<Vec<u8>> {
-    let t_new = transform(new).filter(|t| t.len() <= transformed_limit(new.len()))?;
-    let t_base = transform(base);
+    let threads = inner.thread_count();
+    let t_new = transform_threads(new, threads).filter(|t| t.len() <= transformed_limit(new.len()))?;
+    let t_base = transform_threads(base, threads);
     let mut out = vec![FONT_BYTE];
     write_varint(&mut out, new.len() as u64);
     // The base's repeat threshold, so that the decoder need not probe for it.
@@ -1279,7 +1296,7 @@ fn encode_v2(base: &[u8], new: &[u8], (t_base, t_new): (&[u8], &[u8]), inner: cr
     // Kept only where the reduced form and the runs give the font back, as the transform is
     // checked (the inner delta is the inner codec's).
     let copied: usize = runs.iter().map(|r| r.2).sum();
-    if rebuild(&t_new, new.len(), Some((base, &sb, &runs, sn.glyphs - copied))).ok()? != new {
+    if rebuild(&t_new, new.len(), Some((base, &sb, &runs, sn.glyphs - copied)), inner.thread_count()).ok()? != new {
         return None;
     }
     out.extend_from_slice(&crate::encode_one(&t_base, &t_new, inner.outer_work(transforms)));
@@ -1302,7 +1319,7 @@ fn decode_v2(base: &[u8], data: &[u8], len: usize, base_run: usize, spare: &mut 
     crate::layers::check_inner(crate::layers::Kind::Font, &data[map.len..])?;
     let t = crate::decode_one_with(&t_base, &data[map.len..], transformed_limit(len), spare)?;
     drop(t_base);
-    let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)))?;
+    let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)), crate::decode_cores())?;
     if font.len() != len {
         return Err(Error::Corrupt);
     }
@@ -1376,11 +1393,12 @@ impl GlyphMap {
             last_z = Some(z);
             let b = usize::try_from(n as i128 + (i128::from(z >> 1) ^ -i128::from(z & 1))).map_err(|_| Error::Corrupt)?;
             let run = r.varint()?;
-            if run == 0 || n + run > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
+            let next = n.checked_add(run).ok_or(Error::Corrupt)?;
+            if run == 0 || next > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
                 return Err(Error::Corrupt);
             }
             runs.push((n, b, run));
-            end = n + run;
+            end = next;
         }
         Ok(Self { glyphs, runs, len: r.at })
     }
@@ -1468,7 +1486,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
         let base = if base_run == 0 {
             base
         } else {
-            t_base = transform_with(base, Some(base_run)).ok_or(Error::Corrupt)?;
+            t_base = transform_with(base, Some(base_run), crate::decode_cores()).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
@@ -1615,7 +1633,7 @@ mod tests {
         for (points, kind) in [(65_536, 4), (65_535, 1)] {
             let d = font(&[glyph(points)], false);
             let s = sfnt(&d).unwrap();
-            let (st, _) = streams(&d, &s, 2, s.glyphs).unwrap();
+            let (st, _) = streams(&d, &s, 2, s.glyphs, 1).unwrap();
             assert_eq!(st.kinds, [kind], "{points} points");
             if kind == 1 {
                 assert_eq!(st.points, [253, 0xff, 0xff]);
@@ -1887,7 +1905,7 @@ mod tests {
             let mut bad = delta.clone();
             bad[i] ^= 0x5a;
             let _ = crate::decode(&base, &bad);
-            let _ = crate::decode(&base, &delta[..i]);
+            assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
         }
     }
 
@@ -2061,7 +2079,7 @@ mod tests {
                 if let Ok(back) = crate::decode(&base, &bad) {
                     assert_ne!(back, new, "byte {i}");
                 }
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
     }

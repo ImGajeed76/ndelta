@@ -1523,6 +1523,13 @@ impl Options {
         Self { switches: self.switches & !(3 << (2 * k)) | (2 + on as u16) << (2 * k), ..self }
     }
 
+    /// The options for the call-site layer's inner delta: neither layer the grammar refuses
+    /// below it (filter 14, filter 8), however deep. Its zeroed tables read as tables again, so
+    /// a container or base64 layer below coded them a second time (release review 2).
+    const fn below_call_sites(self) -> Self {
+        self.call_sites(false).codesign(false)
+    }
+
     /// Whether a layer switch is on: as asked, else `level_on` (the level's choice).
     #[cfg_attr(not(feature = "containers"), allow(dead_code))]
     pub(crate) const fn layer(switch: Option<bool>, level_on: bool) -> bool {
@@ -2365,7 +2372,7 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return delta;
     }
     if let Some(signed) = Signed::of(base, new, options)
-        && let Some(delta) = signed.encode(&mut new.to_vec(), options, |new| encode_inner(base, new, options))
+        && let Some(delta) = signed.encode(&mut new.to_vec(), options, |new| encode_inner(base, new, options.codesign(false)))
     {
         return delta;
     }
@@ -2447,7 +2454,7 @@ fn encode_inner_at(base: &[u8], new: &[u8], options: Options) -> Timed {
         for &(s, e) in &plan.2 {
             zeroed[s..e].fill(0);
         }
-        let inner = encode_rest(base, &zeroed, options);
+        let inner = encode_rest(base, &zeroed, options.below_call_sites());
         drop(zeroed);
         return with_call_sites(plan, inner, options);
     }
@@ -2551,7 +2558,7 @@ pub(crate) fn encode_mut(base: &mut [u8], new: &mut [u8], options: Options) -> V
         return delta;
     }
     if let Some(signed) = Signed::of(base, new, options)
-        && let Some(delta) = signed.encode(new, options, |new| encode_inner_mut(base, new, options))
+        && let Some(delta) = signed.encode(new, options, |new| encode_inner_mut(base, new, options.codesign(false)))
     {
         return delta;
     }
@@ -2578,7 +2585,7 @@ fn encode_inner_mut_at(base: &mut [u8], new: &mut [u8], options: Options) -> Tim
                 new[s..e].copy_from_slice(kept);
             }
         });
-        let inner = encode_rest_mut(base, &mut zeroed, options);
+        let inner = encode_rest_mut(base, &mut zeroed, options.below_call_sites());
         drop(zeroed);
         return with_call_sites(plan, inner, options);
     }
@@ -4483,18 +4490,24 @@ mod tests {
         let mut new = base[6000..].to_vec();
         new.extend_from_slice(&base[..6000]);
         new.extend_from_slice(&text(2, 40));
-        for level in [5, 6] {
-            let delta = encode_one(&base, &new, Options::level(level).threads(1));
-            let (head, used) = read_varint(&delta).unwrap();
+        let is_mixed = |delta: &[u8]| {
+            let (head, used) = read_varint(delta).unwrap();
             let (layout, body) = (parse_header(head).0, &delta[used..]);
-            let mixed = if layout == LAYOUT_SEGMENTED {
+            if layout == LAYOUT_SEGMENTED {
                 segment_parts(base.len(), body, new.len()).unwrap().1.iter().any(|&(_, layout, body, _)| context_mixed(layout, body))
             } else {
                 context_mixed(layout, body)
-            };
-            assert_eq!(mixed, level == 6, "level {level}");
+            }
+        };
+        for level in [5, 6] {
+            let delta = encode_one(&base, &new, Options::level(level).threads(1));
+            assert_eq!(is_mixed(&delta), level == 6, "level {level}");
             assert_eq!(decode(&base, &delta).unwrap(), new);
         }
+        // `Options::cm(false)` turns context mixing off at level 6 (ENC-08).
+        let no_cm = encode_one(&base, &new, Options::level(6).threads(1).cm(false));
+        assert!(!is_mixed(&no_cm), "cm(false) must not emit context-mixed literals");
+        assert_eq!(decode(&base, &no_cm).unwrap(), new);
     }
 
     /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first
@@ -4622,7 +4635,8 @@ mod tests {
             assert_eq!(out, *new, "case {k}");
             assert_eq!(decode(&base[..], delta).unwrap(), *new);
             // A failed or cut-short decode in between.
-            let _ = decoder.decode_into(&base[..], &delta[..delta.len() / 2], DecodeOptions::default(), &mut out);
+            assert!(decoder.decode_into(&base[..], &delta[..delta.len() / 2], DecodeOptions::default(), &mut out).is_err());
+            assert_eq!(out, b"");
         }
         // Histories, given whole or as deltas.
         let mut chain = Chain::new(Options::default());

@@ -20,7 +20,3 @@ pub(crate) fn corrections_if_up_to<S>(_: &S, _: &[u8], _: Option<&Base<'_>>, _: 
 pub(crate) fn reuses(_: &[u8]) -> bool {
     false
 }
-
-pub(crate) fn rebuild_reusing(_: &[u8], _: &[u8], _: Option<&Base<'_>>) -> Result<Vec<u8>, ()> {
-    Err(())
-}

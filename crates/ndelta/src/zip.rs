@@ -39,7 +39,7 @@ fn u64_at(data: &[u8], at: usize) -> Option<u64> {
 
 /// The ZIP64 extra field's values for the fields that were `0xffff_ffff`, in their order.
 fn zip64(extra: &[u8], wanted: usize) -> Option<Vec<u64>> {
-    let mut at = 0;
+    let mut at = 0usize;
     while at + 4 <= extra.len() {
         let (id, len) = (u16_at(extra, at)?, usize::from(u16_at(extra, at + 2)?));
         if id == 1 {
@@ -91,23 +91,26 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
             return None;
         }
         let at = usize::try_from(u64_at(data, locator + 8)?).ok()?;
-        if data.get(at..at + 4)? != END64 {
+        let rec = data.get(at..)?;
+        if rec.get(..4)? != END64 {
             return None;
         }
-        (count, offset) = (u64_at(data, at + 32)?, u64_at(data, at + 48)?);
+        (count, offset) = (u64_at(rec, 32)?, u64_at(rec, 48)?);
     }
     let mut at = usize::try_from(offset).ok()?;
-    let mut entries = Vec::with_capacity(usize::try_from(count).unwrap_or(usize::MAX).min(1 << 20));
+    let cap = usize::try_from(count).unwrap_or(usize::MAX).min(data.len() / 46).min(1 << 20);
+    let mut entries = Vec::with_capacity(cap);
     for _ in 0..count {
-        if data.get(at..at + 4)? != CENTRAL {
+        let rec = data.get(at..)?;
+        if rec.get(..4)? != CENTRAL {
             return None;
         }
         let (name_len, extra_len, comment_len) =
-            (usize::from(u16_at(data, at + 28)?), usize::from(u16_at(data, at + 30)?), usize::from(u16_at(data, at + 32)?));
-        let name = data.get(at + 46..at + 46 + name_len)?.to_vec();
-        let extra = data.get(at + 46 + name_len..at + 46 + name_len + extra_len)?;
+            (usize::from(u16_at(rec, 28)?), usize::from(u16_at(rec, 30)?), usize::from(u16_at(rec, 32)?));
+        let name = rec.get(46..46 + name_len)?.to_vec();
+        let extra = rec.get(46 + name_len..46 + name_len + extra_len)?;
         let (mut size, mut compressed, mut header) =
-            (u64::from(u32_at(data, at + 24)?), u64::from(u32_at(data, at + 20)?), u64::from(u32_at(data, at + 42)?));
+            (u64::from(u32_at(rec, 24)?), u64::from(u32_at(rec, 20)?), u64::from(u32_at(rec, 42)?));
         // ZIP64 holds, in order, those of these that did not fit.
         let big = [size, compressed, header].iter().filter(|&&v| v == u64::from(u32::MAX)).count();
         if big > 0 {
@@ -118,8 +121,8 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
                 }
             }
         }
-        entries.push(Entry { name, header, method: u16_at(data, at + 10)?, crc: u32_at(data, at + 16)?, compressed, size });
-        at += 46 + name_len + extra_len + comment_len;
+        entries.push(Entry { name, header, method: u16_at(rec, 10)?, crc: u32_at(rec, 16)?, compressed, size });
+        at = at.checked_add(46 + name_len + extra_len + comment_len)?;
     }
     Some(entries)
 }
@@ -181,5 +184,44 @@ mod tests {
         }
         assert_eq!(central[1].name, b"dir/b.bin");
         assert_eq!(central[1].compressed, 300);
+    }
+
+    #[test]
+    fn hostile_zip64_offsets_return_none() {
+        // ZIP64 locator with END64 offset = u64::MAX - 2 (would overflow at + 4).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(END64_LOCATOR);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(u64::MAX - 2).to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(END);
+        buf.extend_from_slice(&[0; 4]);
+        buf.extend_from_slice(&0xffffu16.to_le_bytes());
+        buf.extend_from_slice(&0xffffu16.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0, 0]);
+        assert_eq!(central_directory(&buf), None);
+
+        // Valid END64 record at 0 claiming count = u64::MAX and central dir offset = u64::MAX - 2.
+        let mut buf2 = Vec::new();
+        buf2.extend_from_slice(END64);
+        buf2.extend_from_slice(&44u64.to_le_bytes());
+        buf2.extend_from_slice(&[0; 20]);
+        buf2.extend_from_slice(&u64::MAX.to_le_bytes()); // count at +32
+        buf2.extend_from_slice(&0u64.to_le_bytes()); // size at +40
+        buf2.extend_from_slice(&(u64::MAX - 2).to_le_bytes()); // offset at +48
+        buf2.extend_from_slice(END64_LOCATOR);
+        buf2.extend_from_slice(&0u32.to_le_bytes());
+        buf2.extend_from_slice(&0u64.to_le_bytes()); // END64 at 0
+        buf2.extend_from_slice(&1u32.to_le_bytes());
+        buf2.extend_from_slice(END);
+        buf2.extend_from_slice(&[0; 4]);
+        buf2.extend_from_slice(&0xffffu16.to_le_bytes());
+        buf2.extend_from_slice(&0xffffu16.to_le_bytes());
+        buf2.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf2.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf2.extend_from_slice(&[0, 0]);
+        assert_eq!(central_directory(&buf2), None);
     }
 }

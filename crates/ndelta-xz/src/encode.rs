@@ -446,7 +446,7 @@ impl<'a> Encoder<'a> {
             (self.longest_match_length, self.matches_count)
         };
         let buf = self.mf.read_pos - 1;
-        let buf_avail = (self.mf.avail() + 1).min(MATCH_LEN_MAX);
+        let buf_avail = (self.mf.avail() + 1).min(MATCH_LEN_MAX as usize) as u32;
         if buf_avail < 2 {
             return (u32::MAX, 1);
         }
@@ -659,7 +659,7 @@ impl<'a> Encoder<'a> {
         } else {
             (self.longest_match_length, self.matches_count)
         };
-        let buf_avail = (self.mf.avail() + 1).min(MATCH_LEN_MAX);
+        let buf_avail = (self.mf.avail() + 1).min(MATCH_LEN_MAX as usize) as u32;
         if buf_avail < 2 {
             return Err((u32::MAX, 1));
         }
@@ -1086,7 +1086,7 @@ impl<'a> Encoder<'a> {
             if longest >= self.mf.nice_len {
                 break;
             }
-            let buf_avail_full = (self.mf.avail() + 1).min(OPTS as u32 - 1 - cur);
+            let buf_avail_full = (self.mf.avail() + 1).min(OPTS - 1 - cur as usize) as u32;
             len_end = self.helper2(
                 &mut reps,
                 self.mf.read_pos - 1,

@@ -294,9 +294,14 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
     /// twice its size).
     fn take_until(&mut self, end: usize) -> io::Result<Cow<'w, [u8]>> {
         let from = self.pending.front().map_or(self.start, |p| p.0);
+        let end = end.min(self.total);
         // Segments start at multiples of `segment`: at least one is taken, the last ending at
         // the first multiple from `end` on, or at the end of the data.
-        let to = end.next_multiple_of(self.segment).max(from + self.segment).min(self.total);
+        let to = end
+            .checked_next_multiple_of(self.segment)
+            .unwrap_or(self.total)
+            .max(from.saturating_add(self.segment))
+            .min(self.total);
         if let Some(whole) = self.whole {
             while self.pending.front().is_some_and(|p| p.0 < to) {
                 self.pending.pop_front();
@@ -304,7 +309,7 @@ impl<'w, R: Read> Reader<'_, 'w, R> {
             self.start = self.start.max(to);
             return Ok(Cow::Borrowed(&whole[from..to]));
         }
-        let mut out = Vec::with_capacity(to - from);
+        let mut out = Vec::with_capacity(to.saturating_sub(from));
         loop {
             if self.pending.is_empty() {
                 self.fill(1)?;
@@ -338,6 +343,7 @@ struct Group {
 /// or not a zip at all).
 struct Walker<'a> {
     base: &'a [u8],
+    total: usize,
     by_name: HashMap<Vec<u8>, crate::zip::Entry>,
     /// The base's entries in directory order, for entries renamed (a version in the name).
     in_order: Vec<crate::zip::Entry>,
@@ -363,12 +369,13 @@ const ARCHIVE_MIN: u64 = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 // expanded segment by segment.
 
 impl<'a> Walker<'a> {
-    fn new(base: &'a [u8], options: Options) -> Self {
+    fn new(base: &'a [u8], total: usize, options: Options) -> Self {
         let on = options.level > 0 && Options::layer(options.switch(crate::SW_CONTAINERS), options.tuned().level >= 2) && cfg!(feature = "containers");
         let in_order = if on { crate::zip::central_directory(base) } else { None }.unwrap_or_default();
         let by_name: HashMap<Vec<u8>, crate::zip::Entry> = in_order.iter().map(|e| (e.name.clone(), e.clone())).collect();
         Self {
             base,
+            total,
             in_order,
             index: 0,
             next: (!by_name.is_empty()).then_some(0),
@@ -401,6 +408,10 @@ impl<'a> Walker<'a> {
                 self.next = None;
                 return;
             };
+            if at.checked_add(len).is_none_or(|e| e > self.total) {
+                self.next = None;
+                return;
+            }
             let Some(full) = gather(pending, at, len) else {
                 self.waiting = Some(at);
                 return;
@@ -409,7 +420,12 @@ impl<'a> Walker<'a> {
                 self.next = None;
                 return;
             };
-            let Ok(data_end) = usize::try_from(at as u64 + len as u64 + entry.compressed) else {
+            let Some(data_end) = (at as u64)
+                .checked_add(len as u64)
+                .and_then(|n| n.checked_add(entry.compressed))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&e| e > at && e <= self.total)
+            else {
                 self.next = None;
                 return;
             };
@@ -451,7 +467,7 @@ impl<'a> Walker<'a> {
         let base_header = usize::try_from(old.header).ok()?;
         let base_head = crate::zip::local_header_len(self.base.get(base_header..)?)?;
         let base_len = base_head.checked_add(usize::try_from(old.compressed).ok()?)?;
-        (base_header + base_len <= self.base.len()).then_some(Group {
+        base_header.checked_add(base_len).is_some_and(|end| end <= self.base.len()).then_some(Group {
             start: at / self.segment * self.segment,
             end: data_end,
             header: at,
@@ -464,14 +480,19 @@ impl<'a> Walker<'a> {
 /// Whether streaming `new` would code a changed archive entry of it as a group: the walk of
 /// [`Walker::walk`] over data already in memory.
 pub(crate) fn plans_groups(base: &[u8], new: &[u8], options: Options) -> bool {
-    let mut walker = Walker::new(base, options);
+    let mut walker = Walker::new(base, new.len(), options);
     let mut at = 0;
     while walker.next.is_some() {
         let Some(len) = new.get(at..).and_then(crate::zip::local_header_len) else { return false };
-        let Some(entry) = new.get(at..at + len).and_then(|head| crate::zip::local_entry(head, at as u64)) else {
+        let Some(head_end) = at.checked_add(len) else { return false };
+        let Some(entry) = new.get(at..head_end).and_then(|head| crate::zip::local_entry(head, at as u64)) else {
             return false;
         };
-        let Some(data_end) = usize::try_from(entry.compressed).ok().and_then(|n| (at + len).checked_add(n)) else {
+        let Some(data_end) = usize::try_from(entry.compressed)
+            .ok()
+            .and_then(|n| head_end.checked_add(n))
+            .filter(|&e| e > at && e <= new.len())
+        else {
             return false;
         };
         if walker.plan(&entry, at, data_end).is_some() {
@@ -508,10 +529,15 @@ fn gather(pending: &VecDeque<(usize, Cow<'_, [u8]>)>, at: usize, len: usize) -> 
 fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment: usize, options: Options) -> Vec<u8> {
     // The base around the counterpart as far as the segments reach around the entry, so the
     // neighbouring entries they hold (in the same order) copy too.
-    let before = group.header - first;
-    let after = (first + range.len()).saturating_sub(group.end);
-    let lo = group.base_header.saturating_sub(before + ARCHIVE_SLACK);
-    let hi = (group.base_header + group.base_len + after + ARCHIVE_SLACK).min(base.len());
+    let before = group.header.saturating_sub(first);
+    let after = first.saturating_add(range.len()).saturating_sub(group.end);
+    let lo = group.base_header.saturating_sub(before.saturating_add(ARCHIVE_SLACK));
+    let hi = group
+        .base_header
+        .saturating_add(group.base_len)
+        .saturating_add(after)
+        .saturating_add(ARCHIVE_SLACK)
+        .min(base.len());
     let delta = crate::encode_one(&base[lo..hi], range, Options { big_streams: true, ..options });
     let mut body = Vec::with_capacity(delta.len() + 10);
     write_varint(&mut body, (hi - lo) as u64);
@@ -525,9 +551,30 @@ fn archive_group(base: &[u8], range: &[u8], first: usize, group: &Group, segment
     frame
 }
 
+/// Notifies the coordinating thread if a worker unwinds so channel `recv()` cannot deadlock
+/// while sibling workers (or the main thread) still hold a sender clone.
+struct PanicGuard<'a, T>(&'a mpsc::Sender<Option<T>>);
+
+impl<T> Drop for PanicGuard<'_, T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.0.send(None);
+        }
+    }
+}
+
 /// A stream worker: codes the segments it is sent until the queue closes; drops its spare
 /// tables when told to.
 fn work(queue: &Mutex<mpsc::Receiver<Work<'_>>>, done: &mpsc::Sender<Done>) {
+    struct EncodeGuard<'a>(&'a mpsc::Sender<Done>);
+    impl Drop for EncodeGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let _ = self.0.send((0, None));
+            }
+        }
+    }
+    let _guard = EncodeGuard(done);
     let _large = encode::LargeSpares::on();
     loop {
         let job = match queue.lock() {
@@ -891,7 +938,11 @@ fn encode_stream_from(
     // Research (core round 33): the window and the rounds a window holds can be made small
     // (`NDT_STREAMWIN` bytes, `NDT_STREAMROUNDS`), so that a small base takes the located path.
     let base_window = crate::tune::get("STREAMWIN", options.lim().get(crate::limits::at::STREAM_WINDOW));
-    let span = base_window.max(crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW) * plan * segment);
+    let span = base_window.max(
+        crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW)
+            .saturating_mul(plan)
+            .saturating_mul(segment),
+    );
     let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);
@@ -919,7 +970,7 @@ fn encode_stream_from(
         let here = (!crate::sync::THREADS).then(|| done.clone());
         drop(done);
         let mut reader = Reader { new: &mut new, whole, start: 0, total, segment, pending: VecDeque::new() };
-        let mut walker = Walker::new(base, options);
+        let mut walker = Walker::new(base, total, options);
         loop {
             reader.fill(plan)?;
             let Some(&(first, _)) = reader.pending.front() else { break };
@@ -932,9 +983,9 @@ fn encode_stream_from(
                 // The headers after the entry, up to a segment on, are walked first: the next
                 // one is often in its last segment, which goes with it. Entries whose headers
                 // that segment holds are coded with it, unexpanded.
-                reader.fill_past(group.end + segment)?;
+                reader.fill_past(group.end.saturating_add(segment))?;
                 walker.walk(&reader.pending);
-                let reach = group.end.div_ceil(segment) * segment;
+                let reach = group.end.checked_next_multiple_of(segment).unwrap_or(usize::MAX);
                 walker.groups.retain(|g| g.header >= reach);
                 let range = reader.take_until(group.end)?;
                 // The entry is coded in memory: the workers' spare tables and the stream's base
@@ -1218,6 +1269,11 @@ impl filter::Bytes for Decoded<'_> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WORKER_PANIC: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
 /// Decodes the segments `parts` of `size` bytes of filtered data against `base` (filtered),
 /// writing the data to `out` with `choice` undone. The segments the filter's headers are in go
 /// first; until those are read nothing is written. Filters [`filter::Undo`] cannot undo as the
@@ -1287,12 +1343,17 @@ fn undo_in_order(
                         workers += 1;
                         let (queue, results, decode) = (&queue, results.clone(), &decode);
                         let asked = crate::asked();
+                        #[cfg(test)]
+                        let panic_on = TEST_WORKER_PANIC.get();
                         scope.spawn(move || {
                             let _threads = crate::ThreadsScope::new(asked);
+                            let _guard = PanicGuard(&results);
                             loop {
                                 let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
                                 let Ok(k) = job else { break };
-                                if results.send((k, decode(k))).is_err() {
+                                #[cfg(test)]
+                                assert_ne!(panic_on, Some(k), "injected undo worker panic on segment {k}");
+                                if results.send(Some((k, decode(k)))).is_err() {
                                     break;
                                 }
                             }
@@ -1302,7 +1363,9 @@ fn undo_in_order(
                     let _ = jobs.send(k);
                     decoding += 1;
                 }
-                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
+                    return Err(invalid(Error::Corrupt));
+                };
                 decoding -= 1;
                 let part = part.map_err(|e| first_fault(k, e, &ready, next))?;
                 ready.insert(k, part);
@@ -1578,6 +1641,7 @@ fn read_ahead<'a>(
     (first, work, None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn decode_in_order<'a>(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
@@ -1643,9 +1707,12 @@ fn decode_in_order<'a>(
                             workers += 1;
                             let (queue, results) = (&queue, results.clone());
                             let asked = crate::asked();
+                            #[cfg(test)]
+                            let panic_on = TEST_WORKER_PANIC.get();
                             scope.spawn(move || {
                                 let _threads = crate::ThreadsScope::new(asked);
                                 let _scope = release.then(crate::ReleaseScope::new);
+                                let _guard = PanicGuard(&results);
                                 loop {
                                     let job = queue
                                         .lock()
@@ -1654,6 +1721,8 @@ fn decode_in_order<'a>(
                                     let Ok((k, at, (cursor, layout, body, len, slice))) = job else {
                                         break;
                                     };
+                                    #[cfg(test)]
+                                    assert_ne!(panic_on, Some(k), "injected decode worker panic on segment {k}");
                                     let part = crate::decode_segment_output(
                                         &base[slice.clone()],
                                         &body,
@@ -1667,7 +1736,7 @@ fn decode_in_order<'a>(
                                     if let (Some(sign), Ok(part)) = (sign, &part) {
                                         sign.hash_inside(at, &part.buf, false);
                                     }
-                                    if results.send((k, part.map(|p| (p, slice)))).is_err() {
+                                    if results.send(Some((k, part.map(|p| (p, slice))))).is_err() {
                                         break;
                                     }
                                 }
@@ -1685,7 +1754,9 @@ fn decode_in_order<'a>(
                 return failed.map_or(Ok(()), Err);
             }
             while !ready.contains_key(&written) {
-                let (k, part) = decoded.recv().map_err(|_| invalid(Error::Corrupt))?;
+                let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
+                    return Err(invalid(Error::Corrupt));
+                };
                 ready.insert(k, part);
             }
             let part = ready.remove(&written).unwrap_or(Err(Error::Corrupt));
@@ -1732,6 +1803,13 @@ mod tests {
         }
     }
 
+    /// Small stream/archive limits so unit tests exercise the windowed and archive-stream paths
+    /// without multi-gigabyte inputs.
+    const TEST_STREAM_LIMITS: crate::Limits = crate::Limits::new()
+        .stream_window(Some(1 << 23))
+        .stream_segment_log(20)
+        .archive_stream_from(Some(1 << 22));
+
     /// A base larger than the window: the new data, the base with 100 KB inserted in the middle
     /// and scattered edits, is placed by the locator and copied from moving windows.
     #[test]
@@ -1746,7 +1824,7 @@ mod tests {
             new[at] ^= 0x5a;
         }
         let mut delta = Vec::new();
-        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2)).unwrap();
+        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(TEST_STREAM_LIMITS)).unwrap();
         assert!(delta.len() < 200_000, "{}", delta.len());
         let mut back = Vec::new();
         decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
@@ -1845,7 +1923,7 @@ mod tests {
             let new = zip(&[("left.bin", &left, false), (name, &new_text, true), ("right.bin", &right, false)]);
             let encode = |options: Options| {
                 let mut delta = Vec::new();
-                encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+                encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2).limits(TEST_STREAM_LIMITS)).unwrap();
                 delta
             };
             let with = encode(Options::default());
@@ -1871,7 +1949,7 @@ mod tests {
         let new = zip(&[("left.bin", &left, false), ("notes-2.txt", &new_text, false), ("right.bin", &right, false)]);
         let encode = |options: Options| {
             let mut delta = Vec::new();
-            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2)).unwrap();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, options.threads(2).limits(TEST_STREAM_LIMITS)).unwrap();
             delta
         };
         let (with, without) = (encode(Options::default()), encode(Options::default().containers(false)));
@@ -1882,9 +1960,9 @@ mod tests {
         // Near ties either way since copies to the end need no length (here 120 vs 115: the
         // plain delta's segments each end with such a copy, which costs no bits).
         assert!(with.len() <= without.len() + 8, "{} vs {}", with.len(), without.len());
-        // In memory the archive takes the same path (it is above the test's
-        // `ARCHIVE_STREAM_FROM`).
-        let options = Options::default().threads(2);
+        // In memory the archive takes the same path (it is above `TEST_STREAM_LIMITS`'s
+        // `archive_stream_from`).
+        let options = Options::default().threads(2).limits(TEST_STREAM_LIMITS);
         assert!(crate::encode_one(&base, &new, options) == with);
         assert!(crate::encode_with_mut(&mut base.clone(), &mut new.clone(), options) == with);
     }
@@ -1922,27 +2000,33 @@ mod tests {
         let base = zip(&[("left.bin", &left, false), ("notes-1.txt", &old_text, true), ("right.bin", &right, false)]);
         let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
         let mut delta = Vec::new();
-        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2)).unwrap();
+        encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(TEST_STREAM_LIMITS)).unwrap();
         let options = DecodeOptions::new().threads(4).xz_memory(Some(12 << 20));
         let seen = |decode: &dyn Fn()| {
-            crate::container::SEEN_XZ_MEMORY.lock().unwrap().clear();
+            let start = crate::container::SEEN_XZ_MEMORY.lock().unwrap().len();
             decode();
-            let seen = core::mem::take(&mut *crate::container::SEEN_XZ_MEMORY.lock().unwrap());
+            let guard = crate::container::SEEN_XZ_MEMORY.lock().unwrap();
+            let recent = &guard[start..];
             // Where it runs depends on timing; it gets the setting either way. (Other tests may
-            // decode containers meanwhile, with the default.)
-            assert!(seen.iter().any(|&(_, memory)| memory == 12 << 20), "{seen:?}");
+            // decode containers meanwhile, with the default, so we scan from our snapshot.)
+            assert!(recent.iter().any(|&(_, memory)| memory == 12 << 20), "{recent:?}");
         };
         // The threads a decode starts get it: jobs on them see it, and some run elsewhere.
         let jobs = options.run(|| crate::sync::run_all((0..4).map(|_| || (std::thread::current().id(), crate::asked_xz_memory())).collect()));
+        let barrier = std::sync::Barrier::new(4);
         let indexed = options.run(|| {
-            parallel(16, 4, |_| {
-                // Long enough that the workers take some.
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            parallel(16, 4, |i| {
+                // Force all four threads (main + 3 workers) onto indices 0..4 deterministically.
+                if crate::sync::THREADS && i < 4 {
+                    barrier.wait();
+                }
                 (std::thread::current().id(), crate::asked_xz_memory())
             })
         });
         for on in [jobs, indexed] {
-            assert!(on.iter().any(|&(thread, _)| thread != std::thread::current().id()));
+            if crate::sync::THREADS {
+                assert!(on.iter().any(|&(thread, _)| thread != std::thread::current().id()));
+            }
             assert!(on.iter().all(|&(_, memory)| memory == 12 << 20), "{on:?}");
         }
         seen(&|| {
@@ -1975,14 +2059,14 @@ mod tests {
             assert!(back == new);
             delta
         };
-        let default = encode(Limits::new());
-        let unexpanded = encode(Limits::new().archive_max_plain(1 << 20));
+        let default = encode(TEST_STREAM_LIMITS);
+        let unexpanded = encode(TEST_STREAM_LIMITS.archive_max_plain(1 << 20));
         assert!(default.len() * 20 < unexpanded.len(), "{} vs {}", default.len(), unexpanded.len());
-        let larger = encode(Limits::new().stream_segment_log(21));
+        let larger = encode(TEST_STREAM_LIMITS.stream_segment_log(21));
         assert!(larger != default);
         let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(limits));
-        assert!(in_memory(Limits::new()) == default);
-        let whole = in_memory(Limits::new().archive_stream_from(None));
+        assert!(in_memory(TEST_STREAM_LIMITS) == default);
+        let whole = in_memory(TEST_STREAM_LIMITS.archive_stream_from(None));
         assert!(whole != default);
         assert!(crate::decode(&base, &whole).unwrap() == new);
         // Segments of 64 KiB: rounds of new data span 2 MiB; a 1 MiB window then places windows
@@ -2117,5 +2201,195 @@ mod tests {
             delta
         };
         assert_eq!(run(true), run(false), "level 0 encode_stream must not expand zip entries");
+    }
+
+    /// Crafted ZIP64 local and central headers (wrapping `at + len + compressed`, wrapping
+    /// `base_header + base_len`, `data_end` near `usize::MAX`, or `data_end > total`) must neither
+    /// panic, infinite-loop, nor fail to round-trip (release review 1 RB-3 / review 2 #3).
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn hostile_zip64_headers_stream_and_round_trip() {
+        let local_zip64 = |name: &[u8], crc: u32, compressed: u64, size: u64| -> Vec<u8> {
+            let mut h = Vec::new();
+            h.extend_from_slice(b"PK\x03\x04");
+            h.extend_from_slice(&45u16.to_le_bytes()); // version
+            h.extend_from_slice(&0u16.to_le_bytes()); // flags
+            h.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+            h.extend_from_slice(&0u32.to_le_bytes()); // time/date
+            h.extend_from_slice(&crc.to_le_bytes());
+            h.extend_from_slice(&u32::MAX.to_le_bytes());
+            h.extend_from_slice(&u32::MAX.to_le_bytes());
+            h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            h.extend_from_slice(&20u16.to_le_bytes()); // zip64 extra len
+            h.extend_from_slice(name);
+            h.extend_from_slice(&1u16.to_le_bytes());
+            h.extend_from_slice(&16u16.to_le_bytes());
+            h.extend_from_slice(&size.to_le_bytes());
+            h.extend_from_slice(&compressed.to_le_bytes());
+            h
+        };
+        let make_base = |header_at: usize, name: &[u8], crc: u32, compressed: u64, size: u64| -> Vec<u8> {
+            let mut base = vec![0x22u8; 256 << 10];
+            // Put a minimal valid local header at `header_at` (len = 30 + name.len()).
+            let mut lh = Vec::new();
+            lh.extend_from_slice(b"PK\x03\x04");
+            lh.extend_from_slice(&20u16.to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&crc.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&0u32.to_le_bytes());
+            lh.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            lh.extend_from_slice(&0u16.to_le_bytes());
+            lh.extend_from_slice(name);
+            base[header_at..header_at + lh.len()].copy_from_slice(&lh);
+            // Central directory entry with ZIP64 fields for size/compressed/header.
+            let cd_off = base.len();
+            let mut cd = Vec::new();
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&45u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&u32::MAX.to_le_bytes());
+            cd.extend_from_slice(&u32::MAX.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&28u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal
+            cd.extend_from_slice(&0u32.to_le_bytes()); // external
+            cd.extend_from_slice(&u32::MAX.to_le_bytes()); // local header offset -> zip64
+            cd.extend_from_slice(name);
+            cd.extend_from_slice(&1u16.to_le_bytes());
+            cd.extend_from_slice(&24u16.to_le_bytes());
+            cd.extend_from_slice(&size.to_le_bytes());
+            cd.extend_from_slice(&compressed.to_le_bytes());
+            cd.extend_from_slice(&(header_at as u64).to_le_bytes());
+            let cd_len = cd.len();
+            base.extend_from_slice(&cd);
+            // EOCD
+            base.extend_from_slice(b"PK\x05\x06");
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base.extend_from_slice(&1u16.to_le_bytes());
+            base.extend_from_slice(&1u16.to_le_bytes());
+            base.extend_from_slice(&(cd_len as u32).to_le_bytes());
+            base.extend_from_slice(&(cd_off as u32).to_le_bytes());
+            base.extend_from_slice(&0u16.to_le_bytes());
+            base
+        };
+
+        let limits = crate::Limits::new().stream_segment_log(16).archive_stream_from(Some(1 << 17));
+        let options = Options::level(3).threads(2).limits(limits);
+        let check_pair = |label: &str, base: &[u8], new: &[u8]| {
+            let mut delta = Vec::new();
+            encode_stream(base, new, new.len() as u64, &mut delta, options).unwrap();
+            let mut back = Vec::new();
+            decode_stream(base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
+            assert!(back == new, "{label}: encode_stream round trip");
+            let mem = crate::encode_with(base, new, options);
+            assert!(crate::decode(base, &mem).as_deref() == Ok(new), "{label}: encode_with round trip");
+        };
+
+        // 1. Local header at 0 (len = 51) with compressed = u64::MAX - 50 -> wraps to 0 (infinite loop / overflow).
+        let base_ok = make_base(0, b"a", 1, 8192, 8192);
+        let mut new_wrap = vec![0x33u8; 256 << 10];
+        let h_wrap = local_zip64(b"a", 2, u64::MAX - 50, 8192);
+        assert_eq!(h_wrap.len(), 51);
+        new_wrap[..51].copy_from_slice(&h_wrap);
+        check_pair("local_wrap_to_zero", &base_ok, &new_wrap);
+
+        // 2. Base central directory wraps base_header + base_len to 0 <= base.len() -> OOB slice in archive_group.
+        let base_head_at = 200_000usize;
+        let base_wrap = make_base(base_head_at, b"a", 1, (usize::MAX - base_head_at - 30) as u64, 8192);
+        let mut new_normal = vec![0x44u8; 256 << 10];
+        let h_norm = local_zip64(b"a", 2, 16_384, 16_384);
+        new_normal[..h_norm.len()].copy_from_slice(&h_norm);
+        check_pair("base_header_len_wrap", &base_wrap, &new_normal);
+
+        // 3. Local header with data_end near usize::MAX -> overflows group.end + segment / next_multiple_of.
+        let mut new_near_max = vec![0x55u8; 256 << 10];
+        let h_max = local_zip64(b"a", 2, (usize::MAX - 61) as u64, 8192);
+        new_near_max[..h_max.len()].copy_from_slice(&h_max);
+        check_pair("local_near_usize_max", &base_ok, &new_near_max);
+
+        // 4. Local header claiming compressed > total (must not plan or buffer past total).
+        let mut new_past_eof = vec![0x66u8; 256 << 10];
+        let h_eof = local_zip64(b"a", 2, 10 << 20, 8192);
+        new_past_eof[..h_eof.len()].copy_from_slice(&h_eof);
+        check_pair("local_past_total", &base_ok, &new_past_eof);
+    }
+
+    /// A worker panic or panicking writer during parallel `decode_in_order` or `undo_in_order`
+    /// must unwind cleanly rather than deadlocking on `decoded.recv()` (1-safety RB-7).
+    #[test]
+    fn worker_and_writer_panics_do_not_deadlock() {
+        struct PanicOnWrite(usize);
+        impl Write for PanicOnWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert_ne!(self.0, 0, "injected writer panic");
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct ResetPanic;
+        impl Drop for ResetPanic {
+            fn drop(&mut self) {
+                TEST_WORKER_PANIC.set(None);
+            }
+        }
+
+        // 1 MiB of noise across 16 x 64 KiB segments so `decode_threads` spawns >= 2 workers.
+        let base = noise(1 << 20, 41);
+        let new = noise(1 << 20, 42);
+        let limits = crate::Limits::new().stream_segment_log(16);
+        let mut seg = Vec::new();
+        encode_stream(&base, &new[..], new.len() as u64, &mut seg, Options::level(3).threads(2).limits(limits)).unwrap();
+        let decode_opts = DecodeOptions::default().threads(2);
+
+        // 1. Worker panic in `decode_in_order` (threads >= 2).
+        {
+            let _reset = ResetPanic;
+            TEST_WORKER_PANIC.set(Some(1));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = decode_stream(&base, &seg[..], io::sink(), decode_opts);
+            }));
+            assert!(res.is_err(), "decode_in_order worker panic must propagate");
+        }
+
+        // 2. Worker panic in `undo_in_order` (in-place filter wrapping segmented delta, threads >= 2).
+        let mut filtered = Vec::with_capacity(2 + seg.len());
+        filtered.extend_from_slice(&[filter::FILTER_BYTE, 1]);
+        filtered.extend_from_slice(&seg);
+        {
+            let _reset = ResetPanic;
+            TEST_WORKER_PANIC.set(Some(1));
+            let mut base_mut = base.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = decode_stream_mut(&mut base_mut, &filtered[..], io::sink(), decode_opts);
+            }));
+            assert!(res.is_err(), "undo_in_order worker panic must propagate");
+            assert!(base_mut == base, "InPlace must restore base even after worker panic");
+        }
+
+        // 3. Panicking `Write` sink in both `decode_in_order` and `undo_in_order`.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = decode_stream(&base, &seg[..], PanicOnWrite(1), decode_opts);
+        }));
+        assert!(res.is_err(), "decode_in_order writer panic must propagate");
+
+        let mut base_mut = base.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = decode_stream_mut(&mut base_mut, &filtered[..], PanicOnWrite(0), decode_opts);
+        }));
+        assert!(res.is_err(), "undo_in_order writer panic must propagate");
+        assert!(base_mut == base, "InPlace must restore base after writer panic");
     }
 }

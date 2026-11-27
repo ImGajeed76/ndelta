@@ -121,8 +121,8 @@ impl<'a> MatchFinder<'a> {
 
     /// Bytes after `read_pos`.
     #[inline(always)]
-    pub(crate) fn avail(&self) -> u32 {
-        (self.data.len() - self.read_pos) as u32
+    pub(crate) fn avail(&self) -> usize {
+        self.data.len() - self.read_pos
     }
 
     /// The byte `back` before `read_pos` plus `at` (`at` may go past the end: 0 there).
@@ -205,7 +205,7 @@ impl<'a> MatchFinder<'a> {
         if let Some(last) = matches.last() {
             len_best = last.len;
             if len_best == self.nice_len {
-                let limit = (self.avail() + 1).min(MATCH_LEN_MAX);
+                let limit = (self.avail() + 1).min(MATCH_LEN_MAX as usize) as u32;
                 let p1 = self.read_pos - 1;
                 let p2 = p1 - last.dist as usize - 1;
                 len_best = self.common(p1, p2, len_best, limit);
@@ -228,10 +228,8 @@ impl<'a> MatchFinder<'a> {
 
     fn find_raw(&mut self, matches: &mut Vec<Match>) {
         let min = self.kind.hash_bytes();
-        let mut len_limit = self.avail();
-        if self.nice_len <= len_limit {
-            len_limit = self.nice_len;
-        } else if len_limit < min {
+        let len_limit = self.avail().min(self.nice_len as usize) as u32;
+        if len_limit < min {
             // Near the end: liblzma moves on without inserting ("pending").
             self.read_pos += 1;
             return;
@@ -301,16 +299,8 @@ impl<'a> MatchFinder<'a> {
 
     fn skip_one(&mut self) {
         let min = self.kind.hash_bytes();
-        let avail = self.avail();
-        let mut len_limit = avail;
-        if self.kind == Kind::Bt4 {
-            if self.nice_len <= len_limit {
-                len_limit = self.nice_len;
-            } else if len_limit < min {
-                self.read_pos += 1;
-                return;
-            }
-        } else if avail < min {
+        let len_limit = self.avail().min(self.nice_len as usize) as u32;
+        if len_limit < min {
             self.read_pos += 1;
             return;
         }

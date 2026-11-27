@@ -2803,7 +2803,9 @@ mod tests {
             plain[0x36] = 56;
             plain[0x38] = 1;
             choice.filter |= ARM64_CODE;
-            assert!(!never_lost(choice.filter) && Undo::plan(choice, &plain[..]).is_none());
+            assert!(!never_lost(choice.filter));
+            #[cfg(feature = "std")]
+            assert!(Undo::plan(choice, &plain[..]).is_none());
             let mut data = plain.clone();
             choice.apply(&mut data, 1, true);
             assert_ne!(data, plain);
@@ -2812,8 +2814,9 @@ mod tests {
         }
     }
 
-    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded,    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
+    /// `data` with `choice` undone as [`Undo`] undoes it while it is decoded, in pieces of
     /// random sizes, or whole where it cannot.
+    #[cfg(feature = "std")]
     fn streamed(choice: Choice, data: &[u8], rng: &mut Rng) -> Vec<u8> {
         let Some(mut undo) = Undo::plan(choice, data) else {
             let mut whole = data.to_vec();
@@ -2836,6 +2839,7 @@ mod tests {
 
     /// Undone while decoded, filtered images come back as undone whole: as made, and with
     /// bytes of their headers and tables damaged (any delta must decode one way).
+    #[cfg(feature = "std")]
     #[test]
     fn undo_in_order_matches_the_whole_undoing() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);

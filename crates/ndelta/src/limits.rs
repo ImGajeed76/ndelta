@@ -52,16 +52,15 @@ pub(crate) mod at {
 }
 const COUNT: usize = 15;
 
-/// The stream encoder's base window ([`Limits::stream_window`]; in tests 8 MiB, so small
-/// inputs take the windowed path).
-const STREAM_WINDOW: u64 = if cfg!(test) { 1 << 23 } else { 1 << 31 };
-/// Its segments, log2 ([`Limits::stream_segment_log`]; in tests 1 MiB).
-const STREAM_SEGMENT_LOG: u64 = if cfg!(test) { 20 } else { 23 };
+/// The stream encoder's base window ([`Limits::stream_window`]).
+const STREAM_WINDOW: u64 = 1 << 31;
+/// Its segments, log2 ([`Limits::stream_segment_log`]).
+const STREAM_SEGMENT_LOG: u64 = 23;
 /// Archives in memory from this size on are coded by the stream encoder
-/// ([`Limits::archive_stream_from`]; in tests 4 MiB): a 5 GB stored zip whose 1.7 GB kernel tar
+/// ([`Limits::archive_stream_from`]): a 5 GB stored zip whose 1.7 GB kernel tar
 /// changed took 4,555,312 bytes in memory and takes 3,871,120 (the tars alone 3,879,240), CPU
 /// 75 -> 55 s, peak heap 1.4 -> 5.5 GB (the entry on both sides).
-const ARCHIVE_STREAM_FROM: u64 = if cfg!(test) { 1 << 22 } else { 1 << 30 };
+const ARCHIVE_STREAM_FROM: u64 = 1 << 30;
 /// Memory the multithreaded xz encoder may use for more threads ([`Limits::xz_memory`]).
 pub(crate) const XZ_MEMORY: usize = 1 << 30;
 /// The base64 layer's least share of the new data, `1 / BASE64_SHARE` ([`Limits::base64_share`]).
@@ -418,18 +417,14 @@ mod tests {
         digits.parse::<u64>().unwrap() << shift
     }
 
-    /// The table's defaults are the builders' (outside tests, whose stream and archive sizes are
-    /// smaller), and every name sets its own limit.
+    /// The table's defaults are the builders', and every name sets its own limit.
     #[test]
     fn the_table_lists_every_limit_with_its_default() {
-        let test_sized = ["stream-window", "stream-segment-log", "archive-stream-from"];
         let defaults = Limits::new();
         for limit in Limits::ALL {
             let value = size(limit.default);
             assert!(limit.range.0 <= value && value <= limit.range.1, "{}", limit.name);
-            if !test_sized.contains(&limit.name) {
-                assert_eq!(defaults.set(limit.name, Some(value)), Ok(defaults), "{}", limit.name);
-            }
+            assert_eq!(defaults.set(limit.name, Some(value)), Ok(defaults), "{}", limit.name);
             // Another value (sizes are kept in KiB, the suffix array's in MiB: a MiB apart).
             let step = if limit.bytes { 1 << 20 } else { 1 };
             let other = if value + step > limit.range.1 { value - step } else { value + step };
@@ -466,6 +461,9 @@ mod tests {
         assert_eq!(Limits::new().xz_memory(Some(1 << 50)).get(at::XZ_MEMORY), ((1 << 32) - 2) << 10);
         assert_eq!(Limits::new().base64_share(Some(0)).get(at::BASE64_SHARE), 1);
         assert_eq!(Limits::new().base64_share(None).get(at::BASE64_SHARE), usize::MAX);
+        assert_eq!(Limits::new().corrections_full_max(Some(0)).get(at::CORRECTIONS_FULL_MAX), 0);
+        assert_eq!(Limits::new().corrections_full_max(Some(5000)).get(at::CORRECTIONS_FULL_MAX), 4096);
+        assert_eq!(Limits::new().corrections_full_max(None).get(at::CORRECTIONS_FULL_MAX), usize::MAX);
         assert!(!Limits::new().changed(at::XZ_MEMORY) && Limits::new().xz_memory(None).changed(at::XZ_MEMORY));
     }
 

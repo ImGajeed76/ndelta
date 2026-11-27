@@ -145,24 +145,47 @@ fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
     // The chunks are walked first and joined only if their data starts as a zlib stream: the
     // text `IDAT` in other data (executables in a 5 GB zip) is followed by any length, and
     // joining gigabytes for each took the scan over half an hour.
+    if !idat_zlib_start(data, i) {
+        return None;
+    }
     let mut at = i.checked_sub(4)?;
-    let (mut spans, mut head) = (Vec::new(), Vec::with_capacity(2));
+    let mut spans = Vec::new();
     while data.get(at + 4..at + 8) == Some(b"IDAT") {
         let len = u32_be(data, at)?;
         let end = (at + 8).checked_add(len)?;
-        let chunk = data.get(at + 8..end)?;
-        head.extend(chunk.iter().take(2 - head.len()));
+        data.get(at + 8..end)?;
         spans.push((at + 8, len));
         at = end.checked_add(4).filter(|&e| e <= data.len())?;
-    }
-    if head.len() == 2 && !zlib_header(head[0], head[1]) {
-        return None;
     }
     let mut joined = Vec::with_capacity(spans.iter().map(|s| s.1).sum());
     for &(from, len) in &spans {
         joined.extend_from_slice(&data[from..from + len]);
     }
     Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
+}
+
+/// Whether the IDAT chunk whose type is at `i` starts a zlib stream, as far as can be told
+/// before joining the chunks: the first two bytes of its data are a zlib header; where it holds
+/// fewer (a length of 0 or 1), the first two of the data of the IDAT chunks from it on, joined
+/// (false if they hold fewer than two bytes in all or a chunk's data runs past the end first).
+/// The test of [`idat_chunks`] before joining, and of a skip list's candidates ([`may_start`]).
+fn idat_zlib_start(data: &[u8], i: usize) -> bool {
+    let first = i.checked_sub(4).and_then(|at| u32_be(data, at));
+    if first.is_none_or(|len| len >= 2) {
+        return data.get(i + 4..i + 6).is_some_and(|h| zlib_header(h[0], h[1]));
+    }
+    let (mut at, mut head, mut n) = (i - 4, [0u8; 2], 0);
+    while n < 2 && data.get(at + 4..at + 8) == Some(b"IDAT") {
+        let Some(chunk) = u32_be(data, at).and_then(|len| data.get(at + 8..(at + 8).checked_add(len)?)) else {
+            return false;
+        };
+        for &b in chunk.iter().take(2 - n) {
+            head[n] = b;
+            n += 1;
+        }
+        at += 12 + chunk.len();
+    }
+    n == 2 && zlib_header(head[0], head[1])
 }
 
 /// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
@@ -440,6 +463,16 @@ impl Kind {
     const fn corrected(self) -> bool {
         matches!(self, Self::Corrected | Self::CorrectedPng | Self::Followed | Self::FollowedPng)
     }
+
+    /// Minimum bytes a valid rebuilt stream of this kind occupies in the output.
+    const fn min_stream_len(self) -> usize {
+        match self {
+            Self::Xz => 32,
+            Self::Zstd => 5,
+            Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng => 20,
+            Self::Deflate | Self::Zlib | Self::ZlibFollowed | Self::Corrected | Self::Followed => 2,
+        }
+    }
 }
 
 /// A compressed stream in the data: where its compressed bytes are, and its plain text.
@@ -716,7 +749,7 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
         return true;
     }
     if scan.png && rest.starts_with(b"IDAT") {
-        return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
+        return idat_zlib_start(data, i);
     }
     if scan.pdf && rest.starts_with(b"stream") {
         return pdf_zlib_start(data, i).is_some();
@@ -927,7 +960,7 @@ fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error
         return Err(Error::Corrupt);
     }
     // The candidate indexes where the mark changes, from kept at the first.
-    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1));
+    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1).min(4096));
     if head & 1 == 0 {
         // Kept candidates: skipped from the first, kept at each listed one (a flip at an index
         // flipped at already cancels it).
@@ -1279,9 +1312,9 @@ fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
 /// Room in `v` for `more` bytes, made by doubling as `Vec` does but never past `total` bytes:
 /// at every step no more than doubling makes, and none to spare at the end.
 fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
-    let need = v.len() + more;
+    let need = v.len().saturating_add(more);
     if v.capacity() < need {
-        v.reserve_exact((v.capacity() * 2).min(total).max(need) - v.len());
+        v.reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len());
     }
 }
 
@@ -2284,16 +2317,16 @@ fn recipe_for(these: &[u8], plain: usize) -> Option<Recipe> {
 }
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
-/// new data of `new_len` bytes (12 for each chunk at least).
-fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+/// new data of `max_out` remaining bytes (12 for each chunk at least).
+fn png_rebuild(plain: &[u8], these: &[u8], max_out: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
     let mut pos = 0;
-    let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
+    let sizes = read_idat_sizes(these, &mut pos, max_out / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
     let data = these.get(pos + 2..)?;
     let deflate = if zlib {
         zlib_rebuild(plain, recipe_for(data, plain.len())?, crate::decode_cores())
     } else {
-        corrections_rebuild(plain, data, base)?
+        corrections_rebuild(plain, data, base, max_out.saturating_sub(18))?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
@@ -2355,10 +2388,10 @@ fn followed_stream(kind: Kind, these: &[u8]) -> Option<usize> {
     usize::try_from(read_varint_at(these, &mut 0).ok()?).ok()
 }
 
-/// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
-/// `new_len` bytes), with the base and where its streams are for those that guess from one
-/// (`places` has a [`Place`] for each).
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
+/// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in up to
+/// `max_out` output bytes), with the base and where its streams are for those that guess from
+/// one (`places` has a [`Place`] for each).
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], max_out: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add(
         "cont",
@@ -2392,10 +2425,10 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
         None => None,
     };
     match kind {
-        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
+        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, max_out, kind == Kind::ZlibPng, follow.as_ref()),
         Kind::Zlib => Some(zlib_rebuild(plain, recipe_for(these, plain.len())?, crate::decode_cores())),
-        Kind::Corrected => corrections_rebuild(plain, these, None),
-        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref()),
+        Kind::Corrected => corrections_rebuild(plain, these, None, max_out),
+        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref(), max_out),
         _ => None,
     }
 }
@@ -2457,18 +2490,24 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
     ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
 }
 
-/// A deflate stream rebuilt from its plain text and corrections (guessing from `base`); a
-/// large one with the guesses made ahead on all decode threads (the same bytes).
-fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+/// A deflate stream rebuilt from its plain text and corrections (guessing from `base`), capped
+/// at `max_out` bytes; a large one with the guesses made ahead on all decode threads.
+fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>, max_out: usize) -> Option<Vec<u8>> {
     #[cfg(feature = "corrections")]
     {
         let threads = crate::decode_cores();
-        if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
-            let piece = plain.len().div_ceil(threads);
-            return correct::rebuild_reusing_with(plain, corrections, base, piece, |n, f| crate::parallel(n, threads, f)).ok();
-        }
+        let piece = if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
+            plain.len().div_ceil(threads)
+        } else {
+            usize::MAX
+        };
+        correct::rebuild_reusing_bounded(plain, corrections, base, max_out, piece, |n, f| crate::parallel(n, threads, f)).ok()
     }
-    correct::rebuild_reusing(plain, corrections, base).ok()
+    #[cfg(not(feature = "corrections"))]
+    {
+        let _ = (plain, corrections, base, max_out);
+        None
+    }
 }
 
 /// Streams of at least this many plain bytes are deflated in pieces ([`zlib_rebuild`]).
@@ -2649,6 +2688,48 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
     Ok(manifest)
 }
 
+/// Validates `manifest` against `new_len` and `scan`, returning `(stream_budget, corrections_len,
+/// body_limit)`: the output bytes left for rebuilt streams + tail, the total rebuilding metadata
+/// bytes, and the maximum valid decoded inner body length.
+fn manifest_bounds(scan: Scan, new_len: usize, manifest: &[Entry]) -> Result<(usize, usize, usize), Error> {
+    let (_, max_plain) = limits(scan);
+    let (mut gaps, mut min_streams, mut total_plain, mut corrections_len) = (0usize, 0usize, 0usize, 0usize);
+    let (mut has_xz, mut has_zstd) = (false, false);
+    for &(gap, kind, plain, correction) in manifest {
+        gaps = gaps.checked_add(gap).ok_or(Error::Corrupt)?;
+        min_streams = min_streams.checked_add(kind.min_stream_len()).ok_or(Error::Corrupt)?;
+        total_plain = total_plain.checked_add(plain).ok_or(Error::Corrupt)?;
+        corrections_len = corrections_len.checked_add(correction).ok_or(Error::Corrupt)?;
+        has_xz |= kind == Kind::Xz;
+        has_zstd |= kind == Kind::Zstd;
+    }
+    let stream_budget = new_len.checked_sub(gaps).ok_or(Error::Corrupt)?;
+    if min_streams > stream_budget {
+        return Err(Error::Corrupt);
+    }
+    // Plain text cannot exceed the format's maximum expansion of the compressed bytes available
+    // (RFC 1951 deflate: 1032:1; zstd RLE: 128 KiB / 4 B; xz/LZMA2: 2 MiB / 5 B after 32 B framing),
+    // nor the scan's cap; rebuilding metadata stays proportional to the streams it replaces.
+    let plain_cap = if has_xz {
+        (stream_budget.saturating_sub(32) / 5).saturating_mul(2 << 20).max(stream_budget)
+    } else if has_zstd {
+        stream_budget.saturating_mul(32_768)
+    } else {
+        stream_budget.saturating_mul(1032)
+    }
+    .min(max_plain);
+    let corr_cap = stream_budget.saturating_mul(2).saturating_add(manifest.len().saturating_mul(64));
+    if total_plain > plain_cap || corrections_len > corr_cap {
+        return Err(Error::Corrupt);
+    }
+    let body_limit = (new_len - min_streams)
+        .checked_add(total_plain)
+        .and_then(|n| n.checked_add(corrections_len))
+        .ok_or(Error::Corrupt)?
+        .min(max_plain.saturating_add(new_len));
+    Ok((stream_budget, corrections_len, body_limit))
+}
+
 /// [`decode`] after the header: `body` is the inner delta.
 fn decode_body(
     base: &[u8],
@@ -2656,6 +2737,7 @@ fn decode_body(
     body: &[u8],
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
+    let (stream_budget, corrections_len, body_limit) = manifest_bounds(scan, new_len, manifest)?;
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
     let xz_memory = crate::asked_xz_memory();
@@ -2672,13 +2754,8 @@ fn decode_body(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    // The same bound as the scan's (`Scan::big` raises it).
-    let (_, max_plain) = limits(scan);
-    let body = crate::decode_one_mut(&mut base_plain, body, max_plain.saturating_add(new_len))?;
-    let corrections_len = manifest
-        .iter()
-        .try_fold(0usize, |sum, m| sum.checked_add(m.3))
-        .ok_or(Error::Corrupt)?;
+    let body = crate::decode_one_mut(&mut base_plain, body, body_limit)
+        .map_err(|e| if e == Error::TooLarge { Error::Corrupt } else { e })?;
     let split = body
         .len()
         .checked_sub(corrections_len)
@@ -2711,8 +2788,29 @@ fn decode_body(
     if least.is_none_or(|n| n > new_len) {
         return Err(Error::Corrupt);
     }
+    let budget = core::sync::atomic::AtomicUsize::new(stream_budget - (split - at));
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
-        rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), (threads, xz_memory))
+        use core::sync::atomic::Ordering::Relaxed;
+        let left = budget.load(Relaxed);
+        if left < kind.min_stream_len() {
+            return None;
+        }
+        let Some(out) = rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), left, (base, &base_places), (threads, xz_memory)) else {
+            budget.store(0, Relaxed);
+            return None;
+        };
+        let mut rem = budget.load(Relaxed);
+        loop {
+            let Some(next) = rem.checked_sub(out.len()) else {
+                budget.store(0, Relaxed);
+                return None;
+            };
+            match budget.compare_exchange_weak(rem, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(cur) => rem = cur,
+            }
+        }
+        Some(out)
     });
     drop(base_places);
     drop(base_plain);
@@ -3053,6 +3151,19 @@ mod tests {
         let (analysed, direct) = (delta(crate::Limits::new()), delta(crate::Limits::new().deflate_analysis_max(Some(0))));
         assert!(analysed.len() * 20 < direct.len(), "{} vs {}", analysed.len(), direct.len());
         assert_eq!(crate::decode(&base, &direct).unwrap(), target);
+        // `Options::corrections(false)` leaves non-zlib deflate streams compressed (ENC-10).
+        let has_corr = |d: &[u8]| d.first() == Some(&super::CONTAINER_SCAN_BYTE) && crate::read_varint(&d[1..]).unwrap().0 & super::Scan::CORRECT != 0;
+        let no_corr = crate::encode_with(&base, &target, crate::Options::level(3).corrections(false));
+        assert!(analysed.len() * 20 < no_corr.len(), "{} vs {}", analysed.len(), no_corr.len());
+        assert!(has_corr(&analysed));
+        assert!(!has_corr(&no_corr));
+        assert_eq!(crate::decode(&base, &no_corr).unwrap(), target);
+        // `Limits::corrections_full_max` reaches the corrections trial path and still round-trips.
+        for cap in [Some(0), Some(1 << 20), None] {
+            let capped = delta(crate::Limits::new().corrections_full_max(cap));
+            assert!(has_corr(&capped));
+            assert_eq!(crate::decode(&base, &capped).unwrap(), target);
+        }
     }
 
     // Streams made by miniz_oxide: rebuilt from corrections.
@@ -3386,7 +3497,7 @@ mod tests {
                     assert_eq!(out.len(), crate::decoded_len(base.len(), &bad).unwrap());
                 }
             }
-            let _ = crate::decode(&base, &delta[..i]);
+            assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
         }
     }
     #[cfg(feature = "zstd")]
@@ -3422,7 +3533,7 @@ mod tests {
                 let mut bad = delta.clone();
                 bad[i] ^= 0x5a;
                 let _ = crate::decode(&base, &bad);
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
         // The tool's default level rebuilds fast: expanded from level 2 (both releases).
@@ -3499,7 +3610,7 @@ mod tests {
                 let mut bad = delta.clone();
                 bad[i] ^= 0x5a;
                 let _ = crate::decode(&base, &bad);
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
     }

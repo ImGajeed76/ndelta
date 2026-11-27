@@ -112,55 +112,71 @@ impl Pool {
         data.get(off + 3..off + 3 + u16_at(data, off + 1)?)
     }
 
-    /// The content of entry `k` that a matching entry of another pool shares: its tag, and
-    /// its constants or the contents of the entries it names, `depth` levels down at most.
-    fn key(&self, data: &[u8], k: usize, depth: usize, out: &mut Vec<u8>) -> Option<()> {
-        let (tag, off) = self.entry(data, k)?;
-        out.push(tag);
-        let sub = |index: usize, want: &[u8], out: &mut Vec<u8>| -> Option<()> {
-            let (t, _) = self.entry(data, index)?;
-            if depth == 0 || !want.contains(&t) {
+    /// Fixed-size structural key for constant-pool entry `k`, with UTF-8 entries represented by
+    /// canonical `u32` IDs so aliased `MethodHandle`/`Methodref` graphs stay O(N) in memory.
+    fn key(&self, data: &[u8], k: usize, utf8_ids: &[Option<u32>]) -> Option<[u8; 16]> {
+        let utf8_id = |index: usize| -> Option<u32> {
+            let (tag, _) = self.entry(data, index)?;
+            if tag == UTF8 { *utf8_ids.get(index)? } else { None }
+        };
+        let class_id = |index: usize| -> Option<u32> {
+            let (tag, off) = self.entry(data, index)?;
+            if tag == CLASS { utf8_id(u16_at(data, off + 1)?) } else { None }
+        };
+        let nat_ids = |index: usize| -> Option<(u32, u32)> {
+            let (tag, off) = self.entry(data, index)?;
+            if tag == NAME_AND_TYPE {
+                Some((utf8_id(u16_at(data, off + 1)?)?, utf8_id(u16_at(data, off + 3)?)?))
+            } else {
+                None
+            }
+        };
+        let ref_ids = |index: usize| -> Option<(u8, u32, u32, u32)> {
+            let (tag, off) = self.entry(data, index)?;
+            if !matches!(tag, FIELD_REF | METHOD_REF | INTERFACE_METHOD_REF) {
                 return None;
             }
-            let at = out.len();
-            out.extend_from_slice(&[0; 4]);
-            self.key(data, index, depth - 1, out)?;
-            #[allow(clippy::cast_possible_truncation)]
-            let len = (out.len() - at - 4) as u32;
-            out[at..at + 4].copy_from_slice(&len.to_le_bytes());
-            Some(())
+            let c = class_id(u16_at(data, off + 1)?)?;
+            let (n, d) = nat_ids(u16_at(data, off + 3)?)?;
+            Some((tag, c, n, d))
         };
+        let (tag, off) = self.entry(data, k)?;
+        let mut out = [0u8; 16];
+        out[0] = tag;
+        let put32 = |buf: &mut [u8; 16], at: usize, v: u32| buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
         match tag {
-            UTF8 => out.extend_from_slice(self.utf8(data, k)?),
-            INTEGER | FLOAT => out.extend_from_slice(data.get(off + 1..off + 5)?),
-            LONG | DOUBLE => out.extend_from_slice(data.get(off + 1..off + 9)?),
-            CLASS | STRING | METHOD_TYPE | MODULE | PACKAGE => {
-                sub(u16_at(data, off + 1)?, &[UTF8], out)?;
-            }
+            UTF8 => put32(&mut out, 1, (*utf8_ids.get(k)?)?),
+            INTEGER | FLOAT => out[1..5].copy_from_slice(data.get(off + 1..off + 5)?),
+            LONG | DOUBLE => out[1..9].copy_from_slice(data.get(off + 1..off + 9)?),
+            CLASS | STRING | METHOD_TYPE | MODULE | PACKAGE => put32(&mut out, 1, utf8_id(u16_at(data, off + 1)?)?),
             NAME_AND_TYPE => {
-                sub(u16_at(data, off + 1)?, &[UTF8], out)?;
-                sub(u16_at(data, off + 3)?, &[UTF8], out)?;
+                let (n, d) = nat_ids(k)?;
+                put32(&mut out, 1, n);
+                put32(&mut out, 5, d);
             }
             FIELD_REF | METHOD_REF | INTERFACE_METHOD_REF => {
-                sub(u16_at(data, off + 1)?, &[CLASS], out)?;
-                sub(u16_at(data, off + 3)?, &[NAME_AND_TYPE], out)?;
+                let (_, c, n, d) = ref_ids(k)?;
+                put32(&mut out, 1, c);
+                put32(&mut out, 5, n);
+                put32(&mut out, 9, d);
             }
             METHOD_HANDLE => {
-                out.push(*data.get(off + 1)?);
-                sub(
-                    u16_at(data, off + 2)?,
-                    &[FIELD_REF, METHOD_REF, INTERFACE_METHOD_REF],
-                    out,
-                )?;
+                out[1] = *data.get(off + 1)?;
+                let (ref_tag, c, n, d) = ref_ids(u16_at(data, off + 2)?)?;
+                out[2] = ref_tag;
+                put32(&mut out, 3, c);
+                put32(&mut out, 7, n);
+                put32(&mut out, 11, d);
             }
             DYNAMIC | INVOKE_DYNAMIC => {
-                // The bootstrap method's index into the class's own table, as it is.
-                out.extend_from_slice(data.get(off + 1..off + 3)?);
-                sub(u16_at(data, off + 3)?, &[NAME_AND_TYPE], out)?;
+                out[1..3].copy_from_slice(data.get(off + 1..off + 3)?);
+                let (n, d) = nat_ids(u16_at(data, off + 3)?)?;
+                put32(&mut out, 3, n);
+                put32(&mut out, 7, d);
             }
             _ => return None,
         }
-        Some(())
+        Some(out)
     }
 }
 
@@ -180,26 +196,34 @@ impl Maps {
 /// Matches the constant pool entries of `base` to those of `new` by content (the first new
 /// entry with the same content).
 pub(crate) fn maps(base: &[u8], new: &[u8]) -> Option<Maps> {
-    let (pb, pn) = (Pool::read(base)?, Pool::read(new)?);
-    let keys = |pool: &Pool, data: &[u8]| -> Vec<Option<Vec<u8>>> {
+    fn intern_pool<'a>(pool: &Pool, data: &'a [u8], strings: &mut BTreeMap<&'a [u8], u32>) -> Vec<Option<u32>> {
         (0..pool.count())
             .map(|k| {
-                let mut key = Vec::new();
-                pool.key(data, k, 3, &mut key).map(|()| key)
+                let s = pool.utf8(data, k)?;
+                let next = u32::try_from(strings.len()).ok()?;
+                Some(*strings.entry(s).or_insert(next))
             })
             .collect()
-    };
-    let (kb, kn) = (keys(&pb, base), keys(&pn, new));
-    let mut index: BTreeMap<&[u8], u16> = BTreeMap::new();
+    }
+    let (pb, pn) = (Pool::read(base)?, Pool::read(new)?);
+    let mut strings: BTreeMap<&[u8], u32> = BTreeMap::new();
+    let ub = intern_pool(&pb, base, &mut strings);
+    let un = intern_pool(&pn, new, &mut strings);
+    let kn: Vec<Option<[u8; 16]>> = (0..pn.count()).map(|k| pn.key(new, k, &un)).collect();
+    let mut index: BTreeMap<&[u8], u32> = BTreeMap::new();
     for (k, key) in kn.iter().enumerate() {
         if let Some(key) = key {
             #[allow(clippy::cast_possible_truncation)]
-            index.entry(key.as_slice()).or_insert(k as u16);
+            index.entry(key.as_slice()).or_insert(k as u32);
         }
     }
     Some(Maps(
-        kb.iter()
-            .map(|key| key.as_ref().and_then(|key| index.get(key.as_slice()).copied()))
+        (0..pb.count())
+            .map(|k| {
+                let key = pb.key(base, k, &ub)?;
+                #[allow(clippy::cast_possible_truncation)]
+                index.get(key.as_slice()).map(|&m| m as u16)
+            })
             .collect(),
     ))
 }

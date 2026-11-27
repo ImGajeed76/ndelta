@@ -88,9 +88,43 @@ fn layers_follow_the_grammar() {
         refused(b"", &with(head, &with(head, &core)), ndelta::Error::Corrupt);
     }
     refused(b"", &with(&[0x20, 14, 0, 0x20, 8, 0], &core), ndelta::Error::Corrupt);
-    // A simple filter wraps a core delta only (finding 11a: a reference inside gave NeedsEarlier
-    // to some entry points, Corrupt to others).
+    // Filter 14 wrapping a valid filter 8 (1 table over a 64-byte core delta) with a valid rows
+    // delta ([0] = 0 tables): only the grammar rule forbids filter 8 below filter 14 (DEC-02).
+    let padded_core = ndelta::encode(&b""[..], &[0u8; 64]);
+    let valid_signed = with(&[0x20, 8, 1, 0, 1, 0, 12], &padded_core);
+    assert_eq!(ndelta::decoded_len(0, &valid_signed), Ok(64));
+    assert!(decoded(b"", &valid_signed, ndelta::DecodeOptions::default()).is_ok());
+    let valid_rows = ndelta::encode(&b""[..], &[0u8]);
+    let mut f14_around_f8 = vec![0x20, 14];
+    varint(&mut f14_around_f8, valid_rows.len() as u64);
+    f14_around_f8.extend_from_slice(&valid_rows);
+    f14_around_f8.extend_from_slice(&valid_signed);
+    refused(b"", &f14_around_f8, ndelta::Error::Corrupt);
+    // A simple filter or word layer wraps a core delta only (finding 11a, DEC-04): also when
+    // nested inside an outer layer whose header declares its own length so `decoded_len` and
+    // `describe` rely on `layers::check_from`'s `core_only`.
     refused(b"", &[0x20, 8, 0, 0x20, 1, 0x04], ndelta::Error::Corrupt);
+    refused(b"", &with(&[0x20, 1], &valid_signed), ndelta::Error::Corrupt);
+    #[cfg(feature = "base64")]
+    {
+        // Valid base64 header: new_len=256 (0x80,0x02), count=1, gap=0, plain=192 (0xc0,0x01), line=0, code=0.
+        let b64_head = [0x70u8, 0x80, 0x02, 1, 0, 0xc0, 0x01, 0, 0];
+        let valid_base64 = with(&b64_head, &core);
+        assert_eq!(ndelta::decoded_len(0, &valid_base64), Ok(256));
+        refused(b"", &with(&[0x20, 1], &valid_base64), ndelta::Error::Corrupt);
+        refused(b"", &with(&b64_head, &with(&[0x20, 1], &valid_signed)), ndelta::Error::Corrupt);
+        #[cfg(feature = "fonts")]
+        {
+            let valid_font = with(&[0x80, 1, 0], &core);
+            assert_eq!(ndelta::decoded_len(0, &valid_font), Ok(1));
+            refused(b"", &with(&[0x20, 1], &valid_font), ndelta::Error::Corrupt);
+            refused(b"", &with(&b64_head, &with(&[0x20, 1], &valid_font)), ndelta::Error::Corrupt);
+            #[cfg(feature = "words")]
+            refused(b"", &with(&b64_head, &with(&[0xa0, 0], &valid_font)), ndelta::Error::Corrupt);
+        }
+        #[cfg(feature = "words")]
+        refused(b"", &with(&b64_head, &with(&[0xa0, 0], &valid_signed)), ndelta::Error::Corrupt);
+    }
 }
 
 /// A history reference wraps any delta but another history layer or reference, as the history
@@ -210,6 +244,65 @@ fn png_framing_fits_the_declared_length() {
     }
 }
 
+/// Container deltas enforce `max_output` (`LIM-06`) and refuse inconsistent manifests or
+/// over-expanding correction pieces (release review 1 RB-2; exact byte allocation bounds are
+/// measured in `tests/alloc_bounds.rs` without concurrent test noise).
+#[cfg(feature = "containers")]
+#[test]
+fn container_respects_max_output_and_manifest_bounds() {
+    // LIM-06: container declaring new_len > max_output returns Err(TooLarge) immediately.
+    let mut big_header = vec![0x40, 8];
+    for v in [2u64 << 20, 1, 0, 3, 0, 2] {
+        varint(&mut big_header, v);
+    }
+    big_header.extend_from_slice(&[0x50, 4, 0x80, 0x06, 0x67]);
+    for r in every(b"", &big_header, ndelta::DecodeOptions::default().max_output(1 << 20)) {
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+
+    // Valid 9-byte level-0 raw delta decoding to 128 MiB of zeros (literal 0x00 + trailing dist-1 copy).
+    let target = 128u64 << 20;
+    let mut path_a_inner = vec![0x50];
+    varint(&mut path_a_inner, target << 1);
+    path_a_inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
+
+    for (flags, new_len, plain, corr) in [
+        (8u64, 0u64, 0u64, 2u64),
+        (8 | 128, 0, 0, 2),
+        (8 | 128, 64, 0, 2),
+        (8 | 128, 64, target, 2),
+        (8 | 128, 64, 0, target),
+    ] {
+        let mut delta = vec![0x40];
+        varint(&mut delta, flags);
+        for v in [new_len, 1, 0, 3, plain, corr] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&path_a_inner);
+        for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(64)) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
+        }
+    }
+
+    #[cfg(feature = "corrections")]
+    {
+        let pieces = 64usize;
+        let corr = [1u8, 1, 0, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let body = ndelta::encode_with(b"", &corr.repeat(pieces), ndelta::Options::level(1));
+        let mut delta = vec![0x40, 16];
+        varint(&mut delta, (2 * pieces) as u64);
+        varint(&mut delta, pieces as u64);
+        for _ in 0..pieces {
+            delta.extend_from_slice(&[0, 5, 0]);
+            varint(&mut delta, corr.len() as u64);
+        }
+        delta.extend_from_slice(&body);
+        for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(2 * pieces)) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt));
+        }
+    }
+}
+
 /// A thin x86-64 Mach-O image whose `__TEXT,__unwind_info` (40 bytes, version 1) has a
 /// one-entry first-level index (function offset 0, no page) whose LSDA index offset is `lsda`.
 fn macho_unwind_info(lsda: u32) -> Vec<u8> {
@@ -242,7 +335,8 @@ fn unwind_tables_outside_their_section_are_left_alone() {
         let image = macho_unwind_info(lsda);
         let literal = ndelta::encode_with(&vec![0xee; base.len()][..], &image, ndelta::Options::level(1));
         let delta = [&[0x20u8, 12][..], &literal].concat();
-        decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap();
+        let out = decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap();
+        assert_eq!(out, image, "lsda {lsda}");
         let mut other = image.clone();
         other.extend_from_slice(b"more");
         assert_eq!(ndelta::decode(&image[..], &ndelta::encode(&image[..], &other)).unwrap(), other);
@@ -1537,3 +1631,84 @@ fn filter10_map_length_reads_on_to_2_pow_64() {
         refused(&[], &delta, expected);
     }
 }
+
+/// Splits a single delta's head: its length change, layout and kind, and the body after it.
+fn single_parts(delta: &[u8]) -> (u64, u64, &[u8]) {
+    let (mut head, mut used) = (0u64, 0);
+    for (i, &b) in delta.iter().enumerate() {
+        head |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            used = i + 1;
+            break;
+        }
+    }
+    (head >> 4, head >> 2 & 3, &delta[used..])
+}
+
+/// A dictionary word that does not fit its segment is refused (release review 1, RB-1): a segment
+/// has no room after its end, so the word's write fails; the word forms once read the byte that
+/// was never written (a panic), or went on with nothing written (a loop that never ended).
+/// Every layout a level writes words with, its body moved into a one-segment delta of 1-8 bytes.
+#[test]
+fn words_past_a_segment_end_are_refused() {
+    let mut text = Vec::new();
+    for i in 0..80 {
+        text.extend_from_slice(format!("Data information system world number {i} and more text about the data. ").as_bytes());
+    }
+    // The fast second form: approximate copies of a base with a byte changed every 13.
+    let mut edited = text.clone();
+    for i in (5..edited.len()).step_by(13) {
+        edited[i] ^= 1;
+    }
+    let mut layouts = std::collections::BTreeSet::new();
+    for (level, base, new) in (1..=6).map(|l| (l, &b""[..], &text)).chain((1..=3).map(|l| (l, &text[..], &edited))) {
+        let delta = ndelta::encode_with(base, new, ndelta::Options::level(level));
+        let (_, layout, body) = single_parts(&delta);
+        if layout == 2 {
+            continue;
+        }
+        layouts.insert(layout);
+        for new_len in 1..=8u64 {
+            let mut seg = Vec::new();
+            let change = i64::try_from(new_len).unwrap() - i64::try_from(base.len()).unwrap();
+            varint(&mut seg, ((change << 1) ^ (change >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+            varint(&mut seg, 16);
+            varint(&mut seg, 0);
+            varint(&mut seg, (body.len() as u64) << 2 | layout);
+            seg.extend_from_slice(body);
+            assert_eq!(
+                decoded(base, &seg, ndelta::DecodeOptions::default()),
+                Err(ndelta::Error::Corrupt),
+                "level {level}, {new_len} bytes"
+            );
+        }
+    }
+    assert!(layouts.contains(&1) && layouts.contains(&3), "{layouts:?}");
+}
+
+/// A v2 font glyph map whose run length overflows `n + run` is corrupt, not an overflow panic
+/// (found by `fuzz/decode`: `GlyphMap::read` checked `b.checked_add(run)` after unchecked `n + run`).
+#[test]
+fn font_v2_glyph_map_run_overflow_is_corrupt() {
+    let base = include_bytes!("data/golden/font-v2-base.ttf");
+    let mut delta = vec![0x80u8];
+    for v in [
+        1024u64,       // new_len
+        5,             // v2 mode
+        10,            // glyphs
+        2,             // count
+        0,             // run 0: gap = 0 -> n = 0
+        0,             // z = 0 -> b = 0
+        1,             // run = 1 -> end = 1
+        0,             // run 1: gap = 0 -> n = 1
+        2,             // z = 2 -> offset = 1 -> b = 2
+        usize::MAX as u64, // run overflows n + run
+    ] {
+        varint(&mut delta, v);
+    }
+    assert_eq!(
+        decoded(base, &delta, ndelta::DecodeOptions::default()),
+        Err(ndelta::Error::Corrupt)
+    );
+}
+

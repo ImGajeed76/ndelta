@@ -167,7 +167,7 @@ fn garbage_never_panics() {
         }
         let _ = ndelta::decode(&base, &bad);
         let cut = rng.below(delta.len());
-        let _ = ndelta::decode(&base, &delta[..cut]);
+        assert!(ndelta::decode(&base, &delta[..cut]).is_err(), "truncated at {cut}");
     }
     let junk = bytes(&mut rng, 300);
     let _ = ndelta::decode(&base, &junk);
@@ -232,7 +232,7 @@ fn binary_literals_follow_the_byte_two_before() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -274,7 +274,11 @@ fn relocated_addresses_become_small_differences() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        let cut = rng.below(delta.len());
+        if let Ok(out) = ndelta::decode(&base, &delta[..cut]) {
+            assert_eq!(out.len(), new.len(), "truncated at {cut}");
+            assert_ne!(out, new, "strict prefix {cut} decoded unchanged");
+        }
     }
 }
 
@@ -413,7 +417,7 @@ fn arm64_branches_across_an_insertion() {
             let i = rng.below(bad.len());
             bad[i] ^= 1 << (rng.next() % 8);
             let _ = ndelta::decode(&base, &bad);
-            let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+            assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
         }
     }
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
@@ -422,7 +426,7 @@ fn arm64_branches_across_an_insertion() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -477,7 +481,7 @@ fn pe_exception_table_after_an_insertion() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -603,7 +607,7 @@ fn dex_indices_shift_after_insertions() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -626,7 +630,7 @@ fn dex_map_shifts_out_of_range_are_errors() {
 }
 
 /// A deflated zip entry (local header and data).
-#[cfg(all(feature = "corrections", feature = "jvm"))]
+#[cfg(feature = "corrections")]
 #[allow(clippy::cast_possible_truncation)]
 fn zip_entry(name: &str, plain: &[u8]) -> Vec<u8> {
     let data = miniz_oxide::deflate::compress_to_vec(plain, 6);
@@ -699,7 +703,7 @@ fn dex_files_in_zip_archives_are_remapped() {
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
         let _ = ndelta::decoded_len(base.len(), &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -1378,7 +1382,7 @@ fn level_zero_round_trips() {
             let i = rng.below(bad.len());
             bad[i] ^= 1 << rng.below(8);
             let _ = ndelta::decode(base, &bad);
-            let _ = ndelta::decode(base, &delta[..rng.below(delta.len())]);
+            assert!(ndelta::decode(base, &delta[..rng.below(delta.len())]).is_err());
         }
     }
 }
@@ -1663,7 +1667,16 @@ fn segmented_stream_decode_matches_and_fails_cleanly() {
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(1).threads(4));
     let mut out = Vec::new();
     ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
-    assert!(out == new, "stream decode differs");
+    if out != new {
+        let at = out.iter().zip(&new).position(|(a, b)| a != b).unwrap_or(out.len().min(new.len()));
+        panic!(
+            "stream decode differs at offset {at} (got {} B, want {} B; got {:02x?}, want {:02x?})",
+            out.len(),
+            new.len(),
+            &out[at..out.len().min(at + 16)],
+            &new[at..new.len().min(at + 16)],
+        );
+    }
     for cut in [delta.len() / 3, delta.len() / 2, delta.len() - 1] {
         assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new(), ndelta::DecodeOptions::default()).is_err());
     }
@@ -1673,7 +1686,7 @@ fn segmented_stream_decode_matches_and_fails_cleanly() {
         damaged[at] ^= 0x5a;
         let mut out = Vec::new();
         let back = ndelta::decode_stream(&base, &damaged[..], &mut out, ndelta::DecodeOptions::default());
-        assert!(back.is_err() || out != new || damaged == delta);
+        assert!(back.is_err() || out != new, "damaged byte {at} decoded unchanged");
     }
 }
 
@@ -1785,3 +1798,115 @@ fn context_mixing_needs_its_feature() {
         assert_eq!(ndelta::decode(base, delta), Err(ndelta::Error::MissingFeature("cm")));
     }
 }
+
+/// A valid stored (method 0) zip archive with a central directory and EOCD.
+#[cfg(all(feature = "std", feature = "containers"))]
+fn stored_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut dir = Vec::new();
+    for &(name, data, crc) in entries {
+        let off = u32::try_from(out.len()).unwrap();
+        let data_len = u32::try_from(data.len()).unwrap();
+        let name_len = u16::try_from(name.len()).unwrap();
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        dir.extend_from_slice(b"PK\x01\x02");
+        dir.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        dir.extend_from_slice(&crc.to_le_bytes());
+        dir.extend_from_slice(&data_len.to_le_bytes());
+        dir.extend_from_slice(&data_len.to_le_bytes());
+        dir.extend_from_slice(&name_len.to_le_bytes());
+        dir.extend_from_slice(&[0u8; 12]);
+        dir.extend_from_slice(&off.to_le_bytes());
+        dir.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = u32::try_from(out.len()).unwrap();
+    let cd_len = u32::try_from(dir.len()).unwrap();
+    let count = u16::try_from(entries.len()).unwrap();
+    out.extend_from_slice(&dir);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// `Options::big_streams(true)` bypasses `Limits::archive_stream_from` so a large archive with a
+/// changed entry is encoded in memory instead of via the streaming archive-group path.
+#[cfg(all(feature = "std", feature = "containers"))]
+#[test]
+fn big_streams_bypasses_archive_stream_from() {
+    const LIMITS: ndelta::Limits = ndelta::Limits::new()
+        .stream_segment_log(16)
+        .archive_stream_from(Some(1 << 20));
+    let mut rng = Rng(0xb165_7ea3);
+    let mut payload = text(&mut rng, 1_060_000);
+    let base = stored_zip(&[("payload.txt", &payload, 0x1111_1111)]);
+    payload[500_000..500_032].copy_from_slice(b"CHANGED_ENTRY_BYTES_0123456789ab");
+    let new = stored_zip(&[("payload.txt", &payload, 0x2222_2222)]);
+
+    let opts_stream = ndelta::Options::level(2).threads(1).limits(LIMITS);
+    let opts_big = opts_stream.big_streams(true);
+
+    let delta_stream = ndelta::encode_with(&base, &new, opts_stream);
+    let delta_big = ndelta::encode_with(&base, &new, opts_big);
+
+    let (layers_stream, _, _) = ndelta::describe(base.len(), &delta_stream).unwrap();
+    let (layers_big, _, _) = ndelta::describe(base.len(), &delta_big).unwrap();
+    assert!(
+        layers_stream.iter().any(|l| l.contains("64 KiB")),
+        "default big_streams(false) should use archive streaming (64 KiB segments), got {layers_stream:?}"
+    );
+    assert!(
+        !layers_big.iter().any(|l| l.contains("64 KiB")),
+        "big_streams(true) must bypass archive_stream_from, got {layers_big:?}"
+    );
+    assert_ne!(delta_stream, delta_big);
+    assert_eq!(ndelta::decode(&base, &delta_stream).unwrap(), new);
+    assert_eq!(ndelta::decode(&base, &delta_big).unwrap(), new);
+}
+
+/// Cross-layer composition: `History` + `Check` + `Container` round-trips through `decode` and
+/// `Chain` and reports all three layers in `describe`.
+#[cfg(all(feature = "std", feature = "corrections"))]
+#[test]
+fn history_check_and_container_compose() {
+    use ndelta::Version;
+    let mut rng = Rng(0xc0de_51a7);
+    let a0 = text(&mut rng, 40_000);
+    let a1 = text(&mut rng, 40_000);
+    let b0 = text(&mut rng, 20_000);
+    let mut b2 = b0.clone();
+    b2[10_000..10_020].copy_from_slice(b"REVERTED_TO_V0_PLUS!");
+
+    let v0 = [zip_entry("a.txt", &a0), zip_entry("b.txt", &b0)].concat();
+    let v1 = [zip_entry("a.txt", &a1), zip_entry("b.txt", &b0)].concat();
+    let v2 = [zip_entry("a.txt", &a0), zip_entry("b.txt", &b2)].concat();
+    let history = [Version::Data(&v0), Version::Data(&v1)];
+
+    let opts = ndelta::Options::level(5).threads(1).check(true);
+    let delta = ndelta::encode_with(&history[..], &v2, opts).unwrap();
+    let (layers, _, back) = ndelta::describe(v1.len(), &delta).unwrap();
+    assert!(layers.iter().any(|l| l == "check value"), "missing check layer: {layers:?}");
+    assert!(layers.iter().any(|l| l.starts_with("history")), "missing history layer: {layers:?}");
+    assert!(layers.iter().any(|l| l == "compressed containers"), "missing container layer: {layers:?}");
+    assert_eq!(back, 2);
+    assert_eq!(ndelta::decode(&history[..], &delta).unwrap(), v2);
+    let mut chain = ndelta::Chain::after(&history[..], opts, ndelta::DecodeOptions::default()).unwrap();
+    assert_eq!(chain.push(&v2), delta);
+    let d01 = ndelta::encode_with(&v0, &v1, opts);
+    assert_eq!(ndelta::decode(&[Version::Data(&v0), Version::Delta(&d01)][..], &delta).unwrap(), v2);
+}
+
+

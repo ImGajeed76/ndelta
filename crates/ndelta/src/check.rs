@@ -141,6 +141,12 @@ pub(crate) fn verify(check: Option<u32>, data: &[u8]) -> Result<(), Error> {
 
 /// `delta` of `new` as a checked delta, if `options` ask for one.
 pub(crate) fn wrap(delta: Vec<u8>, new: &[u8], options: crate::Options) -> Vec<u8> {
+    // Every encode ends here (`encode_stream` aside): tests and fuzzing with debug assertions
+    // meet any delta the grammar refuses (layers nested twice) where it is written.
+    debug_assert!(
+        crate::layers::check_delta(&delta, true).is_ok(),
+        "an encoder wrote a delta the layer grammar refuses"
+    );
     if !options.check {
         return delta;
     }

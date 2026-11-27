@@ -441,8 +441,8 @@ fn count(items: &[Item], alphabets: &[usize], words: bool) -> Counted {
                 if row.is_empty() {
                     *row = vec![0; alphabets[g]];
                 }
-                row[usize::from(symbol)] += 1;
-                sums[g][c] += 1;
+                row[usize::from(symbol)] = row[usize::from(symbol)].saturating_add(1);
+                sums[g][c] = sums[g][c].saturating_add(1);
             }
             Kind::Bits(_, n) => raw += u64::from(n),
         }
@@ -458,7 +458,7 @@ fn fit_plain(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Fit {
         let mut sum = vec![0u32; alphabet];
         for ((row, _), _) in rows.iter().zip(own).zip(sums).filter(|((_, o), n)| o.is_none() && **n > 0) {
             for (s, &c) in sum.iter_mut().zip(row) {
-                *s += c;
+                *s = s.saturating_add(c);
             }
         }
         sum
@@ -520,7 +520,7 @@ fn fit_clustered(rows: &[Vec<u32>], sums: &[u32], alphabet: usize) -> Option<Fit
             clusters.push((rows[c].clone(), vec![c]));
         } else {
             for (s, &x) in small.0.iter_mut().zip(&rows[c]) {
-                *s += x;
+                *s = s.saturating_add(x);
             }
             small.1.push(c);
         }
@@ -586,7 +586,7 @@ fn merge(mut clusters: Vec<Cluster>, alphabet: usize) -> Vec<Cluster> {
     for i in 0..n {
         for j in i + 1..n {
             for ((s, &a), &b) in sum.iter_mut().zip(&clusters[i].0).zip(&clusters[j].0) {
-                *s = a + b;
+                *s = a.saturating_add(b);
             }
             save[i * n + j] = cost[i] + cost[j] - estimate(&sum);
         }
@@ -604,14 +604,14 @@ fn merge(mut clusters: Vec<Cluster>, alphabet: usize) -> Vec<Cluster> {
         }
         let (counts, members) = core::mem::take(&mut clusters[j]);
         for (s, &x) in clusters[i].0.iter_mut().zip(&counts) {
-            *s += x;
+            *s = s.saturating_add(x);
         }
         clusters[i].1.extend(members);
         alive[j] = false;
         cost[i] = estimate(&clusters[i].0);
         for k in (0..n).filter(|&k| alive[k] && k != i) {
             for ((s, &a), &b) in sum.iter_mut().zip(&clusters[i].0).zip(&clusters[k].0) {
-                *s = a + b;
+                *s = a.saturating_add(b);
             }
             let (lo, hi) = (i.min(k), i.max(k));
             save[lo * n + hi] = cost[i] + cost[k] - estimate(&sum);
@@ -632,7 +632,7 @@ fn summed(rows: &[Vec<u32>], members: &[usize], alphabet: usize) -> Vec<u32> {
     let mut sum = vec![0u32; alphabet];
     for &c in members {
         for (s, &x) in sum.iter_mut().zip(&rows[c]) {
-            *s += x;
+            *s = s.saturating_add(x);
         }
     }
     sum
@@ -650,7 +650,7 @@ fn coded_bits_strict(counts: &[u32], freq: &[u16]) -> u64 {
 /// (the gaps between present symbols and their frequencies).
 #[allow(clippy::cast_possible_truncation)]
 fn estimate(counts: &[u32]) -> f64 {
-    let total: u32 = counts.iter().sum();
+    let total: u32 = counts.iter().copied().fold(0u32, u32::saturating_add);
     if total == 0 {
         return 0.0;
     }

@@ -765,7 +765,8 @@ fn mixed(k: u64) -> u64 {
 fn fresh_words(dict: &Dict<'_>, new: &[u8]) -> (usize, usize) {
     let base = dict.base;
     let pairs: usize = dict.table.entries.iter().map(|e| e.count as usize).sum();
-    let bits = (pairs * 16).next_power_of_two().max(64);
+    let max_bits = if usize::BITS <= 32 { 1 << 29 } else { (usize::MAX >> 1) + 1 };
+    let bits = pairs.saturating_mul(16).clamp(64, max_bits).next_power_of_two();
     let mut filter = vec![0u64; bits / 64];
     let mask = bits as u64 - 1;
     let probes = |prev: u64, h: u64| {

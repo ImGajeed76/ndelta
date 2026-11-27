@@ -274,8 +274,8 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error
     let found = tables(out);
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.
-    let total: usize = found.iter().map(|t| 4 * (t.1 - t.0) + 10).sum();
-    let stream = crate::decode_one(&all_rows(base), rows, total + 10)?;
+    let total = found.iter().fold(10usize, |acc, t| acc.saturating_add((t.1 - t.0).saturating_mul(4)).saturating_add(10));
+    let stream = crate::decode_one(&all_rows(base), rows, total)?;
     let mut used = 0;
     let mut next = || -> Result<usize, Error> {
         // Rebuilt data, not the delta: any fault in it is corrupt, a varint it cuts short too.
