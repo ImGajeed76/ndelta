@@ -197,6 +197,9 @@ fn hex(bytes: &[u8]) -> String {
 /// lists each of them (and nothing else under research/format-data).
 #[test]
 fn format_data_is_the_codes_tables() {
+    if PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists() {
+        return;
+    }
     let format = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../research/FORMAT.md")).expect("FORMAT.md");
     let mut wrong = Vec::new();
     let files = bundle();

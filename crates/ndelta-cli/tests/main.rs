@@ -1267,10 +1267,16 @@ mod docs {
         }
     }
 
+    /// The README path: packaged crates copy `../../README.md` into the crate root alongside `Cargo.toml.orig`.
+    fn readme_path() -> PathBuf {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if root.join("Cargo.toml.orig").exists() { root.join("README.md") } else { root.join("../../README.md") }
+    }
+
     /// The README's command reference: each `<!-- help NAME -->` block holds the screen.
     #[test]
     fn the_readme_reference_is_the_help_the_tool_prints() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+        let path = readme_path();
         let mut readme = fs::read_to_string(&path).unwrap();
         for (name, args) in SCREENS.iter().skip(1) {
             let open = format!("<!-- help {name} -->\n```text\n");
@@ -1290,7 +1296,7 @@ mod docs {
     /// its environment variables are the man page's.
     #[test]
     fn the_readme_names_only_options_and_variables_the_tool_has() {
-        let readme = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+        let readme = fs::read_to_string(readme_path()).unwrap();
         let help: String = SCREENS.iter().map(|(_, args)| screen(args)).collect();
         // cargo's, the zstd and gzip tools', the linker's, and the README's `--name=value` pattern.
         let others = ["--bin", "--path", "--profile", "--target", "--patch-from", "--ultra", "--rsyncable", "--symbol-ordering-file", "--name"];

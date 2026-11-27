@@ -5,6 +5,7 @@ description = "Suffix array construction by induced sorting (SA-IS), ndelta's ow
 repository = "https://github.com/ImGajeed76/ndelta"
 keywords = ["suffix-array", "sais", "string"]
 categories = ["algorithms"]
+include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

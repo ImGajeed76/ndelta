@@ -985,12 +985,21 @@ fn cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     ]
 }
 
+fn packaged() -> bool {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
+}
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden").join(name)
 }
 
-/// The stored delta `name`: checked against `delta` (or written, when blessing).
+/// The stored delta `name`: checked against `delta` (or written, when blessing). In a published
+/// crate tarball (`Cargo.toml.orig` present), the excluded golden corpus is skipped while callers
+/// still verify round-trip decoding.
 fn check(name: &str, delta: &[u8]) -> Vec<u8> {
+    if packaged() {
+        return delta.to_vec();
+    }
     let path = golden(name);
     if std::env::var_os("NDELTA_BLESS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1044,6 +1053,9 @@ fn stored_layer_deltas_decode_and_are_written_again() {
 /// above the default took the table too (exec round 77), still decodes.
 #[test]
 fn stored_go_level5_delta_without_the_table_decodes() {
+    if packaged() {
+        return;
+    }
     let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "go-functab").unwrap();
     let stored = std::fs::read(golden("go-functab-plain-5.delta")).unwrap();
     assert_eq!(ndelta::decode(&base, &stored).unwrap(), new);
@@ -1053,6 +1065,9 @@ fn stored_go_level5_delta_without_the_table_decodes() {
 /// corrupt, as filters 2 and 4 are (FORMAT.md, filter layer).
 #[test]
 fn retired_filters_are_refused() {
+    if packaged() {
+        return;
+    }
     let (_, base, _) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();
     for filter in [3u8, 9] {
         let stored = std::fs::read(golden(&format!("dex-filter{filter}-3.delta"))).unwrap();

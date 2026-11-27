@@ -1,10 +1,11 @@
 [package]
 name = "ndelta-memmem"
 version = "0.1.0"
-description = "Substring search in safe Rust, vectorized by the compiler (ndelta's own)"
+description = "Substring search (two-way with SSE2, AVX2 and NEON SIMD), no_std (ndelta's own)"
 repository = "https://github.com/ImGajeed76/ndelta"
 keywords = ["memmem", "search", "substring"]
-categories = ["algorithms"]
+categories = ["algorithms", "no-std"]
+include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

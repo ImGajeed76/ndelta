@@ -5,7 +5,18 @@ description = "Delta compression built for text, usable for anything: source, do
 repository = "https://github.com/ImGajeed76/ndelta"
 readme = "../../README.md"
 keywords = ["delta", "diff", "patch", "compression", "binary-diff"]
-categories = ["compression", "encoding"]
+categories = ["compression", "encoding", "no-std"]
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "CREDITS.md",
+    "src/**",
+    "examples/stream.rs",
+    "tests/*.rs",
+    "tests/data/README",
+    "tests/data/DefaultLoggingEventBuilder-*.class",
+    "tests/data/cm-*",
+]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -16,7 +27,7 @@ ndelta-sais = { path = "../ndelta-sais", version = "0.1.0" }
 # Code signatures' page hashes, recomputed by the decoder (`codesign.rs`).
 ndelta-sha256 = { path = "../ndelta-sha256", version = "0.1.0", default-features = false }
 ndelta-memmem = { path = "../ndelta-memmem", version = "0.1.0", default-features = false }
-ndelta-deflate = { path = "../ndelta-deflate", version = "0.1", optional = true, default-features = false }
+ndelta-deflate = { path = "../ndelta-deflate", version = "0.1.0", optional = true, default-features = false }
 # Rebuilt xz streams must come out as liblzma 5.8 writes them: ndelta-xz does.
 ndelta-xz = { path = "../ndelta-xz", version = "0.1.0", optional = true, default-features = false }
 # Rebuilt zstd frames must come out as the zstd tool writes them: ndelta-zstd does.

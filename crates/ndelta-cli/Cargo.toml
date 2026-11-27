@@ -6,6 +6,7 @@ repository = "https://github.com/ImGajeed76/ndelta"
 readme = "../../README.md"
 keywords = ["delta", "diff", "patch", "compression", "cli"]
 categories = ["compression", "command-line-utilities"]
+include = ["Cargo.toml", "LICENSE", "build.rs", "src/**", "tests/**"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -24,7 +25,7 @@ ndelta = { path = "../ndelta", version = "=0.1.0" }
 
 [dev-dependencies]
 # Tests only: xz streams for --xz-high (the workspace's own crate, which ndelta already uses).
-ndelta-xz = { path = "../ndelta-xz" }
+ndelta-xz = { path = "../ndelta-xz", version = "0.1.0" }
 
 [features]
 # The library's `NDT_*` research switches (experiment builds only).

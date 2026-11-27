@@ -1121,12 +1121,20 @@ fn container_manifests_name_a_stream() {
     refused(b"abc", &[&[0x40u8, 0x80, 0x02, 0x03, 0x00, 0x00][..], &inner].concat(), ndelta::Error::Corrupt);
 }
 
+#[cfg(feature = "corrections")]
+fn packaged() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
+}
+
 /// Container scan bits 3, 4 and 5 (zlib, corrections, followed corrections) without a manifest
 /// entry that uses them are corrupt to every entry point. Never written by the encoder:
 /// `encode_with` sets each only while pushing an entry of those kinds. Clean-room/REVIEW5 row k6b.
 #[cfg(feature = "corrections")]
 #[test]
 fn container_scan_bits_name_their_entries() {
+    if packaged() {
+        return;
+    }
     // Frozen case corrections-kind-5.hand: scan flags 16, one kind 5 entry.
     let (delta, new) = (frozen("corrections-kind-5.hand.delta"), frozen("x-5e5c41a04a744e02"));
     assert_eq!(decoded(b"", &delta, ndelta::DecodeOptions::default()).unwrap(), new);
@@ -1145,6 +1153,9 @@ fn container_scan_bits_name_their_entries() {
 #[cfg(all(feature = "corrections", feature = "jvm"))]
 #[test]
 fn class_map_runs_are_as_the_encoder_merges_them() {
+    if packaged() {
+        return;
+    }
     // Frozen case jar.L3: filter 5, one pair (k 0, kind 1), a table of 88 bytes and 43 runs, the
     // first (1, 0) and (39, 1).
     let (base, new, delta) = (frozen("x-2fcf54a8f67e9a31"), frozen("x-0a0978d818258fee"), frozen("jar.L3.delta"));
@@ -1193,6 +1204,9 @@ fn zlib_recipes_are_among_the_encoders() {
 #[cfg(feature = "corrections")]
 #[test]
 fn skip_lists_are_as_the_encoder_writes_them() {
+    if packaged() {
+        return;
+    }
     // Frozen case zip-skipped.L3: its skip list `02 00` (form 0, candidate 0 kept).
     let (base, delta) = (frozen("x-74508a2c1fab28fb.z"), frozen("zip-skipped.L3.delta"));
     assert_eq!(delta[..15], [0x40, 0xb0, 0x02, 0x8a, 0xd4, 0x1a, 0x01, 0x23, 0x07, 0xe9, 0xfa, 0x0b, 0x3a, 0x02, 0x00]);

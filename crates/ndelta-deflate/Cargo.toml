@@ -5,6 +5,7 @@ description = "Inflate with its tokens, a deflate that writes zlib's exact bytes
 repository = "https://github.com/ImGajeed76/ndelta"
 keywords = ["deflate", "zlib", "inflate", "compression"]
 categories = ["compression"]
+include = ["Cargo.toml", "LICENSE", "CREDITS.md", "src/**", "tests/**"]
 edition.workspace = true
 license.workspace = true
 authors.workspace = true

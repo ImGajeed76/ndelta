@@ -496,7 +496,7 @@ discarded (the CLI then leaves no file). The check costs a decode about 0.05 ms 
 
 None of the encoder's limits is the format's: each bounds encoding time or memory, and is a
 documented default that can be raised, lowered or removed. In the library they are `Limits`,
-given to `Options::limits` by reference (a `static`, as `Limits` builds in `const`); on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
+given to `Options::limits` (`Limits` builds in `const`); on the command line `--limit NAME=VALUE` (repeatable; sizes with K, M,
 G or T, `none` where a limit can be removed), and `ndelta encode --help` lists every name with its
 default. Among them: the suffix array's input (256 MiB at levels 4-6), the index tables (2^26
 positions each), the stream encoder's window and segments (2 GiB, 8 MiB), binary data parsed as one
@@ -600,8 +600,8 @@ fair re-run, on the same files and machine:
 
 Not everything improved since milestone 15: a few levels got slower or bigger in places (level 1 on
 executables decodes slower; level 4 is often bigger than level 3 on executables; some fonts and
-images got bigger at level 3 in exchange for faster decoding). Those are being fixed; the
-details are in `research/LOG.md` (2026-11-09).
+images got bigger at level 3 in exchange for faster decoding). The details are in
+`research/LOG.md` (2026-11-09).
 
 Each dot below is one tool's median over every held-out pair. Its size is divided by the
 smallest delta any tool made for that pair, and its time by the fastest. Lower left is better,
@@ -610,16 +610,16 @@ joins the other tools that no other tool beats on both size and time; points on 
 the others offer at that speed.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="research/plots/overall-dark.svg">
-  <img alt="Delta size against decode time and against encode time for ndelta's levels and the other tools, all held-out pairs of milestone 16" src="research/plots/overall-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/overall-dark.svg">
+  <img alt="Delta size against decode time and against encode time for ndelta's levels and the other tools, all held-out pairs of milestone 16" src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/overall-light.svg">
 </picture>
 
 <details>
 <summary>The same per kind of file: decode time</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="research/plots/groups-decode-dark.svg">
-  <img alt="Delta size against decode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="research/plots/groups-decode-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/groups-decode-dark.svg">
+  <img alt="Delta size against decode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/groups-decode-light.svg">
 </picture>
 </details>
 
@@ -627,8 +627,8 @@ the others offer at that speed.
 <summary>The same per kind of file: encode time</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="research/plots/groups-encode-dark.svg">
-  <img alt="Delta size against encode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="research/plots/groups-encode-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/groups-encode-dark.svg">
+  <img alt="Delta size against encode time per kind of file: source code, documents, data, fonts, images, Linux and Windows executables, Arch packages" src="https://raw.githubusercontent.com/ImGajeed76/ndelta/main/research/plots/groups-encode-light.svg">
 </picture>
 </details>
 
@@ -649,7 +649,7 @@ and Zucchini + xz, at both fast and slow settings.
   the bytes of the best other tool given the same versions joined, and level 3 in 0.78–0.97x.
 - Every decoded file matched.
 
-[research/RESULTS.md](research/RESULTS.md) has every earlier milestone, the tools' exact command
+[research/RESULTS.md](https://github.com/ImGajeed76/ndelta/blob/main/research/RESULTS.md) has every earlier milestone, the tools' exact command
 lines and the history benchmark. `research/LOG.md` has every experiment, including the ones that
 failed, and `research/tools/` has the scripts.
 
@@ -751,11 +751,12 @@ settings, the decoder does not deflate all of it again. It takes the base stream
 wherever the text is the same and deflates only around the changes, on all threads, in pieces.
 A few bytes from the encoder name where the base's tokens would be wrong.
 
-Levels 2 to 6 expand archives. Levels 2 and 3 keep an expanded stream only where it pays for its
-slower decode, by a model of the decoder's time fitted on measured decodes. Level 1 leaves
-archives compressed, since recompressing costs more time than it saves on fast networks.
+Levels 2 to 6 expand archives. Level 2 keeps an expanded stream only where it pays for its
+slower decode, by a model of the decoder's time fitted on measured decodes; levels 3 to 6 keep
+any expanded stream that makes the delta smaller. Level 1 leaves archives compressed, since
+recompressing costs more time than it saves on fast networks.
 
-At level 6, `.xz` streams are expanded too, and at levels 4 and 5 with `--xz-high`
+At level 6, `.xz` streams are expanded too, and from level 2 on with `--xz-high`
 (`Options::xz_high`). The encoder finds the xz preset, check and block size that rebuild a stream
 exactly (Linux kernel tarballs are `xz -6e`), and the decoder compresses the changed streams
 again. That makes a kernel `.tar.xz` update 1,200 times smaller, but decoding takes about as long
@@ -775,7 +776,7 @@ delta never grows past the input by more than a few bytes.
 ## Format
 
 A delta's first byte names what it is and also starts its header, so a small delta pays no
-separate version byte (format version 1; [research/FORMAT.md](research/FORMAT.md)). Decoders
+separate version byte (format version 1; [research/FORMAT.md](https://github.com/ImGajeed76/ndelta/blob/main/research/FORMAT.md)). Decoders
 refuse first bytes they do not know. A core delta is either
 
 - **coded**: a varint header with the size difference and layout, then literals inline or as a
@@ -803,11 +804,16 @@ not yet frozen.
 `unsafe_code` is denied in every crate and allowed only in these places:
 
 - prefetch hints (`_mm_prefetch`, which reads nothing) in the encoder's index fill and in SA-IS;
-- `ndelta-memmem`'s SIMD loads (SSE2, AVX2 after runtime detection, NEON) on bounds-checked
-  offsets;
+- SIMD loops (SSE2, AVX2, SHA-NI, NEON, SHA2, after runtime detection where not baseline) on
+  bounds-checked offsets in `ndelta` (`approx`, `fast_approx`, `words`), `ndelta-memmem`, and
+  `ndelta-sha256`;
+- writing the decoded output directly into an uninitialised buffer (`set_len` once written, or
+  `alloc_zeroed` for zero-filled tables) in `ndelta`'s decoder;
 - without `std`: an atomic once-cell and a spin lock in `ndelta`, and the fixed Huffman tables
   of `ndelta-deflate`, built once through an atomic pointer;
-- the CLI's memory maps of base files (`mmap`, `CreateFileMappingW`, copy-on-write).
+- `knobs` feature only (off by default): Linux `perf_event_open` counters in `phases.rs`;
+- the CLI's OS integration in `ndelta-cli/src/sys.rs` (copy-on-write memory maps, signal and
+  Windows exception handling, terminal queries, and `madvise`).
 
 The code is lint-clean under `clippy::pedantic`. Decoding validates every operation against the
 base and the output size. The decoder returns an error rather than panicking, and refuses a
@@ -817,13 +823,13 @@ delta that is cut short rather than decoding it short. Tests cover:
   garbage) and a synthetic recompiled-binary stress test;
 - `fuzz/` has cargo-fuzz targets for decoding arbitrary bytes, roundtrips at every level,
   histories, containers, inflate, deflate, corrections, base64 and zstd;
-- `tests/golden.rs` keeps 146 stored deltas covering every kind of delta and every layer. Every
+- `tests/golden.rs` keeps 145 stored deltas covering every kind of delta and every layer. Every
   build must decode them and write them again byte for byte, so a change to the format cannot
   slip in unnoticed;
 - every merge is also tested and linted on i686 and checked for wasm32.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Ideas this work builds on are credited in
-[research/CREDITS.md](research/CREDITS.md). The static dictionary's words are brotli's (MIT;
-its notice is in [crates/ndelta/CREDITS.md](crates/ndelta/CREDITS.md)).
+MIT. See [LICENSE](https://github.com/ImGajeed76/ndelta/blob/main/LICENSE). Ideas this work builds on are credited in
+[research/CREDITS.md](https://github.com/ImGajeed76/ndelta/blob/main/research/CREDITS.md). The static dictionary's words are brotli's (MIT;
+its notice is in [crates/ndelta/CREDITS.md](https://github.com/ImGajeed76/ndelta/blob/main/crates/ndelta/CREDITS.md)).

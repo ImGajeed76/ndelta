@@ -1917,6 +1917,9 @@ mod tests {
     /// Golden deltas of the font layer (see tests/golden.rs): stored, decoded, written again.
     #[test]
     fn stored_font_deltas_decode_and_are_written_again() {
+        if std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists() {
+            return;
+        }
         let mut g = glyphs(17, 300, 3);
         let base = font(&g, false);
         let mut more = glyphs(18, 20, 3);
@@ -2068,6 +2071,11 @@ mod tests {
     fn stored_v2_font_delta_decodes_and_is_written_again() {
         let (base, new) = light_edit();
         let delta = crate::encode_one(&base, &new, crate::Options::level(4).threads(1));
+        if std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists() {
+            let _ = v2_parts(&delta);
+            assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+            return;
+        }
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden/font-v2-4.delta");
         if std::env::var_os("NDELTA_BLESS").is_some() {
             std::fs::write(&path, &delta).unwrap();

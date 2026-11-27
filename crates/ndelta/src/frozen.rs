@@ -195,9 +195,16 @@ fn everywhere(case: &Case, decoder: &mut crate::Decoder, chunk: usize) -> Vec<(&
     out
 }
 
+fn packaged() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
+}
+
 /// Every stored file is listed in MANIFEST with its sha256, and every listed file is there.
 #[test]
 fn frozen_files_are_as_stored() {
+    if packaged() {
+        return;
+    }
     let mut listed = BTreeSet::new();
     for line in lines("MANIFEST") {
         let (sha, name) = line.split_once("  ").unwrap_or_else(|| panic!("{line}"));
@@ -215,6 +222,9 @@ fn frozen_files_are_as_stored() {
 /// delta needs says it is missing.
 #[test]
 fn frozen_deltas_decode_everywhere() {
+    if packaged() {
+        return;
+    }
     let cases = cases();
     let mut decoder = crate::Decoder::new();
     let mut failures = Vec::new();
@@ -292,6 +302,9 @@ fn pinned_form(name: &str, line: &str) -> String {
 /// (research/format-data) are unchanged. The first line that breaks this is named for each file.
 #[test]
 fn frozen_corpus_only_grows() {
+    if packaged() {
+        return;
+    }
     let freeze = lines("FREEZE");
     let mut rows = freeze.iter();
     let mut wrong = Vec::new();
@@ -354,6 +367,9 @@ fn frozen_corpus_only_grows() {
 /// those whose features include containers, corrections, xz or zstd.
 #[test]
 fn reference_crate_cases_are_listed() {
+    if packaged() {
+        return;
+    }
     let layers = ["containers", "corrections", "xz", "zstd"];
     let mut needing: Vec<String> = cases().into_iter().filter(|c| c.needs.iter().any(|n| layers.contains(&n.as_str()))).map(|c| c.name).collect();
     needing.sort();
@@ -417,6 +433,9 @@ fn headers(case: &Case, missing: &[&str]) -> Vec<String> {
 #[cfg(all(feature = "containers", feature = "corrections", feature = "xz", feature = "zstd", feature = "jvm", feature = "fonts", feature = "base64", feature = "words", feature = "cm"))]
 #[test]
 fn every_accepted_value_has_a_frozen_delta() {
+    if packaged() {
+        return;
+    }
     let listed: BTreeSet<(String, u64)> = lines("VALUES")
         .iter()
         .map(|l| {
