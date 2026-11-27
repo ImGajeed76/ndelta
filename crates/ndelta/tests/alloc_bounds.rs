@@ -349,3 +349,93 @@ fn inflate_sized_caps_upfront_reservation_on_declared_size() {
     assert_eq!(ndelta::decode(&zip, &delta).unwrap(), zip2);
     assert!(peak_zip < 16 << 20, "zip scan allocated {peak_zip} live bytes on a 64 KiB invalid entry");
 }
+
+/// Release review 1 NIT-2: a v2 font delta whose base-glyph run totals far more than the declared
+/// `glyf_len` (and `limit`) must stop inside the run loop rather than copying the entire `base`
+/// `glyf` table into `out` first.
+#[cfg(feature = "fonts")]
+#[test]
+fn font_decode_v2_checks_glyf_len_per_glyph() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Build a valid SFNT base with 1024 glyphs of 4 KiB each (~4 MiB `glyf`), long `loca`.
+    let glyphs = 1024usize;
+    let gsize = 4096usize;
+    let glyf_len = glyphs * gsize;
+    let loca_len = (glyphs + 1) * 4;
+    let head_len = 54usize;
+    let maxp_len = 6usize;
+    // 12-byte offset table + 4 table records (64 bytes) = 76 bytes.
+    let head_off = 76usize;
+    let maxp_off = head_off + head_len;
+    let loca_off = maxp_off + maxp_len;
+    let glyf_off = loca_off + loca_len;
+    let mut base = vec![0u8; glyf_off + glyf_len];
+    base[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    base[4..6].copy_from_slice(&4u16.to_be_bytes()); // 4 tables
+    let mut put_rec = |idx: usize, tag: &[u8; 4], off: usize, len: usize| {
+        let p = 12 + idx * 16;
+        base[p..p + 4].copy_from_slice(tag);
+        base[p + 8..p + 12].copy_from_slice(&u32::try_from(off).unwrap().to_be_bytes());
+        base[p + 12..p + 16].copy_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+    };
+    put_rec(0, b"glyf", glyf_off, glyf_len);
+    put_rec(1, b"head", head_off, head_len);
+    put_rec(2, b"loca", loca_off, loca_len);
+    put_rec(3, b"maxp", maxp_off, maxp_len);
+    // head: indexToLocFormat = 1 (long loca) at offset 50.
+    base[head_off + 50..head_off + 52].copy_from_slice(&1i16.to_be_bytes());
+    // maxp: numGlyphs at offset 4.
+    base[maxp_off + 4..maxp_off + 6].copy_from_slice(&u16::try_from(glyphs).unwrap().to_be_bytes());
+    for i in 0..=glyphs {
+        let off = u32::try_from(i * gsize).unwrap();
+        base[loca_off + i * 4..loca_off + i * 4 + 4].copy_from_slice(&off.to_be_bytes());
+    }
+
+    // Build a reduced transformed form declaring a tiny `glyf_len = 16` with `held = 0` (all
+    // 1024 glyphs come from a single base run) and `loca_len = (1024 + 1) * 4`.
+    let tiny_glyf = 16usize;
+    let rest_len = 80usize;
+    let new_len = rest_len + loca_len + tiny_glyf;
+    let mut form = Vec::new();
+    varint(&mut form, new_len as u64);
+    varint(&mut form, (rest_len + loca_len) as u64); // glyf_at
+    varint(&mut form, tiny_glyf as u64); // glyf_len
+    varint(&mut form, rest_len as u64); // loca_at
+    varint(&mut form, loca_len as u64); // loca_len
+    varint(&mut form, 0); // held = 0 (all glyphs copied by run)
+    varint(&mut form, 1 | 2 | (2 << 2)); // long_loca | rebuilt | min_run=2
+    form.resize(form.len() + rest_len, 0);
+    for _ in 0..13 {
+        varint(&mut form, 0); // 13 empty glyph streams
+    }
+    // Compute `t_base`'s exact byte length so the 0x50 raw delta encodes the right length delta.
+    let mut tb_hdr = Vec::new();
+    for v in [base.len(), glyf_off, glyf_len, loca_off, loca_len, 0, 1 | 2 | (2 << 2)] {
+        varint(&mut tb_hdr, v as u64);
+    }
+    let t_base_len = tb_hdr.len() + loca_off + 13;
+    let inner = ndelta::encode_with(&vec![0xffu8; t_base_len], &form, ndelta::Options::level(0).check(false));
+
+    // Wrap as a v2 font delta: FONT_BYTE (0x80), new_len, mode=4 (V2_MODE, base_run=2),
+    // glyphs=1024, count=1, run=(gap=0, zigzag_offset=0, len=1024), inner.
+    let mut delta = vec![0x80];
+    varint(&mut delta, new_len as u64);
+    varint(&mut delta, 4);
+    varint(&mut delta, glyphs as u64);
+    varint(&mut delta, 1);
+    varint(&mut delta, 0);
+    varint(&mut delta, 0);
+    varint(&mut delta, glyphs as u64);
+    delta.extend_from_slice(&inner);
+
+    assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new_len));
+    reset_peak();
+    let res = ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::new().max_output(new_len));
+    let peak = peak_delta();
+    assert_eq!(res, Err(ndelta::Error::Corrupt));
+    assert!(
+        peak < 1 << 20,
+        "font v2 decode allocated {peak} live bytes for a {new_len}-byte output (glyf_len={tiny_glyf})"
+    );
+}

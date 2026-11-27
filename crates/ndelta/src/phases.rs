@@ -94,6 +94,19 @@ mod imp {
         totals: BTreeMap<String, Totals>,
     }
 
+    impl Drop for State {
+        fn drop(&mut self) {
+            if let Ok(fd) = usize::try_from(self.fd) {
+                #[allow(unsafe_code)]
+                // SAFETY: `fd` was returned by `open()` (`perf_event_open`) and is owned solely by
+                // this thread-local `State`; Linux x86-64 `SYS_close` is 3.
+                unsafe {
+                    syscall5(3, fd, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+
     std::thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     }
