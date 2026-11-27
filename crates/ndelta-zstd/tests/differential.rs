@@ -101,9 +101,16 @@ fn after_size_checks_frame_header_descriptor() {
 /// anything is reserved, also without an output limit (fuzzing: a 2^55-byte reservation).
 #[test]
 fn impossible_content_size_is_refused() {
-    let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
-    frame.extend_from_slice(&(1u64 << 50).to_le_bytes());
-    // One last raw block of one byte.
-    frame.extend_from_slice(&[0x09, 0x00, 0x00, b'x']);
-    assert_eq!(ndelta_zstd::decode_after(&[], &frame, usize::MAX), Err(ndelta_zstd::Error::Corrupt));
+    // 1 GiB fits in `usize` on both 32-bit and 64-bit: must reject as Corrupt without reserving.
+    let mut frame30 = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    frame30.extend_from_slice(&(1u32 << 30).to_le_bytes());
+    frame30.extend_from_slice(&[0x09, 0x00, 0x00, b'x']);
+    assert_eq!(ndelta_zstd::decode_after(&[], &frame30, usize::MAX), Err(ndelta_zstd::Error::Corrupt));
+
+    // 2^50 exceeds `usize::MAX` on 32-bit (TooLarge) and exceeds the single-block content on 64-bit (Corrupt).
+    let mut frame50 = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];
+    frame50.extend_from_slice(&(1u64 << 50).to_le_bytes());
+    frame50.extend_from_slice(&[0x09, 0x00, 0x00, b'x']);
+    let expected = if usize::BITS >= 64 { ndelta_zstd::Error::Corrupt } else { ndelta_zstd::Error::TooLarge };
+    assert_eq!(ndelta_zstd::decode_after(&[], &frame50, usize::MAX), Err(expected));
 }

@@ -960,7 +960,7 @@ fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error
         return Err(Error::Corrupt);
     }
     // The candidate indexes where the mark changes, from kept at the first.
-    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1));
+    let mut flips: Vec<usize> = Vec::with_capacity(count.saturating_mul(2).saturating_add(1).min(4096));
     if head & 1 == 0 {
         // Kept candidates: skipped from the first, kept at each listed one (a flip at an index
         // flipped at already cancels it).
@@ -1312,9 +1312,9 @@ fn append_plain(out: &mut Vec<u8>, plain: Vec<u8>, total: usize) {
 /// Room in `v` for `more` bytes, made by doubling as `Vec` does but never past `total` bytes:
 /// at every step no more than doubling makes, and none to spare at the end.
 fn make_room(v: &mut Vec<u8>, more: usize, total: usize) {
-    let need = v.len() + more;
+    let need = v.len().saturating_add(more);
     if v.capacity() < need {
-        v.reserve_exact((v.capacity() * 2).min(total).max(need) - v.len());
+        v.reserve_exact(v.capacity().saturating_mul(2).min(total).max(need) - v.len());
     }
 }
 

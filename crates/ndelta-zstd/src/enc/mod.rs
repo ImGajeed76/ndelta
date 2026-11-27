@@ -234,17 +234,21 @@ pub fn compress_stream_threads(src: &[u8], level: i32, version: Libzstd, threads
 #[must_use]
 pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> {
     let mut params = stream_params(level).filter(|p| p.strategy >= Strategy::BtOpt)?;
-    let total = prefix.len() + src.len();
+    let max_log: u32 = if usize::BITS <= 32 { 27 } else { 30 };
+    let total = prefix.len().checked_add(src.len())?;
+    if total > 1usize << max_log {
+        return None;
+    }
     let need = total.max(1).next_power_of_two().trailing_zeros().max(10);
-    if need > 30 {
+    if need > max_log {
         return None;
     }
     if need > params.window_log {
         // The tables grow with the window, as libzstd sizes them for a long prefix.
         let grow = need - params.window_log;
         params.window_log = need;
-        params.chain_log = (params.chain_log + grow).min(30);
-        params.hash_log = (params.hash_log + grow).min(30);
+        params.chain_log = (params.chain_log + grow).min(max_log);
+        params.hash_log = (params.hash_log + grow).min(max_log);
     }
     let mut concat = Vec::with_capacity(total);
     concat.extend_from_slice(prefix);

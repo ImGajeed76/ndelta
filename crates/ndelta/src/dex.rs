@@ -289,7 +289,9 @@ impl Offsets {
             }
         }
         for &code in codes {
-            self.put(base, out, code as usize + 8);
+            if let Some(p) = usize::try_from(code).ok().and_then(|c| c.checked_add(8)) {
+                self.put(base, out, p);
+            }
         }
         for pos in ulebs.iter().filter_map(|&p| usize::try_from(p).ok()) {
             if let Some((code, end)) = uleb(base, pos) {
@@ -367,8 +369,11 @@ impl Anchors<'_> {
                 let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
                 if code != 0 && to != 0 {
                     self.pair(Some(code), Some(to));
-                    if let (Ok(code), Ok(to)) = (usize::try_from(code), usize::try_from(to)) {
-                        self.at(code + 8, to + 8);
+                    if let (Some(code), Some(to)) = (
+                        usize::try_from(code).ok().and_then(|c| c.checked_add(8)),
+                        usize::try_from(to).ok().and_then(|c| c.checked_add(8)),
+                    ) {
+                        self.at(code, to);
                     }
                 }
             });
@@ -376,11 +381,14 @@ impl Anchors<'_> {
         // Annotation directories: the class's set, then per field, method and parameter list
         // (keyed by kind and index).
         let entries = |data: &[u8], p: usize, f: &mut dyn FnMut(u64, usize)| -> Option<()> {
+            if p > data.len() {
+                return None;
+            }
             let mut q = p + 16;
             for k in 0..3 {
                 for _ in 0..at(data, p + 4 + 4 * k)? {
                     f((k as u64) << 32 | u64::from(u32_at(data, q)?), q + 4);
-                    q += 8;
+                    q = q.checked_add(8)?;
                 }
             }
             Some(())
@@ -866,6 +874,9 @@ impl Values<'_> {
             let (Some(kind), Some(count), Some(off)) = (u16_at(base, e), at(base, e + 4), at(base, e + 8)) else {
                 return;
             };
+            if off > base.len() {
+                continue;
+            }
             let mut p = off;
             for _ in 0..count {
                 let next = match kind {
@@ -876,8 +887,8 @@ impl Values<'_> {
                     }
                     0x2004 => self.annotation(p + 1, 0),
                     0x2005 => self.array(p, 0),
-                    0x2006 => self.directory(p.next_multiple_of(4)),
-                    0x1002 | 0x1003 if !self.maps.1.0.is_empty() => self.offsets(p.next_multiple_of(4)),
+                    0x2006 => self.directory((p + 3) & !3),
+                    0x1002 | 0x1003 if !self.maps.1.0.is_empty() => self.offsets((p + 3) & !3),
                     _ => None,
                 };
                 let Some(next) = next.filter(|&q| q <= base.len()) else { break };
@@ -1022,6 +1033,9 @@ fn uleb_into(out: &mut [u8], mut value: u32) {
 /// Calls `f` with the position and [`OPCODES`] entry of each instruction of the code item at
 /// `off` that has an index operand, skipping payloads.
 fn instructions(data: &[u8], off: usize, mut f: impl FnMut(usize, u8)) {
+    if off > data.len() {
+        return;
+    }
     let Some(units) = at(data, off + 12) else {
         return;
     };
@@ -1202,5 +1216,34 @@ mod tests {
             t.extend_from_slice(&bad);
             assert!(read_maps(&t, &d).is_err());
         }
+    }
+
+    /// Release review 1 SF-4: map-list and class-data offsets near `u32::MAX` must be treated as
+    /// out-of-bounds identically on 32-bit and 64-bit targets, never wrapping into `out[0..]`.
+    #[test]
+    fn remap_ignores_near_u32_max_offsets_without_wrapping() {
+        let mut d = vec![0u8; 0x300];
+        d[..8].copy_from_slice(b"dex\n035\0");
+        let put = |d: &mut [u8], at: usize, v: u32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        // One class_def whose class_data_off holds a method with code_off = 0xffff_fff8
+        // (would wrap code_off + 8 to 0 in move_tables and code_off + 12 to 4 in instructions on i686).
+        put(&mut d, 0x60, 1);
+        put(&mut d, 0x64, 0x80);
+        put(&mut d, 0x80 + 24, 0x100);
+        d[0x100..0x10a].copy_from_slice(&[0, 0, 1, 0, 0, 0, 0xf8, 0xff, 0xff, 0xff]);
+        d[0x10a] = 0x0f; // ULEB128 for 0xffff_fff8
+        // Map list at 0x200 with near-u32::MAX offsets for 0x2006 (directory), 0x1003 (offsets),
+        // and 0x0008 (method handle).
+        put(&mut d, 0x34, 0x200);
+        put(&mut d, 0x200, 3);
+        for (k, (kind, off)) in [(0x2006u32, 0xffff_fffdu32), (0x1003, 0xffff_fffd), (0x0008, 0xffff_fffc)].iter().enumerate() {
+            put(&mut d, 0x204 + 12 * k, *kind);
+            put(&mut d, 0x208 + 12 * k, 1);
+            put(&mut d, 0x20c + 12 * k, *off);
+        }
+        let ids = [vec![Some(1)], vec![Some(1)], vec![Some(1)], vec![Some(1)], vec![Some(1)]];
+        let maps = Maps(ids, Offsets(vec![(0, 0x1234)], Cell::new(0)));
+        let out = remap(&d, &maps);
+        assert_eq!(&out[..16], &d[..16], "header bytes must not be clobbered by wrapping offsets");
     }
 }

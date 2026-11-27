@@ -937,7 +937,11 @@ fn encode_stream_from(
     // Research (core round 33): the window and the rounds a window holds can be made small
     // (`NDT_STREAMWIN` bytes, `NDT_STREAMROUNDS`), so that a small base takes the located path.
     let base_window = crate::tune::get("STREAMWIN", options.lim().get(crate::limits::at::STREAM_WINDOW));
-    let span = base_window.max(crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW) * plan * segment);
+    let span = base_window.max(
+        crate::tune::get("STREAMROUNDS", ROUNDS_PER_WINDOW)
+            .saturating_mul(plan)
+            .saturating_mul(segment),
+    );
     let mut placer = Placer::new(base, span, total, cfg, threads);
     let mut head = Vec::new();
     segmented_header(&mut head, base.len() as u64, new_len);

@@ -929,9 +929,10 @@ impl<'a> Base<'a> {
     /// to follow.
     #[must_use]
     pub fn from_packed(plain: &'a [u8], tokens: Vec<u32>) -> Option<Self> {
-        u32::try_from(plain.len()).ok()?;
-        u32::try_from(tokens.len()).ok()?;
-        let bits = (tokens.len() * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
+        if plain.len() as u64 >= u64::from(u32::MAX) || tokens.len() as u64 >= u64::from(u32::MAX) {
+            return None;
+        }
+        let bits = (tokens.len().min(1 << 23) * 2).next_power_of_two().trailing_zeros().clamp(10, 24);
         let mut base = Self { plain, tokens, starts: Vec::new(), table: vec![0; 1 << bits], bits };
         let mut pos = 0usize;
         for j in 0..base.tokens.len() {
@@ -1833,8 +1834,9 @@ pub fn corrections_if(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays
 /// rather than the default 8 MiB: each try takes a whole pass over the stream.
 #[must_use]
 pub fn corrections_if_up_to(stream: &Stream, raw: &[u8], base: Option<&Base<'_>>, pays: &dyn Fn(usize) -> bool, full_try_max: usize) -> Option<Vec<u8>> {
-    // The corrections code a copy's length, not its code: such a stream cannot come back.
-    if stream.long_258 {
+    // The corrections code a copy's length, not its code: such a stream cannot come back,
+    // and hash-chain positions are stored as `at as u32 + 1`.
+    if stream.long_258 || stream.plain.len() as u64 >= u64::from(u32::MAX) {
         return None;
     }
     let dbg = crate::research_switch("NDCHOOSE");
@@ -2069,6 +2071,9 @@ pub fn rebuild_reusing_bounded<M>(
 where
     M: FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
 {
+    if plain.len() as u64 >= u64::from(u32::MAX) {
+        return Err(Error::Corrupt);
+    }
     let mut map = map;
     rebuild_inner(plain, corrections, base, max_out, piece, &mut map)
 }
@@ -2077,6 +2082,7 @@ where
 type MapAhead<'m> = dyn FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>> + 'm;
 
 /// [`rebuild_reusing_with`], one copy for every `map` (code size).
+#[inline(never)]
 #[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 fn rebuild_inner(
     plain: &[u8],

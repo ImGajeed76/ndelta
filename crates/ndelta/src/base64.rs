@@ -183,8 +183,9 @@ fn encode_chars(plain: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Writes the text of a run of `plain` laid out as `line`, `separator` and `padded` say.
+#[inline(never)]
 fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out: &mut Vec<u8>) {
-    let mut text = Vec::with_capacity(plain.len() / 3 * 4 + 4);
+    let mut text = Vec::with_capacity((plain.len() / 3).min(isize::MAX.cast_unsigned() / 4 - 1) * 4 + 4);
     encode_chars(plain, &mut text);
     if padded {
         text.resize(text.len().next_multiple_of(4), b'=');
@@ -604,6 +605,9 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
         let plain_end = gap_end.checked_add(plain).ok_or(Error::Corrupt)?;
         let bytes = expanded.get(at..plain_end).ok_or(Error::Corrupt)?;
         out.extend_from_slice(&bytes[..gap]);
+        if out.len().saturating_add((plain / 3).saturating_mul(4)) > h.new_len {
+            return Err(Error::Corrupt);
+        }
         write_run(&bytes[gap..], line, separator, padded, &mut out);
         if out.len() > h.new_len {
             return Err(Error::Corrupt);
