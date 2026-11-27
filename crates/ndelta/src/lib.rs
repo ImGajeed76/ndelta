@@ -1518,6 +1518,13 @@ impl Options {
         Self { switches: self.switches & !(3 << (2 * k)) | (2 + on as u16) << (2 * k), ..self }
     }
 
+    /// The options for the call-site layer's inner delta: neither layer the grammar refuses
+    /// below it (filter 14, filter 8), however deep. Its zeroed tables read as tables again, so
+    /// a container or base64 layer below coded them a second time (release review 2).
+    const fn below_call_sites(self) -> Self {
+        self.call_sites(false).codesign(false)
+    }
+
     /// Whether a layer switch is on: as asked, else `level_on` (the level's choice).
     #[cfg_attr(not(feature = "containers"), allow(dead_code))]
     pub(crate) const fn layer(switch: Option<bool>, level_on: bool) -> bool {
@@ -2333,7 +2340,7 @@ pub(crate) fn encode_one(base: &[u8], new: &[u8], options: Options) -> Vec<u8> {
         return delta;
     }
     if let Some(signed) = Signed::of(base, new, options)
-        && let Some(delta) = signed.encode(&mut new.to_vec(), options, |new| encode_inner(base, new, options))
+        && let Some(delta) = signed.encode(&mut new.to_vec(), options, |new| encode_inner(base, new, options.codesign(false)))
     {
         return delta;
     }
@@ -2415,7 +2422,7 @@ fn encode_inner_at(base: &[u8], new: &[u8], options: Options) -> Timed {
         for &(s, e) in &plan.2 {
             zeroed[s..e].fill(0);
         }
-        let inner = encode_rest(base, &zeroed, options);
+        let inner = encode_rest(base, &zeroed, options.below_call_sites());
         drop(zeroed);
         return with_call_sites(plan, inner, options);
     }
@@ -2518,7 +2525,7 @@ pub(crate) fn encode_mut(base: &mut [u8], new: &mut [u8], options: Options) -> V
         return delta;
     }
     if let Some(signed) = Signed::of(base, new, options)
-        && let Some(delta) = signed.encode(new, options, |new| encode_inner_mut(base, new, options))
+        && let Some(delta) = signed.encode(new, options, |new| encode_inner_mut(base, new, options.codesign(false)))
     {
         return delta;
     }
@@ -2545,7 +2552,7 @@ fn encode_inner_mut_at(base: &mut [u8], new: &mut [u8], options: Options) -> Tim
                 new[s..e].copy_from_slice(kept);
             }
         });
-        let inner = encode_rest_mut(base, &mut zeroed, options);
+        let inner = encode_rest_mut(base, &mut zeroed, options.below_call_sites());
         drop(zeroed);
         return with_call_sites(plan, inner, options);
     }
