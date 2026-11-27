@@ -280,8 +280,166 @@ pub(crate) mod malloc {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) const MALLOC_TUNE_MIN: u64 = 256 << 10;
 
-/// Windows' file mapping calls (kernel32), for [`Mapped`].
-#[cfg(windows)]
+/// Lock-free table of mapped view ranges `(start, len)` read by the Windows vectored exception
+/// handler without locking or allocating. Each slot carries a generation/state word (`seq`):
+/// low 2 bits `0` = FREE, `1` = WRITING, `2` = LIVE, `3` = REMOVING, upper bits = monotonic
+/// generation. Readers snapshot `seq`, read `(start, len)`, fence, and re-check `seq`, so a
+/// concurrent `remove` + `add` in the same slot can never tear `(start, len)`.
+#[cfg(any(test, all(windows, target_pointer_width = "64")))]
+mod views {
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence};
+
+    const SLOTS: usize = 16;
+    const STATE_MASK: usize = 3;
+    const FREE: usize = 0;
+    const LIVE: usize = 2;
+
+    struct Slot {
+        seq: AtomicUsize,
+        start: AtomicUsize,
+        len: AtomicUsize,
+    }
+
+    impl Slot {
+        const fn new() -> Self {
+            Self { seq: AtomicUsize::new(0), start: AtomicUsize::new(0), len: AtomicUsize::new(0) }
+        }
+    }
+
+    struct Chunk {
+        slots: [Slot; SLOTS],
+        next: AtomicPtr<Chunk>,
+    }
+
+    impl Chunk {
+        const fn new() -> Self {
+            Self { slots: [const { Slot::new() }; SLOTS], next: AtomicPtr::new(std::ptr::null_mut()) }
+        }
+    }
+
+    pub(super) struct ViewTable {
+        first: Chunk,
+    }
+
+    impl ViewTable {
+        pub(super) const fn new() -> Self {
+            Self { first: Chunk::new() }
+        }
+
+        fn chunks(&self) -> impl Iterator<Item = &Chunk> {
+            let mut at: *const Chunk = &raw const self.first;
+            std::iter::from_fn(move || {
+                // SAFETY: `at` is null, `&self.first`, or a leaked chunk that lives forever.
+                #[allow(unsafe_code)]
+                let chunk = unsafe { at.as_ref() }?;
+                at = chunk.next.load(Ordering::Acquire);
+                Some(chunk)
+            })
+        }
+
+        /// Records a mapped view (`start != 0`, `len != 0`), adding a chunk if every slot is taken.
+        pub(super) fn add(&self, start: usize, len: usize) {
+            loop {
+                for slot in self.chunks().flat_map(|c| c.slots.iter()) {
+                    let s = slot.seq.load(Ordering::Acquire);
+                    if s & STATE_MASK == FREE
+                        && slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                    {
+                        slot.start.store(start, Ordering::Relaxed);
+                        slot.len.store(len, Ordering::Relaxed);
+                        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                        return;
+                    }
+                }
+                let fresh: &'static mut Chunk = Box::leak(Box::new(Chunk::new()));
+                let mut tail = self.chunks().last().unwrap_or(&self.first);
+                while let Err(next) = tail.next.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                    // SAFETY: another thread linked a chunk in; it lives forever.
+                    #[allow(unsafe_code)]
+                    let next = unsafe { &*next };
+                    tail = next;
+                }
+            }
+        }
+
+        /// Forgets a view recorded by [`Self::add`].
+        pub(super) fn remove(&self, start: usize) {
+            for slot in self.chunks().flat_map(|c| c.slots.iter()) {
+                let s = slot.seq.load(Ordering::Acquire);
+                if s & STATE_MASK == LIVE
+                    && slot.start.load(Ordering::Relaxed) == start
+                    && slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                {
+                    slot.start.store(0, Ordering::Relaxed);
+                    slot.len.store(0, Ordering::Relaxed);
+                    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                    return;
+                }
+            }
+        }
+
+        /// Whether `address` lies inside any currently live view (lock-free, no allocation).
+        pub(super) fn contains(&self, address: usize) -> bool {
+            self.chunks().flat_map(|c| c.slots.iter()).any(|slot| loop {
+                let s1 = slot.seq.load(Ordering::Acquire);
+                if s1 & STATE_MASK != LIVE {
+                    return false;
+                }
+                let start = slot.start.load(Ordering::Relaxed);
+                let len = slot.len.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                let s2 = slot.seq.load(Ordering::Relaxed);
+                if s1 == s2 {
+                    return address.wrapping_sub(start) < len;
+                }
+            })
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn views_track_add_remove_and_concurrent_reuse_without_tearing() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        // Static so leaked overflow chunks (if any) outlive the test cleanly.
+        static TABLE: ViewTable = ViewTable::new();
+        for k in 0..SLOTS + 4 {
+            let start = 0x10_0000 + k * 0x1000;
+            TABLE.add(start, 0x400);
+            assert!(TABLE.contains(start));
+            assert!(TABLE.contains(start + 0x3ff));
+            assert!(!TABLE.contains(start + 0x400));
+        }
+        for k in 0..SLOTS + 4 {
+            let start = 0x10_0000 + k * 0x1000;
+            TABLE.remove(start);
+            assert!(!TABLE.contains(start));
+        }
+        // Concurrent slot reuse: one view is small at 0x20_0000..+0x100, the other is huge
+        // at 0x80_0000..+0x10_0000. A torn read pairing (0x20_0000, 0x10_0000) would falsely
+        // report 0x20_8000 as inside a view.
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut checks = 0u64;
+            while !reader_done.load(Ordering::Relaxed) {
+                assert!(!TABLE.contains(0x20_8000), "torn (start, len) observed after {checks} checks");
+                checks += 1;
+            }
+        });
+        for _ in 0..10_000 {
+            TABLE.add(0x20_0000, 0x100);
+            TABLE.remove(0x20_0000);
+            TABLE.add(0x80_0000, 0x10_0000);
+            TABLE.remove(0x80_0000);
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().expect("reader thread");
+    }
+}
+
+/// Windows' file mapping calls (kernel32), for 64-bit [`Mapped`].
+#[cfg(all(windows, target_pointer_width = "64"))]
 pub(crate) mod win {
     use std::ffi::c_void;
 
@@ -327,77 +485,18 @@ pub(crate) mod win {
     /// `EXCEPTION_ACCESS_VIOLATION` (Wine raises it for a mapping its host file shrank under).
     const ACCESS_VIOLATION: u32 = 0xC000_0005;
 
-    /// The views of input files now mapped, as start and length (0: free), for the handler to
-    /// tell a failed input page from any other fault: chunks of slots (one file, or every
-    /// version of a history), more added as needed and never freed, which the handler walks
-    /// without allocating or locking.
-    struct Views {
-        slots: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize); 16],
-        next: std::sync::atomic::AtomicPtr<Views>,
-    }
+    static VIEWS: super::views::ViewTable = super::views::ViewTable::new();
 
-    impl Views {
-        const fn new() -> Self {
-            Self {
-                slots: [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; 16],
-                next: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
-            }
-        }
-    }
-
-    static VIEWS: Views = Views::new();
-
-    /// The chunks of views, first to last.
-    fn views() -> impl Iterator<Item = &'static Views> {
-        let mut at: *const Views = &raw const VIEWS;
-        std::iter::from_fn(move || {
-            // SAFETY: `at` is null or a chunk that lives forever (`VIEWS`, or leaked).
-            #[allow(unsafe_code)]
-            let chunk = unsafe { at.as_ref() }?;
-            at = chunk.next.load(std::sync::atomic::Ordering::Acquire);
-            Some(chunk)
-        })
-    }
-
-    /// Records a mapped view (a chunk is added where every slot is taken).
+    /// Records a mapped view.
     pub(crate) fn add_view(start: usize, len: usize) {
-        use std::sync::atomic::Ordering;
-        loop {
-            for (s, l) in views().flat_map(|v| v.slots.iter()) {
-                if s.compare_exchange(0, start, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    l.store(len, Ordering::Release);
-                    return;
-                }
-            }
-            let fresh: &'static mut Views = Box::leak(Box::new(Views::new()));
-            let mut tail = views().last().unwrap_or(&VIEWS);
-            while let Err(next) = tail.next.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
-                #[allow(unsafe_code)]
-                // SAFETY: another thread linked a chunk in: it lives forever.
-                let next = unsafe { &*next };
-                tail = next;
-            }
-        }
+        VIEWS.add(start, len);
     }
 
     /// Forgets a view recorded by [`add_view`].
     pub(crate) fn remove_view(start: usize) {
-        use std::sync::atomic::Ordering;
-        for (s, l) in views().flat_map(|v| v.slots.iter()) {
-            if s.load(Ordering::Acquire) == start {
-                l.store(0, Ordering::Release);
-                s.store(0, Ordering::Release);
-            }
-        }
+        VIEWS.remove(start);
     }
 
-    fn in_view(address: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        views().flat_map(|v| v.slots.iter()).any(|(s, l)| {
-            let start = s.load(Ordering::Acquire);
-            start != 0 && address.wrapping_sub(start) < l.load(Ordering::Acquire)
-        })
-    }
     /// `STD_ERROR_HANDLE` (-12).
     const STD_ERROR: u32 = (-12i32).cast_unsigned();
 
@@ -405,20 +504,27 @@ pub(crate) mod win {
     /// so a mapped input cannot shrink as on Unix; reading one of its pages can still fail
     /// (a network share gone, a removed drive), which raises `EXCEPTION_IN_PAGE_ERROR`: the
     /// process would end with no message. Where the faulting address is in a mapped input,
-    /// this reports it and exits with status 1, as a failed read would; other exceptions go on
-    /// to the usual handling.
+    /// this removes temporary outputs, reports the error, and exits with status 1, as a failed
+    /// read would; other exceptions go on to the usual handling.
     extern "system" fn on_in_page_error(pointers: *const Pointers) -> i32 {
         const MESSAGE: &[u8] = b"ndelta: an input file could not be read (it changed, or its device or share failed)\n";
-        // SAFETY: Windows passes valid exception pointers to a vectored handler.
-        #[allow(unsafe_code)]
-        let record = unsafe { (*pointers).record };
-        // SAFETY: as above, the record they point to, valid during the call.
-        #[allow(unsafe_code)]
-        let record = unsafe { &*record };
-        let (code, parameters, address) = (record.code, record.parameters, record.information[1]);
-        if !matches!(code, IN_PAGE_ERROR | ACCESS_VIOLATION) || parameters < 2 || !in_view(address) {
+        if pointers.is_null() {
             return 0; // EXCEPTION_CONTINUE_SEARCH
         }
+        // SAFETY: `pointers` is non-null and valid during the vectored handler call.
+        #[allow(unsafe_code)]
+        let record = unsafe { (*pointers).record };
+        if record.is_null() {
+            return 0;
+        }
+        // SAFETY: `record` is non-null and valid during the vectored handler call.
+        #[allow(unsafe_code)]
+        let record = unsafe { &*record };
+        // Check exception code and parameter count before reading `information[1]`.
+        if !matches!(record.code, IN_PAGE_ERROR | ACCESS_VIOLATION) || record.parameters < 2 || !VIEWS.contains(record.information[1]) {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+        super::temps::remove_all();
         let mut written = 0u32;
         #[allow(clippy::cast_possible_truncation)]
         let length = MESSAGE.len() as u32;
@@ -457,13 +563,13 @@ pub(crate) mod win {
 
 /// A base file mapped copy-on-write: decoding may rewrite it in place (filters), and reading
 /// it into memory first took a fifth of a level 0 decode (zstd maps its base too). 64-bit Unix
-/// (`mmap`) and Windows (`MapViewOfFile` with `FILE_MAP_COPY`).
-#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+/// (`mmap`) and 64-bit Windows (`MapViewOfFile` with `FILE_MAP_COPY`).
+#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 pub(crate) struct Mapped {
     data: *mut u8,
     len: usize,
     /// The file mapping object behind the view.
-    #[cfg(windows)]
+    #[cfg(all(windows, target_pointer_width = "64"))]
     mapping: win::Handle,
 }
 
@@ -498,7 +604,7 @@ impl Mapped {
 
 }
 
-#[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+#[cfg(all(any(unix, windows), target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Mapped {
     fn bytes(&mut self) -> &mut [u8] {
@@ -508,7 +614,7 @@ impl Mapped {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Mapped {
     /// Maps `file`, `len` bytes long.
@@ -528,8 +634,10 @@ impl Mapped {
         if mapping.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: maps the whole file through the mapping object just made.
-        let data = unsafe { win::MapViewOfFile(mapping, win::FILE_MAP_COPY, 0, 0, 0) };
+        // SAFETY: maps `len` bytes through the mapping object just made; if the file shrank
+        // between `metadata()` and `CreateFileMappingW`, `MapViewOfFile` fails with null rather
+        // than returning a shorter view than `len`.
+        let data = unsafe { win::MapViewOfFile(mapping, win::FILE_MAP_COPY, 0, 0, len) };
         if data.is_null() {
             let error = io::Error::last_os_error();
             // SAFETY: closes the mapping object made above, which nothing else uses.
@@ -543,7 +651,7 @@ impl Mapped {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_pointer_width = "64"))]
 #[allow(unsafe_code)]
 impl Drop for Mapped {
     fn drop(&mut self) {
@@ -577,7 +685,7 @@ impl Drop for Mapped {
 /// An input: mapped from `MAP_MIN` bytes on (where possible), else read (stdin is read).
 pub(crate) enum Input {
     Read(Vec<u8>),
-    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
     Mapped(Mapped),
 }
 
@@ -586,7 +694,7 @@ impl Input {
     pub(crate) const fn how(&self) -> &'static str {
         match self {
             Self::Read(_) => "read",
-            #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+            #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
             Self::Mapped(_) => "mapped",
         }
     }
@@ -594,14 +702,14 @@ impl Input {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         match self {
             Self::Read(data) => data,
-            #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+            #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
             Self::Mapped(mapped) => mapped.bytes(),
         }
     }
 }
 
 /// Whether this target maps files of `MAP_MIN` bytes or more instead of reading them whole.
-pub(crate) const CAN_MAP: bool = cfg!(any(all(unix, target_pointer_width = "64"), windows));
+pub(crate) const CAN_MAP: bool = cfg!(all(any(unix, windows), target_pointer_width = "64"));
 
 /// Files below this size are read: mapping them cost more than copying (documents of 20–70
 /// KB decoded 3% slower, 2026-10). Re-measured 2026-10-29 at level 2 (36 pairs, fonts, images,
@@ -616,7 +724,7 @@ pub(crate) const MAP_MIN: u64 = 64 << 10;
 /// The sink and the stream are trait objects, one type for every caller (stdin too): each
 /// generic decoder is built once (the CLI's binary +25 KB with one instance per type).
 pub(crate) fn decode_file(base: &mut [u8], file: &fs::File, sink: Box<dyn Write + '_>, options: ndelta::DecodeOptions) -> io::Result<u64> {
-    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
     {
         let meta = file.metadata()?;
         if meta.is_file() && meta.len() >= MAP_MIN {
@@ -648,7 +756,7 @@ pub(crate) fn open_input(path: &Path) -> io::Result<(fs::File, Option<u64>)> {
 
 /// The input `file` (`len` bytes if a regular file), mapped or read.
 pub(crate) fn input_from(file: &fs::File, len: Option<u64>) -> io::Result<Input> {
-    #[cfg(any(all(unix, target_pointer_width = "64"), windows))]
+    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
     if let Some(len) = len.filter(|&len| len >= MAP_MIN) {
         return Mapped::from_file(file, len).map(Input::Mapped);
     }
@@ -883,27 +991,86 @@ pub(crate) mod temps {
 }
 
 /// Windows: the temporary outputs now being written, removed by a console control handler
-/// (Ctrl+C, Ctrl+Break, the console closed), which Windows runs on a thread of its own.
+/// (Ctrl+C, Ctrl+Break, the console closed) or by `win::on_in_page_error`. Lock-free fixed
+/// UTF-16 slots (`DeleteFileW`) so the vectored exception handler can clean up without locking
+/// or allocating.
 #[cfg(windows)]
 pub(crate) mod temps {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::cell::UnsafeCell;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
-    static LIVE: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const SLOTS: usize = 16;
+    const LEN: usize = 4096;
+    const FREE: u8 = 0;
+    const WRITING: u8 = 1;
+    const LIVE: u8 = 2;
+    const UNLINKING: u8 = 3;
+
+    struct Chunk {
+        state: [AtomicU8; SLOTS],
+        paths: [UnsafeCell<[u16; LEN]>; SLOTS],
+        next: AtomicPtr<Chunk>,
+    }
+
+    // SAFETY: a slot's UTF-16 buffer is written only by the thread that claimed it
+    // (FREE -> WRITING), and read by `remove_all` only after moving it LIVE -> UNLINKING (so
+    // `remove`, which only frees LIVE slots, cannot release it while `DeleteFileW` reads it).
+    #[allow(unsafe_code)]
+    unsafe impl Sync for Chunk {}
+
+    impl Chunk {
+        #[allow(clippy::large_stack_arrays)]
+        const fn new() -> Self {
+            Self {
+                state: [const { AtomicU8::new(FREE) }; SLOTS],
+                paths: [const { UnsafeCell::new([0; LEN]) }; SLOTS],
+                next: AtomicPtr::new(std::ptr::null_mut()),
+            }
+        }
+    }
+
+    static FIRST: Chunk = Chunk::new();
+
+    fn chunks() -> impl Iterator<Item = &'static Chunk> {
+        let mut at: *const Chunk = &raw const FIRST;
+        std::iter::from_fn(move || {
+            // SAFETY: `at` is null or a chunk that lives forever (`FIRST`, or leaked).
+            #[allow(unsafe_code)]
+            let chunk = unsafe { at.as_ref() }?;
+            at = chunk.next.load(Ordering::Acquire);
+            Some(chunk)
+        })
+    }
+
+    fn claim() -> (&'static Chunk, usize, usize) {
+        loop {
+            for (n, chunk) in chunks().enumerate() {
+                if let Some(k) = (0..SLOTS).find(|&k| chunk.state[k].compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok()) {
+                    return (chunk, k, n * SLOTS + k);
+                }
+            }
+            let fresh: &'static mut Chunk = Box::leak(Box::new(Chunk::new()));
+            let mut tail = chunks().last().unwrap_or(&FIRST);
+            while let Err(next) = tail.next.compare_exchange(std::ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+                // SAFETY: another thread linked a chunk in; it lives forever.
+                #[allow(unsafe_code)]
+                let next = unsafe { &*next };
+                tail = next;
+            }
+        }
+    }
 
     #[allow(unsafe_code)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn DeleteFileW(path: *const u16) -> i32;
     }
 
-    /// Records `path`: always an id here (the same signature as on Unix, where slots may run out).
-    #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn add(path: &Path) -> Option<usize> {
+    fn install() {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((id, path.to_path_buf()));
         ONCE.call_once(|| {
             // SAFETY: registers a handler with the signature Windows calls.
             #[allow(unsafe_code)]
@@ -911,18 +1078,53 @@ pub(crate) mod temps {
                 SetConsoleCtrlHandler(Some(on_ctrl), 1);
             }
         });
-        Some(id)
     }
 
-    pub(crate) fn remove(id: Option<usize>) {
-        if let Some(id) = id {
-            LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(k, _)| *k != id);
+    /// Records `path` as a NUL-terminated UTF-16 string and installs the console control
+    /// handler: its slot, if the path fits.
+    pub(crate) fn add(path: &Path) -> Option<usize> {
+        let mut units = [0u16; LEN];
+        let mut len = 0usize;
+        for u in path.as_os_str().encode_wide() {
+            if u == 0 || len + 1 >= LEN {
+                return None;
+            }
+            units[len] = u;
+            len += 1;
+        }
+        install();
+        let (chunk, k, slot) = claim();
+        // SAFETY: this thread claimed the slot (WRITING): no other thread writes it, and
+        // `remove_all` reads it only after taking it from LIVE to UNLINKING.
+        #[allow(unsafe_code)]
+        let buf = unsafe { &mut *chunk.paths[k].get() };
+        buf[..len].copy_from_slice(&units[..len]);
+        buf[len] = 0;
+        chunk.state[k].store(LIVE, Ordering::Release);
+        Some(slot)
+    }
+
+    pub(crate) fn remove(slot: Option<usize>) {
+        if let Some(n) = slot
+            && let Some(chunk) = chunks().nth(n / SLOTS)
+        {
+            let _ = chunk.state[n % SLOTS].compare_exchange(LIVE, FREE, Ordering::AcqRel, Ordering::Acquire);
         }
     }
 
+    /// Removes every recorded temporary file without locking or allocating.
     pub(crate) fn remove_all() {
-        for (_, path) in LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
-            let _ = std::fs::remove_file(path);
+        for chunk in chunks() {
+            for (k, state) in chunk.state.iter().enumerate() {
+                if state.compare_exchange(LIVE, UNLINKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    // SAFETY: this call owns LIVE -> UNLINKING, so `remove` cannot free the
+                    // slot and no thread can write `paths[k]` while `DeleteFileW` reads it.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        DeleteFileW(chunk.paths[k].get().cast::<u16>());
+                    }
+                }
+            }
         }
     }
 
