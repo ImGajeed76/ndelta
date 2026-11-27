@@ -1433,28 +1433,37 @@ mod review {
 
         #[test]
         fn sigterm_removes_the_temporary_file() {
-            use std::os::unix::process::ExitStatusExt;
+            use std::ffi::c_int;
+            use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+            #[allow(unsafe_code)]
+            unsafe extern "C" {
+                fn signal(signum: c_int, handler: usize) -> usize;
+            }
+
             let dir = scratch("sigterm");
             let base = dir.join("a");
             fs::write(&base, b"base data for signal test\n").unwrap();
             // The test runner itself may inherit SIG_IGN (for example SIGHUP under nohup or
             // a headless runner); reset the tested signals to SIG_DFL before exec so ndelta
             // installs its handler rather than preserving the runner's SIG_IGN.
-            let has_python = Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
             for (name, sig) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
-                let mut cmd = if has_python {
-                    let mut c = Command::new("python3");
-                    c.args([
-                        "-I",
-                        "-c",
-                        "import os, signal, sys\nfor s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGPIPE):\n signal.signal(s, signal.SIG_DFL)\nos.execv(sys.argv[1], sys.argv[1:])",
-                        env!("CARGO_BIN_EXE_ndelta"),
-                    ]);
-                    c.env_clear();
-                    c
-                } else {
-                    command()
+                let mut cmd = command();
+                let reset_signals = || {
+                    for s in [1, 2, 13, 15] {
+                        // SAFETY: `signal(s, SIG_DFL)` is async-signal-safe.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            signal(s, 0);
+                        }
+                    }
+                    Ok(())
                 };
+                // SAFETY: `reset_signals` calls only async-signal-safe `signal`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    cmd.pre_exec(reset_signals);
+                }
                 let mut child = cmd
                     .current_dir(&dir)
                     .args(["encode", "-vv", "a", "-", "-o", "out"])
@@ -1572,74 +1581,203 @@ mod review {
             assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o640);
         }
 
-        /// Runs `ndelta` attached to a fresh 80x24 PTY via `python3 -I`, sending `reply` once
-        /// `wait_for` appears (if non-empty). Returns `(exit_code, pty_output)`.
-        fn run_pty(args: &[&str], env: &[(&str, &str)], wait_for: &str, reply: &str) -> (i32, String) {
-            const DRIVER: &str = r#"
-import errno, fcntl, os, pty, select, struct, sys, termios
+        /// Opens a fresh 80x24 POSIX pseudoterminal `(master, slave)` pair with `FD_CLOEXEC`
+        /// on the master so child processes never keep the master open.
+        fn open_pty() -> (fs::File, fs::File) {
+            use std::ffi::{CStr, OsStr, c_char, c_int, c_ulong};
+            use std::os::fd::{AsRawFd, FromRawFd};
+            use std::os::unix::ffi::OsStrExt;
+            use std::sync::Mutex;
 
-wait_for = sys.argv[1].encode()
-reply = sys.argv[2].encode()
-n_env = int(sys.argv[3])
-child_env = {}
-for item in sys.argv[4:4 + n_env]:
-    k, v = item.split("=", 1)
-    child_env[k] = v
-cmd = sys.argv[4 + n_env:]
-
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-pid = os.fork()
-if pid == 0:
-    os.close(master)
-    os.setsid()
-    try:
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    except OSError:
-        pass
-    for fd in (0, 1, 2):
-        os.dup2(slave, fd)
-    if slave > 2:
-        os.close(slave)
-    os.execve(cmd[0], cmd, child_env)
-
-os.close(slave)
-buf = bytearray()
-sent = not reply
-while True:
-    if not sent and (not wait_for or wait_for in buf):
-        os.write(master, reply)
-        sent = True
-    r, _, _ = select.select([master], [], [], 5.0)
-    if not r:
-        break
-    try:
-        chunk = os.read(master, 4096)
-    except OSError as e:
-        if e.errno == errno.EIO:
-            break
-        raise
-    if not chunk:
-        break
-    buf.extend(chunk)
-os.close(master)
-_, status = os.waitpid(pid, 0)
-code = os.waitstatus_to_exitcode(status)
-sys.stdout.buffer.write(f"{code}\n".encode() + bytes(buf))
-"#;
-            let mut c = Command::new("python3");
-            c.env_clear();
-            c.args(["-I", "-c", DRIVER, wait_for, reply, &env.len().to_string()]);
-            for (k, v) in env {
-                c.arg(format!("{k}={v}"));
+            #[repr(C)]
+            struct Winsize {
+                rows: u16,
+                cols: u16,
+                x: u16,
+                y: u16,
             }
-            c.arg(env!("CARGO_BIN_EXE_ndelta"));
-            c.args(args);
-            let out = c.output().unwrap();
-            assert!(out.status.success(), "pty driver failed: {}", stderr(&out));
-            let text = String::from_utf8_lossy(&out.stdout);
-            let (code, rest) = text.split_once('\n').unwrap();
-            (code.parse().unwrap(), rest.to_owned())
+
+            #[allow(unsafe_code)]
+            unsafe extern "C" {
+                fn posix_openpt(flags: c_int) -> c_int;
+                fn grantpt(fd: c_int) -> c_int;
+                fn unlockpt(fd: c_int) -> c_int;
+                fn ptsname(fd: c_int) -> *const c_char;
+                fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+                fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+            }
+
+            const O_RDWR: c_int = 2;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            const O_NOCTTY: c_int = 0x2_0000;
+            #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
+            const O_NOCTTY: c_int = 0x0800;
+            #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
+            const O_NOCTTY: c_int = 0x8000;
+            #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
+            const O_NOCTTY: c_int = 0x0100;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+            const O_NOCTTY: c_int = 0x8000;
+
+            #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
+            const TIOCSWINSZ: c_ulong = 0x5414;
+            #[cfg(any(not(any(target_os = "linux", target_os = "android")), target_arch = "powerpc", target_arch = "powerpc64", target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))]
+            const TIOCSWINSZ: c_ulong = 0x8008_7467;
+
+            const F_SETFD: c_int = 2;
+            const FD_CLOEXEC: c_int = 1;
+
+            // `ptsname` returns a pointer to static storage, so serialize opening the pair.
+            static PTY_OPEN: Mutex<()> = Mutex::new(());
+            let (master, slave) = {
+                let _lock = PTY_OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                // SAFETY: opens a new pseudoterminal master descriptor.
+                #[allow(unsafe_code)]
+                let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+                assert!(fd >= 0, "posix_openpt failed: {}", std::io::Error::last_os_error());
+                // SAFETY: `fd` is a freshly opened owned file descriptor.
+                #[allow(unsafe_code)]
+                let master = unsafe { fs::File::from_raw_fd(fd) };
+                // SAFETY: sets `FD_CLOEXEC` on our master fd so the child never inherits it.
+                #[allow(unsafe_code)]
+                let cloexec = unsafe { fcntl(master.as_raw_fd(), F_SETFD, FD_CLOEXEC) };
+                assert_eq!(cloexec, 0, "fcntl(FD_CLOEXEC) failed: {}", std::io::Error::last_os_error());
+                // SAFETY: valid PTY master fd.
+                #[allow(unsafe_code)]
+                let granted = unsafe { grantpt(master.as_raw_fd()) };
+                assert_eq!(granted, 0, "grantpt failed: {}", std::io::Error::last_os_error());
+                // SAFETY: valid PTY master fd.
+                #[allow(unsafe_code)]
+                let unlocked = unsafe { unlockpt(master.as_raw_fd()) };
+                assert_eq!(unlocked, 0, "unlockpt failed: {}", std::io::Error::last_os_error());
+                // SAFETY: valid PTY master fd; serialized by `PTY_OPEN`.
+                #[allow(unsafe_code)]
+                let name_ptr = unsafe { ptsname(master.as_raw_fd()) };
+                assert!(!name_ptr.is_null(), "ptsname failed: {}", std::io::Error::last_os_error());
+                // SAFETY: `ptsname` returned a non-null NUL-terminated path while `PTY_OPEN` is held.
+                #[allow(unsafe_code)]
+                let slave_bytes = unsafe { CStr::from_ptr(name_ptr) }.to_bytes().to_vec();
+                let slave_path = Path::new(OsStr::from_bytes(&slave_bytes));
+                let slave = fs::OpenOptions::new().read(true).write(true).open(slave_path).unwrap();
+                (master, slave)
+            };
+
+            let ws = Winsize { rows: 24, cols: 80, x: 0, y: 0 };
+            // SAFETY: `TIOCSWINSZ` reads one `Winsize` from the pointer given.
+            #[allow(unsafe_code)]
+            let sized = unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, &raw const ws) };
+            assert_eq!(sized, 0, "ioctl(TIOCSWINSZ) failed: {}", std::io::Error::last_os_error());
+            (master, slave)
+        }
+
+        /// Runs `ndelta` attached to a fresh 80x24 POSIX PTY, sending `reply` once `wait_for`
+        /// appears (if non-empty) and reading until the child exits (EOF / EIO on the master).
+        /// A generous upper bound acts only as a hang guard that fails loudly.
+        fn run_pty(args: &[&str], env: &[(&str, &str)], wait_for: &str, reply: &str) -> (i32, String) {
+            use std::ffi::{c_int, c_short};
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            use std::time::{Duration, Instant};
+
+            #[repr(C)]
+            struct PollFd {
+                fd: c_int,
+                events: c_short,
+                revents: c_short,
+            }
+
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+            type Nfds = std::ffi::c_uint;
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+            type Nfds = std::ffi::c_ulong;
+
+            #[allow(unsafe_code)]
+            unsafe extern "C" {
+                fn setsid() -> c_int;
+                fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+            }
+
+            const POLLIN: c_short = 1;
+            const EIO: i32 = 5;
+
+            let (mut master, slave) = open_pty();
+            let slave_in = slave.try_clone().unwrap();
+            let slave_out = slave.try_clone().unwrap();
+            let mut c = command();
+            for &(k, v) in env {
+                c.env(k, v);
+            }
+            let detach = || {
+                // SAFETY: `setsid` is async-signal-safe.
+                #[allow(unsafe_code)]
+                unsafe {
+                    setsid();
+                }
+                Ok(())
+            };
+            // SAFETY: `detach` calls only async-signal-safe `setsid`.
+            #[allow(unsafe_code)]
+            unsafe {
+                c.pre_exec(detach);
+            }
+            let mut child = c
+                .args(args)
+                .stdin(Stdio::from(slave_in))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::from(slave))
+                .spawn()
+                .unwrap();
+            // Drop `c` now so the parent closes its copies of the slave PTY descriptors and
+            // `master` observes EOF / EIO as soon as the child exits.
+            drop(c);
+
+            let mut buf = Vec::new();
+            let mut sent = reply.is_empty();
+            // Generous hang guard only; normal runs end as soon as the child exits (EOF / EIO).
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                if !sent && (wait_for.is_empty() || String::from_utf8_lossy(&buf).contains(wait_for)) {
+                    master.write_all(reply.as_bytes()).unwrap();
+                    sent = true;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "PTY child hung for 60s (args={args:?}, wait_for={wait_for:?}, sent={sent}): {:?}",
+                        String::from_utf8_lossy(&buf)
+                    );
+                }
+                let timeout_ms = c_int::try_from(remaining.as_millis()).unwrap_or(c_int::MAX).max(1);
+                let mut pfd = PollFd { fd: master.as_raw_fd(), events: POLLIN, revents: 0 };
+                // SAFETY: `pfd` points to one valid `PollFd` for our open master fd.
+                #[allow(unsafe_code)]
+                let ready = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
+                if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    panic!("poll on PTY master failed: {err}");
+                }
+                if ready == 0 {
+                    continue;
+                }
+                let mut chunk = [0u8; 4096];
+                match master.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.raw_os_error() == Some(EIO) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("read from PTY master failed: {e}"),
+                }
+            }
+            drop(master);
+            let status = child.wait().unwrap();
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            assert!(sent, "PTY child exited before {wait_for:?} appeared (status={status:?}): {text:?}");
+            (status.code().unwrap_or(-1), text)
         }
 
         #[test]
@@ -1917,18 +2055,79 @@ mod docs {
 }
 
 /// A named pipe at `dir/name` giving `data` once to its first reader (a thread writes it).
+/// On [`Self::finish`] (or `Drop`), opens the read end non-blocking if the writer is still waiting
+/// in `open(O_WRONLY)` so a regression that exits before opening the FIFO fails with a clear
+/// assertion instead of hanging on `join()`.
 #[cfg(unix)]
-fn fifo(dir: &Path, name: &str, data: Vec<u8>) -> (PathBuf, std::thread::JoinHandle<()>) {
-    let path = dir.join(name);
-    assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
-    let at = path.clone();
-    let writer = std::thread::spawn(move || {
-        // The reader may stop early (a refusal): a broken pipe is fine.
-        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&at) {
-            let _ = f.write_all(&data);
+struct Fifo {
+    path: PathBuf,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    writer: Option<std::thread::JoinHandle<bool>>,
+}
+
+#[cfg(unix)]
+impl Fifo {
+    fn new(dir: &Path, name: &str, data: Vec<u8>) -> Self {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let path = dir.join(name);
+        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let at = path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let writer = std::thread::spawn(move || {
+            if stop.load(Ordering::Acquire) {
+                return false;
+            }
+            // The reader may stop early (a refusal) or never open the FIFO on a regression.
+            match fs::OpenOptions::new().write(true).open(&at) {
+                Ok(mut f) => !stop.load(Ordering::Acquire) && f.write_all(&data).is_ok(),
+                Err(_) => false,
+            }
+        });
+        Self { path, cancel, writer: Some(writer) }
+    }
+
+    fn arg(&self) -> std::ffi::OsString {
+        self.path.clone().into_os_string()
+    }
+
+    fn finish(mut self) -> bool {
+        self.drain_and_join()
+    }
+
+    fn drain_and_join(&mut self) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::atomic::Ordering;
+
+        #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")))]
+        const O_NONBLOCK: i32 = 0x0080;
+        #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
+        const O_NONBLOCK: i32 = 0x4000;
+        #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6", target_arch = "sparc", target_arch = "sparc64"))))]
+        const O_NONBLOCK: i32 = 0x0800;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+
+        let Some(handle) = self.writer.take() else { return false };
+        self.cancel.store(true, Ordering::Release);
+        // If the child exited without opening the FIFO, the writer is blocked in open(O_WRONLY);
+        // opening the read end with O_NONBLOCK unblocks it immediately so join() never hangs.
+        while !handle.is_finished() {
+            let _ = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&self.path);
+            std::thread::yield_now();
         }
-    });
-    (path, writer)
+        handle.join().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Fifo {
+    fn drop(&mut self) {
+        if self.writer.is_some() {
+            let _ = self.drain_and_join();
+        }
+    }
 }
 
 /// Inputs that are pipes (a FIFO, as `<(cmd)` gives) have no length to trust (0): they are read
@@ -1946,33 +2145,37 @@ fn pipes_are_read_to_their_end() {
     fs::write(dir.join("new"), &new).unwrap();
     let p = |name: &str| dir.join(name).into_os_string();
     // --stream from a pipe: refused, nothing written.
-    let (pipe, writer) = fifo(&dir, "new-stream", new.clone());
-    let o = ndelta(&["encode".into(), "--stream".into(), p("base"), pipe.into_os_string(), "-o".into(), p("streamed")]);
-    writer.join().unwrap();
+    let pipe = Fifo::new(&dir, "new-stream", new.clone());
+    let o = ndelta(&["encode".into(), "--stream".into(), p("base"), pipe.arg(), "-o".into(), p("streamed")]);
+    let _ = pipe.finish();
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert!(stderr(&o).contains("not from a pipe"), "{}", stderr(&o));
     assert!(!dir.join("streamed").exists());
     // NEW from a pipe: all of it, and its length reported.
-    let (pipe, writer) = fifo(&dir, "new-pipe", new.clone());
-    let o = ndelta(&["encode".into(), "--json".into(), p("base"), pipe.into_os_string(), "-o".into(), p("delta")]);
-    writer.join().unwrap();
+    let pipe = Fifo::new(&dir, "new-pipe", new.clone());
+    let o = ndelta(&["encode".into(), "--json".into(), p("base"), pipe.arg(), "-o".into(), p("delta")]);
+    let wrote_new = pipe.finish();
     assert!(o.status.success(), "{}", stderr(&o));
+    assert!(wrote_new, "encode did not read NEW FIFO to EOF: {}", stderr(&o));
     assert!(stdout(&o).contains(&format!("\"new_bytes\":{}", new.len())), "{}", stdout(&o));
     // DELTA from a pipe, with -vv (which reads a regular delta twice): decoded, and says pipe (not stdin).
     let delta = fs::read(dir.join("delta")).unwrap();
-    let (pipe, writer) = fifo(&dir, "delta-pipe", delta.clone());
-    let o = ndelta(&["decode".into(), "-vv".into(), p("base"), pipe.into_os_string(), "-o".into(), p("out")]);
-    writer.join().unwrap();
+    let pipe = Fifo::new(&dir, "delta-pipe", delta.clone());
+    let o = ndelta(&["decode".into(), "-vv".into(), p("base"), pipe.arg(), "-o".into(), p("out")]);
+    let wrote_delta = pipe.finish();
     assert!(o.status.success(), "{}", stderr(&o));
+    assert!(wrote_delta, "decode -vv did not read DELTA FIFO to EOF: {}", stderr(&o));
     assert!(stderr(&o).contains("from a pipe"), "{}", stderr(&o));
     assert_eq!(fs::read(dir.join("out")).unwrap(), new);
     // BASE and DELTA from pipes for info: both read to their end.
-    let (base_pipe, w1) = fifo(&dir, "base-pipe", base.clone());
-    let (delta_pipe, w2) = fifo(&dir, "info-delta-pipe", delta.clone());
-    let o = ndelta(&["info".into(), "--json".into(), base_pipe.into_os_string(), delta_pipe.into_os_string()]);
-    w1.join().unwrap();
-    w2.join().unwrap();
+    let base_pipe = Fifo::new(&dir, "base-pipe", base.clone());
+    let delta_pipe = Fifo::new(&dir, "info-delta-pipe", delta.clone());
+    let o = ndelta(&["info".into(), "--json".into(), base_pipe.arg(), delta_pipe.arg()]);
+    let wrote_base = base_pipe.finish();
+    let wrote_info_delta = delta_pipe.finish();
     assert!(o.status.success(), "{}", stderr(&o));
+    assert!(wrote_base, "info did not read BASE FIFO to EOF: {}", stderr(&o));
+    assert!(wrote_info_delta, "info did not read DELTA FIFO to EOF: {}", stderr(&o));
     assert!(stdout(&o).contains(&format!("\"rebuilds_bytes\":{}", new.len())), "{}", stdout(&o));
     // Non-regular output (/dev/null): writes in place without prompting or failing.
     let o = ndelta(&["decode".into(), p("base"), p("delta"), "-o".into(), "/dev/null".into()]);
