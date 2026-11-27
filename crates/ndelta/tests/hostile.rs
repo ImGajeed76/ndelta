@@ -88,9 +88,43 @@ fn layers_follow_the_grammar() {
         refused(b"", &with(head, &with(head, &core)), ndelta::Error::Corrupt);
     }
     refused(b"", &with(&[0x20, 14, 0, 0x20, 8, 0], &core), ndelta::Error::Corrupt);
-    // A simple filter wraps a core delta only (finding 11a: a reference inside gave NeedsEarlier
-    // to some entry points, Corrupt to others).
+    // Filter 14 wrapping a valid filter 8 (1 table over a 64-byte core delta) with a valid rows
+    // delta ([0] = 0 tables): only the grammar rule forbids filter 8 below filter 14 (DEC-02).
+    let padded_core = ndelta::encode(&b""[..], &[0u8; 64]);
+    let valid_signed = with(&[0x20, 8, 1, 0, 1, 0, 12], &padded_core);
+    assert_eq!(ndelta::decoded_len(0, &valid_signed), Ok(64));
+    assert!(decoded(b"", &valid_signed, ndelta::DecodeOptions::default()).is_ok());
+    let valid_rows = ndelta::encode(&b""[..], &[0u8]);
+    let mut f14_around_f8 = vec![0x20, 14];
+    varint(&mut f14_around_f8, valid_rows.len() as u64);
+    f14_around_f8.extend_from_slice(&valid_rows);
+    f14_around_f8.extend_from_slice(&valid_signed);
+    refused(b"", &f14_around_f8, ndelta::Error::Corrupt);
+    // A simple filter or word layer wraps a core delta only (finding 11a, DEC-04): also when
+    // nested inside an outer layer whose header declares its own length so `decoded_len` and
+    // `describe` rely on `layers::check_from`'s `core_only`.
     refused(b"", &[0x20, 8, 0, 0x20, 1, 0x04], ndelta::Error::Corrupt);
+    refused(b"", &with(&[0x20, 1], &valid_signed), ndelta::Error::Corrupt);
+    #[cfg(feature = "base64")]
+    {
+        // Valid base64 header: new_len=256 (0x80,0x02), count=1, gap=0, plain=192 (0xc0,0x01), line=0, code=0.
+        let b64_head = [0x70u8, 0x80, 0x02, 1, 0, 0xc0, 0x01, 0, 0];
+        let valid_base64 = with(&b64_head, &core);
+        assert_eq!(ndelta::decoded_len(0, &valid_base64), Ok(256));
+        refused(b"", &with(&[0x20, 1], &valid_base64), ndelta::Error::Corrupt);
+        refused(b"", &with(&b64_head, &with(&[0x20, 1], &valid_signed)), ndelta::Error::Corrupt);
+        #[cfg(feature = "fonts")]
+        {
+            let valid_font = with(&[0x80, 1, 0], &core);
+            assert_eq!(ndelta::decoded_len(0, &valid_font), Ok(1));
+            refused(b"", &with(&[0x20, 1], &valid_font), ndelta::Error::Corrupt);
+            refused(b"", &with(&b64_head, &with(&[0x20, 1], &valid_font)), ndelta::Error::Corrupt);
+            #[cfg(feature = "words")]
+            refused(b"", &with(&b64_head, &with(&[0xa0, 0], &valid_font)), ndelta::Error::Corrupt);
+        }
+        #[cfg(feature = "words")]
+        refused(b"", &with(&b64_head, &with(&[0xa0, 0], &valid_signed)), ndelta::Error::Corrupt);
+    }
 }
 
 /// A history reference wraps any delta but another history layer or reference, as the history

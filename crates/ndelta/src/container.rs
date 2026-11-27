@@ -3151,6 +3151,19 @@ mod tests {
         let (analysed, direct) = (delta(crate::Limits::new()), delta(crate::Limits::new().deflate_analysis_max(Some(0))));
         assert!(analysed.len() * 20 < direct.len(), "{} vs {}", analysed.len(), direct.len());
         assert_eq!(crate::decode(&base, &direct).unwrap(), target);
+        // `Options::corrections(false)` leaves non-zlib deflate streams compressed (ENC-10).
+        let has_corr = |d: &[u8]| d.first() == Some(&super::CONTAINER_SCAN_BYTE) && crate::read_varint(&d[1..]).unwrap().0 & super::Scan::CORRECT != 0;
+        let no_corr = crate::encode_with(&base, &target, crate::Options::level(3).corrections(false));
+        assert!(analysed.len() * 20 < no_corr.len(), "{} vs {}", analysed.len(), no_corr.len());
+        assert!(has_corr(&analysed));
+        assert!(!has_corr(&no_corr));
+        assert_eq!(crate::decode(&base, &no_corr).unwrap(), target);
+        // `Limits::corrections_full_max` reaches the corrections trial path and still round-trips.
+        for cap in [Some(0), Some(1 << 20), None] {
+            let capped = delta(crate::Limits::new().corrections_full_max(cap));
+            assert!(has_corr(&capped));
+            assert_eq!(crate::decode(&base, &capped).unwrap(), target);
+        }
     }
 
     // Streams made by miniz_oxide: rebuilt from corrections.

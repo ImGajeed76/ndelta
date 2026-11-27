@@ -461,6 +461,9 @@ mod tests {
         assert_eq!(Limits::new().xz_memory(Some(1 << 50)).get(at::XZ_MEMORY), ((1 << 32) - 2) << 10);
         assert_eq!(Limits::new().base64_share(Some(0)).get(at::BASE64_SHARE), 1);
         assert_eq!(Limits::new().base64_share(None).get(at::BASE64_SHARE), usize::MAX);
+        assert_eq!(Limits::new().corrections_full_max(Some(0)).get(at::CORRECTIONS_FULL_MAX), 0);
+        assert_eq!(Limits::new().corrections_full_max(Some(5000)).get(at::CORRECTIONS_FULL_MAX), 4096);
+        assert_eq!(Limits::new().corrections_full_max(None).get(at::CORRECTIONS_FULL_MAX), usize::MAX);
         assert!(!Limits::new().changed(at::XZ_MEMORY) && Limits::new().xz_memory(None).changed(at::XZ_MEMORY));
     }
 

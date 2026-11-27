@@ -4457,18 +4457,24 @@ mod tests {
         let mut new = base[6000..].to_vec();
         new.extend_from_slice(&base[..6000]);
         new.extend_from_slice(&text(2, 40));
-        for level in [5, 6] {
-            let delta = encode_one(&base, &new, Options::level(level).threads(1));
-            let (head, used) = read_varint(&delta).unwrap();
+        let is_mixed = |delta: &[u8]| {
+            let (head, used) = read_varint(delta).unwrap();
             let (layout, body) = (parse_header(head).0, &delta[used..]);
-            let mixed = if layout == LAYOUT_SEGMENTED {
+            if layout == LAYOUT_SEGMENTED {
                 segment_parts(base.len(), body, new.len()).unwrap().1.iter().any(|&(_, layout, body, _)| context_mixed(layout, body))
             } else {
                 context_mixed(layout, body)
-            };
-            assert_eq!(mixed, level == 6, "level {level}");
+            }
+        };
+        for level in [5, 6] {
+            let delta = encode_one(&base, &new, Options::level(level).threads(1));
+            assert_eq!(is_mixed(&delta), level == 6, "level {level}");
             assert_eq!(decode(&base, &delta).unwrap(), new);
         }
+        // `Options::cm(false)` turns context mixing off at level 6 (ENC-08).
+        let no_cm = encode_one(&base, &new, Options::level(6).threads(1).cm(false));
+        assert!(!is_mixed(&no_cm), "cm(false) must not emit context-mixed literals");
+        assert_eq!(decode(&base, &no_cm).unwrap(), new);
     }
 
     /// A segmented delta of `new` against `base` in segments of `1 << log` bytes, its first

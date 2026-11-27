@@ -571,6 +571,18 @@ pub(crate) mod tests {
                 }
             }
         }
+        // `Options::codesign(true/false)` overrides the level default (ENC-01).
+        let new = signed(6, 40, 24);
+        let l2_default = crate::encode_one(&base, &new, crate::Options::level(2));
+        let l2_forced = crate::encode_one(&base, &new, crate::Options::level(2).codesign(true));
+        assert_ne!(l2_default.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
+        assert_eq!(l2_forced.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
+        assert_eq!(crate::decode_one(&base, &l2_forced, usize::MAX).unwrap(), new);
+        let l5_default = crate::encode_one(&base, &new, crate::Options::level(5));
+        let l5_disabled = crate::encode_one(&base, &new, crate::Options::level(5).codesign(false));
+        assert_eq!(l5_default.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
+        assert_ne!(l5_disabled.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
+        assert_eq!(crate::decode_one(&base, &l5_disabled, usize::MAX).unwrap(), new);
     }
 
     #[test]
