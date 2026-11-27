@@ -193,8 +193,8 @@ impl<'b> Following<'b> {
     /// About how many bytes of `plain` following can take from the base: in its stretches
     /// equal to the base at one offset, the base's tokens but those whose copy reaches back
     /// before the stretch to other text, and after each start and each such copy the bytes a
-    /// parse takes to rejoin the base's ([`AGREE`] tokens of the base's average length, and
-    /// [`AHEAD`]). A hash every [`PROBE_STEP`] bytes where the texts differ (a stretch is
+    /// parse takes to rejoin the base's (`AGREE` tokens of the base's average length, and
+    /// `AHEAD`). A hash every `PROBE_STEP` bytes where the texts differ (a stretch is
     /// found from any token in it after a copy, then extended back) and a look at each token
     /// where they agree, against following a stream whose changes leave nothing to take (npm:
     /// 167 changes in a 190 KB tar, 94% deflated, as long as deflating all of it).

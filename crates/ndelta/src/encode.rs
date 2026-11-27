@@ -9159,7 +9159,7 @@ pub mod stats {
         OP_LOG.with(|l| l.borrow_mut().push((at, len, bits as f32)));
     }
 
-    /// Operations [`op_log`] recorded since the last call.
+    /// Operations `op_log` recorded since the last call.
     #[must_use]
     pub fn take_op_log() -> Vec<(u32, u32, f32)> {
         OP_LOG.with(|l| core::mem::take(&mut *l.borrow_mut()))

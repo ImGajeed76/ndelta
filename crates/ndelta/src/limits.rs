@@ -174,7 +174,7 @@ impl Limits {
         self.with(at::INDEX_BITS, Some(bits as u64))
     }
 
-    /// The stream encoder ([`encode_stream`](crate::encode_stream), and in-memory archives
+    /// The stream encoder (`encode_stream`, and in-memory archives
     /// past [`Limits::archive_stream_from`]) indexes a base up to `bytes` whole (default 2 GiB,
     /// at least 1 MiB; `None`: any base whole), and a larger one a window this large at a time
     /// around where the new data is: matches farther away are missed. The index takes memory in

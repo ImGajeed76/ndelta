@@ -258,7 +258,7 @@ struct Predictor<'a> {
 
 /// A guess of the predictor made ahead ([`rebuild_reusing_with`]): at `pos`, with the match
 /// `carry_in` carried there by lazy matching, the guess, its reason and the carry it leaves
-/// (`out_len`, 0 for none, and `out_match`). Matches packed by [`pack_match`].
+/// (`out_len`, 0 for none, and `out_match`). Matches packed by `pack_match`.
 #[derive(Clone, Copy, Debug)]
 pub struct Ahead {
     pos: u32,

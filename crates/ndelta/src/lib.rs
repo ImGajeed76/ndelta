@@ -945,7 +945,7 @@ impl DecodeOptions {
         Self { threads, ..self }
     }
 
-    /// The decoded bytes a stream decoder ([`decode_stream`] and the others writing as they
+    /// The decoded bytes a stream decoder (`decode_stream` and the others writing as they
     /// decode) holds ahead of its writing, beyond a segment a thread (default 64 MiB, at least a
     /// segment; `None`: a segment more a thread): they let threads that finish early go on while
     /// an earlier segment is still decoding, but each holds its output until it is written.

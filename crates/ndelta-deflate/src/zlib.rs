@@ -2,7 +2,7 @@
 //! raw deflate bytes as `deflateInit2` and `deflate(Z_FINISH)` with all input at once.
 //!
 //! Its window, hash chains, lazy matching and block ends follow `deflate.c`; the blocks are
-//! written by [`crate::trees`]. Output does not depend on how a zlib caller split its input
+//! written by `crate::trees`. Output does not depend on how a zlib caller split its input
 //! (zlib only searches with enough lookahead), so one call stands for any sequence of
 //! `Z_NO_FLUSH` calls ending in `Z_FINISH`. Level 0 is modelled with output buffers large
 //! enough for whole stored blocks.
@@ -45,7 +45,7 @@ impl Strategy {
 /// Whose deflate a stream is: zlib's, or that of GNU gzip (the `gzip` tool, levels 1–9),
 /// which zlib's came from: a 15-bit hash with memory level 9's blocks of up to 32,767 symbols,
 /// which also end early where gzip guesses that pays (every 4096 symbols, `trees::gzip_stop`),
-/// and with `--rsyncable` also after the symbol that holds a sync point ([`Rsync`]).
+/// and with `--rsyncable` also after the symbol that holds a sync point (`Rsync`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
     /// zlib 1.3.1.
@@ -258,7 +258,7 @@ where
 
 /// [`find_inflated_with`] and about the match candidates ([`chain_steps`]) deflating the stream
 /// with the settings tries: those of the check, of lazy settings on a long stream those of the
-/// first [`STEPS_PROBE`] bytes, scaled to the whole (the same for any `piece`).
+/// first `STEPS_PROBE` bytes, scaled to the whole (the same for any `piece`).
 pub fn find_inflated_counted<'a, M>(inflated: &'a Stream, stream: &[u8], piece: usize, map: M) -> Option<(Settings, u64)>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
