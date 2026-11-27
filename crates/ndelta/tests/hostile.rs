@@ -210,6 +210,65 @@ fn png_framing_fits_the_declared_length() {
     }
 }
 
+/// Container deltas enforce `max_output` (`LIM-06`) and refuse inconsistent manifests or
+/// over-expanding correction pieces (release review 1 RB-2; exact byte allocation bounds are
+/// measured in `tests/alloc_bounds.rs` without concurrent test noise).
+#[cfg(feature = "containers")]
+#[test]
+fn container_respects_max_output_and_manifest_bounds() {
+    // LIM-06: container declaring new_len > max_output returns Err(TooLarge) immediately.
+    let mut big_header = vec![0x40, 8];
+    for v in [2u64 << 20, 1, 0, 3, 0, 2] {
+        varint(&mut big_header, v);
+    }
+    big_header.extend_from_slice(&[0x50, 4, 0x80, 0x06, 0x67]);
+    for r in every(b"", &big_header, ndelta::DecodeOptions::default().max_output(1 << 20)) {
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+
+    // Valid 9-byte level-0 raw delta decoding to 128 MiB of zeros (literal 0x00 + trailing dist-1 copy).
+    let target = 128u64 << 20;
+    let mut path_a_inner = vec![0x50];
+    varint(&mut path_a_inner, target << 1);
+    path_a_inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
+
+    for (flags, new_len, plain, corr) in [
+        (8u64, 0u64, 0u64, 2u64),
+        (8 | 128, 0, 0, 2),
+        (8 | 128, 64, 0, 2),
+        (8 | 128, 64, target, 2),
+        (8 | 128, 64, 0, target),
+    ] {
+        let mut delta = vec![0x40];
+        varint(&mut delta, flags);
+        for v in [new_len, 1, 0, 3, plain, corr] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&path_a_inner);
+        for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(64)) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
+        }
+    }
+
+    #[cfg(feature = "corrections")]
+    {
+        let pieces = 64usize;
+        let corr = [1u8, 1, 0, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let body = ndelta::encode_with(b"", &corr.repeat(pieces), ndelta::Options::level(1));
+        let mut delta = vec![0x40, 16];
+        varint(&mut delta, (2 * pieces) as u64);
+        varint(&mut delta, pieces as u64);
+        for _ in 0..pieces {
+            delta.extend_from_slice(&[0, 5, 0]);
+            varint(&mut delta, corr.len() as u64);
+        }
+        delta.extend_from_slice(&body);
+        for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(2 * pieces)) {
+            assert_eq!(r, Err(ndelta::Error::Corrupt));
+        }
+    }
+}
+
 /// A thin x86-64 Mach-O image whose `__TEXT,__unwind_info` (40 bytes, version 1) has a
 /// one-entry first-level index (function offset 0, no page) whose LSDA index offset is `lsda`.
 fn macho_unwind_info(lsda: u32) -> Vec<u8> {

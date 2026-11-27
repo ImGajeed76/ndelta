@@ -463,6 +463,16 @@ impl Kind {
     const fn corrected(self) -> bool {
         matches!(self, Self::Corrected | Self::CorrectedPng | Self::Followed | Self::FollowedPng)
     }
+
+    /// Minimum bytes a valid rebuilt stream of this kind occupies in the output.
+    const fn min_stream_len(self) -> usize {
+        match self {
+            Self::Xz => 32,
+            Self::Zstd => 5,
+            Self::Png | Self::ZlibPng | Self::CorrectedPng | Self::FollowedPng => 20,
+            Self::Deflate | Self::Zlib | Self::ZlibFollowed | Self::Corrected | Self::Followed => 2,
+        }
+    }
 }
 
 /// A compressed stream in the data: where its compressed bytes are, and its plain text.
@@ -2307,16 +2317,16 @@ fn recipe_for(these: &[u8], plain: usize) -> Option<Recipe> {
 }
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
-/// new data of `new_len` bytes (12 for each chunk at least).
-fn png_rebuild(plain: &[u8], these: &[u8], new_len: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+/// new data of `max_out` remaining bytes (12 for each chunk at least).
+fn png_rebuild(plain: &[u8], these: &[u8], max_out: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
     let mut pos = 0;
-    let sizes = read_idat_sizes(these, &mut pos, new_len / 12).ok()?;
+    let sizes = read_idat_sizes(these, &mut pos, max_out / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
     let data = these.get(pos + 2..)?;
     let deflate = if zlib {
         zlib_rebuild(plain, recipe_for(data, plain.len())?, crate::decode_cores())
     } else {
-        corrections_rebuild(plain, data, base)?
+        corrections_rebuild(plain, data, base, max_out.saturating_sub(18))?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
@@ -2378,10 +2388,10 @@ fn followed_stream(kind: Kind, these: &[u8]) -> Option<usize> {
     usize::try_from(read_varint_at(these, &mut 0).ok()?).ok()
 }
 
-/// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in new data of
-/// `new_len` bytes), with the base and where its streams are for those that guess from one
-/// (`places` has a [`Place`] for each).
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
+/// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in up to
+/// `max_out` output bytes), with the base and where its streams are for those that guess from
+/// one (`places` has a [`Place`] for each).
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], max_out: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add(
         "cont",
@@ -2415,10 +2425,10 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], new_len: usize, (base,
         None => None,
     };
     match kind {
-        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, new_len, kind == Kind::ZlibPng, follow.as_ref()),
+        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, max_out, kind == Kind::ZlibPng, follow.as_ref()),
         Kind::Zlib => Some(zlib_rebuild(plain, recipe_for(these, plain.len())?, crate::decode_cores())),
-        Kind::Corrected => corrections_rebuild(plain, these, None),
-        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref()),
+        Kind::Corrected => corrections_rebuild(plain, these, None, max_out),
+        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref(), max_out),
         _ => None,
     }
 }
@@ -2480,18 +2490,24 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
     ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
 }
 
-/// A deflate stream rebuilt from its plain text and corrections (guessing from `base`); a
-/// large one with the guesses made ahead on all decode threads (the same bytes).
-fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+/// A deflate stream rebuilt from its plain text and corrections (guessing from `base`), capped
+/// at `max_out` bytes; a large one with the guesses made ahead on all decode threads.
+fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>, max_out: usize) -> Option<Vec<u8>> {
     #[cfg(feature = "corrections")]
     {
         let threads = crate::decode_cores();
-        if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
-            let piece = plain.len().div_ceil(threads);
-            return correct::rebuild_reusing_with(plain, corrections, base, piece, |n, f| crate::parallel(n, threads, f)).ok();
-        }
+        let piece = if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
+            plain.len().div_ceil(threads)
+        } else {
+            usize::MAX
+        };
+        correct::rebuild_reusing_bounded(plain, corrections, base, max_out, piece, |n, f| crate::parallel(n, threads, f)).ok()
     }
-    correct::rebuild_reusing(plain, corrections, base).ok()
+    #[cfg(not(feature = "corrections"))]
+    {
+        let _ = (plain, corrections, base, max_out);
+        None
+    }
 }
 
 /// Streams of at least this many plain bytes are deflated in pieces ([`zlib_rebuild`]).
@@ -2672,6 +2688,48 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
     Ok(manifest)
 }
 
+/// Validates `manifest` against `new_len` and `scan`, returning `(stream_budget, corrections_len,
+/// body_limit)`: the output bytes left for rebuilt streams + tail, the total rebuilding metadata
+/// bytes, and the maximum valid decoded inner body length.
+fn manifest_bounds(scan: Scan, new_len: usize, manifest: &[Entry]) -> Result<(usize, usize, usize), Error> {
+    let (_, max_plain) = limits(scan);
+    let (mut gaps, mut min_streams, mut total_plain, mut corrections_len) = (0usize, 0usize, 0usize, 0usize);
+    let (mut has_xz, mut has_zstd) = (false, false);
+    for &(gap, kind, plain, correction) in manifest {
+        gaps = gaps.checked_add(gap).ok_or(Error::Corrupt)?;
+        min_streams = min_streams.checked_add(kind.min_stream_len()).ok_or(Error::Corrupt)?;
+        total_plain = total_plain.checked_add(plain).ok_or(Error::Corrupt)?;
+        corrections_len = corrections_len.checked_add(correction).ok_or(Error::Corrupt)?;
+        has_xz |= kind == Kind::Xz;
+        has_zstd |= kind == Kind::Zstd;
+    }
+    let stream_budget = new_len.checked_sub(gaps).ok_or(Error::Corrupt)?;
+    if min_streams > stream_budget {
+        return Err(Error::Corrupt);
+    }
+    // Plain text cannot exceed the format's maximum expansion of the compressed bytes available
+    // (RFC 1951 deflate: 1032:1; zstd RLE: 128 KiB / 4 B; xz/LZMA2: 2 MiB / 5 B after 32 B framing),
+    // nor the scan's cap; rebuilding metadata stays proportional to the streams it replaces.
+    let plain_cap = if has_xz {
+        (stream_budget.saturating_sub(32) / 5).saturating_mul(2 << 20).max(stream_budget)
+    } else if has_zstd {
+        stream_budget.saturating_mul(32_768)
+    } else {
+        stream_budget.saturating_mul(1032)
+    }
+    .min(max_plain);
+    let corr_cap = stream_budget.saturating_mul(2).saturating_add(manifest.len().saturating_mul(64));
+    if total_plain > plain_cap || corrections_len > corr_cap {
+        return Err(Error::Corrupt);
+    }
+    let body_limit = (new_len - min_streams)
+        .checked_add(total_plain)
+        .and_then(|n| n.checked_add(corrections_len))
+        .ok_or(Error::Corrupt)?
+        .min(max_plain.saturating_add(new_len));
+    Ok((stream_budget, corrections_len, body_limit))
+}
+
 /// [`decode`] after the header: `body` is the inner delta.
 fn decode_body(
     base: &[u8],
@@ -2679,6 +2737,7 @@ fn decode_body(
     body: &[u8],
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
+    let (stream_budget, corrections_len, body_limit) = manifest_bounds(scan, new_len, manifest)?;
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
     let xz_memory = crate::asked_xz_memory();
@@ -2695,13 +2754,8 @@ fn decode_body(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    // The same bound as the scan's (`Scan::big` raises it).
-    let (_, max_plain) = limits(scan);
-    let body = crate::decode_one_mut(&mut base_plain, body, max_plain.saturating_add(new_len))?;
-    let corrections_len = manifest
-        .iter()
-        .try_fold(0usize, |sum, m| sum.checked_add(m.3))
-        .ok_or(Error::Corrupt)?;
+    let body = crate::decode_one_mut(&mut base_plain, body, body_limit)
+        .map_err(|e| if e == Error::TooLarge { Error::Corrupt } else { e })?;
     let split = body
         .len()
         .checked_sub(corrections_len)
@@ -2734,8 +2788,29 @@ fn decode_body(
     if least.is_none_or(|n| n > new_len) {
         return Err(Error::Corrupt);
     }
+    let budget = core::sync::atomic::AtomicUsize::new(stream_budget - (split - at));
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
-        rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), new_len, (base, &base_places), (threads, xz_memory))
+        use core::sync::atomic::Ordering::Relaxed;
+        let left = budget.load(Relaxed);
+        if left < kind.min_stream_len() {
+            return None;
+        }
+        let Some(out) = rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), left, (base, &base_places), (threads, xz_memory)) else {
+            budget.store(0, Relaxed);
+            return None;
+        };
+        let mut rem = budget.load(Relaxed);
+        loop {
+            let Some(next) = rem.checked_sub(out.len()) else {
+                budget.store(0, Relaxed);
+                return None;
+            };
+            match budget.compare_exchange_weak(rem, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(cur) => rem = cur,
+            }
+        }
+        Some(out)
     });
     drop(base_places);
     drop(base_plain);

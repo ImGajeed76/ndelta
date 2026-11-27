@@ -2049,8 +2049,28 @@ pub fn rebuild_reusing_with<M>(plain: &[u8], corrections: &[u8], base: Option<&B
 where
     M: FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
 {
+    rebuild_reusing_bounded(plain, corrections, base, usize::MAX, piece, map)
+}
+
+/// As [`rebuild_reusing_with`], stopping with [`Error::Corrupt`] if the rebuilt stream exceeds
+/// `max_out` bytes.
+///
+/// # Errors
+/// As [`rebuild_reusing`], or [`Error::Corrupt`] if output exceeds `max_out`.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+pub fn rebuild_reusing_bounded<M>(
+    plain: &[u8],
+    corrections: &[u8],
+    base: Option<&Base<'_>>,
+    max_out: usize,
+    piece: usize,
+    map: M,
+) -> Result<Vec<u8>, Error>
+where
+    M: FnMut(usize, &(dyn Fn(usize) -> Vec<Ahead> + Sync)) -> Vec<Vec<Ahead>>,
+{
     let mut map = map;
-    rebuild_inner(plain, corrections, base, piece, &mut map)
+    rebuild_inner(plain, corrections, base, max_out, piece, &mut map)
 }
 
 /// How [`rebuild_reusing_with`] runs the pieces' guesses.
@@ -2062,6 +2082,7 @@ fn rebuild_inner(
     plain: &[u8],
     corrections: &[u8],
     base: Option<&Base<'_>>,
+    max_out: usize,
     piece: usize,
     map: &mut MapAhead<'_>,
 ) -> Result<Vec<u8>, Error> {
@@ -2118,6 +2139,9 @@ fn rebuild_inner(
             w.put(padding, pad as u32);
             w.align();
             let bytes = plain.get(pos..pos + len).ok_or(Error::Corrupt)?;
+            if w.out.len().saturating_add(4).saturating_add(len) > max_out {
+                return Err(Error::Corrupt);
+            }
             #[allow(clippy::cast_possible_truncation)]
             {
                 w.out.extend_from_slice(&(len as u16).to_le_bytes());
@@ -2205,6 +2229,9 @@ fn rebuild_inner(
                 put_tokens(&mut w, &tokens, &codes_of(ll), ll, &codes_of(dl), dl)?;
             }
         }
+        if w.out.len() > max_out {
+            return Err(Error::Corrupt);
+        }
         if last {
             break;
         }
@@ -2220,7 +2247,7 @@ fn rebuild_inner(
     #[allow(clippy::cast_possible_truncation)]
     w.put(tail, pad as u32);
     w.align();
-    if !d.ended() {
+    if w.out.len() > max_out || !d.ended() {
         return Err(Error::Corrupt);
     }
     Ok(w.out)
@@ -2518,5 +2545,24 @@ mod tests {
         let _ = rebuild_reusing(&new, &c, Base::new(&other).as_ref());
         // Without its base, a stream's corrections are as before.
         assert_eq!(corrections_reusing(&stream, &raw, None), Some(plain));
+    }
+
+    #[test]
+    fn rebuild_reusing_bounded_stops_at_limit() {
+        // 400 empty stored blocks + final empty fixed block -> 2002 bytes decompressing to b"".
+        let mut raw = [0x00u8, 0x00, 0x00, 0xff, 0xff].repeat(400);
+        raw.extend_from_slice(&[0x03, 0x00]);
+        let stream = inflate_tokens(&raw, 1024).expect("inflates");
+        assert!(stream.plain.is_empty());
+        let c = corrections_inflated(&stream, &raw).expect("corrections");
+        assert_eq!(rebuild_reusing_bounded(b"", &c, None, raw.len(), usize::MAX, |_, _| Vec::new()), Ok(raw.clone()));
+        assert_eq!(
+            rebuild_reusing_bounded(b"", &c, None, raw.len() - 1, usize::MAX, |_, _| Vec::new()),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(
+            rebuild_reusing_bounded(b"", &c, None, 64, usize::MAX, |_, _| Vec::new()),
+            Err(Error::Corrupt)
+        );
     }
 }
