@@ -442,6 +442,12 @@ mod tests {
             .collect();
         let mut out = Vec::new();
         encode(&text, &mut out);
+        // Invalid mode byte is always Corrupt.
+        let mut bad_mode = out.clone();
+        bad_mode[0] = 0xff;
+        assert_eq!(decode(&bad_mode, &mut 0, text.len()), Err(Error::Corrupt));
+        // Empty input is Truncated.
+        assert_eq!(decode(&[], &mut 0, text.len()), Err(Error::Truncated));
         let mut state = 9u64;
         for _ in 0..3000 {
             let mut bad = out.clone();
@@ -451,9 +457,14 @@ mod tests {
             let i = (state >> 33) as usize % bad.len();
             bad[i] ^= 1 << (state % 8);
             let mut pos = 0;
-            let _ = decode(&bad, &mut pos, text.len());
+            if let Ok(got) = decode(&bad, &mut pos, text.len()) {
+                assert_ne!(got, text, "flipped byte {i} decoded unchanged");
+            }
             let mut pos = 0;
-            let _ = decode(&bad[..i], &mut pos, text.len());
+            assert!(
+                decode(&bad[..i], &mut pos, text.len()).is_err(),
+                "strict prefix of length {i} must fail"
+            );
         }
     }
 }

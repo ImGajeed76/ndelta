@@ -139,10 +139,6 @@ fn unrelated_and_repetitive() {
     let mut rng = Rng(5);
     let base = text(&mut rng, 30000);
     let new = text(&mut rng, 30000);
-    if std::env::var_os("DUMP").is_some() {
-        std::fs::write("./u.base", &base).unwrap();
-        std::fs::write("./u.new", &new).unwrap();
-    }
     check(&base, &new);
     check(&base, &vec![b'x'; 70000]);
     check(&vec![0; 1000], &vec![0; 100_000]);
@@ -171,7 +167,7 @@ fn garbage_never_panics() {
         }
         let _ = ndelta::decode(&base, &bad);
         let cut = rng.below(delta.len());
-        let _ = ndelta::decode(&base, &delta[..cut]);
+        assert!(ndelta::decode(&base, &delta[..cut]).is_err(), "truncated at {cut}");
     }
     let junk = bytes(&mut rng, 300);
     let _ = ndelta::decode(&base, &junk);
@@ -236,7 +232,7 @@ fn binary_literals_follow_the_byte_two_before() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -278,7 +274,11 @@ fn relocated_addresses_become_small_differences() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        let cut = rng.below(delta.len());
+        if let Ok(out) = ndelta::decode(&base, &delta[..cut]) {
+            assert_eq!(out.len(), new.len(), "truncated at {cut}");
+            assert_ne!(out, new, "strict prefix {cut} decoded unchanged");
+        }
     }
 }
 
@@ -417,7 +417,7 @@ fn arm64_branches_across_an_insertion() {
             let i = rng.below(bad.len());
             bad[i] ^= 1 << (rng.next() % 8);
             let _ = ndelta::decode(&base, &bad);
-            let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+            assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
         }
     }
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
@@ -426,7 +426,7 @@ fn arm64_branches_across_an_insertion() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -481,7 +481,7 @@ fn pe_exception_table_after_an_insertion() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -607,7 +607,7 @@ fn dex_indices_shift_after_insertions() {
         let i = rng.below(bad.len());
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -703,7 +703,7 @@ fn dex_files_in_zip_archives_are_remapped() {
         bad[i] ^= 1 << (rng.next() % 8);
         let _ = ndelta::decode(&base, &bad);
         let _ = ndelta::decoded_len(base.len(), &bad);
-        let _ = ndelta::decode(&base, &delta[..rng.below(delta.len())]);
+        assert!(ndelta::decode(&base, &delta[..rng.below(delta.len())]).is_err());
     }
 }
 
@@ -1382,7 +1382,7 @@ fn level_zero_round_trips() {
             let i = rng.below(bad.len());
             bad[i] ^= 1 << rng.below(8);
             let _ = ndelta::decode(base, &bad);
-            let _ = ndelta::decode(base, &delta[..rng.below(delta.len())]);
+            assert!(ndelta::decode(base, &delta[..rng.below(delta.len())]).is_err());
         }
     }
 }
@@ -1667,7 +1667,16 @@ fn segmented_stream_decode_matches_and_fails_cleanly() {
     let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(1).threads(4));
     let mut out = Vec::new();
     ndelta::decode_stream(&base, &delta[..], &mut out, ndelta::DecodeOptions::default()).unwrap();
-    assert!(out == new, "stream decode differs");
+    if out != new {
+        let at = out.iter().zip(&new).position(|(a, b)| a != b).unwrap_or(out.len().min(new.len()));
+        panic!(
+            "stream decode differs at offset {at} (got {} B, want {} B; got {:02x?}, want {:02x?})",
+            out.len(),
+            new.len(),
+            &out[at..out.len().min(at + 16)],
+            &new[at..new.len().min(at + 16)],
+        );
+    }
     for cut in [delta.len() / 3, delta.len() / 2, delta.len() - 1] {
         assert!(ndelta::decode_stream(&base, &delta[..cut], &mut Vec::new(), ndelta::DecodeOptions::default()).is_err());
     }
@@ -1677,7 +1686,7 @@ fn segmented_stream_decode_matches_and_fails_cleanly() {
         damaged[at] ^= 0x5a;
         let mut out = Vec::new();
         let back = ndelta::decode_stream(&base, &damaged[..], &mut out, ndelta::DecodeOptions::default());
-        assert!(back.is_err() || out != new || damaged == delta);
+        assert!(back.is_err() || out != new, "damaged byte {at} decoded unchanged");
     }
 }
 

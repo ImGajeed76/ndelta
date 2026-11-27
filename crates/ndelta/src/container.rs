@@ -3497,7 +3497,7 @@ mod tests {
                     assert_eq!(out.len(), crate::decoded_len(base.len(), &bad).unwrap());
                 }
             }
-            let _ = crate::decode(&base, &delta[..i]);
+            assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
         }
     }
     #[cfg(feature = "zstd")]
@@ -3533,7 +3533,7 @@ mod tests {
                 let mut bad = delta.clone();
                 bad[i] ^= 0x5a;
                 let _ = crate::decode(&base, &bad);
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
         // The tool's default level rebuilds fast: expanded from level 2 (both releases).
@@ -3610,7 +3610,7 @@ mod tests {
                 let mut bad = delta.clone();
                 bad[i] ^= 0x5a;
                 let _ = crate::decode(&base, &bad);
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
     }

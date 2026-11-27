@@ -4602,7 +4602,8 @@ mod tests {
             assert_eq!(out, *new, "case {k}");
             assert_eq!(decode(&base[..], delta).unwrap(), *new);
             // A failed or cut-short decode in between.
-            let _ = decoder.decode_into(&base[..], &delta[..delta.len() / 2], DecodeOptions::default(), &mut out);
+            assert!(decoder.decode_into(&base[..], &delta[..delta.len() / 2], DecodeOptions::default(), &mut out).is_err());
+            assert_eq!(out, b"");
         }
         // Histories, given whole or as deltas.
         let mut chain = Chain::new(Options::default());

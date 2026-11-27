@@ -321,6 +321,7 @@ fn optimal_parser_matches_libzstd() {
 #[allow(clippy::print_stdout)]
 fn files_match_libzstd() {
     let files = std::env::var("NDZ_FILES").unwrap_or_default();
+    assert!(!files.is_empty(), "set NDZ_FILES=path1:path2:... to run files_match_libzstd");
     let levels = std::env::var("NDZ_LEVELS").unwrap_or_else(|_| "19".into());
     for path in files.split(':').filter(|p| !p.is_empty()) {
         let src = std::fs::read(path).expect("readable file");

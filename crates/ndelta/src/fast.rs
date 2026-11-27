@@ -3880,7 +3880,7 @@ mod tests {
             let at = (state >> 33) as usize % bad.len();
             bad[at] ^= 1 << (state >> 61);
             let _ = decode(base, &bad, new_len, 0);
-            let _ = decode(base, &bad[..at], new_len, 0);
+            assert!(decode(base, &bad[..at], new_len, 0).is_err(), "strict prefix {at} must fail");
         }
     }
 

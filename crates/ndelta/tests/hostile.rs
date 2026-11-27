@@ -335,7 +335,8 @@ fn unwind_tables_outside_their_section_are_left_alone() {
         let image = macho_unwind_info(lsda);
         let literal = ndelta::encode_with(&vec![0xee; base.len()][..], &image, ndelta::Options::level(1));
         let delta = [&[0x20u8, 12][..], &literal].concat();
-        decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap();
+        let out = decoded(&base, &delta, ndelta::DecodeOptions::default()).unwrap();
+        assert_eq!(out, image, "lsda {lsda}");
         let mut other = image.clone();
         other.extend_from_slice(b"more");
         assert_eq!(ndelta::decode(&image[..], &ndelta::encode(&image[..], &other)).unwrap(), other);

@@ -1887,7 +1887,7 @@ mod tests {
             let mut bad = delta.clone();
             bad[i] ^= 0x5a;
             let _ = crate::decode(&base, &bad);
-            let _ = crate::decode(&base, &delta[..i]);
+            assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
         }
     }
 
@@ -2058,7 +2058,7 @@ mod tests {
                 if let Ok(back) = crate::decode(&base, &bad) {
                     assert_ne!(back, new, "byte {i}");
                 }
-                let _ = crate::decode(&base, &delta[..i]);
+                assert!(crate::decode(&base, &delta[..i]).is_err(), "truncated at {i}");
             }
         }
     }
