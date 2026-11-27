@@ -19,7 +19,7 @@ doc = false
 
 [dependencies]
 # Lockstep pin: ndelta-cli uses #[doc(hidden)] CLI/mmap helpers (set_output_pages,
-# set_input_release, encode_with_mut, decode_*_mut, describe) that are not part of
+# set_input_release, decode_mapped_mut, describe) that are not part of
 # ndelta's semver-stable public library API.
 ndelta = { path = "../ndelta", version = "=0.1.0" }
 
