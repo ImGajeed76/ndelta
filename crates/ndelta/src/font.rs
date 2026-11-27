@@ -1048,11 +1048,12 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>, threads: usize) -
     // Reserved with the glyphs up to `GLYF_RESERVE`: a corrupt transform may declare any length
     // when no limit is set, and the glyphs check theirs as they grow.
     let mut out = Vec::with_capacity(rest.len() + loca_len + glyf_len.min(GLYF_RESERVE));
-    let (mut from, mut offsets, mut loca_place) = (0, Vec::new(), 0);
+    let (mut from, mut offsets, mut loca_place) = (0usize, Vec::new(), 0);
     for (at, glyf) in parts {
         let take = at.checked_sub(out.len()).ok_or(Error::Corrupt)?;
-        out.extend_from_slice(rest.get(from..from + take).ok_or(Error::Corrupt)?);
-        from += take;
+        let end = from.checked_add(take).ok_or(Error::Corrupt)?;
+        out.extend_from_slice(rest.get(from..end).ok_or(Error::Corrupt)?);
+        from = end;
         if glyf {
             let start = out.len();
             let (mut i, mut next) = (0, 0);
@@ -1392,11 +1393,12 @@ impl GlyphMap {
             last_z = Some(z);
             let b = usize::try_from(n as i128 + (i128::from(z >> 1) ^ -i128::from(z & 1))).map_err(|_| Error::Corrupt)?;
             let run = r.varint()?;
-            if run == 0 || n + run > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
+            let next = n.checked_add(run).ok_or(Error::Corrupt)?;
+            if run == 0 || next > glyphs || b.checked_add(run).is_none_or(|e| e > base_glyphs) {
                 return Err(Error::Corrupt);
             }
             runs.push((n, b, run));
-            end = n + run;
+            end = next;
         }
         Ok(Self { glyphs, runs, len: r.at })
     }

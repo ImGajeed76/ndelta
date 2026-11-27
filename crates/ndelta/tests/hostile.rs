@@ -1671,3 +1671,30 @@ fn words_past_a_segment_end_are_refused() {
     }
     assert!(layouts.contains(&1) && layouts.contains(&3), "{layouts:?}");
 }
+
+/// A v2 font glyph map whose run length overflows `n + run` is corrupt, not an overflow panic
+/// (found by `fuzz/decode`: `GlyphMap::read` checked `b.checked_add(run)` after unchecked `n + run`).
+#[test]
+fn font_v2_glyph_map_run_overflow_is_corrupt() {
+    let base = include_bytes!("data/golden/font-v2-base.ttf");
+    let mut delta = vec![0x80u8];
+    for v in [
+        1024u64,       // new_len
+        5,             // v2 mode
+        10,            // glyphs
+        2,             // count
+        0,             // run 0: gap = 0 -> n = 0
+        0,             // z = 0 -> b = 0
+        1,             // run = 1 -> end = 1
+        0,             // run 1: gap = 0 -> n = 1
+        2,             // z = 2 -> offset = 1 -> b = 2
+        usize::MAX as u64, // run overflows n + run
+    ] {
+        varint(&mut delta, v);
+    }
+    assert_eq!(
+        decoded(base, &delta, ndelta::DecodeOptions::default()),
+        Err(ndelta::Error::Corrupt)
+    );
+}
+
