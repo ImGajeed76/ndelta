@@ -141,7 +141,7 @@ ndelta info [options] EARLIER... DELTA
 | `--color WHEN` | `auto` | `always`, `never`, or `auto`. |
 | `-h`, `--help` | — | Print help; exit `0`. |
 
-Single `BASE` inspects headers without decoding (printing `unknown without the earlier versions` if `DELTA` needs history); with `EARLIER...`, `info` decodes `DELTA` for rebuilt size.
+Single `BASE` inspects headers without decoding (printing `unknown without the earlier versions` if `DELTA` needs history, or `unknown without the optional parts` if a required Cargo feature was omitted from the build); with `EARLIER...`, `info` decodes `DELTA` for rebuilt size.
 
 ## Input, output, and overwrite rules
 
@@ -161,14 +161,14 @@ Single `BASE` inspects headers without decoding (printing `unknown without the e
     {"output":"v2.nd","base_bytes":404,"new_bytes":414,"delta_bytes":16,"ratio":0.038647,"seconds":0.000737,"level":3}
     ```
 
-    With a history, `base_bytes` is the byte length of the last `EARLIER` entry.
+    With a history, `base_bytes` is the byte length of the last earlier version (rebuilt if given as `-d DELTA`).
 
 === "decode"
     ```json
     {"output":"rebuilt.md","base_bytes":404,"delta_bytes":16,"new_bytes":414,"seconds":0.000150}
     ```
 
-    `delta_bytes` is `null` for stdin `DELTA` (`-`); `base_bytes` matches the last `EARLIER` entry for histories.
+    `delta_bytes` is `null` for stdin `DELTA` (`-`); with a history, `base_bytes` is the byte length of the last earlier version (rebuilt if given as `-d DELTA`).
 
 === "decode --list"
     ```json
@@ -182,7 +182,7 @@ Single `BASE` inspects headers without decoding (printing `unknown without the e
     {"delta_bytes":16,"rebuilds_bytes":414,"checked":false,"layers":["fast layout"],"features":[],"versions_needed":1}
     ```
 
-    `delta_bytes` is always populated (including from stdin); `rebuilds_bytes` is `null` if required earlier versions are omitted. `features` lists required [Cargo features](./cargo-features.md).
+    `delta_bytes` is always populated (including from stdin); `rebuilds_bytes` is `null` if required earlier versions are omitted or a required Cargo feature was left out of the build. `features` lists required [Cargo features](./cargo-features.md).
 
 === "errors"
     Runtime error (exit `1`; `decode --list` item failures return the batch object above):

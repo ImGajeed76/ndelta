@@ -9,7 +9,14 @@ fn main() {
     commit();
     println!("cargo::rerun-if-env-changed=NDELTA_NO_ORDER");
     let out = std::env::var("OUT_DIR").unwrap_or_default();
-    let dist = std::path::Path::new(&out).components().any(|c| c.as_os_str() == "dist");
+    // OUT_DIR is .../<profile>/build/<pkg-hash>/out: check the exact profile component, not any
+    // ancestor folder that happens to be named `dist`.
+    let mut rev = std::path::Path::new(&out).components().rev();
+    let dist = matches!(
+        (rev.next(), rev.next(), rev.next(), rev.next()),
+        (Some(c0), Some(_), Some(c2), Some(c3))
+            if c0.as_os_str() == "out" && c2.as_os_str() == "build" && c3.as_os_str() == "dist"
+    );
     if !dist || std::env::var("TARGET").as_deref() != Ok("x86_64-unknown-linux-gnu") || std::env::var_os("NDELTA_NO_ORDER").is_some() {
         return;
     }

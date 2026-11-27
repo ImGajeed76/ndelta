@@ -125,7 +125,9 @@ const OPTS: &[Opt] = &[
         (D, "use up to N threads (default: one per few milliseconds of decoding work, up to every core)"),
         (I, "use up to N threads to decode after a history (default as for decode)"),
     ] },
-    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, alt: &[], help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit" },
+    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit", alt: &[
+        (I, "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit"),
+    ] },
     Opt { name: "--list", value: Some("FILE"), on: D, shown: D, key: Key::List, alt: &[], help: "decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for stdin) in one process, on --threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking" },
     Opt { name: "--level", value: Some("N"), on: E, shown: E, key: Key::Level, alt: &[], help: "the same as -N" },
     Opt { name: "--stream", value: None, on: E, shown: E, key: Key::Stream, alt: &[], help: "read NEW window by window: bounded memory for huge files, without the archive and executable layers. NEW must be a file" },
@@ -144,7 +146,7 @@ const OPTS: &[Opt] = &[
     Opt { name: "--check", value: None, on: E, shown: E, key: Key::Check, alt: &[], help: "end the delta with a check of the new data (5 bytes): decoded against the wrong base or damaged, it fails instead of giving wrong data; for deltas stored or sent without a hash of their own" },
     Opt { name: "--json", value: None, on: ALL, shown: ALL, key: Key::Json, help: "print one JSON object on stdout, errors too", alt: &[
         (E | D, "print a summary as one JSON object on stdout, errors too (the output must then be a file: -o PATH)"),
-        (I, "print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), checked, layers, features, versions_needed"),
+        (I, "print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions or optional parts are needed), checked, layers, features, versions_needed"),
     ] },
     Opt { name: "-q", value: None, on: ALL, shown: E | D, key: Key::Quiet, alt: &[], help: "no summary line and no notes" },
     Opt { name: "-v", value: None, on: ALL, shown: ALL, key: Key::Verbose, help: "repeated (-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)", alt: &[
@@ -194,10 +196,10 @@ pub(crate) struct Args {
     pub(crate) max_output: usize,
     pub(crate) list: Option<PathBuf>,
     pub(crate) layers_off: Vec<Layer>,
-    /// `--xz-high`/`--no-xz-high`, `--zstd-high`/`--no-zstd-high` where given (the last wins).
+    /// `--xz-high`/`--no-xz-high`, `--zstd-high`/`--no-zstd-high`, `--words`/`--no-words` where given (the last wins).
     pub(crate) zstd_high: Option<bool>,
     pub(crate) xz_high: Option<bool>,
-    pub(crate) words: bool,
+    pub(crate) words: Option<bool>,
     pub(crate) zstd_after: bool,
     pub(crate) big_streams: bool,
     /// `--max-slowdown` where given (`Limit::All`: none).
@@ -236,7 +238,7 @@ impl Args {
             layers_off: Vec::new(),
             zstd_high: None,
             xz_high: None,
-            words: false,
+            words: None,
             zstd_after: false,
             big_streams: false,
             max_slowdown: None,
@@ -272,7 +274,7 @@ impl Args {
         }
         let options = self.xz_high.map_or(options, |on| options.xz_high(on));
         let options = self.zstd_high.map_or(options, |on| options.zstd_high(on));
-        let options = if self.words { options.words(true) } else { options };
+        let options = self.words.map_or(options, |on| options.words(on));
         let options = if self.zstd_after { options.zstd_after(true) } else { options };
         let options = if self.big_streams { options.big_streams(true) } else { options };
         let options = self.max_slowdown.map_or(options, |cap| options.max_slowdown(cap.value().map(|p| u16::try_from(p).unwrap_or(u16::MAX))));
@@ -355,6 +357,32 @@ fn option_places(args: &[OsString]) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Splits `arg` at its first `=`, returning the UTF-8 option name before `=` and the raw OS
+/// value after it (so `--list=<non-utf8>` keeps raw path bytes without `unsafe`).
+fn split_option_eq(arg: &std::ffi::OsStr) -> Option<(String, OsString)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = arg.as_bytes();
+        let eq = bytes.iter().position(|&b| b == b'=')?;
+        let name = std::str::from_utf8(&bytes[..eq]).ok()?;
+        Some((name.to_owned(), std::ffi::OsStr::from_bytes(&bytes[eq + 1..]).to_os_string()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let eq = wide.iter().position(|&w| w == u16::from(b'='))?;
+        let name = String::from_utf16(&wide[..eq]).ok()?;
+        Some((name, OsString::from_wide(&wide[eq + 1..])))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let (name, value) = arg.to_str()?.split_once('=')?;
+        Some((name.to_owned(), OsString::from(value)))
+    }
+}
+
 /// `--color WHEN` and `--color=WHEN`, wherever an option may be (also before the command), taken
 /// out of the arguments: color is decided before anything is parsed or printed. The last one wins.
 pub(crate) fn take_color(args: &mut Vec<OsString>) -> Result<Option<crate::style::When>, Usage> {
@@ -362,25 +390,32 @@ pub(crate) fn take_color(args: &mut Vec<OsString>) -> Result<Option<crate::style
     let mut k = 0;
     let mut value_next = false;
     while k < args.len() {
-        let a = args[k].to_str().unwrap_or("").to_owned();
-        if a == "--" {
+        if args[k] == "--" {
             break;
         }
-        if std::mem::take(&mut value_next) || !a.starts_with('-') || a == "-" {
+        if std::mem::take(&mut value_next) {
             k += 1;
             continue;
         }
-        let value = if a == "--color" {
+        if let Some((name, val)) = split_option_eq(&args[k]).filter(|(n, _)| n == "--color") {
+            let _ = name;
+            args.remove(k);
+            let v = val.to_string_lossy();
+            when = Some(crate::style::When::parse(&v).ok_or_else(|| Usage::new(format!("--color takes always, never or auto, not '{v}'"), None))?);
+            continue;
+        }
+        let a = args[k].to_str().unwrap_or("");
+        if !a.starts_with('-') || a == "-" {
+            k += 1;
+            continue;
+        }
+        if a == "--color" {
             if k + 1 >= args.len() {
                 return Err(Usage::new("--color needs always, never or auto", None));
             }
             let v = args.remove(k + 1);
-            Some(v.to_string_lossy().into_owned())
-        } else {
-            a.strip_prefix("--color=").map(str::to_owned)
-        };
-        if let Some(v) = value {
             args.remove(k);
+            let v = v.to_string_lossy();
             when = Some(crate::style::When::parse(&v).ok_or_else(|| Usage::new(format!("--color takes always, never or auto, not '{v}'"), None))?);
             continue;
         }
@@ -442,41 +477,41 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
     };
     let mut a = Args::new(command);
     // The environment's settings, which options override.
-    a.threads = usize::MAX;
+    let mut threads_arg: Option<usize> = None;
     if std::env::var("NDELTA_LOG").is_ok_and(|v| matches!(v.as_str(), "debug" | "trace")) {
         a.verbose = 2;
     }
     let mut it = expand_short(args).into_iter().skip(1);
     let mut options_end = false;
     while let Some(arg) = it.next() {
-        let text = arg.to_str().filter(|t| !options_end && t.len() > 1 && t.starts_with('-'));
-        let Some(text) = text else {
-            if !options_end && arg == "--" {
-                options_end = true;
-            } else {
-                a.paths.push(arg.into());
-            }
-            continue;
-        };
-        if text == "--" {
+        if !options_end && arg == "--" {
             options_end = true;
             continue;
         }
+        let option = if options_end {
+            None
+        } else if let Some((name, value)) = split_option_eq(&arg).filter(|(n, _)| n.starts_with("--")) {
+            Some((name, Some(value)))
+        } else {
+            arg.to_str().filter(|t| t.len() > 1 && t.starts_with('-')).map(|t| (t.to_owned(), None))
+        };
+        let Some((name, inline)) = option else {
+            a.paths.push(arg.into());
+            continue;
+        };
         // -0 … -9: levels (of encode).
-        if let Some(digit) = text.strip_prefix('-').filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit()) {
+        if inline.is_none()
+            && let Some(digit) = name.strip_prefix('-').filter(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_digit())
+        {
             if command == Command::Encode {
                 set_level(&mut a, digit, command)?;
             } else {
-                a.notes.push(no_effect(text, command));
+                a.notes.push(no_effect(&name, command));
             }
             continue;
         }
-        let (name, inline) = match text.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, Some(OsString::from(value))),
-            _ => (text, None),
-        };
         let Some(opt) = OPTS.iter().find(|o| o.name == name) else {
-            return Err(unknown_option(name, Some(command)));
+            return Err(unknown_option(&name, Some(command)));
         };
         let value = match (opt.value, inline) {
             (None, Some(_)) => return Err(Usage::new(format!("{name} takes no value"), Some(command))),
@@ -486,25 +521,26 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Parsed, Usage> {
         };
         // Another command's option: accepted and ignored, as before, with a note.
         if opt.on & command.bit() == 0 {
-            a.notes.push(no_effect(name, command));
+            a.notes.push(no_effect(&name, command));
             continue;
         }
-        set(&mut a, opt.key, name, value)?;
+        set(&mut a, &mut threads_arg, opt.key, &name, value)?;
     }
-    if a.threads == usize::MAX {
-        a.threads = match std::env::var_os("NDELTA_THREADS").filter(|v| !v.is_empty()) {
+    a.threads = match threads_arg {
+        Some(n) => n,
+        None => match std::env::var_os("NDELTA_THREADS").filter(|v| !v.is_empty()) {
             Some(v) => {
                 let v = v.to_string_lossy();
                 v.trim().parse().map_err(|_| Usage::new(format!("NDELTA_THREADS: not a number: {v}"), Some(command)))?
             }
             None => 0,
-        };
-    }
+        },
+    };
     Ok(Parsed::Run(Box::new(a)))
 }
 
 /// Applies option `key` (named `name`) with its value to `a`.
-fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<(), Usage> {
+fn set(a: &mut Args, threads_arg: &mut Option<usize>, key: Key, name: &str, value: Option<OsString>) -> Result<(), Usage> {
     let command = a.command;
     let utf8 = |v: &OsString| v.to_str().map(str::to_owned).ok_or_else(|| Usage::new(format!("{name}: not a valid value"), Some(command)));
     {
@@ -519,7 +555,7 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
             }
             Key::Threads => {
                 let v = utf8(&value.unwrap_or_default())?;
-                a.threads = v.parse().map_err(|_| Usage::new(format!("--threads: not a number: {v}"), Some(command)))?;
+                *threads_arg = Some(v.parse().map_err(|_| Usage::new(format!("--threads: not a number: {v}"), Some(command)))?);
             }
             Key::MaxOutput => {
                 let v = utf8(&value.unwrap_or_default())?;
@@ -531,12 +567,13 @@ fn set(a: &mut Args, key: Key, name: &str, value: Option<OsString>) -> Result<()
                 set_level(a, &v, command)?;
             }
             Key::Stream => a.stream = true,
+            Key::Layer(Layer::Words) => a.words = Some(false),
             Key::Layer(layer) => a.layers_off.push(layer),
             Key::ZstdHigh => a.zstd_high = Some(true),
             Key::XzHigh => a.xz_high = Some(true),
             Key::NoZstdHigh => a.zstd_high = Some(false),
             Key::NoXzHigh => a.xz_high = Some(false),
-            Key::Words => a.words = true,
+            Key::Words => a.words = Some(true),
             Key::ZstdAfter => a.zstd_after = true,
             Key::BigStreams => a.big_streams = true,
             Key::MaxSlowdown => {
@@ -988,8 +1025,14 @@ pub(crate) fn manpage() -> String {
     let mut s = String::new();
     let _ = writeln!(s, ".TH NDELTA 1 \"\" \"ndelta {}\" \"User Commands\"", env!("CARGO_PKG_VERSION"));
     s.push_str(".SH NAME\nndelta \\- delta compression built for text, usable for anything\n.SH SYNOPSIS\n");
-    for (name, ..) in COMMANDS {
-        let _ = writeln!(s, ".B ndelta {name}\n[\\fIoptions\\fR] \\fIBASE\\fR \\fI{}\\fR\n.br", if name == "encode" { "NEW" } else { "DELTA" });
+    for (name, command, ..) in COMMANDS {
+        let last = if command == Command::Encode { "NEW" } else { "DELTA" };
+        let out = if command == Command::Info { "" } else if command == Command::Encode { " [\\fB\\-o\\fR \\fIDELTA\\fR]" } else { " [\\fB\\-o\\fR \\fINEW\\fR]" };
+        let _ = writeln!(s, ".B ndelta {name}\n[\\fIoptions\\fR] \\fIBASE\\fR \\fI{last}\\fR{out}\n.br");
+        let _ = writeln!(s, ".B ndelta {name}\n[\\fIoptions\\fR] \\fIEARLIER...\\fR \\fI{last}\\fR{out}\n.br");
+        if command == Command::Decode {
+            s.push_str(".B ndelta decode\n[\\fIoptions\\fR] \\fB\\-\\-list\\fR \\fIFILE\\fR\n.br\n");
+        }
     }
     s.push_str(".SH DESCRIPTION\nGiven an old version of a file (the base) and a new one, ndelta writes a small delta that rebuilds the new version from the base.\n.SH COMMANDS\n");
     for (_, _, form, what) in COMMANDS {
@@ -1042,12 +1085,23 @@ pub(crate) fn completions(shell: &str) -> Option<String> {
             let _ = writeln!(s, "    _values command {}", commands.join(" "));
             s.push_str("    return\n  fi\n  case $words[2] in\n");
             for (name, c, ..) in COMMANDS {
-                let specs: Vec<String> = opts(c)
-                    .map(|o| match o.value {
-                        Some(v) => format!("'{}[{}]:{}:_files'", o.name, first_clause(o.help), v.to_ascii_lowercase()),
-                        None => format!("'{}[{}]'", o.name, first_clause(o.help)),
-                    })
-                    .collect();
+                let mut specs: Vec<String> = Vec::new();
+                if c == Command::Encode {
+                    for (level, what) in LEVELS {
+                        specs.push(format!("'{level}[{}]'", first_clause(what)));
+                    }
+                }
+                for o in opts(c) {
+                    let desc = first_clause(o.help);
+                    let spec = match (o.key, o.value) {
+                        (Key::Color, Some(v)) => format!("'{}[{desc}]:{}:(always never auto)'", o.name, v.to_ascii_lowercase()),
+                        (Key::Level, Some(v)) => format!("'{}[{desc}]:{}:(0 1 2 3 4 5 6)'", o.name, v.to_ascii_lowercase()),
+                        (_, Some(v @ ("PATH" | "FILE" | "DELTA"))) => format!("'{}[{desc}]:{}:_files'", o.name, v.to_ascii_lowercase()),
+                        (_, Some(v)) => format!("'{}[{desc}]:{}: '", o.name, v.to_ascii_lowercase()),
+                        (_, None) => format!("'{}[{desc}]'", o.name),
+                    };
+                    specs.push(spec);
+                }
                 let _ = writeln!(s, "    {name}) _arguments {} '*:file:_files';;", specs.join(" "));
             }
             s.push_str("  esac\n}\ncompdef _ndelta ndelta\n");
@@ -1057,10 +1111,21 @@ pub(crate) fn completions(shell: &str) -> Option<String> {
                 let _ = writeln!(s, "complete -c ndelta -n __fish_use_subcommand -a {name} -d '{what}'");
             }
             for (name, c, ..) in COMMANDS {
+                if c == Command::Encode {
+                    for (level, what) in LEVELS {
+                        let _ = writeln!(s, "complete -c ndelta -n '__fish_seen_subcommand_from {name}' -s {} -d '{}'", &level[1..], first_clause(what));
+                    }
+                }
                 for o in opts(c) {
                     let flag = o.name.strip_prefix("--").map_or_else(|| format!("-s {}", &o.name[1..]), |long| format!("-l {long}"));
-                    let r = if o.value.is_some() { " -r" } else { "" };
-                    let _ = writeln!(s, "complete -c ndelta -n '__fish_seen_subcommand_from {name}' {flag}{r} -d '{}'", first_clause(o.help));
+                    let extra = match (o.key, o.value) {
+                        (Key::Color, Some(_)) => " -x -a 'always never auto'",
+                        (Key::Level, Some(_)) => " -x -a '0 1 2 3 4 5 6'",
+                        (_, Some("PATH" | "FILE" | "DELTA")) => " -r",
+                        (_, Some(_)) => " -x",
+                        (_, None) => "",
+                    };
+                    let _ = writeln!(s, "complete -c ndelta -n '__fish_seen_subcommand_from {name}' {flag}{extra} -d '{}'", first_clause(o.help));
                 }
             }
         }
@@ -1094,5 +1159,26 @@ mod tests {
         assert_eq!(size("3K"), Some(3 << 10));
         assert_eq!(size("2g"), Some(2 << 30));
         assert_eq!(size("x"), None);
+    }
+
+    #[test]
+    fn words_and_no_words_last_flag_wins() {
+        let parse_args = |args: &[&str]| match parse(args.iter().map(OsString::from).collect()) {
+            Ok(Parsed::Run(a)) => a,
+            _ => panic!("expected Run"),
+        };
+        let off = parse_args(&["encode", "--words", "--no-words", "a", "b"]);
+        assert_eq!(off.options(), ndelta::Options::level(3).words(false));
+        let on = parse_args(&["encode", "--no-words", "--words", "a", "b"]);
+        assert_eq!(on.options(), ndelta::Options::level(3).words(true));
+    }
+
+    #[test]
+    fn threads_max_is_preserved() {
+        let max = usize::MAX.to_string();
+        let Ok(Parsed::Run(a)) = parse(["encode", "--threads", &max, "a", "b"].into_iter().map(OsString::from).collect()) else {
+            panic!("expected Run");
+        };
+        assert_eq!(a.threads, usize::MAX);
     }
 }

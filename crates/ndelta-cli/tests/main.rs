@@ -178,6 +178,15 @@ mod usage {
             ok(&o);
             let script = stdout(&o);
             assert!(script.contains("encode") && script.contains("max-output"), "{shell}: {script}");
+            if shell == "fish" {
+                assert!(script.contains("-s 0") && script.contains("-s 6"), "{shell}: {script}");
+            } else {
+                assert!(script.contains("-0") && script.contains("-6"), "{shell}: {script}");
+            }
+            if shell == "zsh" {
+                assert!(!script.contains("--threads[") || !script.contains("--threads[use up to N threads]:n:_files"), "{shell}: {script}");
+                assert!(script.contains("--color[") && script.contains("(always never auto)"), "{shell}: {script}");
+            }
         }
     }
 
@@ -322,6 +331,21 @@ mod safety {
         ok(&ndelta(&[OsStr::new("encode"), base.as_os_str(), odd.as_os_str(), OsStr::new("-o"), delta.as_os_str()]));
         ok(&ndelta(&[OsStr::new("decode"), base.as_os_str(), delta.as_os_str(), OsStr::new("-o"), out.as_os_str()]));
         assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
+        // `--list=<non-utf8>` (inline `=` form) must keep raw bytes instead of turning into a positional path.
+        let list = dir.join(OsStr::from_bytes(b"list \xfc"));
+        let out2 = dir.join(OsStr::from_bytes(b"out2 \xfb"));
+        let mut line = Vec::new();
+        line.extend_from_slice(base.as_os_str().as_bytes());
+        line.push(b'\t');
+        line.extend_from_slice(delta.as_os_str().as_bytes());
+        line.push(b'\t');
+        line.extend_from_slice(out2.as_os_str().as_bytes());
+        line.push(b'\n');
+        fs::write(&list, &line).unwrap();
+        let mut list_arg = b"--list=".to_vec();
+        list_arg.extend_from_slice(list.as_os_str().as_bytes());
+        ok(&ndelta(&[OsStr::new("decode"), OsStr::from_bytes(&list_arg)]));
+        assert_eq!(fs::read(&out2).unwrap(), fs::read(&new).unwrap());
     }
 
     #[test]
@@ -693,6 +717,15 @@ mod history {
         assert!(stdout(&o).starts_with(&format!("delta     {} bytes\nrebuilds  {} bytes\n", thousands(fs::metadata(&d2).unwrap().len()), thousands(versions[2].len() as u64))), "{}", stdout(&o));
         let o = ndelta(&["decode", p(&v[0]), p(&d1), "-d", p(&d2)]);
         assert_eq!(o.status.code(), Some(2), "the last path cannot be a -d delta");
+        // With a history ending in -d DELTA, --json base_bytes is the rebuilt previous version's length, not the delta's.
+        let enc_json = ndelta(&["encode", "-f", "--json", p(&v[0]), "-d", p(&d1), p(&v[2]), "-o", p(&d2)]);
+        ok(&enc_json);
+        let ev = info::json::parse(&stdout(&enc_json)).unwrap();
+        assert_eq!(ev.get("base_bytes"), Some(&info::json::Value::Number(versions[1].len() as f64)), "{}", stdout(&enc_json));
+        let dec_json = ndelta(&["decode", "-f", "--json", p(&v[0]), "-d", p(&d1), p(&d2), "-o", p(&out)]);
+        ok(&dec_json);
+        let dv = info::json::parse(&stdout(&dec_json)).unwrap();
+        assert_eq!(dv.get("base_bytes"), Some(&info::json::Value::Number(versions[1].len() as f64)), "{}", stdout(&dec_json));
     }
 
     #[test]
@@ -1048,8 +1081,25 @@ mod review {
             let dir = scratch("sigterm");
             let base = dir.join("a");
             fs::write(&base, b"base data for signal test\n").unwrap();
+            // The test runner itself may inherit SIG_IGN (for example SIGHUP under nohup or
+            // a headless runner); reset the tested signals to SIG_DFL before exec so ndelta
+            // installs its handler rather than preserving the runner's SIG_IGN.
+            let has_python = Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
             for (name, sig) in [("TERM", 15), ("INT", 2), ("HUP", 1)] {
-                let mut child = command()
+                let mut cmd = if has_python {
+                    let mut c = Command::new("python3");
+                    c.args([
+                        "-I",
+                        "-c",
+                        "import os, signal, sys\nfor s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGPIPE):\n signal.signal(s, signal.SIG_DFL)\nos.execv(sys.argv[1], sys.argv[1:])",
+                        env!("CARGO_BIN_EXE_ndelta"),
+                    ]);
+                    c.env_clear();
+                    c
+                } else {
+                    command()
+                };
+                let mut child = cmd
                     .current_dir(&dir)
                     .args(["encode", "-vv", "a", "-", "-o", "out"])
                     .stdin(Stdio::piped())

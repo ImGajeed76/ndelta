@@ -3,13 +3,25 @@
 ndelta \- delta compression built for text, usable for anything
 .SH SYNOPSIS
 .B ndelta encode
-[\fIoptions\fR] \fIBASE\fR \fINEW\fR
+[\fIoptions\fR] \fIBASE\fR \fINEW\fR [\fB\-o\fR \fIDELTA\fR]
+.br
+.B ndelta encode
+[\fIoptions\fR] \fIEARLIER...\fR \fINEW\fR [\fB\-o\fR \fIDELTA\fR]
 .br
 .B ndelta decode
-[\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
+[\fIoptions\fR] \fIBASE\fR \fIDELTA\fR [\fB\-o\fR \fINEW\fR]
+.br
+.B ndelta decode
+[\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR [\fB\-o\fR \fINEW\fR]
+.br
+.B ndelta decode
+[\fIoptions\fR] \fB\-\-list\fR \fIFILE\fR
 .br
 .B ndelta info
 [\fIoptions\fR] \fIBASE\fR \fIDELTA\fR
+.br
+.B ndelta info
+[\fIoptions\fR] \fIEARLIER...\fR \fIDELTA\fR
 .br
 .SH DESCRIPTION
 Given an old version of a file (the base) and a new one, ndelta writes a small delta that rebuilds the new version from the base.
@@ -187,10 +199,10 @@ an earlier version of a history, given as the delta that rebuilds it
 use up to N threads to decode after a history (default as for decode)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit
+refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit
 .TP
 .B \-\-json
-print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions are needed), checked, layers, features, versions_needed
+print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions or optional parts are needed), checked, layers, features, versions_needed
 .TP
 .B \-v
 repeated (\-vv): what the tool does and why, on stderr (as NDELTA_LOG=debug)

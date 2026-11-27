@@ -359,11 +359,12 @@ Options:
   --threads N       use up to N threads to decode after a history (default as
                     for decode)
   --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
-                    from untrusted sources. Default: no limit
+                    T for KiB, MiB, GiB, TiB) when decoding after a history.
+                    Default: no limit
   --json            print one JSON object, errors too: delta_bytes,
-                    rebuilds_bytes (null where earlier versions are needed),
-                    checked, layers, features, versions_needed
+                    rebuilds_bytes (null where earlier versions or optional
+                    parts are needed), checked, layers, features,
+                    versions_needed
   -v                repeated (-vv): what the tool does and why, on stderr (as
                     NDELTA_LOG=debug)
   --color WHEN      always, never or auto (the default: color on a terminal,
