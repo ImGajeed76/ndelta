@@ -1047,4 +1047,44 @@ mod tests {
             assert!(inflate_tokens_of(&stream, &longer).is_err(), "level {level}");
         }
     }
+
+    #[test]
+    fn huffman_trees_reject_oversubscribed_and_incomplete_lengths() {
+        // Direct Table::build checks (RFC 1951 §3.2.2):
+        let mut table = Table::new(&LITLEN);
+        // Three codes of length 1 exceed Kraft's bound (left = 2 - 3 = -1).
+        assert_eq!(table.build(&[1, 1, 1], false, false), Err(Error::Corrupt));
+        assert_eq!(table.build(&[1, 1, 1], true, true), Err(Error::Corrupt));
+        // Over-subscribed at the maximum length 15 (left = -1 at loop exit, never doubles below -1).
+        assert_eq!(table.build(&[1, 1, 15], false, false), Err(Error::Corrupt));
+        assert_eq!(table.build(&[1, 1, 15], true, true), Err(Error::Corrupt));
+        // Incomplete: single 1-bit code is refused unless `allow_single` is set.
+        assert_eq!(table.build(&[1], false, false), Err(Error::Corrupt));
+        assert_eq!(table.build(&[1], true, false), Ok(()));
+        // Incomplete: two 2-bit codes (left = 2) are refused even with `allow_single`.
+        assert_eq!(table.build(&[2, 2], true, true), Err(Error::Corrupt));
+        // Empty: refused unless `allow_empty` is set.
+        assert_eq!(table.build(&[0, 0], true, false), Err(Error::Corrupt));
+        assert_eq!(table.build(&[0, 0], false, true), Ok(()));
+
+        // Dynamic deflate block whose code-length Huffman tree is over-subscribed
+        // (BFINAL=1, BTYPE=2, HLIT=0, HDIST=0, HCLEN=0, 4 cl lengths = [1, 1, 1, 0]).
+        let mut bits = 0u64;
+        let mut n = 0u32;
+        let mut put = |val: u64, width: u32| {
+            bits |= val << n;
+            n += width;
+        };
+        put(1, 1); // BFINAL
+        put(2, 2); // BTYPE = dynamic
+        put(0, 5); // HLIT = 257
+        put(0, 5); // HDIST = 1
+        put(0, 4); // HCLEN = 4
+        for cl in [1u64, 1, 1, 0] {
+            put(cl, 3);
+        }
+        let stream = &bits.to_le_bytes()[..n.div_ceil(8) as usize];
+        assert_eq!(inflate(stream, 64), Err(Error::Corrupt));
+        assert_eq!(inflate_tokens(stream, 64).map(|s| s.consumed), Err(Error::Corrupt));
+    }
 }

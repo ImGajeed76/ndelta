@@ -176,6 +176,10 @@ fn finds_the_settings() {
     other[last] ^= 0x40;
     assert!(!reproduces(&input, s, &other));
     assert!(!reproduces(&input, s, &out[..out.len() - 1]));
+    let mut wrong_plain = input.clone();
+    wrong_plain[input.len() / 2] ^= 1;
+    assert_eq!(find(&wrong_plain, &out), None);
+    assert_eq!(find(&input[..input.len() - 1], &out), None);
 }
 
 #[test]
