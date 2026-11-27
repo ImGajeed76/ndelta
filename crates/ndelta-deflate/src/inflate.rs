@@ -558,13 +558,14 @@ struct Inflater<'a, const RECORD: bool, const PACKED: bool> {
 }
 
 impl<'a, const RECORD: bool, const PACKED: bool> Inflater<'a, RECORD, PACKED> {
-    /// Room is made for `size` bytes of plain text, or a guess: never for more than the data
-    /// can inflate to, and without a size never for more than `FIRST_ROOM` (`data` may run on
-    /// far past the stream: a zip entry's is the rest of the archive). More is made by doubling.
-    /// Packed tokens are only taken from whole streams: room for those as before.
+    /// Room is made for `size` bytes of plain text, or a guess: never for more than `FIRST_ROOM`
+    /// upfront (declared sizes may come from untrusted headers, and `data` may run on far past
+    /// the stream: a zip entry's is the rest of the archive), nor more than the data can inflate
+    /// to. More is made by doubling as bytes are decoded. Packed tokens are only taken from whole
+    /// streams: room for those as before.
     fn new(data: &'a [u8], limit: usize, size: Option<usize>) -> Self {
         let most = data.len().saturating_mul(MAX_RATIO);
-        let guess = size.unwrap_or_else(|| data.len().saturating_mul(3).min(FIRST_ROOM)).min(most).min(limit);
+        let guess = size.unwrap_or_else(|| data.len().saturating_mul(3)).min(FIRST_ROOM).min(most).min(limit);
         let mut out = Vec::new();
         if !PACKED {
             out.reserve_exact(guess.saturating_add(SLACK));

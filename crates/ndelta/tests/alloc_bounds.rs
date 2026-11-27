@@ -318,3 +318,34 @@ fn jvm_remaps_bound_allocations_on_aliased_tables() {
     );
 }
 
+/// Release review 1 SF-2: an untrusted declared uncompressed size (in `inflate_sized` or a ZIP
+/// header) must not cause an upfront multi-megabyte allocation before reading any deflate bits.
+#[test]
+fn inflate_sized_caps_upfront_reservation_on_declared_size() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // 64 KiB of reserved deflate block type 3 (0x06) fails on bit 0, yet declares 64 MiB.
+    let bad = vec![0x06u8; 64 << 10];
+    reset_peak();
+    let res = ndelta_deflate::inflate::inflate_sized(&bad, 64 << 20, 64 << 20);
+    let peak = peak_delta();
+    assert_eq!(res, Err(ndelta_deflate::Error::Corrupt));
+    assert!(peak < 4 << 20, "inflate_sized allocated {peak} live bytes before failing on bit 0");
+
+    // Same through the public encoder on a crafted ZIP local header declaring 64 MiB.
+    let mut zip = b"PK\x03\x04".to_vec();
+    zip.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    zip.extend_from_slice(&(64u32 << 10).to_le_bytes()); // compressed
+    zip.extend_from_slice(&(64u32 << 20).to_le_bytes()); // declared uncompressed
+    zip.extend_from_slice(&4u16.to_le_bytes()); // name len
+    zip.extend_from_slice(&[0, 0]);
+    zip.extend_from_slice(b"bad!");
+    zip.extend_from_slice(&bad);
+    let mut zip2 = zip.clone();
+    zip2[zip.len() - 1] ^= 1;
+    reset_peak();
+    let delta = ndelta::encode_with(&zip, &zip2, ndelta::Options::level(3).threads(1));
+    let peak_zip = peak_delta();
+    assert_eq!(ndelta::decode(&zip, &delta).unwrap(), zip2);
+    assert!(peak_zip < 16 << 20, "zip scan allocated {peak_zip} live bytes on a 64 KiB invalid entry");
+}

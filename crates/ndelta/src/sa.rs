@@ -91,45 +91,87 @@ struct Anchors {
     /// Bytes and position; `u32::MAX` marks a free slot.
     slots: Vec<(u64, u32)>,
     bits: u32,
+    entries: usize,
 }
 
 impl Anchors {
     #[allow(clippy::cast_possible_truncation)]
     fn new(base: &[u8]) -> Self {
-        // In a run of one byte every position is the same anchor: only the first is taken.
-        let mut found = Vec::new();
+        // Insert distinct anchors directly into the table, growing on demand up to a cap of
+        // `base.len() / 16` distinct entries (4x the expected 1/64 density). Repeating patterns
+        // only occupy their distinct words, and adversarial all-anchor inputs stay O(base.len()).
+        let init_bits = (base.len() / 32).clamp(2, 1 << 12).next_power_of_two().trailing_zeros();
+        let max_entries = (base.len() / 16).max(1024);
+        let mut anchors = Self { slots: vec![(0, u32::MAX); 1 << init_bits], bits: init_bits, entries: 0 };
         let mut previous = None;
-        let mut take = |a: usize| {
+        let mut take = |a: usize| -> bool {
             let w = word_at(base, a);
             if previous.replace(w) != Some(w) {
-                found.push(a as u32);
+                return anchors.insert(w, a as u32, max_entries);
             }
+            true
         };
         // Eight positions at a time, each block's anchors from its hashes.
         let mut p = 0;
-        while let Some(h) = block_hashes(base, p, base.len()) {
+        let mut full = false;
+        while !full && let Some(h) = block_hashes(base, p, base.len()) {
             if any_anchor(&h) {
-                (0..8).filter(|&k| h[k] < ANCHOR_LIMIT).for_each(|k| take(p + k));
+                for (k, &hash) in h.iter().enumerate() {
+                    if hash < ANCHOR_LIMIT && !take(p + k) {
+                        full = true;
+                        break;
+                    }
+                }
             }
             p += 8;
         }
-        while let Some(a) = next_anchor(base, p, base.len()) {
-            take(a);
+        while !full && let Some(a) = next_anchor(base, p, base.len()) {
+            if !take(a) {
+                break;
+            }
             p = a + 1;
         }
-        let bits = (2 * found.len()).max(2).next_power_of_two().trailing_zeros();
-        let mut anchors = Self { slots: vec![(0, u32::MAX); 1 << bits], bits };
-        for a in found {
-            let w = word_at(base, a as usize);
-            let mut s = anchors.slot(w);
-            while anchors.slots[s].1 != u32::MAX && anchors.slots[s].0 != w {
-                s = (s + 1) & (anchors.slots.len() - 1);
+        anchors
+    }
+
+    /// Inserts `(w, pos)` if `w` is not yet present; returns `false` once `max_entries` distinct
+    /// anchors have been stored.
+    fn insert(&mut self, w: u64, pos: u32, max_entries: usize) -> bool {
+        let mut s = self.slot(w);
+        while self.slots[s].1 != u32::MAX {
+            if self.slots[s].0 == w {
+                return true;
             }
-            if anchors.slots[s].1 == u32::MAX {
-                anchors.slots[s] = (w, a);
+            s = (s + 1) & (self.slots.len() - 1);
+        }
+        if self.entries >= max_entries {
+            return false;
+        }
+        if (self.entries + 1) * 2 > self.slots.len() {
+            self.grow();
+            s = self.slot(w);
+            while self.slots[s].1 != u32::MAX {
+                s = (s + 1) & (self.slots.len() - 1);
             }
         }
-        anchors
+        self.slots[s] = (w, pos);
+        self.entries += 1;
+        true
+    }
+
+    fn grow(&mut self) {
+        self.bits += 1;
+        let old = core::mem::replace(&mut self.slots, vec![(0, u32::MAX); 1 << self.bits]);
+        let mask = self.slots.len() - 1;
+        for (w, p) in old {
+            if p != u32::MAX {
+                let mut s = self.slot(w);
+                while self.slots[s].1 != u32::MAX {
+                    s = (s + 1) & mask;
+                }
+                self.slots[s] = (w, p);
+            }
+        }
     }
 
     /// The first slot to look in for the anchor bytes `w` (whose hash's top bits are zero).
@@ -764,5 +806,58 @@ mod tests {
             }
         }
         assert!(targets > 0);
+    }
+
+    /// Release review 1 SF-6: inputs crafted so every 8-byte window hashes below `ANCHOR_LIMIT`
+    /// (both repeating patterns and distinct words) must keep `Anchors` memory bounded rather than
+    /// sizing the table to `O(base.len())` slots (16 bytes each).
+    #[test]
+    fn anchors_bound_table_size_on_dense_inputs() {
+        // 1. Find a 2-byte pattern [a, b] where both 8-byte rotations are anchors.
+        let (a, b) = (0u8..=255)
+            .flat_map(|x| (0u8..=255).map(move |y| (x, y)))
+            .find(|&(x, y)| {
+                x != y
+                    && anchor_hash(u64::from_le_bytes([x, y, x, y, x, y, x, y])) < ANCHOR_LIMIT
+                    && anchor_hash(u64::from_le_bytes([y, x, y, x, y, x, y, x])) < ANCHOR_LIMIT
+            })
+            .expect("pair with both rotations hashing below ANCHOR_LIMIT");
+        let repeating: Vec<u8> = [a, b].into_iter().cycle().take(1 << 18).collect();
+        let rep_anchors = Anchors::new(&repeating);
+        assert!(
+            rep_anchors.slots.len() <= repeating.len() / 8,
+            "repeating 2-byte anchor pattern allocated {} slots for {} B",
+            rep_anchors.slots.len(),
+            repeating.len()
+        );
+        // Both distinct anchor words must still be found at their first occurrences (0 and 1).
+        assert_eq!(rep_anchors.find(word_at(&repeating, 0)), Some(0));
+        assert_eq!(rep_anchors.find(word_at(&repeating, 1)), Some(1));
+
+        // 2. Build a 128 KiB buffer where every sliding 8-byte window hashes below ANCHOR_LIMIT
+        //    and almost all windows are distinct.
+        let mut dense = vec![0u8; 8];
+        let mut seed = 1u32;
+        while dense.len() < 1 << 17 {
+            let tail = &dense[dense.len() - 7..];
+            let mut chosen = None;
+            for step in 0..256u32 {
+                let cand = ((seed.wrapping_add(step)) & 0xff) as u8;
+                let w = u64::from_le_bytes([tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], cand]);
+                if anchor_hash(w) < ANCHOR_LIMIT {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            dense.push(chosen.unwrap_or(0));
+        }
+        let dense_anchors = Anchors::new(&dense);
+        assert!(
+            dense_anchors.slots.len() <= dense.len() / 4,
+            "dense distinct anchors allocated {} slots for {} B",
+            dense_anchors.slots.len(),
+            dense.len()
+        );
     }
 }
