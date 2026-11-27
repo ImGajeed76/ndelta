@@ -11,9 +11,10 @@ authors.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["std", "correct"]
-# Only a research switch read from the environment; without it the crate is `no_std`.
-std = []
+default = ["correct"]
+# Research only: a switch read from the environment (NDCHOOSE) that prints the corrections'
+# choices. Off by default, as ndelta's knobs: a library that reads the environment would surprise.
+knobs = []
 # Corrections that rebuild deflate streams zlib did not write (`correct`).
 correct = []
 
