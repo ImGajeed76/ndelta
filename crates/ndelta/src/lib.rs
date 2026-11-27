@@ -1162,9 +1162,8 @@ pub struct Options {
     pub(crate) history_window: usize,
     pub(crate) history_bytes: usize,
     pub(crate) history_refs: usize,
-    /// The size and memory limits ([`Options::limits`]; `None`: the defaults). Out of line:
-    /// `Options` is passed by value throughout the encoder.
-    limits: Option<&'static Limits>,
+    /// The size and memory limits ([`Options::limits`]; default [`Limits::new`]).
+    limits: Limits,
     /// [`Options::max_slowdown`] and [`Options::search_depth`], packed (one field: `Options` is
     /// copied by value throughout the encoder): bits 0-15 the cap asked for (percent of the
     /// fastest candidate's; 0 none), 16-22 the level it was asked at ([`Options::own_level`]),
@@ -1232,7 +1231,7 @@ impl Options {
             history_window: usize::MAX,
             history_bytes: history::DEFAULT_HISTORY_BYTES,
             history_refs: history::DEFAULT_HISTORY_REFS,
-            limits: None,
+            limits: Limits::new(),
             tuning: 0,
             word_parts: level == 5,
             text: false,
@@ -1386,27 +1385,20 @@ impl Options {
     }
 
     /// The encoder's size and memory limits ([`Limits`]; default [`Limits::new`]): each bounds
-    /// encoding time or memory, and can be raised or removed. Taken by reference, as `Options`
-    /// is copied throughout the encoder: [`Limits`] are built in `const` contexts, so a `static`
-    /// holds fixed ones; limits read at run time (a command line, a configuration file) can be
-    /// kept for the process with `Box::leak`.
+    /// encoding time or memory, and can be raised or removed.
     ///
     /// ```
-    /// static LIMITS: ndelta::Limits = ndelta::Limits::new().index_bits(28);
-    /// let options = ndelta::Options::level(5).limits(&LIMITS);
+    /// let options = ndelta::Options::level(5).limits(ndelta::Limits::new().index_bits(28));
     /// # let _ = options;
     /// ```
     #[must_use]
-    pub const fn limits(self, limits: &'static Limits) -> Self {
-        Self { limits: Some(limits), ..self }
+    pub const fn limits(self, limits: Limits) -> Self {
+        Self { limits, ..self }
     }
 
     /// The limits in force.
-    pub(crate) const fn lim(self) -> &'static Limits {
-        match self.limits {
-            Some(limits) => limits,
-            None => &DEFAULT_LIMITS,
-        }
+    pub(crate) const fn lim(&self) -> &Limits {
+        &self.limits
     }
 
     /// The cap on a delta's decoding time: a smaller coding (context mixing, approximate copies,
@@ -1625,9 +1617,7 @@ impl Options {
     #[inline(never)]
     #[allow(clippy::cast_possible_truncation)] // the cap's 16 bits of `tuning`
     fn tunable(self, mut t: encode::Tunable) -> encode::Tunable {
-        if let Some(limits) = self.limits {
-            t.limit(limits, self.expanded_from);
-        }
+        t.limit(&self.limits, self.expanded_from);
         t.depth = ((self.tuning >> 24) as usize).max(1);
         let asked = self.tuning & 1 << 23 != 0 && (self.tuning >> 16) & 0x7f == u32::from(self.own_level());
         if asked && !self.fallback {
@@ -1652,15 +1642,6 @@ pub(crate) const SW_FONTS: u32 = 3;
 pub(crate) const SW_CODESIGN: u32 = 4;
 pub(crate) const SW_CALL_SITES: u32 = 5;
 pub(crate) const SW_ZSTD_AFTER: u32 = 6;
-
-/// `limits` kept for the process, as [`Options::limits`] takes them (tests).
-#[cfg(test)]
-pub(crate) fn leak(limits: Limits) -> &'static Limits {
-    Box::leak(Box::new(limits))
-}
-
-/// [`Limits::new`], for [`Options::lim`].
-static DEFAULT_LIMITS: Limits = Limits::new();
 
 /// A limit as [`Options`] holds it: `None` is none (`usize::MAX`).
 const fn unlimited(n: Option<usize>) -> usize {
@@ -4411,7 +4392,7 @@ mod tests {
         assert!(!framed(Options::level(2).zstd_after(false)));
         assert!(!framed(Options::level(1)));
         assert!(framed(Options::level(1).zstd_after(true)));
-        assert!(!framed(Options::level(2).limits(leak(Limits::new().zstd_after_max(Some(1 << 17))))));
+        assert!(!framed(Options::level(2).limits(Limits::new().zstd_after_max(Some(1 << 17)))));
     }
 
     /// Signature hashing as asked: by size alone at levels that leave the hashes in the delta,

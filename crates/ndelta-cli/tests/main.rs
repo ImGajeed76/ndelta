@@ -440,10 +440,10 @@ mod streams {
         let level = |l: u8| ndelta::Options::level(l);
         let limits = ndelta::Limits::new();
         let cases: Vec<(Vec<&str>, ndelta::Options)> = vec![
-            (vec!["--limit", "index-bits=16"], level(3).limits(Box::leak(Box::new(limits.index_bits(16))))),
-            (vec!["-5", "--limit", "random-parse-max=none", "--limit", "one-stream-max=1M"], level(5).limits(Box::leak(Box::new(limits.random_parse_max(None).one_stream_max(Some(1 << 20)))))),
-            (vec!["--limit", "xz-memory=1T", "--limit", "base64-share=none"], level(3).limits(Box::leak(Box::new(limits.xz_memory(Some(usize::try_from(1u64 << 40).unwrap_or(usize::MAX))).base64_share(None))))),
-            (vec!["-6", "--limit", "suffix-array-max=512M"], level(6).limits(Box::leak(Box::new(limits.suffix_array_max(512 << 20))))),
+            (vec!["--limit", "index-bits=16"], level(3).limits(limits.index_bits(16))),
+            (vec!["-5", "--limit", "random-parse-max=none", "--limit", "one-stream-max=1M"], level(5).limits(limits.random_parse_max(None).one_stream_max(Some(1 << 20)))),
+            (vec!["--limit", "xz-memory=1T", "--limit", "base64-share=none"], level(3).limits(limits.xz_memory(Some(usize::try_from(1u64 << 40).unwrap_or(usize::MAX))).base64_share(None))),
+            (vec!["-6", "--limit", "suffix-array-max=512M"], level(6).limits(limits.suffix_array_max(512 << 20))),
             (vec!["--words"], level(3).words(true)),
             (vec!["-1", "--zstd-after"], level(1).zstd_after(true)),
             (vec!["--big-streams"], level(3).big_streams(true)),

@@ -18,8 +18,8 @@ use core::fmt;
 /// ```
 /// use ndelta::{Limits, Options};
 /// // Suffix arrays over inputs up to 1000 MiB, and no bound on a container's expansion.
-/// static LIMITS: Limits = Limits::new().suffix_array_max(1000 << 20).suffix_array_budget(None);
-/// let options = Options::level(5).limits(&LIMITS);
+/// let limits = Limits::new().suffix_array_max(1000 << 20).suffix_array_budget(None);
+/// let options = Options::level(5).limits(limits);
 /// # let _ = options;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,7 +472,9 @@ mod tests {
     /// The limits the encoder's configuration holds reach it, and the cap on decoding time.
     #[test]
     fn limits_reach_the_encoders_configuration() {
-        let cfg = |limits: Limits| Options::level(5).limits(crate::leak(limits)).config();
+        let cfg = |limits: Limits| Options::level(5).limits(limits).config();
+        assert_eq!(Options::level(3), Options::level(3).limits(Limits::new()));
+        assert_ne!(Options::level(3), Options::level(3).limits(Limits::new().index_bits(20)));
         assert_eq!(cfg(Limits::new()).sa_max(), crate::sa::MAX_INPUT);
         assert_eq!(cfg(Limits::new().suffix_array_max(1000 << 20)).sa_max(), 1000 << 20);
         assert_eq!(cfg(Limits::new().suffix_array_max(SUFFIX_ARRAY_MAX)).sa_max(), 1023 << 20);
@@ -483,7 +485,7 @@ mod tests {
         kept.limit(&Limits::new(), 1 << 20);
         assert_eq!(narrowed.with_tunable(kept).sa_max(), 97 << 20);
         // Inside an expansion of 1 MiB: the budget's 96 MiB more, or none.
-        let expanded = |limits: Limits| Options { expanded_from: 1 << 20, ..Options::level(5).limits(crate::leak(limits)) }.config().sa_max();
+        let expanded = |limits: Limits| Options { expanded_from: 1 << 20, ..Options::level(5).limits(limits) }.config().sa_max();
         assert_eq!(expanded(Limits::new()), 97 << 20);
         assert_eq!(expanded(Limits::new().suffix_array_budget(Some(10 << 20))), 11 << 20);
         assert_eq!(expanded(Limits::new().suffix_array_budget(None)), crate::sa::MAX_INPUT);
@@ -575,7 +577,7 @@ mod tests {
             new[at..at + 8].copy_from_slice(b"CHANGED!");
         }
         new.extend_from_slice(&base[100_000..400_000]);
-        let delta = |limits: Limits| crate::encode_one(&base, &new, Options::level(3).threads(1).limits(crate::leak(limits)));
+        let delta = |limits: Limits| crate::encode_one(&base, &new, Options::level(3).threads(1).limits(limits));
         let (wide, narrow) = (delta(Limits::new()), delta(Limits::new().index_bits(16)));
         assert_ne!(wide, narrow);
         assert_eq!(crate::decode(&base[..], &narrow).unwrap(), new);

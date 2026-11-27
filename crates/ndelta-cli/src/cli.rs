@@ -276,8 +276,7 @@ impl Args {
         let options = if self.zstd_after { options.zstd_after(true) } else { options };
         let options = if self.big_streams { options.big_streams(true) } else { options };
         let options = self.max_slowdown.map_or(options, |cap| options.max_slowdown(cap.value().map(|p| u16::try_from(p).unwrap_or(u16::MAX))));
-        // Kept for the process: one encode per run.
-        let options = if self.limits_given.is_empty() { options } else { options.limits(Box::leak(Box::new(self.limits))) };
+        let options = if self.limits_given.is_empty() { options } else { options.limits(self.limits) };
         let options = if self.check { options.check(true) } else { options };
         let options = self.history_window.map_or(options, |n| options.history_window(n.value()));
         let options = self.history_bytes.map_or(options, |n| options.history_bytes(n.value()));

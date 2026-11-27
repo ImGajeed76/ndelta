@@ -33,7 +33,7 @@ Every encoder limit in `ndelta` is a default that bounds **encoding memory** or 
 ## How to set limits
 
 - **CLI:** Pass repeatable `--limit NAME=VALUE` to `ndelta encode`. Size values take bytes or a case-insensitive `K`, `M`, `G`, or `T` suffix (1024-based: KiB–TiB; `KiB`/`MiB`/`GiB`/`TiB` are rejected). Pass lowercase `none` to remove limits marked *removable*. Invalid names, out-of-range values, or `none` on non-removable limits exit `2`. Pass `-vv` (or `NDELTA_LOG=debug`) to log active overrides.
-- **Rust:** Build a `ndelta::Limits` value (const builders clamp into range) and pass `&'static Limits` to `Options::limits`—using a `static` for compile-time limits, or `Limits::set` (which takes pre-parsed `Option<u64>`, validates ranges, and returns `Result<Limits, LimitError>`) plus `Box::leak` once at startup for runtime configuration. Sizes are stored in whole KiB (rounded down), `suffix_array_max` in whole MiB; the encoder also uses `one-stream-max`, `self-stream-max`, and `random-parse-max` in whole MiB (rounded down).
+- **Rust:** Build a `ndelta::Limits` value (const builders clamp into range) and pass it by value to `Options::limits`—or use `Limits::set` (which takes pre-parsed `Option<u64>`, validates ranges, and returns `Result<Limits, LimitError>`) for runtime configuration. Sizes are stored in whole KiB (rounded down), `suffix_array_max` in whole MiB; the encoder also uses `one-stream-max`, `self-stream-max`, and `random-parse-max` in whole MiB (rounded down).
 
 ## Encoder limits (`--limit` / `Limits`)
 
@@ -147,30 +147,30 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
         ```
 
 === "Rust"
-    Use a `static` for compile-time limits (`Limits` builds in `const`), or call `Limits::set` (passing values you parsed from your own CLI or config) and `Box::leak` once at startup:
+    Build fixed limits with `const` builders, or call `Limits::set` (passing values you parsed from your own CLI or config) and pass the `Limits` value directly to `Options::limits`:
 
     ```rust
     use ndelta::{LimitError, Limits, Options};
 
-    static CI_LIMITS: Limits = Limits::new()
+    const CI_LIMITS: Limits = Limits::new()
         .suffix_array_max(64 << 20)
         .index_bits(22);
 
-    fn parse_runtime_limits(pairs: &[(&str, Option<u64>)]) -> Result<&'static Limits, LimitError> {
+    fn parse_runtime_limits(pairs: &[(&str, Option<u64>)]) -> Result<Limits, LimitError> {
         let mut limits = Limits::new();
         for &(name, value) in pairs {
             limits = limits.set(name, value)?;
         }
-        Ok(Box::leak(Box::new(limits)))
+        Ok(limits)
     }
 
     fn main() -> Result<(), Box<dyn std::error::Error>> {
         let base = std::fs::read("handbook-v1.md")?;
         let new = std::fs::read("handbook-v2.md")?;
 
-        let delta = ndelta::encode_with(&base, &new, Options::level(5).limits(&CI_LIMITS));
+        let delta = ndelta::encode_with(&base, &new, Options::level(5).limits(CI_LIMITS));
         assert_eq!(ndelta::decode(&base, &delta)?, new);
-        println!("static limits delta: {} bytes", delta.len());
+        println!("const limits delta: {} bytes", delta.len());
 
         let rt = parse_runtime_limits(&[
             ("suffix-array-max", Some(64 << 20)),
@@ -185,6 +185,6 @@ Encode with the lowered limits (`-vv` confirms the active overrides), then decod
 
     !!! output
         ```text
-        static limits delta: 15 bytes
+        const limits delta: 15 bytes
         runtime limits delta: 15 bytes (identical)
         ```

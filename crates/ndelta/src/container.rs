@@ -3049,7 +3049,7 @@ mod tests {
         let mut new = old.clone();
         new.splice(1000..1000, b"inserted words here".iter().copied());
         let (base, target) = (gzip(&old, 6), gzip(&new, 6));
-        let delta = |limits: crate::Limits| crate::encode_one(&base, &target, crate::Options::default().limits(crate::leak(limits)));
+        let delta = |limits: crate::Limits| crate::encode_one(&base, &target, crate::Options::default().limits(limits));
         let (analysed, direct) = (delta(crate::Limits::new()), delta(crate::Limits::new().deflate_analysis_max(Some(0))));
         assert!(analysed.len() * 20 < direct.len(), "{} vs {}", analysed.len(), direct.len());
         assert_eq!(crate::decode(&base, &direct).unwrap(), target);

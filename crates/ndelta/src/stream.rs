@@ -1968,7 +1968,7 @@ mod tests {
         let new = zip(&[("left.bin", &left, false), ("notes-1.txt", &new_text, true), ("right.bin", &right, false)]);
         let encode = |limits: Limits| {
             let mut delta = Vec::new();
-            encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(crate::leak(limits))).unwrap();
+            encode_stream(&base, &new[..], new.len() as u64, &mut delta, Options::default().threads(2).limits(limits)).unwrap();
             let mut back = Vec::new();
             decode_stream(&base, &delta[..], &mut back, DecodeOptions::default()).unwrap();
             assert!(back == new);
@@ -1979,7 +1979,7 @@ mod tests {
         assert!(default.len() * 20 < unexpanded.len(), "{} vs {}", default.len(), unexpanded.len());
         let larger = encode(Limits::new().stream_segment_log(21));
         assert!(larger != default);
-        let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(crate::leak(limits)));
+        let in_memory = |limits: Limits| crate::encode_one(&base, &new, Options::default().threads(2).limits(limits));
         assert!(in_memory(Limits::new()) == default);
         let whole = in_memory(Limits::new().archive_stream_from(None));
         assert!(whole != default);
@@ -1994,7 +1994,7 @@ mod tests {
         text_new.extend_from_slice(&text_base[..300_000]);
         let streamed = |limits: Limits| {
             let mut delta = Vec::new();
-            encode_stream(&text_base, &text_new[..], text_new.len() as u64, &mut delta, Options::level(1).threads(2).limits(crate::leak(limits))).unwrap();
+            encode_stream(&text_base, &text_new[..], text_new.len() as u64, &mut delta, Options::level(1).threads(2).limits(limits)).unwrap();
             assert!(crate::decode(&text_base, &delta).unwrap() == text_new);
             delta
         };

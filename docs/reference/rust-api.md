@@ -67,7 +67,7 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 | `history_window(Option<usize>)` | `None` (all given) | Earlier versions considered besides the one before (`Some(0)`: only the one before; `None`: all). Bounds encode time and memory; also caps `Chain` retention. |
 | `history_bytes(Option<usize>)` | `Some(1 << 30)` (1 GiB) | Max total bytes of earlier versions considered besides the one before, nearest first (`Some(0)`: only the one before; `None`: unlimited). Bounds encode memory; also caps `Chain` retention. |
 | `history_refs(Option<usize>)` | `Some(7)` | Max earlier versions a delta may name besides the one before (`Some(0)`: none; `None`: unlimited). Bounds joined-encode cost and per-copy overhead. |
-| `limits(&'static Limits)` | `Limits::new()` | Encoder size and memory limits (see [`Limits`](#limits-limit-and-limiterror)), by reference: a `static` for fixed limits (`Limits` builds in `const`), or `Box::leak` once at startup for runtime config. |
+| `limits(Limits)` | `Limits::new()` | Encoder size and memory limits (see [`Limits`](#limits-limit-and-limiterror)), passed by value. |
 | `search_depth(u8)` | `1` | Parser searches this many times as far (`1`–`16`, clamped): more index ways and suffix-array candidates, longer matches before stopping; encodes up to that many times as long, decodes as fast. |
 | `max_slowdown(Option<u16>)` | `-1`–`-3`: `125`, `-4`: `150`, `-5`: `400`, `-6`: `1000` | Cap on modelled decoding time, percent of the fastest candidate (`>= 100`, clamped; `None`: no cap). Levels 1–3 still price slower codings against size; for size first at any decode cost, use level 5 or 6 with `None`. Passing a level's default leaves output unchanged. |
 | `big_streams(bool)` | `false` | Container streams up to 4 GiB of plain text, 4 GiB in all (else 256 MiB and 1 GiB; 32-bit stays 256 MiB); more memory when encoding and decoding. Bypasses `Limits::archive_stream_from`. |
@@ -90,19 +90,19 @@ Every builder method has signature `pub const fn <name>(self, value: <T>) -> Sel
 
 `Limits` implements `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, and `Default` (`Limits::new()`). Every limit bounds encoding time or memory; none is needed by the format. See [Limits and how to change them](./limits.md) for what each limit protects and when to raise or lower it.
 
-Because `Options` is `Copy` and passed by value throughout the encoder, `Options::limits` takes `&'static Limits`. Build fixed limits in a `static` (`Limits::new()` and all builders are `const`):
+`Options::limits` takes `Limits` by value (`Limits::new()` and all builders are `const`):
 
 ```rust
 use ndelta::{Limits, Options};
 
-static LIMITS: Limits = Limits::new()
+let limits = Limits::new()
     .suffix_array_max(64 << 20)
     .index_bits(22);
 
-let options = Options::level(5).limits(&LIMITS);
+let options = Options::level(5).limits(limits);
 ```
 
-For runtime config, call `pub fn set(self, name: &str, value: Option<u64>) -> Result<Self, LimitError>` and promote the result with `Box::leak` once at startup (do not call `Box::leak` per request). `set` takes a pre-parsed byte count or number (`Option<u64>`); the crate does not expose a `NAME=VALUE` or `K`/`M`/`G`/`T` string parser—use `Limits::ALL` to drive your own parser if needed.
+For runtime config, call `pub fn set(self, name: &str, value: Option<u64>) -> Result<Self, LimitError>` and pass the resulting `Limits` value directly to `Options::limits`. `set` takes a pre-parsed byte count or number (`Option<u64>`); the crate does not expose a `NAME=VALUE` or `K`/`M`/`G`/`T` string parser—use `Limits::ALL` to drive your own parser if needed.
 
 Const builders clamp into each limit's range; `set` refuses values outside it. Sizes are kept in whole KiB (rounded down), `suffix_array_max` in whole MiB; the encoder also uses `one_stream_max`, `self_stream_max`, and `random_parse_max` in whole MiB (rounded down).
 
