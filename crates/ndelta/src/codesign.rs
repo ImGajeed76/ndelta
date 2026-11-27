@@ -562,6 +562,7 @@ pub(crate) mod tests {
                 let (mut b, mut n) = (base.clone(), new.clone());
                 assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
                 assert!(b == base && n == new);
+                #[cfg(any(feature = "std", feature = "containers"))]
                 assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
                 assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
                 if filtered {

@@ -3789,6 +3789,7 @@ mod tests {
     /// Decoded with holes (for a writer), approximate copies give what decoding in memory gives:
     /// a copy with differences is placed whole, exact ones are left out as holes, and a copy from
     /// the new data reads back over them.
+    #[cfg(feature = "std")]
     #[test]
     #[allow(clippy::manual_assert_eq)] // hundreds of KB
     fn approximate_layout_leaves_exact_copies_out() {

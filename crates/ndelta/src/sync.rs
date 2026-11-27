@@ -263,3 +263,141 @@ pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> 
     }
     jobs.into_iter().map(|job| job()).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(not(feature = "std"))]
+    extern crate std;
+
+    #[test]
+    fn once_initializes_races_and_drops_cleanly() {
+        struct Tracked<'a> {
+            id: usize,
+            live: &'a AtomicUsize,
+        }
+        impl Drop for Tracked<'_> {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        // Single-threaded init, reuse, and drop.
+        let live = AtomicUsize::new(0);
+        {
+            let cell = Once::new();
+            assert!(cell.get().is_none());
+            let mut calls = 0usize;
+            let first = cell.get_or_init(|| {
+                calls += 1;
+                live.fetch_add(1, Ordering::AcqRel);
+                Tracked { id: 42, live: &live }
+            });
+            assert_eq!(first.id, 42);
+            let second = cell.get_or_init(|| {
+                calls += 1;
+                live.fetch_add(1, Ordering::AcqRel);
+                Tracked { id: 99, live: &live }
+            });
+            assert!(core::ptr::eq(first, second));
+            assert_eq!(calls, 1);
+            assert_eq!(live.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(live.load(Ordering::Acquire), 0);
+
+        // Panic during init leaves Once empty so a subsequent init succeeds.
+        {
+            let cell: Once<usize> = Once::new();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cell.get_or_init(|| panic!("init failure"));
+            }));
+            assert!(res.is_err());
+            assert!(cell.get().is_none());
+            assert_eq!(*cell.get_or_init(|| 7), 7);
+        }
+
+        // Concurrent racing init: all threads see the same winner, losers are dropped,
+        // and the winner is dropped once when `cell` drops.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let live = AtomicUsize::new(0);
+            {
+                let cell: Once<Tracked<'_>> = Once::new();
+                let threads = 8usize;
+                let barrier = std::sync::Barrier::new(threads);
+                let winners: Vec<usize> = std::thread::scope(|scope| {
+                    let (barrier, cell, live) = (&barrier, &cell, &live);
+                    let handles: Vec<_> = (0..threads)
+                        .map(|id| {
+                            scope.spawn(move || {
+                                barrier.wait();
+                                let v = cell.get_or_init(|| {
+                                    live.fetch_add(1, Ordering::AcqRel);
+                                    Tracked { id, live }
+                                });
+                                v.id
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().expect("thread")).collect()
+                });
+                assert!(winners.iter().all(|&w| w == winners[0]), "{winners:?}");
+                assert_eq!(live.load(Ordering::Acquire), 1);
+            }
+            assert_eq!(live.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn lock_enforces_mutual_exclusion_and_recovers_from_panic() {
+        let lock = Lock::new(0usize);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let threads = 4usize;
+            let iters = 2_000usize;
+            let barrier = std::sync::Barrier::new(threads);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        for _ in 0..iters {
+                            let mut guard = lock.lock();
+                            *guard += 1;
+                        }
+                    });
+                }
+            });
+            assert_eq!(*lock.lock(), threads * iters);
+        }
+        // Panic while holding the lock must not poison or deadlock subsequent acquisitions.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = lock.lock();
+            *guard += 1;
+            panic!("intentional panic while holding Lock");
+        }));
+        assert!(res.is_err());
+        let expected = if cfg!(target_family = "wasm") { 1 } else { 8_001 };
+        assert_eq!(*lock.lock(), expected);
+    }
+
+    #[test]
+    fn parallel_and_run_all_preserve_order() {
+        for threads in [1, 4] {
+            for count in [0usize, 1, 2, 37] {
+                let got = parallel(count, threads, |i| i.wrapping_mul(31) ^ 0x5a);
+                let want: Vec<usize> = (0..count).map(|i| i.wrapping_mul(31) ^ 0x5a).collect();
+                assert_eq!(got, want, "threads={threads} count={count}");
+            }
+        }
+        for count in [0usize, 1, 6] {
+            let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..count).map(|i| Box::new(move || i * i + 3) as _).collect();
+            let got = run_all(jobs);
+            let want: Vec<usize> = (0..count).map(|i| i * i + 3).collect();
+            assert_eq!(got, want, "run_all count={count}");
+        }
+    }
+}

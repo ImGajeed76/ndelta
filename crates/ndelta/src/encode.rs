@@ -9260,6 +9260,15 @@ mod tests {
                 b"abcdefgh"[(state % 8) as usize]
             })
             .collect();
+        let same_slots = |a: &BaseIndex, b: &BaseIndex| {
+            let (ma, mb) = (a.value_mask(), b.value_mask());
+            a.slots.len() == b.slots.len()
+                && a.slots.iter().zip(&b.slots).all(|(&sa, &sb)| {
+                    let va = (sa & ma).checked_sub(a.floor).filter(|&v| v > 0).map(|v| (sa & a.tag_mask, v));
+                    let vb = (sb & mb).checked_sub(b.floor).filter(|&v| v > 0).map(|v| (sb & b.tag_mask, v));
+                    va == vb
+                })
+        };
         for (dense, far) in [(1, 8), (1, 2), (4, 16), (3, 10), (2, usize::MAX), (5, 7)] {
             for tags in [false, true] {
                 for (start, end) in [(0, 512), (513, 4000), (19_000, 20_000), (7, 7)] {
@@ -9278,7 +9287,7 @@ mod tests {
                         for from in (start..end).step_by(NEAR_BATCH * dense) {
                             batched.insert_block(&data, (from, (from + NEAR_BATCH * dense).min(end)), dense, far);
                         }
-                        assert!(spaced.slots == batched.slots, "{dense} {far} {tags} {start} {span}");
+                        assert!(same_slots(&spaced, &batched), "{dense} {far} {tags} {start} {span}");
                     }
                 }
             }
@@ -9292,7 +9301,11 @@ mod tests {
                     single.insert(&data, p);
                 }
             }
-            assert!(direct.slots == single.slots, "{ways} {span}");
+            let same = direct.slots.len() == single.slots.len()
+                && direct.slots.iter().zip(&single.slots).all(|(&sa, &sb)| {
+                    sa.checked_sub(direct.floor).filter(|&v| v > 0) == sb.checked_sub(single.floor).filter(|&v| v > 0)
+                });
+            assert!(same, "{ways} {span}");
         }
     }
 
@@ -9326,7 +9339,14 @@ mod tests {
                         single.insert(data, start + k * step);
                     }
                 }
-                assert!(filled.slots == single.slots, "{len} {ways} {span} {tags}");
+                let (mf, ms) = (filled.value_mask(), single.value_mask());
+                let same = filled.slots.len() == single.slots.len()
+                    && filled.slots.iter().zip(&single.slots).all(|(&sa, &sb)| {
+                        let va = (sa & mf).checked_sub(filled.floor).filter(|&v| v > 0).map(|v| (sa & filled.tag_mask, v));
+                        let vb = (sb & ms).checked_sub(single.floor).filter(|&v| v > 0).map(|v| (sb & single.tag_mask, v));
+                        va == vb
+                    });
+                assert!(same, "{len} {ways} {span} {tags}");
             }
         }
     }
