@@ -2770,9 +2770,10 @@ PDFs: at a position holding `stream`, then an optional `\r`, then `\n`, then a z
 with method 8 and window bits ≤ 7, `(CMF·256 + FLG) mod 31 = 0`, no preset dictionary), the raw
 deflate data starts after the header. It is a deflate stream as in version 1, with the same
 limits, and its Adler-32 trailer stays as it is. Bit 2 (4) adds the zlib streams of PNG
-images: at a position `i` holding `IDAT`, the chunks from `i − 4` on while their type is
-`IDAT` (each a big-endian 32-bit length, the type, the data and a CRC, all within the data),
-whose data joined is a zlib header as above, a complete raw deflate stream and 4 more bytes.
+images: at a position `i` holding `IDAT` whose chunk has a length of at least 2 bytes, the chunks
+from `i − 4` on while their type is `IDAT` (each a big-endian 32-bit length, the type, the data
+and a CRC, all within the data), whose data joined is a zlib header as above, a complete raw
+deflate stream and 4 more bytes.
 The stream spans the chunks (from the first one's length to the last one's CRC); its plain
 text is the deflate stream's, with the deflate limits. Otherwise the scan goes on at `i + 1`.
 Bit 3 (8) allows manifest kinds 3, 4 and 10, bit 4 (16) kinds 5 and 6, bit 5 (32) kinds 7 and 8
@@ -2792,9 +2793,7 @@ header (as in version 1) that ends before the base does; `PK 03 04` at least 30 
 the base's end, with method 8 and a local header that ends before the base does; with bit 0
 the xz magic; with bit 6 the zstd magic; with bit 1 `stream`, an optional `\r`, `\n` and a
 zlib header; with bit 2 `IDAT` followed by a zlib header (the first two bytes of that chunk's
-data; where its length, the 4 bytes before `IDAT`, is 0 or 1, the first two bytes of the data of
-the IDAT chunks from it on joined, as the scan reads them: not a candidate if they hold fewer than
-two bytes in all or a chunk's data runs past the base's end first). Listing them takes no inflating. After the manifest comes a varint `(count << 1) | form`, then `count`
+data). Listing them takes no inflating. After the manifest comes a varint `(count << 1) | form`, then `count`
 varints:
 
 - form 0, the kept candidates: the first one's index, then each next one's index less the

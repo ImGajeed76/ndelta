@@ -135,20 +135,32 @@ fn zlib_header(cmf: u8, flg: u8) -> bool {
     cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0
 }
 
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static IDAT_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "std"))]
+fn count_idat_step() {
+    IDAT_STEPS.with(|c| c.set(c.get() + 1));
+}
+
 fn u32_be(data: &[u8], i: usize) -> Option<usize> {
+    #[cfg(all(test, feature = "std"))]
+    count_idat_step();
     usize::try_from(u32::from_be_bytes(*data.get(i..)?.first_chunk()?)).ok()
 }
 
 /// The IDAT chunks of a PNG from the one whose type is at `i` on: where they end, the sizes of
 /// their data and the data joined (a zlib stream).
 fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
-    // The chunks are walked first and joined only if their data starts as a zlib stream: the
-    // text `IDAT` in other data (executables in a 5 GB zip) is followed by any length, and
-    // joining gigabytes for each took the scan over half an hour.
-    if !idat_zlib_start(data, i) {
+    // The chunks are walked first and joined only if the first chunk holds at least two bytes and
+    // starts as a zlib stream: the text `IDAT` in other data (executables in a 5 GB zip) is
+    // followed by any length, and joining gigabytes for each took the scan over half an hour.
+    let mut at = i.checked_sub(4)?;
+    if u32_be(data, at)? < 2 || !data.get(i + 4..i + 6).is_some_and(|h| zlib_header(h[0], h[1])) {
         return None;
     }
-    let mut at = i.checked_sub(4)?;
     let mut spans = Vec::new();
     while data.get(at + 4..at + 8) == Some(b"IDAT") {
         let len = u32_be(data, at)?;
@@ -162,30 +174,6 @@ fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
         joined.extend_from_slice(&data[from..from + len]);
     }
     Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
-}
-
-/// Whether the IDAT chunk whose type is at `i` starts a zlib stream, as far as can be told
-/// before joining the chunks: the first two bytes of its data are a zlib header; where it holds
-/// fewer (a length of 0 or 1), the first two of the data of the IDAT chunks from it on, joined
-/// (false if they hold fewer than two bytes in all or a chunk's data runs past the end first).
-/// The test of [`idat_chunks`] before joining, and of a skip list's candidates ([`may_start`]).
-fn idat_zlib_start(data: &[u8], i: usize) -> bool {
-    let first = i.checked_sub(4).and_then(|at| u32_be(data, at));
-    if first.is_none_or(|len| len >= 2) {
-        return data.get(i + 4..i + 6).is_some_and(|h| zlib_header(h[0], h[1]));
-    }
-    let (mut at, mut head, mut n) = (i - 4, [0u8; 2], 0);
-    while n < 2 && data.get(at + 4..at + 8) == Some(b"IDAT") {
-        let Some(chunk) = u32_be(data, at).and_then(|len| data.get(at + 8..(at + 8).checked_add(len)?)) else {
-            return false;
-        };
-        for &b in chunk.iter().take(2 - n) {
-            head[n] = b;
-            n += 1;
-        }
-        at += 12 + chunk.len();
-    }
-    n == 2 && zlib_header(head[0], head[1])
 }
 
 /// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
@@ -749,7 +737,9 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
         return true;
     }
     if scan.png && rest.starts_with(b"IDAT") {
-        return idat_zlib_start(data, i);
+        #[cfg(all(test, feature = "std"))]
+        count_idat_step();
+        return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
     }
     if scan.pdf && rest.starts_with(b"stream") {
         return pdf_zlib_start(data, i).is_some();
@@ -3719,6 +3709,139 @@ mod tests {
             assert_eq!(read.iter().collect::<Vec<_>>(), sizes);
             assert_eq!((read.count(), read.total()), (sizes.len(), Some(sizes.iter().sum())));
             assert_eq!(pos, out.len());
+        }
+    }
+
+    /// Consecutive 0-byte `IDAT` chunks must scan in linear time in both `Candidates` and
+    /// `streams` (and during `decode_with` with a skip-list delta), whether or not their CRC
+    /// starts with a valid zlib header.
+    #[cfg(feature = "std")]
+    #[test]
+    fn zero_byte_idat_chunks_scan_linearly() {
+        type Runner<'a> = (&'static str, &'a dyn Fn(&[u8]));
+        let scan = super::Scan::from_flags(super::Scan::PNG | super::Scan::SKIPS).unwrap();
+        let take_steps = |run: &dyn Fn()| -> usize {
+            super::IDAT_STEPS.with(|c| c.set(0));
+            run();
+            super::IDAT_STEPS.with(core::cell::Cell::get)
+        };
+        // Minimal skip-list container delta (`flags = PNG | SKIPS`, `new_len = 16`, 1 entry,
+        // skip list keeping candidate 0 only: `form 0, count 1, idx 0` = `[0x02, 0x00]`,
+        // truncated inner delta). Reaches `Candidates` before failing.
+        let skip_delta = [super::CONTAINER_SCAN_BYTE, 0x84, 0x02, 16, 1, 0, 1, 0, 0, 0x02, 0x00, 0x50];
+        for chunk in [b"\x00\x00\x00\x00IDAT\x00\x00\x00\x00", b"\x00\x00\x00\x00IDAT\x78\x9c\x00\x00"] {
+            let small: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 256).collect();
+            let large: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 2048).collect();
+            let runs: [Runner<'_>; 3] = [
+                ("candidates", &|d| { let _ = super::Candidates::new(d, scan).count(); }),
+                ("streams", &|d| { let _ = super::streams(d, scan, 1, None, &[]); }),
+                ("decode_with", &|d| { let _ = crate::decode_with(d, &skip_delta, crate::DecodeOptions::new().max_output(64)); }),
+            ];
+            for (name, measure) in runs {
+                let s_small = take_steps(&|| measure(&small));
+                let s_large = take_steps(&|| measure(&large));
+                assert!(s_small > 0 && s_small <= 3 * 256, "{name}: small steps = {s_small}");
+                // 8x input size: linear is 8x, O(N^2) would be ~64x.
+                assert!(s_large <= 10 * s_small, "{name}: steps grew superlinearly ({s_small} -> {s_large})");
+            }
+        }
+    }
+
+    /// A stray 1-byte `IDAT` chunk whose 4-byte CRC starts with a zlib header (`78 9c`) is still
+    /// a skip-list candidate (matching `b146b444` / `FORMAT.md`) while `idat_chunks` rejects it as
+    /// a stream, so `b146b444` skip-list deltas (`04 00 02` keeping candidates 0 and 3) encode and
+    /// decode identically.
+    #[cfg(feature = "corrections")]
+    #[test]
+    fn stray_one_byte_idat_matches_v1_skip_list() {
+        let r1 = text(51, 30_000);
+        let mut r1_ed = r1.clone();
+        r1_ed[10_000] ^= 1;
+        let r2 = text(52, 30_000);
+        let r3 = text(53, 30_000);
+        let mut r3_ed = r3.clone();
+        r3_ed[10_000] ^= 1;
+        let p1 = png(&r1, 4096);
+        let p1_ed = png(&r1_ed, 4096);
+        let stray = b"\x00\x00\x00\x01IDAT\x78\x9c\x00\x00\x00\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+        let p2 = png(&r2, 4096);
+        let p3 = png(&r3, 4096);
+        let p3_ed = png(&r3_ed, 4096);
+        let base = [&p1[..], stray, &p2, &p3].concat();
+        let new = [&p1_ed[..], stray, &p2, &p3_ed].concat();
+
+        let png_scan = super::Scan::from_flags(super::Scan::PNG).unwrap();
+        assert_eq!(super::Candidates::new(&base, png_scan).count(), 4);
+        assert_eq!(super::streams(&base, png_scan, 1, None, &[]).len(), 3);
+
+        let delta = crate::encode(&base, &new);
+        assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
+        let (flags, mut pos) = crate::read_varint(&delta[1..]).unwrap();
+        pos += 1;
+        assert_ne!(flags & super::Scan::SKIPS, 0, "expected skip list in delta");
+        let (_new_len, n) = crate::read_varint(&delta[pos..]).unwrap();
+        pos += n;
+        let (count, n) = crate::read_varint(&delta[pos..]).unwrap();
+        pos += n;
+        for _ in 0..count {
+            let (_, n) = crate::read_varint(&delta[pos..]).unwrap();
+            pos += n;
+            pos += 1; // kind byte
+            let (_, n) = crate::read_varint(&delta[pos..]).unwrap();
+            pos += n;
+            let (_, n) = crate::read_varint(&delta[pos..]).unwrap();
+            pos += n;
+        }
+        // Form 0, 2 kept candidates: index 0 and index 3 (delta 3 - 0 - 1 = 2) -> [0x04, 0x00, 0x02].
+        assert_eq!(&delta[pos..pos + 3], &[0x04, 0x00, 0x02]);
+        assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+    }
+
+    /// PNGs whose first `IDAT` chunk has 0 or 1 bytes (splitting the 2-byte zlib header) are not
+    /// expanded as PNG streams and round-trip losslessly as raw bytes; a 0-byte `IDAT` followed by
+    /// a `>= 2`-byte `IDAT` holding the zlib header scans cleanly at the second chunk.
+    #[test]
+    fn short_first_idat_pngs_round_trip_as_raw_bytes() {
+        let make_png = |rows: &[u8], splits: &[usize]| -> Vec<u8> {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            let mut put = |kind: &[u8], data: &[u8]| {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&super::crc32(&[kind, data]).to_be_bytes());
+            };
+            put(b"IHDR", &[0, 0, 1, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0]);
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(rows, 6);
+            let mut at = 0;
+            for &len in splits {
+                put(b"IDAT", &z[at..at + len]);
+                at += len;
+            }
+            put(b"IDAT", &z[at..]);
+            put(b"IEND", &[]);
+            out
+        };
+        let rows = text(61, 8000);
+        let mut edited = rows.clone();
+        edited[1000] ^= 1;
+        let png_scan = super::Scan::from_flags(super::Scan::PNG).unwrap();
+
+        for splits in [&[1usize][..], &[0, 1][..]] {
+            let base = make_png(&rows, splits);
+            let new = make_png(&edited, splits);
+            assert!(super::streams(&base, png_scan, 1, None, &[]).is_empty(), "splits {splits:?} must not scan as PNG");
+            for level in [2, 3, 5] {
+                let delta = crate::encode_with(&base, &new, crate::Options::level(level));
+                assert_eq!(crate::decode(&base, &delta).unwrap(), new);
+            }
+        }
+        // Leading 0-byte IDAT followed by a >= 2-byte IDAT holding the full zlib stream scans at chunk 2.
+        let base_zero = make_png(&rows, &[0]);
+        let new_zero = make_png(&edited, &[0]);
+        assert_eq!(super::streams(&base_zero, png_scan, 1, None, &[]).len(), 1);
+        for level in [2, 3, 5] {
+            let delta = crate::encode_with(&base_zero, &new_zero, crate::Options::level(level));
+            assert_eq!(crate::decode(&base_zero, &delta).unwrap(), new_zero);
         }
     }
 }
