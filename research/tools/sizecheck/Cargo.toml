@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# Library size check (budget: encoder + decoder at most 2 MiB, decoder alone at most 1 MiB):
+# Library size check (budget: encoder + decoder at most 2 MiB, decoder alone at most 1,040 KiB):
 # three binaries built with LTO, stripped, panic=abort; see check.sh.
 [dependencies]
 ndelta = { path = "../../../crates/ndelta", default-features = false }

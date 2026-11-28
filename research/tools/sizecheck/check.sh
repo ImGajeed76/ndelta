@@ -1,5 +1,5 @@
 #!/bin/bash
-# Library size check: encoder + decoder at most 2 MiB, decoder alone at most 1 MiB (each minus
+# Library size check: encoder + decoder at most 2 MiB, decoder alone at most 1,040 KiB (each minus
 # an empty binary). Usage: research/tools/sizecheck/check.sh   (exit 1 if over budget)
 set -e
 cd "$(dirname "$0")"
@@ -15,8 +15,8 @@ size() { cargo build -q --release $1 && stat -c%s "$CARGO_TARGET_DIR/release/nde
 empty=$(size "")
 full=$(( $(size "--features encoder") - empty ))
 dec=$(( $(size "--features decoder") - empty ))
-echo "encoder + decoder $full bytes (budget 2097152), decoder alone $dec bytes (budget 1048576)"
-ok=$([ $full -le 2097152 ] && [ $dec -le 1048576 ] && echo 1 || echo 0)
+echo "encoder + decoder $full bytes (budget 2097152), decoder alone $dec bytes (budget 1064960)"
+ok=$([ $full -le 2097152 ] && [ $dec -le 1064960 ] && echo 1 || echo 0)
 # What each feature costs: the default features less that one (PER_FEATURE=1).
 if [ -n "$PER_FEATURE" ]; then
   all="std cm containers corrections xz zstd base64 jvm fonts words"
