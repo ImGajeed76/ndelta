@@ -135,28 +135,45 @@ fn zlib_header(cmf: u8, flg: u8) -> bool {
     cmf & 0x0f == 8 && cmf >> 4 <= 7 && header % 31 == 0 && flg & 0x20 == 0
 }
 
-#[cfg(all(test, feature = "std"))]
-std::thread_local! {
-    static IDAT_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+#[cfg(any(all(test, feature = "std"), feature = "research"))]
+static IDAT_STEPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The data whose PNG chunk reads [`IDAT_STEPS`] counts, by address (0: any data), so that a
+/// test counts its own scan's steps while other tests scan theirs.
+#[cfg(any(all(test, feature = "std"), feature = "research"))]
+static IDAT_WATCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(any(all(test, feature = "std"), feature = "research"))]
+fn count_idat_step(data: &[u8]) {
+    let watch = IDAT_WATCH.load(core::sync::atomic::Ordering::Relaxed);
+    if watch == 0 || watch == data.as_ptr() as usize {
+        IDAT_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
-#[cfg(all(test, feature = "std"))]
-fn count_idat_step() {
-    IDAT_STEPS.with(|c| c.set(c.get() + 1));
+/// Resets the PNG chunk read counter (a step-count oracle for fuzzing: each read of an `IDAT`
+/// chunk's length while scanning a base counts one).
+#[cfg(feature = "research")]
+pub fn reset_idat_steps() {
+    IDAT_STEPS.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The PNG chunk reads counted since [`reset_idat_steps`].
+#[cfg(feature = "research")]
+pub fn take_idat_steps() -> usize {
+    IDAT_STEPS.swap(0, core::sync::atomic::Ordering::Relaxed)
 }
 
 fn u32_be(data: &[u8], i: usize) -> Option<usize> {
-    #[cfg(all(test, feature = "std"))]
-    count_idat_step();
+    #[cfg(any(all(test, feature = "std"), feature = "research"))]
+    count_idat_step(data);
     usize::try_from(u32::from_be_bytes(*data.get(i..)?.first_chunk()?)).ok()
 }
 
 /// The IDAT chunks of a PNG from the one whose type is at `i` on: where they end, the sizes of
 /// their data and the data joined (a zlib stream).
+#[inline(never)]
 fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
-    // The chunks are walked first and joined only if the first chunk holds at least two bytes and
-    // starts as a zlib stream: the text `IDAT` in other data (executables in a 5 GB zip) is
-    // followed by any length, and joining gigabytes for each took the scan over half an hour.
     let mut at = i.checked_sub(4)?;
     if u32_be(data, at)? < 2 || !data.get(i + 4..i + 6).is_some_and(|h| zlib_header(h[0], h[1])) {
         return None;
@@ -174,6 +191,141 @@ fn idat_chunks(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
         joined.extend_from_slice(&data[from..from + len]);
     }
     Some((at, spans.into_iter().map(|s| s.1).collect(), joined))
+}
+
+/// No chunk: the end of a chain, or (as a total) a chain that a cut-off chunk ends.
+const NO_CHUNK: usize = usize::MAX;
+
+/// A complete IDAT chunk of the data a scan reads (its CRC within the data).
+#[derive(Clone, Copy)]
+struct Chunk {
+    /// Where its type is.
+    at: usize,
+    /// Its data's bytes.
+    len: usize,
+    /// The data bytes of the chain from it: it and the IDAT chunks after it ([`NO_CHUNK`]: one
+    /// of those is cut off, so no PNG stream starts here).
+    total: usize,
+    /// Where the chain ends (after the last chunk's CRC).
+    end: usize,
+    /// The next chunk of the chain holding data (index; [`NO_CHUNK`]: none).
+    next: usize,
+    /// Whether an earlier chunk's chain goes on with this one.
+    led: bool,
+}
+
+/// The IDAT chunks of the data a scan reads, found in one pass with what each chain from them
+/// holds, so that the PNG stream at each candidate costs no walk of its chunks: chains of many
+/// chunks, each a candidate, took the scan quadratic time and memory (a few KiB of chunks of
+/// two bytes, gigabytes in all).
+struct Idat {
+    /// In order of `at`.
+    chunks: Vec<Chunk>,
+}
+
+impl Idat {
+    #[inline(never)]
+    fn new(data: &[u8]) -> Self {
+        let mut chunks = Vec::new();
+        let mut from = 4;
+        // The text `IDAT` does not overlap itself: each found is one past the last.
+        while let Some(found) = data.get(from..).and_then(|rest| ndelta_memmem::find(rest, b"IDAT")) {
+            let at = from + found;
+            from = at + 4;
+            if let Some(len) = u32_be(data, at - 4)
+                && let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= data.len())
+            {
+                chunks.push(Chunk { at, len, total: len, end, next: NO_CHUNK, led: false });
+            }
+        }
+        // From the last: the chunk after each, later in the data, is done.
+        for k in (0..chunks.len()).rev() {
+            let after = chunks[k].end + 4;
+            if data.get(after..after + 4) != Some(b"IDAT") {
+                continue;
+            }
+            let Some(j) = find(&chunks, after) else {
+                chunks[k].total = NO_CHUNK;
+                continue;
+            };
+            let next = chunks[j];
+            chunks[j].led = true;
+            chunks[k].total = chunks[k].len.checked_add(next.total).unwrap_or(NO_CHUNK);
+            chunks[k].end = next.end;
+            chunks[k].next = if next.len > 0 { j } else { next.next };
+        }
+        Self { chunks }
+    }
+
+    /// The chunk whose type is at `i`.
+    fn find(&self, i: usize) -> Option<usize> {
+        find(&self.chunks, i)
+    }
+}
+
+/// The chunk of `chunks` whose type is at `i`.
+#[inline(never)]
+fn find(chunks: &[Chunk], i: usize) -> Option<usize> {
+    chunks.binary_search_by_key(&i, |c| c.at).ok()
+}
+
+/// The data of the chain from a chunk joined (a zlib stream), kept for the chunks after it: a
+/// scan meets the candidates of a chain in order and takes each from here.
+struct Joined {
+    /// The chunk of the chain met last ([`NO_CHUNK`]: none yet).
+    at: usize,
+    bytes: Vec<u8>,
+}
+
+impl Joined {
+    const NEW: Self = Self { at: NO_CHUNK, bytes: Vec::new() };
+
+    /// The data of the chain from chunk `k` joined (`k` never less than before).
+    #[inline(never)]
+    fn of(&mut self, data: &[u8], chunks: &[Chunk], k: usize) -> &[u8] {
+        let mut kept = self.at;
+        while kept < k {
+            kept = chunks[kept].next;
+        }
+        if kept != k {
+            let mut bytes = Vec::with_capacity(chunks[k].total);
+            let mut m = k;
+            while m != NO_CHUNK {
+                #[cfg(any(all(test, feature = "std"), feature = "research"))]
+                count_idat_step(data);
+                while kept < m {
+                    kept = chunks[kept].next;
+                }
+                // A chain going on with the one kept: its bytes from there.
+                if kept == m {
+                    bytes.extend_from_slice(&self.bytes[self.bytes.len() - chunks[m].total..]);
+                    break;
+                }
+                let c = &chunks[m];
+                bytes.extend_from_slice(&data[c.at + 4..][..c.len]);
+                m = c.next;
+            }
+            self.bytes = bytes;
+        }
+        self.at = k;
+        &self.bytes[self.bytes.len() - chunks[k].total..]
+    }
+}
+
+/// The PNG stream whose first IDAT chunk's type is at `i`, if one of at most `limit` bytes of
+/// plain text is there, and where the scan goes on after it; `joined` keeps the chain joined
+/// for the scan's next candidates (none: a scan ahead on threads).
+fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Option<&mut Joined>) -> Option<(Stream, usize)> {
+    let k = idat.find(i)?;
+    let c = idat.chunks[k];
+    if c.len < 2 || !zlib_header(data[i + 4], data[i + 5]) || c.total == NO_CHUNK || c.total < 6 + MIN_STREAM {
+        return None;
+    }
+    let mut own = Joined::NEW;
+    let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, &idat.chunks, k) };
+    let (len, plain) = inflate(&zlib[2..], limit, None)?;
+    let stream = Stream { start: i - 4, len: c.end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..c.end };
+    (len + 6 == zlib.len()).then_some((stream, c.end))
 }
 
 /// The CRC-32 of PNG chunks (ISO 3309), a byte at a time.
@@ -626,7 +778,9 @@ const fn limits(scan: Scan) -> (usize, usize) {
 /// `skips`: ranges of `data` passed over, in order (a signature in one goes on at its end).
 fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Vec<Stream> {
     let (stream_max, max_plain) = limits(scan);
-    let mut ahead = found_ahead(data, scan, threads, known, skips);
+    let idat = Idat::new(if scan.png { data } else { &[] });
+    let mut ahead = found_ahead(data, scan, threads, known, skips, &idat);
+    let mut joined = Joined::NEW;
     let mut found = Vec::new();
     let mut total = 0;
     let mut signatures = Signatures::new(data, scan);
@@ -649,7 +803,7 @@ fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, sk
         }
         let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
             Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
-            None => stream_at(data, i, scan, stream_max, left, known),
+            None => stream_at(data, i, scan, stream_max, left, known, (&idat, Some(&mut joined))),
         };
         let Some((stream, end)) = stream else {
             i += 1;
@@ -674,7 +828,7 @@ const PARALLEL_SCAN: usize = 1 << 16;
 /// one). Large streams' (`Scan::big`) are not: on several threads at once they would take
 /// gigabytes each. Once those found hold as much plain text as a scan takes, the rest are not
 /// tried (a scan stops there).
-fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Ahead {
+fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>], idat: &Idat) -> Ahead {
     if threads < 2 || scan.big || data.len() < PARALLEL_SCAN {
         return Vec::new();
     }
@@ -687,7 +841,10 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
             from = end;
             continue;
         }
-        if may_start(data, next, scan) {
+        // Not a PNG stream from a chunk inside a chain whose next chunks it joins: the scan
+        // below takes those in order, each chain joined once.
+        let inside = || idat.find(next).is_some_and(|k| idat.chunks[k].led && idat.chunks[k].next != NO_CHUNK);
+        if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && inside()) {
             at.push(next);
         }
         from = next + 1;
@@ -701,7 +858,7 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
         if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
             return None;
         }
-        let stream = stream_at(data, at[k], scan, stream_max, max_plain, known);
+        let stream = stream_at(data, at[k], scan, stream_max, max_plain, known, (idat, None));
         if let Some((s, _)) = &stream {
             held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
         }
@@ -737,8 +894,8 @@ fn may_start(data: &[u8], i: usize, scan: Scan) -> bool {
         return true;
     }
     if scan.png && rest.starts_with(b"IDAT") {
-        #[cfg(all(test, feature = "std"))]
-        count_idat_step();
+        #[cfg(any(all(test, feature = "std"), feature = "research"))]
+        count_idat_step(data);
         return rest.get(4..6).is_some_and(|h| zlib_header(h[0], h[1]));
     }
     if scan.pdf && rest.starts_with(b"stream") {
@@ -985,7 +1142,15 @@ fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error
 
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
 /// and where the scan goes on after it. Any larger `left` finds the same stream.
-fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, known: Option<Known<'_>>) -> Option<(Stream, usize)> {
+fn stream_at(
+    data: &[u8],
+    i: usize,
+    scan: Scan,
+    stream_max: usize,
+    left: usize,
+    known: Option<Known<'_>>,
+    (idat, joined): (&Idat, Option<&mut Joined>),
+) -> Option<(Stream, usize)> {
     let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
     if scan.xz && data[i..].starts_with(XZ_MAGIC) {
         let (len, plain) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
@@ -996,13 +1161,7 @@ fn stream_at(data: &[u8], i: usize, scan: Scan, stream_max: usize, left: usize, 
         return Some(other(len, plain, Kind::Zstd));
     }
     if scan.png && data[i..].starts_with(b"IDAT") {
-        let (end, _, zlib) = idat_chunks(data, i)?;
-        if zlib.len() < 6 + MIN_STREAM || !zlib_header(zlib[0], zlib[1]) {
-            return None;
-        }
-        let (len, plain) = inflate(&zlib[2..], stream_max.min(left), None)?;
-        let stream = Stream { start: i - 4, len: end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..end };
-        return (len + 6 == zlib.len()).then_some((stream, end));
+        return png_stream_at(data, i, stream_max.min(left), idat, joined);
     }
     let pdf = scan.pdf && data[i..].starts_with(b"stream");
     let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
@@ -3697,6 +3856,21 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "std")]
+    static IDAT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The PNG chunk reads of `run` scanning `data` (see `IDAT_WATCH`).
+    #[cfg(feature = "std")]
+    fn steps_on(data: &[u8], run: &dyn Fn(&[u8])) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        super::IDAT_WATCH.store(data.as_ptr() as usize, Relaxed);
+        super::IDAT_STEPS.store(0, Relaxed);
+        run(data);
+        let steps = super::IDAT_STEPS.load(Relaxed);
+        super::IDAT_WATCH.store(0, Relaxed);
+        steps
+    }
+
     /// Consecutive 0-byte `IDAT` chunks must scan in linear time in both `Candidates` and
     /// `streams` (and during `decode_with` with a skip-list delta), whether or not their CRC
     /// starts with a valid zlib header.
@@ -3704,12 +3878,8 @@ mod tests {
     #[test]
     fn zero_byte_idat_chunks_scan_linearly() {
         type Runner<'a> = (&'static str, &'a dyn Fn(&[u8]));
+        let _guard = IDAT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let scan = super::Scan::from_flags(super::Scan::PNG | super::Scan::SKIPS).unwrap();
-        let take_steps = |run: &dyn Fn()| -> usize {
-            super::IDAT_STEPS.with(|c| c.set(0));
-            run();
-            super::IDAT_STEPS.with(core::cell::Cell::get)
-        };
         // Minimal skip-list container delta (`flags = PNG | SKIPS`, `new_len = 16`, 1 entry,
         // skip list keeping candidate 0 only: `form 0, count 1, idx 0` = `[0x02, 0x00]`,
         // truncated inner delta). Reaches `Candidates` before failing.
@@ -3723,12 +3893,342 @@ mod tests {
                 ("decode_with", &|d| { let _ = crate::decode_with(d, &skip_delta, crate::DecodeOptions::new().max_output(64)); }),
             ];
             for (name, measure) in runs {
-                let s_small = take_steps(&|| measure(&small));
-                let s_large = take_steps(&|| measure(&large));
+                let s_small = steps_on(&small, measure);
+                let s_large = steps_on(&large, measure);
                 assert!(s_small > 0 && s_small <= 3 * 256, "{name}: small steps = {s_small}");
                 // 8x input size: linear is 8x, O(N^2) would be ~64x.
                 assert!(s_large <= 10 * s_small, "{name}: steps grew superlinearly ({s_small} -> {s_large})");
             }
+        }
+    }
+
+    /// Consecutive `>= 2`-byte `IDAT` chunks starting with a valid zlib header (`78 9c`) must
+    /// scan in linear time in `streams` (single- and multi-threaded) and `decode_with`, without
+    /// changing `Candidates` positions or streams found on valid PNGs (even 2-byte-chunked PNGs or
+    /// a bogus `IDAT` right before a real PNG's `IDAT`s).
+    #[cfg(feature = "std")]
+    #[test]
+    fn two_byte_zlib_idat_chunks_scan_linearly() {
+        type Runner<'a> = (&'static str, &'a dyn Fn(&[u8]));
+        let _guard = IDAT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scan = super::Scan::from_flags(super::Scan::PNG).unwrap();
+        // Minimal 9-byte `flags = PNG | zlib` container delta with truncated inner delta (reaches
+        // `streams(base)` in `decode_body` before failing).
+        let delta = [super::CONTAINER_SCAN_BYTE, 12, 64, 1, 0, 3, 0, 0, 0x50];
+        let cases: &[(&str, &[u8])] = &[
+            ("2B_78_9c_stored_bad_nlen", b"\x00\x00\x00\x02IDAT\x78\x9c\x00\x00\x00\x00"),
+            ("3B_78_9c_btype3", b"\x00\x00\x00\x03IDAT\x78\x9c\x06\x00\x00\x00\x00"),
+            ("3B_78_9c_fixed_corrupt", b"\x00\x00\x00\x03IDAT\x78\x9c\x02\x00\x00\x00\x00"),
+            ("3B_78_9c_fixed_literals", b"\x00\x00\x00\x03IDAT\x78\x9c\x12\x00\x00\x00\x00"),
+            ("4B_78_9c_fixed_early_end", b"\x00\x00\x00\x04IDAT\x78\x9c\x03\x00\x00\x00\x00\x00"),
+            ("7B_78_9c_stored_len_65535", b"\x00\x00\x00\x07IDAT\x78\x9c\x00\xff\xff\x00\x00\x00\x00\x00\x00"),
+        ];
+        for &(label, chunk) in cases {
+            let small: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 256).collect();
+            let large: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 2048).collect();
+            assert_eq!(super::Candidates::new(&small, scan).count(), 256, "{label}");
+            assert_eq!(super::Candidates::new(&large, scan).count(), 2048, "{label}");
+            let runs: [Runner<'_>; 2] = [
+                ("streams", &|d| { assert!(super::streams(d, scan, 1, None, &[]).is_empty()); }),
+                ("decode_with", &|d| { let _ = crate::decode_with(d, &delta, crate::DecodeOptions::new().max_output(64)); }),
+            ];
+            for (name, measure) in runs {
+                let s_small = steps_on(&small, measure);
+                let s_large = steps_on(&large, measure);
+                assert!(s_small > 0, "{label}/{name}: zero steps");
+                // 8x input size: linear is ~8x, O(N^2) would be ~64x.
+                assert!(s_large <= 10 * s_small, "{label}/{name}: steps grew superlinearly ({s_small} -> {s_large})");
+            }
+        }
+        // Truncated chain tail: failed run is also cached so every chunk in the chain is walked once.
+        {
+            let chunk = b"\x00\x00\x00\x07IDAT\x78\x9c\x00\xff\xff\x00\x00\x00\x00\x00\x00";
+            let trunc_tail = b"\x00\x01\x00\x00IDAT\x78\x9c";
+            let make = |k| {
+                let mut v: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * k).collect();
+                v.extend_from_slice(trunc_tail);
+                v
+            };
+            let s_small = steps_on(&make(256), &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            let s_large = steps_on(&make(2048), &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            assert!(s_large <= 10 * s_small, "truncated chain grew superlinearly ({s_small} -> {s_large})");
+        }
+        // Parallel `found_ahead` (>= 64 KiB, threads = 4) shares `IdatRun` and stays linear.
+        {
+            let chunk = b"\x00\x00\x00\x07IDAT\x78\x9c\x00\xff\xff\x00\x00\x00\x00\x00\x00";
+            let par: Vec<u8> = chunk.iter().copied().cycle().take(chunk.len() * 4096).collect();
+            assert!(par.len() >= super::PARALLEL_SCAN);
+            let steps = steps_on(&par, &|d| assert!(super::streams(d, scan, 4, None, &[]).is_empty()));
+            // At most 4 threads racing once + O(1) lookup per chunk (~4 * 4096 + 4096 << 4096^2 / 2).
+            assert!(steps <= 12 * 4096, "parallel IDAT scan steps = {steps}");
+        }
+        // Identity on valid PNGs: a PNG split into 2-byte IDAT chunks, and a bogus 2-byte IDAT
+        // immediately followed by a real PNG's IDATs, still yield the exact same streams.
+        let plain = text(61, 4_000);
+        let raw = ndelta_deflate::zlib::deflate(&plain, ndelta_deflate::zlib::Settings::default());
+        let zlib = [&[0x78u8, 0x9c][..], &raw[..], &super::adler32(&plain).to_be_bytes()[..]].concat();
+        let mut two_byte_png = Vec::new();
+        for part in zlib.chunks(2) {
+            two_byte_png.extend_from_slice(&u32::try_from(part.len()).unwrap().to_be_bytes());
+            two_byte_png.extend_from_slice(b"IDAT");
+            two_byte_png.extend_from_slice(part);
+            two_byte_png.extend_from_slice(&super::crc32(&[b"IDAT", part]).to_be_bytes());
+        }
+        let found = super::streams(&two_byte_png, scan, 1, None, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].plain, plain);
+        let bogus = b"\x00\x00\x00\x02IDAT\x78\x9c\x00\x00\x00\x00";
+        let glued = [&bogus[..], &two_byte_png[..]].concat();
+        let found_glued = super::streams(&glued, scan, 1, None, &[]);
+        assert_eq!(found_glued.len(), 1);
+        assert_eq!(found_glued[0].start, bogus.len());
+        assert_eq!(found_glued[0].plain, plain);
+    }
+
+    /// B-5 adversarial layouts: truncated IDAT prefix (`5a`), nested IDATs inside an outer IDAT
+    /// (`5b`), converging nested IDATs sharing a long 0-byte IDAT tail, and parallel `found_ahead`
+    /// with nested IDATs must all execute strictly linearly (`steps <= c * data.len()`).
+    #[cfg(feature = "std")]
+    #[test]
+    fn idat_table_linear_on_adversarial_layouts() {
+        let _guard = IDAT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let scan = super::Scan { png: true, ..super::Scan::default() };
+        let chunk_2b = b"\x00\x00\x00\x02IDAT\x78\x9c\x00\x00\x00\x00";
+        let chunk_3b = b"\x00\x00\x00\x03IDAT\x78\x9c\x12\x00\x00\x00\x00";
+
+        // 5a: truncated IDAT prefix followed by K 2-byte / 3-byte IDAT chunks.
+        for &(label, chunk) in &[("5a_2b", &chunk_2b[..]), ("5a_3b", &chunk_3b[..])] {
+            let make = |k| {
+                let mut v = b"\x01\x00\x00\x00IDAT\x78\x9c\x00\x00\x00\x00".to_vec();
+                for _ in 0..k {
+                    v.extend_from_slice(chunk);
+                }
+                v
+            };
+            let small = make(256);
+            let large = make(2048);
+            let s_small = steps_on(&small, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            let s_large = steps_on(&large, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            assert!(s_large <= 10 * s_small, "{label}: superlinear ({s_small} -> {s_large})");
+            assert!(s_large <= 2 * large.len(), "{label}: steps {s_large} > 2 * len {}", large.len());
+        }
+
+        // 5b: outer IDAT chunk wrapping K inner IDAT chunks (serial + parallel >= 64 KiB).
+        for &(label, chunk) in &[("5b_2b", &chunk_2b[..]), ("5b_3b", &chunk_3b[..])] {
+            let make = |k| {
+                let mut inner = vec![0x78, 0x9c, 0x07, 0x00];
+                for _ in 0..k {
+                    inner.extend_from_slice(chunk);
+                }
+                let mut v = Vec::new();
+                v.extend_from_slice(&u32::try_from(inner.len()).unwrap().to_be_bytes());
+                v.extend_from_slice(b"IDAT");
+                v.extend_from_slice(&inner);
+                v.extend_from_slice(&[0; 4]);
+                v
+            };
+            let small = make(256);
+            let large = make(2048);
+            let s_small = steps_on(&small, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            let s_large = steps_on(&large, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            assert!(s_large <= 10 * s_small, "{label}: superlinear ({s_small} -> {s_large})");
+            assert!(s_large <= 2 * large.len(), "{label}: steps {s_large} > 2 * len {}", large.len());
+            // Parallel `found_ahead` (>= 64 KiB, threads = 4) with nested outer IDAT + trailing chain.
+            let mut par = make(4600);
+            for _ in 0..512 {
+                par.extend_from_slice(chunk);
+            }
+            assert!(par.len() >= super::PARALLEL_SCAN);
+            let s_par = steps_on(&par, &|d| assert!(super::streams(d, scan, 4, None, &[]).is_empty()));
+            assert!(s_par <= 2 * par.len(), "{label}_par: steps {s_par} > 2 * len {}", par.len());
+        }
+
+        // Converging nested IDATs: K nested outer candidates all ending at the exact same offset T,
+        // where T starts a chain of M non-candidate 0-byte IDAT chunks.
+        {
+            let make = |k: usize, m: usize| {
+                let stride = 12usize;
+                let tail_at = k * stride + 8;
+                let mut v = vec![0u8; tail_at];
+                for j in 0..k {
+                    let at = j * stride;
+                    let len = tail_at - (at + 12);
+                    v[at..at + 4].copy_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+                    v[at + 4..at + 8].copy_from_slice(b"IDAT");
+                    v[at + 8] = 0x78;
+                    v[at + 9] = 0x9c;
+                }
+                for _ in 0..m {
+                    v.extend_from_slice(b"\x00\x00\x00\x00IDAT\x00\x00\x00\x00");
+                }
+                v
+            };
+            let small = make(64, 256);
+            let large = make(512, 2048);
+            let s_small = steps_on(&small, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            let s_large = steps_on(&large, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
+            assert!(s_large <= 10 * s_small, "converging nested: superlinear ({s_small} -> {s_large})");
+            assert!(s_large <= 2 * large.len(), "converging nested: steps {s_large} > 2 * len {}", large.len());
+        }
+    }
+
+    /// Straightforward reference implementation of the `FORMAT.md` PNG IDAT scan rule (no caching,
+    /// no precomputed table): differential oracle for [`super::streams`] and [`super::Candidates`].
+    #[cfg(feature = "std")]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn idat_table_matches_format_md_reference() {
+        let _guard = IDAT_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ref_png_at = |data: &[u8], i: usize, limit: usize| -> Option<(usize, usize, Vec<u8>)> {
+            let mut at = i.checked_sub(4)?;
+            let first_len = usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()?;
+            if first_len < 2 || !data.get(i + 4..i + 6).is_some_and(|h| super::zlib_header(h[0], h[1])) {
+                return None;
+            }
+            let mut joined = Vec::new();
+            while data.get(at + 4..at + 8) == Some(b"IDAT") {
+                let len = usize::try_from(u32::from_be_bytes(*data.get(at..)?.first_chunk()?)).ok()?;
+                let next = (at + 8).checked_add(len)?.checked_add(4).filter(|&e| e <= data.len())?;
+                joined.extend_from_slice(&data[at + 8..at + 8 + len]);
+                at = next;
+            }
+            if joined.len() < 6 + super::MIN_STREAM || !super::zlib_header(joined[0], joined[1]) {
+                return None;
+            }
+            let (used, plain) = super::inflate(&joined[2..], limit, None)?;
+            (used + 6 == joined.len()).then_some((i - 4, at, plain))
+        };
+        let ref_streams = |data: &[u8]| -> Vec<(usize, usize, Vec<u8>)> {
+            let (stream_max, max_plain) = super::limits(super::Scan { png: true, ..super::Scan::default() });
+            let mut out = Vec::new();
+            let mut total = 0usize;
+            let mut i = 0usize;
+            while i < data.len() && total < max_plain {
+                if data[i..].starts_with(b"IDAT") {
+                    let left = max_plain - total;
+                    if let Some((start, end, plain)) = ref_png_at(data, i, stream_max.min(left)) {
+                        total += plain.len();
+                        out.push((start, end - start, plain));
+                        i = end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            out
+        };
+        let ref_cands = |data: &[u8]| -> Vec<usize> {
+            (0..data.len())
+                .filter(|&i| {
+                    data[i..].starts_with(b"IDAT")
+                        && data.get(i + 4..i + 6).is_some_and(|h| super::zlib_header(h[0], h[1]))
+                })
+                .collect()
+        };
+
+        let scan = super::Scan { png: true, ..super::Scan::default() };
+        let check = |label: &str, data: &[u8]| {
+            assert_eq!(super::Candidates::new(data, scan).collect::<Vec<_>>(), ref_cands(data), "{label} cands");
+            let want = ref_streams(data);
+            for threads in [1, 4] {
+                let got: Vec<_> = super::streams(data, scan, threads, None, &[])
+                    .into_iter()
+                    .filter(|s| s.kind == super::Kind::Png)
+                    .map(|s| (s.start, s.len, s.plain))
+                    .collect();
+                assert_eq!(got, want, "{label} streams (threads={threads})");
+            }
+        };
+
+        // Build a couple of valid multi-chunk zlib streams for embedding in adversarial/random inputs.
+        let p1 = text(71, 600);
+        let z1 = [&[0x78u8, 0x9c][..], &ndelta_deflate::zlib::deflate(&p1, ndelta_deflate::zlib::Settings::default()), &super::adler32(&p1).to_be_bytes()].concat();
+        let p2 = text(72, 1200);
+        let z2 = [&[0x78u8, 0x9c][..], &ndelta_deflate::zlib::deflate(&p2, ndelta_deflate::zlib::Settings::default()), &super::adler32(&p2).to_be_bytes()].concat();
+        let make_idat = |parts: &[&[u8]]| -> Vec<u8> {
+            let mut out = Vec::new();
+            for part in parts {
+                out.extend_from_slice(&u32::try_from(part.len()).unwrap().to_be_bytes());
+                out.extend_from_slice(b"IDAT");
+                out.extend_from_slice(part);
+                out.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+            }
+            out
+        };
+
+        // 1. Valid PNG nested inside a bogus outer IDAT chunk (both single-chunk and multi-chunk).
+        let valid_multi = make_idat(&[&z1[..2], b"", b"", &z1[2..10], &z1[10..]]);
+        let mut nested_valid = Vec::new();
+        let outer_payload = [&[0x78u8, 0x9c, 0x07, 0x00][..], &valid_multi].concat();
+        nested_valid.extend_from_slice(&make_idat(&[&outer_payload]));
+        check("nested_valid_inside_bad_outer", &nested_valid);
+
+        // 2. Valid PNG nested inside a 2-chunk outer IDAT whose second chunk is valid_multi's tail (converging!).
+        let valid_tail = make_idat(&[&z1[10..]]);
+        let mut converging_valid = Vec::new();
+        let prefix_part = make_idat(&[&z1[..10]]);
+        let outer_len = 4 + prefix_part.len();
+        converging_valid.extend_from_slice(&u32::try_from(outer_len).unwrap().to_be_bytes());
+        converging_valid.extend_from_slice(b"IDAT");
+        converging_valid.extend_from_slice(&[0x78, 0x9c, 0x12, 0x00]);
+        converging_valid.extend_from_slice(&prefix_part);
+        converging_valid.extend_from_slice(&[0; 4]);
+        converging_valid.extend_from_slice(&valid_tail);
+        check("converging_valid_outer_and_inner", &converging_valid);
+
+        // 3. Truncated prefix + valid multi-chunk PNG + truncated tail after another valid PNG.
+        let mut trunc_mix = b"\x01\x00\x00\x00IDAT\x78\x9c\x00\x00\x00\x00".to_vec();
+        trunc_mix.extend_from_slice(&valid_multi);
+        trunc_mix.extend_from_slice(b"XXXX");
+        trunc_mix.extend_from_slice(&make_idat(&[&z2[..5], &z2[5..]]));
+        trunc_mix.extend_from_slice(b"\x00\x01\x00\x00IDAT\x78\x9c");
+        check("trunc_prefix_and_tail_mix", &trunc_mix);
+
+        // 4. 0-byte / 1-byte leading IDATs + overlapping length/CRC + stored-block PNGs.
+        let stored_png = make_idat(&[&z1]);
+        let mut edge = Vec::new();
+        edge.extend_from_slice(b"IDAT\x78\x9c"); // i < 4
+        edge.extend_from_slice(&make_idat(&[b"", &[0x78], &z1[..2], b"", &z1[2..]]));
+        edge.extend_from_slice(&stored_png);
+        check("edge_short_and_i_lt_4", &edge);
+
+        // 5. Pseudo-random soup of valid chunks, bogus chunks, 0-byte chunks, truncated headers,
+        // nested wrappers, and noise (64 seeds).
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for seed in 0..64 {
+            let mut buf = Vec::new();
+            let pieces = 4 + (next() as usize % 20);
+            for _ in 0..pieces {
+                match next() % 9 {
+                    0 => buf.extend_from_slice(&make_idat(&[&z1[..2], b"", &z1[2..]])),
+                    1 => buf.extend_from_slice(&make_idat(&[&z2])),
+                    2 => buf.extend_from_slice(b"\x00\x00\x00\x02IDAT\x78\x9c\x00\x00\x00\x00"),
+                    3 => buf.extend_from_slice(b"\x00\x00\x00\x03IDAT\x78\x9c\x12\x00\x00\x00\x00"),
+                    4 => buf.extend_from_slice(b"\x00\x00\x00\x00IDAT\x00\x00\x00\x00"),
+                    5 => buf.extend_from_slice(b"\x00\x00\x00\x01IDAT\x78\x9c\x00\x00\x00"),
+                    6 => buf.extend_from_slice(b"\x00\x10\x00\x00IDAT\x78\x9c\x01\x02"),
+                    7 => {
+                        // Wrap current buffer inside an outer IDAT with a zlib header.
+                        let inner = core::mem::take(&mut buf);
+                        let mut payload = vec![0x78, 0x9c, (next() & 0xff) as u8, (next() & 0xff) as u8];
+                        payload.extend_from_slice(&inner);
+                        buf = make_idat(&[&payload]);
+                    }
+                    _ => {
+                        let n = (next() as usize) % 7;
+                        for _ in 0..n {
+                            buf.push((next() & 0xff) as u8);
+                        }
+                    }
+                }
+            }
+            check(&format!("rand_{seed}"), &buf);
         }
     }
 

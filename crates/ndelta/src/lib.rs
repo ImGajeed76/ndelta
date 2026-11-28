@@ -141,6 +141,9 @@ mod words {
 #[cfg(all(feature = "research", feature = "words"))]
 #[doc(hidden)]
 pub use words::{research_dict as words_dict, research_encode as words_encode, research_features as words_features};
+#[cfg(all(feature = "research", feature = "containers"))]
+#[doc(hidden)]
+pub use container::{reset_idat_steps, take_idat_steps};
 
 /// What `std`'s prelude has and `core`'s lacks.
 #[allow(unused_imports)]
