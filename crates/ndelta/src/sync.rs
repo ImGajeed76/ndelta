@@ -3,6 +3,8 @@
 
 use alloc::vec::Vec;
 
+use crate::Error;
+
 #[cfg(feature = "std")]
 pub(crate) use std::sync::OnceLock as Once;
 
@@ -157,6 +159,262 @@ mod spin {
     impl<T> Drop for Guard<'_, T> {
         fn drop(&mut self) {
             self.0.held.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// The memory a decode call may take besides its output, the base and what the base's streams
+/// expand to, and each thread's fixed state ([`crate::DecodeOptions::max_memory`]): what a delta
+/// asks for is taken from it whole before it is allocated and given back when dropped.
+///
+/// A step whose need does not fit beside what its own layers hold fails with
+/// [`Error::TooLarge`], whatever other threads hold: the same on any number of threads. One that
+/// fits waits until other threads give back enough. Waiting cannot deadlock: memory layers hold
+/// while their inner deltas decode (which may take more) is held by one chain of layers at a
+/// time, the *holder* (others wait for its place holding nothing), and the rest take only what
+/// they give back without taking more.
+pub(crate) struct Budget {
+    /// The most taken at once (`usize::MAX`: no limit, nothing taken).
+    limit: usize,
+    /// What is taken, and whether a chain of layers is the holder.
+    #[cfg(feature = "std")]
+    taken: std::sync::Mutex<(usize, bool)>,
+    #[cfg(not(feature = "std"))]
+    taken: Lock<(usize, bool)>,
+    #[cfg(feature = "std")]
+    freed: std::sync::Condvar,
+}
+
+/// The budget of decodes without a memory limit.
+static NO_BUDGET: Budget = Budget::new(usize::MAX);
+
+/// The memory an output of `len` bytes takes, as the decoders make room for it: 64 bytes past
+/// its end for their fixed-size copies, and 2 MiB more from 1 MiB on for a huge page to fit
+/// (`codec::decode_into_room`).
+pub(crate) const fn room(len: usize) -> usize {
+    let room = len.saturating_add(64);
+    if room >= 1 << 20 { room.saturating_add(2 << 20) } else { room }
+}
+
+/// What a layer of a decode holds from its [`Budget`], in the chain of layers it is inside.
+pub(crate) struct Mem<'a> {
+    budget: &'a Budget,
+    /// The layer outside this one.
+    outer: Option<&'a Mem<'a>>,
+    /// What this layer holds: taken when it began, and the outputs of inner decodes charged to it.
+    own: core::sync::atomic::AtomicUsize,
+    /// Where the outputs of decodes with this are charged, if anywhere: this layer (it keeps
+    /// them), or one outside.
+    charge: Option<&'a Mem<'a>>,
+    /// Whether this layer's chain is the budget's holder, and whether this layer made it so.
+    holder: bool,
+    made_holder: bool,
+}
+
+/// No memory held, from no budget.
+static NO_MEM: Mem<'static> = Mem::root(&NO_BUDGET);
+
+/// The limits of a decode as its layers pass them down: the most output, and the memory its
+/// layers hold.
+#[derive(Clone, Copy)]
+pub struct Lim<'a> {
+    pub(crate) out: usize,
+    mem: &'a Mem<'a>,
+}
+
+impl core::fmt::Debug for Lim<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lim").field("out", &self.out).finish_non_exhaustive()
+    }
+}
+
+/// Memory a layer holds from a decode's budget until dropped ([`Lim::hold`]).
+pub(crate) struct Hold<'a> {
+    mem: Mem<'a>,
+}
+
+impl Budget {
+    pub(crate) const fn new(limit: usize) -> Self {
+        #[cfg(feature = "std")]
+        return Self { limit, taken: std::sync::Mutex::new((0, false)), freed: std::sync::Condvar::new() };
+        #[cfg(not(feature = "std"))]
+        Self { limit, taken: Lock::new((0, false)) }
+    }
+
+    /// What is taken, and whether a chain of layers is the holder.
+    #[cfg(feature = "std")]
+    fn taken(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.taken.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn taken(&self) -> impl core::ops::DerefMut<Target = (usize, bool)> + '_ {
+        self.taken.lock()
+    }
+
+    /// Takes `bytes` for a chain of layers holding `held`, and the holder's place if `holder`.
+    #[cold]
+    #[inline(never)]
+    fn take(&self, held: usize, bytes: usize, holder: bool) -> Result<(), Error> {
+        if held.saturating_add(bytes) > self.limit {
+            return Err(Error::TooLarge);
+        }
+        let mut taken = self.taken();
+        // What the chain holds fits, so what is missing other threads hold and give back (or,
+        // for the holder's place, the holder: other chains wait for it holding nothing).
+        #[cfg(feature = "std")]
+        while taken.0 + bytes > self.limit || (holder && taken.1) {
+            taken = self.freed.wait(taken).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        // One thread: nothing else holds anything.
+        #[cfg(not(feature = "std"))]
+        if taken.0 + bytes > self.limit || (holder && taken.1) {
+            return Err(Error::TooLarge);
+        }
+        taken.0 += bytes;
+        taken.1 |= holder;
+        Ok(())
+    }
+
+    /// Gives back `bytes`, and the holder's place if `holder`.
+    #[cold]
+    #[inline(never)]
+    fn give(&self, bytes: usize, holder: bool) {
+        let mut taken = self.taken();
+        taken.0 -= bytes;
+        taken.1 &= !holder;
+        drop(taken);
+        #[cfg(feature = "std")]
+        self.freed.notify_all();
+    }
+}
+
+impl<'a> Mem<'a> {
+    /// The memory of a decode from `budget`, nothing held yet.
+    pub(crate) const fn root(budget: &'a Budget) -> Self {
+        Mem { budget, outer: None, own: core::sync::atomic::AtomicUsize::new(0), charge: None, holder: false, made_holder: false }
+    }
+
+    /// Limits of at most `out` bytes of output with this memory.
+    pub(crate) const fn lim(&'a self, out: usize) -> Lim<'a> {
+        Lim { out, mem: self }
+    }
+
+    /// What the chain of layers to this one holds.
+    fn held(&self) -> usize {
+        let mut held = 0;
+        let mut at = Some(self);
+        while let Some(m) = at {
+            held += m.own.load(core::sync::atomic::Ordering::Relaxed);
+            at = m.outer;
+        }
+        held
+    }
+}
+
+impl<'a> Lim<'a> {
+    /// No memory limit, at most `out` bytes of output.
+    pub(crate) const fn none(out: usize) -> Lim<'static> {
+        Lim { out, mem: &NO_MEM }
+    }
+
+    /// These limits with at most `out` bytes of output.
+    pub(crate) const fn with_out(self, out: usize) -> Self {
+        Self { out, ..self }
+    }
+
+    /// Whether the decode has a memory limit.
+    pub(crate) fn limited(self) -> bool {
+        self.mem.budget.limit != usize::MAX
+    }
+
+    /// Whether a chain of layers holding memory decodes with these: work it would spread over
+    /// threads that may hold memory of their own stays on this one.
+    pub(crate) fn holding(self) -> bool {
+        self.mem.holder
+    }
+
+    /// Checks an output of `len` bytes against the limit before it is allocated, and charges the
+    /// room it takes ([`room`]) to the layer that keeps it ([`Hold::keeper`]).
+    #[inline(never)]
+    pub(crate) fn output(self, len: usize) -> Result<(), Error> {
+        if len > self.out {
+            return Err(Error::TooLarge);
+        }
+        if let Some(to) = self.mem.charge {
+            let room = room(len);
+            self.mem.budget.take(self.mem.held(), room, false)?;
+            to.own.fetch_add(room, core::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Holds `bytes` while inner decodes run, as the budget's holder (waiting for its place): the
+    /// memory a layer keeps while its inner delta decodes, which may take more. The outputs of
+    /// decodes with the hold's limits are charged where these charge them.
+    #[inline(never)]
+    pub(crate) fn hold(self, bytes: usize) -> Result<Hold<'a>, Error> {
+        let mem = self.mem;
+        let limited = self.limited();
+        if limited {
+            mem.budget.take(mem.held(), bytes, !mem.holder)?;
+        }
+        let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
+        let holder = limited || mem.holder;
+        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: mem.charge, holder, made_holder: holder && !mem.holder } })
+    }
+
+    /// Takes `bytes` given back before this chain takes more (a step's tables): taken by any
+    /// thread, not only the holder's.
+    #[inline(never)]
+    pub(crate) fn take(self, bytes: usize) -> Result<Hold<'a>, Error> {
+        let mem = self.mem;
+        let limited = self.limited();
+        if limited {
+            mem.budget.take(mem.held(), bytes, false)?;
+        }
+        let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
+        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: None, holder: mem.holder, made_holder: false } })
+    }
+}
+
+impl<'a> Hold<'a> {
+    /// Limits for inner decodes while this is held: at most `out` bytes of output, charged where
+    /// the layer's own output is.
+    pub(crate) fn lim(&'a self, out: usize) -> Lim<'a> {
+        self.mem.lim(out)
+    }
+
+    /// Whether the decode has a memory limit.
+    pub(crate) fn limited(&self) -> bool {
+        self.mem.budget.limit != usize::MAX
+    }
+
+    /// Gives back `bytes` of the outputs charged to this hold ([`Hold::keeper`]), freed before it
+    /// is dropped.
+    pub(crate) fn give(&self, bytes: usize) {
+        if self.limited() {
+            self.mem.own.fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);
+            self.mem.budget.give(bytes, false);
+        }
+    }
+
+    /// Memory for the inner decodes of a layer that keeps their outputs (an inner delta's output
+    /// it rebuilds its own from): [`Lim::output`] charges them to this hold.
+    #[inline(never)]
+    pub(crate) fn keeper(&'a self) -> Mem<'a> {
+        let m = &self.mem;
+        let charge = (m.budget.limit != usize::MAX).then_some(m);
+        Mem { budget: m.budget, outer: Some(m), own: core::sync::atomic::AtomicUsize::new(0), charge, holder: m.holder, made_holder: false }
+    }
+}
+
+impl Drop for Hold<'_> {
+    #[inline(never)]
+    fn drop(&mut self) {
+        let m = &mut self.mem;
+        if m.budget.limit != usize::MAX {
+            m.budget.give(*m.own.get_mut(), m.made_holder);
         }
     }
 }

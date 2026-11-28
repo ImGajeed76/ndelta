@@ -537,7 +537,7 @@ pub(crate) mod tests {
             if level == 5 {
                 assert_eq!(delta[..2], [crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8]);
             }
-            assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), fat);
+            assert_eq!(crate::decode_one(&base, &delta, crate::Lim::none(usize::MAX)).unwrap(), fat);
         }
     }
 
@@ -558,12 +558,12 @@ pub(crate) mod tests {
                 if sure.contains(&level) || level >= from {
                     assert_eq!(filtered, level >= from, "level {level}");
                 }
-                assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
+                assert_eq!(crate::decode_one(&base, &delta, crate::Lim::none(usize::MAX)).unwrap(), new);
                 let (mut b, mut n) = (base.clone(), new.clone());
                 assert_eq!(crate::encode_with_mut(&mut b, &mut n, options), delta);
                 assert!(b == base && n == new);
                 #[cfg(any(feature = "std", feature = "containers"))]
-                assert_eq!(crate::decode_one_mut(&mut b, &delta, usize::MAX).unwrap(), new);
+                assert_eq!(crate::decode_one_mut(&mut b, &delta, crate::Lim::none(usize::MAX)).unwrap(), new);
                 assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
                 if filtered {
                     let plain = crate::encode_inner(&base, &new, options).0;
@@ -577,12 +577,12 @@ pub(crate) mod tests {
         let l2_forced = crate::encode_one(&base, &new, crate::Options::level(2).codesign(true));
         assert_ne!(l2_default.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
         assert_eq!(l2_forced.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
-        assert_eq!(crate::decode_one(&base, &l2_forced, usize::MAX).unwrap(), new);
+        assert_eq!(crate::decode_one(&base, &l2_forced, crate::Lim::none(usize::MAX)).unwrap(), new);
         let l5_default = crate::encode_one(&base, &new, crate::Options::level(5));
         let l5_disabled = crate::encode_one(&base, &new, crate::Options::level(5).codesign(false));
         assert_eq!(l5_default.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
         assert_ne!(l5_disabled.get(..2), Some(&[crate::filter::FILTER_BYTE, crate::filter::MACHO_SIGNATURE as u8][..]));
-        assert_eq!(crate::decode_one(&base, &l5_disabled, usize::MAX).unwrap(), new);
+        assert_eq!(crate::decode_one(&base, &l5_disabled, crate::Lim::none(usize::MAX)).unwrap(), new);
     }
 
     #[test]
@@ -604,7 +604,7 @@ pub(crate) mod tests {
             d
         };
         let good = table(&[&[0, 16_384, 100, 12]]);
-        let out = crate::decode_one(&base, &good, usize::MAX).unwrap();
+        let out = crate::decode_one(&base, &good, crate::Lim::none(usize::MAX)).unwrap();
         assert_eq!(out[..16_484], new[..16_484]);
         assert_eq!(out[16_484..16_484 + 32], ndelta_sha256::sha256(&new[..4096]));
         for bad in [
@@ -619,14 +619,14 @@ pub(crate) mod tests {
             table(&[&[0, 1 << 62, 1 << 62, 12]]),
             table(&[&[1 << 40, 4096, 0, 12]]),
         ] {
-            assert!(crate::decode_one(&base, &bad, usize::MAX).is_err());
+            assert!(crate::decode_one(&base, &bad, crate::Lim::none(usize::MAX)).is_err());
         }
         let mut many = vec![crate::filter::FILTER_BYTE, 8, 65];
         many.extend_from_slice(&[0; 300]);
-        assert!(crate::decode_one(&base, &many, usize::MAX).is_err());
+        assert!(crate::decode_one(&base, &many, crate::Lim::none(usize::MAX)).is_err());
         // Filter 8 around filter 8 is not a delta.
         let mut nested = good[..good.len() - inner.len()].to_vec();
         nested.extend_from_slice(&good);
-        assert!(crate::decode_one(&base, &nested, usize::MAX).is_err());
+        assert!(crate::decode_one(&base, &nested, crate::Lim::none(usize::MAX)).is_err());
     }
 }

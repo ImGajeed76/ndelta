@@ -991,6 +991,7 @@ fn glyphs_back_parallel(
 const GLYPH_PIECE: usize = STREAM_PIECE;
 
 /// The font a transformed form `t` gives back, at most `limit` bytes.
+#[cfg(test)]
 pub(crate) fn untransform(t: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     rebuild(t, limit, None, crate::decode_cores())
 }
@@ -1305,7 +1306,7 @@ fn encode_v2(base: &[u8], new: &[u8], (t_base, t_new): (&[u8], &[u8]), inner: cr
 
 /// Rebuilds the new font of a v2 font delta (FORMAT.md, font layer v2): `data` after the mode
 /// (the glyph map, then the inner delta), the base's repeat threshold `base_run`.
-fn decode_v2(base: &[u8], data: &[u8], len: usize, base_run: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
+fn decode_v2(base: &[u8], data: &[u8], (len, base_run): (usize, usize), spare: &mut crate::codec::Spare, hold: &crate::sync::Hold<'_>, threads: usize) -> Result<Vec<u8>, Error> {
     let sb = sfnt(base).ok_or(Error::Corrupt)?;
     let map = GlyphMap::read(data, sb.glyphs)?;
     let (glyphs, runs) = (map.glyphs, &map.runs);
@@ -1317,9 +1318,10 @@ fn decode_v2(base: &[u8], data: &[u8], len: usize, base_run: usize, spare: &mut 
     }
     let t_base = transform_subset(base, &sb, base_run, &outside).ok_or(Error::Corrupt)?;
     crate::layers::check_inner(crate::layers::Kind::Font, &data[map.len..])?;
-    let t = crate::decode_one_with(&t_base, &data[map.len..], transformed_limit(len), spare)?;
+    let keep = hold.keeper();
+    let t = crate::decode_one_with(&t_base, &data[map.len..], keep.lim(transformed_limit(len)), spare)?;
     drop(t_base);
-    let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)), crate::decode_cores())?;
+    let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)), threads)?;
     if font.len() != len {
         return Err(Error::Corrupt);
     }
@@ -1470,12 +1472,17 @@ pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
 }
 
 /// Rebuilds the new data of a font delta, at most `limit` bytes.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     // The caller's limit, if one is set ("any size" is `usize::MAX`: a length past the address
     // space is too large after the header, so a reserved base value reads alike on every target).
-    let (len, base_run, inner) = header(delta, (limit != usize::MAX).then_some(limit))?;
+    let (len, base_run, inner) = header(delta, (lim.out != usize::MAX).then_some(lim.out))?;
+    lim.output(len)?;
+    // The transformed base, and the transformed new font (charged as it is decoded). With a
+    // memory limit the glyphs are rebuilt on one thread, each piece's not held apart first.
+    let hold = lim.hold(if base_run == 0 { 0 } else { transform_memory(base.len()) })?;
+    let threads = if lim.limited() { 1 } else { crate::decode_cores() };
     if base_run >= V2_MODE {
-        return decode_v2(base, inner, len, base_run - V2_MODE + 2, spare);
+        return decode_v2(base, inner, (len, base_run - V2_MODE + 2), spare, &hold, threads);
     }
     #[cfg(feature = "knobs")]
     let base_original = base;
@@ -1490,12 +1497,13 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
-        (crate::decode_one_with(base, inner, transformed_limit(len), spare)?, base.len())
+        let keep = hold.keeper();
+        (crate::decode_one_with(base, inner, keep.lim(transformed_limit(len)), spare)?, base.len())
     };
     #[cfg(not(feature = "knobs"))]
     let _ = t_base_len;
     // The declared length is the font's, as in version 2 (not only a bound on it).
-    let font = untransform(&t, len).and_then(|font| if font.len() == len { Ok(font) } else { Err(Error::Corrupt) });
+    let font = rebuild(&t, len, None, threads).and_then(|font| if font.len() == len { Ok(font) } else { Err(Error::Corrupt) });
     #[cfg(feature = "knobs")]
     {
         let glyf = |d: &[u8]| sfnt(d).map_or((0, 0), |s| (s.glyf.1 as u64, s.glyphs as u64));
@@ -1524,6 +1532,12 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate:
 /// a byte a point there; the encoder codes such a font as it is.
 fn transformed_limit(len: usize) -> usize {
     len.saturating_mul(2).saturating_add(1 << 16)
+}
+
+/// The most memory transforming a base font of `len` bytes takes: its tables, and the
+/// transformed form (at most [`transformed_limit`]).
+const fn transform_memory(len: usize) -> usize {
+    len.saturating_mul(4).saturating_add(1 << 20)
 }
 
 #[cfg(test)]

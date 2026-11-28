@@ -810,18 +810,25 @@ pub(crate) fn inner(delta: &[u8]) -> Result<&[u8], Error> {
 }
 
 /// Decodes a delta of this layer against `base`.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut crate::codec::Spare) -> Result<Vec<u8>, Error> {
     let len = decoded_len(base.len(), delta)?;
-    if len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(len)?;
     let inner = inner(delta)?;
     // The inner delta is a core delta (the layer is not nested).
     crate::core_inner(inner)?;
+    let hold = lim.hold(dict_memory(base.len()))?;
     let (dict, rewritten_base) = Dict::new(base).ok_or(Error::Corrupt)?;
     // Each byte of the new data takes at most two of the rewritten text.
-    let rewritten = crate::decode_one_with(&rewritten_base, inner, len.saturating_mul(2), spare)?;
+    let keep = hold.keeper();
+    let rewritten = crate::decode_one_with(&rewritten_base, inner, keep.lim(len.saturating_mul(2)), spare)?;
     dict.restore(&rewritten, len)
+}
+
+/// The most memory [`Dict::new`] takes for a base of `len` bytes, the rewritten base with it:
+/// a table entry, its key and slot, and an occurrence for each word (a byte at least, and one
+/// between words), with their tables' growth.
+pub(crate) const fn dict_memory(len: usize) -> usize {
+    len.saturating_mul(16).saturating_add(1 << 20)
 }
 
 /// Research: the layer's delta, whatever its size.
@@ -941,7 +948,7 @@ mod tests {
         assert_ne!(trial(&dict, &new), Trial::Skip);
         let delta = with_words(&base, &new, Options::level(5)).unwrap().0;
         assert_eq!(delta[0], WORDS_BYTE);
-        assert_eq!(crate::decode_one(&base, &delta, usize::MAX).unwrap(), new);
+        assert_eq!(crate::decode_one(&base, &delta, crate::Lim::none(usize::MAX)).unwrap(), new);
         assert_eq!(crate::decoded_len(base.len(), &delta).unwrap(), new.len());
         // Small edits do not try it.
         let mut edit = base.clone();

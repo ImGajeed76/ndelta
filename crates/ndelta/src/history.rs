@@ -145,7 +145,7 @@ pub(crate) fn refs(delta: &[u8]) -> Result<(Vec<usize>, &[u8]), Error> {
 fn rebuild<'a>(
     history: &[Version<'a>],
     wanted: &[usize],
-    limit: usize,
+    (hold, limit): (&crate::sync::Hold<'_>, usize),
     spare: &mut Spare,
 ) -> Result<Vec<Option<Cow<'a, [u8]>>>, Error> {
     let n = history.len();
@@ -181,6 +181,8 @@ fn rebuild<'a>(
         return Err(Error::NeedsEarlier(missing));
     }
     let mut out: Vec<Option<Cow<'a, [u8]>>> = (0..n).map(|_| None).collect();
+    // The versions rebuilt are held until they are dropped.
+    let keep = hold.keeper();
     for k in 0..n {
         if !needed[k] {
             continue;
@@ -189,8 +191,10 @@ fn rebuild<'a>(
             Version::Data(data) => Cow::Borrowed(data),
             Version::Delta(delta) => {
                 let parts: Vec<&[u8]> = bases[k].iter().map(|&j| out[j].as_deref().expect("rebuilt before")).collect();
-                let mut version = Output::plain(spare.version(version_len(&parts, delta, limit)));
-                decode_against(&parts, delta, limit, &mut version, spare)?;
+                // With a memory limit, the room the decode makes (its output's length) is held.
+                let guess = if hold.limited() { 0 } else { version_len(&parts, delta, limit) };
+                let mut version = Output::plain(spare.version(guess));
+                decode_against(&parts, delta, keep.lim(limit), &mut version, spare)?;
                 Cow::Owned(version.buf)
             }
         });
@@ -198,7 +202,12 @@ fn rebuild<'a>(
             if last_use[j] == k
                 && let Some(Cow::Owned(buf)) = out[j].take()
             {
-                spare.give_version(buf);
+                // With a memory limit freed, as its room is given back (no pool to hold it).
+                if hold.limited() {
+                    hold.give(crate::sync::room(buf.len()));
+                } else {
+                    spare.give_version(buf);
+                }
             }
         }
     }
@@ -206,28 +215,26 @@ fn rebuild<'a>(
 }
 
 /// The delta decoded against `parts` (its versions, nearest first) into `out`, and checked.
-fn decode_against(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
+fn decode_against(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let (delta, check) = crate::check::split(delta)?;
-    decode_unchecked(parts, delta, limit, out, spare)?;
+    decode_unchecked(parts, delta, lim, out, spare)?;
     crate::check::verify(check, &out.buf)
 }
 
 /// [`decode_against`] of a delta without a check value.
-fn decode_unchecked(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
+fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let (_, inner) = refs(delta)?;
     if let ([one], [first]) = (parts, delta)
         && is_ref(*first)
     {
-        if one.len() > limit {
-            return Err(Error::TooLarge);
-        }
+        lim.output(one.len())?;
         out.buf.clear();
         out.buf.extend_from_slice(one);
         return Ok(());
     }
 
     if let [one] = parts {
-        crate::decode_one_into(one, inner, limit, out, spare)?;
+        crate::decode_one_into(one, inner, lim, out, spare)?;
         // A reference whose inner delta gives the version back is the reference byte alone
         // (no holes here: a reference needs two versions, holes one).
         if is_ref(delta[0]) && out.len() == out.buf.len() && out.buf[..] == one[..] {
@@ -235,12 +242,17 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], limit: usize, out: &mut Outpu
         }
         return Ok(());
     }
-    let mut joined = spare.version(parts.iter().map(|p| p.len()).sum());
+    let len = parts.iter().map(|p| p.len()).sum();
+    // The versions joined.
+    let hold = lim.hold(len)?;
+    let mut joined = if hold.limited() { crate::room(len)? } else { spare.version(len) };
     for part in parts {
         joined.extend_from_slice(part);
     }
-    let done = crate::decode_one_into(&joined, inner, limit, out, spare);
-    spare.give_version(joined);
+    let done = crate::decode_one_into(&joined, inner, hold.lim(lim.out), out, spare);
+    if !hold.limited() {
+        spare.give_version(joined);
+    }
     done
 }
 
@@ -255,19 +267,19 @@ fn version_len(parts: &[&[u8]], delta: &[u8], limit: usize) -> usize {
 }
 
 /// The data `delta` rebuilds after `history`.
-pub(crate) fn decode(history: &[Version], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(history: &[Version], delta: &[u8], lim: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
     let mut out = Output::plain(Vec::new());
-    decode_into(history, delta, limit, &mut out, &mut Spare::default())?;
+    decode_into(history, delta, lim, &mut out, &mut Spare::default())?;
     Ok(out.buf)
 }
 
 /// [`decode`] into `out`, with the memory `spare` kept from earlier decodes.
-pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
+pub(crate) fn decode_into(history: &[Version], delta: &[u8], lim: crate::Lim<'_>, out: &mut Output, spare: &mut Spare) -> Result<(), Error> {
     let n = history.len();
     // A first version: its delta is against nothing (as `encode` writes it).
     let (inner, check) = crate::check::split(delta)?;
     if n == 0 && !is_layer(inner) {
-        crate::decode_one_into(&[], inner, limit, out, spare)?;
+        crate::decode_one_into(&[], inner, lim, out, spare)?;
         return crate::check::verify(check, &out.buf);
     }
     let (back, _) = refs(delta)?;
@@ -276,14 +288,15 @@ pub(crate) fn decode_into(history: &[Version], delta: &[u8], limit: usize, out: 
         .iter()
         .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(*back.last().unwrap_or(&b))))
         .collect::<Result<Vec<_>, _>>()?;
-    let versions = rebuild(history, &wanted, limit, spare);
+    let hold = lim.hold(0)?;
+    let versions = rebuild(history, &wanted, (&hold, lim.out), spare);
     let done = versions.and_then(|versions| {
         let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
         // An output with no memory of its own takes a version's that is done.
-        if out.buf.capacity() == 0 {
-            out.buf = spare.version(version_len(&parts, delta, limit));
+        if out.buf.capacity() == 0 && !hold.limited() {
+            out.buf = spare.version(version_len(&parts, delta, lim.out));
         }
-        decode_against(&parts, delta, limit, out, spare)
+        decode_against(&parts, delta, hold.lim(lim.out), out, spare)
     });
     spare.drop_versions();
     done
@@ -804,7 +817,7 @@ pub(crate) fn encode(history: &[Version], new: &[u8], options: Options) -> Resul
     // The version before, and earlier ones nearest first within the look-back.
     let start = lengths(history).map_or(n.saturating_sub(window(options)), |len| look_from(n, |k| len[k], options));
     let wanted: Vec<usize> = (start..n).rev().collect();
-    let versions = rebuild(history, &wanted, usize::MAX, &mut Spare::default())?;
+    let versions = rebuild(history, &wanted, (&crate::Lim::none(usize::MAX).hold(0)?, usize::MAX), &mut Spare::default())?;
     let window: Vec<&[u8]> = wanted.iter().rev().map(|&k| versions[k].as_deref().expect("rebuilt")).collect();
     // The earlier versions are looked at once: the version before beside the new one, the
     // others each beside the next newer one.
@@ -979,7 +992,7 @@ impl Chain {
         let n = history.len();
         let start = lengths(history).map_or(n.saturating_sub(window(options)), |len| look_from(n, |k| len[k], options));
         let wanted: Vec<usize> = (start..n).collect();
-        let versions = decode.run(|| rebuild(history, &wanted, decode.limit(), &mut Spare::default()))?;
+        let versions = decode.run(|lim| rebuild(history, &wanted, (&lim.hold(0)?, lim.out), &mut Spare::default()))?;
         let mut chain = Self::new(options);
         for k in wanted {
             chain.remember(versions[k].as_deref().expect("rebuilt").to_vec());
@@ -1033,7 +1046,7 @@ impl Chain {
     pub fn read(&mut self, delta: &[u8], options: crate::DecodeOptions) -> Result<Vec<u8>, Error> {
         let history: Vec<Version> = self.versions.iter().map(|v| Version::Data(v)).collect();
         let mut out = Output::plain(Vec::new());
-        options.run(|| decode_into(&history, delta, options.limit(), &mut out, &mut self.spare))?;
+        options.run(|lim| decode_into(&history, delta, lim, &mut out, &mut self.spare))?;
         let data = out.buf;
         self.prints = None;
         self.remember(data.clone());
@@ -1424,11 +1437,11 @@ mod tests {
         let delta = encode(&history, &merged, Options::default()).unwrap();
         assert!(is_layer(&delta), "the other parent is named");
         assert_eq!(refs(&delta).unwrap().0, [1, 2]);
-        assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), merged);
+        assert_eq!(decode(&history, &delta, crate::Lim::none(usize::MAX)).unwrap(), merged);
         let alone = crate::encode(&ours, &merged);
         assert!(delta.len() * 2 < alone.len(), "{} vs {}", delta.len(), alone.len());
         // Too short a history says how long it must be.
-        assert_eq!(decode(&history[2..], &delta, usize::MAX), Err(Error::NeedsEarlier(2)));
+        assert_eq!(decode(&history[2..], &delta, crate::Lim::none(usize::MAX)), Err(Error::NeedsEarlier(2)));
         assert_eq!(crate::decode(&ours, &delta), Err(Error::NeedsEarlier(2)));
     }
 
@@ -1451,7 +1464,7 @@ mod tests {
             let history = [Version::Data(&old), Version::Data(&before)];
             for level in 0..=5 {
                 let delta = encode(&history, new, Options::level(level)).unwrap();
-                assert_eq!(&decode(&history, &delta, usize::MAX).unwrap(), new, "level {level}");
+                assert_eq!(&decode(&history, &delta, crate::Lim::none(usize::MAX)).unwrap(), new, "level {level}");
             }
         }
     }
@@ -1478,13 +1491,13 @@ mod tests {
             let history: Vec<Version> = (0..7)
                 .map(|k| if k > 0 && mask >> k & 1 == 1 { Version::Delta(&deltas[k]) } else { Version::Data(&v[k]) })
                 .collect();
-            assert_eq!(decode(&history, &deltas[7], usize::MAX).unwrap(), v[7], "mask {mask:b}");
-            assert_eq!(decode(&history[..6], &deltas[6], usize::MAX).unwrap(), v[6], "mask {mask:b}");
+            assert_eq!(decode(&history, &deltas[7], crate::Lim::none(usize::MAX)).unwrap(), v[7], "mask {mask:b}");
+            assert_eq!(decode(&history[..6], &deltas[6], crate::Lim::none(usize::MAX)).unwrap(), v[6], "mask {mask:b}");
         }
         // A plain delta is one after the version before.
         let plain = crate::encode(&v[6], &v[7]);
         let history = [Version::Data(&v[0]), Version::Delta(&deltas[1]), Version::Data(&v[6])];
-        assert_eq!(decode(&history, &plain, usize::MAX).unwrap(), v[7]);
+        assert_eq!(decode(&history, &plain, crate::Lim::none(usize::MAX)).unwrap(), v[7]);
         // The versions' lengths from the deltas' headers.
         let history: Vec<Version> = (0..8).map(|k| if k == 0 { Version::Data(&v[0]) } else { Version::Delta(&deltas[k]) }).collect();
         assert_eq!(lengths(&history).unwrap(), v.iter().map(Vec::len).collect::<Vec<_>>());
@@ -1547,7 +1560,7 @@ mod tests {
         for k in 1..v.len() {
             let history: Vec<Version> = v[..k].iter().map(|d| Version::Data(d)).collect();
             let delta = encode(&history, v[k], Options::default()).unwrap();
-            assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), v[k]);
+            assert_eq!(decode(&history, &delta, crate::Lim::none(usize::MAX)).unwrap(), v[k]);
             assert!(delta.len() <= crate::encode(v[k - 1], v[k]).len());
             total += delta.len();
         }
@@ -1753,7 +1766,7 @@ mod tests {
     /// The versions a delta names (how far back each is), and that it decodes after them.
     fn named(history: &[Version], new: &[u8], options: Options) -> Vec<usize> {
         let delta = encode(history, new, options).unwrap();
-        assert_eq!(decode(history, &delta, usize::MAX).unwrap(), new);
+        assert_eq!(decode(history, &delta, crate::Lim::none(usize::MAX)).unwrap(), new);
         if is_layer(&delta) { refs(&delta).unwrap().0 } else { std::vec![1] }
     }
 
@@ -1863,7 +1876,7 @@ mod tests {
             let delta = writer.push(&versions[k]);
             assert_eq!(delta, whole, "version {k}");
             assert_eq!(reader.read(&delta, crate::DecodeOptions::default()).unwrap(), versions[k], "version {k}");
-            assert_eq!(decode(&history, &delta, usize::MAX).unwrap(), versions[k]);
+            assert_eq!(decode(&history, &delta, crate::Lim::none(usize::MAX)).unwrap(), versions[k]);
         }
         // Continued after a history given as deltas.
         let mut deltas = Vec::new();
@@ -1880,12 +1893,12 @@ mod tests {
     fn corrupt_headers_are_refused() {
         let v = text(5, 50);
         for delta in [vec![HISTORY_BYTE], vec![HISTORY_BYTE, 0], vec![HISTORY_BYTE, 5, 0], vec![HISTORY_BYTE, 1, 0, HISTORY_BYTE]] {
-            assert!(decode(&[Version::Data(&v)], &delta, usize::MAX).is_err());
+            assert!(decode(&[Version::Data(&v)], &delta, crate::Lim::none(usize::MAX)).is_err());
         }
         // A delta in the history whose own versions reach before its start.
         let far = [HISTORY_BYTE, 2, 0, 3, 0b10];
         assert_eq!(
-            decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), usize::MAX),
+            decode(&[Version::Data(&v), Version::Delta(&far)], &crate::encode(&v, &v), crate::Lim::none(usize::MAX)),
             Err(Error::NeedsEarlier(6))
         );
     }
@@ -1917,7 +1930,7 @@ mod tests {
         assert_eq!(crate::decode(&parts[3][..], &d0).unwrap(), small_new, "small with history_refs(Some(0))");
         for cap in [1usize, 2] {
             let d = encode(&small_hist, &small_new, Options::default().history_refs(Some(cap)).threads(1)).unwrap();
-            assert_eq!(decode(&small_hist, &d, usize::MAX).unwrap(), small_new);
+            assert_eq!(decode(&small_hist, &d, crate::Lim::none(usize::MAX)).unwrap(), small_new);
             if is_layer(&d) {
                 let (backs, _) = refs(&d).unwrap();
                 let earlier = backs.iter().filter(|&&b| b > 1).count();

@@ -155,7 +155,8 @@ pub enum LimitError {
 | Method | Default | Description |
 | --- | --- | --- |
 | `pub const fn new() -> Self` | — | Default settings. |
-| `pub const fn max_output(self, bytes: usize) -> Self` | `usize::MAX` | Cap output and rebuilt history versions at `bytes` (`Error::TooLarge`). |
+| `pub const fn max_output(self, bytes: usize) -> Self` | `usize::MAX` | Cap rebuilt output and rebuilt history versions at `bytes` (`Error::TooLarge`). For untrusted deltas, set `max_memory` as well. |
+| `pub const fn max_memory(self, bytes: Option<usize>) -> Self` | `None` (no limit beyond the format's own) | Refuse deltas needing more than `bytes` of memory besides the output, what the base's streams expand to and each thread's fixed state (`Error::TooLarge` before allocating): container inner output and rebuilt streams, `xz`/`zstd` compressor tables, copies and transforms of the base by layers, layer and archive-entry outputs, history versions. Peak heap at most `bytes + T × W + E + O` (see its rustdoc; `W` = 8 MiB a thread, 64 MiB with context mixing). |
 | `pub const fn threads(self, threads: usize) -> Self` | `0` (adaptive, up to all cores) | Max worker threads (ignored without `std`). |
 | `pub const fn stream_ahead(self, bytes: Option<usize>) -> Self` | 64 MiB | Decoded bytes a stream decoder holds ahead of its writing, beyond a segment a thread (at least one segment; `None`: a segment more a thread). More can keep many cores busy at that much more memory. |
 | `pub const fn xz_memory(self, bytes: Option<usize>) -> Self` | 1 GiB | RAM budget for parallel threads rebuilding xz streams (at least 1 thread; `None`: any; kept in whole MiB; reaches worker threads); same output on any count. |
@@ -207,7 +208,7 @@ Stateful multi-version encoder/decoder (`Clone`, `Debug`, `Send`, not `Sync`) re
 | --- | --- |
 | `Truncated` | Delta ended early (or wrong `base`). |
 | `Corrupt` | Malformed delta or wrong `base`. |
-| `TooLarge` | Output or allocation exceeds `max_output` or address space. |
+| `TooLarge` | Output exceeds `max_output`, memory a step needs exceeds `max_memory`, or a format limit or the address space is exceeded. |
 | `UnsupportedVersion` | Unknown format version byte or non-ndelta data. |
 | `MissingFeature(&'static str)` | Decode (or history rebuild) encountered a layer whose [Cargo feature](./cargo-features.md) was omitted at compile time: `"containers"`, `"corrections"`, `"xz"`, `"zstd"`, `"jvm"`, `"fonts"`, `"base64"`, `"words"`, or `"cm"`. |
 | `NeedsEarlier(usize)` | Delta requires this count of earlier versions (`history.len()`). |

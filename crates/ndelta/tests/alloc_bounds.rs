@@ -61,14 +61,14 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATED_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        let live = if new_size >= layout.size() {
-            let diff = new_size - layout.size();
-            LIVE_BYTES.fetch_add(diff, Ordering::Relaxed) + diff
+        // Counted as an allocator that moves the block: the old one and the new one, then the
+        // new one alone.
+        record_live(LIVE_BYTES.load(Ordering::Relaxed) + new_size);
+        if new_size >= layout.size() {
+            LIVE_BYTES.fetch_add(new_size - layout.size(), Ordering::Relaxed);
         } else {
-            let diff = layout.size() - new_size;
-            LIVE_BYTES.fetch_sub(diff, Ordering::Relaxed) - diff
-        };
-        record_live(live);
+            LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+        }
         // SAFETY: delegated to System with identical arguments.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -88,10 +88,11 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
-fn container_max_output_bounds_heap_allocations() {
+fn container_max_memory_and_max_output_bound_heap_allocations() {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Path A: 18-byte container delta with small new_len and inner 128 MiB L0 delta (or forged
-    // manifest plain/corrections lengths). Must reject with < 64 KiB allocated.
+    // manifest plain/corrections lengths). Under max_memory(Some(64 KiB)), must reject with
+    // TooLarge and < 64 KiB allocated before allocating the inner buffer.
     let target = 128u64 << 20;
     let mut path_a_inner = vec![0x50];
     varint(&mut path_a_inner, target << 1);
@@ -110,28 +111,31 @@ fn container_max_output_bounds_heap_allocations() {
             varint(&mut delta, v);
         }
         delta.extend_from_slice(&path_a_inner);
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10)).threads(1);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
-        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(64).threads(1));
+        let r = ndelta::decode_with(b"", &delta, opts);
         let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
         assert_eq!(r, Err(ndelta::Error::TooLarge), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
         assert!(
             used < 64 << 10,
-            "Path A allocated {used} bytes under max_output(64) for flags={flags} new_len={new_len} plain={plain} corr={corr}"
+            "Path A allocated {used} bytes under max_memory(64 KiB) for flags={flags} new_len={new_len} plain={plain} corr={corr}"
         );
     }
 
-    // Kind::Xz (flags = 0) and Kind::Zstd (flags = 64) expansion bombs: 20- and 22-byte deltas
-    // claiming 12-180 MiB of plain text under small max_output must reject with TooLarge and
-    // < 64 KiB allocated before allocating the inner buffer.
-    let bomb_cases: &[(&str, u64, u64, u64, u64, u64)] = &[
+    // Reviewer's Kind::Xz (flags = 0) and Kind::Zstd (flags = 64) expansion bombs: 20- and
+    // 22-byte deltas claiming 12-180 MiB of plain text.
+    // 1. Under max_memory(Some(64 KiB)): must reject with TooLarge and < 64 KiB allocated.
+    // 2. Under max_output alone (no max_memory): behaves as valid-or-truncated deltas would,
+    //    with allocations bounded by what the inner delta really produces (no hidden 32*L rule).
+    let bomb_cases: &[(&str, u64, u64, u64, u64, u64, usize)] = &[
         #[cfg(feature = "xz")]
-        ("xz-20B", 0, 1, 64, 12 << 20, 3),
+        ("xz-20B", 0, 1, 64, 12 << 20, 3, 32 << 20),
         #[cfg(feature = "xz")]
-        ("xz-22B", 0, 1, 2600, 180 << 20, 3),
+        ("xz-22B", 0, 1, 2600, 180 << 20, 3, 224 << 20),
         #[cfg(feature = "zstd")]
-        ("zstd-22B", 64, 9, 2600, 80 << 20, 2),
+        ("zstd-22B", 64, 9, 2600, 80 << 20, 2, 96 << 20),
     ];
-    for &(label, flags, kind, new_len, plain, extra) in bomb_cases {
+    for &(label, flags, kind, new_len, plain, extra, max_unbounded_alloc) in bomb_cases {
         let mut inner = vec![0x50];
         varint(&mut inner, (plain + extra) << 1);
         inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
@@ -141,12 +145,45 @@ fn container_max_output_bounds_heap_allocations() {
             varint(&mut delta, v);
         }
         delta.extend_from_slice(&inner);
+
+        let bounded_opts = ndelta::DecodeOptions::default()
+            .max_output(usize::try_from(new_len).unwrap())
+            .max_memory(Some(64 << 10))
+            .threads(1);
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
-        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(usize::try_from(new_len).unwrap()).threads(1));
+        let r = ndelta::decode_with(b"", &delta, bounded_opts);
         let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
-        assert_eq!(r, Err(ndelta::Error::TooLarge), "{label}");
-        assert!(used < 64 << 10, "{label} allocated {used} bytes under max_output({new_len})");
+        assert_eq!(r, Err(ndelta::Error::TooLarge), "{label} with max_memory");
+        assert!(used < 64 << 10, "{label} allocated {used} bytes under max_memory(64 KiB)");
+
+        // Truncated inner delta under max_output alone: rejects as Truncated with < 64 KiB.
+        let mut trunc = delta[..delta.len() - inner.len()].to_vec();
+        trunc.push(0x50);
+        let output_only = ndelta::DecodeOptions::default().max_output(usize::try_from(new_len).unwrap()).threads(1);
+        let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+        let r = ndelta::decode_with(b"", &trunc, output_only);
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        assert_eq!(r, Err(ndelta::Error::Truncated), "{label} truncated under max_output alone");
+        assert!(used < 64 << 10, "{label} truncated allocated {used} bytes under max_output alone");
+
+        // Full bomb under max_output alone (no max_memory): decodes the inner delta and rejects
+        // as Corrupt once rebuild fails / exceeds new_len, bounded by what the inner delta produces.
+        let baseline = reset_peak();
+        let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+        let r = ndelta::decode_with(b"", &delta, output_only);
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        let peak = peak_delta(baseline);
+        assert_eq!(r, Err(ndelta::Error::Corrupt), "{label} under max_output alone");
+        assert!(
+            used < max_unbounded_alloc && peak < max_unbounded_alloc,
+            "{label} under max_output alone: used={used} peak={peak} cap={max_unbounded_alloc}"
+        );
     }
+}
+
+#[test]
+fn container_empty_zstd_and_corrected_path_b_bound_heap_allocations() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Empty Kind::Zstd at level 21 must not allocate MatchState tables (hundreds of MiB).
     #[cfg(feature = "zstd")]
@@ -496,4 +533,508 @@ fn font_decode_v2_checks_glyf_len_per_glyph() {
         peak < 1 << 20,
         "font v2 decode allocated {peak} live bytes for a {new_len}-byte output (glyf_len={tiny_glyf})"
     );
+}
+
+// The memory contract of `DecodeOptions::max_memory` (its documentation): a decode call's peak
+// heap is at most `M + T * W + E + O`, measured here by the counting allocator on the reviews'
+// repros (rerev-a3, rerev-a4, rerev-a5) and on deltas the encoder writes, on 1 and 8 threads.
+
+/// `W`: a thread's fixed state, without the context-mixing model.
+const W: usize = 8 << 20;
+/// `W` of a thread decoding segments with the context-mixing model (level 6).
+const W_CM: usize = 64 << 20;
+
+/// The room a decoder makes for an output of `len` bytes: 64 bytes past its end, 2 MiB more
+/// from 1 MiB on.
+const fn room(len: usize) -> usize {
+    let r = len + 64;
+    if r >= 1 << 20 { r + (2 << 20) } else { r }
+}
+
+/// What a decode's `E` and `T` are made of besides the base and the delta.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    /// What the base's compressed streams expand to (a container layer's scan): up to three
+    /// times that while their buffers grow.
+    expanded: usize,
+    /// Segments with archive entries: their threads besides the other segments' (`T` up to
+    /// twice the threads less one).
+    archive: bool,
+    /// Segments with the context-mixing model.
+    cm: bool,
+    /// A base and a delta that declare few entries (streams, chunks, segments, pieces): their
+    /// tables take at most 1 MiB, a stricter bound than the contract's for any delta.
+    few: bool,
+}
+
+/// `M + T * W + E + O` for `threads` threads and output room for `out` bytes (`streamed`: a
+/// stream decoder's segments in flight, two a thread and one, instead of the output, and the
+/// delta read whole).
+fn bound(limit: usize, threads: usize, (base, delta): (&[u8], &[u8]), shape: Shape, (out, streamed): (usize, bool)) -> usize {
+    let decoding = if shape.archive { 2 * threads - 1 } else { threads };
+    let fixed = if shape.cm { W_CM } else { W };
+    let tables = if shape.few { 1 << 20 } else { 33 * base.len() + 64 * delta.len() };
+    let found = 3 * shape.expanded + tables;
+    // Streamed: the segments in flight, and a layered delta read whole (growing: up to three
+    // times its length as it is moved).
+    let output = if streamed { (2 * threads + 2) * room(out) + 3 * delta.len() } else { room(out) };
+    limit + decoding * fixed + found + output
+}
+
+/// Decodes `delta` under `max_output(out).max_memory(Some(m))` on 1 and 8 threads, in memory and
+/// streamed (with no look-ahead beyond the threads'), checking each peak against [`bound`] and
+/// that every result is the same; returns it.
+fn within_contract(label: &str, base: &[u8], delta: &[u8], shape: Shape, (out, m): (usize, usize)) -> Result<Vec<u8>, ndelta::Error> {
+    let mut results: Vec<Result<Vec<u8>, ndelta::Error>> = Vec::new();
+    for threads in [1, 8] {
+        let opts = ndelta::DecodeOptions::default().max_output(out).max_memory(Some(m)).threads(threads);
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(base, delta, opts);
+        let peak = peak_delta(baseline);
+        let most = bound(m, threads, (base, delta), shape, (out, false));
+        eprintln!("contract {label}: threads {threads}, max_memory {m}: peak {peak}, bound {most}, {:?}", r.as_ref().map(Vec::len));
+        assert!(peak <= most, "{label}: {threads} threads, max_memory {m}: peak {peak} > {most} ({:?})", r.as_ref().map(Vec::len));
+        let sink = std::io::sink();
+        let baseline = reset_peak();
+        let streamed = ndelta::decode_stream(base, delta, sink, opts.stream_ahead(Some(0)));
+        let peak = peak_delta(baseline);
+        let most = bound(m, threads, (base, delta), shape, (out, true));
+        eprintln!("contract {label}: streamed, threads {threads}, max_memory {m}: peak {peak}, bound {most}");
+        assert!(peak <= most, "{label}: streamed, {threads} threads, max_memory {m}: peak {peak} > {most} ({streamed:?})");
+        let kind = |e: &std::io::Error| e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()).copied();
+        match (&r, streamed) {
+            (Ok(data), Ok(n)) => assert_eq!(data.len() as u64, n, "{label}: streamed length"),
+            (Err(e), Err(s)) => assert_eq!(Some(*e), kind(&s), "{label}: streamed error {s}"),
+            (r, s) => panic!("{label}: in memory {:?}, streamed {s:?}", r.as_ref().map(Vec::len)),
+        }
+        results.push(r);
+    }
+    assert!(results[0] == results[1], "{label}: 1 thread {:?}, 8 threads {:?}", results[0].as_ref().map(Vec::len), results[1].as_ref().map(Vec::len));
+    results.swap_remove(0)
+}
+
+/// A container delta (no base) whose inner level-0 delta rebuilds the pieces' plain texts and
+/// extra bytes, each piece of `kind`.
+#[cfg(any(feature = "zstd", feature = "xz", feature = "corrections"))]
+fn pieces_delta(flags: u64, kind: u64, pieces: &[(&[u8], &[u8])], new_len: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (plain, _) in pieces {
+        body.extend_from_slice(plain);
+    }
+    for (_, extra) in pieces {
+        body.extend_from_slice(extra);
+    }
+    let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(0).check(false));
+    let mut delta = vec![0x40];
+    for v in [flags, new_len as u64, pieces.len() as u64] {
+        varint(&mut delta, v);
+    }
+    for (plain, extra) in pieces {
+        for v in [0, kind, plain.len() as u64, extra.len() as u64] {
+            varint(&mut delta, v);
+        }
+    }
+    delta.extend_from_slice(&inner);
+    delta
+}
+
+/// A segmented core delta (layout 2) of `new_len` bytes after a base of `base_len`, in segments
+/// of 64 KiB each an archive entry: the base slice from 0 of `slice` bytes and the entry's
+/// delta against it.
+#[cfg(all(feature = "zstd", feature = "xz"))]
+fn archive_entries(base_len: usize, entries: &[Vec<u8>], (slice, new_len): (usize, usize)) -> Vec<u8> {
+    archive_entries_of(16, base_len, entries, (slice, new_len))
+}
+
+/// [`archive_entries`] in segments of `1 << log` bytes.
+#[cfg(all(feature = "zstd", feature = "xz"))]
+fn archive_entries_of(log: u64, base_len: usize, entries: &[Vec<u8>], (slice, new_len): (usize, usize)) -> Vec<u8> {
+    let diff = i64::try_from(new_len).unwrap() - i64::try_from(base_len).unwrap();
+    let zigzag = ((diff << 1) ^ (diff >> 63)).cast_unsigned();
+    let mut delta = Vec::new();
+    varint(&mut delta, zigzag << 4 | 2 << 2 | 0b10);
+    varint(&mut delta, log);
+    for entry in entries {
+        let mut body = Vec::new();
+        varint(&mut body, slice as u64);
+        body.extend_from_slice(entry);
+        // From the base's start, one segment, archive entry.
+        varint(&mut delta, 0);
+        varint(&mut delta, (body.len() as u64) << 2 | 2);
+        varint(&mut delta, 1);
+        varint(&mut delta, 2);
+        delta.extend_from_slice(&body);
+    }
+    delta
+}
+
+/// rerev-a3 B-1, rerev-a4 B-1: xz and zstd pieces whose compressor tables (64-320 MiB) dwarf
+/// their output, alone and four at a time, and xz blocks of one byte (a block's records and
+/// framing for each byte of plain text): within the contract on any number of threads, the
+/// tables refused before they are allocated.
+#[cfg(all(feature = "zstd", feature = "xz"))]
+#[test]
+fn contract_holds_for_compressor_table_bombs() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let z7 = ndelta_zstd::compress_stream(b"0123456", 21, ndelta_zstd::Libzstd::V1_5_6).unwrap();
+    let z1 = ndelta_zstd::compress_stream(b"a", 21, ndelta_zstd::Libzstd::V1_5_6).unwrap();
+    let xz9 = |plain: &[u8]| ndelta_xz::encode(plain, ndelta_xz::Params { level: 9, extreme: false, check: ndelta_xz::checks::CRC64, block_size: 0 }).unwrap();
+    for n in [1, 4] {
+        // Short pieces need no tables: their frames, in a few KiB.
+        for (label, flags, kind, plain, extra, frame) in
+            [("zstd -21, 1 byte", 64, 9, &b"a"[..], &[21u8, 1][..], z1.clone()), ("xz -9, 1 byte", 0, 1, &b"a"[..], &[9, 4, 0][..], xz9(b"a"))]
+        {
+            let delta = pieces_delta(flags, kind, &vec![(plain, extra); n], frame.len() * n);
+            let got = within_contract(&format!("{label} x{n}"), b"", &delta, Shape::default(), (256, 1024));
+            assert_eq!(got, Ok(frame.repeat(n)), "{label} x{n}");
+        }
+        // Pieces whose tables do not fit: refused, then rebuilt once the limit holds them.
+        for (label, flags, kind, plain, extra, frame) in
+            [("zstd -21, 7 bytes", 64, 9, &b"0123456"[..], &[21u8, 1][..], z7.clone()), ("xz -9, 6 bytes", 0, 1, &b"012345"[..], &[9, 4, 0][..], xz9(b"012345"))]
+        {
+            let delta = pieces_delta(flags, kind, &vec![(plain, extra); n], frame.len() * n);
+            assert_eq!(within_contract(&format!("{label} x{n}"), b"", &delta, Shape::default(), (256, 1024)), Err(ndelta::Error::TooLarge));
+            assert_eq!(within_contract(&format!("{label} x{n}"), b"", &delta, Shape::default(), (256, 400 << 20)), Ok(frame.repeat(n)));
+        }
+    }
+    // xz blocks of 1 byte with SHA-256 checks: 1 MiB of plain text in 1 Mi blocks.
+    let plain = vec![0u8; 1 << 20];
+    let params = ndelta_xz::Params { level: 0, extreme: false, check: 10, block_size: 1 };
+    let stream = ndelta_xz::encode(&plain, params).unwrap();
+    let delta = pieces_delta(0, 1, &[(&plain, &[0, 10, 1])], stream.len());
+    for (out, m) in [(64, plain.len() + 64), (stream.len(), 4 << 20), (stream.len(), 256 << 20)] {
+        let got = within_contract("xz, 1-byte blocks", b"", &delta, Shape::default(), (out, m));
+        assert!(got == Ok(stream.clone()) || got == Err(ndelta::Error::TooLarge), "{out} {m}: {:?}", got.map(|g| g.len()));
+    }
+}
+
+/// rerev-a4 B-2 (BOMB-B, BOMB-C), rerev-a5 B-3: segmented deltas whose archive entries each
+/// rebuild an xz stream, expand an 8 MiB container body, expand a gzip base of 16 MiB, copy a 4 MiB
+/// base for a zstd frame after it or for a filter: the entries' memory is taken one entry at a
+/// time, within the contract on 1 and 8 threads.
+#[cfg(all(feature = "zstd", feature = "xz"))]
+#[test]
+fn contract_holds_for_archive_entry_fan_out() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let segment = 64 << 10;
+    let archive = Shape { archive: true, ..Shape::default() };
+    // BOMB-B: an xz -4 stream and raw bytes in each 64 KiB entry.
+    let xz4 = ndelta_xz::encode(b"hello xz level 4", ndelta_xz::Params { level: 4, extreme: false, check: ndelta_xz::checks::CRC64, block_size: 0 }).unwrap();
+    let mut entry = pieces_delta(0, 1, &[(b"hello xz level 4", &[4, 4, 0])], segment);
+    let tail = vec![0u8; segment - xz4.len()];
+    entry = {
+        // The raw tail after the stream: a container whose inner output is plain, tail, extra.
+        let mut body = b"hello xz level 4".to_vec();
+        body.extend_from_slice(&tail);
+        body.extend_from_slice(&[4, 4, 0]);
+        let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(3).check(false).containers(false));
+        let mut d = vec![0x40];
+        for v in [0u64, segment as u64, 1, 0, 1, 16, 3] {
+            varint(&mut d, v);
+        }
+        d.extend_from_slice(&inner);
+        drop(entry);
+        d
+    };
+    let want = [&xz4[..], &tail].concat().repeat(6);
+    let delta = archive_entries(0, &vec![entry; 6], (0, 6 * segment));
+    for m in [1 << 20, 9 << 20, 64 << 20] {
+        let got = within_contract("xz -4 entries", b"", &delta, archive, (6 * segment, m));
+        assert!(got == Ok(want.clone()) || got == Err(ndelta::Error::TooLarge), "max_memory {m}");
+    }
+    // BOMB-C: an 8 MiB body of zeros deflated into each entry.
+    let zeros = vec![0u8; 8 << 20];
+    let gz = ndelta_deflate::zlib::deflate(&zeros, ndelta_deflate::zlib::Settings::default());
+    let settings = ndelta_deflate::zlib::Settings::default().to_bytes();
+    let tail = vec![0u8; segment - gz.len()];
+    let mut body = zeros.clone();
+    body.extend_from_slice(&tail);
+    body.extend_from_slice(&settings);
+    let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(3).check(false).containers(false));
+    let mut entry = vec![0x40];
+    for v in [8u64, segment as u64, 1, 0, 3, zeros.len() as u64, settings.len() as u64] {
+        varint(&mut entry, v);
+    }
+    entry.extend_from_slice(&inner);
+    let want = [&gz[..], &tail].concat().repeat(4);
+    let delta = archive_entries(0, &vec![entry; 4], (0, 4 * segment));
+    for m in [1 << 20, 9 << 20, 40 << 20] {
+        let got = within_contract("8 MiB bodies", b"", &delta, archive, (4 * segment, m));
+        assert!(got == Ok(want.clone()) || got == Err(ndelta::Error::TooLarge), "max_memory {m}");
+    }
+    // Entries of 1 MiB each a core delta: each entry's output is taken until it is in its place,
+    // so 64 KiB hold none of them.
+    let mib: Vec<u8> = (0..1u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let entry = ndelta::encode_with(b"", &mib, ndelta::Options::level(0).check(false));
+    let delta = archive_entries_of(20, 0, &vec![entry; 8], (0, 8 << 20));
+    assert_eq!(within_contract("1 MiB entries", b"", &delta, Shape { few: true, ..archive }, (8 << 20, 64 << 10)), Err(ndelta::Error::TooLarge));
+    let got = within_contract("1 MiB entries", b"", &delta, Shape { few: true, ..archive }, (8 << 20, 4 << 20));
+    assert!(got == Ok(mib.repeat(8)), "{:?}", got.map(|g| g.len()));
+    // rerev-a5 4c: a gzip base of 16 MiB of zeros, expanded by each entry's container scan (the
+    // encoder's delta of a gzip member one byte apart, in a 64 KiB entry).
+    let gzip = |plain: &[u8]| {
+        let mut g = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        g.extend_from_slice(&ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()));
+        g.extend_from_slice(&[0; 8]);
+        g
+    };
+    let mut zeros = vec![0u8; 16 << 20];
+    let base = gzip(&zeros);
+    zeros[5000] = 7;
+    let mut new = gzip(&zeros);
+    drop(zeros);
+    new.resize(segment, 0);
+    let entry = ndelta::encode_with(&base, &new, ndelta::Options::level(3).check(false));
+    assert_eq!(entry[0], 0x40, "a container delta");
+    let delta = archive_entries(base.len(), &vec![entry; 8], (base.len(), 8 * segment));
+    let shape = Shape { expanded: 16 << 20, ..archive };
+    // Each entry's inner output holds the new member's 16 MiB of plain text: 1 MiB do not hold it.
+    assert_eq!(within_contract("gzip base entries", &base, &delta, shape, (8 * segment, 1 << 20)), Err(ndelta::Error::TooLarge));
+    let got = within_contract("gzip base entries", &base, &delta, shape, (8 * segment, 40 << 20));
+    assert!(got == Ok(new.repeat(8)), "{:?}", got.map(|g| g.len()));
+    // rerev-a5 4a, 4b: a 4 MiB base copied by each entry, for a zstd frame after it and for a
+    // filter around its core delta.
+    let base: Vec<u8> = (0..4u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let frame = ndelta_zstd::compress_after(&base, &new, 16).unwrap();
+    let after = [&[0x90u8][..], &frame].concat();
+    let filtered = [&[0x20u8, 1][..], &ndelta::encode_with(&base[..], &new, ndelta::Options::level(1).check(false))].concat();
+    for (label, entry) in [("zstd after the base", after), ("filtered base", filtered)] {
+        let delta = archive_entries(base.len(), &vec![entry; 8], (base.len(), 8 * segment));
+        // The copy (4 MiB) is taken: 1 MiB holds the entries' outputs but not it.
+        for m in [64 << 10, 1 << 20] {
+            assert_eq!(within_contract(label, &base, &delta, archive, (8 * segment, m)), Err(ndelta::Error::TooLarge), "{label} at {m}");
+        }
+        let got = within_contract(label, &base, &delta, archive, (8 * segment, 64 << 20));
+        assert!(got == Ok(new.repeat(8)), "{label}: {:?}", got.map(|g| g.len()));
+    }
+}
+
+/// rerev-a5 B-1, B-2, B-4: the literal coders (2-4 MiB a thread), the approximate copies'
+/// tables (1.2 MiB) and the deflaters of zlib pieces (0.6 MiB) are each thread's fixed state:
+/// within `T * W` on 1 and 8 threads, whatever the limit.
+#[test]
+fn contract_holds_for_fixed_state() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = 7u64;
+    let noise: Vec<u8> = (0..512 << 10)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 56) as u8
+        })
+        .collect();
+    for level in [1u8, 2, 3, 4] {
+        let delta = ndelta::encode_with(b"", &noise, ndelta::Options::level(level).threads(8));
+        let got = within_contract(&format!("noise, level {level}"), b"", &delta, Shape::default(), (noise.len(), 1024));
+        assert!(got.as_ref() == Ok(&noise), "level {level}: {:?}", got.map(|g| g.len()));
+    }
+    #[cfg(feature = "corrections")]
+    {
+        // 16 one-byte zlib pieces at memory level 9.
+        let settings = ndelta_deflate::zlib::Settings { mem_level: 9, ..ndelta_deflate::zlib::Settings::default() };
+        let one = ndelta_deflate::zlib::deflate(b"a", settings);
+        let extra = settings.to_bytes();
+        let delta = pieces_delta(8, 3, &vec![(&b"a"[..], &extra[..]); 16], one.len() * 16);
+        assert_eq!(within_contract("16 zlib pieces", b"", &delta, Shape::default(), (one.len() * 16, 1024)), Ok(one.repeat(16)));
+    }
+}
+
+/// rerev-a3 SF-3, rerev-a4 SF-1, rerev-a5 B-5: bases of thousands of IDAT chunks of 2, 3 and 7
+/// bytes that a container scan reads (a PNG stream at each), behind a cut-off chunk or inside
+/// another: within `E`'s tables of the base, linear in it.
+#[test]
+fn contract_holds_for_idat_chains() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let delta = [0x40, 12, 64, 1, 0, 3, 0, 0, 0x50];
+    let chunks: [&[u8]; 3] = [b"\x00\x00\x00\x02IDAT\x78\x9c\x00\x00\x00\x00", b"\x00\x00\x00\x03IDAT\x78\x9c\x12\x00\x00\x00\x00", b"\x00\x00\x00\x07IDAT\x78\x9c\x00\xff\xff\x00\x00\x00\x00\x00\x00"];
+    for chunk in chunks {
+        let chain = chunk.repeat(8192);
+        let cut = [&b"\x01\x00\x00\x00IDAT\x78\x9c\x00\x00\x00\x00"[..], &chain].concat();
+        let mut inside = (u32::try_from(chain.len() + 4).unwrap()).to_be_bytes().to_vec();
+        inside.extend_from_slice(b"IDAT\x78\x9c\x07\x00");
+        inside.extend_from_slice(&chain);
+        inside.extend_from_slice(&[0; 4]);
+        for base in [chain, cut, inside] {
+            assert!(within_contract("IDAT chain", &base, &delta, Shape::default(), (64, 1024)).is_err());
+        }
+    }
+}
+
+/// Deltas the encoder writes, of text, an executable-like binary, gzip and zip containers, xz
+/// and zstd streams, at levels 1, 3 and 6: within the contract at the least limit that decodes
+/// them, at half of it (refused), and with room to spare, on 1 and 8 threads alike.
+#[cfg(all(feature = "zstd", feature = "xz"))]
+#[test]
+fn contract_holds_for_encoded_deltas() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = |seed: u32, n: usize| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = seed;
+        while out.len() < n {
+            i = i.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            out.extend_from_slice(format!("line {} value={} name=item{}\n", out.len(), i >> 16, i % 97).as_bytes());
+        }
+        out.truncate(n);
+        out
+    };
+    let gzip = |plain: &[u8]| {
+        let mut g = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        g.extend_from_slice(&ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()));
+        g.extend_from_slice(&[0; 8]);
+        g
+    };
+    let (old, mut new) = (text(1, 300_000), text(1, 300_000));
+    new.splice(1000..1000, text(2, 5000));
+    new.truncate(300_000);
+    let xz = |p: &[u8]| ndelta_xz::encode(p, ndelta_xz::Params { level: 3, extreme: false, check: ndelta_xz::checks::CRC64, block_size: 0 }).unwrap();
+    let zstd = |p: &[u8]| ndelta_zstd::compress_stream(p, 19, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+    let pairs: [(&str, Vec<u8>, Vec<u8>, usize); 4] = [
+        ("text", old.clone(), new.clone(), 0),
+        ("gzip", gzip(&old), gzip(&new), old.len()),
+        ("xz", xz(&old), xz(&new), old.len()),
+        ("zstd", zstd(&old), zstd(&new), old.len()),
+    ];
+    for (name, base, target, expanded) in pairs {
+        for level in [1u8, 3, 6] {
+            let delta = ndelta::encode_with(&base, &target, ndelta::Options::level(level));
+            let shape = Shape { expanded, cm: level == 6, ..Shape::default() };
+            let fits = |m| ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::default().max_memory(Some(m)).threads(1)).is_ok();
+            let (mut lo, mut hi) = (0usize, 1 << 31);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) { hi = mid } else { lo = mid + 1 }
+            }
+            let label = format!("{name}, level {level}");
+            for m in [lo, 2 * lo + (1 << 20)] {
+                let got = within_contract(&label, &base, &delta, shape, (target.len(), m));
+                assert!(got.as_ref() == Ok(&target), "{label} at {m}: {:?}", got.map(|g| g.len()));
+            }
+            if lo > 0 {
+                assert_eq!(within_contract(&label, &base, &delta, shape, (target.len(), lo / 2)), Err(ndelta::Error::TooLarge), "{label}");
+            }
+        }
+    }
+}
+
+/// A zlib piece of 16 MiB of noise that the declared length leaves no room for: its rebuild stops
+/// once past what is left, not after 16 MiB more of stream; a history whose delta names eight
+/// rebuilt versions of 1.5 MiB: each held with the room its decode makes (2 MiB more each), and
+/// freed, not kept for reuse, once done.
+#[cfg(feature = "corrections")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn contract_holds_for_rebuilt_streams_and_versions() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = 11u64;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 56) as u8
+            })
+            .collect()
+    };
+    // Noise repeating every 64 KiB: a short delta, but out of deflate's 32 KiB window.
+    let plain = noise(64 << 10).repeat(256);
+    let extra = ndelta_deflate::zlib::Settings::default().to_bytes();
+    let mut body = plain.clone();
+    body.extend_from_slice(&extra);
+    let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(3).check(false));
+    let mut delta = vec![0x40];
+    for v in [8u64, 64, 1, 0, 3, plain.len() as u64, extra.len() as u64] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    let few = Shape { few: true, ..Shape::default() };
+    for m in [1 << 20, 24 << 20, 64 << 20] {
+        let got = within_contract("zlib piece past the new data", b"", &delta, few, (64, m));
+        assert!(matches!(got, Err(ndelta::Error::Corrupt | ndelta::Error::TooLarge)), "max_memory {m}: {got:?}");
+    }
+    // An xz piece (preset 0: a 256 KiB dictionary) and a zstd piece (level 3: a 2 MiB window) of
+    // noise repeating past their windows: their compressors stop once past what is left.
+    #[cfg(all(feature = "xz", feature = "zstd"))]
+    for (label, flags, kind, period, extra) in [("xz piece past the new data", 0u64, 1u64, 1 << 20, &[0u8, 4, 0][..]), ("zstd piece past the new data", 64, 9, 4 << 20, &[3, 1][..])] {
+        let plain = noise(period).repeat((16 << 20) / period);
+        let mut body = plain.clone();
+        body.extend_from_slice(extra);
+        let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(3).check(false));
+        let mut delta = vec![0x40];
+        for v in [flags, 64, 1, 0, kind, plain.len() as u64, extra.len() as u64] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&inner);
+        for m in [24 << 20, 64 << 20] {
+            let got = within_contract(label, b"", &delta, few, (64, m));
+            assert!(matches!(got, Err(ndelta::Error::Corrupt | ndelta::Error::TooLarge)), "{label}, max_memory {m}: {got:?}");
+        }
+    }
+    let mut versions = vec![noise(1_500_000)];
+    for k in 1..9 {
+        let mut v = versions[0].clone();
+        v[k * 1000..k * 1000 + 100].copy_from_slice(&noise(100));
+        versions.push(v);
+    }
+    let mut deltas = Vec::new();
+    for k in 1..9 {
+        let history: Vec<ndelta::Version> = versions[..k].iter().map(|v| ndelta::Version::Data(v)).collect();
+        deltas.push(ndelta::encode_with(&history[..], &versions[k], ndelta::Options::level(1).history_refs(Some(8))).unwrap());
+    }
+    let mut merged = versions[8].clone();
+    for (k, v) in versions.iter().enumerate().skip(1) {
+        merged.extend_from_slice(&v[k * 1000..k * 1000 + 100]);
+    }
+    let history: Vec<ndelta::Version> = std::iter::once(ndelta::Version::Data(&versions[0])).chain(deltas.iter().map(|d| ndelta::Version::Delta(d))).collect();
+    let all: Vec<ndelta::Version> = versions.iter().map(|v| ndelta::Version::Data(v)).collect();
+    let delta = ndelta::encode_with(&all[..], &merged, ndelta::Options::level(1).history_refs(Some(8))).unwrap();
+    let fits = |m| ndelta::decode_with(&history[..], &delta, ndelta::DecodeOptions::default().max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 31);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    // The eight versions it names are held at once.
+    assert!(lo >= 8 * versions[1].len(), "least max_memory {lo}");
+    for threads in [1, 8] {
+        for m in [lo - 1, lo, 2 * lo] {
+            let opts = ndelta::DecodeOptions::default().max_memory(Some(m)).threads(threads);
+            let baseline = reset_peak();
+            let got = ndelta::decode_with(&history[..], &delta, opts);
+            let peak = peak_delta(baseline);
+            let most = m + threads * W + room(merged.len()) + (1 << 20);
+            eprintln!("contract history: threads {threads}, max_memory {m}: peak {peak}, bound {most}, {:?}", got.as_ref().map(Vec::len));
+            assert!(peak <= most, "history: {threads} threads, max_memory {m}: peak {peak} > {most}");
+            assert!(if m < lo { got == Err(ndelta::Error::TooLarge) } else { got.as_ref() == Ok(&merged) }, "max_memory {m}: {:?}", got.map(|g| g.len()));
+        }
+    }
+    // A version of 64 MiB done with before a step that takes as much again (a word layer's 64 MiB
+    // of rewritten text): freed for it, not kept for reuse while the budget counts it as given.
+    #[cfg(feature = "words")]
+    {
+        let small = b"hello world hello world foo bar foo bar\n".to_vec();
+        let big = noise(64 << 20);
+        let (d1, d2) = (ndelta::encode_with(&small[..], &big, ndelta::Options::level(0)), ndelta::encode_with(&big[..], &small, ndelta::Options::level(0)));
+        drop(big);
+        let n = 32 << 20;
+        let diff = i64::try_from(n).unwrap() - i64::try_from(small.len()).unwrap();
+        let mut words = vec![0xA0];
+        varint(&mut words, ((diff << 1) ^ (diff >> 63)).cast_unsigned());
+        words.extend_from_slice(&ndelta::encode(&b"\xfb \xfc \xfb \xfc \xfd \xfe \xfd \xfe\n"[..], &vec![0xc0u8; 2 * n][..]));
+        let history = [ndelta::Version::Data(&small), ndelta::Version::Delta(&d1), ndelta::Version::Delta(&d2)];
+        let fits = |m| ndelta::decode_with(&history[..], &words, ndelta::DecodeOptions::default().max_memory(Some(m)).threads(1)).is_ok();
+        let (mut lo, mut hi) = (0usize, 1 << 31);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let baseline = reset_peak();
+        let got = ndelta::decode_with(&history[..], &words, ndelta::DecodeOptions::default().max_memory(Some(lo)).threads(1));
+        let peak = peak_delta(baseline);
+        let most = lo + W + room(n) + (1 << 20);
+        eprintln!("contract history, version freed: max_memory {lo}: peak {peak}, bound {most}, {:?}", got.as_ref().map(Vec::len));
+        assert!(got.as_ref().is_ok_and(|g| g.len() == n && g.iter().all(|&b| b == 0xc0)), "{:?}", got.map(|g| g.len()));
+        assert!(peak <= most, "history, version freed: peak {peak} > {most}");
+    }
 }

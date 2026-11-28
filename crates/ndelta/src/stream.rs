@@ -1039,9 +1039,9 @@ fn encode_stream_from(
 /// straight from `base` (see [`crate::codec::Output`]).
 /// `delta` is the decoder's own, read for this decode and dropped after it: its parts read for
 /// the last time may be given back ([`crate::set_input_release`]).
-fn write_holed(base: &[u8], delta: &[u8], limit: usize, out: impl Write) -> io::Result<u64> {
+fn write_holed(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, out: impl Write) -> io::Result<u64> {
     let scope = crate::ReleaseScope::new();
-    let data = crate::decode_one_output(base, delta, limit, true).map_err(invalid)?;
+    let data = crate::decode_one_output(base, delta, lim, true).map_err(invalid)?;
     drop(scope);
     write_pieces(out, &data.pieces(base))
 }
@@ -1103,7 +1103,7 @@ fn read_varint_io(reader: &mut impl Read) -> io::Result<u64> {
 ///
 /// As [`decode_stream`].
 pub fn decode_stream_mut(base: &mut [u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|| truncated(checked_stream(&mut delta, &mut out, |delta, out| decode_stream_mut_inner(base, delta, out, options.limit()))))
+    options.run(|lim| truncated(checked_stream(&mut delta, &mut out, |delta, out| decode_stream_mut_inner(base, delta, out, lim))))
 }
 
 /// [`decode_stream_mut`] refusing output over `limit` bytes.
@@ -1111,7 +1111,7 @@ fn decode_stream_mut_inner(
     base: &mut [u8],
     mut delta: impl Read,
     out: impl Write,
-    limit: usize,
+    lim: crate::Lim<'_>,
 ) -> io::Result<u64> {
     let mut version = [0u8];
     if let Err(e) = delta.read_exact(&mut version) {
@@ -1120,27 +1120,25 @@ fn decode_stream_mut_inner(
     if version[0] != filter::FILTER_BYTE {
         let mut delta = io::Cursor::new(version).chain(delta);
         let mut out = out;
-        return truncated(decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, limit, None));
+        return truncated(decode_stream_signed(base, &mut Source::Reader(&mut delta), &mut out, lim, None));
     }
     let mut whole = version.to_vec();
     delta.read_to_end(&mut whole)?;
-    decode_filtered_whole(base, &whole, out, limit)
+    decode_filtered_whole(base, &whole, out, lim)
 }
 
 /// [`decode_stream_mut`] of the filtered delta `whole`, in memory.
-fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, limit: usize) -> io::Result<u64> {
+fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim: crate::Lim<'_>) -> io::Result<u64> {
     let (choice, inner) = filter::split(&whole[1..]).map_err(invalid)?;
     if choice.filter == filter::MACHO_SIGNATURE {
         let (tables, inner) = crate::signed_inner(inner).map_err(invalid)?;
         let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
-        if size > limit {
-            return Err(invalid(Error::TooLarge));
-        }
+        lim.output(size).map_err(invalid)?;
         if crate::codesign::check(&tables, size).is_err() {
             // Tables outside the data: corrupt once the inner delta decodes, as to the decoders
             // that hold the output (they check the tables against what it rebuilt), so that a
             // fault in the inner delta is named first.
-            decode_stream_mut(base, inner, io::sink(), DecodeOptions::default().max_output(limit))?;
+            truncated(decode_stream_mut_inner(base, inner, io::sink(), lim))?;
             return Err(invalid(Error::Corrupt));
         }
         let signing = Signing::new(&tables, size).map_err(invalid)?;
@@ -1148,21 +1146,21 @@ fn decode_filtered_whole(base: &mut [u8], whole: &[u8], mut out: impl Write, lim
         if inner.first().is_some_and(|&b| b & 3 == 0b10)
             && crate::read_varint(inner).is_ok_and(|(head, _)| (head >> 2) & 3 == crate::LAYOUT_SEGMENTED)
         {
-            return decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut out, limit, Some(&signing));
+            return decode_stream_signed(base, &mut Source::Reader(&mut &inner[..]), &mut out, lim, Some(&signing));
         }
         if inner.first() == Some(&filter::FILTER_BYTE)
-            && let Some(written) = decode_filtered(base, inner, &mut out, limit, Some(&signing))?
+            && let Some(written) = decode_filtered(base, inner, &mut out, lim, Some(&signing))?
         {
             return Ok(written);
         }
-        let data = crate::decode_one_mut(base, inner, limit).map_err(invalid)?;
+        let data = crate::decode_one_mut(base, inner, lim).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
-    if let Some(written) = decode_filtered(base, whole, &mut out, limit, None)? {
+    if let Some(written) = decode_filtered(base, whole, &mut out, lim, None)? {
         return Ok(written);
     }
-    let data = crate::decode_one_mut(base, whole, limit).map_err(invalid)?;
+    let data = crate::decode_one_mut(base, whole, lim).map_err(invalid)?;
     out.write_all(&data)?;
     Ok(data.len() as u64)
 }
@@ -1198,7 +1196,7 @@ fn decode_filtered(
     base: &mut [u8],
     delta: &[u8],
     out: &mut dyn Write,
-    limit: usize,
+    lim: crate::Lim<'_>,
     sign: Option<&Signing>,
 ) -> io::Result<Option<u64>> {
     let (choice, inner) = filter::split(&delta[1..]).map_err(invalid)?;
@@ -1210,21 +1208,19 @@ fn decode_filtered(
         return Ok(None);
     }
     let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
-    if size > limit {
-        return Err(invalid(Error::TooLarge));
-    }
+    lim.output(size).map_err(invalid)?;
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     choice.apply(base, 0, true);
     let filtered = crate::InPlace::new(base, |base| choice.apply(base, 0, false));
     let written = match read {
-        Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), out, sign),
+        Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), (out, lim), sign),
         // Entries up to one that does not read: decoded first (a fault in them comes first in
         // the delta, as one streaming it meets it), then that one is named.
         Err(e) => parts
             .iter()
             .try_fold(0, |at, &(cursor, layout, body, units)| {
                 let len = units.saturating_mul(segment).min(size - at);
-                crate::decode_segment_output(&filtered, body, (layout, len, cursor), Vec::new(), false).map(|_| at + len)
+                crate::decode_segment_output(&filtered, body, (layout, len, cursor), Vec::new(), false, lim).map(|_| at + len)
             })
             .and(Err(e))
             .map_err(invalid),
@@ -1285,7 +1281,7 @@ fn undo_in_order(
     choice: filter::Choice,
     parts: &[crate::Part<'_>],
     (segment, size): (usize, usize),
-    out: &mut dyn Write,
+    (out, lim): (&mut dyn Write, crate::Lim<'_>),
     sign: Option<&Signing>,
 ) -> io::Result<u64> {
     let starts: Vec<usize> = parts.iter().scan(0usize, |at, p| Some(core::mem::replace(at, at.saturating_add(p.3.saturating_mul(segment))))).collect();
@@ -1303,7 +1299,7 @@ fn undo_in_order(
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
         let len = units.saturating_mul(segment).min(size - starts[k]);
-        let part = crate::decode_segment_output(base, body, (layout, len, cursor), buffers.take(), false).map(|p| p.buf);
+        let part = crate::decode_segment_output(base, body, (layout, len, cursor), buffers.take(), false, lim).map(|p| p.buf);
         if let (Some(sign), Ok(part)) = (sign, &part) {
             sign.hash_inside(starts[k], part, false);
         }
@@ -1444,9 +1440,9 @@ fn undo_in_order(
 /// malformed, does not belong to `base` or would exceed the limit
 /// (`e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>())`).
 pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|| {
+    options.run(|lim| {
         truncated(checked_stream(&mut delta, &mut out, |delta, out| {
-            decode_stream_signed(base, &mut Source::Reader(delta), out, options.limit(), None)
+            decode_stream_signed(base, &mut Source::Reader(delta), out, lim, None)
         }))
     })
 }
@@ -1463,13 +1459,13 @@ pub fn decode_stream(base: &[u8], mut delta: impl Read, mut out: impl Write, opt
 /// As [`decode_stream`].
 #[doc(hidden)]
 pub fn decode_mapped_mut(base: &mut [u8], delta: &[u8], mut out: impl Write, options: DecodeOptions) -> io::Result<u64> {
-    options.run(|| {
+    options.run(|lim| {
         let (delta, check) = check::split(delta).map_err(invalid)?;
         let mut decode = |out: &mut dyn Write| {
             if delta.first() == Some(&filter::FILTER_BYTE) {
-                return truncated(decode_filtered_whole(base, delta, out, options.limit()));
+                return truncated(decode_filtered_whole(base, delta, out, lim));
             }
-            truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, options.limit(), None))
+            truncated(decode_stream_signed(base, &mut Source::Mapped { all: delta, at: 0 }, out, lim, None))
         };
         let Some(check) = check else {
             return decode(&mut out);
@@ -1489,7 +1485,7 @@ fn decode_stream_signed(
     base: &[u8],
     delta: &mut Source<'_, '_>,
     mut out: &mut dyn Write,
-    limit: usize,
+    lim: crate::Lim<'_>,
     sign: Option<&Signing>,
 ) -> io::Result<u64> {
     let mark = delta.at();
@@ -1500,7 +1496,7 @@ fn decode_stream_signed(
         // building the new data in memory (on small edits of MB-sized files, allocating and
         // zeroing that memory was most of the time).
         let whole = delta.rest(mark, version.to_vec())?;
-        if let Some(pieces) = crate::raw::pieces(base, &whole, limit).map_err(invalid)? {
+        if let Some(pieces) = crate::raw::pieces(base, &whole, lim).map_err(invalid)? {
             // One by one: pieces of 64 bytes and more on average, which the writer's buffer
             // gathers more cheaply than the system takes them as many (vectored).
             let mut written = 0;
@@ -1510,26 +1506,24 @@ fn decode_stream_signed(
             }
             return Ok(written);
         }
-        let data = crate::decode_one(base, &whole, limit).map_err(invalid)?;
+        let data = crate::decode_one(base, &whole, lim).map_err(invalid)?;
         out.write_all(&data)?;
         return Ok(data.len() as u64);
     }
     if version[0] & 3 != 0b10 {
         // Layers, the history and splices (bit-packed headers) are decoded whole.
         let whole = delta.rest(mark, version.to_vec())?;
-        return write_holed(base, &whole, limit, out);
+        return write_holed(base, &whole, lim, out);
     }
     let head = read_varint_io(&mut io::Cursor::new(version).chain(&mut *delta))?;
     let mut head_bytes = Vec::new();
     write_varint(&mut head_bytes, head);
     let new_len = crate::inner_len(base.len(), &head_bytes).map_err(invalid)?;
-    if new_len > limit {
-        return Err(invalid(Error::TooLarge));
-    }
+    lim.output(new_len).map_err(invalid)?;
     let segmented = (head >> 2) & 3 == crate::LAYOUT_SEGMENTED;
     if !segmented {
         let rest = delta.rest(mark, head_bytes)?;
-        return write_holed(base, &rest, limit, out);
+        return write_holed(base, &rest, lim, out);
     }
     let release = matches!(delta, Source::Mapped { .. });
     let log = read_varint_io(&mut *delta)?;
@@ -1594,7 +1588,7 @@ fn decode_stream_signed(
         }
         Ok(Some((cursor, layout, body, len, 0..base.len())))
     };
-    decode_in_order(base, next, &mut out, (new_len.div_ceil(segment), segment), sign, release)?;
+    decode_in_order(base, next, (&mut out, lim), (new_len.div_ceil(segment), segment), sign, release)?;
     // The delta ends with its last segment, as in memory.
     if !delta.at_end()? {
         return Err(invalid(Error::Corrupt));
@@ -1645,7 +1639,7 @@ fn read_ahead<'a>(
 fn decode_in_order<'a>(
     base: &[u8],
     mut next: impl FnMut() -> io::Result<Option<Segment<'a>>>,
-    out: &mut dyn Write,
+    (out, lim): (&mut dyn Write, crate::Lim<'_>),
     (segments, segment): (usize, usize),
     sign: Option<&Signing>,
     release: bool,
@@ -1670,7 +1664,7 @@ fn decode_in_order<'a>(
         let _scope = release.then(crate::ReleaseScope::new);
         let mut buffer = Vec::new();
         while let Some((cursor, layout, body, len, slice)) = next()? {
-            let part = crate::decode_segment_output(&base[slice.clone()], &body, (layout, len, cursor), buffer, holes)
+            let part = crate::decode_segment_output(&base[slice.clone()], &body, (layout, len, cursor), buffer, holes, lim)
                 .map_err(invalid)?;
             if release {
                 crate::release_input(&body);
@@ -1729,6 +1723,7 @@ fn decode_in_order<'a>(
                                         (layout, len, cursor),
                                         buffers.take(),
                                         holes,
+                                        lim,
                                     );
                                     if release {
                                         crate::release_input(&body);
@@ -1971,19 +1966,19 @@ mod tests {
     /// segment more a thread at the most, one at the least; the xz memory reaches the decode.
     #[test]
     fn decode_settings_reach_the_decode() {
-        let ahead = |options: DecodeOptions| options.run(|| decode_ahead(4, 1 << 20));
+        let ahead = |options: DecodeOptions| options.run(|_| decode_ahead(4, 1 << 20));
         assert_eq!(ahead(DecodeOptions::new()), 8);
         assert_eq!(ahead(DecodeOptions::new().stream_ahead(Some(2 << 20))), 6);
         assert_eq!(ahead(DecodeOptions::new().stream_ahead(Some(0))), 5);
         assert_eq!(ahead(DecodeOptions::new().stream_ahead(None)), 8);
-        assert_eq!(DecodeOptions::new().run(|| decode_ahead(4, 64 << 20)), 5);
-        assert_eq!(DecodeOptions::new().stream_ahead(None).run(|| decode_ahead(4, 64 << 20)), 8);
-        assert_eq!(DecodeOptions::new().xz_memory(Some(5 << 30)).run(crate::asked_xz_memory), 5 << 30);
-        assert_eq!(DecodeOptions::new().xz_memory(Some((5 << 20) + 9)).run(crate::asked_xz_memory), 5 << 20);
-        assert_eq!(DecodeOptions::new().xz_memory(None).run(crate::asked_xz_memory), usize::MAX);
+        assert_eq!(DecodeOptions::new().run(|_| decode_ahead(4, 64 << 20)), 5);
+        assert_eq!(DecodeOptions::new().stream_ahead(None).run(|_| decode_ahead(4, 64 << 20)), 8);
+        assert_eq!(DecodeOptions::new().xz_memory(Some(5 << 30)).run(|_| crate::asked_xz_memory()), 5 << 30);
+        assert_eq!(DecodeOptions::new().xz_memory(Some((5 << 20) + 9)).run(|_| crate::asked_xz_memory()), 5 << 20);
+        assert_eq!(DecodeOptions::new().xz_memory(None).run(|_| crate::asked_xz_memory()), usize::MAX);
         assert_eq!(crate::asked_xz_memory(), crate::limits::XZ_MEMORY);
         // The thread count keeps its own value beside it.
-        assert_eq!(DecodeOptions::new().threads(7).xz_memory(None).run(crate::asked_threads), 7);
+        assert_eq!(DecodeOptions::new().threads(7).xz_memory(None).run(|_| crate::asked_threads()), 7);
     }
 
     /// The xz memory reaches the decode's worker threads, and container decodes wherever they
@@ -2012,9 +2007,9 @@ mod tests {
             assert!(recent.iter().any(|&(_, memory)| memory == 12 << 20), "{recent:?}");
         };
         // The threads a decode starts get it: jobs on them see it, and some run elsewhere.
-        let jobs = options.run(|| crate::sync::run_all((0..4).map(|_| || (std::thread::current().id(), crate::asked_xz_memory())).collect()));
+        let jobs = options.run(|_| crate::sync::run_all((0..4).map(|_| || (std::thread::current().id(), crate::asked_xz_memory())).collect()));
         let barrier = std::sync::Barrier::new(4);
-        let indexed = options.run(|| {
+        let indexed = options.run(|_| {
             parallel(16, 4, |i| {
                 // Force all four threads (main + 3 workers) onto indices 0..4 deterministically.
                 if crate::sync::THREADS && i < 4 {
@@ -2147,7 +2142,7 @@ mod tests {
         let mut changed = filler.clone();
         changed.splice(3 << 20..3 << 20, noise(5000, 8));
         let (base, new) = (elf(&entries, &filler), elf(&moved, &changed));
-        // Tables at odd offsets (start, limit, gap to the slots, page log): pages across
+        // Tables at odd offsets (start, lim, gap to the slots, page log): pages across
         // segments, pages of the relocation table the undoing changes, 4 and 64 KiB pages,
         // slots across segments.
         let large = [1000, 5 << 19, (3 << 19) - 2000, 12, (4 << 20) + 30_000, 3 << 19, 0, 16];
@@ -2168,7 +2163,7 @@ mod tests {
             let mut delta = vec![filter::FILTER_BYTE, 8];
             crate::codesign::write(&tables, &mut delta);
             delta.extend_from_slice(&crate::encode_with(&base[..], &zeroed, Options::level(level).threads(2)));
-            let whole = crate::decode_one(base, &delta, usize::MAX).unwrap();
+            let whole = crate::decode_one(base, &delta, crate::Lim::none(usize::MAX)).unwrap();
             assert!(whole != zeroed && whole.len() == zeroed.len());
             for threads in [1, 3, 0] {
                 let (mut back, mut changing) = (Vec::new(), base.clone());

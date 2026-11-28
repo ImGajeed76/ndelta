@@ -281,14 +281,13 @@ fn going_on(ops: &[u8], pos: usize, last: usize, cursor: usize) -> Option<From> 
 }
 
 /// Rebuilds the new data from a level-0 delta.
-pub(crate) fn decode(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
     let mut pos = 1;
     let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     let threads = crate::decode_cores().min(new_len / PARALLEL_SPLIT);
-    if threads > 1 {
+    // With a memory limit on one thread: the threads' split holds every operation first.
+    if threads > 1 && !lim.limited() {
         return decode_parallel(base, delta, pos, new_len, threads);
     }
     crate::codec::decode_plain(Vec::new(), new_len, |out| {
@@ -376,12 +375,10 @@ fn refused_after_copy(len: usize) -> u32 {
 }
 
 /// Rebuilds the new data from a segmented level-0 delta, the segments on all threads.
-pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], lim: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
     let mut pos = 1;
     let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     // Each segment takes a byte at least: a count the bytes left cannot hold is cut short
     // (FORMAT.md, "Errors": a declared count against the bytes left, as soon as it is read).
     let count = usize::try_from(read(delta, &mut pos)?)
@@ -392,6 +389,8 @@ pub(crate) fn decode_segmented(base: &[u8], delta: &[u8], limit: usize) -> Resul
     if count < 2 {
         return Err(Error::Corrupt);
     }
+    // The segments' table and places.
+    let _held = lim.take(count.saturating_mul(size_of::<(usize, usize)>() + size_of::<(&mut [u8], &[u8])>()))?;
     let mut table = Vec::with_capacity(count);
     let (mut total, mut bodies, mut empty) = (0usize, 0usize, false);
     for _ in 0..count {
@@ -630,13 +629,11 @@ fn operations(
 pub(crate) fn pieces<'a>(
     base: &'a [u8],
     delta: &'a [u8],
-    limit: usize,
+    lim: crate::Lim<'_>,
 ) -> Result<Option<Vec<&'a [u8]>>, Error> {
     let mut pos = 1;
     let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     let max_pieces = new_len / MIN_PIECE;
     // Every operation takes at least a byte, so this many operations cannot be few enough.
     if delta.len() - pos > max_pieces {

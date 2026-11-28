@@ -156,7 +156,7 @@ mod prelude {
 }
 
 use prelude::*;
-pub(crate) use sync::{parallel, threads_available};
+pub(crate) use sync::{Lim, parallel, threads_available};
 
 use core::fmt;
 
@@ -180,7 +180,8 @@ pub enum Error {
     Truncated,
     /// The delta is malformed or was made against a different base.
     Corrupt,
-    /// The delta would produce more output than the caller allowed.
+    /// The delta would produce more output than [`DecodeOptions::max_output`] allows, need more
+    /// memory than [`DecodeOptions::max_memory`] allows, or exceed a layer's format limit.
     TooLarge,
     /// The delta starts with a version byte this library does not know: a newer format
     /// version, or not an ndelta delta at all.
@@ -205,7 +206,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Truncated => "delta is truncated (or does not match the base)",
             Self::Corrupt => "delta is corrupt or does not match the base",
-            Self::TooLarge => "delta output exceeds the allowed size (the decode's output limit)",
+            Self::TooLarge => "delta exceeds the decode's output or memory limit",
             Self::UnsupportedVersion => {
                 "delta has an unknown format version (or is not an ndelta delta)"
             }
@@ -902,6 +903,8 @@ impl Drop for ThreadsScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeOptions {
     max_output: usize,
+    /// [`DecodeOptions::max_memory`] (`usize::MAX`: none).
+    max_memory: usize,
     threads: usize,
     /// [`DecodeOptions::stream_ahead`].
     ahead: usize,
@@ -919,30 +922,68 @@ impl DecodeOptions {
     /// Any size, threads by the work.
     #[must_use]
     pub const fn new() -> Self {
-        Self { max_output: usize::MAX, threads: 0, ahead: DECODE_AHEAD, xz_mib: XZ_MEMORY_MIB }
+        Self { max_output: usize::MAX, max_memory: usize::MAX, threads: 0, ahead: DECODE_AHEAD, xz_mib: XZ_MEMORY_MIB }
     }
 
     /// Refuse deltas that would rebuild more than `bytes` (the delta's own output, or a version
     /// of a history it needs) with [`Error::TooLarge`], before doing their work: for deltas from
     /// untrusted sources, as a few bytes of delta can describe gigabytes.
     ///
-    /// For container deltas, a finite limit also bounds the expanded inner buffer (the new data's
-    /// raw parts, uncompressed stream plain text, and rebuild metadata) to what the base's own
-    /// streams expand to plus `32 * bytes`, returning [`Error::TooLarge`] before allocating if the
-    /// inner delta declares more. Leaving `max_output` unset (`usize::MAX`) accepts any valid
-    /// container delta regardless of expansion ratio.
+    /// This bounds the output only. The memory a delta can make a decode take besides it (a
+    /// container's expanded new data, a layer's intermediate data, the compressor tables of the
+    /// xz and zstd streams it rebuilds, the versions of a history) is bounded by
+    /// [`Self::max_memory`]: for untrusted deltas set both.
     ///
     /// The limit bounds the output, not the time. Decoding takes about as long as the output is
     /// large, except where the delta has the decoder compress data again as the tool that made
     /// it did: zstd frames of that tool's high levels and xz streams at a few MB/s (deflate
-    /// faster). So a delta near a limit of gigabytes can keep a decoder busy for minutes. The
-    /// memory beyond the output is the decoder's tables (a few MB at levels 4-6), the fixed
-    /// compressor tables of any non-empty xz or zstd stream the delta rebuilds (see
-    /// [`Self::xz_memory`]), and, after a history, the versions it rebuilds (each within the
-    /// limit).
+    /// faster). So a delta near a limit of gigabytes can keep a decoder busy for minutes.
     #[must_use]
     pub const fn max_output(self, bytes: usize) -> Self {
         Self { max_output: bytes, ..self }
+    }
+
+    /// Refuse deltas that would make a decode take more than `bytes` of memory besides its
+    /// output, what it finds in the base and each thread's fixed state, with [`Error::TooLarge`]
+    /// before it is allocated (default `None`: no limit). For deltas from untrusted sources,
+    /// with [`Self::max_output`].
+    ///
+    /// The heap a decode call takes at its peak is at most `bytes + T * W + E + O`:
+    ///
+    /// - `T`: the threads it decodes on ([`Self::threads`], or one per core); up to twice as
+    ///   many less one where a segmented delta's archive entries decode on all of them beside
+    ///   its other segments;
+    /// - `W` = 8 MiB, the most a thread's fixed state takes: the range and literal coders and
+    ///   their models, the tables of approximate copies, inflating, deflating with zlib's
+    ///   settings, and the last block a rebuilt stream writes past the room left for it (measured
+    ///   at most 5.6 MiB); 64 MiB for a thread decoding with the context-mixing model (level 6,
+    ///   measured at most 40 MiB);
+    /// - `E`: three times what the compressed streams found in the base expand to (once: one
+    ///   container layer's scan at a time), and the tables layers make: at most 33 bytes for
+    ///   each byte of the base (the expanded base, the PNG chunks found in it, at most 12 a
+    ///   byte as a chunk's type is 4 bytes long) and 64 for each byte of the delta (the
+    ///   segments, pieces and runs it declares, each in a byte at least);
+    /// - `O`: the output, with the room decoders make (64 bytes, and 2 MiB more from 1 MiB on);
+    ///   for a stream decoder the segments decoding and decoded ahead (two a thread and one,
+    ///   and [`Self::stream_ahead`]), and a delta of layers it reads whole (three times its
+    ///   length while it grows).
+    ///
+    /// Everything else whose size the delta sets is taken from one budget of `bytes` for the
+    /// call, whole for each step and before it is allocated: a container's inner delta output and
+    /// the streams it rebuilds (three times the room the new data leaves them: one at a time,
+    /// each stopped once past it), the tables and windows of the xz and zstd compressors it runs
+    /// again (their level is the delta's), each copy or transform of the base a layer makes (a
+    /// filter's copy, base64's runs expanded, a font's tables, the words layer's dictionary and
+    /// rewritten base, at most 16 bytes a byte and 1 MiB, the call-site rows, the base before a
+    /// zstd frame), a layer's inner output, an archive entry's output, a history's versions. A
+    /// step that needs more than `bytes` beside what the layers outside it hold fails with
+    /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
+    /// threads to give memory back, so the output and the errors are those of one thread. With
+    /// a limit, a container rebuilds its streams on one thread and archive entries holding memory
+    /// decode one at a time (the work inside each still on all threads).
+    #[must_use]
+    pub const fn max_memory(self, bytes: Option<usize>) -> Self {
+        Self { max_memory: unlimited(bytes), ..self }
     }
 
     /// Threads a decode may use. 0, the default: one per few milliseconds of decoding work
@@ -983,19 +1024,17 @@ impl DecodeOptions {
         Self { xz_mib: mib, ..self }
     }
 
-    /// The most output to accept.
-    pub(crate) const fn limit(self) -> usize {
-        self.max_output
-    }
-
-    /// Runs `f` with this thread's decodes using the threads asked for.
-    pub(crate) fn run<T>(self, f: impl FnOnce() -> T) -> T {
+    /// Runs `f` with this thread's decodes using the threads asked for, given the decode's
+    /// limits.
+    pub(crate) fn run<T>(self, f: impl FnOnce(Lim<'_>) -> T) -> T {
         // The threads' full range on 32-bit targets (more than 2^32 on 64-bit: as many).
         let threads = u32::try_from(self.threads).unwrap_or(u32::MAX);
         let _scope = ThreadsScope::new(u64::from(threads) | u64::from(self.xz_mib) << 32);
         #[cfg(feature = "std")]
         let _ahead = AheadScope(DECODE_AHEAD_ASKED.replace(self.ahead));
-        f()
+        let budget = sync::Budget::new(self.max_memory);
+        let mem = sync::Mem::root(&budget);
+        f(mem.lim(self.max_output))
     }
 }
 
@@ -2021,10 +2060,11 @@ pub trait Base: history::Sealed {
     #[doc(hidden)]
     fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded;
     #[doc(hidden)]
-    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error>;
+    #[allow(private_interfaces)]
+    fn decode_after(&self, delta: &[u8], lim: Lim<'_>, _: history::Token) -> Result<Vec<u8>, Error>;
     #[doc(hidden)]
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error>;
+    fn decode_reusing(&self, delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error>;
     #[doc(hidden)]
     fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error>;
 }
@@ -2034,16 +2074,17 @@ impl Base for [u8] {
     fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Vec<u8> {
         check::wrap(encode_one(self, new, options), new, options)
     }
-    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
+    #[allow(private_interfaces)]
+    fn decode_after(&self, delta: &[u8], lim: Lim<'_>, _: history::Token) -> Result<Vec<u8>, Error> {
         let (delta, check) = check::split(delta)?;
-        let data = decode_one(self, delta, limit)?;
+        let data = decode_one(self, delta, lim)?;
         check::verify(check, &data)?;
         Ok(data)
     }
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
+    fn decode_reusing(&self, delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
         let (delta, check) = check::split(delta)?;
-        decode_one_into(self, delta, limit, out, spare)?;
+        decode_one_into(self, delta, lim, out, spare)?;
         check::verify(check, &out.buf)
     }
     fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
@@ -2056,12 +2097,13 @@ impl Base for [Version<'_>] {
     fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded {
         history::encode(self, new, options).map(|delta| check::wrap(delta, new, options))
     }
-    fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
-        history::decode(self, delta, limit)
+    #[allow(private_interfaces)]
+    fn decode_after(&self, delta: &[u8], lim: Lim<'_>, _: history::Token) -> Result<Vec<u8>, Error> {
+        history::decode(self, delta, lim)
     }
     #[allow(private_interfaces)]
-    fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
-        history::decode_into(self, delta, limit, out, spare)
+    fn decode_reusing(&self, delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
+        history::decode_into(self, delta, lim, out, spare)
     }
     fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
         history::encode(self, new, options).map(|delta| check::wrap(delta, new, options))
@@ -2076,12 +2118,13 @@ macro_rules! base_as_slice {
             fn encode_after(&self, new: &[u8], options: Options, _: history::Token) -> Self::Encoded {
                 self[..].encode_after(new, options, history::Token(()))
             }
-            fn decode_after(&self, delta: &[u8], limit: usize, _: history::Token) -> Result<Vec<u8>, Error> {
-                self[..].decode_after(delta, limit, history::Token(()))
+            #[allow(private_interfaces)]
+    fn decode_after(&self, delta: &[u8], lim: Lim<'_>, _: history::Token) -> Result<Vec<u8>, Error> {
+                self[..].decode_after(delta, lim, history::Token(()))
             }
             #[allow(private_interfaces)]
-            fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
-                self[..].decode_reusing(delta, limit, out, spare, history::Token(()))
+            fn decode_reusing(&self, delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare, _: history::Token) -> Result<(), Error> {
+                self[..].decode_reusing(delta, lim, out, spare, history::Token(()))
             }
             fn encode_reusing(&self, new: &[u8], options: Options, _: history::Token) -> Result<Vec<u8>, Error> {
                 self[..].encode_reusing(new, options, history::Token(()))
@@ -2107,12 +2150,13 @@ macro_rules! base_deref {
             fn encode_after(&self, new: &[u8], options: Options, token: history::Token) -> Self::Encoded {
                 (**self).encode_after(new, options, token)
             }
-            fn decode_after(&self, delta: &[u8], limit: usize, token: history::Token) -> Result<Vec<u8>, Error> {
-                (**self).decode_after(delta, limit, token)
+            #[allow(private_interfaces)]
+            fn decode_after(&self, delta: &[u8], lim: Lim<'_>, token: history::Token) -> Result<Vec<u8>, Error> {
+                (**self).decode_after(delta, lim, token)
             }
             #[allow(private_interfaces)]
-            fn decode_reusing(&self, delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare, token: history::Token) -> Result<(), Error> {
-                (**self).decode_reusing(delta, limit, out, spare, token)
+            fn decode_reusing(&self, delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare, token: history::Token) -> Result<(), Error> {
+                (**self).decode_reusing(delta, lim, out, spare, token)
             }
             fn encode_reusing(&self, new: &[u8], options: Options, token: history::Token) -> Result<Vec<u8>, Error> {
                 (**self).encode_reusing(new, options, token)
@@ -2270,28 +2314,39 @@ fn zstd_error(e: ndelta_zstd::Error) -> Error {
     if e == ndelta_zstd::Error::TooLarge { Error::TooLarge } else { Error::Corrupt }
 }
 
-fn decode_transform_layer(base: &[u8], delta: &[u8], limit: usize, spare: &mut codec::Spare) -> Option<Result<Vec<u8>, Error>> {
+fn decode_transform_layer(base: &[u8], delta: &[u8], lim: Lim<'_>, spare: &mut codec::Spare) -> Option<Result<Vec<u8>, Error>> {
     trace!("tag", tag_of(delta));
-    let _ = (base, limit, &spare);
+    let _ = (base, lim, &spare);
     match *delta.first()? {
         #[cfg(feature = "fonts")]
-        font::FONT_BYTE => Some(font::decode(base, delta, limit, spare)),
+        font::FONT_BYTE => Some(font::decode(base, delta, lim, spare)),
         #[cfg(not(feature = "fonts"))]
         font::FONT_BYTE => Some(Err(Error::MissingFeature("fonts"))),
         #[cfg(feature = "base64")]
-        BASE64_BYTE => Some(base64::decode(base, delta, limit, spare)),
+        BASE64_BYTE => Some(base64::decode(base, delta, lim, spare)),
         #[cfg(not(feature = "base64"))]
         BASE64_BYTE => Some(Err(Error::MissingFeature("base64"))),
         #[cfg(feature = "zstd")]
-        ZSTD_AFTER_BYTE => Some(ndelta_zstd::decode_after(base, &delta[1..], limit).map_err(zstd_error)),
+        ZSTD_AFTER_BYTE => Some(decode_zstd_after(base, &delta[1..], lim)),
         #[cfg(not(feature = "zstd"))]
         ZSTD_AFTER_BYTE => Some(Err(Error::MissingFeature("zstd"))),
         #[cfg(feature = "words")]
-        words::WORDS_BYTE => Some(words::decode(base, delta, limit, spare)),
+        words::WORDS_BYTE => Some(words::decode(base, delta, lim, spare)),
         #[cfg(not(feature = "words"))]
         words::WORDS_BYTE => Some(Err(Error::MissingFeature("words"))),
         _ => None,
     }
+}
+
+/// The content of a `0x90` layer's zstd frame, rebuilt after the base: the frame decodes after
+/// a copy of the base, then the content is split off it (both held while it decodes).
+#[cfg(feature = "zstd")]
+fn decode_zstd_after(base: &[u8], frame: &[u8], lim: Lim<'_>) -> Result<Vec<u8>, Error> {
+    let len = ndelta_zstd::after_size(frame).map_err(zstd_error)?;
+    let len = usize::try_from(len).map_err(|_| Error::TooLarge)?;
+    lim.output(len)?;
+    let _held = lim.take(base.len().saturating_add(len))?;
+    ndelta_zstd::decode_after(base, frame, lim.out).map_err(zstd_error)
 }
 
 /// The delta through the font layer, if `new` is a TrueType font and that is smaller.
@@ -3055,7 +3110,7 @@ fn raw_if_faster(base: &[u8], new: &[u8], delta: Vec<u8>, options: Options) -> V
     // one (exec round 64; a knobs build with `NDT_RAWPLAN=0` codes it from the workers' plan).
     let raw = encode_raw(base, new, options, raw_plan_mode() != 0);
     if raw.len() <= delta.len() + delta.len().checked_div(tune::get("RAWTIE", JOIN_MARGIN)).unwrap_or(0)
-        && matches!(raw::pieces(base, &raw, usize::MAX), Ok(Some(_)))
+        && matches!(raw::pieces(base, &raw, Lim::none(usize::MAX)), Ok(Some(_)))
     {
         raw
     } else {
@@ -3535,7 +3590,7 @@ fn encode_raw(base: &[u8], new: &[u8], options: Options, whole: bool) -> Vec<u8>
     // pieces (the direct path), else segmented.
     let raw = if parts.len() > 1 && raw_plan_mode() == 3 {
         let one = raw::encode_one(base, new, &parts, (prefix, suffix));
-        if matches!(raw::pieces(base, &one, usize::MAX), Ok(Some(_))) { one } else { raw::encode(base, new, &parts, (prefix, suffix)) }
+        if matches!(raw::pieces(base, &one, Lim::none(usize::MAX)), Ok(Some(_))) { one } else { raw::encode(base, new, &parts, (prefix, suffix)) }
     } else if parts.len() > 1 && raw_plan_mode() == 4 {
         // Research (`NDT_RAWPLAN=4`): segmented, unless one stream is smaller by the near tie
         // (`1/JOIN_MARGIN`). One stream saves at most the segments' framing and each first
@@ -3846,7 +3901,7 @@ fn layout_code(layout: encode::Layout) -> u64 {
 /// A group of segments holding a changed archive entry (inner layout `LAYOUT_SEGMENTED`): the
 /// base slice's length, then a delta of the group's bytes against `base[cursor..]` of that
 /// length, a container-layer delta wherever the entry was expanded.
-fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<Vec<u8>, Error> {
+fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize, lim: Lim<'_>) -> Result<Vec<u8>, Error> {
     let (slice, used) = read_varint(body)?;
     let end = usize::try_from(slice)
         .ok()
@@ -3854,7 +3909,7 @@ fn archive_entry(base: &[u8], body: &[u8], len: usize, cursor: usize) -> Result<
         .filter(|&e| e <= base.len())
         .ok_or(Error::Corrupt)?;
     layers::check_inner(layers::Kind::Archive, &body[used..])?;
-    decode_one(&base[cursor..end], &body[used..], len)
+    decode_one(&base[cursor..end], &body[used..], lim.with_out(len))
 }
 
 /// The segments of an archive entry's group ([`archive_entry`]) whose delta is a plain
@@ -4014,13 +4069,16 @@ pub(crate) const fn max_body(log: u64) -> u64 {
 }
 
 /// Decodes one segment of `len` bytes coded in `layout` into `out`, which must take all of it.
-fn decode_segment_into(base: &[u8], body: &[u8], layout: u64, len: usize, cursor: usize, out: &mut codec::Out<'_>) -> Result<(), Error> {
+fn decode_segment_into(base: &[u8], body: &[u8], (layout, len, cursor): (u64, usize, usize), out: &mut codec::Out<'_>, lim: Lim<'_>) -> Result<(), Error> {
     match layout {
         LAYOUT_INLINE => codec::decode_output(base, body, len, cursor, out, &mut codec::Spare::default()),
         LAYOUT_SEPARATED => codec::decode_separated_output(base, body, len, cursor, out, &mut codec::Spare::default()),
         LAYOUT_FAST => fast::decode_output(base, body, len, cursor, out),
         LAYOUT_SEGMENTED => {
-            out.buf.extend_from_slice(&archive_entry(base, body, len, cursor)?);
+            // The entry's output, held until it is in its place.
+            let hold = lim.hold(0)?;
+            let keep = hold.keeper();
+            out.buf.extend_from_slice(&archive_entry(base, body, len, cursor, keep.lim(len))?);
             Ok(())
         }
         _ => Err(Error::Corrupt),
@@ -4039,11 +4097,12 @@ pub(crate) fn decode_segment_output(
     (layout, len, cursor): (u64, usize, usize),
     buffer: Vec<u8>,
     holes: bool,
+    lim: Lim<'_>,
 ) -> Result<codec::Output, Error> {
     #[cfg(feature = "knobs")]
     let t0 = std::time::Instant::now();
     let mut output = codec::Output::reusing(buffer, holes);
-    codec::decode_in(&mut output, len, |out| decode_segment_into(base, body, layout, len, cursor, out))?;
+    codec::decode_in(&mut output, len, |out| decode_segment_into(base, body, (layout, len, cursor), out, lim))?;
     // Research (`NDT_SEGTIME=1`): each segment's layout, body and output bytes, decoding time
     // in nanoseconds and literal mode (8: none), what `segment_work` is fitted to, and with
     // `NDT_DSTAT=1` its decode counters (on one thread).
@@ -4057,7 +4116,7 @@ pub(crate) fn decode_segment_output(
 
 /// Decodes the independent segments of a large delta in parallel, each straight into its place
 /// in the output, in `out`'s memory (its contents are dropped).
-fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>, lim: Lim<'_>) -> Result<Vec<u8>, Error> {
     let (segment, parts, read) = segment_entries(base.len(), data, new_len);
     out.clear();
     out.try_reserve_exact(new_len).map_err(|_| Error::TooLarge)?;
@@ -4071,12 +4130,14 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
         rest = after;
     }
     let work = parts.iter().map(|&(_, layout, body, units)| segment_work(layout, body, units.saturating_mul(segment))).sum();
-    let done = parallel(parts.len(), decode_threads(parts.len(), (parts.len(), work)), |k| {
+    // Archive entries hold memory of their own: inside layers holding some, one at a time.
+    let threads = if lim.holding() && parts.iter().any(|p| p.1 == LAYOUT_SEGMENTED) { 1 } else { decode_threads(parts.len(), (parts.len(), work)) };
+    let done = parallel(parts.len(), threads, |k| {
         let (cursor, layout, body, _) = parts[k];
         let place = places[k].lock().take().ok_or(Error::Corrupt)?;
         let (at, len) = (place.as_ptr(), place.len());
         let mut out = codec::Out::plain(codec::Buf::new(place));
-        decode_segment_into(base, body, layout, len, cursor, &mut out)?;
+        decode_segment_into(base, body, (layout, len, cursor), &mut out, lim)?;
         assert!(out.buf.is_at(at), "decoded into the place given");
         Ok(())
     });
@@ -4110,7 +4171,7 @@ fn decode_segmented(base: &[u8], data: &[u8], new_len: usize, mut out: Vec<u8>) 
 /// Returns [`Error::NeedsEarlier`] if the delta, or a delta it needs, reaches back further
 /// than `base` does, or another error if the delta is malformed or does not belong to `base`.
 pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error> {
-    base.decode_after(delta, usize::MAX, history::Token(()))
+    base.decode_after(delta, Lim::none(usize::MAX), history::Token(()))
 }
 
 /// Like [`decode`], with decoder settings: the most output to accept (for deltas from untrusted
@@ -4121,7 +4182,7 @@ pub fn decode<B: Base + ?Sized>(base: &B, delta: &[u8]) -> Result<Vec<u8>, Error
 /// Returns [`Error::TooLarge`] if an output would exceed the limit, or another error as
 /// [`decode`] does.
 pub fn decode_with<B: Base + ?Sized>(base: &B, delta: &[u8], options: DecodeOptions) -> Result<Vec<u8>, Error> {
-    options.run(|| base.decode_after(delta, options.limit(), history::Token(())))
+    options.run(|lim| base.decode_after(delta, lim, history::Token(())))
 }
 
 /// A decoder for many deltas, one after another: what a decode sets up (the models of
@@ -4167,7 +4228,7 @@ impl Decoder {
     /// As [`decode_with`]; `out` is then empty.
     pub fn decode_into<B: Base + ?Sized>(&mut self, base: &B, delta: &[u8], options: DecodeOptions, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut output = codec::Output::plain(core::mem::take(out));
-        let done = options.run(|| base.decode_reusing(delta, options.limit(), &mut output, &mut self.spare, history::Token(())));
+        let done = options.run(|lim| base.decode_reusing(delta, lim, &mut output, &mut self.spare, history::Token(())));
         *out = output.buf;
         if done.is_err() {
             out.clear();
@@ -4178,19 +4239,19 @@ impl Decoder {
 
 /// [`decode_one`] changing `base` in place for a filter that can restore it (and restoring it).
 #[cfg(any(feature = "std", feature = "containers"))]
-pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Result<Vec<u8>, Error> {
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
         let (choice, inner) = filter::split(rest)?;
         if choice.filter == filter::MACHO_SIGNATURE {
             let (tables, inner) = signed_inner(inner)?;
-            let mut out = decode_one_mut(base, inner, limit)?;
+            let mut out = decode_one_mut(base, inner, lim)?;
             codesign::fill(&mut out, &tables)?;
             return Ok(out);
         }
         if choice.filter == callsite::CALL_SITES {
             let (rows, inner) = call_sites_inner(inner)?;
-            let mut out = decode_one_mut(base, inner, limit)?;
-            callsite::fill(&mut out, base, rows)?;
+            let mut out = decode_one_mut(base, inner, lim)?;
+            callsite::fill(&mut out, base, rows, lim)?;
             return Ok(out);
         }
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
@@ -4198,7 +4259,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
             let base_len = base.len();
             choice.apply(base, 0, true);
             let filtered = InPlace::new(base, |base| choice.apply(base, 0, false));
-            let out = decode_one(&filtered, inner, limit);
+            let out = decode_one(&filtered, inner, lim);
             drop(filtered);
             let mut out = out?;
             choice.apply(&mut out, 1, false);
@@ -4207,7 +4268,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], limit: usize) -> Res
             return Ok(out);
         }
     }
-    decode_one(base, delta, limit)
+    decode_one(base, delta, lim)
 }
 
 /// The page hash tables of a delta of [`filter::MACHO_SIGNATURE`] and its inner delta, which
@@ -4227,30 +4288,30 @@ fn call_sites_inner(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 }
 
 /// [`decode_one_into`] of a delta of [`callsite::CALL_SITES`] after its filter number.
-fn decode_call_sites(base: &[u8], delta: &[u8], limit: usize, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
+fn decode_call_sites(base: &[u8], delta: &[u8], lim: Lim<'_>, out: &mut codec::Output, spare: &mut codec::Spare) -> Result<(), Error> {
     let (rows, inner) = call_sites_inner(delta)?;
     *out = codec::Output::plain(core::mem::take(&mut out.buf));
-    decode_one_into(base, inner, limit, out, spare)?;
-    callsite::fill(&mut out.buf, base, rows)
+    decode_one_into(base, inner, lim, out, spare)?;
+    callsite::fill(&mut out.buf, base, rows, lim)
 }
 
 /// The data a delta rebuilds from one earlier version.
-pub(crate) fn decode_one(base: &[u8], delta: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
-    decode_one_output(base, delta, limit, false).map(|out| out.buf)
+pub(crate) fn decode_one(base: &[u8], delta: &[u8], lim: Lim<'_>) -> Result<Vec<u8>, Error> {
+    decode_one_output(base, delta, lim, false).map(|out| out.buf)
 }
 
 /// [`decode_one`] with the memory `spare` kept from earlier decodes.
-pub(crate) fn decode_one_with(base: &[u8], delta: &[u8], limit: usize, spare: &mut codec::Spare) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode_one_with(base: &[u8], delta: &[u8], lim: Lim<'_>, spare: &mut codec::Spare) -> Result<Vec<u8>, Error> {
     let mut out = codec::Output::plain(Vec::new());
-    decode_one_into(base, delta, limit, &mut out, spare)?;
+    decode_one_into(base, delta, lim, &mut out, spare)?;
     Ok(out.buf)
 }
 
 /// [`decode_one`] as an [`codec::Output`], with holes for its long base copies if `holes` (for
 /// a writer, which fills them from `base`).
-pub(crate) fn decode_one_output(base: &[u8], delta: &[u8], limit: usize, holes: bool) -> Result<codec::Output, Error> {
+pub(crate) fn decode_one_output(base: &[u8], delta: &[u8], lim: Lim<'_>, holes: bool) -> Result<codec::Output, Error> {
     let mut out = codec::Output::new(holes);
-    decode_one_into(base, delta, limit, &mut out, &mut codec::Spare::default())?;
+    decode_one_into(base, delta, lim, &mut out, &mut codec::Spare::default())?;
     Ok(out)
 }
 
@@ -4259,14 +4320,14 @@ pub(crate) fn decode_one_output(base: &[u8], delta: &[u8], limit: usize, holes: 
 pub(crate) fn decode_one_into(
     base: &[u8],
     delta: &[u8],
-    limit: usize,
+    lim: Lim<'_>,
     out: &mut codec::Output,
     spare: &mut codec::Spare,
 ) -> Result<(), Error> {
     if history::is_layer(delta) {
-        return history::decode_into(&[Version::Data(base)], delta, limit, out, spare);
+        return history::decode_into(&[Version::Data(base)], delta, lim, out, spare);
     }
-    if let Some(data) = decode_transform_layer(base, delta, limit, spare) {
+    if let Some(data) = decode_transform_layer(base, delta, lim, spare) {
         return data.map(|data| *out = codec::Output::plain(data));
     }
     if let Some((&filter::FILTER_BYTE, rest)) = delta.split_first() {
@@ -4276,7 +4337,7 @@ pub(crate) fn decode_one_into(
             #[cfg(feature = "containers")]
             {
                 let (remaps, inner) = container::split_remaps(inner)?;
-                return container::decode(base, inner, limit, &remaps).map(|data| *out = codec::Output::plain(data));
+                return container::decode(base, inner, lim, &remaps).map(|data| *out = codec::Output::plain(data));
             }
             #[cfg(not(feature = "containers"))]
             return Err(Error::MissingFeature("containers"));
@@ -4284,12 +4345,12 @@ pub(crate) fn decode_one_into(
         if choice == filter::MACHO_SIGNATURE {
             let (tables, inner) = signed_inner(inner)?;
             *out = codec::Output::plain(core::mem::take(&mut out.buf));
-            decode_one_into(base, inner, limit, out, spare)?;
+            decode_one_into(base, inner, lim, out, spare)?;
             codesign::fill(&mut out.buf, &tables)?;
             return Ok(());
         }
         if choice == callsite::CALL_SITES {
-            return decode_call_sites(base, inner, limit, out, spare);
+            return decode_call_sites(base, inner, lim, out, spare);
         }
         if choice == filter::DEX_OFFSETS {
             let (len, used) = read_varint(inner)?;
@@ -4298,27 +4359,31 @@ pub(crate) fn decode_one_into(
             let end = usize::try_from(len).map_err(|_| Error::Corrupt)?.saturating_add(used);
             let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
             let inner = core_inner(&inner[end..])?;
-            let data = decode_one_with(&dex::remap(base, &maps), inner, limit, spare)?;
+            // The remapped copy of the base.
+            let hold = lim.hold(base.len())?;
+            let data = decode_one_with(&dex::remap(base, &maps), inner, hold.lim(lim.out), spare)?;
             *out = codec::Output::plain(data);
             return Ok(());
         }
         core_inner(inner)?;
         *out = codec::Output::plain(core::mem::take(&mut out.buf));
-        decode_one_into(&filtering.filtered(base, 0), inner, limit, out, spare)?;
+        // The filtered copy of the base.
+        let hold = lim.hold(base.len())?;
+        decode_one_into(&filtering.filtered(base, 0), inner, hold.lim(lim.out), out, spare)?;
         filtering.apply(&mut out.buf, 1, false);
         #[cfg(feature = "knobs")]
         tune::work::add("filter", &[("bytes", (base.len() + out.buf.len()) as u64)]);
         return Ok(());
     }
     if delta.first() == Some(&raw::RAW_BYTE) {
-        return raw::decode(base, delta, limit).map(|data| *out = codec::Output::plain(data));
+        return raw::decode(base, delta, lim).map(|data| *out = codec::Output::plain(data));
     }
     if delta.first() == Some(&raw::SEGMENTED_BYTE) {
-        return raw::decode_segmented(base, delta, limit).map(|data| *out = codec::Output::plain(data));
+        return raw::decode_segmented(base, delta, lim).map(|data| *out = codec::Output::plain(data));
     }
     #[cfg(feature = "containers")]
     if container::is_layer(delta) {
-        return container::decode(base, delta, limit, &[]).map(|data| *out = codec::Output::plain(data));
+        return container::decode(base, delta, lim, &[]).map(|data| *out = codec::Output::plain(data));
     }
     #[cfg(not(feature = "containers"))]
     if container_layer(delta) {
@@ -4327,21 +4392,19 @@ pub(crate) fn decode_one_into(
     let delta = versioned(delta)?;
     if delta.first().is_some_and(|&b| b & 1 == 1) {
         let buf = core::mem::take(&mut out.buf);
-        return decode_splice(base, delta, limit, buf).map(|data| *out = codec::Output::plain(data));
+        return decode_splice(base, delta, lim, buf).map(|data| *out = codec::Output::plain(data));
     }
     let (head, used) = read_varint(delta)?;
     let (layout, zigzag) = parse_header(head);
     trace!("layout", layout);
     let new_len = len_after(base.len(), zigzag)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     #[cfg(feature = "knobs")]
     let t0 = std::time::Instant::now();
     let body = &delta[used..];
     let done = match layout {
         LAYOUT_SEGMENTED => {
-            decode_segmented(base, body, new_len, core::mem::take(&mut out.buf)).map(|data| *out = codec::Output::plain(data))
+            decode_segmented(base, body, new_len, core::mem::take(&mut out.buf), lim).map(|data| *out = codec::Output::plain(data))
         }
         _ => codec::decode_in(out, new_len, |o| match layout {
             LAYOUT_INLINE => codec::decode_output(base, body, new_len, 0, o, spare),
@@ -4374,14 +4437,12 @@ fn tag_of(delta: &[u8]) -> u64 {
 }
 
 /// The data a splice delta (after its version byte) rebuilds, in `out` (emptied).
-fn decode_splice(base: &[u8], delta: &[u8], limit: usize, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn decode_splice(base: &[u8], delta: &[u8], lim: Lim<'_>, mut out: Vec<u8>) -> Result<Vec<u8>, Error> {
     let (prefix, removed, header, count) = splice_header(base.len(), delta)?;
     // The length the header declares against the limit first, as decoded_len reads it (a stream
     // decoder checks it before it reads on).
     let new_len = (base.len() - removed).checked_add(count).ok_or(Error::Corrupt)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     let rest = delta.get(header..).ok_or(Error::Truncated)?;
     let inserted = rest.get(..count).ok_or(Error::Truncated)?;
     if rest.len() > count {
@@ -4424,7 +4485,7 @@ mod tests {
             assert!(decode(&base, &delta[..cut]).is_err());
         }
         let _ = decode(&base[..10], &delta);
-        assert!(decode_one(&base, &delta, new.len() - 1).is_err());
+        assert!(decode_one(&base, &delta, Lim::none(new.len() - 1)).is_err());
     }
 
     /// The zstd frame after the base as asked, whatever the level: at level 1 with

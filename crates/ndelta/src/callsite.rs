@@ -218,11 +218,23 @@ const fn uleb_len(v: u32) -> usize {
 /// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
 /// data's taken records are coded against.
 fn all_rows(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (start, end) in tables(data) {
+    all_rows_of(data, &tables(data))
+}
+
+/// [`all_rows`] of the tables `found` in `data`: room made for 16 bytes a row of 4 bytes at
+/// least ([`rows_memory`]).
+fn all_rows_of(data: &[u8], found: &[(usize, usize)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows_memory(found));
+    for &(start, end) in found {
         rows(&data[start..end], &mut out);
     }
     out
+}
+
+/// The most the rows of the tables `found` take ([`rows`]: 16 bytes for each, of 4 bytes or more).
+fn rows_memory(found: &[(usize, usize)]) -> usize {
+    // Tables lie within the data, apart: their bytes add up to at most its length.
+    found.iter().map(|t| t.1 - t.0).sum::<usize>() * 4
 }
 
 /// The layer for `base` and `new`, if any of `new`'s call-site tables appears nowhere in the
@@ -269,13 +281,17 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// Writes the taken records' rows back into the call-site tables of `out` (the inner delta's
 /// result): the rows' delta `rows` decoded against the base's rows, each table filled with
 /// rows in shortest form to its exact length.
-pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error> {
+pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>) -> Result<(), Error> {
     crate::core_inner(rows)?;
     let found = tables(out);
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.
     let total = found.iter().fold(10usize, |acc, t| acc.saturating_add((t.1 - t.0).saturating_mul(4)).saturating_add(10));
-    let stream = crate::decode_one(&all_rows(base), rows, total)?;
+    // The base's rows, and the stream decoded against them (charged as it is).
+    let base_tables = tables(base);
+    let hold = lim.hold(rows_memory(&base_tables))?;
+    let keep = hold.keeper();
+    let stream = crate::decode_one(&all_rows_of(base, &base_tables), rows, keep.lim(total))?;
     let mut used = 0;
     let mut next = || -> Result<usize, Error> {
         // Rebuilt data, not the delta: any fault in it is corrupt, a varint it cuts short too.
@@ -288,7 +304,8 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8]) -> Result<(), Error
     let mut k = 0usize;
     // At least one record: encoders write the layer only where it takes a table.
     let count = next()?;
-    if count == 0 {
+    // Each a table's, in order (any other is corrupt below).
+    if count == 0 || count > found.len() {
         return Err(Error::Corrupt);
     }
     for _ in 0..count {
@@ -494,7 +511,7 @@ pub(crate) mod tests {
         for &(s, e) in &taken {
             out[s..e].fill(0);
         }
-        fill(&mut out, &base, &rows).unwrap();
+        fill(&mut out, &base, &rows, crate::Lim::none(usize::MAX)).unwrap();
         assert_eq!(out, new);
         let delta = crate::encode_with(&base, &new, crate::Options::level(3).threads(1));
         assert_eq!(crate::decode(&base, &delta).unwrap(), new);
@@ -519,7 +536,7 @@ pub(crate) mod tests {
         delta.extend_from_slice(&rows);
         let (rows, rest) = split(&delta).unwrap();
         assert_eq!(rest, b"");
-        fill(&mut out, &base, rows).unwrap();
+        fill(&mut out, &base, rows, crate::Lim::none(usize::MAX)).unwrap();
         assert_eq!(out, new);
         assert!(plan(&base, &base).is_none());
     }

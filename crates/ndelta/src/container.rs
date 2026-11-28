@@ -1207,20 +1207,20 @@ const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; ZSTD_RELEASES as usize] = [ndelta_zs
 /// The zstd frame of `plain` the zstd tool writes at `params`: level and libzstd release (on
 /// up to `threads` threads, one per job of the tool's; the frame is the same).
 #[cfg(feature = "zstd")]
-fn zstd_deflate(plain: &[u8], params: &[u8], threads: usize) -> Option<Vec<u8>> {
+fn zstd_deflate(plain: &[u8], params: &[u8], (threads, limit): (usize, usize)) -> Option<Vec<u8>> {
     let [level, version] = *params else { return None };
     let version = *ZSTD_VERSIONS.get(usize::from(version))?;
     #[cfg(feature = "std")]
-    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, (threads, usize::MAX));
+    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, (threads, limit));
     #[cfg(not(feature = "std"))]
     {
-        let _ = threads;
+        let _ = (threads, limit);
         ndelta_zstd::compress_stream(plain, i32::from(level), version)
     }
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_deflate(_: &[u8], _: &[u8], _: usize) -> Option<Vec<u8>> {
+fn zstd_deflate(_: &[u8], _: &[u8], _: (usize, usize)) -> Option<Vec<u8>> {
     None
 }
 
@@ -1236,7 +1236,7 @@ fn zstd_params(frame: &[u8], plain: &[u8], threads: usize, slow: bool) -> Option
             if ndelta_zstd::stream_starts_as(plain, i32::from(level), ZSTD_VERSIONS[usize::from(version)], frame) == Some(false) {
                 continue;
             }
-            if zstd_deflate(plain, &params, threads).as_deref() == Some(frame) {
+            if zstd_deflate(plain, &params, (threads, usize::MAX)).as_deref() == Some(frame) {
                 return Some(params);
             }
         }
@@ -1307,19 +1307,20 @@ impl XzParams {
 /// for themselves ([`crate::Limits::xz_memory`]; the output of the multithreaded encoder does
 /// not depend on how many).
 #[cfg(feature = "xz")]
-fn xz_deflate(plain: &[u8], params: XzParams, threads: usize, memory: usize) -> Option<Vec<u8>> {
-    let params = ndelta_xz::Params {
-        level: params.preset & 0x7f,
-        extreme: params.preset & 0x80 != 0,
-        check: params.check,
-        block_size: params.block_size,
-    };
+fn xz_deflate(plain: &[u8], params: XzParams, threads: usize, (memory, limit): (usize, usize)) -> Option<Vec<u8>> {
+    let params = xz_tool_params(params);
     // Fewer threads rather than gigabytes at the high presets; the output is the same.
-    ndelta_xz::encode_threads(plain, params, (threads.max(1), memory), usize::MAX)
+    ndelta_xz::encode_threads(plain, params, (threads.max(1), memory), limit)
+}
+
+/// The xz tools' settings of `params`.
+#[cfg(feature = "xz")]
+fn xz_tool_params(params: XzParams) -> ndelta_xz::Params {
+    ndelta_xz::Params { level: params.preset & 0x7f, extreme: params.preset & 0x80 != 0, check: params.check, block_size: params.block_size }
 }
 
 #[cfg(not(feature = "xz"))]
-fn xz_deflate(_: &[u8], _: XzParams, _: usize, _: usize) -> Option<Vec<u8>> {
+fn xz_deflate(_: &[u8], _: XzParams, _: usize, _: (usize, usize)) -> Option<Vec<u8>> {
     None
 }
 
@@ -1398,7 +1399,7 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize, memory: usize) -> Opti
         if crate::tune::get("XZDICT", 1) == 2 && original_dict.is_some_and(|d| xz_dict_byte(preset) != d) {
             return false;
         }
-        let Some(made) = xz_deflate(probe, params, 1, memory) else {
+        let Some(made) = xz_deflate(probe, params, 1, (memory, usize::MAX)) else {
             return false;
         };
         if probe_len == plain.len() {
@@ -1422,7 +1423,7 @@ fn xz_params(stream: &[u8], plain: &[u8], threads: usize, memory: usize) -> Opti
         check,
         block_size,
     };
-    (xz_deflate(plain, params, threads, memory)? == stream).then_some(params)
+    (xz_deflate(plain, params, threads, (memory, usize::MAX))? == stream).then_some(params)
 }
 
 /// The base with the plain texts of its `streams` appended (taken out of them), and where
@@ -2416,7 +2417,7 @@ fn direct_recipe(deflate: &[u8], plain: &[u8], threads: usize) -> Option<Recipe>
         if agree == 0 || deflate.get(..agree) != probe.get(..agree) {
             continue;
         }
-        if zlib_rebuild(plain, Recipe { settings, chunks: None }, threads) == deflate {
+        if zlib_rebuild(plain, Recipe { settings, chunks: None }, (usize::MAX, threads)).as_deref() == Some(deflate) {
             return Some(Recipe { settings, chunks: None });
         }
     }
@@ -2467,19 +2468,20 @@ fn recipe_for(these: &[u8], plain: usize) -> Option<Recipe> {
 
 /// The IDAT chunks of a PNG stream rebuilt from its plain text and `these` corrections, in
 /// new data of `max_out` remaining bytes (12 for each chunk at least).
-fn png_rebuild(plain: &[u8], these: &[u8], max_out: usize, zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
+fn png_rebuild(plain: &[u8], these: &[u8], (max_out, threads): (usize, usize), zlib: bool, base: Option<&correct::Base<'_>>) -> Option<Vec<u8>> {
     let mut pos = 0;
     let sizes = read_idat_sizes(these, &mut pos, max_out / 12).ok()?;
     let header = these.get(pos..pos + 2)?;
     let data = these.get(pos + 2..)?;
     let deflate = if zlib {
-        zlib_rebuild(plain, recipe_for(data, plain.len())?, crate::decode_cores())
+        zlib_rebuild(plain, recipe_for(data, plain.len())?, (max_out.saturating_sub(18), threads))?
     } else {
-        corrections_rebuild(plain, data, base, max_out.saturating_sub(18))?
+        corrections_rebuild(plain, data, base, max_out.saturating_sub(18), threads)?
     };
     let mut zlib = Vec::with_capacity(deflate.len() + 6);
     zlib.extend_from_slice(header);
     zlib.extend_from_slice(&deflate);
+    drop(deflate);
     zlib.extend_from_slice(&adler32(plain).to_be_bytes());
     idat_frame(&zlib, &sizes)
 }
@@ -2540,7 +2542,7 @@ fn followed_stream(kind: Kind, these: &[u8]) -> Option<usize> {
 /// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in up to
 /// `max_out` output bytes), with the base and where its streams are for those that guess from
 /// one (`places` has a [`Place`] for each).
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], max_out: usize, (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
+fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], (max_out, threads): (usize, usize), (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add(
         "cont",
@@ -2567,24 +2569,24 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], max_out: usize, (base,
         (None, these)
     };
     if kind == Kind::ZlibFollowed {
-        return zlib_following(plain, these, source?);
+        return zlib_following(plain, these, source?, (max_out, threads));
     }
     let follow = match source {
         Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens)?),
         None => None,
     };
     match kind {
-        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, max_out, kind == Kind::ZlibPng, follow.as_ref()),
-        Kind::Zlib => Some(zlib_rebuild(plain, recipe_for(these, plain.len())?, crate::decode_cores())),
-        Kind::Corrected => corrections_rebuild(plain, these, None, max_out),
-        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref(), max_out),
+        Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, (max_out, threads), kind == Kind::ZlibPng, follow.as_ref()),
+        Kind::Zlib => zlib_rebuild(plain, recipe_for(these, plain.len())?, (max_out, threads)),
+        Kind::Corrected => corrections_rebuild(plain, these, None, max_out, threads),
+        Kind::Followed => corrections_rebuild(plain, these, follow.as_ref(), max_out, threads),
         _ => None,
     }
 }
 
 /// The stream zlib's deflate writes for `plain` with the settings in `these`, following the
 /// base stream `source` (its plain text and packed tokens) but at the exceptions in `these`.
-fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>)) -> Option<Vec<u8>> {
+fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borrow::Cow<'_, [u8]>, Vec<u32>), (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
     let settings = ndelta_deflate::zlib::Settings::from_bytes(*these.first_chunk::<2>()?)?;
     let mut pos = 2;
     let count = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
@@ -2603,7 +2605,6 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
         return None;
     }
     let following = ndelta_deflate::zlib::Following::new(&base_plain, tokens)?;
-    let threads = crate::decode_cores();
     #[cfg(feature = "knobs")]
     {
         count_deflate("zf", settings.level, plain.len());
@@ -2615,12 +2616,13 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
         }
     }
     let width = crate::tune::get("FOLLOW_WIDTH", 2) * threads;
-    ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1, usize::MAX), |n, f| crate::parallel(n, threads, f))
+    ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1, max_out), |n, f| crate::parallel(n, threads, f))
 }
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a
-/// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]).
-fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
+/// stream written in pieces, or a large one cut into pieces ([`ndelta_deflate::zlib::deflate_parallel`]);
+/// on one thread `None` once past `max_out` bytes.
+fn zlib_rebuild(plain: &[u8], recipe: Recipe, (max_out, threads): (usize, usize)) -> Option<Vec<u8>> {
     #[cfg(feature = "knobs")]
     count_deflate("zl", recipe.settings.level, plain.len());
     #[cfg(feature = "knobs")]
@@ -2629,23 +2631,22 @@ fn zlib_rebuild(plain: &[u8], recipe: Recipe, threads: usize) -> Vec<u8> {
         count_deflate("zls", recipe.settings.level, usize::try_from(steps).unwrap_or(usize::MAX));
     }
     if recipe.chunks.is_some() && threads > 1 {
-        return ndelta_deflate::zlib::deflate_recipe_with(plain, recipe, |n, f| crate::parallel(n, threads, f));
+        return Some(ndelta_deflate::zlib::deflate_recipe_with(plain, recipe, |n, f| crate::parallel(n, threads, f)));
     }
     if recipe.chunks.is_some() || threads < 2 || plain.len() < PARALLEL_DEFLATE {
-        return ndelta_deflate::zlib::deflate_recipe(plain, recipe);
+        return ndelta_deflate::zlib::deflate_recipe_bounded(plain, recipe, max_out);
     }
     // Four pieces a thread: pieces deflate at different speeds, and the last to finish
     // decided (a 1.7 GB tar: 10.6 -> 10.2 s with one a thread).
     let piece = plain.len().div_ceil(threads * crate::tune::get("DEFLATE_PIECES", 4)).max(PARALLEL_DEFLATE / 2);
-    ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f))
+    Some(ndelta_deflate::zlib::deflate_parallel(plain, recipe.settings, piece, |n, f| crate::parallel(n, threads, f)))
 }
 
 /// A deflate stream rebuilt from its plain text and corrections (guessing from `base`), capped
 /// at `max_out` bytes; a large one with the guesses made ahead on all decode threads.
-fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>, max_out: usize) -> Option<Vec<u8>> {
+fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::Base<'_>>, max_out: usize, threads: usize) -> Option<Vec<u8>> {
     #[cfg(feature = "corrections")]
     {
-        let threads = crate::decode_cores();
         let piece = if threads > 1 && plain.len() >= PARALLEL_DEFLATE {
             plain.len().div_ceil(threads)
         } else {
@@ -2655,7 +2656,7 @@ fn corrections_rebuild(plain: &[u8], corrections: &[u8], base: Option<&correct::
     }
     #[cfg(not(feature = "corrections"))]
     {
-        let _ = (plain, corrections, base, max_out);
+        let _ = (plain, corrections, base, max_out, threads);
         None
     }
 }
@@ -2756,19 +2757,17 @@ pub(crate) fn split_remaps(delta: &[u8]) -> Result<(Vec<RemapTable<'_>>, &[u8]),
 pub(crate) fn decode(
     base: &[u8],
     delta: &[u8],
-    limit: usize,
+    lim: crate::Lim<'_>,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
     let (scan, mut pos) = read_scan(delta)?;
     let new_len = read_usize(delta, &mut pos)?;
-    if new_len > limit {
-        return Err(Error::TooLarge);
-    }
+    lim.output(new_len)?;
     let manifest = read_manifest(delta, &mut pos, scan)?;
     let skips = if scan.skips { read_skips(delta, &mut pos, base, scan)? } else { Vec::new() };
     let body = delta.get(pos..).ok_or(Error::Truncated)?;
     crate::layers::check_inner(crate::layers::Kind::Container, body)?;
-    decode_body(base, (scan, new_len, &manifest, &skips), body, limit, remaps)
+    decode_body(base, (scan, new_len, &manifest, &skips), body, lim, remaps)
 }
 
 /// The inner delta of a container delta, its header read without the base (the skip list's
@@ -2843,10 +2842,12 @@ fn decode_body(
     base: &[u8],
     (scan, new_len, manifest, skips): (Scan, usize, &[Entry], &[core::ops::Range<usize>]),
     body: &[u8],
-    limit: usize,
+    lim: crate::Lim<'_>,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
-    const CONTAINER_EXPAND: usize = 32;
+    // One container's scan of its base at a time (its streams' plain text, not taken from the
+    // budget), then the inner delta's output.
+    let hold = lim.hold(0)?;
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
     let xz_memory = crate::asked_xz_memory();
@@ -2859,19 +2860,16 @@ fn decode_body(
     drop(base_streams);
     for &(k, kind, table) in remaps {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
+        // The stream remapped, copied out.
+        let _held = hold.lim(0).take(range.len())?;
         let maps = Maps::read(kind, table, &base_plain[range.clone()])?;
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    // Under `DecodeOptions::max_output(L)`, bound the decoded expanded-new-data buffer (raw gaps,
-    // stream plain text, and rebuild metadata) by what `base`'s real streams already expand to plus
-    // `32 * L`, returning `TooLarge` before allocating. Without a limit, accept any valid v1 delta.
-    let body_limit = if limit == usize::MAX {
-        usize::MAX
-    } else {
-        base_plain.len().saturating_add(limit.saturating_mul(CONTAINER_EXPAND))
-    };
-    let body = crate::decode_one_mut(&mut base_plain, body, body_limit)?;
+    // The same bound as the scan's (`Scan::big` raises it).
+    let (_, max_plain) = limits(scan);
+    let keep = hold.keeper();
+    let body = crate::decode_one_mut(&mut base_plain, body, keep.lim(max_plain.saturating_add(new_len)))?;
     let corrections_len = manifest
         .iter()
         .try_fold(0usize, |sum, &(_, _, _, c)| sum.checked_add(c))
@@ -2915,33 +2913,42 @@ fn decode_body(
     if least > new_len {
         return Err(Error::Corrupt);
     }
+    // The rebuilt streams: at most what the raw parts leave of the new data, with a memory
+    // limit one at a time on one thread, each stopped once past what is left of it, so that
+    // those done and the one growing (as much again, and once more for a PNG stream's framing
+    // copies) take at most three times that. Each piece's tables are taken as it starts.
+    let rebuilds = hold.lim(0).hold((new_len - raw_len).saturating_mul(3))?;
+    let piece_lim = rebuilds.lim(0);
+    let threads = if lim.limited() { 1 } else { threads };
     let budget = core::sync::atomic::AtomicUsize::new(new_len - raw_len);
-    let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
+    let streams = parallel_map(&pieces, threads, |&(_, kind, ref plain, ref these)| {
         use core::sync::atomic::Ordering::Relaxed;
         let left = budget.load(Relaxed);
         if left < kind.min_stream_len() {
-            return None;
+            return Err(Error::Corrupt);
         }
-        let Some(out) = rebuild_piece(*kind, (&body[plain.clone()], &body[these.clone()]), left, (base, &base_places), (threads, xz_memory)) else {
-            budget.store(0, Relaxed);
-            return None;
-        };
+        let (plain, these) = (&body[plain.clone()], &body[these.clone()]);
+        // Its tables (too large for the limit: refused) while it is rebuilt.
+        let out = piece_lim
+            .take(piece_memory(kind, (plain.len(), left), these, &base_places))
+            .and_then(|_tables| rebuild_piece(kind, (plain, these), left, (base, &base_places), (threads, xz_memory)).ok_or(Error::Corrupt))
+            .inspect_err(|_| budget.store(0, Relaxed))?;
         let mut rem = budget.load(Relaxed);
         loop {
             let Some(next) = rem.checked_sub(out.len()) else {
                 budget.store(0, Relaxed);
-                return None;
+                return Err(Error::Corrupt);
             };
             match budget.compare_exchange_weak(rem, next, Relaxed, Relaxed) {
                 Ok(_) => break,
                 Err(cur) => rem = cur,
             }
         }
-        Some(out)
+        Ok(out)
     });
     drop(base_places);
     drop(base_plain);
-    let streams = streams.into_iter().collect::<Option<Vec<_>>>().ok_or(Error::Corrupt)?;
+    let streams = streams.into_iter().collect::<Result<Vec<_>, _>>()?;
     // The parts must add up to the declared length before that is reserved (a corrupt delta
     // may declare any length when no limit is set).
     let total = pieces.iter().zip(&streams).try_fold(split - at, |sum, ((raw, ..), stream)| {
@@ -3034,13 +3041,47 @@ fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (ba
     #[cfg(feature = "knobs")]
     let start = std::time::Instant::now();
     let out = match kind {
-        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads, xz_memory),
-        Kind::Zstd => zstd_deflate(plain, these, threads),
-        _ => rebuild_stream(kind, plain, these, new_len, (base, places)),
+        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads, (xz_memory, new_len)),
+        Kind::Zstd => zstd_deflate(plain, these, (threads, new_len)),
+        _ => rebuild_stream(kind, plain, these, (new_len, threads), (base, places)),
     };
     #[cfg(feature = "knobs")]
     time_piece(kind, plain, these, start);
     out
+}
+
+/// The tables rebuilding a piece of `kind` (`plain_len` bytes of plain text, its own bytes
+/// `these`) takes beyond each thread's fixed state, as their size is the delta's choice: an xz or
+/// zstd compressor's at its level, a base stream's tokens and match table where it is followed
+/// (and zlib's own tokens of the stream following it), the listed exceptions or chunk sizes.
+#[inline(never)]
+fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], places: &[Place<'_>]) -> usize {
+    #[cfg(not(feature = "xz"))]
+    let _ = left;
+    let listed = these.len().saturating_mul(8);
+    match kind {
+        #[cfg(feature = "xz")]
+        Kind::Xz => XzParams::read(these).map_or(0, |p| ndelta_xz::encode_memory(plain_len, xz_tool_params(p), left)),
+        #[cfg(feature = "zstd")]
+        Kind::Zstd => these.first().and_then(|&level| ndelta_zstd::stream_memory(plain_len, i32::from(level))).unwrap_or(0),
+        Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed => {
+            let place = read_varint_at(these, &mut 0).ok().and_then(|k| places.get(usize::try_from(k).ok()?));
+            // zlib's stream following one is written from all its tokens: 6 bytes for each byte
+            // of plain text at most, in a vector growing to twice that.
+            let tokens = if kind == Kind::ZlibFollowed { plain_len.saturating_mul(12) } else { 0 };
+            listed.saturating_add(tokens).saturating_add(place.map_or(0, |&(place, own)| follow_memory(place, own.is_some())))
+        }
+        _ => listed,
+    }
+}
+
+/// The memory following a base stream at `(start, len, png, size)` takes: its packed tokens
+/// (one for each byte of plain text at most), their index and match table, the plain text
+/// inflated again unless `own` (the expanded base holds it), and its compressed bytes joined.
+fn follow_memory((_, len, _, size): (usize, usize, bool, usize), own: bool) -> usize {
+    let tokens = size.saturating_add(1);
+    let table = 4usize << tokens.min(1 << 23).saturating_mul(2).next_power_of_two().trailing_zeros().clamp(10, 24);
+    tokens.saturating_mul(5).saturating_add(table).saturating_add(len).saturating_add(if own { 0 } else { size })
 }
 
 /// Research: a piece's rebuild time, for `piecetime` ([`research::take_pieces`]).
@@ -3260,7 +3301,7 @@ mod tests {
         {
             use super::{XzParams, xz_deflate};
             let params = XzParams { preset: 3, check: 1, block_size: 0 };
-            let (base, target) = (xz_deflate(&old, params, 1, usize::MAX).unwrap(), xz_deflate(&new, params, 1, usize::MAX).unwrap());
+            let (base, target) = (xz_deflate(&old, params, 1, (usize::MAX, usize::MAX)).unwrap(), xz_deflate(&new, params, 1, (usize::MAX, usize::MAX)).unwrap());
             let xz = |options: crate::Options| {
                 let delta = crate::encode_one(&base, &target, options);
                 assert_eq!(crate::decode(&base, &delta).unwrap(), target);
@@ -3710,8 +3751,8 @@ mod tests {
                 block_size: 64 << 10,
             },
         ] {
-            let base = xz_deflate(&old, params, 2, crate::limits::XZ_MEMORY).unwrap();
-            let target = xz_deflate(&new, params, 2, crate::limits::XZ_MEMORY).unwrap();
+            let base = xz_deflate(&old, params, 2, (crate::limits::XZ_MEMORY, usize::MAX)).unwrap();
+            let target = xz_deflate(&new, params, 2, (crate::limits::XZ_MEMORY, usize::MAX)).unwrap();
             let delta = crate::encode_one(&base, &target, crate::Options::level(4).xz_high(true));
             let xz = |d: &[u8]| d[0] == super::CONTAINER_SCAN_BYTE && crate::read_varint(&d[1..]).unwrap().0 & super::Scan::XZ != 0;
             assert!(xz(&delta), "{params:?}");

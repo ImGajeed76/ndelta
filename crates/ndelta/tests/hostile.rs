@@ -160,6 +160,29 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(u8::try_from(v).unwrap());
 }
 
+/// The least `max_memory` with which `delta` decodes against `base` (bisected, under
+/// `max_output`), checked as the boundary on every decoder: `want` there, `Error::TooLarge` one
+/// byte below it.
+fn least_memory(base: &[u8], delta: &[u8], max_output: usize, want: &[u8]) -> usize {
+    let opts = |m| ndelta::DecodeOptions::default().max_output(max_output).max_memory(Some(m));
+    let (mut lo, mut hi) = (0usize, 1usize.checked_shl(32).unwrap_or(usize::MAX));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match ndelta::decode_with(base, delta, opts(mid).threads(1)) {
+            Ok(_) => hi = mid,
+            Err(ndelta::Error::TooLarge) => lo = mid + 1,
+            Err(e) => panic!("max_memory {mid}: {e:?}"),
+        }
+    }
+    assert_eq!(decoded(base, delta, opts(lo)).as_deref(), Ok(want), "at the least max_memory {lo}");
+    if lo > 0 {
+        for r in every(base, delta, opts(lo - 1)) {
+            assert_eq!(r, Err(ndelta::Error::TooLarge), "one byte below the least max_memory {lo}");
+        }
+    }
+    lo
+}
+
 /// Lengths a few bytes declare are not allocated before the delta has produced them (finding 5):
 /// a word layer and a base64 layer around a whole copy of the base declaring 2^63 bytes, a
 /// segmented level 0 delta declaring 2^62 bytes in one empty segment, filter 8 around a delta
@@ -279,7 +302,8 @@ fn container_respects_max_output_and_manifest_bounds() {
             varint(&mut delta, v);
         }
         delta.extend_from_slice(&path_a_inner);
-        for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(64)) {
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10));
+        for r in every(b"", &delta, opts) {
             assert_eq!(r, Err(ndelta::Error::TooLarge), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
         }
     }
@@ -303,13 +327,15 @@ fn container_respects_max_output_and_manifest_bounds() {
     }
 }
 
-/// Valid mixed `Kind::Xz` + deflate container deltas decode cleanly, and FORMAT.md's check order
-/// (`Truncated` from the inner delta, `UnsupportedVersion` from reserved extra values) is kept.
+/// Valid mixed `Kind::Xz` + deflate container deltas decode cleanly, exact `max_memory` boundary
+/// holds, and FORMAT.md's check order (`Truncated` from the inner delta, `UnsupportedVersion` from
+/// reserved extra values) is kept when `max_memory` is unset.
 #[cfg(feature = "containers")]
 #[test]
 fn container_v1_conformance_and_error_order() {
     // Valid 36-byte mixed container: 32-byte empty Kind::Xz + 4-byte raw deflate expanding to
-    // 259 zero bytes (Kind::Corrected). Must decode both unlimited and at exact max_output(36).
+    // 259 zero bytes (Kind::Corrected). Must decode unlimited, at exact max_output(36), and with
+    // the least max_memory that holds its inner output, and fail with TooLarge one byte below.
     #[cfg(all(feature = "xz", feature = "corrections"))]
     {
         let xz_empty = ndelta_xz::encode(b"", ndelta_xz::Params { level: 6, extreme: false, check: 4, block_size: 0 }).unwrap();
@@ -335,6 +361,10 @@ fn container_v1_conformance_and_error_order() {
                 assert_eq!(r, Ok(expected.len() as u64));
             }
         }
+        // The inner delta's output is held while the streams are rebuilt (at most three times
+        // the 36 bytes they fill, and their tables: none for an empty xz stream).
+        let needed = least_memory(b"", &delta, 36, &expected);
+        assert!((inner_plain.len()..inner_plain.len() + 4096).contains(&needed), "needed {needed} for an inner output of {}", inner_plain.len());
     }
 
     // f2a_trunc: huge declared plain with a 1-byte truncated inner delta [0x50] -> Truncated
@@ -351,7 +381,11 @@ fn container_v1_conformance_and_error_order() {
             varint(&mut f2a, v);
         }
         f2a.push(0x50);
-        for opts in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(64)] {
+        for opts in [
+            ndelta::DecodeOptions::default(),
+            ndelta::DecodeOptions::default().max_output(64),
+            ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10)),
+        ] {
             for r in every(b"", &f2a, opts) {
                 assert_eq!(r, Err(ndelta::Error::Truncated));
             }
@@ -359,7 +393,8 @@ fn container_v1_conformance_and_error_order() {
     }
 
     // f2c_unsup: large declared plain with Kind::Zstd extra holding reserved libzstd release 99
-    // -> UnsupportedVersion unlimited (per FORMAT.md), TooLarge under tight max_output(64).
+    // -> UnsupportedVersion unlimited and under max_output(64) alone (per FORMAT.md), TooLarge
+    // under tight max_memory.
     #[cfg(feature = "zstd")]
     {
         let plain_len = 100_000usize;
@@ -371,13 +406,364 @@ fn container_v1_conformance_and_error_order() {
             varint(&mut f2c, v);
         }
         f2c.extend_from_slice(&body);
-        for r in every(b"", &f2c, ndelta::DecodeOptions::default()) {
-            assert_eq!(r, Err(ndelta::Error::UnsupportedVersion));
+        for opts in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(64)] {
+            for r in every(b"", &f2c, opts) {
+                assert_eq!(r, Err(ndelta::Error::UnsupportedVersion));
+            }
         }
-        for r in every(b"", &f2c, ndelta::DecodeOptions::default().max_output(64)) {
+        let tight = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10));
+        for r in every(b"", &f2c, tight) {
             assert_eq!(r, Err(ndelta::Error::TooLarge));
         }
     }
+}
+
+/// Regression test for the removed `32 * L` heuristic in `1b2f7871`: a valid container delta of a
+/// highly compressible gzip (`plain > 100x compressed`) must decode with `max_output(new.len())`
+/// and no memory limit, and obey the exact `max_memory` boundary.
+#[cfg(feature = "containers")]
+#[test]
+fn container_high_ratio_gzip_decodes_with_exact_max_output() {
+    let gzip = |plain: &[u8]| {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        out.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(plain, 6));
+        out.extend_from_slice(&[0; 8]);
+        out
+    };
+    let mut base_plain = Vec::new();
+    for i in 0..80u32 {
+        base_plain.extend_from_slice(format!("entry-{i:04}: status=ok seq={}\n", i.wrapping_mul(2_654_435_761)).as_bytes());
+    }
+    let mut new_plain = base_plain.clone();
+    new_plain[10] = b'X';
+    new_plain.resize(new_plain.len() + (512 << 10), 0);
+    let base = gzip(&base_plain);
+    let new = gzip(&new_plain);
+    assert!(new_plain.len() > new.len() * 100, "need >100x ratio: plain={} compressed={}", new_plain.len(), new.len());
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(3));
+    assert_eq!(delta[0], 0x40, "expected container delta");
+    let opts = ndelta::DecodeOptions::default().max_output(new.len());
+    assert_eq!(ndelta::decode_with(&base, &delta, opts), Ok(new.clone()));
+    for r in every(&base, &delta, opts) {
+        assert_eq!(r, Ok(new.len() as u64));
+    }
+    // Find the exact memory budget (body + piece working tables) and assert exact boundary:
+    // `needed` decodes, `needed - 1` returns TooLarge.
+    let (mut lo, mut hi) = (new_plain.len(), new_plain.len() * 10 + (1 << 20));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ndelta::decode_with(&base, &delta, opts.max_memory(Some(mid))).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let needed = lo;
+    assert_eq!(ndelta::decode_with(&base, &delta, opts.max_memory(Some(needed))), Ok(new.clone()));
+    assert_eq!(ndelta::decode_with(&base, &delta, opts.max_memory(Some(needed - 1))), Err(ndelta::Error::TooLarge));
+    for r in every(&base, &delta, opts.max_memory(Some(needed - 1))) {
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+}
+
+/// `DecodeOptions::max_memory` also bounds intermediate buffers in transform/filter layers
+/// (`words`, `font`, `base64`), inside segmented `archive_entry` groups (including multi-threaded
+/// and streaming paths), and inside history deltas.
+#[test]
+fn max_memory_bounds_non_container_layers_and_nested_entries() {
+    // 1. Words layer (0xA0): escaped code bytes make the rewritten text (twice the new data's
+    // length) exceed max_output; it is charged to max_memory: the least limit grows by as much as
+    // it does.
+    #[cfg(feature = "words")]
+    {
+        let base = b"hello world hello world foo bar foo bar\n";
+        let rewritten = b"\xfb \xfc \xfb \xfc \xfd \xfe \xfd \xfe\n";
+        let least = |n: usize| {
+            let (new_rewritten, new) = (vec![0xc0u8; 2 * n], vec![0xc0u8; n]);
+            let diff = i64::try_from(new.len()).unwrap() - i64::try_from(base.len()).unwrap();
+            let zz = ((diff << 1) ^ (diff >> 63)).cast_unsigned();
+            let mut delta = vec![0xA0];
+            varint(&mut delta, zz);
+            delta.extend_from_slice(&ndelta::encode(&rewritten[..], &new_rewritten[..]));
+            assert_eq!(ndelta::decode_with(base, &delta, ndelta::DecodeOptions::default().max_output(new.len())), Ok(new.clone()));
+            least_memory(base, &delta, new.len(), &new)
+        };
+        let (small, large) = (least(8), least(2048));
+        assert!(large - small >= 2 * (2048 - 8), "rewritten text not charged: {small} -> {large}");
+    }
+
+    // 2. Font layer (0x80): v1 oversized transformed buffer.
+    #[cfg(feature = "fonts")]
+    {
+        let target = 32u64 << 10;
+        let mut inner = vec![0x50];
+        varint(&mut inner, target << 1);
+        inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
+        // Font layer header: 0x80, len=64, base_run=0 (base not transformed), inner.
+        let mut delta = vec![0x80];
+        varint(&mut delta, 64);
+        varint(&mut delta, 0);
+        delta.extend_from_slice(&inner);
+        assert_eq!(ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(64)), Err(ndelta::Error::Corrupt));
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(1024));
+        for r in every(b"", &delta, opts) {
+            assert_eq!(r, Err(ndelta::Error::TooLarge));
+        }
+    }
+
+    // 3. Base64 layer (0x70): valid 1-run base64 deltas (3 plain bytes for 4 of output); the
+    // inner delta's output (the decoded runs) is charged to max_memory: the least limit grows by
+    // as much as it does.
+    #[cfg(feature = "base64")]
+    {
+        let least = |n: usize| {
+            let plain = vec![0x42u8; n];
+            let inner = ndelta::encode(b"", &plain);
+            // Base64 layer: 0x70, new_len, count=1, gap=0, plain, line=0, code=0, inner.
+            let mut delta = vec![0x70];
+            for v in [n as u64 / 3 * 4, 1, 0, n as u64, 0, 0] {
+                varint(&mut delta, v);
+            }
+            delta.extend_from_slice(&inner);
+            let expected = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default()).unwrap();
+            assert_eq!(expected.len(), n / 3 * 4);
+            least_memory(b"", &delta, n / 3 * 4, &expected)
+        };
+        let (small, large) = (least(3072), least(30_720));
+        assert!(small >= 3072 && large - small >= 30_720 - 3072, "decoded runs not charged: {small} -> {large}");
+    }
+
+    // 4. Segmented delta wrapping a container bomb inside an archive_entry group: max_memory must
+    // reach worker threads in both in-memory and streaming decoders.
+    #[cfg(feature = "containers")]
+    {
+        let target = 128u64 << 20;
+        let mut path_a_inner = vec![0x50];
+        varint(&mut path_a_inner, target << 1);
+        path_a_inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
+        let mut container = vec![0x40, 8];
+        for v in [64u64, 1, 0, 3, target, 2] {
+            varint(&mut container, v);
+        }
+        container.extend_from_slice(&path_a_inner);
+        // Segmented core delta (version 2, layout=2 segmented): two groups so threads=2 actually
+        // runs on worker threads. Group 1 is a 64 KiB literal segment; group 2 is an archive_entry
+        // wrapping the 64-byte container bomb (128 MiB declared inner body).
+        let seg1_len = 64usize << 10;
+        let seg1_delta = ndelta::encode(b"", &vec![0u8; seg1_len]);
+        let entry1 = [&[0u8][..], &seg1_delta].concat();
+        let entry2 = [&[0u8][..], &container].concat();
+        let total_len = (seg1_len + 64) as u64;
+        let mut seg = Vec::new();
+        for v in [(total_len * 2) << 4 | (2 << 2) | 0b10, 16] {
+            varint(&mut seg, v);
+        }
+        for e in [&entry1, &entry2] {
+            varint(&mut seg, 0); // cursor delta
+            varint(&mut seg, ((e.len() as u64) << 2) | 2);
+            varint(&mut seg, 1);
+            varint(&mut seg, 2);
+            seg.extend_from_slice(e);
+        }
+
+        for threads in [1, 2] {
+            let opts = ndelta::DecodeOptions::default().max_output(seg1_len + 64).max_memory(Some(64 << 10)).threads(threads);
+            for r in every(b"", &seg, opts) {
+                assert_eq!(r, Err(ndelta::Error::TooLarge), "threads={threads}");
+            }
+        }
+
+        // 5. History delta containing a container bomb in an earlier Version::Delta.
+        let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&container)];
+        let d2 = ndelta::encode(b"x", b"y");
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(64 << 10));
+        assert_eq!(ndelta::decode_with(&history, &d2, opts), Err(ndelta::Error::TooLarge));
+    }
+}
+
+#[cfg(feature = "fonts")]
+fn sfnt_with_glyphs(glyphs: &[Vec<u8>]) -> Vec<u8> {
+    let (mut glyf, mut offsets) = (Vec::new(), vec![0usize]);
+    for g in glyphs {
+        glyf.extend_from_slice(g);
+        if glyf.len() % 2 == 1 {
+            glyf.push(0);
+        }
+        offsets.push(glyf.len());
+    }
+    let mut loca = Vec::with_capacity(offsets.len() * 4);
+    for o in offsets {
+        loca.extend_from_slice(&u32::try_from(o).unwrap().to_be_bytes());
+    }
+    let mut head = vec![0u8; 54];
+    head[51] = 1; // indexToLocFormat = long
+    let tables: [(&[u8; 4], &Vec<u8>); 3] = [(b"glyf", &glyf), (b"head", &head), (b"loca", &loca)];
+    let mut out = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+    let mut at = 12 + 16 * tables.len();
+    for (tag, t) in tables {
+        out.extend_from_slice(&tag[..]);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&u32::try_from(at).unwrap().to_be_bytes());
+        out.extend_from_slice(&u32::try_from(t.len()).unwrap().to_be_bytes());
+        at += t.len().next_multiple_of(4);
+    }
+    for (_, t) in tables {
+        out.extend_from_slice(t);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+/// `DecodeOptions::max_memory` bounds the font v2 (`0x80`, `mode >= 3`) layer's transformed base
+/// and transformed new font: the least limit decodes on every decoder, one byte less does not.
+#[cfg(feature = "fonts")]
+#[test]
+fn max_memory_bounds_font_v2() {
+    let simple_glyph = |k: usize, n_pts: usize| -> Vec<u8> {
+        let (mut dxs, mut dys) = (Vec::with_capacity(n_pts), Vec::with_capacity(n_pts));
+        let (mut x, mut y) = (0i16, 0i16);
+        let (mut x_min, mut y_min, mut x_max, mut y_max) = (i16::MAX, i16::MAX, i16::MIN, i16::MIN);
+        let mut s = (k as u64).wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        for _ in 0..n_pts {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let (dx, dy) = (1 + ((s >> 40) % 200) as u8, 1 + ((s >> 48) % 200) as u8);
+            (x, y) = (x.wrapping_add(i16::from(dx)), y.wrapping_add(i16::from(dy)));
+            (x_min, y_min, x_max, y_max) = (x_min.min(x), y_min.min(y), x_max.max(x), y_max.max(y));
+            dxs.push(dx);
+            dys.push(dy);
+        }
+        let mut g = Vec::with_capacity(14 + 3 * n_pts);
+        for v in [1i16, x_min, y_min, x_max, y_max] {
+            g.extend_from_slice(&v.to_be_bytes());
+        }
+        g.extend_from_slice(&u16::try_from(n_pts - 1).unwrap().to_be_bytes());
+        g.extend_from_slice(&0u16.to_be_bytes());
+        g.extend((0..n_pts).map(|i| if i % 2 == 0 { 0x37 } else { 0x36 }));
+        g.extend_from_slice(&dxs);
+        g.extend_from_slice(&dys);
+        g
+    };
+    let mut gs: Vec<Vec<u8>> = (0..500).map(|k| simple_glyph(k, 20 + (k % 12))).collect();
+    let base_font = sfnt_with_glyphs(&gs);
+    for (idx, seed) in [(50, 9001), (150, 9002), (250, 9003), (350, 9004)] {
+        gs[idx] = simple_glyph(seed, 38);
+    }
+    let new_font = sfnt_with_glyphs(&gs);
+    let v2_delta = ndelta::encode_with(&base_font, &new_font, ndelta::Options::level(4).threads(1));
+    assert_eq!(v2_delta[0], 0x80, "expected font layer");
+    let read_v = |buf: &[u8], pos: &mut usize| -> u64 {
+        let (mut v, mut shift) = (0u64, 0u32);
+        loop {
+            let b = buf[*pos];
+            *pos += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    };
+    let mut pos = 1;
+    assert_eq!(read_v(&v2_delta, &mut pos), new_font.len() as u64);
+    let mode = read_v(&v2_delta, &mut pos);
+    assert!(mode >= 3, "expected font v2 mode >= 3, got {mode}");
+    // The transformed base (at most 4 bytes a byte and 1 MiB) and the transformed new font
+    // decoded against it (at most twice its length and 64 KiB) are charged.
+    let needed = least_memory(&base_font, &v2_delta, new_font.len(), &new_font);
+    let most = 4 * base_font.len() + (1 << 20) + 2 * new_font.len() + (1 << 16) + 64;
+    assert!((4 * base_font.len()..=most).contains(&needed), "font v2 needed {needed}, at most {most}");
+}
+
+fn callsite_elf_for_test(n: u32, from: u32, shift: u32) -> Vec<u8> {
+    let uleb = |mut v: u32, out: &mut Vec<u8>| loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        out.push(if v == 0 { b } else { b | 0x80 });
+        if v == 0 {
+            break;
+        }
+    };
+    let addr = |at: usize| 0x40_0000u32 + u32::try_from(at).unwrap();
+    let frames = 0x40usize;
+    let mut d = vec![0u8; frames];
+    d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    d.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b, 0x1b, 0, 0, 0, 0, 0]);
+    let mut lsdas = Vec::new();
+    for k in 0..n {
+        let extra = if k >= from { shift } else { 0 };
+        let mut table = Vec::new();
+        let mut sites = vec![(4 + extra, 8, 0, 0), (20 + extra, 6, 60 + extra, 1), (40 + extra, 12, 70 + extra, 0)];
+        if k >= from && k % 2 == 0 {
+            sites.insert(1, (14 + extra, 3, 50 + extra, 2));
+        }
+        for (start, len, pad, action) in sites {
+            for v in [start + k % 3, len, pad, action] {
+                uleb(v, &mut table);
+            }
+        }
+        let mut lsda = vec![0xff, 0xff, 1];
+        uleb(u32::try_from(table.len()).unwrap(), &mut lsda);
+        lsda.extend_from_slice(&table);
+        lsdas.push(lsda);
+    }
+    let fdes = d.len();
+    let except = fdes + 28 * n as usize + 4;
+    let mut at = except;
+    for (k, lsda) in lsdas.iter().enumerate() {
+        let here = d.len();
+        let fields = [24u32, u32::try_from(here + 4 - frames).unwrap(), (0x1000 + 128 * u32::try_from(k).unwrap()).wrapping_sub(addr(here + 8)), 100];
+        d.extend(fields.iter().flat_map(|v| v.to_le_bytes()));
+        d.push(4);
+        d.extend_from_slice(&addr(at).wrapping_sub(addr(here + 17)).to_le_bytes());
+        d.extend_from_slice(&[0; 7]);
+        at += lsda.len().next_multiple_of(4);
+    }
+    d.extend_from_slice(&[0; 4]);
+    for lsda in &lsdas {
+        d.extend_from_slice(lsda);
+        d.resize(d.len().next_multiple_of(4), 0);
+    }
+    let names = d.len();
+    d.extend_from_slice(b"\0.eh_frame\0.gcc_except_table\0.shstrtab\0");
+    let shoff = d.len();
+    d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    d[0x3a..0x40].copy_from_slice(&[0x40, 0, 4, 0, 3, 0]);
+    d.extend_from_slice(&[0u8; 0x40]);
+    for (name, start, end, kind) in [(1u32, frames, except, 1u32), (11, except, names, 1), (30, names, shoff, 3)] {
+        let mut header = [0u8; 0x40];
+        header[..4].copy_from_slice(&name.to_le_bytes());
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        let fields = [u64::from(addr(start)), start as u64, (end - start) as u64];
+        header[0x10..0x28].copy_from_slice(&fields.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        d.extend_from_slice(&header);
+    }
+    d
+}
+
+/// `DecodeOptions::max_memory` bounds the callsite filter (`0x20`, filter 14): the base's rows and
+/// the rows stream decoded against them are charged, at a boundary every decoder keeps.
+#[test]
+fn max_memory_bounds_callsite_filter() {
+    let least = |from: u32| {
+        let (base_elf, new_elf) = (callsite_elf_for_test(80, 80, 0), callsite_elf_for_test(80, from, 40));
+        let cs_delta = ndelta::encode_with(&base_elf, &new_elf, ndelta::Options::level(3).threads(1));
+        assert_eq!(&cs_delta[..2], &[0x20, 14], "expected callsite filter 14");
+        let (mut rows_len, mut shift, mut pos) = (0usize, 0u32, 2usize);
+        loop {
+            let b = cs_delta[pos];
+            pos += 1;
+            rows_len |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let stream = ndelta::decoded_len(80 * 3 * 16, &cs_delta[pos..pos + rows_len]).unwrap();
+        (stream, least_memory(&base_elf, &cs_delta, new_elf.len(), &new_elf))
+    };
+    // Tables with more call sites: a longer rows stream, charged as it is decoded.
+    let ((short, small), (long, large)) = (least(60), least(10));
+    assert!(long > short && small >= short && large - small >= long - short, "rows stream {short} -> {long}, least {small} -> {large}");
 }
 
 /// A thin x86-64 Mach-O image whose `__TEXT,__unwind_info` (40 bytes, version 1) has a
