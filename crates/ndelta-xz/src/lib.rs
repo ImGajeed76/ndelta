@@ -265,16 +265,30 @@ fn block_header(compressed: Option<u64>, uncompressed: Option<u64>, dict_byte: u
 /// byte); `None` for a check this crate does not compute.
 #[must_use]
 pub fn encode(plain: &[u8], params: Params) -> Option<Vec<u8>> {
-    encode_threads(plain, params, 1, usize::MAX)
+    encode_threads(plain, params, (1, usize::MAX), usize::MAX)
 }
 
 /// [`encode`], with the blocks of a multithreaded stream coded on up to `threads` threads,
 /// fewer where their tables would take more than `memory` bytes (the output is the same;
-/// without the `std` feature on one thread).
+/// without the `std` feature on one thread); `None` also for a stream of more than `limit`
+/// bytes, given up on one thread as soon as a block or chunk is past them.
 #[must_use]
-pub fn encode_threads(plain: &[u8], params: Params, threads: usize, memory: usize) -> Option<Vec<u8>> {
+pub fn encode_threads(plain: &[u8], params: Params, (threads, memory): (usize, usize), limit: usize) -> Option<Vec<u8>> {
     let options = encode::Options::preset(params.level, params.extreme);
-    encode_with(plain, options, (params.check, params.block_size), threads_within(plain.len(), params, threads, memory))
+    encode_with(plain, options, (params.check, params.block_size), threads_within(plain.len(), params, threads, memory), limit)
+}
+
+/// The bytes [`encode_threads`] on one thread allocates for `plain_len` bytes with `params`
+/// besides a stream of at most `limit` bytes: a block's tables (none for blocks of at most 5
+/// bytes) and its LZMA2 data.
+#[must_use]
+pub fn encode_memory(plain_len: usize, params: Params, limit: usize) -> usize {
+    let block = match usize::try_from(params.block_size) {
+        Ok(0) | Err(_) => plain_len,
+        Ok(size) => plain_len.min(size),
+    };
+    let data = usize::try_from(lzma2_bound(block as u64)).unwrap_or(usize::MAX).min(limit.saturating_add(1 << 17));
+    encode::memory(encode::Options::preset(params.level, params.extreme), block).saturating_add(data)
 }
 
 /// The threads [`encode_threads`] codes `plain_len` bytes on: up to `threads`, as many as the
@@ -312,7 +326,7 @@ pub fn first_block_dict_byte(stream: &[u8]) -> Option<u8> {
 }
 
 /// [`encode`] with LZMA2 options of any preset.
-fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize) -> Option<Vec<u8>> {
+fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize, limit: usize) -> Option<Vec<u8>> {
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;
     let check = params.check;
@@ -322,43 +336,43 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     out.extend_from_slice(&flags);
     out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
     let mut records = Vec::new();
-    let pieces: Vec<&[u8]> = if plain.is_empty() {
-        Vec::new()
-    } else if params.block_size == 0 {
-        vec![plain]
-    } else {
-        plain.chunks(usize::try_from(params.block_size).ok()?).collect()
-    };
+    // The blocks: one, or of the block size.
+    let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
+    let count = plain.len().div_ceil(size);
     #[cfg(not(feature = "std"))]
-    let _ = threads;
-    // The blocks' LZMA2 data, coded independently.
-    let mut datas: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    let _ = (threads, count);
+    // The blocks' LZMA2 data, coded independently (on one thread each as it is written).
+    let mut datas: Vec<Option<Vec<u8>>> = Vec::new();
     // WebAssembly without atomics has no threads (spawning one panics): the blocks one by one,
     // the same.
     #[cfg(feature = "std")]
-    if threads > 1 && pieces.len() > 1 && !cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+    if threads > 1 && count > 1 && !cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+        datas = vec![None; count];
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut datas);
         std::thread::scope(|scope| {
-            for _ in 0..threads.min(pieces.len()) {
+            for _ in 0..threads.min(count) {
                 scope.spawn(|| {
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(piece) = pieces.get(k) else { break };
-                        let data = encode::lzma2(piece, options);
+                        let Some(piece) = plain.chunks(size).nth(k) else { break };
+                        let data = encode::lzma2(piece, options, limit);
                         if let Ok(mut results) = results.lock() {
-                            results[k] = Some(data);
+                            results[k] = data;
                         }
                     }
                 });
             }
         });
     }
-    for (k, piece) in pieces.into_iter().enumerate() {
+    for (k, piece) in plain.chunks(size).enumerate() {
+        if out.len() > limit {
+            return None;
+        }
         let start = out.len();
-        let data = match datas[k].take() {
+        let data = match datas.get_mut(k).and_then(Option::take) {
             Some(data) => data,
-            None => encode::lzma2(piece, options),
+            None => encode::lzma2(piece, options, limit)?,
         };
         let check_len = check_size(check);
         let mut header_len;
@@ -418,7 +432,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     out.extend_from_slice(&check::crc32(0, &footer).to_le_bytes());
     out.extend_from_slice(&footer);
     out.extend_from_slice(&FOOTER_MAGIC);
-    Some(out)
+    (out.len() <= limit).then_some(out)
 }
 
 #[cfg(test)]

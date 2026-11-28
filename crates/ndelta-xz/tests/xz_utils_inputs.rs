@@ -86,3 +86,33 @@ fn xz_utils_inputs_as_liblzma() {
         }
     }
 }
+
+/// Blocks of at most 5 bytes are stored without tables: the same bytes as liblzma's, at every
+/// preset and block size; from 6 bytes the tables are made and counted.
+#[test]
+fn short_inputs_match_liblzma() {
+    let varied = b"abcdefghijklmnop";
+    let repeated = b"aaaaaaaaaaaaaaaa";
+    let zeros = [0u8; 16];
+    for level in 0..=9 {
+        for extreme in [false, true] {
+            for block_size in [0u64, 4, 8] {
+                let params = ndelta_xz::Params { level, extreme, check: ndelta_xz::checks::CRC64, block_size };
+                for len in 0..=5 {
+                    assert!(ndelta_xz::encode_memory(len, params, 0) <= 1 << 17, "len={len} {params:?}");
+                }
+                if block_size != 4 {
+                    assert!(ndelta_xz::encode_memory(6, params, 0) > 1 << 18, "{params:?}");
+                }
+                for (name, buf) in [("varied", &varied[..]), ("repeated", &repeated[..]), ("zeros", &zeros[..])] {
+                    for len in 0..=16 {
+                        let plain = &buf[..len];
+                        let ours = ndelta_xz::encode(plain, params).expect("encode");
+                        let theirs = liblzma(plain, level, extreme, block_size);
+                        assert_eq!(ours, theirs, "{name} len={len} {params:?}");
+                    }
+                }
+            }
+        }
+    }
+}

@@ -60,38 +60,43 @@ pub(crate) struct MatchFinder<'a> {
     kind: Kind,
 }
 
+/// The hash mask and the hash tables' entries of a match finder of `kind` and `dict_size`.
+fn hash_params(kind: Kind, dict_size: u32) -> (u32, u32) {
+    let hash_bytes = kind.hash_bytes();
+    let mut hs = dict_size - 1;
+    hs |= hs >> 1;
+    hs |= hs >> 2;
+    hs |= hs >> 4;
+    hs |= hs >> 8;
+    hs >>= 1;
+    hs |= 0xFFFF;
+    if hs > 1 << 24 {
+        if hash_bytes == 3 {
+            hs = (1 << 24) - 1;
+        } else {
+            hs >>= 1;
+        }
+    }
+    let mut hash_count = hs + 1 + HASH_2_SIZE;
+    if hash_bytes > 3 {
+        hash_count += HASH_3_SIZE;
+    }
+    (hs, hash_count)
+}
+
 impl<'a> MatchFinder<'a> {
     /// Bytes the tables of a match finder over `len` input bytes take.
     pub(crate) fn memory(kind: Kind, dict_size: u32, len: usize) -> usize {
         let cyclic = dict_size.min(u32::try_from(len).unwrap_or(u32::MAX)) as usize + 1;
         let sons = if kind == Kind::Bt4 { 2 * cyclic } else { cyclic };
-        let hash = (dict_size as usize).next_power_of_two().min(1 << 24) + (1 << 17);
-        (sons + hash) * 4
+        (sons + hash_params(kind, dict_size).1 as usize) * 4
     }
 
     pub(crate) fn new(data: &'a [u8], kind: Kind, dict_size: u32, nice_len: u32, depth: u32) -> Self {
         let hash_bytes = kind.hash_bytes();
         let nice_len = nice_len.max(hash_bytes);
         let is_bt = kind == Kind::Bt4;
-        let mut hs = dict_size - 1;
-        hs |= hs >> 1;
-        hs |= hs >> 2;
-        hs |= hs >> 4;
-        hs |= hs >> 8;
-        hs >>= 1;
-        hs |= 0xFFFF;
-        if hs > 1 << 24 {
-            if hash_bytes == 3 {
-                hs = (1 << 24) - 1;
-            } else {
-                hs >>= 1;
-            }
-        }
-        let hash_mask = hs;
-        let mut hash_count = hs + 1 + HASH_2_SIZE;
-        if hash_bytes > 3 {
-            hash_count += HASH_3_SIZE;
-        }
+        let (hash_mask, hash_count) = hash_params(kind, dict_size);
         // Positions never wrap in a cyclic buffer longer than the input: the same matches with
         // less memory than the dictionary size (only the hash size follows the dictionary).
         let cyclic_size = dict_size.min(u32::try_from(data.len()).unwrap_or(u32::MAX)) + 1;

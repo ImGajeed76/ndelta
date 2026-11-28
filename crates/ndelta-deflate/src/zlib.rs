@@ -402,7 +402,7 @@ where
         }
         let Some(followed) = follow_tokens(&inflated.plain, s, base, Some(inflated), &[], &map) else { continue };
         budget = budget.saturating_sub(followed.deflated);
-        if par::write(&inflated.plain, s, &followed.tokens, false, &map) == stream {
+        if par::write(&inflated.plain, s, &followed.tokens, (false, usize::MAX), &map) == stream {
             return Some((s, followed));
         }
     }
@@ -483,17 +483,29 @@ impl Recipe {
 /// If the settings are out of range.
 #[must_use]
 pub fn deflate_recipe(plain: &[u8], recipe: Recipe) -> Vec<u8> {
-    let Some(chunks) = recipe.chunks else {
-        return deflate(plain, recipe.settings);
-    };
+    deflate_recipe_bounded(plain, recipe, usize::MAX).unwrap_or_default()
+}
+
+/// [`deflate_recipe`], or `None` for a stream of more than `max_out` bytes, given up at the
+/// first block past them.
+///
+/// # Panics
+/// If the settings are out of range.
+#[must_use]
+pub fn deflate_recipe_bounded(plain: &[u8], recipe: Recipe, max_out: usize) -> Option<Vec<u8>> {
+    let chunks = recipe.chunks.unwrap_or(Chunks { size: usize::MAX, dictionary: false });
     assert!(recipe.settings.valid() && chunks.size > 0, "settings out of range");
     let mut out = Vec::new();
     for at in (0..plain.len().max(1)).step_by(chunks.size) {
         let mut d = piece(plain, at, chunks, recipe.settings, None);
+        d.max_out = max_out - out.len();
         d.run();
+        if d.blocks.bits.out.len() > d.max_out {
+            return None;
+        }
         out.append(&mut d.blocks.bits.out);
     }
-    out
+    Some(out)
 }
 
 /// [`deflate_recipe`] with the pieces of a stream deflated in pieces made by `map(n, f)`, which
@@ -824,6 +836,8 @@ struct Deflater<'a> {
     steps: u64,
     /// Its earlier CRC-32C hash ([`Tool::ChromiumCrc`]), with the mask of the bytes hashed.
     crc: Option<u32>,
+    /// The most output: past it the deflate stops (as where it differs from the target).
+    max_out: usize,
 }
 
 impl<'a> Deflater<'a> {
@@ -878,6 +892,7 @@ impl<'a> Deflater<'a> {
             chromium: matches!(s.tool, Tool::Chromium | Tool::ChromiumCrc),
             steps: 0,
             crc: (s.tool == Tool::ChromiumCrc).then_some(if s.level >= 6 { 0xff_ffff } else { u32::MAX }),
+            max_out: usize::MAX,
         }
     }
 
@@ -1235,10 +1250,13 @@ impl<'a> Deflater<'a> {
     }
 
     fn check(&mut self) {
+        let out = &self.blocks.bits.out;
+        if out.len() > self.max_out {
+            self.differs = true;
+        }
         let Some(target) = self.target else {
             return;
         };
-        let out = &self.blocks.bits.out;
         if target.get(self.checked..out.len()) != out.get(self.checked..) {
             self.differs = true;
         }

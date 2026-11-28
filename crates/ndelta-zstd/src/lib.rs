@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
 pub use enc::compress_stream_threads;
-pub use enc::{Libzstd, compress_after, compress_stream, compress_stream_params, stream_starts_as};
+pub use enc::{Libzstd, compress_after, compress_stream, compress_stream_params, stream_memory, stream_starts_as};
 pub use xxhash::xxh64;
 
 /// Why data could not be decoded.

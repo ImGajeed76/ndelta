@@ -1122,9 +1122,32 @@ fn literal_matched(rc: &mut RangeEncoder, probs: &mut [u16], match_byte: u32, sy
     }
 }
 
+/// The bytes [`lzma2`] allocates besides its output for a block of `len` bytes with options
+/// `o`: its encoder's tables, none for blocks of at most 5 bytes (stored, without an encoder).
+pub(crate) fn memory(o: Options, len: usize) -> usize {
+    const FIXED: usize = size_of::<Probs>() + 2 * size_of::<[[u32; LEN_SYMBOLS]; POS_STATES_MAX]>() + size_of::<[Optimal; OPTS]>() + (1 << 17);
+    if len <= 5 {
+        return 0;
+    }
+    let lit = (0x300usize << (o.props.lc + o.props.lp)) * size_of::<u16>();
+    MatchFinder::memory(o.mf, o.dict_size, len).saturating_add(FIXED + lit)
+}
+
 /// The LZMA2 data of `data` with options `o`, ending with the end marker (liblzma's LZMA2
-/// encoder for one block).
-pub(crate) fn lzma2(data: &[u8], o: Options) -> Vec<u8> {
+/// encoder for one block); `None` once it holds more than `limit` bytes.
+pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize) -> Option<Vec<u8>> {
+    // The range coder's flush writes 5 bytes at least: a block of 5 or fewer is stored (or,
+    // empty, the end marker alone) whatever the tables, so none are made.
+    if data.len() <= 5 {
+        let mut out = Vec::with_capacity(data.len() + 4);
+        if let Some(last) = data.len().checked_sub(1) {
+            #[allow(clippy::cast_possible_truncation)] // at most 4
+            out.extend_from_slice(&[1, 0, last as u8]);
+            out.extend_from_slice(data);
+        }
+        out.push(0);
+        return Some(out);
+    }
     let mut e = Encoder::new(data, o);
     let mut out = Vec::new();
     let mut need_properties = true;
@@ -1133,7 +1156,10 @@ pub(crate) fn lzma2(data: &[u8], o: Options) -> Vec<u8> {
     loop {
         if e.unencoded() == 0 {
             out.push(0);
-            return out;
+            return Some(out);
+        }
+        if out.len() > limit {
+            return None;
         }
         if need_state_reset {
             e.reset();

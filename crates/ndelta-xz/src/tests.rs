@@ -115,7 +115,7 @@ fn encodes_as_liblzma() {
             let expected = liblzma_encode(&plain, preset, check, block);
             let params = crate::Params { level, extreme, check, block_size: block };
             let ours = crate::encode(&plain, params);
-            assert_eq!(crate::encode_threads(&plain, params, 3, usize::MAX), ours, "threads");
+            assert_eq!(crate::encode_threads(&plain, params, (3, usize::MAX), usize::MAX), ours, "threads");
             if ours.as_ref() != Some(&expected) {
                 let at = ours.as_ref().map(|o| o.iter().zip(&expected).position(|(a, b)| a != b));
                 failed.push(format!("sample {n} ({} bytes) level {level} extreme {extreme} check {check} block {block}: ours {:?} bytes, liblzma {}, first difference {at:?}", plain.len(), ours.as_ref().map(Vec::len), expected.len()));
@@ -160,7 +160,21 @@ fn custom_options_as_liblzma() {
             o.mf = if bt4 { crate::mf::Kind::Bt4 } else { crate::mf::Kind::Hc4 };
             o.nice_len = nice;
             o.depth = depth;
-            assert!(crate::encode_with(&plain, o, (4, 0), 1) == Some(expected), "fast {fast} bt4 {bt4} nice {nice} depth {depth}");
+            assert!(crate::encode_with(&plain, o, (4, 0), 1, usize::MAX) == Some(expected), "fast {fast} bt4 {bt4} nice {nice} depth {depth}");
         }
+    }
+}
+
+/// On one thread a stream past the limit is given up (`None`), one block or LZMA2 chunk past
+/// it at most; at a limit of its size it is the stream of [`crate::encode`].
+#[test]
+fn limited_streams_stop_past_the_limit() {
+    let plain: Vec<u8> = (0..3u32 << 18).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    for block_size in [0, 1 << 16] {
+        let params = crate::Params { level: 0, extreme: false, check: 1, block_size };
+        let stream = crate::encode(&plain, params).expect("encodes");
+        assert_eq!(crate::encode_threads(&plain, params, (1, usize::MAX), stream.len()).as_deref(), Some(&stream[..]));
+        assert_eq!(crate::encode_threads(&plain, params, (1, usize::MAX), stream.len() - 1), None);
+        assert_eq!(crate::encode_threads(&plain, params, (1, usize::MAX), 1 << 10), None);
     }
 }

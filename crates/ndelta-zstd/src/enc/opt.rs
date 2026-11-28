@@ -344,6 +344,13 @@ pub(crate) fn count(data: &[u8], at: usize, back: usize, end: usize) -> usize {
 }
 
 impl MatchState {
+    /// The bytes [`MatchState::new`] allocates for `params`.
+    pub(crate) fn memory(params: Params) -> usize {
+        let hash_log3 = if params.min_match == 3 { params.window_log.min(17) } else { 0 };
+        let words = (1usize << params.hash_log) + (1usize << params.chain_log) + if hash_log3 > 0 { 1 << hash_log3 } else { 0 };
+        words * size_of::<u32>() + OPT_SIZE * (size_of::<Cell>() + size_of::<Candidate>())
+    }
+
     pub(crate) fn new(params: Params) -> Self {
         let hash_log3 = if params.min_match == 3 { params.window_log.min(17) } else { 0 };
         Self {
@@ -582,7 +589,7 @@ impl MatchState {
     fn parse(&mut self, d: &[u8], start: usize, end: usize, rep: &mut [u32; 3], level: u32, seqs: &mut Vec<Seq>, literals: &mut Vec<u8>) {
         let mut ip = start;
         let mut anchor = start;
-        let ilimit = end - 8;
+        let ilimit = end.saturating_sub(8);
         let prefix_start = self.pos(self.dict_limit);
         let sufficient = self.params.target_length.min(OPT_NUM - 1);
         let min_match = if self.params.min_match == 3 { 3 } else { 4 };

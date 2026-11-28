@@ -51,7 +51,7 @@ fn main() {
             continue;
         };
         let dec = ndelta_deflate::zlib::follow_tokens(&t.plain, settings, &base, None, &enc.exceptions, serial).unwrap();
-        let (out, t_all) = best(|| deflate_following(&t.plain, settings, &base, &enc.exceptions, 1, true, serial).unwrap());
+        let (out, t_all) = best(|| deflate_following(&t.plain, settings, (&base, &enc.exceptions), (1, true, usize::MAX), serial).unwrap());
         let (_, t_full) = if only_follow { (Vec::new(), 0.0) } else { best(|| deflate(&t.plain, settings)) };
         println!(
             "{n} level {} plain {} same {} deflated {} exceptions {} tokens {} inflate {:.6} index {:.6} follow {:.6} full {:.6} fsteps {} steps {}",

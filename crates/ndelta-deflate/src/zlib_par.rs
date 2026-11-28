@@ -209,7 +209,7 @@ where
     if runner.match_available {
         tokens.push(Token::Literal(runner.window[(runner.strstart - 1) & (POS - 1)]));
     }
-    (write(plain, settings, &tokens, false, &map), joins)
+    (write(plain, settings, &tokens, (false, usize::MAX), &map), joins)
 }
 
 /// The tokens a piece made so far, taken out of it.
@@ -304,7 +304,7 @@ pub fn write_tokens<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], serial: 
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    write(plain, s, tokens, serial, &map)
+    write(plain, s, tokens, (serial, usize::MAX), &map)
 }
 
 /// Blocks per group of [`write`]'s work (groups are at most [`GROUPS`]).
@@ -315,7 +315,7 @@ const GROUPS: usize = 64;
 /// groups joined where they share a byte. `serial` (the caller has one thread): one group,
 /// whose blocks are chosen and written in one pass (in groups each block's symbols are counted
 /// and its trees built twice: a third of the time of writing a 32 MB tar's stream).
-pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], serial: bool, map: &M) -> Vec<u8>
+pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], (serial, max_out): (bool, usize), map: &M) -> Vec<u8>
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
@@ -388,6 +388,10 @@ where
             bl.emit(choice, planned.stored.then(|| &plain[p]), b == last);
             if planned.pad {
                 bl.gzip_pad();
+            }
+            // Past the most output: the stream is longer than that whatever follows.
+            if bl.bits.out.len() > max_out {
+                break;
             }
         }
         bl.bits.align();

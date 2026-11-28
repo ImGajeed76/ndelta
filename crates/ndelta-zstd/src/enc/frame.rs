@@ -156,7 +156,7 @@ impl Blocks {
 }
 
 /// Writes a block: compressed `body`, RLE (a body of one byte) or raw (`None`).
-fn emit(out: &mut Vec<u8>, body: Option<&[u8]>, src: &[u8], last: bool) {
+pub(crate) fn emit(out: &mut Vec<u8>, body: Option<&[u8]>, src: &[u8], last: bool) {
     let last = u32::from(last);
     match body {
         Some(b) if b.len() == 1 => {

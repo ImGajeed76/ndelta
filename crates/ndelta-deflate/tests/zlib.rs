@@ -330,7 +330,7 @@ fn following_a_base_gives_deflates_bytes() {
                 // All pieces at once, and in windows of one and of three (10 pieces); the blocks
                 // written in groups and in one pass.
                 for (width, serial) in [(usize::MAX, false), (1, true), (3, false), (3, true)] {
-                    let got = deflate_following(&new, s, &following, &enc.exceptions, width, serial, |n, f| (0..n).map(f).collect()).unwrap();
+                    let got = deflate_following(&new, s, (&following, &enc.exceptions), (width, serial, usize::MAX), |n, f| (0..n).map(f).collect()).unwrap();
                     assert!(got == want, "{s:?} {width} {serial}");
                 }
                 checked += 1;

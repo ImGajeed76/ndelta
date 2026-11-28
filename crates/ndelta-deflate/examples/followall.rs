@@ -73,7 +73,7 @@ fn main() {
         let (packed, t_inflate) = best(|| inflate_packed(&b.raw, LIMIT).unwrap());
         let (following, t_index) = best(|| Following::new(&tb.plain, packed.clone()).unwrap());
         let Some(enc) = follow_tokens(&tn.plain, settings, &following, Some(&tn), &[], serial) else { continue };
-        let (out, t_follow) = best(|| deflate_following(&tn.plain, settings, &following, &enc.exceptions, 1, true, serial).unwrap());
+        let (out, t_follow) = best(|| deflate_following(&tn.plain, settings, (&following, &enc.exceptions), (1, true, usize::MAX), serial).unwrap());
         assert!(out == s.raw, "following gives the stream");
         let (_, t_full) = best(|| deflate_recipe(&tn.plain, recipe.unwrap()));
         let mut last = 0u32;

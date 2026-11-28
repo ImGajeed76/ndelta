@@ -56,7 +56,7 @@ fn main() {
         let (tokens, deflated, exceptions) = (dec.tokens, dec.deflated, enc.exceptions.len());
         let piece = t.plain.len().div_ceil(32).max(1 << 19);
         let (least, t_estimate) = best(|| t.plain.len() - base.followable(&t.plain, 0, t.plain.len()));
-        let (out, t_all) = best(|| deflate_following(&t.plain, settings, &base, &enc.exceptions, usize::MAX, false, par).unwrap());
+        let (out, t_all) = best(|| deflate_following(&t.plain, settings, (&base, &enc.exceptions), (usize::MAX, false, usize::MAX), par).unwrap());
         let quick = std::env::var_os("FOLLOW_QUICK").is_some();
         let (_, t_seq) = if quick { (Vec::new(), 0.0) } else { best(|| deflate(&t.plain, settings)) };
         let (_, t_par) = if quick { (Vec::new(), 0.0) } else { best(|| deflate_parallel(&t.plain, settings, piece, par)) };

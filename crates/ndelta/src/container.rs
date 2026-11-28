@@ -1211,7 +1211,7 @@ fn zstd_deflate(plain: &[u8], params: &[u8], threads: usize) -> Option<Vec<u8>> 
     let [level, version] = *params else { return None };
     let version = *ZSTD_VERSIONS.get(usize::from(version))?;
     #[cfg(feature = "std")]
-    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, threads);
+    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, (threads, usize::MAX));
     #[cfg(not(feature = "std"))]
     {
         let _ = threads;
@@ -1315,7 +1315,7 @@ fn xz_deflate(plain: &[u8], params: XzParams, threads: usize, memory: usize) -> 
         block_size: params.block_size,
     };
     // Fewer threads rather than gigabytes at the high presets; the output is the same.
-    ndelta_xz::encode_threads(plain, params, threads.max(1), memory)
+    ndelta_xz::encode_threads(plain, params, (threads.max(1), memory), usize::MAX)
 }
 
 #[cfg(not(feature = "xz"))]
@@ -2614,7 +2614,8 @@ fn zlib_following(plain: &[u8], these: &[u8], (base_plain, tokens): (alloc::borr
             count_deflate("zfs", settings.level, usize::try_from(followed.steps).unwrap_or(usize::MAX));
         }
     }
-    ndelta_deflate::zlib::deflate_following(plain, settings, &following, &exceptions, crate::tune::get("FOLLOW_WIDTH", 2) * threads, threads == 1, |n, f| crate::parallel(n, threads, f))
+    let width = crate::tune::get("FOLLOW_WIDTH", 2) * threads;
+    ndelta_deflate::zlib::deflate_following(plain, settings, (&following, &exceptions), (width, threads == 1, usize::MAX), |n, f| crate::parallel(n, threads, f))
 }
 
 /// The stream zlib writes for `plain` as `recipe` says, on `threads` threads: the pieces of a

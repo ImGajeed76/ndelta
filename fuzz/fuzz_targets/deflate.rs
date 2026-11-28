@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         if let Some(found) = follow_tokens(&new, settings, &following, Some(&inflated), &[], one) {
             // Written in one pass (`serial`, as `one` maps on one thread) or not: the same stream.
             for serial in [true, false] {
-                let got = deflate_following(&new, settings, &following, &found.exceptions, 1 + usize::from(c >> 6), serial, one).expect("its own exceptions");
+                let got = deflate_following(&new, settings, (&following, &found.exceptions), (1 + usize::from(c >> 6), serial, usize::MAX), one).expect("its own exceptions");
                 assert!(got == want, "following, serial {serial}");
             }
         }

@@ -40,7 +40,7 @@ impl MatchState {
         let end_index = self.idx(end);
         let prefix_lowest_index = self.lowest_prefix_index(end_index);
         let prefix_lowest = self.pos(prefix_lowest_index);
-        let ilimit = end - 8;
+        let ilimit = end.saturating_sub(8);
         let (mut offset_1, mut offset_2) = (rep[0], rep[1]);
         let (mut saved_1, mut saved_2) = (0u32, 0u32);
         let mut anchor = start;

@@ -476,8 +476,8 @@ fn jobs_on_threads_give_the_same_frame() {
     let mut src = sample(3, 1 << 20, 51);
     src.extend_from_slice(&sample(1, 3 << 19, 52));
     let params = super::opt::Params { window_log: 16, chain_log: 15, hash_log: 15, search_log: 3, min_match: 3, target_length: 64, strategy: Strategy::BtUltra2 };
-    let one = super::stream_threads(&src, params, super::Libzstd::V1_5_7, 1);
-    let three = super::stream_threads(&src, params, super::Libzstd::V1_5_7, 3);
+    let one = super::stream_threads(&src, params, super::Libzstd::V1_5_7, (1, usize::MAX)).expect("no limit");
+    let three = super::stream_threads(&src, params, super::Libzstd::V1_5_7, (3, usize::MAX)).expect("no limit");
     assert_eq!(one, three);
     assert_eq!(crate::decode(&one, src.len()).expect("our frame decodes"), src);
 }
@@ -568,4 +568,77 @@ fn jobs_matching_the_prefix_end() {
         let o = super::compress_stream_params(&src, p, super::Libzstd::V1_5_7).expect("valid parameters");
         assert!(o == r, "{p:?}: ours {} vs libzstd {} bytes", o.len(), r.len());
     }
+}
+
+/// Short inputs (0..=16 bytes, varied and repeated, plus a short trailing job) must match
+/// libzstd byte for byte when `MatchState` is skipped (`< 7` bytes).
+#[test]
+fn short_inputs_match_libzstd() {
+    let varied = b"abcdefghijklmnop";
+    let repeated = b"aaaaaaaaaaaaaaaa";
+    for p in [
+        [17u32, 16, 15, 1, 5, 0, 2],
+        [12, 10, 11, 1, 4, 0, 2],
+        [16, 15, 15, 3, 4, 32, 7],
+        [15, 16, 14, 4, 3, 64, 8],
+        [17, 16, 15, 4, 3, 64, 9],
+    ] {
+        for v156 in [false, true] {
+            if v156 && p[6] < 7 {
+                continue;
+            }
+            let version = if v156 { super::Libzstd::V1_5_6 } else { super::Libzstd::V1_5_7 };
+            for (tag, buf) in [("varied", &varied[..]), ("repeated", &repeated[..])] {
+                for len in 0..=16 {
+                    let src = &buf[..len];
+                    let r = reference_stream_params(src, p, v156);
+                    let o = super::compress_stream_params(src, p, version).expect("valid parameters");
+                    assert_eq!(o, r, "{p:?} {version:?} {tag} len={len}");
+                }
+            }
+        }
+    }
+    // Supported stream levels: < 7 skips tables (0 B), >= 7 reports exact MatchState bytes.
+    for level in [3, 4, 16, 17, 18, 19, 20, 21] {
+        for len in 0..=6 {
+            assert_eq!(super::stream_memory(len, level), Some(0), "level {level} len {len}");
+        }
+        assert!(super::stream_memory(7, level).expect("supported level") > 0, "level {level} len 7");
+        // Verify level 3 & 4 (and 16..=21 for len <= 6, which allocate 0 B tables) against libzstd.
+        let p = super::stream_params(level).expect("supported level");
+        let raw = [p.window_log, p.chain_log, p.hash_log, p.search_log, p.min_match, p.target_length, p.strategy as u32];
+        let max_len = if level <= 4 { 16 } else { 6 };
+        for (tag, buf) in [("varied", &varied[..]), ("repeated", &repeated[..])] {
+            for len in 0..=max_len {
+                let src = &buf[..len];
+                let r = reference_stream_params(src, raw, false);
+                let o = super::compress_stream(src, level, super::Libzstd::V1_5_7).expect("supported level");
+                assert_eq!(o, r, "level {level} {tag} len={len}");
+            }
+        }
+    }
+    assert_eq!(super::stream_memory(100, 1), None);
+    // Trailing short job after a full 1 MiB job (end - begin < 7 skips MatchState).
+    let job = 1 << 20;
+    let base = sample(3, job + 12, 77);
+    for p in [[17u32, 16, 15, 4, 3, 64, 9], [17, 16, 15, 1, 5, 0, 2]] {
+        for tail in 1..=10 {
+            let src = &base[..job + tail];
+            let r = reference_stream_params(src, p, false);
+            let o = super::compress_stream_params(src, p, super::Libzstd::V1_5_7).expect("valid parameters");
+            assert_eq!(o, r, "{p:?} trailing tail={tail}");
+        }
+    }
+}
+
+/// On one thread a frame past the limit is given up (`None`); at a limit of its size it is the
+/// frame of [`super::compress_stream`].
+#[test]
+fn limited_streams_stop_past_the_limit() {
+    let v = super::Libzstd::V1_5_7;
+    let src = sample(3, 3 << 20, 5);
+    let frame = super::compress_stream(&src, 3, v).expect("supported level");
+    assert_eq!(super::compress_stream_threads(&src, 3, v, (1, frame.len())).as_deref(), Some(&frame[..]));
+    assert_eq!(super::compress_stream_threads(&src, 3, v, (1, frame.len() - 1)), None);
+    assert_eq!(super::compress_stream_threads(&src, 3, v, (3, usize::MAX)).as_deref(), Some(&frame[..]));
 }
