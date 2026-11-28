@@ -3,7 +3,14 @@
 # an empty binary). Usage: research/tools/sizecheck/check.sh   (exit 1 if over budget)
 set -e
 cd "$(dirname "$0")"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(cd ../../.. && pwd -P)/target/sizecheck}
+ROOT="$(cd ../../.. && pwd -P)"
+LOGICAL="$(cd ../../.. && pwd -L)"
+REMAP="--remap-path-prefix=$ROOT=ndelta"
+if [ "$LOGICAL" != "$ROOT" ]; then
+  REMAP="$REMAP --remap-path-prefix=$LOGICAL=ndelta"
+fi
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP"
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/sizecheck}
 size() { cargo build -q --release $1 && stat -c%s "$CARGO_TARGET_DIR/release/ndelta-sizecheck"; }
 empty=$(size "")
 full=$(( $(size "--features encoder") - empty ))
