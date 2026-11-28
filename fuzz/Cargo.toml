@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ndelta = { path = "../crates/ndelta" }
+# `research`: the IDAT step counter the container target checks.
+ndelta = { path = "../crates/ndelta", features = ["research"] }
 ndelta-deflate = { path = "../crates/ndelta-deflate" }
 miniz_oxide = "0.9"
 ndelta-xz = { path = "../crates/ndelta-xz" }
@@ -90,6 +91,13 @@ bench = false
 [[bin]]
 name = "chain"
 path = "fuzz_targets/chain.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "memory"
+path = "fuzz_targets/memory.rs"
 test = false
 doc = false
 bench = false

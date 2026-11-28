@@ -1,6 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+
+#[path = "oracle.rs"]
+mod oracle;
 use std::sync::OnceLock;
 
 /// A base holding a gzip member, so that container deltas expand it.
@@ -656,10 +659,11 @@ fn prose_base() -> &'static [u8] {
 /// Decoding against a base the decoder may change must agree with decoding against a copy,
 /// and leave the base as it was.
 fn check_in_place(base: &[u8], data: &[u8]) {
-    if let Ok(whole) = ndelta::decode_with(base, data, ndelta::DecodeOptions::default().max_output(1 << 24)) {
+    let opts = ndelta::DecodeOptions::default().max_output(1 << 24).max_memory(Some(32 << 20));
+    if let Ok(whole) = ndelta::decode_with(base, data, opts) {
         let mut owned = base.to_vec();
         let mut out = Vec::new();
-        ndelta::decode_stream_mut(&mut owned, data, &mut out, ndelta::DecodeOptions::default()).unwrap();
+        ndelta::decode_stream_mut(&mut owned, data, &mut out, opts).unwrap();
         assert!(out == whole, "decode_stream_mut differs");
         assert!(owned == base, "decode_stream_mut changed the base");
     }
@@ -675,20 +679,46 @@ fuzz_target!(|data: &[u8]| {
     // The streaming decoder (the CLI's path) must agree with the in-memory one, under the same
     // limit: unlimited, a delta of a few bytes may ask for gigabytes of room (by design; 68 bytes
     // asked for 9.6 GB, regress/decode/oom-f01feff7...).
-    match ndelta::decode_with(&base, data, ndelta::DecodeOptions::default().max_output(1 << 24)) {
+    let opts = ndelta::DecodeOptions::default()
+        .max_output(1 << 24)
+        .max_memory(Some(32 << 20))
+        .xz_memory(Some(16 << 20));
+    match ndelta::decode_with(&base, data, opts) {
         Ok(whole) => {
             let mut streamed = Vec::new();
-            ndelta::decode_stream(&base, data, &mut streamed, ndelta::DecodeOptions::default().max_output(1 << 24)).unwrap();
+            ndelta::decode_stream(&base, data, &mut streamed, opts).unwrap();
             assert!(streamed == whole, "decode_stream differs");
         }
         Err(ndelta::Error::TooLarge) => {}
-        Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink(), ndelta::DecodeOptions::default().max_output(1 << 24)).is_err()),
+        Err(_) => assert!(ndelta::decode_stream(&base, data, std::io::sink(), opts).is_err()),
     }
-    let _ = ndelta::decode_with(b"", data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(gzip_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(png_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(xz_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(arm64_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let tight = ndelta::DecodeOptions::default()
+        .max_output(1 << 20)
+        .max_memory(Some(256 << 10))
+        .xz_memory(Some(1 << 20))
+        .threads(2);
+    // Within the memory contract on one thread and on two, and the same result (the bases'
+    // streams expand to less than 4 MiB).
+    let bounded = |base: &[u8]| {
+        let sizes = (base.len(), 4 << 20, data.len(), 1 << 20);
+        let one = oracle::within("decode", (256 << 10, 1), sizes, || ndelta::decode_with(base, data, tight.threads(1)));
+        let two = oracle::within("decode", (256 << 10, 2), sizes, || ndelta::decode_with(base, data, tight));
+        assert!(one == two, "tight limits: 1 and 2 threads differ");
+    };
+    bounded(&base);
+    if let Ok(whole) = ndelta::decode_with(&base, data, tight) {
+        let mut streamed = Vec::new();
+        ndelta::decode_stream(&base, data, &mut streamed, tight).unwrap();
+        assert!(streamed == whole, "tight decode_stream differs");
+    }
+    bounded(b"");
+    let _ = ndelta::decode_with(b"", data, opts);
+    let _ = ndelta::decode_with(gzip_base(), data, opts);
+    bounded(gzip_base());
+    let _ = ndelta::decode_with(png_base(), data, opts);
+    bounded(png_base());
+    bounded(xz_base());
+    let _ = ndelta::decode_with(arm64_base(), data, opts);
     check_in_place(arm64_exec_base(), data);
     check_in_place(pe_base(), data);
     check_in_place(rela_base(), data);
@@ -697,16 +727,19 @@ fuzz_target!(|data: &[u8]| {
     check_in_place(unwind_base(), data);
     check_in_place(addends_base(), data);
     check_in_place(call_sites_base(), data);
+    bounded(call_sites_base());
     check_in_place(macho_call_sites_base(), data);
     check_in_place(macho_unwind_base(), data);
     check_in_place(pe_unwind_base(), data);
-    let _ = ndelta::decode_with(dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(zip_dex_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(dex_base(), data, opts);
+    let _ = ndelta::decode_with(zip_dex_base(), data, opts);
     // A zip of eight deflated entries and a stored one full of gzip signatures whose names end
     // only after it: skip lists (container scan flag 256) name its candidates (seeds `skips-*`,
     // made against it).
-    let _ = ndelta::decode_with(include_bytes!("../bases/skips.zip"), data, ndelta::DecodeOptions::default().max_output(1 << 24));
-    let _ = ndelta::decode_with(prose_base(), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let _ = ndelta::decode_with(include_bytes!("../bases/skips.zip"), data, opts);
+    let _ = ndelta::decode_with(prose_base(), data, opts);
     // A TrueType font (the font layer's v2 glyph maps: seeds fuzz/corpus/decode/font-v2-*).
-    let _ = ndelta::decode_with(include_bytes!("../../crates/ndelta/tests/data/golden/font-v2-base.ttf"), data, ndelta::DecodeOptions::default().max_output(1 << 24));
+    let font = include_bytes!("../../crates/ndelta/tests/data/golden/font-v2-base.ttf");
+    let _ = ndelta::decode_with(font, data, opts);
+    bounded(font);
 });

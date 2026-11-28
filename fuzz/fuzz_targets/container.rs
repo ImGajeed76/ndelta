@@ -2,6 +2,9 @@
 
 use libfuzzer_sys::fuzz_target;
 
+#[path = "oracle.rs"]
+mod oracle;
+
 fn crc32(data: &[u8]) -> u32 {
     let mut c = u32::MAX;
     for &b in data {
@@ -121,10 +124,28 @@ fuzz_target!(|data: &[u8]| {
     let target = [wrap(&new, b % 100, zip, *kind), b"tail".to_vec()].concat();
     for level in [1, 3, 5] {
         let delta = ndelta::encode_with(&base, &target, ndelta::Options::level(level).threads(2));
+        // The scan reads each IDAT chunk of the base a bounded number of times (linear in it).
+        ndelta::reset_idat_steps();
         assert_eq!(
             ndelta::decode(&base, &delta).as_deref(),
             Ok(target.as_slice()),
             "level {level}"
         );
+        let steps = ndelta::take_idat_steps();
+        assert!(steps <= 2 * base.len() + 16, "level {level}: {steps} IDAT steps for a base of {}", base.len());
+        // Under tight memory limits: the same result on 1 and 2 threads, the new container or
+        // TooLarge (never Corrupt), within the contract (the base's stream expands to `old`).
+        for m in [16 << 10, 128 << 10, 4 << 20] {
+            let tight = ndelta::DecodeOptions::default().max_memory(Some(m)).xz_memory(Some(1 << 20));
+            let sizes = (base.len(), old.len(), delta.len(), target.len());
+            let r1 = oracle::within("container", (m, 1), sizes, || ndelta::decode_with(&base, &delta, tight.threads(1)));
+            let r2 = oracle::within("container", (m, 2), sizes, || ndelta::decode_with(&base, &delta, tight.threads(2)));
+            assert_eq!(r1, r2, "level {level}, max_memory {m}: 1 and 2 threads differ");
+            match r2 {
+                Ok(out) => assert_eq!(out, target, "level {level}, max_memory {m}"),
+                Err(ndelta::Error::TooLarge) => {}
+                Err(e) => panic!("level {level}, max_memory {m}: {e:?}"),
+            }
+        }
     }
 });
