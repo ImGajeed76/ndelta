@@ -1304,6 +1304,7 @@ fn packaged() -> bool {
 #[test]
 fn container_scan_bits_name_their_entries() {
     if packaged() {
+        eprintln!("skipping container_scan_bits_name_their_entries: tests/data/frozen is excluded from packaged crate");
         return;
     }
     // Frozen case corrections-kind-5.hand: scan flags 16, one kind 5 entry.
@@ -1325,6 +1326,7 @@ fn container_scan_bits_name_their_entries() {
 #[test]
 fn class_map_runs_are_as_the_encoder_merges_them() {
     if packaged() {
+        eprintln!("skipping class_map_runs_are_as_the_encoder_merges_them: tests/data/frozen is excluded from packaged crate");
         return;
     }
     // Frozen case jar.L3: filter 5, one pair (k 0, kind 1), a table of 88 bytes and 43 runs, the
@@ -1376,6 +1378,7 @@ fn zlib_recipes_are_among_the_encoders() {
 #[test]
 fn skip_lists_are_as_the_encoder_writes_them() {
     if packaged() {
+        eprintln!("skipping skip_lists_are_as_the_encoder_writes_them: tests/data/frozen is excluded from packaged crate");
         return;
     }
     // Frozen case zip-skipped.L3: its skip list `02 00` (form 0, candidate 0 kept).
@@ -1769,6 +1772,7 @@ fn words_past_a_segment_end_are_refused() {
 #[test]
 fn font_v2_glyph_map_run_overflow_is_corrupt() {
     if packaged() {
+        eprintln!("skipping font_v2_glyph_map_run_overflow_is_corrupt: tests/data/golden is excluded from packaged crate");
         return;
     }
     let base = std::fs::read(format!("{}/tests/data/golden/font-v2-base.ttf", env!("CARGO_MANIFEST_DIR"))).unwrap();

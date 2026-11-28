@@ -40,16 +40,23 @@ fn levels_above_the_default_are_never_larger() {
     assert!(size(2) <= size(1) || size(2) == size(0), "{} {} {}", size(0), size(1), size(2));
 }
 
+#[cfg(feature = "std")]
+fn packaged() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml.orig").exists()
+}
+
 /// Every saved fuzzer regression seed in `fuzz/regress/` replays cleanly without panicking
 /// (and round-trip/history seeds decode back identically).
 #[cfg(feature = "std")]
 #[test]
 fn fuzz_regress_seeds_pass() {
     use ndelta::Version;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regress");
-    if !root.is_dir() {
+    if packaged() {
+        eprintln!("skipping fuzz_regress_seeds_pass: fuzz/regress is excluded from packaged crate");
         return;
     }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regress");
+    assert!(root.is_dir(), "missing fuzz/regress at {}", root.display());
     let seeds = |sub: &str| -> Vec<(String, Vec<u8>)> {
         let mut out: Vec<_> = std::fs::read_dir(root.join(sub))
             .unwrap()

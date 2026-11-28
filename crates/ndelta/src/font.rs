@@ -1072,7 +1072,7 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>, threads: usize) -
                 } else {
                     let stop = runs.get(next).map_or(glyphs, |r| r.0);
                     let shift = out.len() - start;
-                    let more = glyphs_back_parallel(&mut readers, stop - i, min_run, glyf_len, &mut out, threads)?;
+                    let more = glyphs_back_parallel(&mut readers, stop - i, min_run, glyf_len - shift, &mut out, threads)?;
                     offsets.extend(more.into_iter().map(|x| x + shift));
                     i = stop;
                 }

@@ -390,6 +390,7 @@ impl Anchors<'_> {
             }
             Some(())
         };
+        let (mut cached_bo, mut base_methods) = (None, Vec::new());
         for ([bo_u32, no_u32, kind], weight) in seen {
             let (Ok(bo), Ok(no)) = (usize::try_from(bo_u32), usize::try_from(no_u32)) else {
                 continue;
@@ -398,8 +399,13 @@ impl Anchors<'_> {
                 keyed.clear();
                 class_methods(new, no, |m, code, _, _| keyed.push((u64::from(m), code)));
                 keyed.sort_unstable();
-                class_methods(base, bo, |m, code, _, _| {
-                    let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { return };
+                if cached_bo != Some(bo) {
+                    base_methods.clear();
+                    class_methods(base, bo, |m, code, _, _| base_methods.push((m, code)));
+                    cached_bo = Some(bo);
+                }
+                for &(m, code) in &base_methods {
+                    let Some(to) = maps.get(METHOD, m).and_then(|m| find(&keyed, u64::from(m))) else { continue };
                     if code != 0 && to != 0 {
                         self.pair(Some(code), Some(to), weight);
                         if let (Some(code), Some(to)) = (
@@ -409,7 +415,7 @@ impl Anchors<'_> {
                             self.at(code, to, weight);
                         }
                     }
-                });
+                }
             } else {
                 self.lists(u32_at(base, bo), u32_at(new, no), 0, weight);
                 keyed.clear();

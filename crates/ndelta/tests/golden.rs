@@ -998,6 +998,10 @@ fn golden(name: &str) -> PathBuf {
 /// still verify round-trip decoding.
 fn check(name: &str, delta: &[u8]) -> Vec<u8> {
     if packaged() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!("skipping golden corpus byte comparisons in golden.rs: tests/data/golden is excluded from packaged crate");
+        });
         return delta.to_vec();
     }
     let path = golden(name);
@@ -1054,6 +1058,7 @@ fn stored_layer_deltas_decode_and_are_written_again() {
 #[test]
 fn stored_go_level5_delta_without_the_table_decodes() {
     if packaged() {
+        eprintln!("skipping stored_go_level5_delta_without_the_table_decodes: tests/data/golden is excluded from packaged crate");
         return;
     }
     let (_, base, new) = layer_cases().into_iter().find(|c| c.0 == "go-functab").unwrap();
@@ -1066,6 +1071,7 @@ fn stored_go_level5_delta_without_the_table_decodes() {
 #[test]
 fn retired_filters_are_refused() {
     if packaged() {
+        eprintln!("skipping retired_filters_are_refused: tests/data/golden is excluded from packaged crate");
         return;
     }
     let (_, base, _) = layer_cases().into_iter().find(|c| c.0 == "dex").unwrap();

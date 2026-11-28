@@ -37,6 +37,7 @@ fn missing_feature_errors_match_disabled_features() {
     }
 
     if packaged() {
+        eprintln!("skipping missing_feature_errors_match_disabled_features: tests/data/frozen and tests/data/golden are excluded from packaged crate");
         return;
     }
 
@@ -188,10 +189,14 @@ fn encode_matches_std_golden_deltas_without_std() {
         if i % 8 < 4 { ((i / 8) >> (8 * (i % 8))) as u8 } else { (bstate2 >> 56) as u8 }
     }));
 
+    let is_packaged = packaged();
+    if is_packaged {
+        eprintln!("skipping golden delta comparison in encode_matches_std_golden_deltas_without_std: tests/data/golden is excluded from packaged crate");
+    }
     for (name, base, new) in [("edits", &text_base, &text_edits), ("binary", &bin_base, &bin_new)] {
         for level in 0..=5 {
             let delta = ndelta::encode_with(base, new, ndelta::Options::level(level).threads(1));
-            if !packaged() {
+            if !is_packaged {
                 let stored = golden(&format!("{name}-{level}.delta"));
                 assert_eq!(delta, stored, "{name}-{level}: no_std/feature-subset delta diverged from std golden");
             }

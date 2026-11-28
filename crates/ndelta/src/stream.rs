@@ -1346,8 +1346,8 @@ fn undo_in_order(
                         #[cfg(test)]
                         let panic_on = TEST_WORKER_PANIC.get();
                         scope.spawn(move || {
-                            let _threads = crate::ThreadsScope::new(asked);
                             let _guard = PanicGuard(&results);
+                            let _threads = crate::ThreadsScope::new(asked);
                             loop {
                                 let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
                                 let Ok(k) = job else { break };
@@ -1710,9 +1710,9 @@ fn decode_in_order<'a>(
                             #[cfg(test)]
                             let panic_on = TEST_WORKER_PANIC.get();
                             scope.spawn(move || {
+                                let _guard = PanicGuard(&results);
                                 let _threads = crate::ThreadsScope::new(asked);
                                 let _scope = release.then(crate::ReleaseScope::new);
-                                let _guard = PanicGuard(&results);
                                 loop {
                                     let job = queue
                                         .lock()

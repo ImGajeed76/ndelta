@@ -1,5 +1,6 @@
-//! Dedicated single-test binary measuring exact heap allocations under `DecodeOptions::max_output`
-//! without cross-test noise from parallel tests (release review 1 RB-2).
+//! Dedicated counting-allocator integration test binary measuring exact heap allocations under
+//! `DecodeOptions::max_output` and adversarial inputs, with tests serialized via `SERIAL` to avoid
+//! cross-test noise (release review 1 RB-2, SF-1, SF-2, NIT-2).
 
 #![cfg(all(feature = "std", feature = "containers"))]
 #![allow(clippy::unwrap_used)]
@@ -23,14 +24,14 @@ fn record_live(live: usize) {
     }
 }
 
-#[allow(dead_code)]
-fn reset_peak() {
-    PEAK_BYTES.store(LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+fn reset_peak() -> usize {
+    let baseline = LIVE_BYTES.load(Ordering::Relaxed);
+    PEAK_BYTES.store(baseline, Ordering::Relaxed);
+    baseline
 }
 
-#[allow(dead_code)]
-fn peak_delta() -> usize {
-    PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(LIVE_BYTES.load(Ordering::Relaxed))
+fn peak_delta(baseline: usize) -> usize {
+    PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline)
 }
 
 // SAFETY: forwards directly to std::alloc::System while recording requested and peak live bytes.
@@ -332,9 +333,9 @@ fn jvm_remaps_bound_allocations_on_aliased_tables() {
 
     let base_jar = build_aliased_class_jar(false);
     let new_jar = build_aliased_class_jar(true);
-    reset_peak();
+    let base = reset_peak();
     let delta = ndelta::encode_with(&base_jar, &new_jar, ndelta::Options::level(5).threads(1));
-    let peak_jar = peak_delta();
+    let peak_jar = peak_delta(base);
     assert_eq!(ndelta::decode(&base_jar, &delta).unwrap(), new_jar);
     assert!(
         peak_jar < 32 << 20,
@@ -344,12 +345,12 @@ fn jvm_remaps_bound_allocations_on_aliased_tables() {
 
     let base_dex = build_aliased_dex(false);
     let new_dex = build_aliased_dex(true);
-    reset_peak();
+    let base = reset_peak();
     let delta = ndelta::encode_with(&base_dex, &new_dex, ndelta::Options::level(5).threads(1));
-    let peak_enc = peak_delta();
-    reset_peak();
+    let peak_enc = peak_delta(base);
+    let base = reset_peak();
     let back = ndelta::decode(&base_dex, &delta).unwrap();
-    let peak_dec = peak_delta();
+    let peak_dec = peak_delta(base);
     assert_eq!(back, new_dex);
     assert!(
         peak_enc < 32 << 20,
@@ -363,6 +364,18 @@ fn jvm_remaps_bound_allocations_on_aliased_tables() {
     );
 }
 
+/// Self-check (SF-1): `peak_delta` must subtract the pre-call baseline, not post-call live bytes,
+/// so a retained 16 MiB allocation is caught even while still alive.
+#[test]
+fn peak_delta_measures_retained_allocations() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = reset_peak();
+    let retained = std::hint::black_box(vec![1u8; 16 << 20]);
+    let peak = peak_delta(base);
+    assert!(peak >= 16 << 20, "peak_delta hid retained 16 MiB buffer: got {peak}");
+    drop(retained);
+}
+
 /// Release review 1 SF-2: an untrusted declared uncompressed size (in `inflate_sized` or a ZIP
 /// header) must not cause an upfront multi-megabyte allocation before reading any deflate bits.
 #[test]
@@ -371,9 +384,9 @@ fn inflate_sized_caps_upfront_reservation_on_declared_size() {
 
     // 64 KiB of reserved deflate block type 3 (0x06) fails on bit 0, yet declares 64 MiB.
     let bad = vec![0x06u8; 64 << 10];
-    reset_peak();
+    let base = reset_peak();
     let res = ndelta_deflate::inflate::inflate_sized(&bad, 64 << 20, 64 << 20);
-    let peak = peak_delta();
+    let peak = peak_delta(base);
     assert_eq!(res, Err(ndelta_deflate::Error::Corrupt));
     assert!(peak < 4 << 20, "inflate_sized allocated {peak} live bytes before failing on bit 0");
 
@@ -388,9 +401,9 @@ fn inflate_sized_caps_upfront_reservation_on_declared_size() {
     zip.extend_from_slice(&bad);
     let mut zip2 = zip.clone();
     zip2[zip.len() - 1] ^= 1;
-    reset_peak();
+    let base = reset_peak();
     let delta = ndelta::encode_with(&zip, &zip2, ndelta::Options::level(3).threads(1));
-    let peak_zip = peak_delta();
+    let peak_zip = peak_delta(base);
     assert_eq!(ndelta::decode(&zip, &delta).unwrap(), zip2);
     assert!(peak_zip < 16 << 20, "zip scan allocated {peak_zip} live bytes on a 64 KiB invalid entry");
 }
@@ -475,9 +488,9 @@ fn font_decode_v2_checks_glyf_len_per_glyph() {
     delta.extend_from_slice(&inner);
 
     assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new_len));
-    reset_peak();
+    let baseline = reset_peak();
     let res = ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::new().max_output(new_len));
-    let peak = peak_delta();
+    let peak = peak_delta(baseline);
     assert_eq!(res, Err(ndelta::Error::Corrupt));
     assert!(
         peak < 1 << 20,
