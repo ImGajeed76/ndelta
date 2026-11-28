@@ -923,12 +923,20 @@ impl DecodeOptions {
     /// of a history it needs) with [`Error::TooLarge`], before doing their work: for deltas from
     /// untrusted sources, as a few bytes of delta can describe gigabytes.
     ///
+    /// For container deltas, a finite limit also bounds the expanded inner buffer (the new data's
+    /// raw parts, uncompressed stream plain text, and rebuild metadata) to what the base's own
+    /// streams expand to plus `32 * bytes`, returning [`Error::TooLarge`] before allocating if the
+    /// inner delta declares more. Leaving `max_output` unset (`usize::MAX`) accepts any valid
+    /// container delta regardless of expansion ratio.
+    ///
     /// The limit bounds the output, not the time. Decoding takes about as long as the output is
     /// large, except where the delta has the decoder compress data again as the tool that made
     /// it did: zstd frames of that tool's high levels and xz streams at a few MB/s (deflate
     /// faster). So a delta near a limit of gigabytes can keep a decoder busy for minutes. The
-    /// memory beyond the output is the decoder's tables (a few MB at levels 4-6) and, after a
-    /// history, the versions it rebuilds (each within the limit).
+    /// memory beyond the output is the decoder's tables (a few MB at levels 4-6), the fixed
+    /// compressor tables of any non-empty xz or zstd stream the delta rebuilds (see
+    /// [`Self::xz_memory`]), and, after a history, the versions it rebuilds (each within the
+    /// limit).
     #[must_use]
     pub const fn max_output(self, bytes: usize) -> Self {
         Self { max_output: bytes, ..self }

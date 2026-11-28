@@ -2608,7 +2608,7 @@ pub(crate) fn decode(
     let skips = if scan.skips { read_skips(delta, &mut pos, base, scan)? } else { Vec::new() };
     let body = delta.get(pos..).ok_or(Error::Truncated)?;
     crate::layers::check_inner(crate::layers::Kind::Container, body)?;
-    decode_body(base, (scan, new_len, &manifest, &skips), body, remaps)
+    decode_body(base, (scan, new_len, &manifest, &skips), body, limit, remaps)
 }
 
 /// The inner delta of a container delta, its header read without the base (the skip list's
@@ -2678,56 +2678,15 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
     Ok(manifest)
 }
 
-/// Validates `manifest` against `new_len` and `scan`, returning `(stream_budget, corrections_len,
-/// body_limit)`: the output bytes left for rebuilt streams + tail, the total rebuilding metadata
-/// bytes, and the maximum valid decoded inner body length.
-fn manifest_bounds(scan: Scan, new_len: usize, manifest: &[Entry]) -> Result<(usize, usize, usize), Error> {
-    let (_, max_plain) = limits(scan);
-    let (mut gaps, mut min_streams, mut total_plain, mut corrections_len) = (0usize, 0usize, 0usize, 0usize);
-    let (mut has_xz, mut has_zstd) = (false, false);
-    for &(gap, kind, plain, correction) in manifest {
-        gaps = gaps.checked_add(gap).ok_or(Error::Corrupt)?;
-        min_streams = min_streams.checked_add(kind.min_stream_len()).ok_or(Error::Corrupt)?;
-        total_plain = total_plain.checked_add(plain).ok_or(Error::Corrupt)?;
-        corrections_len = corrections_len.checked_add(correction).ok_or(Error::Corrupt)?;
-        has_xz |= kind == Kind::Xz;
-        has_zstd |= kind == Kind::Zstd;
-    }
-    let stream_budget = new_len.checked_sub(gaps).ok_or(Error::Corrupt)?;
-    if min_streams > stream_budget {
-        return Err(Error::Corrupt);
-    }
-    // Plain text cannot exceed the format's maximum expansion of the compressed bytes available
-    // (RFC 1951 deflate: 1032:1; zstd RLE: 128 KiB / 4 B; xz/LZMA2: 2 MiB / 5 B after 32 B framing),
-    // nor the scan's cap; rebuilding metadata stays proportional to the streams it replaces.
-    let plain_cap = if has_xz {
-        (stream_budget.saturating_sub(32) / 5).saturating_mul(2 << 20).max(stream_budget)
-    } else if has_zstd {
-        stream_budget.saturating_mul(32_768)
-    } else {
-        stream_budget.saturating_mul(1032)
-    }
-    .min(max_plain);
-    let corr_cap = stream_budget.saturating_mul(2).saturating_add(manifest.len().saturating_mul(64));
-    if total_plain > plain_cap || corrections_len > corr_cap {
-        return Err(Error::Corrupt);
-    }
-    let body_limit = (new_len - min_streams)
-        .checked_add(total_plain)
-        .and_then(|n| n.checked_add(corrections_len))
-        .ok_or(Error::Corrupt)?
-        .min(max_plain.saturating_add(new_len));
-    Ok((stream_budget, corrections_len, body_limit))
-}
-
 /// [`decode`] after the header: `body` is the inner delta.
 fn decode_body(
     base: &[u8],
     (scan, new_len, manifest, skips): (Scan, usize, &[Entry], &[core::ops::Range<usize>]),
     body: &[u8],
+    limit: usize,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
-    let (stream_budget, corrections_len, body_limit) = manifest_bounds(scan, new_len, manifest)?;
+    const CONTAINER_EXPAND: usize = 32;
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
     let xz_memory = crate::asked_xz_memory();
@@ -2744,8 +2703,19 @@ fn decode_body(
         let remapped = maps.remap(&base_plain[range.clone()]);
         base_plain[range].copy_from_slice(&remapped);
     }
-    let body = crate::decode_one_mut(&mut base_plain, body, body_limit)
-        .map_err(|e| if e == Error::TooLarge { Error::Corrupt } else { e })?;
+    // Under `DecodeOptions::max_output(L)`, bound the decoded expanded-new-data buffer (raw gaps,
+    // stream plain text, and rebuild metadata) by what `base`'s real streams already expand to plus
+    // `32 * L`, returning `TooLarge` before allocating. Without a limit, accept any valid v1 delta.
+    let body_limit = if limit == usize::MAX {
+        usize::MAX
+    } else {
+        base_plain.len().saturating_add(limit.saturating_mul(CONTAINER_EXPAND))
+    };
+    let body = crate::decode_one_mut(&mut base_plain, body, body_limit)?;
+    let corrections_len = manifest
+        .iter()
+        .try_fold(0usize, |sum, &(_, _, _, c)| sum.checked_add(c))
+        .ok_or(Error::Corrupt)?;
     let split = body
         .len()
         .checked_sub(corrections_len)
@@ -2774,11 +2744,18 @@ fn decode_body(
     // What the body does not hold, the raw parts and the PNG chunks' framing (12 bytes a chunk),
     // fits in the declared length before any stream is rebuilt (review 2, finding 2: a piece of
     // 2^60 empty chunks asked for that much, and many pieces for the output limit each).
-    let least = pieces.iter().try_fold(split - at, |sum, p| sum.checked_add(p.0.len())?.checked_add(png_framing(p.1, &body[p.3.clone()], new_len)));
-    if least.is_none_or(|n| n > new_len) {
+    let (raw_len, least) = pieces
+        .iter()
+        .try_fold((split - at, split - at), |(raw, sum), p| {
+            let raw = raw.checked_add(p.0.len())?;
+            let sum = sum.checked_add(p.0.len())?.checked_add(png_framing(p.1, &body[p.3.clone()], new_len))?;
+            Some((raw, sum))
+        })
+        .ok_or(Error::Corrupt)?;
+    if least > new_len {
         return Err(Error::Corrupt);
     }
-    let budget = core::sync::atomic::AtomicUsize::new(stream_budget - (split - at));
+    let budget = core::sync::atomic::AtomicUsize::new(new_len - raw_len);
     let streams = parallel_map(&pieces, threads, |(_, kind, plain, these)| {
         use core::sync::atomic::Ordering::Relaxed;
         let left = budget.load(Relaxed);

@@ -143,6 +143,9 @@ fn overlap(p: &Params) -> usize {
 /// after `until` are left out (for [`stream_starts_as`]).
 fn compress_job(src: &[u8], (prefix, begin, end, last): (usize, usize, usize, bool), params: Params, version: Libzstd, header: usize, out: &mut Vec<u8>, until: usize) {
     const CHUNK: usize = 4 << 17;
+    if begin >= end.min(until) {
+        return;
+    }
     let mut ms = MatchState::new(params);
     ms.v156 = version == Libzstd::V1_5_6;
     let mut blocks = Blocks::new(params.strategy, false);
@@ -253,7 +256,7 @@ pub fn compress_after(prefix: &[u8], src: &[u8], level: i32) -> Option<Vec<u8>> 
     let mut concat = Vec::with_capacity(total);
     concat.extend_from_slice(prefix);
     concat.extend_from_slice(src);
-    let mut out = Vec::with_capacity(src.len() / 3 + 64);
+    let mut out = Vec::with_capacity((src.len() / 3 + 64).min(1 << 20));
     frame::header(&mut out, params.window_log, Some(src.len() as u64), false);
     if src.is_empty() {
         out.extend_from_slice(&[1, 0, 0]);
@@ -286,7 +289,7 @@ fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
 }
 
 fn stream_threads(src: &[u8], params: Params, version: Libzstd, threads: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() / 3 + 64);
+    let mut out = Vec::with_capacity((src.len() / 3 + 64).min(1 << 20));
     // With nothing read before the end, the size is known: zero.
     frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
     let header = out.len();

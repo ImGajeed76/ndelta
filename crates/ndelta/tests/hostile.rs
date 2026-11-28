@@ -280,7 +280,7 @@ fn container_respects_max_output_and_manifest_bounds() {
         }
         delta.extend_from_slice(&path_a_inner);
         for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(64)) {
-            assert_eq!(r, Err(ndelta::Error::Corrupt), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
+            assert_eq!(r, Err(ndelta::Error::TooLarge), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
         }
     }
 
@@ -299,6 +299,83 @@ fn container_respects_max_output_and_manifest_bounds() {
         delta.extend_from_slice(&body);
         for r in every(b"", &delta, ndelta::DecodeOptions::default().max_output(2 * pieces)) {
             assert_eq!(r, Err(ndelta::Error::Corrupt));
+        }
+    }
+}
+
+/// Valid mixed `Kind::Xz` + deflate container deltas decode cleanly, and FORMAT.md's check order
+/// (`Truncated` from the inner delta, `UnsupportedVersion` from reserved extra values) is kept.
+#[cfg(feature = "containers")]
+#[test]
+fn container_v1_conformance_and_error_order() {
+    // Valid 36-byte mixed container: 32-byte empty Kind::Xz + 4-byte raw deflate expanding to
+    // 259 zero bytes (Kind::Corrected). Must decode both unlimited and at exact max_output(36).
+    #[cfg(all(feature = "xz", feature = "corrections"))]
+    {
+        let xz_empty = ndelta_xz::encode(b"", ndelta_xz::Params { level: 6, extreme: false, check: 4, block_size: 0 }).unwrap();
+        assert_eq!(xz_empty.len(), 32);
+        let raw_deflate = [0x63u8, 0x18, 0x05, 0x00];
+        let corr = ndelta_deflate::correct::corrections(&raw_deflate, 1024).unwrap();
+        let expected = [xz_empty.as_slice(), &raw_deflate].concat();
+        assert_eq!(expected.len(), 36);
+
+        let mut inner_plain = vec![0u8; 259];
+        inner_plain.extend_from_slice(&[6, 4, 0]);
+        inner_plain.extend_from_slice(&corr);
+        let body = ndelta::encode_with(b"", &inner_plain, ndelta::Options::level(1));
+
+        let mut delta = vec![0x40, 16]; // Scan::CORRECT; Kind::Xz needs no scan flag.
+        for v in [36u64, 2, 0, 1, 0, 3, 0, 5, 259, corr.len() as u64] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&body);
+        for opts in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(36)] {
+            assert_eq!(ndelta::decode_with(b"", &delta, opts).as_deref(), Ok(expected.as_slice()));
+            for r in every(b"", &delta, opts) {
+                assert_eq!(r, Ok(expected.len() as u64));
+            }
+        }
+    }
+
+    // f2a_trunc: huge declared plain with a 1-byte truncated inner delta [0x50] -> Truncated
+    // per FORMAT.md check order (inner delta checked before manifest plain/extra bounds).
+    let f2a_cases: &[(u64, u64)] = &[
+        (8, 3),
+        #[cfg(feature = "xz")]
+        (0, 1),
+    ];
+    for &(flags, kind) in f2a_cases {
+        let mut f2a = vec![0x40];
+        varint(&mut f2a, flags);
+        for v in [64u64, 1, 0, kind, 1u64 << 30, 0] {
+            varint(&mut f2a, v);
+        }
+        f2a.push(0x50);
+        for opts in [ndelta::DecodeOptions::default(), ndelta::DecodeOptions::default().max_output(64)] {
+            for r in every(b"", &f2a, opts) {
+                assert_eq!(r, Err(ndelta::Error::Truncated));
+            }
+        }
+    }
+
+    // f2c_unsup: large declared plain with Kind::Zstd extra holding reserved libzstd release 99
+    // -> UnsupportedVersion unlimited (per FORMAT.md), TooLarge under tight max_output(64).
+    #[cfg(feature = "zstd")]
+    {
+        let plain_len = 100_000usize;
+        let mut inner_plain = vec![0u8; plain_len];
+        inner_plain.extend_from_slice(&[3, 99]);
+        let body = ndelta::encode_with(b"", &inner_plain, ndelta::Options::level(1));
+        let mut f2c = vec![0x40, 64]; // Scan::ZSTD
+        for v in [64u64, 1, 0, 9, plain_len as u64, 2] {
+            varint(&mut f2c, v);
+        }
+        f2c.extend_from_slice(&body);
+        for r in every(b"", &f2c, ndelta::DecodeOptions::default()) {
+            assert_eq!(r, Err(ndelta::Error::UnsupportedVersion));
+        }
+        for r in every(b"", &f2c, ndelta::DecodeOptions::default().max_output(64)) {
+            assert_eq!(r, Err(ndelta::Error::TooLarge));
         }
     }
 }

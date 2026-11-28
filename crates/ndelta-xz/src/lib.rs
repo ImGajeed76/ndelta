@@ -316,7 +316,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;
     let check = params.check;
-    let mut out = Vec::with_capacity(plain.len() / 3 + 64);
+    let mut out = Vec::with_capacity((plain.len() / 3 + 64).min(1 << 20));
     out.extend_from_slice(&HEADER_MAGIC);
     let flags = [0, check];
     out.extend_from_slice(&flags);

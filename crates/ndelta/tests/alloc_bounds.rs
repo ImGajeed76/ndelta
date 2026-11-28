@@ -112,11 +112,56 @@ fn container_max_output_bounds_heap_allocations() {
         let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
         let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(64).threads(1));
         let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
-        assert_eq!(r, Err(ndelta::Error::Corrupt), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
+        assert_eq!(r, Err(ndelta::Error::TooLarge), "flags={flags} new_len={new_len} plain={plain} corr={corr}");
         assert!(
             used < 64 << 10,
             "Path A allocated {used} bytes under max_output(64) for flags={flags} new_len={new_len} plain={plain} corr={corr}"
         );
+    }
+
+    // Kind::Xz (flags = 0) and Kind::Zstd (flags = 64) expansion bombs: 20- and 22-byte deltas
+    // claiming 12-180 MiB of plain text under small max_output must reject with TooLarge and
+    // < 64 KiB allocated before allocating the inner buffer.
+    let bomb_cases: &[(&str, u64, u64, u64, u64, u64)] = &[
+        #[cfg(feature = "xz")]
+        ("xz-20B", 0, 1, 64, 12 << 20, 3),
+        #[cfg(feature = "xz")]
+        ("xz-22B", 0, 1, 2600, 180 << 20, 3),
+        #[cfg(feature = "zstd")]
+        ("zstd-22B", 64, 9, 2600, 80 << 20, 2),
+    ];
+    for &(label, flags, kind, new_len, plain, extra) in bomb_cases {
+        let mut inner = vec![0x50];
+        varint(&mut inner, (plain + extra) << 1);
+        inner.extend_from_slice(&[0x00, 0x00, 0x03, 0x01]);
+        let mut delta = vec![0x40];
+        varint(&mut delta, flags);
+        for v in [new_len, 1, 0, kind, plain, extra] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&inner);
+        let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+        let r = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(usize::try_from(new_len).unwrap()).threads(1));
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        assert_eq!(r, Err(ndelta::Error::TooLarge), "{label}");
+        assert!(used < 64 << 10, "{label} allocated {used} bytes under max_output({new_len})");
+    }
+
+    // Empty Kind::Zstd at level 21 must not allocate MatchState tables (hundreds of MiB).
+    #[cfg(feature = "zstd")]
+    {
+        let expected = ndelta_zstd::compress_stream(b"", 21, ndelta_zstd::Libzstd::V1_5_7).unwrap();
+        let body = ndelta::encode_with(b"", &[21, 1], ndelta::Options::level(1));
+        let mut delta = vec![0x40, 64];
+        for v in [expected.len() as u64, 1, 0, 9, 0, 2] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&body);
+        let before = ALLOCATED_BYTES.load(Ordering::Relaxed);
+        let got = ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(64).threads(1)).unwrap();
+        let used = ALLOCATED_BYTES.load(Ordering::Relaxed) - before;
+        assert_eq!(got, expected);
+        assert!(used < 64 << 10, "empty zstd -21 allocated {used} bytes");
     }
 
     // Path B: 64 zero-plain Kind::Corrected pieces emitting empty stored deflate blocks.
