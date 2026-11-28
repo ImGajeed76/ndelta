@@ -108,10 +108,11 @@ mod usage {
             assert!(encode.contains(fact), "{fact}: {encode}");
         }
         let decode = stdout(&ndelta(&["decode", "--help"]));
-        for fact in ["--max-output SIZE", "--list FILE", "LINE: PATH: ERROR", "Examples:"] {
+        for fact in ["--max-output SIZE", "--max-memory SIZE", "--list FILE", "LINE: PATH: ERROR", "Examples:"] {
             assert!(decode.contains(fact), "{fact}: {decode}");
         }
-        assert!(stdout(&ndelta(&["info", "--help"])).contains("--json"));
+        let info = stdout(&ndelta(&["info", "--help"]));
+        assert!(info.contains("--json") && info.contains("--max-memory SIZE"), "{info}");
     }
 
     #[test]
@@ -154,9 +155,14 @@ mod usage {
         usage_error(&["decode", "a", "b", "-o"], "-o needs a path (- for stdout)", "ndelta decode --help");
         usage_error(&["decode", "--threads", "x", "a", "b"], "--threads: not a number: x", "ndelta decode --help");
         usage_error(&["decode", "--max-output", "3Q", "a", "b"], "--max-output: not a size: 3Q (bytes, or with K, M, G or T)", "ndelta decode --help");
+        usage_error(&["decode", "--max-memory", "3Q", "a", "b"], "--max-memory: not a size: 3Q (bytes, or with K, M, G or T)", "ndelta decode --help");
         usage_error(&["encode", "--stream=yes", "a", "b"], "--stream takes no value", "ndelta encode --help");
         usage_error(&["decode", "-", "b"], "BASE must be a file, not stdin", "ndelta decode --help");
-        usage_error(&["decode", "--list", "x", "a"], "--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] --list FILE", "ndelta decode --help");
+        usage_error(
+            &["decode", "--list", "x", "a"],
+            "--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] [--max-memory SIZE] --list FILE",
+            "ndelta decode --help",
+        );
         usage_error(&["completions", "tcsh"], "completions for bash, zsh or fish, not 'tcsh'", "ndelta --help");
         // 32-bit builds take index tables up to 2^26 positions.
         let bits = if cfg!(target_pointer_width = "64") { "16 to 30" } else { "16 to 26" };
@@ -177,7 +183,7 @@ mod usage {
             let o = ndelta(&["completions", shell]);
             ok(&o);
             let script = stdout(&o);
-            assert!(script.contains("encode") && script.contains("max-output"), "{shell}: {script}");
+            assert!(script.contains("encode") && script.contains("max-output") && script.contains("max-memory"), "{shell}: {script}");
             if shell == "fish" {
                 assert!(script.contains("-s 0") && script.contains("-s 6"), "{shell}: {script}");
             } else {
@@ -390,7 +396,7 @@ mod streams {
         ok(&ndelta(&["decode", "-f", "-o", p(&out), p(&base), "--", p(&dashed)]));
         assert_eq!(fs::read(&out).unwrap(), fs::read(&new).unwrap());
         // --flag=value.
-        ok(&ndelta(&["decode", "-f", "--threads=2", "--max-output=1M", p(&base), p(&delta), "-o", p(&out)]));
+        ok(&ndelta(&["decode", "-f", "--threads=2", "--max-output=1M", "--max-memory=1M", p(&base), p(&delta), "-o", p(&out)]));
         // --stream needs NEW as a file.
         let o = ndelta(&["encode", "--stream", p(&base), "-"]);
         assert_eq!(o.status.code(), Some(2));
@@ -422,6 +428,82 @@ mod streams {
         let n = thousands(fs::metadata(&new).unwrap().len());
         assert_eq!(stderr(&o), format!("ndelta: '{}' rebuilds {n} bytes, more than --max-output 1,024\n", delta.display()));
         assert!(!dir.join("o").exists());
+    }
+
+    #[test]
+    fn max_memory_bounds_container_decode_and_list() {
+        let dir = scratch("max-memory");
+        let mut base_plain = Vec::new();
+        for i in 0..80u32 {
+            base_plain.extend_from_slice(format!("entry-{i:04}: status=ok seq={}\n", i.wrapping_mul(2_654_435_761)).as_bytes());
+        }
+        let mut new_plain = base_plain.clone();
+        new_plain[10] = b'X';
+        new_plain.resize(new_plain.len() + (128 << 10), 0);
+        let base_bytes = gzip_member(&base_plain);
+        let new_bytes = gzip_member(&new_plain);
+        assert!(new_plain.len() > new_bytes.len() * 40, "expected high-ratio gzip: {} vs {}", new_plain.len(), new_bytes.len());
+        let delta_bytes = ndelta::encode_with(&base_bytes, &new_bytes, ndelta::Options::level(3));
+        assert_eq!(delta_bytes[0], 0x40, "expected container delta");
+
+        let (base, delta, out) = (dir.join("base.gz"), dir.join("delta"), dir.join("out.gz"));
+        fs::write(&base, &base_bytes).unwrap();
+        fs::write(&delta, &delta_bytes).unwrap();
+
+        // Exact --max-output with default (unlimited) --max-memory decodes cleanly.
+        let exact = new_bytes.len().to_string();
+        ok(&ndelta(&["decode", "--max-output", &exact, p(&base), p(&delta), "-o", p(&out)]));
+        assert_eq!(fs::read(&out).unwrap(), new_bytes);
+        fs::remove_file(&out).unwrap();
+
+        // Small --max-memory rejects with exit 1, names --max-memory, and writes no output file.
+        let o = ndelta(&["decode", "--max-output", &exact, "--max-memory", "1K", p(&base), p(&delta), "-o", p(&out)]);
+        assert_eq!(o.status.code(), Some(1));
+        let err = stderr(&o);
+        assert!(err.contains("--max-memory 1,024"), "{err}");
+        assert!(!out.exists());
+
+        // Sufficient --max-memory decodes cleanly.
+        ok(&ndelta(&["decode", "--max-output", &exact, "--max-memory", "256K", p(&base), p(&delta), "-o", p(&out)]));
+        assert_eq!(fs::read(&out).unwrap(), new_bytes);
+        fs::remove_file(&out).unwrap();
+
+        // Stdin streaming decode (`decode BASE -`) forwards --max-memory.
+        let o = run(&["decode", "--max-output", &exact, "--max-memory", "1K", p(&base), "-", "-o", p(&out)], &delta_bytes);
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        assert!(!out.exists());
+        ok(&run(&["decode", "--max-output", &exact, "--max-memory", "256K", p(&base), "-", "-o", p(&out)], &delta_bytes));
+        assert_eq!(fs::read(&out).unwrap(), new_bytes);
+        fs::remove_file(&out).unwrap();
+
+        // --list forwards --max-memory to each worker's DecodeOptions.
+        let list_out = dir.join("list.gz");
+        let list = dir.join("list.tsv");
+        fs::write(&list, format!("{}\t{}\t{}\n", base.display(), delta.display(), list_out.display())).unwrap();
+        let o = ndelta(&["decode", "--max-memory", "1K", "--list", p(&list)]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(stderr(&o).contains("output or memory limit"), "{}", stderr(&o));
+        assert!(!list_out.exists());
+        ok(&ndelta(&["decode", "--max-memory", "256K", "--list", p(&list)]));
+        assert_eq!(fs::read(&list_out).unwrap(), new_bytes);
+
+        // History decode (`decode BASE -d ...`) and history `info` forward --max-memory.
+        let v2_bytes = gzip_member(&[&new_plain[..], b"tail"].concat());
+        let d2_bytes = ndelta::encode_with(&[ndelta::Version::Data(&base_bytes), ndelta::Version::Data(&new_bytes)][..], &v2_bytes, ndelta::Options::level(3)).unwrap();
+        let d2 = dir.join("d2");
+        fs::write(&d2, &d2_bytes).unwrap();
+        let o = ndelta(&["decode", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]);
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        assert!(!out.exists());
+        ok(&ndelta(&["decode", "--max-memory", "256K", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]));
+        assert_eq!(fs::read(&out).unwrap(), v2_bytes);
+        fs::remove_file(&out).unwrap();
+        let o = ndelta(&["info", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2)]);
+        assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
+        assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
+        ok(&ndelta(&["info", "--max-memory", "256K", p(&base), "-d", p(&delta), p(&d2)]));
     }
 
     #[test]
@@ -1878,7 +1960,7 @@ mod docs {
     fn the_man_page_lists_every_command_and_option() {
         let man = stdout(&ndelta(&["manpage"]));
         assert!(man.starts_with(".TH NDELTA 1 "), "{man}");
-        for name in ["encode", "decode", "info", "\\-\\-threads", "\\-\\-max\\-output", "\\-\\-list", "\\-\\-no\\-words", "\\-\\-color", "\\-f", "ENVIRONMENT", "EXIT STATUS"] {
+        for name in ["encode", "decode", "info", "\\-\\-threads", "\\-\\-max\\-output", "\\-\\-max\\-memory", "\\-\\-list", "\\-\\-no\\-words", "\\-\\-color", "\\-f", "ENVIRONMENT", "EXIT STATUS"] {
             assert!(man.contains(name), "{name}");
         }
     }

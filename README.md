@@ -319,8 +319,15 @@ Options:
   --threads N       use up to N threads (default: one per few milliseconds of
                     decoding work, up to every core)
   --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
-                    from untrusted sources. Default: no limit
+                    T for KiB, MiB, GiB, TiB) before decoding it: set with
+                    --max-memory for untrusted deltas. Default: no limit
+  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
+                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output,
+                    BASE, what the archives in BASE expand to and each thread's
+                    fixed tables, before allocating it: expanded archives, the
+                    xz and zstd tables to compress them again, copies of BASE
+                    made by layers, earlier versions. Set with --max-output for
+                    untrusted deltas. Default: no limit
   --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
                     stdin) in one process, on --threads workers. Every item is
                     tried; a failure is reported as LINE: PATH: ERROR, its
@@ -361,6 +368,10 @@ Options:
   --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
                     T for KiB, MiB, GiB, TiB) when decoding after a history.
                     Default: no limit
+  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
+                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and
+                    fixed tables when decoding after a history. Default: no
+                    limit
   --json            print one JSON object, errors too: delta_bytes,
                     rebuilds_bytes (null where earlier versions or optional
                     parts are needed), checked, layers, features,
@@ -468,12 +479,16 @@ for (base, new) in &pairs {
 ### Untrusted deltas
 
 A few bytes of delta can describe gigabytes of output, as with any compressed format. For deltas
-from untrusted sources, set a limit: `DecodeOptions::default().max_output(bytes)` for `decode_with`,
-`decode_stream` and the others in the library, or `--max-output` on the command line (`ndelta
-decode --max-output 2G …`). These refuse an oversized delta before decoding it.
+from untrusted sources, set both an output limit and a memory limit:
+`DecodeOptions::default().max_output(bytes).max_memory(Some(bytes))` for `decode_with`,
+`decode_stream` and the others in the library, or `--max-output` and `--max-memory` on the command
+line (`ndelta decode --max-output 2G --max-memory 256M …`). These refuse an oversized delta, or one
+that needs more memory than allowed, before decoding or allocating it.
 
 ```rust
-let options = ndelta::DecodeOptions::default().max_output(256 << 20);
+let options = ndelta::DecodeOptions::default()
+    .max_output(256 << 20)
+    .max_memory(Some(256 << 20));
 match ndelta::decode_with(&base, &received, options) {
     Ok(data) => install(data),
     Err(ndelta::Error::TooLarge) => reject("too large"),
@@ -481,10 +496,11 @@ match ndelta::decode_with(&base, &received, options) {
 }
 ```
 
-The limit bounds the output, not the time. Decoding takes about as long as the output is large,
-except where the delta has the decoder compress data again as the tool that made it did: zstd
-frames of that tool's high levels and xz streams go at a few MB/s. A delta near a limit of
-gigabytes can keep a decoder busy for minutes, so a server should also bound the time it gives one.
+The limits bound the output and the memory, not the time. Decoding takes about as long as
+the output is large, except where the delta has the decoder compress data again as the tool that
+made it did: zstd frames of that tool's high levels and xz streams go at a few MB/s. A delta near a
+limit of gigabytes can keep a decoder busy for minutes, so a server should also bound the time it
+gives one.
 A delta decoded against the wrong file usually fails (as truncated or corrupt), but one that only
 splices the base can decode to wrong data. Deltas stored or sent without a hash of their own can
 carry a check value of the new data (`Options::check`, `--check`; 5 bytes, off by default):

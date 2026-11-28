@@ -108,7 +108,8 @@ ndelta decode [options] --list FILE
 | `-f`, `--force` | off | Overwrite existing output without prompting. |
 | `-d DELTA` | — | Earlier history entry as a delta rebuilt from preceding entries. |
 | `--threads N` | adaptive (up to all cores) | Max worker threads (`0` = default); in `--list` mode, worker count (default: all cores). |
-| `--max-output SIZE` | unlimited | Refuse deltas rebuilding `> SIZE` bytes before decoding (per item with `--list`). |
+| `--max-output SIZE` | unlimited | Refuse deltas rebuilding `> SIZE` bytes before decoding (per item with `--list`). Set with `--max-memory` for untrusted deltas. |
+| `--max-memory SIZE` | unlimited | Refuse deltas needing more than `SIZE` bytes of memory besides the output, `BASE`, what its archives expand to and fixed tables (per item with `--list`): expanded archives, xz/zstd tables to compress them again, copies of `BASE` by layers. |
 | `--list FILE` | — | Decode `BASE<TAB>DELTA<TAB>OUT` lines from `FILE` (`-` for stdin) in one process. |
 | `--json` | off | JSON summary to stdout (requires `-o PATH` pointing to a file, except with `--list`). |
 | `-q` | off | Suppress stderr summary, progress, and notes. |
@@ -135,6 +136,7 @@ ndelta info [options] EARLIER... DELTA
 | `-d DELTA` | — | Earlier history entry as a delta. |
 | `--threads N` | adaptive (up to all cores) | Max worker threads when decoding history. |
 | `--max-output SIZE` | unlimited | Max rebuilt size when decoding history. |
+| `--max-memory SIZE` | unlimited | The same limit when decoding after a history (earlier versions it rebuilds count too). |
 | `--json` | off | JSON output to stdout. |
 | `-q` | off | Suppress stderr notes (hidden from `info --help`, accepted). |
 | `-v`, `-vv` | off | `-vv` logs debug lines on stderr. |
@@ -217,7 +219,7 @@ Color precedence: `--json` (off) > `--color` > `NDELTA_COLOR` > `NO_COLOR` > `CL
 | Code | Meaning |
 | --- | --- |
 | `0` | Success (including closed stdout pipe). |
-| `1` | Runtime failure: I/O, refused overwrite, corrupt/truncated/mismatched delta, `--max-output` exceeded, missing feature/history, or failed `--list` item. |
+| `1` | Runtime failure: I/O, refused overwrite, corrupt/truncated/mismatched delta, `--max-output` or `--max-memory` exceeded, missing feature/history, or failed `--list` item. |
 | `2` | Usage error: unknown command/flag, missing/no arguments, invalid value, or TTY binary output without `-o`. |
 
 ## Completions and man page

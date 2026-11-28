@@ -196,7 +196,8 @@ fn settings(a: &Args) -> String {
     };
     if a.command != Command::Encode {
         let max = if a.max_output == usize::MAX { "no limit".to_owned() } else { format!("{} bytes", thousands(a.max_output as u64)) };
-        return format!("{}, {threads}, max output {max}", a.command.name());
+        let mem = a.max_memory.map_or_else(|| "no limit".to_owned(), |m| format!("{} bytes", thousands(m as u64)));
+        return format!("{}, {threads}, max output {max}, max memory {mem}", a.command.name());
     }
     let mut parts = vec![format!("encode at level {}", a.level.unwrap_or(3)), threads];
     if !a.layers_off.is_empty() {
@@ -386,7 +387,7 @@ fn decode(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> 
             let rebuilds = (matches!(le, ndelta::Error::TooLarge) && delta_len.is_some())
                 .then(|| delta_again(delta_path).and_then(|mut d| ndelta::decoded_len(base_len, d.bytes()).ok()))
                 .flatten();
-            let mut message = decode_error(le, (Some(base_path), delta_path), rebuilds, a.max_output);
+            let mut message = decode_error(le, (Some(base_path), delta_path), rebuilds, (a.max_output, a.max_memory));
             if matches!(le, ndelta::Error::Mismatch) {
                 message = format!("{message}; {}", out.after_mismatch());
             }
@@ -430,7 +431,7 @@ fn info(a: &Args, base_path: &Path, delta_path: &Path) -> Result<(), Failure> {
     };
     let base_len = usize::try_from(base_len).map_err(|_| Failure::Failed(format!("BASE {} is too large for this system", quoted(base_path))))?;
     let delta = if is_stdin(delta_path) { read_stdin("DELTA")? } else { fs::read(delta_path).map_err(|e| cannot_read("DELTA", delta_path, &e))? };
-    let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, usize::MAX));
+    let fail = |e: &ndelta::Error| Failure::Failed(decode_error(e, (Some(base_path), delta_path), None, (usize::MAX, None)));
     let (layers, features, back) = ndelta::describe(base_len, &delta).map_err(|e| fail(&e))?;
     let (rebuilds, missing_feature) = info_rebuilds(ndelta::decoded_len(base_len, &delta)).map_err(|e| fail(&e))?;
     print_info(a.json, delta.len(), rebuilds, missing_feature, &layers, &features, back)
@@ -589,13 +590,13 @@ fn after_history(a: &Args) -> Result<(), Failure> {
             let what = format!("decoding after {} earlier versions", history.len());
             let mut progress = Progress::start(!a.quiet && out.is_some(), what, Arc::new(AtomicU64::new(0)), None, Unit::Bytes);
             let start = Instant::now();
-            let data = ndelta::decode_with(&history[..], &last_data, a.decode_options()).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, a.max_output)))?;
+            let data = ndelta::decode_with(&history[..], &last_data, a.decode_options()).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, (a.max_output, a.max_memory))))?;
             progress.finish();
             let Some(mut out) = out.take() else {
                 // The version before DELTA: its length describes the delta (a segmented one's
                 // segments); given as a delta, it is rebuilt.
                 let previous_len = previous_len(&history, a.decode_options())?;
-                let (layers, features, back) = ndelta::describe(previous_len, &last_data).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, usize::MAX)))?;
+                let (layers, features, back) = ndelta::describe(previous_len, &last_data).map_err(|e| Failure::Failed(decode_error(&e, (None, last), None, (usize::MAX, None))))?;
                 return print_info(a.json, last_data.len(), Some(data.len()), false, &layers, &features, back);
             };
             debug(|| format!("decoded in {}: {} bytes", out::elapsed(start.elapsed()), thousands(data.len() as u64)));
@@ -619,7 +620,7 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let list = a.list.as_deref().unwrap_or(Path::new("-"));
     if a.command != Command::Decode || !a.paths.is_empty() || !a.deltas.is_empty() || a.out != cli::Out::Default {
-        return Err(Failure::Usage("--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] --list FILE".to_owned(), Some(Command::Decode)));
+        return Err(Failure::Usage("--list takes every path from its file: ndelta decode [--threads N] [--max-output SIZE] [--max-memory SIZE] --list FILE".to_owned(), Some(Command::Decode)));
     }
     let text = if is_stdin(list) {
         read_stdin("the list")?
@@ -638,7 +639,10 @@ fn decode_list(a: &Args) -> Result<ExitCode, Failure> {
     let cores = || std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let workers = if threads == 0 { cores() } else { threads }.min(items.len()).max(1);
     // Several items at once: one thread each.
-    let options = ndelta::DecodeOptions::default().threads(if workers > 1 { 1 } else { threads }).max_output(a.max_output);
+    let options = ndelta::DecodeOptions::default()
+        .threads(if workers > 1 { 1 } else { threads })
+        .max_output(a.max_output)
+        .max_memory(a.max_memory);
     let next = AtomicUsize::new(0);
     let finished = Arc::new(AtomicU64::new(0));
     let count = items.len() as u64;

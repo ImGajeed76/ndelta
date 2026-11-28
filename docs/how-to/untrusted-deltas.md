@@ -26,15 +26,18 @@ docolin:
 
 # Decode untrusted deltas safely
 
-A few bytes of delta can describe gigabytes. Cap output size, verify integrity, and bound CPU time.
+A few bytes of delta can describe gigabytes of output, or of data the decoder expands and compresses again. Cap output size and memory, verify integrity, and bound CPU time.
 
-## 1. Cap output size
+## 1. Cap output size and memory
 
-By default, output size is unlimited. Set `--max-output` or `DecodeOptions::max_output` to refuse oversized deltas before decoding (exit `1` / `Error::TooLarge`):
+By default, both output size and the decoder's memory are unlimited. For untrusted deltas, set **both**:
+
+- `--max-output` / `DecodeOptions::max_output`: refuses deltas whose rebuilt output exceeds the limit before decoding (`Error::TooLarge`, exit `1`).
+- `--max-memory` / `DecodeOptions::max_memory`: refuses deltas that need more memory than the limit besides the output, what the streams in your `BASE` expand to and each thread's fixed tables—expanded containers, the `xz` / `zstd` tables to compress them again (up to hundreds of MiB at their high levels), copies of `BASE` that layers make (the words layer up to 16 bytes a byte of `BASE`), history versions (`Error::TooLarge`, exit `1`, before allocating). A decode then peaks at most at the limit plus 8 MiB a thread (64 MiB a thread decoding level 6's context mixing), what `BASE`'s streams expand to (three times), small tables (at most 33 bytes a byte of `BASE` and 64 a byte of the delta), and the output.
 
 === "CLI"
     ```bash
-    ndelta decode --max-output 200 handbook-v1.md v2.nd -o rebuilt.md
+    ndelta decode --max-output 200 --max-memory 4M handbook-v1.md v2.nd -o rebuilt.md
     ```
 
     !!! output
@@ -48,7 +51,9 @@ By default, output size is unlimited. Set `--max-output` or `DecodeOptions::max_
     ```rust
     use ndelta::{DecodeOptions, Error};
 
-    let opts = DecodeOptions::new().max_output(10 << 20);
+    let opts = DecodeOptions::new()
+        .max_output(10 << 20)
+        .max_memory(Some(64 << 20));
     match ndelta::decode_with(&base, &delta, opts) {
         Ok(new) => { /* use new */ }
         Err(Error::TooLarge) => { /* reject oversized delta */ }
@@ -79,8 +84,8 @@ With `-o`, a failed check leaves the target untouched. On stdout, unverified byt
 ## 3. Bound CPU time
 
 !!! warning
-    `--max-output` bounds bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits.
+    `--max-output` and `--max-memory` bound bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits.
 
-- Keep `--max-output` as small as possible.
+- Keep `--max-output` and `--max-memory` as small as possible.
 - Limit parallelism with `--threads 1` or `DecodeOptions::new().threads(1)`. `ndelta` has no built-in timeout; run untrusted decodes in a subprocess with an external timeout if you need hard cancellation.
 - In Rust, omit the `containers`, `xz`, and `zstd` features unless you need archive expansion ([Build a smaller decoder](./trim-binary-size.md)).

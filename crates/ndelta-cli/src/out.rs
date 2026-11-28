@@ -97,10 +97,16 @@ fn switch_for(feature: &str) -> &'static str {
 }
 
 /// A library error on decoding `delta` in words, with what to do next. `rebuilds`: the size the
-/// delta rebuilds where known (for an output over `--max-output`, `limit`).
+/// delta rebuilds where known (for an output over `--max-output` or memory over
+/// `--max-memory`).
 #[cold]
 #[inline(never)]
-pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Path), rebuilds: Option<usize>, limit: usize) -> String {
+pub(crate) fn decode_error(
+    e: &ndelta::Error,
+    (base, delta): (Option<&Path>, &Path),
+    rebuilds: Option<usize>,
+    (max_output, max_memory): (usize, Option<usize>),
+) -> String {
     let d = quoted(delta);
     match e {
         ndelta::Error::NeedsEarlier(n) => {
@@ -114,12 +120,33 @@ pub(crate) fn decode_error(e: &ndelta::Error, (base, delta): (Option<&Path>, &Pa
         ndelta::Error::Truncated => format!("{d} is cut short, or was made from another base: decode it against the file it was made from"),
         ndelta::Error::Corrupt => format!("{d} is damaged, or was made from another base: decode it against the file it was made from"),
         ndelta::Error::TooLarge => match rebuilds {
-            Some(n) if n > limit => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(limit as u64)),
-            // Within the caller's limit: a layer inside declares more than the format lets it
-            // hold (FORMAT.md, Limits), which no limit raises.
-            Some(n) => format!("{d} rebuilds {} bytes, but a layer inside it declares more data than the format allows it: it is damaged or was not made by ndelta", thousands(n as u64)),
-            None if limit == usize::MAX => format!("{d} declares more data than the format allows: it is damaged or was not made by ndelta"),
-            None => format!("{d} rebuilds more than --max-output {} bytes", thousands(limit as u64)),
+            Some(n) if n > max_output => format!("{d} rebuilds {} bytes, more than --max-output {}", thousands(n as u64), thousands(max_output as u64)),
+            Some(n) => {
+                if let Some(mem) = max_memory {
+                    format!(
+                        "{d} rebuilds {} bytes, but needs more than --max-memory {} bytes of memory (or exceeds a format limit)",
+                        thousands(n as u64),
+                        thousands(mem as u64)
+                    )
+                } else {
+                    // Within the caller's limit: a layer inside declares more than the format lets it
+                    // hold (FORMAT.md, Limits), which no limit raises.
+                    format!(
+                        "{d} rebuilds {} bytes, but a layer inside it declares more data than the format allows it: it is damaged or was not made by ndelta",
+                        thousands(n as u64)
+                    )
+                }
+            }
+            None => match (max_output != usize::MAX, max_memory) {
+                (false, None) => format!("{d} declares more data than the format allows: it is damaged or was not made by ndelta"),
+                (true, None) => format!("{d} rebuilds more than --max-output {} bytes", thousands(max_output as u64)),
+                (false, Some(mem)) => format!("{d} needs more than --max-memory {} bytes of memory", thousands(mem as u64)),
+                (true, Some(mem)) => format!(
+                    "{d} exceeds --max-output {} or --max-memory {} bytes",
+                    thousands(max_output as u64),
+                    thousands(mem as u64)
+                ),
+            },
         },
         ndelta::Error::UnsupportedVersion => format!("{d} is not an ndelta delta, or was made by a newer ndelta"),
         ndelta::Error::Mismatch => format!("{d} rebuilt data that fails its check: it was made from another base, or is damaged"),

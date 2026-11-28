@@ -55,6 +55,7 @@ enum Key {
     Delta,
     Threads,
     MaxOutput,
+    MaxMemory,
     List,
     Level,
     Stream,
@@ -125,8 +126,11 @@ const OPTS: &[Opt] = &[
         (D, "use up to N threads (default: one per few milliseconds of decoding work, up to every core)"),
         (I, "use up to N threads to decode after a history (default as for decode)"),
     ] },
-    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit", alt: &[
+    Opt { name: "--max-output", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxOutput, help: "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: set with --max-memory for untrusted deltas. Default: no limit", alt: &[
         (I, "refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit"),
+    ] },
+    Opt { name: "--max-memory", value: Some("SIZE"), on: D | I, shown: D | I, key: Key::MaxMemory, help: "refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output, BASE, what the archives in BASE expand to and each thread's fixed tables, before allocating it: expanded archives, the xz and zstd tables to compress them again, copies of BASE made by layers, earlier versions. Set with --max-output for untrusted deltas. Default: no limit", alt: &[
+        (I, "refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and fixed tables when decoding after a history. Default: no limit"),
     ] },
     Opt { name: "--list", value: Some("FILE"), on: D, shown: D, key: Key::List, alt: &[], help: "decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for stdin) in one process, on --threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking" },
     Opt { name: "--level", value: Some("N"), on: E, shown: E, key: Key::Level, alt: &[], help: "the same as -N" },
@@ -194,6 +198,7 @@ pub(crate) struct Args {
     pub(crate) stream: bool,
     pub(crate) threads: usize,
     pub(crate) max_output: usize,
+    pub(crate) max_memory: Option<usize>,
     pub(crate) list: Option<PathBuf>,
     pub(crate) layers_off: Vec<Layer>,
     /// `--xz-high`/`--no-xz-high`, `--zstd-high`/`--no-zstd-high`, `--words`/`--no-words` where given (the last wins).
@@ -234,6 +239,7 @@ impl Args {
             stream: false,
             threads: 0,
             max_output: usize::MAX,
+            max_memory: None,
             list: None,
             layers_off: Vec::new(),
             zstd_high: None,
@@ -286,7 +292,7 @@ impl Args {
     }
 
     pub(crate) fn decode_options(&self) -> ndelta::DecodeOptions {
-        ndelta::DecodeOptions::default().threads(self.threads).max_output(self.max_output)
+        ndelta::DecodeOptions::default().threads(self.threads).max_output(self.max_output).max_memory(self.max_memory)
     }
 }
 
@@ -560,6 +566,10 @@ fn set(a: &mut Args, threads_arg: &mut Option<usize>, key: Key, name: &str, valu
             Key::MaxOutput => {
                 let v = utf8(&value.unwrap_or_default())?;
                 a.max_output = size(&v).ok_or_else(|| Usage::new(format!("--max-output: not a size: {v} (bytes, or with K, M, G or T)"), Some(command)))?;
+            }
+            Key::MaxMemory => {
+                let v = utf8(&value.unwrap_or_default())?;
+                a.max_memory = Some(size(&v).ok_or_else(|| Usage::new(format!("--max-memory: not a size: {v} (bytes, or with K, M, G or T)"), Some(command)))?);
             }
             Key::List => a.list = Some(value.unwrap_or_default().into()),
             Key::Level => {

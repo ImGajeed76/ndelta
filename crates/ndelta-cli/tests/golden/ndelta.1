@@ -171,7 +171,10 @@ an earlier version of a history, given as the delta that rebuilds it
 use up to N threads (default: one per few milliseconds of decoding work, up to every core)
 .TP
 .BI \-\-max\-output " SIZE"
-refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: for deltas from untrusted sources. Default: no limit
+refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) before decoding it: set with \-\-max\-memory for untrusted deltas. Default: no limit
+.TP
+.BI \-\-max\-memory " SIZE"
+refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output, BASE, what the archives in BASE expand to and each thread's fixed tables, before allocating it: expanded archives, the xz and zstd tables to compress them again, copies of BASE made by layers, earlier versions. Set with \-\-max\-output for untrusted deltas. Default: no limit
 .TP
 .BI \-\-list " FILE"
 decode each line BASE<TAB>DELTA<TAB>OUT of FILE (\- for stdin) in one process, on \-\-threads workers. Every item is tried; a failure is reported as LINE: PATH: ERROR, its output is not written, and the exit status is 1. Outputs are replaced without asking
@@ -200,6 +203,9 @@ use up to N threads to decode after a history (default as for decode)
 .TP
 .BI \-\-max\-output " SIZE"
 refuse a delta that rebuilds more than SIZE bytes (K, M, G, T for KiB, MiB, GiB, TiB) when decoding after a history. Default: no limit
+.TP
+.BI \-\-max\-memory " SIZE"
+refuse a delta that needs more than SIZE bytes of memory (K, M, G, T for KiB, MiB, GiB, TiB) besides the output and fixed tables when decoding after a history. Default: no limit
 .TP
 .B \-\-json
 print one JSON object, errors too: delta_bytes, rebuilds_bytes (null where earlier versions or optional parts are needed), checked, layers, features, versions_needed

@@ -36,7 +36,7 @@ Format version 1 is still a draft: pre-freeze deltas may not decode on post-free
 
 Level 6 (unless `--no-xz-high` / `--no-zstd-high`)—and levels 2–5 with `--xz-high` or `--zstd-high`—expands `.xz` streams and `zstd` CLI level 16–21 frames, recompressing changed streams byte-for-byte on decode (roughly `xz -6e` speed for `.xz`, 1–6 MB/s for high-level zstd). Smaller deltas trade off against minutes of CPU work at gigabyte scale.
 
-`--max-output` (`DecodeOptions::max_output`) caps output size, not wall-clock time. Because `--no-xz` and `--no-zstd` are encoder-side flags, services decoding untrusted deltas must pair output caps with a subprocess timeout—or compile the Rust decoder without the `xz` and `zstd` Cargo features so such deltas fail immediately with `Error::MissingFeature`. See [Decode untrusted deltas safely](../how-to/untrusted-deltas.md).
+`--max-output` (`DecodeOptions::max_output`) and `--max-memory` (`DecodeOptions::max_memory`) cap output size and memory, not wall-clock time. Because `--no-xz` and `--no-zstd` are encoder-side flags, services decoding untrusted deltas must pair output and memory caps with a subprocess timeout—or compile the Rust decoder without the `xz` and `zstd` Cargo features so such deltas fail immediately with `Error::MissingFeature`. See [Decode untrusted deltas safely](../how-to/untrusted-deltas.md).
 
 ## Wrong base without `--check`
 

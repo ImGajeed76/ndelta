@@ -51,7 +51,7 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
     - Overwrites existing outputs without prompting.
     - All non-empty lines run; failures skip writing `OUT`, print to stderr, and exit `1` at the end.
 
-    Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
+    Use `--threads N` to cap workers, `--json` for structured output, or `--max-output SIZE --max-memory SIZE` for untrusted inputs; see [CLI reference](../reference/cli.md#batch-list-format) for manifest rules and option details.
 
 === "Rust"
     Keep one `Decoder` per thread and reuse a `Vec<u8>` with `decode_into`:
@@ -62,7 +62,7 @@ Skip per-file startup and table setup: batch files in one CLI run or reuse a `De
     let items: Vec<(&[u8], &[u8])> = load_pairs();
     let mut decoder = Decoder::new();
     let mut out = Vec::new();
-    let opts = DecodeOptions::new().max_output(10 << 20);
+    let opts = DecodeOptions::new().max_output(10 << 20).max_memory(Some(64 << 20));
 
     for (base, delta) in items {
         decoder.decode_into(base, delta, opts, &mut out)?;

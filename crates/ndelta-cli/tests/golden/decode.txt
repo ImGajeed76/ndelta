@@ -28,8 +28,15 @@ Options:
   --threads N       use up to N threads (default: one per few milliseconds of
                     decoding work, up to every core)
   --max-output SIZE refuse a delta that rebuilds more than SIZE bytes (K, M, G,
-                    T for KiB, MiB, GiB, TiB) before decoding it: for deltas
-                    from untrusted sources. Default: no limit
+                    T for KiB, MiB, GiB, TiB) before decoding it: set with
+                    --max-memory for untrusted deltas. Default: no limit
+  --max-memory SIZE refuse a delta that needs more than SIZE bytes of memory
+                    (K, M, G, T for KiB, MiB, GiB, TiB) besides the output,
+                    BASE, what the archives in BASE expand to and each thread's
+                    fixed tables, before allocating it: expanded archives, the
+                    xz and zstd tables to compress them again, copies of BASE
+                    made by layers, earlier versions. Set with --max-output for
+                    untrusted deltas. Default: no limit
   --list FILE       decode each line BASE<TAB>DELTA<TAB>OUT of FILE (- for
                     stdin) in one process, on --threads workers. Every item is
                     tried; a failure is reported as LINE: PATH: ERROR, its
