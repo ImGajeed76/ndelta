@@ -2992,8 +2992,7 @@ mod tests {
         out
     }
 
-    fn zip_entry(name: &[u8], plain: &[u8]) -> Vec<u8> {
-        let data = compress_to_vec(plain, 6);
+    fn zip_entry_with(name: &[u8], plain: &[u8], data: &[u8]) -> Vec<u8> {
         let mut out = b"PK\x03\x04".to_vec();
         out.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -3001,8 +3000,16 @@ mod tests {
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(name);
-        out.extend_from_slice(&data);
+        out.extend_from_slice(data);
         out
+    }
+
+    fn zip_entry(name: &[u8], plain: &[u8]) -> Vec<u8> {
+        zip_entry_with(name, plain, &compress_to_vec(plain, 6))
+    }
+
+    fn zip_entry_zlib(name: &[u8], plain: &[u8]) -> Vec<u8> {
+        zip_entry_with(name, plain, &ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()))
     }
 
     /// A gzip member of `plain` deflated as zlib does with `settings`.
@@ -3233,10 +3240,10 @@ mod tests {
     // decoded.
     #[test]
     fn retired_container_tags_are_refused() {
-        let base = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &text(2, 4_000))].concat();
+        let base = [zip_entry_zlib(b"a.txt", &text(1, 4_000)), zip_entry_zlib(b"b.txt", &text(2, 4_000))].concat();
         let mut changed = text(2, 4_000);
         changed[100] ^= 1;
-        let new = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &changed)].concat();
+        let new = [zip_entry_zlib(b"a.txt", &text(1, 4_000)), zip_entry_zlib(b"b.txt", &changed)].concat();
         let delta = crate::encode(&base, &new);
         assert_eq!(delta[0], super::CONTAINER_SCAN_BYTE);
         for tag in [0x10u8, 0x30] {
@@ -3252,10 +3259,10 @@ mod tests {
     #[test]
     fn values_kept_for_later_versions_are_unsupported() {
         use super::{Kind, Scan, read_scan, read_usize, reserved};
-        let base = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &text(2, 4_000))].concat();
+        let base = [zip_entry_zlib(b"a.txt", &text(1, 4_000)), zip_entry_zlib(b"b.txt", &text(2, 4_000))].concat();
         let mut changed = text(2, 4_000);
         changed[100] ^= 1;
-        let new = [zip_entry(b"a.txt", &text(1, 4_000)), zip_entry(b"b.txt", &changed)].concat();
+        let new = [zip_entry_zlib(b"a.txt", &text(1, 4_000)), zip_entry_zlib(b"b.txt", &changed)].concat();
         let delta = crate::encode(&base, &new);
         let (scan, mut pos) = read_scan(&delta).unwrap();
         assert!(!scan.zstd);
@@ -3392,6 +3399,7 @@ mod tests {
         assert!(read(&[1 << 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]).is_err());
     }
 
+    #[cfg(feature = "corrections")]
     #[test]
     fn zip_entries_changed_and_unchanged() {
         let a = text(2, 50_000);
@@ -3420,7 +3428,7 @@ mod tests {
         let mut changed = parts[5].clone();
         changed[10_000] = b'!';
         let zip_of = |five: &[u8]| -> Vec<u8> {
-            parts.iter().enumerate().flat_map(|(k, p)| zip_entry(format!("{k}.txt").as_bytes(), if k == 5 { five } else { p })).collect()
+            parts.iter().enumerate().flat_map(|(k, p)| zip_entry_zlib(format!("{k}.txt").as_bytes(), if k == 5 { five } else { p })).collect()
         };
         let (base, new) = (zip_of(&parts[5]), zip_of(&changed));
         let delta = crate::encode_with(&base, &new, crate::Options::level(2));
