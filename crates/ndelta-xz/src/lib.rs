@@ -238,14 +238,14 @@ fn varint_len(value: u64) -> usize {
 
 /// liblzma's bound on an LZMA2 stream of `size` bytes (every 64 KiB chunk stored).
 fn lzma2_bound(size: u64) -> u64 {
-    size + size.div_ceil(encode::CHUNK_MAX as u64) * 3 + 1
+    size.saturating_add(size.div_ceil(encode::CHUNK_MAX as u64) * 3).saturating_add(1)
 }
 
 /// liblzma's bound on a block of `size` bytes (`lzma_block_buffer_bound`).
 fn block_bound(size: u64) -> u64 {
     // Headers: block header with two 9-byte sizes and a 3-byte filter, check of 64 bytes.
     const HEADERS_BOUND: u64 = (1 + 1 + 2 * 9 + 3 + 4 + 64 + 3) & !3;
-    HEADERS_BOUND + ((lzma2_bound(size) + 3) & !3)
+    HEADERS_BOUND.saturating_add(lzma2_bound(size).saturating_add(3) & !3)
 }
 
 /// A block header: with the sizes given, padded to `size` bytes (0: as small as possible).
@@ -458,5 +458,24 @@ mod threads_tests {
         // Four threads' tables (about 2.3 GB) fit in any address space.
         assert_eq!(threads_within(1 << 30, params, 4, usize::MAX), 4);
         assert_eq!(threads_within(1 << 30, Params { level: 1, ..params }, 8, 1 << 30), 8);
+    }
+
+    #[test]
+    fn lzma2_bound_and_block_bound_do_not_overflow() {
+        // Untrusted delta XzParams can carry an arbitrary 64-bit block_size; neither the
+        // memory estimate nor multithreaded encoding may overflow u64.
+        let max_params = Params { level: 0, extreme: false, check: checks::CRC32, block_size: u64::MAX };
+        assert_eq!(lzma2_bound(u64::MAX), u64::MAX);
+        assert_eq!(block_bound(u64::MAX), u64::MAX);
+        let mem = encode_memory(usize::MAX, Params { block_size: 0, ..max_params }, 1024);
+        assert!(mem >= 1024);
+        if cfg!(target_pointer_width = "64") {
+            let encoded = encode(b"a", max_params).expect("encoding with u64::MAX block_size succeeds");
+            let (used, decoded) = decode(&encoded, 1024).expect("encoded xz stream decodes");
+            assert_eq!(used, encoded.len());
+            assert_eq!(decoded, b"a");
+        } else {
+            assert!(encode(b"a", max_params).is_none());
+        }
     }
 }
