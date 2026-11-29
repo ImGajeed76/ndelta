@@ -1441,3 +1441,73 @@ fn contract_holds_for_base_stream_inflation() {
         let _ = within_contract("A9 B-1b rejected x4", &gz.repeat(4), &scan_only(8, 64), shape, (64, 1024));
     }
 }
+
+/// A10 E-4: a base64 run declared as one-character lines with CRLF separators writes three times
+/// its characters; it is checked against the declared length before it is written, so the output
+/// stays in the room reserved for it (no copy of the run's text besides).
+#[cfg(feature = "base64")]
+#[test]
+fn contract_holds_for_base64_run_layout() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let plain = vec![0u8; 6 << 20];
+    let chars = plain.len() / 3 * 4;
+    let inner = ndelta::encode_with(b"", &plain, ndelta::Options::level(3).check(false).containers(false));
+    // new_len, one run: gap 0, the plain bytes, lines of 1 character, CRLF (code 2), unpadded.
+    let mut delta = vec![0x70u8];
+    for v in [chars as u64, 1, 0, plain.len() as u64, 1, 2 << 1] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    let r = within_contract("A10 E-4 base64 CRLF lines of 1", b"", &delta, Shape::default(), (chars, 9 << 20));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A10 E-5: base64 runs of a base a history's version made (no `E`): a run of 16-character
+/// lines takes no table of its lines, and its text, plain bytes and the text written again are
+/// within the layer's hold of twice the base.
+#[cfg(feature = "base64")]
+#[test]
+fn contract_holds_for_base64_runs_of_a_made_base() {
+    const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 6 MiB less a little of plain bytes as 16-character lines.
+    let plain: Vec<u8> = (0..(6 << 20) - 3000).map(|k: usize| u8::try_from(k * 7 % 251).unwrap()).collect();
+    let mut chars = Vec::with_capacity(plain.len() / 3 * 4);
+    for g in plain.chunks(3) {
+        let v = u32::from(g[0]) << 16 | u32::from(g[1]) << 8 | u32::from(g[2]);
+        chars.extend([18, 12, 6, 0].map(|s| TAB[(v >> s & 63) as usize]));
+    }
+    let mut v1 = b"x\n".to_vec();
+    for line in chars.chunks(16) {
+        v1.extend_from_slice(line);
+        v1.push(b'\n');
+    }
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    // The inner delta (its length relative to the expanded base: "x\n", the plain bytes, "\n")
+    // rebuilds one byte, too few for the run declared: corrupt once the base is expanded.
+    let inner = ndelta::encode_with(&vec![0; plain.len() + 3], b"y", ndelta::Options::level(0).check(false));
+    let mut delta = vec![0x70u8];
+    for v in [400u64, 1, 0, 192, 0, 0] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    // `max_output` lets the version through; the output is 400 bytes at most (its room in the
+    // bound). The least limit it gets past the layer's hold with (one thread), and the bound there.
+    let opts = |m, threads| ndelta::DecodeOptions::default().max_output(v1.len()).max_memory(Some(m)).threads(threads);
+    let fits = |m| ndelta::decode_with(&history[..], &delta, opts(m, 1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    for threads in [1, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(&history[..], &delta, opts(lo, threads));
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(400);
+        eprintln!("A10 E-5 base64 runs (made base, version {} B): threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {r:?}", v1.len());
+        assert!(peak <= most, "E-5: threads {threads}: peak {peak} > {most}");
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+    }
+}

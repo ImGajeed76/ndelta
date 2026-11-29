@@ -182,24 +182,36 @@ fn encode_chars(plain: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Writes the text of a run of `plain` laid out as `line`, `separator` and `padded` say.
+/// Writes the text of a run of `plain` laid out as `line`, `separator` and `padded` say: the
+/// characters straight into `out`, then the lines moved apart for their separators, back to front
+/// (no copy of the text besides: [`text_len`] bytes in all).
 #[inline(never)]
 fn write_run(plain: &[u8], line: usize, separator: Separator, padded: bool, out: &mut Vec<u8>) {
-    let mut text = Vec::with_capacity((plain.len() / 3).min(isize::MAX.cast_unsigned() / 4 - 1) * 4 + 4);
-    encode_chars(plain, &mut text);
+    let start = out.len();
+    encode_chars(plain, out);
     if padded {
-        text.resize(text.len().next_multiple_of(4), b'=');
+        out.resize(start + (out.len() - start).next_multiple_of(4), b'=');
     }
-    if line == 0 {
-        out.extend_from_slice(&text);
+    let text = out.len() - start;
+    let sep = separator.bytes();
+    if line == 0 || text <= line {
         return;
     }
-    for (k, chunk) in text.chunks(line).enumerate() {
-        if k > 0 {
-            out.extend_from_slice(separator.bytes());
-        }
-        out.extend_from_slice(chunk);
+    let lines = text.div_ceil(line);
+    out.resize(start + text + (lines - 1) * sep.len(), 0);
+    for k in (1..lines).rev() {
+        let from = start + k * line;
+        let to = from + k * sep.len();
+        out.copy_within(from..from + line.min(text - k * line), to);
+        out[to - sep.len()..to].copy_from_slice(sep);
     }
+}
+
+/// The bytes [`write_run`] writes for `plain` bytes laid out as `line`, `separator` and
+/// `padded` say.
+fn text_len(plain: usize, line: usize, separator: Separator, padded: bool) -> usize {
+    let text = if padded { plain.div_ceil(3).saturating_mul(4) } else { (plain / 3).saturating_mul(4).saturating_add([0, 2, 3][plain % 3]) };
+    if line == 0 || text <= line { text } else { text.saturating_add((text.div_ceil(line) - 1) * separator.bytes().len()) }
 }
 
 /// Bit `k` for byte `at + k` of `data`, `k` below 64: set for a base64 character (clear past
@@ -295,13 +307,13 @@ impl<'a> LineStarts<'a> {
 fn runs(data: &[u8]) -> Vec<Run> {
     let mut found = Vec::new();
     let mut starts = LineStarts::new(data);
-    let mut lines = Vec::new();
     let mut i = 0;
     while let Some(start) = starts.from(i) {
         let (chars, pad) = line_at(data, start);
         let mut end = start + chars + pad;
-        lines.clear();
-        lines.push((start, chars));
+        // The lines: every one but the last `chars` characters long, `step` bytes apart (no
+        // table of them: one for 16-character lines took a byte a byte of the base).
+        let (mut count, mut last) = (1, chars);
         let mut padded = pad > 0;
         let (mut line, mut separator) = (0, Separator::None);
         if !padded
@@ -316,28 +328,31 @@ fn runs(data: &[u8]) -> Vec<Run> {
                 if n == 0 || n + p > chars {
                     break;
                 }
-                lines.push((next, n));
+                (count, last) = (count + 1, n);
                 at = next + n + p;
                 padded = p > 0;
                 if n + p < chars {
                     break;
                 }
             }
-            if lines.len() > 1 {
+            if count > 1 {
                 (line, separator, end) = (chars, sep, at);
             }
         }
         i = end.max(start + 1);
-        if lines.iter().map(|l| l.1).sum::<usize>() < MIN_RUN {
+        if (count - 1) * chars + last < MIN_RUN {
             continue;
         }
+        let step = chars + separator.bytes().len();
         let mut text = Vec::with_capacity(end - start);
-        for &(at, n) in &lines {
-            text.extend_from_slice(&data[at..at + n]);
+        for k in 0..count {
+            let at = start + k * step;
+            text.extend_from_slice(&data[at..at + if k + 1 == count { last } else { chars }]);
         }
         let Some(plain) = decode_chars(&text) else {
             continue;
         };
+        drop(text);
         let mut again = Vec::with_capacity(end - start);
         write_run(&plain, line, separator, padded, &mut again);
         if again != data[start..end] {
@@ -345,6 +360,8 @@ fn runs(data: &[u8]) -> Vec<Run> {
         }
         found.push(Run { start, end, line, separator, padded, plain });
     }
+    // Only what the runs take beside their plain bytes (the decoder holds twice the base).
+    found.shrink_to_fit();
     found
 }
 
@@ -607,13 +624,12 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         let plain_end = gap_end.checked_add(plain).ok_or(Error::Corrupt)?;
         let bytes = expanded.get(at..plain_end).ok_or(Error::Corrupt)?;
         out.extend_from_slice(&bytes[..gap]);
-        if out.len().saturating_add((plain / 3).saturating_mul(4)) > h.new_len {
+        // The run's text whole against the length, before it is written into the room
+        // reserved for it.
+        if out.len().saturating_add(text_len(plain, line, separator, padded)) > h.new_len {
             return Err(Error::Corrupt);
         }
         write_run(&bytes[gap..], line, separator, padded, &mut out);
-        if out.len() > h.new_len {
-            return Err(Error::Corrupt);
-        }
         at = plain_end;
     }
     out.extend_from_slice(&expanded[at..]);
@@ -639,6 +655,42 @@ mod tests {
         let mut out = Vec::new();
         write_run(plain, 0, Separator::None, true, &mut out);
         out
+    }
+
+    /// `write_run` writes what it wrote with a copy of the text, chunked into lines, for any
+    /// line length (a delta may declare one that is no multiple of 4) and separator; `text_len`
+    /// is its length.
+    #[test]
+    fn runs_written_in_place_as_chunked() {
+        let plain: Vec<u8> = (0..1000u32).map(|k| (k * 37 % 256) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 191, 192, 193, 194, 999] {
+            for line in [0, 1, 2, 3, 4, 5, 7, 16, 63, 64, 76, 1400] {
+                for separator in [Separator::None, Separator::Lf, Separator::CrLf, Separator::Escaped] {
+                    for padded in [false, true] {
+                        let mut text = Vec::new();
+                        encode_chars(&plain[..len], &mut text);
+                        if padded {
+                            text.resize(text.len().next_multiple_of(4), b'=');
+                        }
+                        let mut want = b"before".to_vec();
+                        if line == 0 {
+                            want.extend_from_slice(&text);
+                        } else {
+                            for (k, chunk) in text.chunks(line).enumerate() {
+                                if k > 0 {
+                                    want.extend_from_slice(separator.bytes());
+                                }
+                                want.extend_from_slice(chunk);
+                            }
+                        }
+                        let mut got = b"before".to_vec();
+                        write_run(&plain[..len], line, separator, padded, &mut got);
+                        assert_eq!(got, want, "{len} {line} {separator:?} {padded}");
+                        assert_eq!(text_len(len, line, separator, padded), want.len() - 6, "{len} {line} {separator:?} {padded}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
