@@ -1666,3 +1666,280 @@ fn contract_holds_for_xz_index_of_a_made_base() {
         assert!(peak <= most, "E-11: threads {threads}: peak {peak} > {most}");
     }
 }
+
+/// The segment length of a segmented core delta `inner` (its header's log).
+fn segment_of(inner: &[u8]) -> usize {
+    let mut pos = 0;
+    let mut read = || {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let b = inner[pos];
+            pos += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    };
+    let head = read();
+    assert_eq!(head & 0b1111, 2 << 2 | 0b10, "a segmented core delta");
+    1 << read()
+}
+
+/// Decodes `delta` streamed against a base it may filter in place (`decode_stream_mut`, as the
+/// command-line tool decodes) under `max_memory(Some(m))` on 1 and 8 threads (no look-ahead
+/// beyond the threads'), checking each peak against a stream decoder's bound with its segments counted
+/// one by one: `M + T * W + E`, the output's room (a filter undone at the end holds it all), the
+/// segments decoding and decoded ahead (two a thread and one, and the threads' look-ahead: three
+/// a thread and two) and the delta read whole.
+fn streamed_within(label: &str, base: &[u8], delta: &[u8], (out, segment, m): (usize, usize, usize)) -> Vec<u64> {
+    let mut written = Vec::new();
+    for threads in [1, 8] {
+        let opts = ndelta::DecodeOptions::default().max_output(out).max_memory(Some(m)).threads(threads).stream_ahead(Some(0));
+        let mut base = base.to_vec();
+        let baseline = reset_peak();
+        let r = ndelta::decode_stream_mut(&mut base, delta, std::io::sink(), opts);
+        let peak = peak_delta(baseline);
+        let most = m + threads * W + 33 * base.len() + 64 * delta.len() + room(out) + (3 * threads + 2) * room(segment) + 3 * delta.len();
+        eprintln!("{label}: streamed, threads {threads}, max_memory {m}, segments of {segment}, delta {}: peak {peak}, bound {most}, {r:?}", delta.len());
+        assert!(peak <= most, "{label}: streamed, {threads} threads: peak {peak} > {most}");
+        written.push(r.unwrap());
+    }
+    written
+}
+
+/// `len` bytes of a 64 KiB block repeated (a delta of it is a few KiB).
+fn pattern(len: usize) -> Vec<u8> {
+    let block: Vec<u8> = (0..1usize << 16).map(|k| u8::try_from(((k / 7) ^ (k / 1009)) % 251).unwrap()).collect();
+    block.iter().copied().cycle().take(len).collect()
+}
+
+/// A10 E-6: a stream decoder undoing a filter at the end (ARM64: rewritten throughout) gathers
+/// the segments into the room it reserved for all, which no longer goes into the segment pool.
+#[test]
+fn contract_holds_for_stream_undo_at_the_end() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let new = pattern(64 << 20);
+    let inner = ndelta::encode_with(b"", &new, ndelta::Options::level(1).check(false).containers(false));
+    let segment = segment_of(&inner);
+    let mut delta = vec![0x20u8, 1];
+    delta.extend_from_slice(&inner);
+    let written = streamed_within("A10 E-6 stream undo at the end", b"", &delta, (new.len(), segment, 1 << 20));
+    assert!(written.iter().all(|&n| n == new.len() as u64));
+}
+
+/// A10 U-2: a stream decoder reading an ELF image's section headers from its last segment (a
+/// filter undone in pieces) holds the segments before as they are decoded; with a limit, past
+/// those decoded ahead the filter is undone at the end, the data in one buffer.
+#[test]
+fn contract_holds_for_stream_headers_at_the_end() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut new = pattern(64 << 20);
+    let shoff = new.len() - 4 * 0x40;
+    new[..0x40].fill(0);
+    new[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    new[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    new[0x3a..0x40].copy_from_slice(&[0x40, 0, 4, 0, 3, 0]);
+    new[shoff..].fill(0);
+    let inner = ndelta::encode_with(b"", &new, ndelta::Options::level(1).check(false).containers(false));
+    let segment = segment_of(&inner);
+    // ELF_RELA (6): the RELA tables the section headers name (none here).
+    let mut delta = vec![0x20u8, 6];
+    delta.extend_from_slice(&inner);
+    let written = streamed_within("A10 U-2 stream headers at the end", b"", &delta, (new.len(), segment, 1 << 20));
+    assert!(written.iter().all(|&n| n == new.len() as u64));
+}
+
+/// A little-endian ELF64 file whose `.eh_frame` is `frames` and whose `.gcc_except_table` is
+/// `except` (with `.shstrtab`), as the call-site filter finds them.
+fn elf_of(frames: &[u8], except: &[u8]) -> Vec<u8> {
+    let mut d = vec![0u8; 0x40];
+    d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    let (f, e) = (d.len(), d.len() + frames.len());
+    d.extend_from_slice(frames);
+    d.extend_from_slice(except);
+    let names = d.len();
+    d.extend_from_slice(b"\0.eh_frame\0.gcc_except_table\0.shstrtab\0");
+    let shoff = d.len();
+    d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    d[0x3a..0x40].copy_from_slice(&[0x40, 0, 4, 0, 3, 0]);
+    d.extend_from_slice(&[0u8; 0x40]);
+    for (name, start, end, kind) in [(1u32, f, e, 1u32), (11, e, names, 1), (30, names, shoff, 3)] {
+        let mut header = [0u8; 0x40];
+        header[..8].copy_from_slice(&[name.to_le_bytes(), kind.to_le_bytes()].concat());
+        let fields = [0x40_0000 + start as u64, start as u64, (end - start) as u64];
+        header[0x10..0x28].copy_from_slice(&fields.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        d.extend_from_slice(&header);
+    }
+    d
+}
+
+/// A10 E-15: the call-site layer's tables of an ELF image whose `.eh_frame` is 2^21 + 1 CIEs of
+/// 19 bytes (16 bytes of table each, growing): within what it takes, three bytes a byte.
+#[test]
+fn contract_holds_for_call_site_cies() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Version 1, "zLR", alignments, return register, LSDA and code pointers 32-bit PC-relative.
+    let cie = [15u8, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 0x78, 16, 2, 0x1b, 0x1b];
+    let elf = elf_of(&cie.repeat((1 << 21) + 1), &[0; 4]);
+    let rows = ndelta::encode_with(b"", b"x", ndelta::Options::level(0).check(false));
+    let mut delta = vec![0x20u8, 14];
+    varint(&mut delta, rows.len() as u64);
+    delta.extend_from_slice(&rows);
+    delta.extend_from_slice(&ndelta::encode_with(b"", &elf, ndelta::Options::level(3).check(false).containers(false)));
+    let few = Shape { few: true, ..Shape::default() };
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(elf.len()).max_memory(Some(m)).threads(1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A10 E-15 call-site CIEs (least)", b"", &delta, few, (elf.len(), lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A10 E-10: a container's stream following a base stream of a history's version (a made base:
+/// no `E`), a gzip member of 4 KiB of plain text after 2^21 + 100,000 empty stored blocks (a
+/// token each): its packed tokens and match table are charged by the stream's length, not only
+/// its plain text.
+#[cfg(feature = "corrections")]
+#[test]
+fn contract_holds_for_followed_stream_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tail = zero_gzip(4096);
+    let mut v1 = tail[..10].to_vec();
+    for _ in 0..(1 << 21) + 100_000 {
+        v1.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+    }
+    v1.extend_from_slice(&tail[10..]);
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    // One followed piece (kind 7) of 512 bytes, its bytes the base stream's index and 16 bytes
+    // of corrections that rebuild nothing: corrupt once the base stream's tables are made.
+    let mut body = vec![0u8; 512];
+    body.extend_from_slice(&[0, 1]);
+    body.extend_from_slice(&[0x55; 15]);
+    let inner = ndelta::encode_with(&vec![0xaa; v1.len() + 4096], &body, ndelta::Options::level(1).check(false).containers(false));
+    let mut delta = vec![0x40u8];
+    for v in [32u64, 1024, 1, 0, 7, 512, 17] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    let opts = |m, threads| ndelta::DecodeOptions::default().max_output(v1.len()).max_memory(Some(m)).threads(threads);
+    let fits = |m| ndelta::decode_with(&history[..], &delta, opts(m, 1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    for threads in [1, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(&history[..], &delta, opts(lo, threads));
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(1024);
+        eprintln!("A10 E-10 followed stream tables (made base, version {} B): threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {:?}", v1.len(), r.as_ref().map(Vec::len));
+        assert!(peak <= most, "E-10: threads {threads}: peak {peak} > {most}");
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+    }
+}
+
+/// A PE32+ image of `n_records` exception records (12 bytes each) naming distinct unwind data
+/// in one section after the headers, as `contract_holds_for_pe_unwind_tables` builds it.
+#[cfg(feature = "xz")]
+fn pe_with_pdata(n_records: usize) -> Vec<u8> {
+    let put = |data: &mut [u8], at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+    let header_size = 0x400usize;
+    let pdata_start = header_size + 0x100;
+    let total_len = pdata_start + n_records * 12;
+    let mut pe = vec![0u8; total_len];
+    put(&mut pe, 0, b"MZ");
+    pe[0x3c] = 0x40;
+    put(&mut pe, 0x40, b"PE\0\0");
+    put(&mut pe, 0x44, &0x8664u16.to_le_bytes());
+    pe[0x46] = 1;
+    pe[0x54] = 0xf0;
+    let opt = 0x58;
+    put(&mut pe, opt, &0x20bu16.to_le_bytes());
+    pe[opt + 108] = 16;
+    put(&mut pe, opt + 112 + 8 * 3, &u32::try_from(pdata_start).unwrap().to_le_bytes());
+    put(&mut pe, opt + 116 + 8 * 3, &u32::try_from(n_records * 12).unwrap().to_le_bytes());
+    let sec_size = u32::try_from(total_len - header_size).unwrap();
+    let header_u32 = u32::try_from(header_size).unwrap();
+    let sec = opt + 0xf0;
+    for (k, v) in [sec_size, header_u32, sec_size, header_u32].iter().enumerate() {
+        put(&mut pe, sec + 8 + 4 * k, &v.to_le_bytes());
+    }
+    for i in 0..n_records {
+        let e = pdata_start + 12 * i;
+        let begin = u32::try_from(0x1000 + i * 4).unwrap();
+        let rva = u32::try_from(header_size + (i * 4) % (total_len - header_size - 16)).unwrap();
+        put(&mut pe, e, &begin.to_le_bytes());
+        put(&mut pe, e + 4, &(begin + 4).to_le_bytes());
+        put(&mut pe, e + 8, &rva.to_le_bytes());
+    }
+    pe
+}
+
+/// Peak of `decode_with` against `history` on 1 and 8 threads at the least limit it gets past its
+/// charges with (one thread), checked against `M + T * W + 1 MiB + room(out)` (an empty caller
+/// base, no `E`; `max_output` lets the versions through).
+fn made_base_at_least(label: &str, history: &[ndelta::Version<'_>], delta: &[u8], (versions, out): (usize, usize)) -> Result<Vec<u8>, ndelta::Error> {
+    let opts = |m, threads| ndelta::DecodeOptions::default().max_output(versions.max(out)).max_memory(Some(m)).threads(threads);
+    let fits = |m| ndelta::decode_with(history, delta, opts(m, 1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 31);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let mut results = Vec::new();
+    for threads in [1, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(history, delta, opts(lo, threads));
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(out);
+        eprintln!("{label}: threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {:?}", r.as_ref().map(Vec::len));
+        assert!(peak <= most, "{label}: threads {threads}: peak {peak} > {most}");
+        results.push(r);
+    }
+    assert!(results[0] == results[1], "{label}: 1 thread {:?}, 8 threads {:?}", results[0].as_ref().map(Vec::len), results[1].as_ref().map(Vec::len));
+    results.swap_remove(0)
+}
+
+/// A10 E-12: a container's inner delta that filters the expanded base in place (`PE_UNWIND`),
+/// the base a history's version (no `E`): the filter's scratch is held while the base is
+/// filtered, so undoing it after the inner delta is charged too.
+#[cfg(feature = "xz")]
+#[test]
+fn contract_holds_for_in_place_filter_restore() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let v1 = pe_with_pdata(350_000);
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    // The container's body: 64 raw bytes, then 64 MiB of corrections of one xz piece that
+    // rebuilds nothing (no room left: corrupt once the body is decoded).
+    let corrections = 64 << 20;
+    let body = vec![0u8; 64 + corrections];
+    let mut inner = vec![0x20u8, 13];
+    inner.extend_from_slice(&ndelta::encode_with(&vec![0xaa; v1.len()], &body, ndelta::Options::level(1).check(false).containers(false)));
+    let mut delta = vec![0x40u8];
+    for v in [0u64, 64, 1, 64, 1, 0, corrections as u64] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    let r = made_base_at_least("A10 E-12 in-place filter restore (made base)", &history, &delta, (v1.len(), 64));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A10 E-16: a container's scan of a history's version of 32 MiB holding a gzip member of 64
+/// KiB (no `E`): the copy of the version the member's plain text is appended to is moved as it
+/// grows, counted twice.
+#[test]
+fn contract_holds_for_made_base_scan_copy() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut v1 = pattern(32 << 20);
+    v1.extend_from_slice(&zero_gzip(64 << 10));
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    let _ = made_base_at_least("A10 E-16 made base scan copy", &history, &scan_only(8, 64), (v1.len(), 64));
+}

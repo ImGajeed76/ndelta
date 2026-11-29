@@ -39,20 +39,24 @@ type Section = (usize, usize, u32);
 /// `01` (ULEB128) and its table within the section. The tables are found through headers,
 /// never read from the tables themselves.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn tables(data: &[u8], lim: crate::Lim<'_>) -> Result<Vec<(usize, usize)>, Error> {
+///
+/// Taken from `lim` while they are found, the CIEs (16 bytes for each of 17 bytes or more,
+/// growing) and LSDAs at most three bytes a byte of the frames; given back but the tables' own
+/// memory, which the hold returned keeps.
+pub(crate) fn tables<'a>(data: &[u8], lim: crate::Lim<'a>) -> Result<(Vec<(usize, usize)>, crate::sync::Hold<'a>), Error> {
     let (frames, macho, except, mem) = if let Some((frames, except)) = sections(data) {
-        (Some(frames), None, except, (frames.1 - frames.0).saturating_mul(2))
+        (Some(frames), None, except, (frames.1 - frames.0).saturating_mul(3))
     } else if let Some(m) = crate::filter::macho_unwind_tables(data)
         && let Some((start, end, addr)) = m.except
     {
         let mem = (m.info.1 - m.info.0)
             .saturating_mul(4)
-            .saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(2)));
+            .saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(3)));
         (m.frames.map(|(s, e, a)| (s, e, a as u32)), Some(m), (start, end, addr as u32), mem)
     } else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), lim.take(0)?));
     };
-    let _held = lim.take(mem)?;
+    let held = lim.take(mem)?;
     let mut lsdas: Vec<usize> = Vec::new();
     if let Some(m) = macho {
         let info = &data[m.info.0..m.info.1];
@@ -85,7 +89,9 @@ pub(crate) fn tables(data: &[u8], lim: crate::Lim<'_>) -> Result<Vec<(usize, usi
             last = end;
         }
     }
-    Ok(out)
+    drop(lsdas);
+    held.give(mem.saturating_sub(out.capacity() * size_of::<(usize, usize)>()));
+    Ok((out, held))
 }
 
 /// The LSDAs (file offsets, in `except`) that the FDEs of the `.eh_frame`-format section
@@ -228,7 +234,7 @@ const fn uleb_len(v: u32) -> usize {
 /// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
 /// data's taken records are coded against.
 fn all_rows(data: &[u8]) -> Vec<u8> {
-    all_rows_of(data, &tables(data, crate::Lim::none(usize::MAX)).unwrap_or_default())
+    all_rows_of(data, &tables(data, crate::Lim::none(usize::MAX)).map(|t| t.0).unwrap_or_default())
 }
 
 /// [`all_rows`] of the tables `found` in `data`: room made for 16 bytes a row of 4 bytes at
@@ -250,11 +256,11 @@ fn rows_memory(found: &[(usize, usize)]) -> usize {
 /// The layer for `base` and `new`, if any of `new`'s call-site tables appears nowhere in the
 /// base and is in shortest form ([`Plan`]).
 pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
-    let new_tables = tables(new, crate::Lim::none(usize::MAX)).ok()?;
+    let new_tables = tables(new, crate::Lim::none(usize::MAX)).ok()?.0;
     if new_tables.is_empty() {
         return None;
     }
-    let base_tables = tables(base, crate::Lim::none(usize::MAX)).ok()?;
+    let base_tables = tables(base, crate::Lim::none(usize::MAX)).ok()?.0;
     // Inserted one by one: collecting sorts them first, with a sort of its own (code size).
     let mut known = alloc::collections::BTreeSet::new();
     for &(s, e) in &base_tables {
@@ -293,26 +299,19 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// rows in shortest form to its exact length.
 pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>) -> Result<(), Error> {
     crate::core_inner(rows)?;
-    let found = tables(out, lim)?;
-    let found_mem = found.capacity() * size_of::<(usize, usize)>();
+    // The output's tables, held from when they are made (by the hold `tables` returns, which
+    // every later step is taken inside).
+    let (found, found_held) = tables(out, lim)?;
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.
     let total = found.iter().fold(10usize, |acc, t| acc.saturating_add((t.1 - t.0).saturating_mul(4)).saturating_add(10));
     // The base's tables (taken where a layer made the base; a caller's base's are in `E`), its
     // rows, and the stream decoded against them (charged as it is).
-    let synth = lim.made();
-    let base_tables = if synth {
-        let f = lim.take(found_mem)?;
-        tables(base, f.lim(0))?
-    } else {
-        tables(base, crate::Lim::none(0))?
-    };
-    let bt_mem = if synth { base_tables.capacity() * size_of::<(usize, usize)>() } else { 0 };
+    let (base_tables, base_held) = tables(base, if lim.made() { found_held.lim(0) } else { crate::Lim::none(0) })?;
     let rows_mem = rows_memory(&base_tables);
-    let hold = lim.hold(found_mem.saturating_add(bt_mem).saturating_add(rows_mem))?;
+    let hold = if lim.made() { base_held.lim(0) } else { found_held.lim(0) }.hold(rows_mem)?;
     let base_rows = all_rows_of(base, &base_tables);
     drop(base_tables);
-    hold.give(bt_mem);
     let keep = hold.keeper();
     let stream = crate::decode_one(&base_rows, rows, keep.lim(total))?;
     drop(base_rows);
@@ -528,7 +527,7 @@ pub(crate) mod tests {
     #[test]
     fn macho_tables_come_back() {
         let (base, new) = (macho(80, 80, 0), macho(80, 30, 40));
-        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().len(), 80);
+        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().0.len(), 80);
         let (base_rows, side, taken) = plan(&base, &new).unwrap();
         assert_eq!(taken.len(), 50);
         let rows = crate::encode_with(&base_rows, &side, crate::Options::level(3));
@@ -546,7 +545,7 @@ pub(crate) mod tests {
     #[test]
     fn changed_tables_come_back() {
         let (base, new) = (elf(80, 80, 0), elf(80, 30, 40));
-        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().len(), 80);
+        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().0.len(), 80);
         let (base_rows, side, taken) = plan(&base, &new).unwrap();
         assert_eq!(taken.len(), 50);
         assert_eq!(base_rows.len(), 80 * 3 * 16);

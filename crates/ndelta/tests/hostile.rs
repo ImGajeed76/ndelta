@@ -766,8 +766,9 @@ fn max_memory_bounds_callsite_filter() {
         let stream = ndelta::decoded_len(80 * 3 * 16, &cs_delta[pos..pos + rows_len]).unwrap();
         (stream, least_memory(&base_elf, &cs_delta, new_elf.len(), &new_elf))
     };
-    // Tables with more call sites: a longer rows stream, charged as it is decoded.
-    let ((short, small), (long, large)) = (least(60), least(10));
+    // Tables with more call sites: a longer rows stream, charged as it is decoded (both cases
+    // past the 3 bytes a frame byte the tables are found in).
+    let ((short, small), (long, large)) = (least(10), least(0));
     assert!(long > short && small >= short && large - small >= long - short, "rows stream {short} -> {long}, least {small} -> {large}");
 }
 

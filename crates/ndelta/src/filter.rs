@@ -1917,6 +1917,14 @@ impl Undo {
         rela.saturating_add(self.go.map_or(0, |(_, count)| count.saturating_mul(24)))
     }
 
+    /// The most of the new data [`Undo::advance`] leaves to restore before a segment's more is
+    /// decoded: a table from its start (its end not decoded yet), Go's table with the tables
+    /// in it, a word or a record.
+    pub(crate) fn span(&self) -> usize {
+        let table = self.tables.iter().map(|t| t.1 - t.0).max().unwrap_or(0);
+        table.saturating_add(self.go.map_or(0, |(_, count)| count.saturating_add(1).saturating_mul(8))).saturating_add(64)
+    }
+
     /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
     /// of the data's `size` bytes when it ends there), and returns where the data still to
     /// restore starts (`usize::MAX`: none).
@@ -2034,19 +2042,22 @@ impl Choice {
 
     /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set.
     pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
-        let scratch = if lim.limited() {
-            match table_filter(self.filter) {
-                PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(16)),
-                ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
-                MACHO_TABLES => macho_unwind_tables(data).map_or(0, macho_scratch),
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let _held = lim.take(scratch)?;
+        let _held = lim.take(self.scratch(data, lim))?;
         self.apply(data, side, forward);
         Ok(())
+    }
+
+    /// The scratch memory applying or undoing the filter on `data` takes, with a limit.
+    pub(crate) fn scratch(self, data: &[u8], lim: crate::Lim<'_>) -> usize {
+        if !lim.limited() {
+            return 0;
+        }
+        match table_filter(self.filter) {
+            PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(16)),
+            ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
+            MACHO_TABLES => macho_unwind_tables(data).map_or(0, macho_scratch),
+            _ => 0,
+        }
     }
 
     /// `data` (`side` as for [`Choice::apply`]) with the filter applied.

@@ -634,11 +634,21 @@ pub(crate) fn pieces<'a>(
     let mut pos = 1;
     let new_len = crate::len_after(base.len(), read(delta, &mut pos)?)?;
     lim.output(new_len)?;
-    let max_pieces = new_len / MIN_PIECE;
+    let mut max_pieces = new_len / MIN_PIECE;
     // Every operation takes at least a byte, so this many operations cannot be few enough.
-    if delta.len() - pos > max_pieces {
+    let ops = delta.len() - pos;
+    if ops > max_pieces {
         return Ok(None);
     }
+    // With a limit, the tables first: the operations (32 bytes each, growing) and at most two
+    // pieces for each (24 bytes each, growing); where they do not fit, the data is built.
+    let _tables = if lim.limited() {
+        max_pieces = max_pieces.min(2 * ops);
+        let Ok(tables) = lim.take(ops.saturating_mul(PIECE_TABLES)) else { return Ok(None) };
+        Some(tables)
+    } else {
+        None
+    };
     let ops = operations(base, delta, pos, new_len)?;
     if ops.len() > max_pieces {
         return Ok(None);
@@ -664,12 +674,12 @@ pub(crate) fn pieces<'a>(
                         let skip = from_at - start;
                         let take = need.min(bytes.len() - skip);
                         pieces.push((written + (chunk - need), &bytes[skip..skip + take]));
+                        if pieces.len() > max_pieces {
+                            return Ok(None);
+                        }
                         need -= take;
                         from_at += take;
                         k += 1;
-                    }
-                    if pieces.len() > max_pieces {
-                        return Ok(None);
                     }
                     written += chunk;
                     src += chunk;
@@ -681,6 +691,10 @@ pub(crate) fn pieces<'a>(
     }
     Ok(Some(pieces.into_iter().map(|p| p.1).collect()))
 }
+
+/// The tables [`pieces`] takes for each byte of a delta: an operation's 32 bytes, up to 64 as its
+/// table grows, and two pieces of 24 bytes, up to three times that while their table moves.
+const PIECE_TABLES: usize = 64 + 2 * 24 * 3;
 
 /// Pieces shorter than this on average are written from memory instead (iptv-org CSVs: 400-commit
 /// jumps of about 40 bytes per operation decoded 2.3× slower as pieces).

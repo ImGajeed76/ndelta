@@ -1295,6 +1295,8 @@ fn undo_in_order(
     });
     let threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
     let ahead = decode_ahead(threads, segment);
+    // The longest segment.
+    let widest = parts.iter().map(|p| p.3).max().unwrap_or(0).saturating_mul(segment).min(size);
     let buffers = crate::Buffers::default();
     let decode = |k: usize| {
         let (cursor, layout, body, units) = parts[k];
@@ -1379,18 +1381,29 @@ fn undo_in_order(
                     continue;
                 }
                 match &undo {
-                    Some(u) if lim.limited() => undo_hold = Some(lim.hold(u.held_memory()).map_err(invalid)?),
+                    // Held besides the segments: the tables' words and records, and a table's
+                    // span with a segment after it ([`filter::Undo::span`]) where a segment's
+                    // room does not hold them (reserved once, the segment's buffer still held).
+                    Some(u) if lim.limited() => {
+                        let span = u.span().saturating_add(widest);
+                        let more = if span > crate::sync::room(segment) { span } else { 0 };
+                        undo_hold = Some(lim.hold(u.held_memory().saturating_add(more)).map_err(invalid)?);
+                    }
                     Some(_) => {}
-                    None => held.try_reserve(size).map_err(|_| invalid(Error::TooLarge))?,
+                    None => held.try_reserve_exact(size).map_err(|_| invalid(Error::TooLarge))?,
                 }
                 plan = Some(undo);
             }
             let Some(undo) = &mut plan else { continue };
             while let Some(part) = ready.remove(&next) {
-                if held.is_empty() {
+                // Undone at the end, the segments are gathered into the room reserved for all.
+                if held.is_empty() && undo.is_some() {
                     held_at = starts[next];
                     buffers.give(core::mem::replace(&mut held, part));
                 } else {
+                    if let Some(u) = undo {
+                        held.try_reserve_exact((u.span() + widest).saturating_sub(held.len())).map_err(|_| invalid(Error::TooLarge))?;
+                    }
                     held.extend_from_slice(&part);
                     buffers.give(part);
                 }
@@ -1405,9 +1418,13 @@ fn undo_in_order(
                     held.drain(..done);
                     held_at += done;
                     // All written: its buffer goes back for the next segment (one buffer, not
-                    // two, cycles through a one-thread decode, as without a filter).
+                    // two, cycles through a one-thread decode, as without a filter); one
+                    // reserved for a table's span is let go.
                     if held.is_empty() {
-                        buffers.give(core::mem::take(&mut held));
+                        let buffer = core::mem::take(&mut held);
+                        if buffer.capacity() <= crate::sync::room(widest) {
+                            buffers.give(buffer);
+                        }
                     }
                 }
             }

@@ -2900,7 +2900,9 @@ fn decode_body(
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
     if budget != usize::MAX {
-        hold.give(budget.saturating_sub(base_plain.capacity() + 48 * places.len()));
+        // Kept: the expanded base, the places and ranges (48 bytes a stream), and the places
+        // the rebuilds follow (48 more).
+        hold.give(budget.saturating_sub(base_plain.capacity() + 96 * places.len()));
     }
     for &(k, kind, table) in remaps {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
@@ -3122,16 +3124,18 @@ fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], pla
 }
 
 /// The memory following a base stream at `(start, len, png, size)` takes: its packed tokens
-/// (4 B/token growing by doubling + 4 B/token `starts` index: up to 12 B/token), its match
-/// table, the plain text inflated again unless `own` (growing up to 3x), and its compressed
-/// bytes joined (up to 3x).
-fn follow_memory((_, len, _, size): (usize, usize, bool, usize), own: bool) -> usize {
-    let tokens = size.saturating_add(1);
+/// (4 B/token growing by doubling + 4 B/token `starts` index: up to 12 B/token; a token for each
+/// byte of plain text, and for each empty stored block, 4 bytes at least), its match table, the
+/// plain text inflated again unless `own` (growing up to 3x), and its compressed bytes (up to
+/// 3x; a PNG stream's chunks joined from 16 bytes of index a chunk of 12 bytes or more, and
+/// copied: 5x).
+fn follow_memory((_, len, png, size): (usize, usize, bool, usize), own: bool) -> usize {
+    let tokens = size.saturating_add(len / 4).saturating_add(1);
     let table = 4usize << tokens.min(1 << 23).saturating_mul(2).next_power_of_two().trailing_zeros().clamp(10, 24);
     tokens
         .saturating_mul(12)
         .saturating_add(table)
-        .saturating_add(len.saturating_mul(3))
+        .saturating_add(len.saturating_mul(if png { 5 } else { 3 }))
         .saturating_add(if own { 0 } else { size.saturating_mul(3) })
 }
 

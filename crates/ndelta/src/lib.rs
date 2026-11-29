@@ -967,8 +967,9 @@ impl DecodeOptions {
     ///   segments, pieces and runs it declares, each in a byte at least);
     /// - `O`: the output, with the room decoders make (64 bytes, and 2 MiB more from 1 MiB on);
     ///   for a stream decoder the segments decoding and decoded ahead (two a thread and one,
-    ///   and [`Self::stream_ahead`]), and a delta of layers it reads whole (three times its
-    ///   length while it grows).
+    ///   and [`Self::stream_ahead`]; all of them while it reads a filter's headers from a
+    ///   segment after them), the output where it undoes a filter at the end, and a delta of
+    ///   layers it reads whole (three times its length while it grows).
     ///
     /// Everything else whose size the delta sets is taken from one budget of `bytes` for the
     /// call, whole for each step and before it is allocated: a container's scan of a base another
@@ -980,7 +981,8 @@ impl DecodeOptions {
     /// filter's copy, base64's runs expanded, a font's tables, the words layer's dictionary and
     /// rewritten base, at most 16 bytes a byte and 1 MiB, the call-site rows, the base before a
     /// zstd frame), the tables layers make from the output (the unwind filters' and call-site
-    /// tables), a layer's inner output, an archive entry's output, a history's versions. A
+    /// tables, the span of a table a stream decoder restores, the pieces of a level-0 delta it
+    /// writes), a layer's inner output, an archive entry's output, a history's versions. A
     /// step that needs more than `bytes` beside what the layers outside it hold fails with
     /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
     /// threads to give memory back, so the output and the errors are those of one thread. With
@@ -4262,10 +4264,14 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             #[cfg(feature = "knobs")]
             let base_len = base.len();
-            choice.apply_limited(base, 0, true, lim)?;
+            // The filter's scratch, held while the base is filtered: it is undone (and its scratch
+            // made again) once the inner delta is decoded.
+            let held = lim.hold(choice.scratch(base, lim))?;
+            choice.apply(base, 0, true);
             let filtered = InPlace::new(base, |base| choice.apply(base, 0, false));
-            let out = decode_one(&filtered, inner, lim);
+            let out = decode_one(&filtered, inner, held.lim(lim.out));
             drop(filtered);
+            drop(held);
             let mut out = out?;
             choice.apply_limited(&mut out, 1, false, lim)?;
             #[cfg(feature = "knobs")]
