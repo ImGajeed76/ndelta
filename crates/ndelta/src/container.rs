@@ -210,8 +210,6 @@ struct Chunk {
     end: usize,
     /// The next chunk of the chain holding data (index; [`NO_CHUNK`]: none).
     next: usize,
-    /// Whether an earlier chunk's chain goes on with this one.
-    led: bool,
 }
 
 /// The IDAT chunks of the data a scan reads, found in one pass with what each chain from them
@@ -235,7 +233,7 @@ impl Idat {
             if let Some(len) = u32_be(data, at - 4)
                 && let Some(end) = (at + 8).checked_add(len).filter(|&end| end <= data.len())
             {
-                chunks.push(Chunk { at, len, total: len, end, next: NO_CHUNK, led: false });
+                chunks.push(Chunk { at, len, total: len, end, next: NO_CHUNK });
             }
         }
         // From the last: the chunk after each, later in the data, is done.
@@ -249,7 +247,6 @@ impl Idat {
                 continue;
             };
             let next = chunks[j];
-            chunks[j].led = true;
             chunks[k].total = chunks[k].len.checked_add(next.total).unwrap_or(NO_CHUNK);
             chunks[k].end = next.end;
             chunks[k].next = if next.len > 0 { j } else { next.next };
@@ -288,6 +285,9 @@ impl Joined {
             kept = chunks[kept].next;
         }
         if kept != k {
+            if kept == NO_CHUNK {
+                self.bytes = Vec::new();
+            }
             let mut bytes = Vec::with_capacity(chunks[k].total);
             let mut m = k;
             while m != NO_CHUNK {
@@ -841,10 +841,11 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
             from = end;
             continue;
         }
-        // Not a PNG stream from a chunk inside a chain whose next chunks it joins: the scan
-        // below takes those in order, each chain joined once.
-        let inside = || idat.find(next).is_some_and(|k| idat.chunks[k].led && idat.chunks[k].next != NO_CHUNK);
-        if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && inside()) {
+        // Not a PNG stream whose chain joins later chunks: the scan below takes those in order
+        // through one `Joined`, so converging heads share their tail instead of walking it per
+        // head on parallel threads.
+        let chained = || idat.find(next).is_some_and(|k| idat.chunks[k].next != NO_CHUNK);
+        if may_start(data, next, scan) && !(scan.png && data[next..].starts_with(b"IDAT") && chained()) {
             at.push(next);
         }
         from = next + 1;
@@ -4086,8 +4087,9 @@ mod tests {
         }
 
         // Converging nested IDATs: K nested outer candidates all ending at the exact same offset T,
-        // where T starts a chain of M non-candidate 0-byte IDAT chunks.
-        {
+        // where T starts a chain of M IDAT chunks (both 0-byte and non-empty, including >= 64 KiB
+        // on threads 1, 2, 4, 8 so `found_ahead` runs).
+        for (label, tail) in [("empty_tail", &b"\x00\x00\x00\x00IDAT\x00\x00\x00\x00"[..]), ("nonempty_tail", &b"\x00\x00\x00\x02IDAT\x00\x00\x00\x00\x00\x00"[..])] {
             let make = |k: usize, m: usize| {
                 let stride = 12usize;
                 let tail_at = k * stride + 8;
@@ -4101,7 +4103,7 @@ mod tests {
                     v[at + 9] = 0x9c;
                 }
                 for _ in 0..m {
-                    v.extend_from_slice(b"\x00\x00\x00\x00IDAT\x00\x00\x00\x00");
+                    v.extend_from_slice(tail);
                 }
                 v
             };
@@ -4109,8 +4111,14 @@ mod tests {
             let large = make(512, 2048);
             let s_small = steps_on(&small, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
             let s_large = steps_on(&large, &|d| assert!(super::streams(d, scan, 1, None, &[]).is_empty()));
-            assert!(s_large <= 10 * s_small, "converging nested: superlinear ({s_small} -> {s_large})");
-            assert!(s_large <= 2 * large.len(), "converging nested: steps {s_large} > 2 * len {}", large.len());
+            assert!(s_large <= 10 * s_small, "converging {label}: superlinear ({s_small} -> {s_large})");
+            assert!(s_large <= 2 * large.len(), "converging {label}: steps {s_large} > 2 * len {}", large.len());
+            let par = make(2_000, 4_000);
+            assert!(par.len() >= super::PARALLEL_SCAN);
+            for threads in [1, 2, 4, 8] {
+                let s_par = steps_on(&par, &|d| assert!(super::streams(d, scan, threads, None, &[]).is_empty()));
+                assert!(s_par <= 2 * par.len(), "converging {label} threads={threads}: steps {s_par} > 2 * len {}", par.len());
+            }
         }
     }
 

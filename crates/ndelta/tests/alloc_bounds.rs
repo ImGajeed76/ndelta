@@ -1038,3 +1038,44 @@ fn contract_holds_for_rebuilt_streams_and_versions() {
         assert!(peak <= most, "history, version freed: peak {peak} > {most}");
     }
 }
+
+/// A9 B-6: converging nested PNG IDAT heads ending at a shared non-empty tail chain (>= 64 KiB)
+/// must stay linear in IDAT steps on every thread count (1, 2, 4, 8) and within the memory contract.
+#[cfg(feature = "containers")]
+#[test]
+fn contract_holds_for_converging_idat_threads() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n_head = 3_000usize;
+    let n_tail = 8_000usize;
+    let stride = 12usize;
+    let tail_at = n_head * stride + 8;
+    let mut base = vec![0u8; tail_at];
+    for j in 0..n_head {
+        let at = j * stride;
+        let len = tail_at - (at + 12);
+        base[at..at + 4].copy_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+        base[at + 4..at + 8].copy_from_slice(b"IDAT");
+        base[at + 8] = 0x78;
+        base[at + 9] = 0x9c;
+    }
+    // Non-empty (2-byte) tail chunks so `next != NO_CHUNK` on every chunk.
+    for _ in 0..n_tail {
+        base.extend_from_slice(b"\x00\x00\x00\x02IDAT\x00\x00\x00\x00\x00\x00");
+    }
+    assert!(base.len() >= 1 << 16, "must exceed PARALLEL_SCAN");
+    let delta = [0x40u8, 12, 64, 1, 0, 3, 0, 0, 0x50];
+    #[cfg(feature = "research")]
+    {
+        let limit = 2 * base.len() + 16;
+        for threads in [1, 2, 4, 8] {
+            ndelta::reset_idat_steps();
+            let opts = ndelta::DecodeOptions::default().max_output(64).threads(threads);
+            let r = ndelta::decode_with(&base, &delta, opts);
+            let steps = ndelta::take_idat_steps();
+            eprintln!("A9 B-6 converging IDAT: threads {threads}, base_len {}, steps {steps}, limit {limit}, {r:?}", base.len());
+            assert!(steps <= limit, "B-6 converging IDAT: threads {threads}: steps {steps} > {limit}");
+        }
+    }
+    let _ = within_contract("A9 B-6 converging IDAT", &base, &delta, Shape::default(), (64, 1024));
+}
+
