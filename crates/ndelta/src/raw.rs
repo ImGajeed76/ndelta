@@ -734,3 +734,13 @@ fn append(out: &mut crate::codec::Buf<'_>, bytes: &[u8]) {
 }
 
 const SHORT: usize = 16;
+
+#[cfg(kani)]
+pub(crate) fn kani_varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    varint(data, pos)
+}
+
+#[cfg(kani)]
+pub(crate) fn kani_varint_hot(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    varint_hot(data, pos)
+}

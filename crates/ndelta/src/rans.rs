@@ -468,3 +468,13 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+pub(crate) fn kani_read_varint(data: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    read_varint(data, pos)
+}
+
+#[cfg(kani)]
+pub(crate) fn kani_write_varint(out: &mut Vec<u8>, value: u32) {
+    write_varint(out, value);
+}

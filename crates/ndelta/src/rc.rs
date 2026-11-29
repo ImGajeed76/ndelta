@@ -782,6 +782,39 @@ impl<'a> Decoder<'a> {
     pub(crate) fn overrun(&self) -> bool {
         self.pos > self.data.len() + PADDING
     }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_state(&self) -> (usize, u32, u32) {
+        (self.pos, self.range, self.code)
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn kani_from_parts(data: &'a [u8], pos: usize, range: u32, code: u32) -> Self {
+        Self { data, pos, range, code }
+    }
+}
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    pub(crate) const FINE_BITS: u32 = super::FINE_BITS;
+    pub(crate) const FINE_LIMIT: u32 = super::FINE_LIMIT;
+    pub(crate) const FINE_MASK: u32 = super::FINE_MASK;
+    pub(crate) const MAX_COUNT: u32 = super::MAX_COUNT;
+    pub(crate) const PADDING: usize = super::PADDING;
+    pub(crate) const PROB_ONE: u32 = super::PROB_ONE;
+    pub(crate) const TOP: u32 = super::TOP;
+
+    pub(crate) fn fine_get(prob: super::FineProb) -> u32 {
+        super::fine_get(prob)
+    }
+
+    pub(crate) fn fine_update(prob: &mut super::FineProb, bit: bool) {
+        super::fine_update(prob, bit);
+    }
+
+    pub(crate) fn fine_update_zero(prob: &mut super::FineProb) {
+        super::fine_update_zero(prob);
+    }
 }
 
 /// Cost in bits of coding `bit` with `prob`, for research statistics.
