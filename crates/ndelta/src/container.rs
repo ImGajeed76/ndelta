@@ -3204,6 +3204,9 @@ fn assemble(mut body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>], tail: core
         }
         body.copy_within(tail, write);
         body.truncate(new_len);
+        // The body held every stream's plain text: what is past the output is let go (an output
+        // is charged its room, and a history keeps versions).
+        body.shrink_to_fit();
         return body;
     }
     let mut out = Vec::with_capacity(new_len);
@@ -3220,6 +3223,20 @@ fn assemble(mut body: Vec<u8>, pieces: &[Piece], streams: &[Vec<u8>], tail: core
 mod tests {
     use crate::prelude::*;
     use miniz_oxide::deflate::compress_to_vec;
+
+    /// The new data written over the body keeps no more memory than its room (A9 audit E-1:
+    /// the body's capacity, every stream's plain text, stayed with a history's versions).
+    #[test]
+    fn assembled_in_place_keeps_only_its_room() {
+        let plain = 1usize << 20;
+        let mut body = vec![7u8; 3];
+        body.resize(3 + plain, 0);
+        let pieces = [(0..3, super::Kind::Deflate, 3..3 + plain, 0..0)];
+        let streams = [vec![1u8; 10]];
+        let out = super::assemble(body, &pieces, &streams, 3 + plain..3 + plain, 13);
+        assert_eq!(out, [7, 7, 7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert!(out.capacity() <= crate::sync::room(13), "capacity {}", out.capacity());
+    }
 
     fn text(seed: u32, len: usize) -> Vec<u8> {
         let words = [
