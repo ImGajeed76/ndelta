@@ -277,7 +277,6 @@ pub(crate) fn core_inner(inner: &[u8]) -> Result<&[u8], Error> {
 
 /// Sorts `v` through the `u64` sort the crate's other sorts share: each element type a sort is
 /// instantiated for costs the decoder about 3 KB.
-#[cfg(feature = "containers")]
 pub(crate) fn sort_indices(v: &mut [usize]) {
     let mut keys: Vec<u64> = v.iter().map(|&k| k as u64).collect();
     keys.sort_unstable();
@@ -4257,12 +4256,12 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
         if filter::in_place(choice.filter) && inner.first().is_some_and(|&b| is_core(b)) {
             #[cfg(feature = "knobs")]
             let base_len = base.len();
-            choice.apply(base, 0, true);
+            choice.apply_limited(base, 0, true, lim)?;
             let filtered = InPlace::new(base, |base| choice.apply(base, 0, false));
             let out = decode_one(&filtered, inner, lim);
             drop(filtered);
             let mut out = out?;
-            choice.apply(&mut out, 1, false);
+            choice.apply_limited(&mut out, 1, false, lim)?;
             #[cfg(feature = "knobs")]
             tune::work::add("filter", &[("bytes", (2 * base_len + out.len()) as u64)]);
             return Ok(out);
@@ -4357,20 +4356,25 @@ pub(crate) fn decode_one_into(
             // A length past the address space is corrupt (32-bit targets); a 64-bit decoder reads
             // on and finds the delta truncated, whatever the length (FORMAT.md, "Errors").
             let end = usize::try_from(len).map_err(|_| Error::Corrupt)?.saturating_add(used);
-            let maps = dex::read_maps(inner.get(used..end).ok_or(Error::Truncated)?, base)?;
-            let inner = core_inner(&inner[end..])?;
-            // The remapped copy of the base.
+            let table = inner.get(used..end).ok_or(Error::Truncated)?;
+            // The remapped copy of the base (and the remap's tables while it is made).
             let hold = lim.hold(base.len())?;
-            let data = decode_one_with(&dex::remap(base, &maps), inner, hold.lim(lim.out), spare)?;
+            let remapped = dex::remap_from(table, base, hold.lim(0))?;
+            let inner = core_inner(&inner[end..])?;
+            let data = decode_one_with(&remapped, inner, hold.lim(lim.out), spare)?;
             *out = codec::Output::plain(data);
             return Ok(());
         }
         core_inner(inner)?;
         *out = codec::Output::plain(core::mem::take(&mut out.buf));
-        // The filtered copy of the base.
-        let hold = lim.hold(base.len())?;
-        decode_one_into(&filtering.filtered(base, 0), inner, hold.lim(lim.out), out, spare)?;
-        filtering.apply(&mut out.buf, 1, false);
+        // The filtered copy of the base and its scratch while filtering.
+        {
+            let hold = lim.hold(base.len())?;
+            let mut filtered = base.to_vec();
+            filtering.apply_limited(&mut filtered, 0, true, hold.lim(0))?;
+            decode_one_into(&filtered, inner, hold.lim(lim.out), out, spare)?;
+        }
+        filtering.apply_limited(&mut out.buf, 1, false, lim)?;
         #[cfg(feature = "knobs")]
         tune::work::add("filter", &[("bytes", (base.len() + out.buf.len()) as u64)]);
         return Ok(());

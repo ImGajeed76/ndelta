@@ -1299,6 +1299,42 @@ fn records_changing_in_the_same_places() {
     }
 }
 
+/// A9 audit H-1: [`dex_apks`] and a jar pair decoded under memory limits, bisected to the least
+/// one, each decode on a thread of its own with a deadline: a container remaps a base stream with
+/// the remap's tables taken inside the hold of the remapped copy (beside it, the take of what the
+/// chain may still take waited forever for bytes the same thread held).
+#[cfg(all(feature = "corrections", feature = "jvm"))]
+#[test]
+fn remapped_containers_decode_under_memory_limits() {
+    let class = |c: &[u8]| [zip_entry("org/slf4j/spi/DefaultLoggingEventBuilder.class", c), b"tail".to_vec()].concat();
+    let jar = (
+        class(include_bytes!("data/DefaultLoggingEventBuilder-2.0.12.class")),
+        class(include_bytes!("data/DefaultLoggingEventBuilder-2.0.13.class")),
+    );
+    for (name, (base, new)) in [("apk", dex_apks()), ("jar", jar)] {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(5));
+        assert_eq!(&delta[..2], &[0x20, 5], "{name}: maps in a container");
+        let (base, delta) = (std::sync::Arc::new(base), std::sync::Arc::new(delta));
+        let run = |m: usize| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (b, d) = (base.clone(), delta.clone());
+            std::thread::spawn(move || {
+                let opts = ndelta::DecodeOptions::default().max_memory(Some(m)).threads(1);
+                let _ = tx.send(ndelta::decode_with(&b[..], &d[..], opts));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| panic!("{name}: max_memory {m}: no result in 120 s"))
+        };
+        let (mut lo, mut hi) = (0usize, 1 << 30);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if run(mid).is_ok() { hi = mid } else { lo = mid + 1 }
+        }
+        eprintln!("A9 H-1 {name}: least max_memory {lo}");
+        assert_eq!(run(lo), Ok(new.clone()), "{name}");
+        assert_eq!(run(lo - 1), Err(ndelta::Error::TooLarge), "{name}");
+    }
+}
+
 /// Two versions of a recompiled Java class in jars: the base class's constant pool is remapped
 /// into the new numbering (filter 5), and damaged deltas fail cleanly.
 #[cfg(all(feature = "corrections", feature = "jvm"))]

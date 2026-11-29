@@ -334,6 +334,13 @@ impl<'a> Lim<'a> {
         self.mem.holder
     }
 
+    /// What this chain of layers may still take from the budget (the same on any number of
+    /// threads: what others hold they give back).
+    #[cfg(feature = "jvm")]
+    pub(crate) fn avail(self) -> usize {
+        self.mem.budget.limit.saturating_sub(self.mem.held())
+    }
+
     /// Checks an output of `len` bytes against the limit before it is allocated, and charges the
     /// room it takes ([`room`]) to the layer that keeps it ([`Hold::keeper`]).
     #[inline(never)]

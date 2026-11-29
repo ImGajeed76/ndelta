@@ -1903,10 +1903,24 @@ impl Undo {
         })
     }
 
+    /// Peak heap memory held across `advance` calls (`self.words` for ELF addends and
+    /// `self.records` for Go function tables, growing by doubling).
+    pub(crate) fn held_memory(&self) -> usize {
+        let rela = if self.relocated.is_some() {
+            self.tables
+                .iter()
+                .filter(|t| matches!(t.2, Table::Rela))
+                .fold(0usize, |a, &(s, e, _)| a.saturating_add((e - s).saturating_mul(2)))
+        } else {
+            0
+        };
+        rela.saturating_add(self.go.map_or(0, |(_, count)| count.saturating_mul(24)))
+    }
+
     /// Restores what can be of `held`, the new data from `held_at` on as far as decoded (all
     /// of the data's `size` bytes when it ends there), and returns where the data still to
     /// restore starts (`usize::MAX`: none).
-    pub(crate) fn advance(&mut self, held: &mut [u8], held_at: usize, size: usize) -> usize {
+    pub(crate) fn advance(&mut self, held: &mut [u8], held_at: usize, size: usize, lim: crate::Lim<'_>) -> Result<usize, Error> {
         let decoded = held_at + held.len();
         let (mut from, mut to) = (usize::MAX, 0);
         let mut change = |s: usize, e: usize| (from, to) = (from.min(s), to.max(e));
@@ -1914,6 +1928,17 @@ impl Undo {
             if e > decoded {
                 break;
             }
+            let scratch = if lim.limited() {
+                match table {
+                    Table::Unwind(u) => unwind_scratch(u),
+                    Table::Macho(m) => macho_scratch(m),
+                    Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(16)),
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let _scratch = lim.take(scratch)?;
             change(s, e);
             let range = &mut held[s - held_at..e - held_at];
             match table {
@@ -1979,8 +2004,18 @@ impl Undo {
             }
         }
         self.changed = from..to;
-        next
+        Ok(next)
     }
+}
+
+const fn unwind_scratch(u: Unwind) -> usize {
+    u.entries.saturating_mul(16).saturating_add((u.frames.1 - u.frames.0).saturating_mul(6))
+}
+
+fn macho_scratch(m: MachoUnwind) -> usize {
+    (m.info.1 - m.info.0)
+        .saturating_mul(36)
+        .saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(6)))
 }
 
 /// A filter, and where Go's function table header is in the base and in the new data (for
@@ -1995,6 +2030,23 @@ impl Choice {
     /// `data` (the base: `side` 0, the new data: 1) with the filter applied (`forward`) or undone.
     pub(crate) fn apply(self, data: &mut [u8], side: usize, forward: bool) {
         apply(self.filter, self.go[side], self.filter & ADDENDS << side != 0, data, forward);
+    }
+
+    /// [`Choice::apply`] reserving the filter's scratch memory from `lim` when a limit is set.
+    pub(crate) fn apply_limited(self, data: &mut [u8], side: usize, forward: bool, lim: crate::Lim<'_>) -> Result<(), Error> {
+        let scratch = if lim.limited() {
+            match table_filter(self.filter) {
+                PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(16)),
+                ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
+                MACHO_TABLES => macho_unwind_tables(data).map_or(0, macho_scratch),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let _held = lim.take(scratch)?;
+        self.apply(data, side, forward);
+        Ok(())
     }
 
     /// `data` (`side` as for [`Choice::apply`]) with the filter applied.
@@ -2828,7 +2880,7 @@ mod tests {
             let n = (1 + rng.below(6000)).min(data.len() - at);
             held.extend_from_slice(&data[at..at + n]);
             at += n;
-            let done = undo.advance(&mut held, held_at, data.len()).min(held_at + held.len()) - held_at;
+            let done = undo.advance(&mut held, held_at, data.len(), crate::Lim::none(usize::MAX)).unwrap().min(held_at + held.len()) - held_at;
             out.extend_from_slice(&held[..done]);
             held.drain(..done);
             held_at += done;

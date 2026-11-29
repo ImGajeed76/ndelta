@@ -1234,5 +1234,60 @@ fn contract_holds_for_corrected_tokens() {
     assert_eq!(r.map(|v| v.len()), Ok(raw_len));
 }
 
-
-
+/// A9 B-3: `PE_UNWIND` filter allocates tables proportional to output (~6x `|out|`) and must
+/// reserve its scratch through `max_memory` before allocating.
+#[test]
+fn contract_holds_for_pe_unwind_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let put = |data: &mut [u8], at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+    let header_size = 0x400usize;
+    let n_records = 1_400_000usize;
+    let pdata_start = header_size + 0x100;
+    let pdata_len = n_records * 12;
+    let total_len = pdata_start + pdata_len;
+    let mut pe = vec![0u8; total_len];
+    put(&mut pe, 0, b"MZ");
+    pe[0x3c] = 0x40;
+    put(&mut pe, 0x40, b"PE\0\0");
+    put(&mut pe, 0x44, &0x8664u16.to_le_bytes());
+    pe[0x46] = 1;
+    pe[0x54] = 0xf0;
+    let opt = 0x58;
+    put(&mut pe, opt, &0x20bu16.to_le_bytes());
+    pe[opt + 108] = 16;
+    // Exception directory (#3) -> pdata.
+    put(&mut pe, opt + 112 + 8 * 3, &u32::try_from(pdata_start).unwrap().to_le_bytes());
+    put(&mut pe, opt + 116 + 8 * 3, &u32::try_from(pdata_len).unwrap().to_le_bytes());
+    // One non-code section covering [0x400 .. total_len].
+    let sec_size = u32::try_from(total_len - header_size).unwrap();
+    let header_u32 = u32::try_from(header_size).unwrap();
+    let sec = opt + 0xf0;
+    for (k, v) in [sec_size, header_u32, sec_size, header_u32].iter().enumerate() {
+        put(&mut pe, sec + 8 + 4 * k, &v.to_le_bytes());
+    }
+    // Distinct unwind_info RVAs pointing into the section so every record is kept.
+    for i in 0..n_records {
+        let e = pdata_start + 12 * i;
+        let begin = u32::try_from(0x1000 + i * 4).unwrap();
+        let rva = u32::try_from(header_size + (i * 4) % (total_len - header_size - 16)).unwrap();
+        put(&mut pe, e, &begin.to_le_bytes());
+        put(&mut pe, e + 4, &(begin + 4).to_le_bytes());
+        put(&mut pe, e + 8, &rva.to_le_bytes());
+    }
+    // Filtered image delta with 0x20, 13 (PE_UNWIND).
+    let inner = ndelta::encode_with(b"", &pe, ndelta::Options::level(3).check(false).containers(false));
+    drop(pe);
+    let mut delta = vec![0x20u8, 13];
+    delta.extend_from_slice(&inner);
+    let r = within_contract("A9 B-3 PE_UNWIND", b"", &delta, Shape { few: true, ..Shape::default() }, (total_len, 1024));
+    assert_eq!(r, Err(ndelta::Error::TooLarge));
+    // The least limit it decodes with (one thread), and the bound there on 1 and 8 threads.
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(total_len).max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A9 B-3 PE_UNWIND (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (total_len, lo));
+    assert_eq!(r.map(|v| v.len()), Ok(total_len));
+}

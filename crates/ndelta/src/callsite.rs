@@ -39,15 +39,22 @@ type Section = (usize, usize, u32);
 /// `01` (ULEB128) and its table within the section. The tables are found through headers,
 /// never read from the tables themselves.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn tables(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut lsdas: Vec<(usize, usize)> = Vec::new();
-    let except = if let Some((frames, except)) = sections(data) {
-        frame_lsdas(data, frames, except, &mut lsdas);
-        except
+pub(crate) fn tables(data: &[u8], lim: crate::Lim<'_>) -> Result<Vec<(usize, usize)>, Error> {
+    let (frames, macho, except, mem) = if let Some((frames, except)) = sections(data) {
+        (Some(frames), None, except, (frames.1 - frames.0).saturating_mul(2))
     } else if let Some(m) = crate::filter::macho_unwind_tables(data)
         && let Some((start, end, addr)) = m.except
     {
-        let except = (start, end, addr as u32);
+        let mem = (m.info.1 - m.info.0)
+            .saturating_mul(4)
+            .saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(2)));
+        (m.frames.map(|(s, e, a)| (s, e, a as u32)), Some(m), (start, end, addr as u32), mem)
+    } else {
+        return Ok(Vec::new());
+    };
+    let _held = lim.take(mem)?;
+    let mut lsdas: Vec<usize> = Vec::new();
+    if let Some(m) = macho {
         let info = &data[m.info.0..m.info.1];
         // The LSDA index: (function, LSDA) offsets from the image base, from the first-level
         // index's first entry's offset to its last's (the end marker).
@@ -57,21 +64,20 @@ pub(crate) fn tables(data: &[u8]) -> Vec<(usize, usize)> {
             for at in (first..last.min(info.len())).step_by(8) {
                 let Some(offset) = u32_at(info, at + 4) else { break };
                 let lsda = (m.base as u32).wrapping_add(offset).wrapping_sub(except.2) as usize;
-                if lsda < end - start {
-                    lsdas.push((start + lsda, 0));
+                if lsda < except.1 - except.0 {
+                    lsdas.push(except.0 + lsda);
                 }
             }
         }
-        if let Some((s, e, addr)) = m.frames {
-            frame_lsdas(data, (s, e, addr as u32), except, &mut lsdas);
-        }
-        except
-    } else {
-        return Vec::new();
-    };
-    crate::sort_ranges(&mut lsdas);
-    let (mut out, mut last) = (Vec::new(), 0);
-    for &(lsda, _) in &lsdas {
+    }
+    if let Some(frames) = frames {
+        frame_lsdas(data, frames, except, &mut lsdas);
+    }
+    crate::sort_indices(&mut lsdas);
+    lsdas.dedup();
+    let mut out = Vec::with_capacity(lsdas.len().min((except.1 - except.0) / 4));
+    let mut last = 0;
+    for &lsda in &lsdas {
         // A record must start after the last table taken: zeroed, that table would change
         // the headers read here.
         if let Some((start, end)) = table(&data[..except.1], lsda).filter(|_| lsda >= last) {
@@ -79,16 +85,16 @@ pub(crate) fn tables(data: &[u8]) -> Vec<(usize, usize)> {
             last = end;
         }
     }
-    out
+    Ok(out)
 }
 
 /// The LSDAs (file offsets, in `except`) that the FDEs of the `.eh_frame`-format section
-/// `frames` name, pushed to `lsdas` (as `(offset, 0)`); sections as file range and address (low
-/// 32 bits). The FDEs' pointers may be absolute or PC-relative, of 4 or 8 bytes ([`pointer`]).
+/// `frames` name, pushed to `lsdas`; sections as file range and address (low 32 bits). The
+/// FDEs' pointers may be absolute or PC-relative, of 4 or 8 bytes ([`pointer`]).
 #[allow(clippy::cast_possible_truncation)]
-fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except, except_end, except_addr): Section, lsdas: &mut Vec<(usize, usize)>) {
+fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except, except_end, except_addr): Section, lsdas: &mut Vec<usize>) {
     // Each CIE's code address width and LSDA encoding, if both are supported.
-    let mut cies: Vec<(usize, Option<(usize, u8)>)> = Vec::new();
+    let mut cies: Vec<(usize, u8, u8)> = Vec::new();
     let mut at = frames;
     while let Some(length) = u32_at(data, at) {
         let Some(end) = usize::try_from(length).ok().and_then(|l| (at + 4).checked_add(l)) else { break };
@@ -99,14 +105,18 @@ fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except,
         at = end;
         let Some(id) = u32_at(data, id_at) else { break };
         if id == 0 {
-            let encodings = cie_encodings(&data[id_at + 4..end])
-                .and_then(|(code, lsda)| Some((pointer(code)?.0, lsda.filter(|&l| pointer(l).is_some())?)));
-            cies.push((record, encodings));
+            if let Some((width, lsda)) = cie_encodings(&data[id_at + 4..end])
+                .and_then(|(code, lsda)| Some((pointer(code)?.0 as u8, lsda.filter(|&l| pointer(l).is_some())?)))
+            {
+                cies.push((record, width, lsda));
+            }
             continue;
         }
-        let cie = id_at.checked_sub(id as usize).and_then(|c| cies.binary_search_by_key(&c, |c| c.0).ok());
-        let Some((width, encoding)) = cie.and_then(|c| cies[c].1) else { continue };
-        let Some((size, field)) = uleb(&data[..end], record + 8 + 2 * width) else { continue };
+        let Some(c) = id_at.checked_sub(id as usize).and_then(|c| cies.binary_search_by_key(&c, |c| c.0).ok()) else {
+            continue;
+        };
+        let (_, width, encoding) = cies[c];
+        let Some((size, field)) = uleb(&data[..end], record + 8 + 2 * usize::from(width)) else { continue };
         let Some((_, relative)) = pointer(encoding).filter(|p| size as usize >= p.0 && field + p.0 <= end) else {
             continue;
         };
@@ -115,7 +125,7 @@ fn frame_lsdas(data: &[u8], (frames, frames_end, frames_addr): Section, (except,
         let base = if relative { frames_addr.wrapping_add((field - frames) as u32) } else { 0 };
         let lsda = base.wrapping_add(v).wrapping_sub(except_addr) as usize;
         if lsda < except_end - except {
-            lsdas.push((except + lsda, 0));
+            lsdas.push(except + lsda);
         }
     }
 }
@@ -218,7 +228,7 @@ const fn uleb_len(v: u32) -> usize {
 /// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
 /// data's taken records are coded against.
 fn all_rows(data: &[u8]) -> Vec<u8> {
-    all_rows_of(data, &tables(data))
+    all_rows_of(data, &tables(data, crate::Lim::none(usize::MAX)).unwrap_or_default())
 }
 
 /// [`all_rows`] of the tables `found` in `data`: room made for 16 bytes a row of 4 bytes at
@@ -240,11 +250,11 @@ fn rows_memory(found: &[(usize, usize)]) -> usize {
 /// The layer for `base` and `new`, if any of `new`'s call-site tables appears nowhere in the
 /// base and is in shortest form ([`Plan`]).
 pub(crate) fn plan(base: &[u8], new: &[u8]) -> Option<Plan> {
-    let new_tables = tables(new);
+    let new_tables = tables(new, crate::Lim::none(usize::MAX)).ok()?;
     if new_tables.is_empty() {
         return None;
     }
-    let base_tables = tables(base);
+    let base_tables = tables(base, crate::Lim::none(usize::MAX)).ok()?;
     // Inserted one by one: collecting sorts them first, with a sort of its own (code size).
     let mut known = alloc::collections::BTreeSet::new();
     for &(s, e) in &base_tables {
@@ -283,15 +293,30 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// rows in shortest form to its exact length.
 pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>) -> Result<(), Error> {
     crate::core_inner(rows)?;
-    let found = tables(out);
+    let found = tables(out, lim)?;
+    let found_mem = found.capacity() * size_of::<(usize, usize)>();
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.
     let total = found.iter().fold(10usize, |acc, t| acc.saturating_add((t.1 - t.0).saturating_mul(4)).saturating_add(10));
-    // The base's rows, and the stream decoded against them (charged as it is).
-    let base_tables = tables(base);
-    let hold = lim.hold(rows_memory(&base_tables))?;
+    // The base's tables (charged when `base` is synthetic; caller's base tables fit in `E`), its
+    // rows, and the stream decoded against them (charged as it is).
+    let synth = lim.holding();
+    let base_tables = if synth {
+        let f = lim.take(found_mem)?;
+        tables(base, f.lim(0))?
+    } else {
+        tables(base, crate::Lim::none(0))?
+    };
+    let bt_mem = if synth { base_tables.capacity() * size_of::<(usize, usize)>() } else { 0 };
+    let rows_mem = rows_memory(&base_tables);
+    let hold = lim.hold(found_mem.saturating_add(bt_mem).saturating_add(rows_mem))?;
+    let base_rows = all_rows_of(base, &base_tables);
+    drop(base_tables);
+    hold.give(bt_mem);
     let keep = hold.keeper();
-    let stream = crate::decode_one(&all_rows_of(base, &base_tables), rows, keep.lim(total))?;
+    let stream = crate::decode_one(&base_rows, rows, keep.lim(total))?;
+    drop(base_rows);
+    hold.give(rows_mem);
     let mut used = 0;
     let mut next = || -> Result<usize, Error> {
         // Rebuilt data, not the delta: any fault in it is corrupt, a varint it cuts short too.
@@ -299,15 +324,15 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>
         used += n;
         usize::try_from(v).map_err(|_| Error::Corrupt)
     };
-    // Each index at least a byte of the stream: as many as it holds.
-    let mut indices = Vec::new();
-    let mut k = 0usize;
     // At least one record: encoders write the layer only where it takes a table.
     let count = next()?;
     // Each a table's, in order (any other is corrupt below).
     if count == 0 || count > found.len() {
         return Err(Error::Corrupt);
     }
+    let _idx = hold.lim(0).take(count * size_of::<usize>())?;
+    let mut indices = Vec::with_capacity(count);
+    let mut k = 0usize;
     for _ in 0..count {
         let index = k.checked_add(next()?).ok_or(Error::Corrupt)?;
         indices.push(index);
@@ -503,7 +528,7 @@ pub(crate) mod tests {
     #[test]
     fn macho_tables_come_back() {
         let (base, new) = (macho(80, 80, 0), macho(80, 30, 40));
-        assert_eq!(tables(&base).len(), 80);
+        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().len(), 80);
         let (base_rows, side, taken) = plan(&base, &new).unwrap();
         assert_eq!(taken.len(), 50);
         let rows = crate::encode_with(&base_rows, &side, crate::Options::level(3));
@@ -521,7 +546,7 @@ pub(crate) mod tests {
     #[test]
     fn changed_tables_come_back() {
         let (base, new) = (elf(80, 80, 0), elf(80, 30, 40));
-        assert_eq!(tables(&base).len(), 80);
+        assert_eq!(tables(&base, crate::Lim::none(usize::MAX)).unwrap().len(), 80);
         let (base_rows, side, taken) = plan(&base, &new).unwrap();
         assert_eq!(taken.len(), 50);
         assert_eq!(base_rows.len(), 80 * 3 * 16);

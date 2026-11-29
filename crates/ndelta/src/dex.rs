@@ -594,8 +594,13 @@ fn next_varint(data: &[u8], pos: &mut usize) -> Result<u64, Error> {
 
 /// Reads maps for `base`'s tables from `data`, with an offset map after them; their lengths must
 /// match the base's tables.
+#[cfg(test)]
 pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
     let t = Tables::read(base).ok_or(Error::Corrupt)?;
+    read_maps_with(data, &t)
+}
+
+fn read_maps_with(data: &[u8], t: &Tables) -> Result<Maps, Error> {
     let mut pos = 0;
     let next = |pos: &mut usize| next_varint(data, pos);
     let mut maps: [Vec<Option<u32>>; SPACES] = Default::default();
@@ -637,6 +642,23 @@ pub(crate) fn read_maps(data: &[u8], base: &[u8]) -> Result<Maps, Error> {
         return Err(Error::Corrupt);
     }
     Ok(Maps(maps, Offsets(runs, Cell::new(0))))
+}
+
+/// [`remap`] of `base` by the maps in `table` ([`read_maps`]), what both take besides the copy
+/// returned (the caller's to hold) taken from `lim` first.
+pub(crate) fn remap_from(table: &[u8], base: &[u8], lim: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
+    let t = Tables::read(base).ok_or(Error::Corrupt)?;
+    let maps = t.counts.iter().fold(0usize, |a, &c| a.saturating_add(c.saturating_mul(8)));
+    let work = t.counts[PROTO].saturating_add(t.classes.saturating_mul(2)).saturating_mul(12);
+    let need = maps.saturating_add(table.len().saturating_mul(12)).saturating_add(work);
+    // The code offsets the class data give and where they are: each class's data is walked from
+    // its offset, and class data may overlap (a byte read for many). All the chain may still take
+    // is held while they are found, at most 24 bytes each (the vectors' growth, the sort), and
+    // more is too large.
+    let most = lim.avail().saturating_sub(need);
+    let _held = lim.take(need.saturating_add(most))?;
+    let maps = read_maps_with(table, &t)?;
+    remap_within(base, &maps, most / 24).ok_or(Error::TooLarge)
 }
 
 /// Code units of each instruction by opcode (payloads apart).
@@ -730,9 +752,14 @@ const OPCODES: [u8; 256] = {
 /// ([`Values`]); and its offsets into the data section moved by the offset map. Indices in class
 /// data and debug info stay.
 pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
+    remap_within(base, maps, usize::MAX).unwrap_or_default()
+}
+
+/// [`remap`], `None` where the class data give more than `most` code offsets and places.
+fn remap_within(base: &[u8], maps: &Maps, most: usize) -> Option<Vec<u8>> {
     let mut out = base.to_vec();
     let Some(t) = Tables::read(base) else {
-        return out;
+        return Some(out);
     };
     let by_space: [&[Option<u32>]; SPACES] = maps.0.each_ref().map(Vec::as_slice);
     let writes = &mut out[..base.len()];
@@ -786,15 +813,21 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
         }
     }
     sort_dedup(&mut class_data);
+    let mut over = false;
     for data in class_data.into_iter().filter_map(|d| usize::try_from(d).ok()) {
         class_methods(base, data, |_, code, pos, _| {
-            if code != 0 {
+            if code != 0 && codes.len() + ulebs.len() >= most {
+                over = true;
+            } else if code != 0 {
                 codes.push(code);
                 if !offsets.0.is_empty() {
                     ulebs.extend(u32::try_from(pos).ok());
                 }
             }
         });
+    }
+    if over {
+        return None;
     }
     sort_dedup(&mut lists);
     for list in lists.into_iter().filter_map(|l| usize::try_from(l).ok()).filter(|&l| l != 0) {
@@ -817,7 +850,7 @@ pub(crate) fn remap(base: &[u8], maps: &Maps) -> Vec<u8> {
         offsets.move_tables(base, &mut out, &t, &codes, &ulebs);
     }
     Values { base, maps, out: &mut out }.walk();
-    out
+    Some(out)
 }
 
 /// Rewrites the `N`-byte index at `off` in `out`, as `base` holds it, by `map` where the new
@@ -1241,6 +1274,27 @@ mod tests {
 
     /// Release review 1 SF-4: map-list and class-data offsets near `u32::MAX` must be treated as
     /// out-of-bounds identically on 32-bit and 64-bit targets, never wrapping into `out[0..]`.
+    /// Class data that overlap are each walked from their own offset: with a limit on the code
+    /// offsets they give, more is too large (`None`), the output otherwise the same.
+    #[test]
+    fn remap_within_bounds_overlapping_class_data() {
+        // 64 class definitions whose class data start a byte apart in a run of 0x7f bytes, each
+        // declaring 127 of every list: every walk finds 254 code offsets.
+        let (classes, data_at) = (64usize, 0x880u32);
+        let mut d = vec![0x7fu8; 0x880 + 4096];
+        d[..0x880].fill(0);
+        d[..8].copy_from_slice(b"dex\n035\0");
+        d[0x60..0x64].copy_from_slice(&64u32.to_le_bytes());
+        d[0x64..0x68].copy_from_slice(&0x80u32.to_le_bytes());
+        for (i, at) in (data_at..data_at + 64).enumerate() {
+            d[0x80 + 32 * i + 24..0x80 + 32 * i + 28].copy_from_slice(&at.to_le_bytes());
+        }
+        let maps = Maps(Default::default(), Offsets::default());
+        assert_eq!(remap_within(&d, &maps, usize::MAX), Some(remap(&d, &maps)));
+        assert_eq!(remap_within(&d, &maps, classes * 254).as_deref(), Some(&remap(&d, &maps)[..]));
+        assert_eq!(remap_within(&d, &maps, classes * 254 - 1), None);
+    }
+
     #[test]
     fn remap_ignores_near_u32_max_offsets_without_wrapping() {
         let mut d = vec![0u8; 0x300];

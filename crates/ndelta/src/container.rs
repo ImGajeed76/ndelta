@@ -1505,15 +1505,18 @@ impl Maps {
         }
     }
 
-    fn read(kind: u8, table: &[u8], base: &[u8]) -> Result<Self, Error> {
+    fn remap_from(kind: u8, table: &[u8], base: &[u8], lim: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
         match kind {
             DEX_OFFSET_MAPS => {
                 trace!("remap kind", u64::from(kind));
-                Ok(Self::Dex(crate::dex::read_maps(table, base)?))
+                crate::dex::remap_from(table, base, lim)
             }
             CLASS_MAPS => {
                 trace!("remap kind", u64::from(kind));
-                Ok(Self::Class(crate::jclass::read_maps(table, base)?))
+                // The constant pool's offsets and map, at most 65,536 each.
+                let _held = lim.take(768 << 10)?;
+                let maps = crate::jclass::read_maps(table, base)?;
+                Ok(crate::jclass::remap(base, &maps))
             }
             // 0 and 2 retired, the others kept for later versions.
             _ => Err(Error::UnsupportedVersion),
@@ -2861,10 +2864,11 @@ fn decode_body(
     drop(base_streams);
     for &(k, kind, table) in remaps {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
-        // The stream remapped, copied out.
-        let _held = hold.lim(0).take(range.len())?;
-        let maps = Maps::read(kind, table, &base_plain[range.clone()])?;
-        let remapped = maps.remap(&base_plain[range.clone()]);
+        // The stream remapped, copied out (its maps and tables taken while it is made).
+        // Its tables inside that hold (beside it, the take of what the chain may still take
+        // would wait for the copy's bytes this thread holds).
+        let copy = hold.lim(0).take(range.len())?;
+        let remapped = Maps::remap_from(kind, table, &base_plain[range.clone()], copy.lim(0))?;
         base_plain[range].copy_from_slice(&remapped);
     }
     // The same bound as the scan's (`Scan::big` raises it).

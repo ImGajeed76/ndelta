@@ -1210,7 +1210,7 @@ fn decode_filtered(
     let size = crate::inner_len(base.len(), inner).map_err(invalid)?;
     lim.output(size).map_err(invalid)?;
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
-    choice.apply(base, 0, true);
+    choice.apply_limited(base, 0, true, lim).map_err(invalid)?;
     let filtered = crate::InPlace::new(base, |base| choice.apply(base, 0, false));
     let written = match read {
         Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), (out, lim), sign),
@@ -1309,6 +1309,7 @@ fn undo_in_order(
     let mut ready = std::collections::BTreeMap::new();
     // `None` while the headers are read; then how the filter is undone (`None`: at the end).
     let mut plan: Option<Option<filter::Undo>> = None;
+    let mut undo_hold = None;
     let (mut held, mut held_at, mut next) = (Vec::new(), 0, 0);
     let (jobs, queue) = mpsc::channel::<usize>();
     let queue = Mutex::new(queue);
@@ -1377,8 +1378,10 @@ fn undo_in_order(
                     }
                     continue;
                 }
-                if undo.is_none() {
-                    held.try_reserve(size).map_err(|_| invalid(Error::TooLarge))?;
+                match &undo {
+                    Some(u) if lim.limited() => undo_hold = Some(lim.hold(u.held_memory()).map_err(invalid)?),
+                    Some(_) => {}
+                    None => held.try_reserve(size).map_err(|_| invalid(Error::TooLarge))?,
                 }
                 plan = Some(undo);
             }
@@ -1393,7 +1396,8 @@ fn undo_in_order(
                 }
                 next += 1;
                 if let Some(undo) = undo {
-                    let done = undo.advance(&mut held, held_at, size).min(held_at + held.len()) - held_at;
+                    let adv_lim = undo_hold.as_ref().map_or(lim, |h| h.lim(lim.out));
+                    let done = undo.advance(&mut held, held_at, size, adv_lim).map_err(invalid)?.min(held_at + held.len()) - held_at;
                     if let Some(sign) = sign {
                         sign.forget(undo.changed.clone());
                     }
@@ -1410,12 +1414,13 @@ fn undo_in_order(
         }
         Ok(())
     })?;
+    drop(undo_hold);
     match plan {
         Some(None) => {
             if let Some(sign) = sign {
                 sign.forget(0..size);
             }
-            choice.apply(&mut held, 1, false);
+            choice.apply_limited(&mut held, 1, false, lim).map_err(invalid)?;
             out.write_all(&held)?;
         }
         _ if !held.is_empty() => return Err(invalid(Error::Corrupt)),

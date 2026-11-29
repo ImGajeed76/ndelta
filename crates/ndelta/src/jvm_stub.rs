@@ -21,6 +21,7 @@ pub(crate) fn write_maps(maps: &Maps, _: &mut Vec<u8>) {
     match *maps {}
 }
 
+#[cfg(any(test, feature = "containers"))]
 pub(crate) fn read_maps(_: &[u8], _: &[u8]) -> Result<Maps, Error> {
     Err(Error::MissingFeature("jvm"))
 }
@@ -29,10 +30,17 @@ pub(crate) fn remap(_: &[u8], maps: &Maps) -> Vec<u8> {
     match *maps {}
 }
 
+pub(crate) fn remap_from(_: &[u8], _: &[u8], _: crate::Lim<'_>) -> Result<Vec<u8>, Error> {
+    Err(Error::MissingFeature("jvm"))
+}
+
 pub(crate) mod dex {
     // `Maps` is named by the container layer only.
     #[allow(unused_imports)]
-    pub(crate) use super::{Maps, maps, read_maps, remap, write_maps};
+    pub(crate) use super::{Maps, maps, remap, remap_from, write_maps};
+    #[cfg(test)]
+    #[allow(unused_imports)]
+    pub(crate) use super::read_maps;
 
     pub(crate) fn is_dex(_: &[u8]) -> bool {
         false
