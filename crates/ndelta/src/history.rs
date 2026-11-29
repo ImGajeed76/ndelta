@@ -181,8 +181,9 @@ fn rebuild<'a>(
         return Err(Error::NeedsEarlier(missing));
     }
     let mut out: Vec<Option<Cow<'a, [u8]>>> = (0..n).map(|_| None).collect();
-    // The versions rebuilt are held until they are dropped.
-    let keep = hold.keeper();
+    // The versions rebuilt are held until they are dropped; a delta against one of them has a
+    // base the history made.
+    let (keep, made) = (hold.keeper(), hold.keeper().made(true));
     for k in 0..n {
         if !needed[k] {
             continue;
@@ -194,7 +195,8 @@ fn rebuild<'a>(
                 // With a memory limit, the room the decode makes (its output's length) is held.
                 let guess = if hold.limited() { 0 } else { version_len(&parts, delta, limit) };
                 let mut version = Output::plain(spare.version(guess));
-                decode_against(&parts, delta, keep.lim(limit), &mut version, spare)?;
+                let on = if bases[k].iter().any(|&j| matches!(history[j], Version::Delta(_))) { &made } else { &keep };
+                decode_against(&parts, delta, on.lim(limit), &mut version, spare)?;
                 Cow::Owned(version.buf)
             }
         });
@@ -290,8 +292,9 @@ pub(crate) fn decode_into(history: &[Version], delta: &[u8], lim: crate::Lim<'_>
         .iter()
         .map(|&b| n.checked_sub(b).ok_or(Error::NeedsEarlier(*back.last().unwrap_or(&b))))
         .collect::<Result<Vec<_>, _>>()?;
-    let hold = lim.hold(0)?;
+    let mut hold = lim.hold(0)?;
     let versions = rebuild(history, &wanted, (&hold, lim.out), spare);
+    hold.made(wanted.iter().any(|&j| matches!(history[j], Version::Delta(_))));
     let done = versions.and_then(|versions| {
         let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
         // An output with no memory of its own takes a version's that is done.

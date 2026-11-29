@@ -209,6 +209,9 @@ pub(crate) struct Mem<'a> {
     /// Whether this layer's chain is the budget's holder, and whether this layer made it so.
     holder: bool,
     made_holder: bool,
+    /// Whether the base of decodes with this was made by a layer (a history's version, base64's
+    /// or a font's), not given by the caller: what its streams expand to is not in `E`.
+    made: bool,
 }
 
 /// No memory held, from no budget.
@@ -292,7 +295,7 @@ impl Budget {
 impl<'a> Mem<'a> {
     /// The memory of a decode from `budget`, nothing held yet.
     pub(crate) const fn root(budget: &'a Budget) -> Self {
-        Mem { budget, outer: None, own: core::sync::atomic::AtomicUsize::new(0), charge: None, holder: false, made_holder: false }
+        Mem { budget, outer: None, own: core::sync::atomic::AtomicUsize::new(0), charge: None, holder: false, made_holder: false, made: false }
     }
 
     /// Limits of at most `out` bytes of output with this memory.
@@ -334,9 +337,14 @@ impl<'a> Lim<'a> {
         self.mem.holder
     }
 
+    /// Whether the base of a decode with these was made by a layer ([`Mem`]'s `made`).
+    pub(crate) fn made(self) -> bool {
+        self.mem.made
+    }
+
     /// What this chain of layers may still take from the budget (the same on any number of
     /// threads: what others hold they give back).
-    #[cfg(feature = "jvm")]
+    #[cfg(any(feature = "containers", feature = "jvm"))]
     pub(crate) fn avail(self) -> usize {
         self.mem.budget.limit.saturating_sub(self.mem.held())
     }
@@ -368,7 +376,7 @@ impl<'a> Lim<'a> {
         }
         let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
         let holder = limited || mem.holder;
-        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: mem.charge, holder, made_holder: holder && !mem.holder } })
+        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: mem.charge, holder, made_holder: holder && !mem.holder, made: mem.made } })
     }
 
     /// Takes `bytes` given back before this chain takes more (a step's tables): taken by any
@@ -381,11 +389,24 @@ impl<'a> Lim<'a> {
             mem.budget.take(mem.held(), bytes, false)?;
         }
         let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
-        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: None, holder: mem.holder, made_holder: false } })
+        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: None, holder: mem.holder, made_holder: false, made: mem.made } })
+    }
+}
+
+impl Mem<'_> {
+    /// Marks the base of decodes with this as made by a layer, if `made`.
+    pub(crate) fn made(mut self, made: bool) -> Self {
+        self.made |= made;
+        self
     }
 }
 
 impl<'a> Hold<'a> {
+    /// Marks the base of decodes with this hold's limits as made by a layer, if `made`.
+    pub(crate) fn made(&mut self, made: bool) {
+        self.mem.made |= made;
+    }
+
     /// Limits for inner decodes while this is held: at most `out` bytes of output, charged where
     /// the layer's own output is.
     pub(crate) fn lim(&'a self, out: usize) -> Lim<'a> {
@@ -412,7 +433,7 @@ impl<'a> Hold<'a> {
     pub(crate) fn keeper(&'a self) -> Mem<'a> {
         let m = &self.mem;
         let charge = (m.budget.limit != usize::MAX).then_some(m);
-        Mem { budget: m.budget, outer: Some(m), own: core::sync::atomic::AtomicUsize::new(0), charge, holder: m.holder, made_holder: false }
+        Mem { budget: m.budget, outer: Some(m), own: core::sync::atomic::AtomicUsize::new(0), charge, holder: m.holder, made_holder: false, made: m.made }
     }
 }
 

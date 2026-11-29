@@ -99,6 +99,13 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 /// bytes of contents.
 #[must_use]
 pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+    decode_within(data, limit, &mut false)
+}
+
+/// As [`decode`], setting `over` where the stream's contents run past `limit` (an LZMA2 chunk
+/// would take them past it), not where they are otherwise invalid.
+#[must_use]
+pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let header = data.get(..12)?;
     if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
         return None;
@@ -148,7 +155,7 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
         }
         at += header_len;
         let start = out.len();
-        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, &mut out, limit)?;
+        let used = decode::Lzma2Decoder::new().decode(data.get(at..)?, &mut out, limit, over)?;
         if compressed_size.is_some_and(|c| c != used as u64)
             || uncompressed_size.is_some_and(|u| u != (out.len() - start) as u64)
         {

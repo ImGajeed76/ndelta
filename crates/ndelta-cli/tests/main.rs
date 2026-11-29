@@ -497,13 +497,14 @@ mod streams {
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
         assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
         assert!(!out.exists());
-        ok(&ndelta(&["decode", "--max-memory", "256K", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]));
+        // d2's container scans version 1, which -d rebuilt: its streams are taken from the budget.
+        ok(&ndelta(&["decode", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2), "-o", p(&out)]));
         assert_eq!(fs::read(&out).unwrap(), v2_bytes);
         fs::remove_file(&out).unwrap();
         let o = ndelta(&["info", "--max-memory", "1K", p(&base), "-d", p(&delta), p(&d2)]);
         assert_eq!(o.status.code(), Some(1), "stderr: {}", stderr(&o));
         assert!(stderr(&o).contains("--max-memory 1,024"), "{}", stderr(&o));
-        ok(&ndelta(&["info", "--max-memory", "256K", p(&base), "-d", p(&delta), p(&d2)]));
+        ok(&ndelta(&["info", "--max-memory", "1M", p(&base), "-d", p(&delta), p(&d2)]));
     }
 
     #[test]

@@ -1291,3 +1291,153 @@ fn contract_holds_for_pe_unwind_tables() {
     let r = within_contract("A9 B-3 PE_UNWIND (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (total_len, lo));
     assert_eq!(r.map(|v| v.len()), Ok(total_len));
 }
+
+/// A gzip member of `n` zero bytes (one fixed-Huffman block: a literal, then copies of 258),
+/// built in O(n / 258); its CRC is not checked by the container scan.
+fn zero_gzip(n: usize) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let (mut bits, mut have) = (0u64, 0u32);
+    let mut put = |val: u64, count: u32, out: &mut Vec<u8>| {
+        bits |= val << have;
+        have += count;
+        while have >= 8 {
+            out.push(bits.to_le_bytes()[0]);
+            bits >>= 8;
+            have -= 8;
+        }
+    };
+    put(0b011, 3, &mut out);
+    // Literal 0 (0x0c reversed), then length 258 (symbol 285) at distance 1, then literals.
+    put(0x0c, 8, &mut out);
+    let mut left = n - 1;
+    while left >= 258 {
+        put(0xa3, 8, &mut out);
+        put(0, 5, &mut out);
+        left -= 258;
+    }
+    for _ in 0..left {
+        put(0x0c, 8, &mut out);
+    }
+    put(0, 7, &mut out);
+    if have > 0 {
+        out.push(bits.to_le_bytes()[0]);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+    out
+}
+
+/// A container delta of no streams (`flags`) rebuilding `new_len` bytes: it scans the base.
+fn scan_only(flags: u64, new_len: u64) -> Vec<u8> {
+    let mut d = vec![0x40u8];
+    for v in [flags, new_len, 1, 0, 3, 0, 0] {
+        varint(&mut d, v);
+    }
+    d.push(0x50);
+    d
+}
+
+/// Peak of `decode_with` against `history` on `threads`, checked against `M + T * W + 1 MiB +
+/// room(out)` (an empty caller base: no `E` but tables).
+fn history_peak(label: &str, history: &[ndelta::Version<'_>], delta: &[u8], (out, m): (usize, usize), threads: usize) -> Result<Vec<u8>, ndelta::Error> {
+    let opts = ndelta::DecodeOptions::default().max_output(out).max_memory(Some(m)).threads(threads);
+    let baseline = reset_peak();
+    let r = ndelta::decode_with(history, delta, opts);
+    let peak = peak_delta(baseline);
+    let most = m + threads * W + (1 << 20) + room(out);
+    eprintln!("A9 B-1 {label}: threads {threads}, max_memory {m}: peak {peak}, bound {most}, {:?}", r.as_ref().map(Vec::len));
+    assert!(peak <= most, "B-1 {label}: threads {threads}: peak {peak} > {most} ({:?})", r.as_ref().map(Vec::len));
+    r
+}
+
+/// A9 B-1: base streams a container expands from a base another layer made (a history's
+/// version, base64's) are taken from the budget; a stream the scan gives up on in a caller's
+/// base counts in `E` up to the scan's limit for one, scanned one at a time under a limit.
+#[cfg(feature = "containers")]
+#[test]
+fn contract_holds_for_base_stream_inflation() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // B-1a: a 64 MiB gzip member in the history's version 1, the caller's base empty.
+    let gz = zero_gzip(64 << 20);
+    let d1 = ndelta::encode_with(b"", &gz, ndelta::Options::level(0).check(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    for threads in [1, 8] {
+        let r = history_peak("history->container", &history, &scan_only(8, 64), (gz.len(), 1 << 20), threads);
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+    // With `Scan::big` (a stream may hold 4 GiB): 300 MiB.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let gz = zero_gzip(300 << 20);
+        let d1 = ndelta::encode_with(b"", &gz, ndelta::Options::level(0).check(false));
+        let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+        let r = history_peak("history->container (big)", &history, &scan_only(136, 64), (gz.len(), 4 << 20), 1);
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+    // A container delta the encoder writes against a version holding a 4 MiB gzip member,
+    // decoded at the least limit it decodes with: within the bound there.
+    {
+        let text = |seed: u32, n: usize| -> Vec<u8> {
+            let (mut out, mut i) = (Vec::new(), seed);
+            while out.len() < n {
+                i = i.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                out.extend_from_slice(format!("line {} value={} name=item{}\n", out.len(), i >> 16, i % 97).as_bytes());
+            }
+            out.truncate(n);
+            out
+        };
+        let gzip = |plain: &[u8]| {
+            let mut g = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+            g.extend_from_slice(&ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()));
+            g.extend_from_slice(&[0; 8]);
+            g
+        };
+        let (old, mut new) = (text(1, 4 << 20), text(1, 4 << 20));
+        new.splice(1000..1000, text(2, 5000));
+        let (v1, v2) = (gzip(&old), gzip(&new));
+        let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(0).check(false));
+        let d2 = ndelta::encode_with(&v1, &v2, ndelta::Options::level(3).check(false));
+        assert_eq!(d2[0], 0x40, "a container delta");
+        let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+        let fits = |m| ndelta::decode_with(&history[..], &d2, ndelta::DecodeOptions::default().max_output(v2.len()).max_memory(Some(m)).threads(1)).is_ok();
+        let (mut lo, mut hi) = (0usize, 1 << 30);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        for threads in [1, 8] {
+            let r = history_peak("history->container (least)", &history, &d2, (v2.len(), lo), threads);
+            assert!(r.as_ref() == Ok(&v2), "{:?}", r.map(|v| v.len()));
+        }
+    }
+    // B-1a: base64 -> container, the member in base64 text (no stream in the caller's base).
+    #[cfg(feature = "base64")]
+    {
+        const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = Vec::with_capacity(gz.len().div_ceil(3) * 4);
+        for chunk in gz.chunks(3) {
+            let v = u32::from(chunk[0]) << 16 | u32::from(*chunk.get(1).unwrap_or(&0)) << 8 | u32::from(*chunk.get(2).unwrap_or(&0));
+            b64.extend([18, 12, 6, 0].map(|s| TAB[(v >> s & 63) as usize]));
+            if chunk.len() < 3 {
+                let n = b64.len();
+                b64[n - (3 - chunk.len())..].fill(b'=');
+            }
+        }
+        let mut delta = vec![0x70u8];
+        for v in [256u64, 1, 0, 192, 0, 0] {
+            varint(&mut delta, v);
+        }
+        delta.extend_from_slice(&scan_only(8, 192));
+        let r = within_contract("A9 B-1a base64->container", &b64, &delta, Shape::default(), (256, 2 << 20));
+        assert_eq!(r, Err(ndelta::Error::TooLarge));
+    }
+    // B-1b: a member past the scan's limit (256 MiB + 1 B) in the caller's base, once and four
+    // times: E counts it to the limit; under a limit the scan runs on one thread.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let gz = zero_gzip((256 << 20) + 1);
+        let shape = Shape { expanded: 256 << 20, ..Shape::default() };
+        let _ = within_contract("A9 B-1b rejected x1", &gz, &scan_only(8, 64), shape, (64, 1024));
+        let _ = within_contract("A9 B-1b rejected x4", &gz.repeat(4), &scan_only(8, 64), shape, (64, 1024));
+    }
+}

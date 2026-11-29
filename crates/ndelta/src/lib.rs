@@ -957,8 +957,9 @@ impl DecodeOptions {
     ///   settings, and the last block a rebuilt stream writes past the room left for it (measured
     ///   at most 5.6 MiB); 64 MiB for a thread decoding with the context-mixing model (level 6,
     ///   measured at most 40 MiB);
-    /// - `E`: three times what the compressed streams found in the base expand to (once: one
-    ///   container layer's scan at a time), and the tables layers make: at most 33 bytes for
+    /// - `E`: three times what the compressed streams found in the base expand to, a stream the
+    ///   scan gives up on counted as far as its limit for one stream (once: one container
+    ///   layer's scan at a time), and the tables layers make: at most 33 bytes for
     ///   each byte of the base (the expanded base, the PNG chunks found in it, at most 12 a
     ///   byte as a chunk's type is 4 bytes long) and 64 for each byte of the delta (the
     ///   segments, pieces and runs it declares, each in a byte at least);
@@ -968,18 +969,21 @@ impl DecodeOptions {
     ///   length while it grows).
     ///
     /// Everything else whose size the delta sets is taken from one budget of `bytes` for the
-    /// call, whole for each step and before it is allocated: a container's inner delta output and
-    /// the streams it rebuilds (three times the room the new data leaves them: one at a time,
-    /// each stopped once past it), the tables and windows of the xz and zstd compressors it runs
+    /// call, whole for each step and before it is allocated: a container's scan of a base another
+    /// layer made (a history's version, base64's or a font's: its copy and chunk index, and three
+    /// times its streams' plain text, a stream stopped past a third of what is left), its inner
+    /// delta output and the streams it rebuilds (three times the room the new data leaves them:
+    /// one at a time, each stopped once past it), the tables and windows of the xz and zstd compressors it runs
     /// again (their level is the delta's), each copy or transform of the base a layer makes (a
     /// filter's copy, base64's runs expanded, a font's tables, the words layer's dictionary and
     /// rewritten base, at most 16 bytes a byte and 1 MiB, the call-site rows, the base before a
-    /// zstd frame), a layer's inner output, an archive entry's output, a history's versions. A
+    /// zstd frame), the tables layers make from the output (the unwind filters' and call-site
+    /// tables), a layer's inner output, an archive entry's output, a history's versions. A
     /// step that needs more than `bytes` beside what the layers outside it hold fails with
     /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
     /// threads to give memory back, so the output and the errors are those of one thread. With
-    /// a limit, a container rebuilds its streams on one thread and archive entries holding memory
-    /// decode one at a time (the work inside each still on all threads).
+    /// a limit, a container scans its base and rebuilds its streams on one thread and archive
+    /// entries holding memory decode one at a time (the work inside each still on all threads).
     #[must_use]
     pub const fn max_memory(self, bytes: Option<usize>) -> Self {
         Self { max_memory: unlimited(bytes), ..self }

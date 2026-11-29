@@ -118,8 +118,8 @@ impl Lzma2Decoder {
     }
 
     /// Decodes the LZMA2 data at the start of `data`, appending to `out` (at most `limit`
-    /// bytes in all); the bytes of `data` it took.
-    pub(crate) fn decode(&mut self, data: &[u8], out: &mut Vec<u8>, limit: usize) -> Option<usize> {
+    /// bytes in all, `over` set where a chunk would take it past); the bytes of `data` it took.
+    pub(crate) fn decode(&mut self, data: &[u8], out: &mut Vec<u8>, limit: usize, over: &mut bool) -> Option<usize> {
         let mut at = 0;
         let mut first = true;
         // After a dictionary reset, an LZMA chunk must reset the state and give properties.
@@ -146,6 +146,7 @@ impl Lzma2Decoder {
                 }
                 let bytes = data.get(at..at + size)?;
                 if out.len() + size > limit {
+                    *over = true;
                     return None;
                 }
                 out.extend_from_slice(bytes);
@@ -178,6 +179,7 @@ impl Lzma2Decoder {
             let chunk = data.get(at..at + packed)?;
             at += packed;
             if out.len() + unpacked > limit {
+                *over = true;
                 return None;
             }
             let end = out.len() + unpacked;

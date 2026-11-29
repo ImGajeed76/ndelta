@@ -315,7 +315,7 @@ impl Joined {
 /// The PNG stream whose first IDAT chunk's type is at `i`, if one of at most `limit` bytes of
 /// plain text is there, and where the scan goes on after it; `joined` keeps the chain joined
 /// for the scan's next candidates (none: a scan ahead on threads).
-fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Option<&mut Joined>) -> Option<(Stream, usize)> {
+fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Option<&mut Joined>, over: &mut bool) -> Option<(Stream, usize)> {
     let k = idat.find(i)?;
     let c = idat.chunks[k];
     if c.len < 2 || !zlib_header(data[i + 4], data[i + 5]) || c.total == NO_CHUNK || c.total < 6 + MIN_STREAM {
@@ -323,7 +323,7 @@ fn png_stream_at(data: &[u8], i: usize, limit: usize, idat: &Idat, joined: Optio
     }
     let mut own = Joined::NEW;
     let zlib = if c.next == NO_CHUNK { &data[i + 4..][..c.len] } else { joined.unwrap_or(&mut own).of(data, &idat.chunks, k) };
-    let (len, plain) = inflate(&zlib[2..], limit, None)?;
+    let (len, plain) = inflate(&zlib[2..], limit, None, over)?;
     let stream = Stream { start: i - 4, len: c.end - (i - 4), plain, kind: Kind::Png, name: None, pdf: false, scanned: i..c.end };
     (len + 6 == zlib.len()).then_some((stream, c.end))
 }
@@ -727,12 +727,13 @@ impl<'a> Signatures<'a> {
 
 /// Inflates the raw deflate stream at the start of `data`: the bytes it takes and its plain
 /// text, if it is a complete stream of at most `limit` bytes of plain text (`stated`: what it is
-/// said to hold, a hint for the room to make).
-fn inflate(data: &[u8], limit: usize, stated: Option<usize>) -> Option<(usize, Vec<u8>)> {
+/// said to hold, a hint for the room to make); `over` set where it holds more.
+fn inflate(data: &[u8], limit: usize, stated: Option<usize>, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let s = match stated {
         Some(size) => ndelta_deflate::inflate::inflate_sized(data, limit, size),
         None => ndelta_deflate::inflate::inflate(data, limit),
     }
+    .map_err(|e| *over |= e == ndelta_deflate::Error::Limit)
     .ok()?;
     let mut plain = s.plain.into_owned();
     plain.shrink_to_fit();
@@ -777,7 +778,24 @@ const fn limits(scan: Scan) -> (usize, usize) {
 /// `known`: deflate streams known before (their plain text is taken without inflating).
 /// `skips`: ranges of `data` passed over, in order (a signature in one goes on at its end).
 fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>]) -> Vec<Stream> {
+    streams_within(data, scan, threads, known, skips, usize::MAX).unwrap_or_default()
+}
+
+/// [`streams`] within `budget` bytes (`usize::MAX`: no budget), on one thread: the scan's
+/// tables (the copy of `data` the streams are expanded into and, for PNG streams, a chain
+/// joined and the chunk index: 32 bytes a byte, as `IDAT` texts are 4 bytes long), each
+/// stream's plain text three times (as it grows and is expanded) and its entries, and a
+/// candidate inflating at most a third of what is left. A candidate that holds more than that, below what the scan allows it, is too large:
+/// what the scan would find is not known.
+fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, skips: &[core::ops::Range<usize>], budget: usize) -> Result<Vec<Stream>, Error> {
     let (stream_max, max_plain) = limits(scan);
+    let mut used = 0usize;
+    if budget != usize::MAX {
+        used = data.len().saturating_mul(if scan.png { 32 } else { 1 });
+    }
+    if used > budget {
+        return Err(Error::TooLarge);
+    }
     let idat = Idat::new(if scan.png { data } else { &[] });
     let mut ahead = found_ahead(data, scan, threads, known, skips, &idat);
     let mut joined = Joined::NEW;
@@ -801,19 +819,28 @@ fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, sk
             ahead[k].1 = None;
             k += 1;
         }
+        let cap = if budget == usize::MAX { budget } else { (budget - used) / 3 };
+        let mut over = false;
         let stream = match ahead.get_mut(k).filter(|a| a.0 == i).and_then(|a| a.1.take()) {
             Some(stream) => stream.filter(|s| s.0.plain.len() <= left),
-            None => stream_at(data, i, scan, stream_max, left, known, (&idat, Some(&mut joined))),
+            None => stream_at(data, i, scan, (stream_max, left, cap), known, (&idat, Some(&mut joined)), &mut over),
         };
+        if over {
+            return Err(Error::TooLarge);
+        }
         let Some((stream, end)) = stream else {
             i += 1;
             continue;
         };
         total += stream.plain.len();
+        used = used.saturating_add(3 * (stream.plain.len() + size_of::<Stream>()) + 48);
+        if used > budget {
+            return Err(Error::TooLarge);
+        }
         found.push(stream);
         i = end;
     }
-    found
+    Ok(found)
 }
 
 /// Signatures (where) and the stream found at each (what [`stream_at`] gives with all the
@@ -859,7 +886,7 @@ fn found_ahead(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>
         if held.load(core::sync::atomic::Ordering::Relaxed) >= max_plain {
             return None;
         }
-        let stream = stream_at(data, at[k], scan, stream_max, max_plain, known, (idat, None));
+        let stream = stream_at(data, at[k], scan, (stream_max, max_plain, usize::MAX), known, (idat, None), &mut false);
         if let Some((s, _)) = &stream {
             held.fetch_add(s.plain.len(), core::sync::atomic::Ordering::Relaxed);
         }
@@ -1142,62 +1169,68 @@ fn skip_flips(delta: &[u8], pos: &mut usize) -> Result<(Vec<usize>, bool), Error
 }
 
 /// The stream at the signature at `i`, if one of at most `left` bytes of plain text is there,
-/// and where the scan goes on after it. Any larger `left` finds the same stream.
+/// and where the scan goes on after it. Any larger `left` finds the same stream. At most `cap`
+/// bytes are inflated: `over` is set where a candidate holds more, below what `left` allows.
 fn stream_at(
     data: &[u8],
     i: usize,
     scan: Scan,
-    stream_max: usize,
-    left: usize,
+    (stream_max, left, cap): (usize, usize, usize),
     known: Option<Known<'_>>,
     (idat, joined): (&Idat, Option<&mut Joined>),
+    over: &mut bool,
 ) -> Option<(Stream, usize)> {
     let other = |len, plain, kind| (Stream { start: i, len, plain, kind, name: None, pdf: false, scanned: i..i + len }, i + len);
-    if scan.xz && data[i..].starts_with(XZ_MAGIC) {
-        let (len, plain) = xz_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
-        return Some(other(len, plain, Kind::Xz));
-    }
-    if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
-        let (len, plain) = zstd_inflate(&data[i..], MAX_XZ_PLAIN.min(left))?;
-        return Some(other(len, plain, Kind::Zstd));
-    }
-    if scan.png && data[i..].starts_with(b"IDAT") {
-        return png_stream_at(data, i, stream_max.min(left), idat, joined);
-    }
-    let pdf = scan.pdf && data[i..].starts_with(b"stream");
-    let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
-    let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
-    let (len, plain) = match known.and_then(|known| known(&data[start..], limit.min(left))) {
-        Some(found) => found,
-        None => inflate(&data[start..], limit.min(left), stated)?,
+    let mut hit = false;
+    let (found, most) = if scan.xz && data[i..].starts_with(XZ_MAGIC) {
+        let most = MAX_XZ_PLAIN.min(left);
+        (xz_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Xz)), most)
+    } else if scan.zstd && data[i..].starts_with(ZSTD_MAGIC) {
+        let most = MAX_XZ_PLAIN.min(left);
+        (zstd_inflate(&data[i..], most.min(cap), &mut hit).map(|(len, plain)| other(len, plain, Kind::Zstd)), most)
+    } else if scan.png && data[i..].starts_with(b"IDAT") {
+        let most = stream_max.min(left);
+        (png_stream_at(data, i, most.min(cap), idat, joined, &mut hit), most)
+    } else {
+        let pdf = scan.pdf && data[i..].starts_with(b"stream");
+        let start = if pdf { pdf_zlib_start(data, i) } else { deflate_start(data, i) }?;
+        let (limit, stated) = stream_limit(data, i, pdf, scan, stream_max);
+        let most = limit.min(left);
+        let found = match known.and_then(|known| known(&data[start..], most)) {
+            Some(found) => Some(found),
+            None => inflate(&data[start..], most.min(cap), stated, &mut hit),
+        };
+        let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
+        let found = found.filter(|f| f.0 >= MIN_STREAM).map(|(len, plain)| (Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len));
+        (found, most)
     };
-    let name = data[i..].starts_with(b"PK\x03\x04").then(|| i + 30..i + 30 + u16_at(data, i + 26));
-    (len >= MIN_STREAM).then_some((Stream { start, len, plain, kind: Kind::Deflate, name, pdf, scanned: i..start + len }, start + len))
+    *over |= hit && cap < most;
+    found
 }
 
 /// Decodes the xz stream at the start of `data`: the bytes it takes and its plain text, if it
-/// is a complete stream of at most `limit` bytes of plain text.
+/// is a complete stream of at most `limit` bytes of plain text; `over` set where it holds more.
 #[cfg(feature = "xz")]
-fn xz_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
-    ndelta_xz::decode(data, limit)
+fn xz_inflate(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
+    ndelta_xz::decode_within(data, limit, over)
 }
 
 #[cfg(not(feature = "xz"))]
-fn xz_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
+fn xz_inflate(_: &[u8], _: usize, _: &mut bool) -> Option<(usize, Vec<u8>)> {
     None
 }
 
 /// Decodes the zstd frame at the start of `data`: the bytes it takes and its content, if it is
-/// a complete frame of at most `limit` bytes of content.
+/// a complete frame of at most `limit` bytes of content; `over` set where it holds more.
 #[cfg(feature = "zstd")]
-fn zstd_inflate(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
+fn zstd_inflate(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let mut plain = Vec::new();
-    let len = ndelta_zstd::decode_frame(data, limit, &mut plain).ok()?;
+    let len = ndelta_zstd::decode_frame(data, limit, &mut plain).map_err(|e| *over |= e == ndelta_zstd::Error::TooLarge).ok()?;
     Some((len, plain))
 }
 
 #[cfg(not(feature = "zstd"))]
-fn zstd_inflate(_: &[u8], _: usize) -> Option<(usize, Vec<u8>)> {
+fn zstd_inflate(_: &[u8], _: usize, _: &mut bool) -> Option<(usize, Vec<u8>)> {
     None
 }
 
@@ -2842,6 +2875,7 @@ fn read_manifest(delta: &[u8], pos: &mut usize, scan: Scan) -> Result<Vec<Entry>
 }
 
 /// [`decode`] after the header: `body` is the inner delta.
+#[allow(clippy::too_many_lines)]
 fn decode_body(
     base: &[u8],
     (scan, new_len, manifest, skips): (Scan, usize, &[Entry], &[core::ops::Range<usize>]),
@@ -2849,19 +2883,24 @@ fn decode_body(
     lim: crate::Lim<'_>,
     remaps: &[RemapTable<'_>],
 ) -> Result<Vec<u8>, Error> {
-    // One container's scan of its base at a time (its streams' plain text, not taken from the
-    // budget), then the inner delta's output.
-    let hold = lim.hold(0)?;
+    // One scan at a time, then the inner output: a caller's base's streams are in `E`; a made base
+    // is scanned holding all the chain may take, the rest given back (with a limit, one thread).
+    let limited = lim.limited();
+    let budget = if limited && lim.made() { lim.avail() } else { usize::MAX };
+    let hold = lim.hold(if budget == usize::MAX { 0 } else { budget })?;
     let threads = crate::decode_cores();
     // Read on this thread and passed to the rebuilds' workers.
     let xz_memory = crate::asked_xz_memory();
     #[cfg(all(test, feature = "std"))]
     SEEN_XZ_MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((std::thread::current().id(), xz_memory));
-    let mut base_streams = streams(base, scan, threads, None, skips);
+    let mut base_streams = streams_within(base, scan, if limited { 1 } else { threads }, None, skips, budget)?;
     // Where the base's streams are, for those the corrections guess from.
     let places: Vec<(usize, usize, bool, usize)> = base_streams.iter().map(|s| (s.start, s.len, s.kind.png(), s.plain.len())).collect();
     let (mut base_plain, ranges) = expanded(base, &mut base_streams);
     drop(base_streams);
+    if budget != usize::MAX {
+        hold.give(budget.saturating_sub(base_plain.capacity() + 48 * places.len()));
+    }
     for &(k, kind, table) in remaps {
         let range = ranges.get(k).ok_or(Error::Corrupt)?.clone();
         // The stream remapped, copied out (its maps and tables taken while it is made).
@@ -2924,7 +2963,7 @@ fn decode_body(
     // copies) take at most three times that. Each piece's tables are taken as it starts.
     let rebuilds = hold.lim(0).hold((new_len - raw_len).saturating_mul(3))?;
     let piece_lim = rebuilds.lim(0);
-    let threads = if lim.limited() { 1 } else { threads };
+    let threads = if limited { 1 } else { threads };
     let budget = core::sync::atomic::AtomicUsize::new(new_len - raw_len);
     let streams = parallel_map(&pieces, threads, |&(_, kind, ref plain, ref these)| {
         use core::sync::atomic::Ordering::Relaxed;
@@ -4155,7 +4194,7 @@ mod tests {
             if joined.len() < 6 + super::MIN_STREAM || !super::zlib_header(joined[0], joined[1]) {
                 return None;
             }
-            let (used, plain) = super::inflate(&joined[2..], limit, None)?;
+            let (used, plain) = super::inflate(&joined[2..], limit, None, &mut false)?;
             (used + 6 == joined.len()).then_some((i - 4, at, plain))
         };
         let ref_streams = |data: &[u8]| -> Vec<(usize, usize, Vec<u8>)> {

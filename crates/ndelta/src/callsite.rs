@@ -298,9 +298,9 @@ pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>
     // At least 4 bytes a row in a table: at most 16 bytes of rows for 4 of table, and a varint
     // (up to 10 bytes) for each table and their count.
     let total = found.iter().fold(10usize, |acc, t| acc.saturating_add((t.1 - t.0).saturating_mul(4)).saturating_add(10));
-    // The base's tables (charged when `base` is synthetic; caller's base tables fit in `E`), its
+    // The base's tables (taken where a layer made the base; a caller's base's are in `E`), its
     // rows, and the stream decoded against them (charged as it is).
-    let synth = lim.holding();
+    let synth = lim.made();
     let base_tables = if synth {
         let f = lim.take(found_mem)?;
         tables(base, f.lim(0))?
