@@ -204,7 +204,9 @@ fn rebuild<'a>(
             {
                 // With a memory limit freed, as its room is given back (no pool to hold it).
                 if hold.limited() {
-                    hold.give(crate::sync::room(buf.len()));
+                    let freed = crate::sync::room(buf.len());
+                    drop(buf);
+                    hold.give(freed);
                 } else {
                     spare.give_version(buf);
                 }

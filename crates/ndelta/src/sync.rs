@@ -263,12 +263,12 @@ impl Budget {
         // What the chain holds fits, so what is missing other threads hold and give back (or,
         // for the holder's place, the holder: other chains wait for it holding nothing).
         #[cfg(feature = "std")]
-        while taken.0 + bytes > self.limit || (holder && taken.1) {
+        while taken.0.saturating_add(bytes) > self.limit || (holder && taken.1) {
             taken = self.freed.wait(taken).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         // One thread: nothing else holds anything.
         #[cfg(not(feature = "std"))]
-        if taken.0 + bytes > self.limit || (holder && taken.1) {
+        if taken.0.saturating_add(bytes) > self.limit || (holder && taken.1) {
             return Err(Error::TooLarge);
         }
         taken.0 += bytes;
@@ -302,10 +302,10 @@ impl<'a> Mem<'a> {
 
     /// What the chain of layers to this one holds.
     fn held(&self) -> usize {
-        let mut held = 0;
+        let mut held = 0usize;
         let mut at = Some(self);
         while let Some(m) = at {
-            held += m.own.load(core::sync::atomic::Ordering::Relaxed);
+            held = held.saturating_add(m.own.load(core::sync::atomic::Ordering::Relaxed));
             at = m.outer;
         }
         held
@@ -656,6 +656,33 @@ mod tests {
             let got = run_all(jobs);
             let want: Vec<usize> = (0..count).map(|i| i * i + 3).collect();
             assert_eq!(got, want, "run_all count={count}");
+        }
+    }
+
+    #[test]
+    fn budget_take_near_usize_max_saturates() {
+        let budget = Budget::new(usize::MAX - 1);
+        let root = Mem::root(&budget);
+        let half = usize::MAX / 2 + 1;
+        let hold = root.lim(usize::MAX).hold(half).expect("first half fits");
+        assert_eq!(hold.lim(usize::MAX).take(half).err(), Some(Error::TooLarge));
+        drop(hold);
+        // Two threads each taking half: the second must wait rather than overflow `taken.0 + bytes`.
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        {
+            let ready = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let first = s.spawn(|| {
+                    let h = root.lim(usize::MAX).take(half).expect("thread 1 takes half");
+                    ready.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    drop(h);
+                });
+                ready.wait();
+                let h2 = root.lim(usize::MAX).take(half).expect("thread 2 waits cleanly");
+                drop(h2);
+                first.join().expect("thread 1 ok");
+            });
         }
     }
 }
