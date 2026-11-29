@@ -1079,3 +1079,107 @@ fn contract_holds_for_converging_idat_threads() {
     let _ = within_contract("A9 B-6 converging IDAT", &base, &delta, Shape::default(), (64, 1024));
 }
 
+/// A9 B-4 & SF-2: zstd `decode_after` must not double the prefix buffer, and
+/// `compress_stream_threads` must enforce `limit` on both 1 and multi-thread runs.
+#[cfg(feature = "zstd")]
+#[test]
+fn contract_holds_for_zstd_after_prefix() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prefix = vec![0u8; 32 << 20];
+    let target = vec![0u8; 128 << 10];
+    let d1 = ndelta::encode_with(b"", &prefix, ndelta::Options::level(3).check(false).containers(false));
+    let frame = ndelta_zstd::compress_after(&prefix, &target, 16).unwrap();
+    drop(prefix);
+    let d2 = [&[0x90u8][..], &frame].concat();
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    let fits = |m| ndelta::decode_with(&history[..], &d2, ndelta::DecodeOptions::default().max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    for threads in [1, 8] {
+        let opts = ndelta::DecodeOptions::default().max_memory(Some(lo)).threads(threads);
+        let baseline = reset_peak();
+        let got = ndelta::decode_with(&history[..], &d2, opts);
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(target.len());
+        eprintln!("A9 B-4 zstd-after prefix: threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {:?}", got.as_ref().map(Vec::len));
+        assert!(got.as_ref() == Ok(&target), "got {:?}", got.map(|v| v.len()));
+        assert!(peak <= most, "B-4 zstd-after prefix: threads {threads}: peak {peak} > {most}");
+    }
+    // SF-2: `compress_stream_threads` must bail out on `limit` on both 1 and 4 threads.
+    let mut noise = vec![0u8; 10 << 20];
+    let mut s = 0x1234_5678_9abc_def0u64;
+    for b in &mut noise {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = s.to_le_bytes()[0];
+    }
+    for threads in [1, 4] {
+        assert!(
+            ndelta_zstd::compress_stream_threads(&noise, 3, ndelta_zstd::Libzstd::V1_5_7, (threads, 64)).is_none(),
+            "SF-2: compress_stream_threads(threads={threads}, limit=64) must return None"
+        );
+    }
+}
+
+/// A9 B-5: `font::rebuild` must not double `out` past 64 MiB on a valid >64 MiB TrueType font.
+#[cfg(feature = "fonts")]
+#[test]
+fn contract_holds_for_large_font_rebuild() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n_glyphs = 65_000usize;
+    let glyf_per = 1050usize; // 65,000 * 1,050 = 68,250,000 B (~65.09 MiB)
+    let mut one_glyph = vec![0u8; glyf_per];
+    let instr_len = glyf_per - 16;
+    one_glyph[0..2].copy_from_slice(&1i16.to_be_bytes());
+    one_glyph[10..12].copy_from_slice(&0u16.to_be_bytes());
+    one_glyph[12..14].copy_from_slice(&u16::try_from(instr_len).unwrap().to_be_bytes());
+    one_glyph[14 + instr_len] = 0x31; // on-curve, x-same, y-same
+    let glyf_len = n_glyphs * glyf_per;
+    let mut loca = Vec::with_capacity((n_glyphs + 1) * 4);
+    for i in 0..=n_glyphs {
+        loca.extend_from_slice(&u32::try_from(i * glyf_per).unwrap().to_be_bytes());
+    }
+    let mut head = vec![0u8; 54];
+    head[51] = 1; // long loca
+    let mut font = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+    let mut at = 12 + 16 * 3;
+    for (tag, len) in [(b"glyf", glyf_len), (b"head", head.len()), (b"loca", loca.len())] {
+        font.extend_from_slice(tag);
+        font.extend_from_slice(&[0; 4]);
+        font.extend_from_slice(&u32::try_from(at).unwrap().to_be_bytes());
+        font.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+        at += len.next_multiple_of(4);
+    }
+    for _ in 0..n_glyphs {
+        font.extend_from_slice(&one_glyph);
+    }
+    font.resize(font.len().next_multiple_of(4), 0);
+    font.extend_from_slice(&head);
+    font.resize(font.len().next_multiple_of(4), 0);
+    font.extend_from_slice(&loca);
+    font.resize(font.len().next_multiple_of(4), 0);
+    let font_len = font.len();
+    let delta = ndelta::encode_with(b"", &font, ndelta::Options::level(3).check(false).containers(false));
+    assert_eq!(delta[0], 0x80, "expected font layer 0x80, got 0x{:02x}", delta[0]);
+    drop(font);
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(font_len).max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let opts = ndelta::DecodeOptions::default().max_output(font_len).max_memory(Some(lo)).threads(1);
+    let baseline = reset_peak();
+    let got = ndelta::decode_with(b"", &delta, opts);
+    let peak = peak_delta(baseline);
+    let most = lo + W + (1 << 20) + room(font_len);
+    eprintln!("A9 B-5 large font rebuild: threads 1, max_memory {lo}: peak {peak}, bound {most}, {:?}", got.as_ref().map(Vec::len));
+    assert_eq!(got.as_ref().map(Vec::len), Ok(font_len));
+    assert!(peak <= most, "B-5 large font rebuild: peak {peak} > {most}");
+}
+
+

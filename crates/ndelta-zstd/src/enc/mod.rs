@@ -307,27 +307,46 @@ fn jobs(src: &[u8], params: &Params) -> Vec<(usize, usize, usize, bool)> {
 }
 
 fn stream_threads(src: &[u8], params: Params, version: Libzstd, (threads, limit): (usize, usize)) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((src.len() / 3 + 64).min(1 << 20));
+    let mut out = Vec::with_capacity((src.len() / 3 + 64).min(1 << 20).min(limit.saturating_add(16)));
     // With nothing read before the end, the size is known: zero.
     frame::header(&mut out, params.window_log, if src.is_empty() { Some(0) } else { None }, true);
     let header = out.len();
+    if header > limit {
+        return None;
+    }
     let jobs = jobs(src, &params);
     if threads > 1 {
-        for part in run_jobs(&jobs, threads, |&job| {
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let total = AtomicUsize::new(header);
+        let parts = run_jobs(&jobs, threads, |&job| {
+            let used = total.load(Relaxed);
+            if used > limit {
+                return Vec::new();
+            }
             let mut part = Vec::new();
-            compress_job(src, job, params, version, header, &mut part, (usize::MAX, usize::MAX));
+            compress_job(src, job, params, version, header, &mut part, (usize::MAX, limit - used));
+            total.fetch_add(part.len(), Relaxed);
             part
-        }) {
+        });
+        let total = total.load(Relaxed);
+        if total > limit {
+            return None;
+        }
+        out.try_reserve_exact(total.saturating_add(7).saturating_sub(out.len())).ok()?;
+        for part in parts {
+            if out.len().saturating_add(part.len()) > limit {
+                return None;
+            }
             out.extend_from_slice(&part);
         }
     } else {
         // One job after the other straight into the frame: the same bytes.
         for &job in &jobs {
             compress_job(src, job, params, version, header, &mut out, (usize::MAX, limit));
+            if out.len() > limit {
+                return None;
+            }
         }
-    }
-    if out.len() > limit {
-        return None;
     }
     if src.is_empty() || !jobs.last().is_some_and(|j| j.3) {
         // Input of whole jobs ends with an empty last block, as does empty input.

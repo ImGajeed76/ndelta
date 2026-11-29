@@ -930,9 +930,6 @@ const TRIPLET_BYTES: [u8; 128] = {
     t
 };
 
-/// The most of a declared `glyf` length reserved before the glyphs are rebuilt.
-const GLYF_RESERVE: usize = 64 << 20;
-
 /// [`glyphs_back`] for all `glyphs`: in pieces of `GLYPH_PIECE` glyphs on all threads, each
 /// piece's place in the streams found by a first pass that only skips (rebuilding the glyphs
 /// of a 15.7 MB CJK font took over a third of its level 4 decoding on one thread). Appended to
@@ -1046,9 +1043,10 @@ fn rebuild(t: &[u8], limit: usize, copies: Option<Copies<'_>>, threads: usize) -
     // follows from them) written into its place after.
     // By offset, `glyf` first where the offsets are equal (FORMAT.md, the transformed form).
     let parts = if loca_at < glyf_at { [(loca_at, false), (glyf_at, true)] } else { [(glyf_at, true), (loca_at, false)] };
-    // Reserved with the glyphs up to `GLYF_RESERVE`: a corrupt transform may declare any length
-    // when no limit is set, and the glyphs check theirs as they grow.
-    let mut out = Vec::with_capacity(rest.len() + loca_len + glyf_len.min(GLYF_RESERVE));
+    // Reserved whole: `len` is the length the delta declares, within the caller's limit (as the
+    // decoders reserve their outputs), and a font with a larger `glyf` grew it by doubling.
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::TooLarge)?;
     let (mut from, mut offsets, mut loca_place) = (0usize, Vec::new(), 0);
     for (at, glyf) in parts {
         let take = at.checked_sub(out.len()).ok_or(Error::Corrupt)?;
@@ -1493,7 +1491,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
         let base = if base_run == 0 {
             base
         } else {
-            t_base = transform_with(base, Some(base_run), crate::decode_cores()).ok_or(Error::Corrupt)?;
+            t_base = transform_with(base, Some(base_run), threads).ok_or(Error::Corrupt)?;
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
