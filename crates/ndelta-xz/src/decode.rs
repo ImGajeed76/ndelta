@@ -337,3 +337,25 @@ fn decode_len(rc: &mut RangeDecoder<'_>, probs: &mut crate::lzma::LenProbs, pos_
         MATCH_LEN_MIN + LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS + rc.tree(&mut probs.high, 8)
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::{RangeDecoder, TOP};
+
+    pub(crate) fn range_decoder_check(
+        data: &[u8],
+        prob0: u16,
+        direct_bits: u32,
+    ) -> Option<(u16, u32, u32, bool)> {
+        let mut rc = RangeDecoder::new(data)?;
+        let mut prob = prob0;
+        let b = rc.bit(&mut prob);
+        let d = rc.direct(direct_bits);
+        rc.normalize();
+        let range = rc.range;
+        let finished = rc.finished();
+        assert!(b <= 1);
+        assert!(range >= TOP);
+        Some((prob, d, range, finished))
+    }
+}

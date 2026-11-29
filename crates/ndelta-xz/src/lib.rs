@@ -22,6 +22,8 @@ mod decode;
 mod encode;
 mod lzma;
 mod mf;
+#[cfg(kani)]
+mod proofs;
 mod rc;
 
 /// The xz stream header magic.
