@@ -1222,3 +1222,30 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::{after, entry_of, packed, unpacked};
+
+    pub(crate) const fn entry_of_check(f: u16, at: i32) -> (u32, i32) {
+        entry_of(f, at)
+    }
+
+    pub(crate) const fn packed_check(e: (u32, i32)) -> u32 {
+        packed(e)
+    }
+
+    pub(crate) const fn unpacked_check(p: u32) -> (u32, i32) {
+        unpacked(p)
+    }
+
+    pub(crate) fn after_check(x: usize) -> u32 {
+        after(x)
+    }
+
+    pub(crate) fn index_buckets_check(pairs: &[(u16, u16)], last: (u16, u16)) -> [(u16, u16); 4] {
+        let mut out = [(0u16, 0u16); 4];
+        super::index_buckets(pairs, last, (0, 0), 0..4, |b, at| out[b] = at);
+        out
+    }
+}

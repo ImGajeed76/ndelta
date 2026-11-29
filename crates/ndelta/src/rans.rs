@@ -470,6 +470,9 @@ mod tests {
 }
 
 #[cfg(kani)]
+pub(crate) const KANI_SCALE: u32 = SCALE;
+
+#[cfg(kani)]
 pub(crate) fn kani_read_varint(data: &[u8], pos: &mut usize) -> Result<u32, Error> {
     read_varint(data, pos)
 }
@@ -477,4 +480,9 @@ pub(crate) fn kani_read_varint(data: &[u8], pos: &mut usize) -> Result<u32, Erro
 #[cfg(kani)]
 pub(crate) fn kani_write_varint(out: &mut Vec<u8>, value: u32) {
     write_varint(out, value);
+}
+
+#[cfg(kani)]
+pub(crate) fn kani_read_table(data: &[u8], pos: &mut usize) -> Result<[u32; 256], Error> {
+    read_table(data, pos)
 }

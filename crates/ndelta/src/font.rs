@@ -2207,3 +2207,13 @@ mod tests {
 pub(crate) fn kani_header(delta: &[u8], limit: Option<usize>) -> Result<(usize, usize, &[u8]), Error> {
     header(delta, limit)
 }
+
+#[cfg(kani)]
+pub(crate) fn kani_transformed_limit(len: usize) -> usize {
+    transformed_limit(len)
+}
+
+#[cfg(kani)]
+pub(crate) const fn kani_transform_memory(len: usize) -> usize {
+    transform_memory(len)
+}

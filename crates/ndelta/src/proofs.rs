@@ -557,3 +557,187 @@ fn prove_container_xz_params() {
         assert!((preset & 0x7f) <= 9);
     }
 }
+
+// ============================================================================
+// Area 5: Allocation and memory-size computations (no overflow, within limits)
+// ============================================================================
+
+/// `sync::room`, `crate::room`, and `crate::zeroed`:
+/// - `sync::room` never overflows on any `usize`, is `>= len`, and is monotonic.
+/// - `crate::room` and `crate::zeroed` succeed on small lengths (`<= 32`) with expected
+///   capacity/length/zeros and return `Err(Error::TooLarge)` without panicking or aborting
+///   whenever `len` exceeds `isize::MAX` (or `isize::MAX / size_of::<T>()`).
+#[kani::proof]
+#[kani::unwind(34)]
+fn prove_sync_room_and_alloc_room() {
+    let a: usize = kani::any();
+    let b: usize = kani::any();
+    let ra = crate::sync::room(a);
+    let rb = crate::sync::room(b);
+    assert!(ra >= a);
+    assert!(rb >= b);
+    if a <= b {
+        assert!(ra <= rb);
+    }
+
+    let small: usize = kani::any();
+    kani::assume(small <= 32);
+    let r = crate::room::<u8>(small).unwrap();
+    assert!(r.capacity() >= small);
+    let z = crate::zeroed(small).unwrap();
+    assert_eq!(z.len(), small);
+    if small > 0 {
+        let idx: usize = kani::any();
+        kani::assume(idx < small);
+        assert_eq!(z[idx], 0);
+    }
+
+    let huge: usize = kani::any();
+    kani::assume(huge > isize::MAX as usize);
+    assert_eq!(crate::room::<u8>(huge), Err(Error::TooLarge));
+    assert_eq!(crate::zeroed(huge), Err(Error::TooLarge));
+
+    let huge_u32: usize = kani::any();
+    kani::assume(huge_u32 > (isize::MAX as usize) / size_of::<u32>());
+    assert_eq!(crate::room::<u32>(huge_u32), Err(Error::TooLarge));
+}
+
+/// Memory-size estimators across layers (`words::dict_memory`, `font::transformed_limit`,
+/// `font::transform_memory`, `container::follow_memory`, `container::piece_memory` for non-xz
+/// kinds) over arbitrary `usize` inputs: never panic or overflow.
+#[cfg(all(feature = "words", feature = "fonts", feature = "containers"))]
+#[kani::proof]
+#[kani::unwind(12)]
+fn prove_alloc_size_computations() {
+    let len: usize = kani::any();
+    let dm = crate::words::dict_memory(len);
+    assert!(dm >= len);
+    let tl = crate::font::kani_transformed_limit(len);
+    let tm = crate::font::kani_transform_memory(len);
+    assert!(tl >= len);
+    assert!(tm >= len);
+
+    let start: usize = kani::any();
+    let plen: usize = kani::any();
+    let png: bool = kani::any();
+    let size: usize = kani::any();
+    let own: bool = kani::any();
+    let fm = crate::container::kani_access::follow_memory_check((start, plen, png, size), own);
+    assert!(fm >= (4usize << 10));
+
+    let (buf, tlen) = any_bytes::<4>();
+    let these = &buf[..tlen];
+    let kind_id: u8 = kani::any();
+    let plain_len: usize = kani::any();
+    let left: usize = kani::any();
+    let has_place: bool = kani::any();
+    let place = if has_place { Some(((start, plen, png, size), own)) } else { None };
+    let _pm = crate::container::kani_access::piece_memory_check(kind_id, (plain_len, left), these, place);
+}
+
+// ============================================================================
+// Area 6: rANS, FSE, and fast table builders
+// ============================================================================
+
+/// `rans::read_table` and `rans::stored_block` on arbitrary slices up to 6 bytes (and arbitrary
+/// `len: usize` for `stored_block`): never panic or overflow, and any accepted frequency table
+/// has `*pos <= data.len()` and every frequency `<= rans::SCALE`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn prove_rans_read_table() {
+    let (buf, len) = any_bytes::<6>();
+    let data = &buf[..len];
+    let mut pos = 0usize;
+    if let Ok(freqs) = rans::kani_read_table(data, &mut pos) {
+        assert!(pos <= data.len());
+        let idx: usize = kani::any();
+        kani::assume(idx < 256);
+        assert!(freqs[idx] <= rans::KANI_SCALE);
+    }
+
+    let mut pos2 = 0usize;
+    let block_len: usize = kani::any();
+    if let Ok(Some(at)) = rans::stored_block(data, &mut pos2, block_len) {
+        assert_eq!(at, 1);
+        assert!(pos2 <= data.len());
+        assert_eq!(pos2 - at, block_len);
+    }
+}
+
+/// FSE table math and bucket indexing (`fse::entry_of`, `packed`/`unpacked`, `after`,
+/// `index_buckets`, and `fast::len_code`/`len_value`/`extra_bits`):
+/// - `entry_of(f, at)` round-trips through `packed`/`unpacked` for all valid `f in 1..=SIZE`,
+///   `at in 0..SIZE`, and `packed != 0`.
+/// - `after(x)` produces `bits <= LOG` and `base + (1 << bits) <= SIZE` for all `x in 1..2*SIZE`.
+/// - `fast::len_code` / `len_value` / `extra_bits` are exact inverses over all `u64`.
+/// - `fse::index_buckets` on arbitrary 3-symbol distributions summing to `SIZE` produces valid
+///   bucket entries covering every checked bucket boundary `b * (SIZE / BUCKETS)`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn prove_fse_entry_and_table_index() {
+    let f: u16 = kani::any();
+    let at: i32 = kani::any();
+    kani::assume(f >= 1 && usize::from(f) <= fse::SIZE);
+    kani::assume(at >= 0 && at < fse::SIZE as i32);
+    let e = fse::kani_access::entry_of_check(f, at);
+    let p = fse::kani_access::packed_check(e);
+    assert_ne!(p, 0);
+    assert_eq!(fse::kani_access::unpacked_check(p), e);
+
+    let x: usize = kani::any();
+    kani::assume(x >= 1 && x < 2 * fse::SIZE);
+    let a = fse::kani_access::after_check(x);
+    let abits = (a >> 16) & 0xf;
+    let abase = (a >> 20) as usize;
+    assert!(abits <= fse::LOG);
+    assert!(abase + (1usize << abits) <= fse::SIZE);
+
+    let v: u64 = kani::any();
+    let (code, bits) = fast::len_code(v);
+    assert!(code < fast::LEN_CODES);
+    assert_eq!(fast::extra_bits(code), bits);
+    let extra = if bits == 0 { 0 } else { v & ((1u64 << bits) - 1) };
+    assert_eq!(fast::len_value(code, extra), v);
+
+    let s0: u16 = kani::any();
+    let s1: u16 = kani::any();
+    let s2: u16 = kani::any();
+    let f0: u16 = kani::any();
+    let f1: u16 = kani::any();
+    kani::assume(f0 >= 1 && f1 >= 1 && usize::from(f0) + usize::from(f1) < fse::SIZE);
+    let f2 = (fse::SIZE as u16) - f0 - f1;
+    let front = [(s0, f0), (s1, f1)];
+    let last = (s2, f2);
+    let idx = fse::kani_access::index_buckets_check(&front[..], last);
+
+    let b: usize = kani::any();
+    kani::assume(b < 4);
+    let (pair_i, start) = idx[b];
+    let place = b * (fse::SIZE / fse::BUCKETS);
+    assert!(usize::from(pair_i) <= front.len());
+    let freq_at = if usize::from(pair_i) < front.len() { front[usize::from(pair_i)].1 } else { last.1 };
+    assert!(usize::from(start) <= place);
+    assert!(place < usize::from(start) + usize::from(freq_at));
+}
+
+/// `fse::Reader` (`new`, `bits`, `bits_long`, `overrun`) on arbitrary slices up to 10 bytes:
+/// never panics, overflows, or reads out of bounds, and `bits(n)` / `bits_long(n)` always return
+/// values strictly below `1 << n`.
+#[kani::proof]
+#[kani::unwind(10)]
+fn prove_fse_reader() {
+    let (buf, blen) = any_bytes::<10>();
+    let data = &buf[..blen];
+    if let Ok(mut r) = fse::Reader::new(data) {
+        let n1: u32 = kani::any();
+        kani::assume(n1 <= 16);
+        let v1 = r.bits(n1);
+        assert!(v1 < (1u64 << n1));
+
+        let n2: u32 = kani::any();
+        kani::assume(n2 <= 63);
+        let v2 = r.bits_long(n2);
+        assert!(v2 < (1u64 << n2));
+        let _ = r.overrun();
+    }
+}

@@ -4523,4 +4523,28 @@ pub(crate) mod kani_access {
         let p = XzParams::read(data)?;
         Ok((p.preset, p.check, p.block_size))
     }
+
+    pub(crate) fn follow_memory_check(place: (usize, usize, bool, usize), own: bool) -> usize {
+        follow_memory(place, own)
+    }
+
+    pub(crate) fn piece_memory_check(kind_id: u8, lens: (usize, usize), these: &[u8], place: Option<((usize, usize, bool, usize), bool)>) -> usize {
+        let kind = match kind_id {
+            0 => Kind::Corrected,
+            1 => Kind::CorrectedPng,
+            2 => Kind::Followed,
+            3 => Kind::FollowedPng,
+            4 => Kind::ZlibFollowed,
+            #[cfg(feature = "zstd")]
+            5 => Kind::Zstd,
+            _ => Kind::Deflate,
+        };
+        match place {
+            Some((p, own)) => {
+                let single = [(p, own.then_some(&[][..]))];
+                piece_memory(kind, lens, these, &single)
+            }
+            None => piece_memory(kind, lens, these, &[]),
+        }
+    }
 }
