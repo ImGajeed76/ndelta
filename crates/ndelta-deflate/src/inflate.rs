@@ -1089,3 +1089,56 @@ mod tests {
         assert_eq!(inflate_tokens(stream, 64).map(|s| s.consumed), Err(Error::Corrupt));
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::*;
+
+    pub(crate) fn bits_check(data: &[u8], n1: u32, n2: u32) -> (u32, u32, usize, bool) {
+        let mut b = Bits::new(data);
+        b.refill();
+        let v1 = b.take(n1);
+        let v2 = b.take(n2);
+        (v1, v2, b.used(), b.overrun())
+    }
+
+    pub(crate) fn decode_long_check(
+        first: [u32; 16],
+        index: [u16; 16],
+        count: [u16; 16],
+        sym: u16,
+        empty: bool,
+        buf: u64,
+    ) -> Result<(u32, u32), Error> {
+        let mut t = Table::new(&DISTANCES);
+        t.first = first;
+        t.index = index;
+        t.count = count;
+        t.empty = empty;
+        t.symbols = [sym; 288];
+        t.decode_long_here(buf)
+    }
+
+    pub(crate) fn stored_check(data: &[u8], pre_bits: u32, limit: usize) -> Result<(u8, u16, usize), Error> {
+        let mut inf = Inflater::<false, true> {
+            bits: Bits::new(data),
+            out: Vec::new(),
+            len: 0,
+            limit,
+            blocks: Vec::new(),
+            tokens: Vec::new(),
+            packed: Vec::with_capacity(1),
+            long_258: false,
+            against: &[],
+        };
+        let _ = inf.bits.take(pre_bits);
+        match inf.stored()? {
+            Coding::Stored { padding, len } => Ok((padding, len, inf.bits.pos)),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn copy_back_check(out: &mut [u8], pos: usize, dist: usize, len: usize) {
+        copy_back(out, pos, dist, len);
+    }
+}

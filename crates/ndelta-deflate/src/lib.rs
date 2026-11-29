@@ -50,6 +50,8 @@ pub(crate) fn research_switch(name: &str) -> bool {
 #[cfg(feature = "correct")]
 pub mod correct;
 pub mod inflate;
+#[cfg(kani)]
+mod proofs;
 #[cfg(feature = "correct")]
 mod rc;
 mod trees;
