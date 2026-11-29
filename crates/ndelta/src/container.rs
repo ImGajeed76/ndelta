@@ -782,8 +782,9 @@ fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, sk
 }
 
 /// [`streams`] within `budget` bytes (`usize::MAX`: no budget), on one thread: the scan's
-/// tables (the copy of `data` the streams are expanded into and, for PNG streams, a chain
-/// joined and the chunk index: 32 bytes a byte, as `IDAT` texts are 4 bytes long), each
+/// tables (the copy of `data` the streams are expanded into, twice as it is moved once it
+/// holds them, and, for PNG streams, a chain joined and the chunk index: 32 bytes a byte, as
+/// `IDAT` texts are 4 bytes long), each
 /// stream's plain text three times (as it grows and is expanded) and its entries, and a
 /// candidate inflating at most a third of what is left. A candidate that holds more than that, below what the scan allows it, is too large:
 /// what the scan would find is not known.
@@ -791,7 +792,7 @@ fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'
     let (stream_max, max_plain) = limits(scan);
     let mut used = 0usize;
     if budget != usize::MAX {
-        used = data.len().saturating_mul(if scan.png { 32 } else { 1 });
+        used = data.len().saturating_mul(if scan.png { 32 } else { 2 });
     }
     if used > budget {
         return Err(Error::TooLarge);

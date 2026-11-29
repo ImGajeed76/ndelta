@@ -1608,3 +1608,61 @@ fn contract_holds_for_font_glyphs_in_their_room() {
     let r = within_contract("A10 E-7 font glyphs (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (font.len(), lo));
     assert!(r.as_ref() == Ok(&font), "{:?}", r.map(|v| v.len()));
 }
+
+/// A10 E-8: an xz piece in blocks of 8 MiB of incompressible bytes whose second block takes the
+/// stream past the room the new data leaves it: given up on before it is appended.
+#[cfg(feature = "xz")]
+#[test]
+fn contract_holds_for_xz_blocks_past_the_room() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u8> = (0..16 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect();
+    // Preset 0, CRC32, blocks of 8 MiB (XzParams: preset, check, block size).
+    let mut these = vec![0u8, 1];
+    varint(&mut these, 8 << 20);
+    let delta = pieces_delta(0, 1, &[(&noise, &these)], (8 << 20) + 4096);
+    let few = Shape { few: true, ..Shape::default() };
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output((8 << 20) + 4096).max_memory(Some(m)).threads(1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A10 E-8 xz blocks past the room (least)", b"", &delta, few, ((8 << 20) + 4096, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A10 E-11: an xz stream of 2^20 + 16 blocks of one byte in a history's version, scanned by a
+/// container (a made base: no `E`): its index is checked without a table of its blocks.
+#[cfg(feature = "xz")]
+#[test]
+fn contract_holds_for_xz_index_of_a_made_base() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let zeros = vec![0u8; (1 << 20) + 16];
+    let v1 = ndelta_xz::encode(&zeros, ndelta_xz::Params { level: 0, extreme: false, check: ndelta_xz::checks::NONE, block_size: 1 }).unwrap();
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    let delta = scan_only(1 | 8, 64);
+    let opts = |m, threads| ndelta::DecodeOptions::default().max_output(v1.len()).max_memory(Some(m)).threads(threads);
+    let fits = |m| ndelta::decode_with(&history[..], &delta, opts(m, 1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    for threads in [1, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(&history[..], &delta, opts(lo, threads));
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(64);
+        eprintln!("A10 E-11 xz index (made base, version {} B): threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {:?}", v1.len(), r.as_ref().map(Vec::len));
+        assert!(peak <= most, "E-11: threads {threads}: peak {peak} > {most}");
+    }
+}

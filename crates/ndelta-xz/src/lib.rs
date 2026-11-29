@@ -107,6 +107,7 @@ pub fn decode(data: &[u8], limit: usize) -> Option<(usize, Vec<u8>)> {
 /// As [`decode`], setting `over` where the stream's contents run past `limit` (an LZMA2 chunk
 /// would take them past it), not where they are otherwise invalid.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usize, Vec<u8>)> {
     let header = data.get(..12)?;
     if header[..6] != HEADER_MAGIC || header[6] != 0 || header[7] > 0x0f {
@@ -119,8 +120,7 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
     let check_len = check_size(check);
     let mut out = Vec::new();
     let mut at = 12;
-    // (unpadded size, uncompressed size) of each block, for the index.
-    let mut records = Vec::new();
+    let mut blocks = 0u64;
     loop {
         let size_byte = *data.get(at)?;
         if size_byte == 0 {
@@ -176,18 +176,24 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
             return None;
         }
         at += check_len;
-        records.push(((header_len + used + check_len) as u64, (out.len() - start) as u64));
+        blocks += 1;
     }
-    // The index.
+    // The index: each record against its block's sizes, read again from the block's header and
+    // its chunks' headers (a table of them took 16 bytes for each block of 12 bytes and more).
     let index_start = at;
     at += 1;
-    if read_varint(data, &mut at)? != records.len() as u64 {
+    if read_varint(data, &mut at)? != blocks {
         return None;
     }
-    for &(unpadded, uncompressed) in &records {
-        if read_varint(data, &mut at)? != unpadded || read_varint(data, &mut at)? != uncompressed {
+    let mut block = 12;
+    for _ in 0..blocks {
+        let header_len = (usize::from(*data.get(block)?) + 1) * 4;
+        let (used, plain) = lzma2_sizes(data, block + header_len)?;
+        let unpadded = header_len + used + check_len;
+        if read_varint(data, &mut at)? != unpadded as u64 || read_varint(data, &mut at)? != plain as u64 {
             return None;
         }
+        block += (header_len + used).next_multiple_of(4) + check_len;
     }
     while (at - index_start) % 4 != 0 {
         if *data.get(at)? != 0 {
@@ -210,6 +216,29 @@ pub fn decode_within(data: &[u8], limit: usize, over: &mut bool) -> Option<(usiz
         return None;
     }
     Some((at + 12, out))
+}
+
+/// The bytes the LZMA2 data at `start` of `data` takes and the bytes it decodes to, from its
+/// chunks' headers (for data [`decode_within`] decoded: those are what decoding it gives).
+fn lzma2_sizes(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    let (mut at, mut plain) = (start, 0);
+    loop {
+        let control = *data.get(at)?;
+        let size = |k: usize| Some(usize::from(u16::from_be_bytes([*data.get(at + k)?, *data.get(at + k + 1)?])) + 1);
+        match control {
+            0 => return Some((at + 1 - start, plain)),
+            1 | 2 => {
+                let n = size(1)?;
+                (at, plain) = (at + 3 + n, plain + n);
+            }
+            0x80.. => {
+                let unpacked = (usize::from(control & 0x1f) << 16) + size(1)?;
+                at += 5 + usize::from(control >= 0xc0) + size(3)?;
+                plain += unpacked;
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// How an xz stream is made: the xz tools' preset (0–9) and extreme flag, the check, and
@@ -289,15 +318,27 @@ pub fn encode_threads(plain: &[u8], params: Params, (threads, memory): (usize, u
 
 /// The bytes [`encode_threads`] on one thread allocates for `plain_len` bytes with `params`
 /// besides a stream of at most `limit` bytes: a block's tables (none for blocks of at most 5
-/// bytes) and its LZMA2 data.
+/// bytes), its LZMA2 data and the blocks' index records.
 #[must_use]
 pub fn encode_memory(plain_len: usize, params: Params, limit: usize) -> usize {
     let block = match usize::try_from(params.block_size) {
         Ok(0) | Err(_) => plain_len,
         Ok(size) => plain_len.min(size),
     };
-    let data = usize::try_from(lzma2_bound(block as u64)).unwrap_or(usize::MAX).min(limit.saturating_add(1 << 17));
-    encode::memory(encode::Options::preset(params.level, params.extreme), block).saturating_add(data)
+    encode::memory(encode::Options::preset(params.level, params.extreme), block).saturating_add(data_room(block, limit)).saturating_add(index_records(plain_len, block, limit) * 16)
+}
+
+/// The most LZMA2 data of a block of `len` bytes takes, given up on past `limit`: chunks of 7
+/// bytes of header at most, each but the last holding 58 KiB at least (stored ones a little less
+/// than 64 KiB, coded ones to 64 KiB of data), and the end marker; a chunk past the limit at most.
+fn data_room(len: usize, limit: usize) -> usize {
+    len.saturating_add(len / 8192).saturating_add(16).min(limit.saturating_add(1 << 17))
+}
+
+/// The index records a stream of `plain_len` bytes in blocks of `block` takes room for: one a
+/// block, as many as a stream of at most `limit` bytes holds (a block takes 20 bytes at least).
+fn index_records(plain_len: usize, block: usize, limit: usize) -> usize {
+    plain_len.div_ceil(block.max(1)).min(limit / 20 + 1)
 }
 
 /// The threads [`encode_threads`] codes `plain_len` bytes on: up to `threads`, as many as the
@@ -335,6 +376,7 @@ pub fn first_block_dict_byte(stream: &[u8]) -> Option<u8> {
 }
 
 /// [`encode`] with LZMA2 options of any preset.
+#[allow(clippy::too_many_lines)]
 fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8, u64), threads: usize, limit: usize) -> Option<Vec<u8>> {
     let params = Params { level: 0, extreme: false, check, block_size };
     check_of(check, b"")?;
@@ -344,10 +386,10 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
     let flags = [0, check];
     out.extend_from_slice(&flags);
     out.extend_from_slice(&check::crc32(0, &flags).to_le_bytes());
-    let mut records = Vec::new();
     // The blocks: one, or of the block size.
     let size = if params.block_size == 0 { plain.len() } else { usize::try_from(params.block_size).ok()? }.max(1);
     let count = plain.len().div_ceil(size);
+    let mut records = Vec::with_capacity(index_records(plain.len(), size, limit));
     #[cfg(not(feature = "std"))]
     let _ = (threads, count);
     // The blocks' LZMA2 data, coded independently (on one thread each as it is written).
@@ -365,7 +407,7 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
                     loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(piece) = plain.chunks(size).nth(k) else { break };
-                        let data = encode::lzma2(piece, options, limit);
+                        let data = encode::lzma2(piece, options, limit, false);
                         if let Ok(mut results) = results.lock() {
                             results[k] = data;
                         }
@@ -381,46 +423,51 @@ fn encode_with(plain: &[u8], options: encode::Options, (check, block_size): (u8,
         let start = out.len();
         let data = match datas.get_mut(k).and_then(Option::take) {
             Some(data) => data,
-            None => encode::lzma2(piece, options, limit)?,
+            None => encode::lzma2(piece, options, limit, limit != usize::MAX)?,
         };
         let check_len = check_size(check);
-        let mut header_len;
-        if params.block_size == 0 {
-            let header = block_header(None, None, options.dict_byte(), 0);
-            header_len = header.len();
-            out.extend_from_slice(&header);
-            out.extend_from_slice(&data);
+        // The multithreaded encoder sizes the header for the largest block before coding,
+        // and stores a block that does not fit its buffer.
+        let (header, stored) = if params.block_size == 0 {
+            (block_header(None, None, options.dict_byte(), 0), false)
         } else {
-            // The multithreaded encoder sizes the header for the largest block before coding,
-            // and stores a block that does not fit its buffer.
             let bound = block_bound(params.block_size);
-            header_len = block_header(Some(bound), Some(params.block_size), 0, 0).len();
-            let padded = (data.len() + 3) & !3;
-            if (header_len + padded + check_len) as u64 > bound {
-                let stored_len = lzma2_bound(piece.len() as u64);
-                let header = block_header(Some(stored_len), Some(piece.len() as u64), 0, 0);
-                header_len = header.len();
-                out.extend_from_slice(&header);
-                for (i, chunk) in piece.chunks(encode::CHUNK_MAX).enumerate() {
-                    out.push(if i == 0 { 1 } else { 2 });
-                    out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
-                    out.extend_from_slice(chunk);
-                }
-                out.push(0);
+            let header_len = block_header(Some(bound), Some(params.block_size), 0, 0).len();
+            if (header_len + ((data.len() + 3) & !3) + check_len) as u64 > bound {
+                (block_header(Some(lzma2_bound(piece.len() as u64)), Some(piece.len() as u64), 0, 0), true)
             } else {
-                let header = block_header(Some(data.len() as u64), Some(piece.len() as u64), options.dict_byte(), header_len);
-                out.extend_from_slice(&header);
-                out.extend_from_slice(&data);
+                (block_header(Some(data.len() as u64), Some(piece.len() as u64), options.dict_byte(), header_len), false)
             }
+        };
+        // The whole block against the limit before it is written (past it, the stream is too
+        // large: `out` grows no further than the limit).
+        let compressed = if stored { lzma2_bound(piece.len() as u64) as usize } else { data.len() };
+        if out.len() + (header.len() + compressed).next_multiple_of(4) + check_len > limit {
+            return None;
         }
-        let compressed = out.len() - start - header_len;
+        let header_len = header.len();
+        out.extend_from_slice(&header);
+        if stored {
+            for (i, chunk) in piece.chunks(encode::CHUNK_MAX).enumerate() {
+                out.push(if i == 0 { 1 } else { 2 });
+                out.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
+                out.extend_from_slice(chunk);
+            }
+            out.push(0);
+        } else {
+            out.extend_from_slice(&data);
+        }
         while (out.len() - start) % 4 != 0 {
             out.push(0);
         }
         out.extend_from_slice(&check_of(check, piece)?);
         records.push(((header_len + compressed + check_len) as u64, piece.len() as u64));
     }
-    // The index.
+    // The index and the footer, against the limit before they are written.
+    let index_len = records.iter().fold(1 + varint_len(records.len() as u64), |n, r| n + varint_len(r.0) + varint_len(r.1));
+    if out.len() + index_len.next_multiple_of(4) + 16 > limit {
+        return None;
+    }
     let index_start = out.len();
     out.push(0);
     write_varint(&mut out, records.len() as u64);

@@ -1134,8 +1134,10 @@ pub(crate) fn memory(o: Options, len: usize) -> usize {
 }
 
 /// The LZMA2 data of `data` with options `o`, ending with the end marker (liblzma's LZMA2
-/// encoder for one block); `None` once it holds more than `limit` bytes.
-pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize) -> Option<Vec<u8>> {
+/// encoder for one block); `None` once it holds more than `limit` bytes. With `room`, room for
+/// the most it may hold (a chunk past the limit at most) is made at once, not grown by doubling
+/// ([`crate::encode_memory`]).
+pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize, room: bool) -> Option<Vec<u8>> {
     // The range coder's flush writes 5 bytes at least: a block of 5 or fewer is stored (or,
     // empty, the end marker alone) whatever the tables, so none are made.
     if data.len() <= 5 {
@@ -1149,7 +1151,7 @@ pub(crate) fn lzma2(data: &[u8], o: Options, limit: usize) -> Option<Vec<u8>> {
         return Some(out);
     }
     let mut e = Encoder::new(data, o);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(if room { crate::data_room(data.len(), limit) } else { 0 });
     let mut need_properties = true;
     let mut need_state_reset = false;
     let mut need_dictionary_reset = true;
