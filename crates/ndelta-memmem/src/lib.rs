@@ -58,7 +58,7 @@ fn has_avx2() -> bool {
 
 /// Whether CPUID leaf 0/1/7 and XCR0 report AVX2 with OS-saved YMM state, checking
 /// `max_leaf >= 7` before touching leaf 7.
-#[cfg(any(all(target_arch = "x86_64", not(feature = "std")), test))]
+#[cfg(any(all(target_arch = "x86_64", not(feature = "std"), not(miri)), test))]
 fn avx2_from_cpuid(
     max_leaf: u32,
     basic_ecx: impl FnOnce() -> u32,
@@ -77,7 +77,7 @@ fn avx2_from_cpuid(
 
 /// AVX2 by `cpuid` (leaf 0 max leaf >= 7, leaf 7 EBX bit 5), with AVX and OS-saved YMM state
 /// (leaf 1 ECX bits 27 and 28, `xgetbv` bits 1 and 2).
-#[cfg(all(target_arch = "x86_64", not(feature = "std")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "std"), not(miri)))]
 fn detect_avx2() -> bool {
     use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
     avx2_from_cpuid(
@@ -92,6 +92,14 @@ fn detect_avx2() -> bool {
         },
         || __cpuid_count(7, 0).ebx,
     )
+}
+
+/// Under Miri, which cannot run `cpuid` and `xgetbv` (inline assembly): whether the build enables
+/// AVX2 (`-C target-feature=+avx2`), as `std`'s detection answers there, so that both versions are
+/// checked.
+#[cfg(all(target_arch = "x86_64", not(feature = "std"), miri))]
+fn detect_avx2() -> bool {
+    cfg!(target_feature = "avx2")
 }
 
 /// Calls the version of a search for this processor.
@@ -401,7 +409,8 @@ mod tests {
     fn same_as_memchr() {
         let versions = versions();
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for round in 0..30_000 {
+        // Miri runs a hundredth (each version still meets every alphabet and length class).
+        for round in 0..if cfg!(miri) { 300 } else { 30_000 } {
             let alphabet = [2, 3, 4, 16, 256][round % 5];
             let len = rng.below(if round % 7 == 0 { 600 } else { 90 });
             #[allow(clippy::cast_possible_truncation)]

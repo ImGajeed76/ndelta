@@ -78,7 +78,7 @@ fn compress(h: &mut [u32; 8], blocks: &[[u8; 64]]) {
 /// Whether CPUID leaf 0/1/7 reports SHA-NI, SSSE3 and SSE4.1 (checking `max_leaf >= 7` before
 /// touching leaf 7, since older x86 CPUs return the highest supported leaf's data for unsupported
 /// leaves).
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(all(target_arch = "x86_64", not(miri)), test))]
 fn sha_ni_from_cpuid(
     max_leaf: u32,
     basic_ecx: impl FnOnce() -> u32,
@@ -93,7 +93,7 @@ fn sha_ni_from_cpuid(
 
 /// Whether the processor has SHA-NI, SSSE3 and SSE4.1 (`cpuid` leaf 0 max leaf >= 7, leaf 1 ECX
 /// bits 9 and 19, leaf 7 EBX bit 29), detected once.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 fn has_sha_ni() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
     // 0: not yet known, 1: no, 2: yes.
@@ -111,6 +111,14 @@ fn has_sha_ni() -> bool {
         }
         known => known == 2,
     }
+}
+
+/// Under Miri, which cannot run `cpuid` (inline assembly): whether the build enables the three
+/// features (`-C target-feature=+sha,+ssse3,+sse4.1`), so that the instructions' version is checked
+/// there too, and the plain one without them.
+#[cfg(all(target_arch = "x86_64", miri))]
+fn has_sha_ni() -> bool {
+    cfg!(all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
 }
 
 /// Whether the processor has the SHA2 instructions: every target that has them by default
