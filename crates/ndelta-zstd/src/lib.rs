@@ -319,7 +319,7 @@ fn block_walk_inner(data: &[u8], wanted: usize, seqs: &mut Sequences) -> Vec<(us
                 if state.decode_block(body, &mut content, 0, usize::MAX, BLOCK_MAX).is_err() {
                     return out;
                 }
-                if out.len() == wanted + 1 {
+                if out.len() - 1 == wanted {
                     seqs.clone_from(&state.seqs);
                     return out;
                 }
@@ -390,4 +390,24 @@ pub(crate) fn grow(out: &[u8], more: usize, limit: usize) -> Result<(), Error> {
         return Err(Error::TooLarge);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod block_starts_tests {
+    use super::*;
+
+    #[test]
+    fn block_starts_does_not_overflow_on_compressed_block() {
+        // Minimal valid zstd frame with one compressed block (0 literals, 0 sequences).
+        let minimal = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(decode(&minimal, 64), Ok(Vec::new()));
+        assert_eq!(block_starts(&minimal), alloc::vec![(6, 0)]);
+
+        // A real compressed stream with repeated bytes also produces a compressed block.
+        let compressed = compress_stream(&[b'a'; 128], 3, Libzstd::V1_5_7).expect("level 3 stream");
+        let starts = block_starts(&compressed);
+        assert_eq!(starts.first().map(|&(_, dec)| dec), Some(0));
+        // block_sequences(0) still returns the sequences of block 0 cleanly.
+        assert_ne!(block_sequences(&compressed, 0).len(), 0);
+    }
 }
