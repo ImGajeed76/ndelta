@@ -283,8 +283,9 @@ pub(crate) const MALLOC_TUNE_MIN: u64 = 256 << 10;
 /// Lock-free table of mapped view ranges `(start, len)` read by the Windows vectored exception
 /// handler without locking or allocating. Each slot carries a generation/state word (`seq`):
 /// low 2 bits `0` = FREE, `1` = WRITING, `2` = LIVE, `3` = REMOVING, upper bits = monotonic
-/// generation. Readers snapshot `seq`, read `(start, len)`, fence, and re-check `seq`, so a
-/// concurrent `remove` + `add` in the same slot can never tear `(start, len)`.
+/// generation. Writers claim a slot, fence, then store `(start, len)`; readers snapshot `seq`,
+/// read `(start, len)`, fence, and re-check `seq`, so a concurrent `remove` + `add` in the same
+/// slot can never tear `(start, len)`.
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 mod views {
     use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence};
@@ -345,6 +346,10 @@ mod views {
                     if s & STATE_MASK == FREE
                         && slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_ok()
                     {
+                        // Orders the claim before the stores below for readers whose loads see
+                        // them (their acquire fence): else a reader could pair a new `start` or
+                        // `len` with the old `seq` and take a torn view (weak memory orders; Miri).
+                        fence(Ordering::Release);
                         slot.start.store(start, Ordering::Relaxed);
                         slot.len.store(len, Ordering::Relaxed);
                         slot.seq.store(s.wrapping_add(2), Ordering::Release);
@@ -370,6 +375,8 @@ mod views {
                     && slot.start.load(Ordering::Relaxed) == start
                     && slot.seq.compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed).is_ok()
                 {
+                    // As in `add`.
+                    fence(Ordering::Release);
                     slot.start.store(0, Ordering::Relaxed);
                     slot.len.store(0, Ordering::Relaxed);
                     slot.seq.store(s.wrapping_add(2), Ordering::Release);
@@ -427,7 +434,11 @@ mod views {
                 checks += 1;
             }
         });
-        for _ in 0..10_000 {
+        // Miri (which also tries the weak memory orders' reorderings) runs 200. Without the
+        // writers' release fences in `add` and `remove` this failed under Miri (seed 12 of
+        // `-Zmiri-many-seeds=0..16`: a reader paired a new `len` with the old `seq`); x86's
+        // stronger order never shows it, so natively it passes either way (a Miri-only check).
+        for _ in 0..if cfg!(miri) { 200 } else { 10_000 } {
             TABLE.add(0x20_0000, 0x100);
             TABLE.remove(0x20_0000);
             TABLE.add(0x80_0000, 0x10_0000);
