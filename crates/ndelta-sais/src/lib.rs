@@ -373,7 +373,8 @@ mod tests {
     #[test]
     fn random_like_naive() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-        for round in 0..3000 {
+        // Miri runs 60 rounds: every alphabet and both kinds of text, long ones among them.
+        for round in 0..if cfg!(miri) { 60 } else { 3000 } {
             let alphabet = [1, 2, 3, 4, 26, 256][round % 6];
             let len = rng.below(if round % 10 == 0 { 2000 } else { 120 });
             // Some texts are repeats of a short piece: deep recursion.
@@ -392,14 +393,37 @@ mod tests {
     #[test]
     fn like_divsufsort() {
         let mut rng = Rng(7);
-        for round in 0..20 {
-            let len = 10_000 + rng.below(100_000);
+        // Miri runs one text of each kind, of 2,000 to 4,000 bytes.
+        for round in 0..if cfg!(miri) { 2 } else { 20 } {
+            let len = if cfg!(miri) { 2_000 + rng.below(2_000) } else { 10_000 + rng.below(100_000) };
             #[allow(clippy::cast_possible_truncation)]
             let text: Vec<u8> = (0..len).map(|i| if round % 2 == 0 { (i % 251) as u8 ^ u8::from(rng.below(30) == 0) } else { rng.below(4) as u8 + b'a' }).collect();
             let mut expected = vec![0i32; len];
             divsufsort::sort_in_place(&text, &mut expected);
             let ours: Vec<i32> = suffix_array(&text).into_iter().map(|p| i32::try_from(p).unwrap_or(-1)).collect();
             assert_eq!(ours, expected);
+        }
+    }
+
+    /// Texts from `PREFETCH_FROM` bytes take the induce scans that fetch ahead (`FAR`), which the
+    /// tests above (at most 110,000 bytes) never reach: both kinds of text one byte under the
+    /// threshold, at it and past it agree with divsufsort.
+    /// (Under Miri, which checks the fetches' unsafe block with it, the random text at the
+    /// threshold only, and only when asked: both kinds there ran over half an hour.)
+    #[test]
+    #[cfg_attr(miri, ignore = "over half an hour under Miri: research/tools/verify/miri.sh runs it in its slow set")]
+    fn far_scans_like_divsufsort() {
+        let mut rng = Rng(11);
+        let lens = if cfg!(miri) { &[super::PREFETCH_FROM][..] } else { &[super::PREFETCH_FROM - 1, super::PREFETCH_FROM, super::PREFETCH_FROM + 4097] };
+        for &len in lens {
+            for kind in if cfg!(miri) { 1..2 } else { 0..2 } {
+                #[allow(clippy::cast_possible_truncation)]
+                let text: Vec<u8> = (0..len).map(|i| if kind == 0 { (i % 251) as u8 ^ u8::from(rng.below(30) == 0) } else { rng.below(4) as u8 + b'a' }).collect();
+                let mut expected = vec![0i32; len];
+                divsufsort::sort_in_place(&text, &mut expected);
+                let ours: Vec<i32> = suffix_array(&text).into_iter().map(|p| i32::try_from(p).unwrap_or(-1)).collect();
+                assert!(ours == expected, "length {len}, kind {kind}: first difference at {:?}", ours.iter().zip(&expected).position(|(a, b)| a != b));
+            }
         }
     }
 }

@@ -960,6 +960,29 @@ mod tests {
         assert!(matches!(s.blocks[0].coding, Coding::Fixed));
     }
 
+    /// Threads that meet the fixed codes at once each may build the tables (`fixed_tables`): one
+    /// copy is kept for all of them, the others are freed, and every thread decodes with it. (Under
+    /// Miri, with `-Zmiri-many-seeds`, this checks the race's unsafe blocks: no use after free, no
+    /// double free, no data race.)
+    #[test]
+    fn racing_threads_share_one_fixed_table() {
+        // zlib's level 1 output for "a" (fixed codes), as in `stored_fixed_and_dynamic`.
+        let fixed = [0x4b, 0x04, 0x00];
+        let kept: Vec<usize> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let s = inflate_tokens(&fixed, 100).expect("fixed");
+                        assert_eq!((&*s.plain, &s.tokens[..]), (&b"a"[..], &[Token::Literal(b'a')][..]));
+                        core::ptr::from_ref(fixed_tables()).addr()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().expect("thread")).collect()
+        });
+        assert!(kept.iter().all(|&k| k == kept[0]), "tables kept: {kept:x?}");
+    }
+
     #[test]
     fn copies_match_a_byte_loop() {
         let start: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(37) % 251).collect();

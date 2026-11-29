@@ -1485,6 +1485,108 @@ fn large_raw_deltas_decode_in_parallel() {
     }
 }
 
+/// A varint as the format writes them: seven bits a byte, low first.
+#[allow(clippy::cast_possible_truncation)]
+fn varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// A varint read back, and the bytes it took.
+fn read_varint(data: &[u8]) -> (u64, usize) {
+    let mut v = 0;
+    for (k, &b) in data.iter().enumerate() {
+        v |= u64::from(b & 0x7f) << (7 * k);
+        if b < 0x80 {
+            return (v, k + 1);
+        }
+    }
+    panic!("varint cut short: {data:x?}");
+}
+
+/// A segmented delta of the least segments the format allows (2^16 bytes, FORMAT.md "Segmented
+/// layout"), each segment's body the body of a whole delta of its data at levels 1 to 4 (whose
+/// copies start at base position 0, as a segment's with cursor 0), decodes to the data on 1 to 4
+/// threads and by every entry point; cut short, it is refused alike on any thread count. Small
+/// enough for Miri, which checks the parallel decode's unsafe blocks with it (each thread's
+/// writes into its own place of the output, then the output's length set over all of them).
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn least_segments_decode_alike_on_threads() {
+    const SEGMENT: usize = 1 << 16;
+    let mut rng = Rng(0x5e6_0016);
+    let base = text(&mut rng, 4096);
+    // Copies of the base with a few new bytes: 3 whole segments and a short last one (under Miri,
+    // where encoding a segment takes a minute at level 1 and several at level 2, 2 whole ones,
+    // all at level 1: still more segments than 2 threads).
+    let len = if cfg!(miri) { 2 } else { 3 } * SEGMENT + 1000;
+    let mut new = Vec::with_capacity(len + 1024);
+    while new.len() < len {
+        let from = rng.below(base.len() - 64);
+        let n = 64 + rng.below(900).min(base.len() - from - 64);
+        new.extend_from_slice(&base[from..from + n]);
+        if rng.below(4) == 0 {
+            new.extend(bytes(&mut rng, 8));
+        }
+    }
+    new.truncate(len);
+    let mut delta = Vec::new();
+    // Header: the size difference (zigzag; the new data is longer), layout 2, low bits 10; then the
+    // segment log.
+    varint(&mut delta, ((((new.len() - base.len()) as u64) << 1) << 4) | (2 << 2) | 2);
+    varint(&mut delta, 16);
+    let mut layouts = Vec::new();
+    for (k, piece) in new.chunks(SEGMENT).enumerate() {
+        let level = if cfg!(miri) { 1 } else { 1 + (k % 4) as u8 };
+        let whole = ndelta::encode_with(&base, piece, ndelta::Options::level(level));
+        let (head, used) = read_varint(&whole);
+        let layout = (head >> 2) & 3;
+        assert!(head & 3 == 2 && layout != 2, "level {level}: not a one-stream coded delta: {:x?}", &whole[..whole.len().min(8)]);
+        let body = &whole[used..];
+        varint(&mut delta, 0);
+        varint(&mut delta, ((body.len() as u64) << 2) | layout);
+        delta.extend_from_slice(body);
+        layouts.push(layout);
+    }
+    assert_eq!(ndelta::decoded_len(base.len(), &delta), Ok(new.len()));
+    for threads in 1..=4 {
+        let back = ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::default().threads(threads));
+        assert!(back.as_deref() == Ok(&new[..]), "{threads} threads, segment layouts {layouts:?}: {:?}", back.map(|b| b.len()));
+    }
+    #[cfg(feature = "std")]
+    assert!(decoded_everywhere(&base, &delta, 4096).unwrap() == new, "entry points disagree");
+    // Cut inside the second segment's body and inside the last: refused, the same on any count.
+    for cut in [delta.len() / 2, delta.len() - 1] {
+        let one = ndelta::decode_with(&base, &delta[..cut], ndelta::DecodeOptions::default().threads(1));
+        assert!(one.is_err(), "cut at {cut} decoded");
+        for threads in 2..=4 {
+            let got = ndelta::decode_with(&base, &delta[..cut], ndelta::DecodeOptions::default().threads(threads));
+            assert_eq!(got.map(|b| b.len()), one.clone().map(|b| b.len()), "cut at {cut}, {threads} threads");
+        }
+    }
+}
+
+/// A small text and an edit of it round-trip at every level, 0 to 6 (level 0's raw delta, the
+/// fast layout at 1 to 3, the inline layout at 4 to 6), each level decoding what it wrote. Small
+/// enough for Miri, which checks the encoders' and decoders' unsafe blocks with it (the index's
+/// fetches ahead, the decoders' writes into the output's room and its length set after); there
+/// levels 0 to 4 only (2.5 minutes: encoding at 5 and 6 took 2.5 and 5 more, for the inline layout
+/// level 4 already decodes).
+#[test]
+fn small_text_round_trips_at_every_level() {
+    let mut rng = Rng(0x1e7e_1500);
+    let base = text(&mut rng, if cfg!(miri) { 1500 } else { 6000 });
+    let new = mutate(&mut rng, &base, 12);
+    for level in 0..=if cfg!(miri) { 4 } else { 6 } {
+        let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(level));
+        let back = ndelta::decode(&base, &delta);
+        assert!(back.as_deref() == Ok(&new[..]), "level {level}: {:?}", back.map(|b| b.len()));
+    }
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn level0_stream_decode_writes_pieces_or_falls_back() {
