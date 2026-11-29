@@ -667,11 +667,16 @@ fn max_memory_bounds_font_v2() {
     assert_eq!(read_v(&v2_delta, &mut pos), new_font.len() as u64);
     let mode = read_v(&v2_delta, &mut pos);
     assert!(mode >= 3, "expected font v2 mode >= 3, got {mode}");
-    // The transformed base (at most 4 bytes a byte and 1 MiB) and the transformed new font
-    // decoded against it (at most twice its length and 64 KiB) are charged.
+    // The transformed base and the transformed new font decoded against it (at most twice its
+    // length and 64 KiB) are charged. The base's: three times its streams (its `glyf`, `loca`,
+    // 11 bytes a glyph, a byte a contour and 3 a point), the font, 8 bytes a glyph and 2 MiB.
+    let table = |tag: &[u8]| (0..3).map(|k| &base_font[12 + 16 * k..28 + 16 * k]).find(|r| &r[..4] == tag).map(|r| u32::from_be_bytes(r[12..16].try_into().unwrap()) as usize).unwrap();
+    let points: usize = (0..500).map(|k| 1 + 3 * (20 + k % 12)).sum();
+    let streams = table(b"glyf") + table(b"loca") + 11 * 500 + points;
+    let charge = 3 * streams + base_font.len() + 8 * 500 + (2 << 20);
     let needed = least_memory(&base_font, &v2_delta, new_font.len(), &new_font);
-    let most = 4 * base_font.len() + (1 << 20) + 2 * new_font.len() + (1 << 16) + 64;
-    assert!((4 * base_font.len()..=most).contains(&needed), "font v2 needed {needed}, at most {most}");
+    let most = charge + 2 * new_font.len() + (1 << 16) + 64;
+    assert!((charge..=most).contains(&needed), "font v2 needed {needed}, from {charge} to {most}");
 }
 
 fn callsite_elf_for_test(n: u32, from: u32, shift: u32) -> Vec<u8> {

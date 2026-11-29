@@ -241,14 +241,13 @@ struct Outline {
     end: usize,
     /// The box of the points ([`bounds`]).
     bounds: [i32; 4],
-    /// Scratch of [`Outline::canonical`]: the points' flags and their runs.
+    /// Scratch of [`Outline::canonical`]: the points' flags, folded in place.
     computed: Vec<u8>,
-    runs: Vec<u8>,
 }
 
 impl Outline {
     fn new() -> Self {
-        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() }
+        Self { contours: Vec::new(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new() }
     }
 
     /// Parses a simple glyph `g` with `n` contours into `self` (`flags` a scratch buffer).
@@ -335,17 +334,16 @@ impl Outline {
 
     /// Whether [`glyphs_back`] gives the points of the glyph `g` this parsed back as they are
     /// (it does exactly when the flags are its own: the coordinates follow from them), without
-    /// writing them: its flags written as it writes them ([`write_flags`]) are the glyph's. Each
+    /// writing them: its flags folded as it folds them ([`fold_flags`]) are the glyph's. Each
     /// point's flag is worked out once (walking the runs worked them out about twice: 34% of a
     /// font-layer decode was the base's transform).
     fn canonical(&mut self, g: &[u8], min_run: usize) -> bool {
-        let (mut flags, mut runs) = (core::mem::take(&mut self.computed), core::mem::take(&mut self.runs));
+        let mut flags = core::mem::take(&mut self.computed);
         flags.clear();
         flags.extend((0..self.on.len()).map(|k| self.flag(k)));
-        runs.clear();
-        write_flags(&flags, min_run, &mut runs);
-        let same = g.get(self.flags.0..self.flags.1) == Some(&runs[..]);
-        (self.computed, self.runs) = (flags, runs);
+        let folded = fold_flags(&mut flags, min_run);
+        let same = g.get(self.flags.0..self.flags.1) == Some(&flags[..folded]);
+        self.computed = flags;
         same
     }
 }
@@ -510,10 +508,12 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) ->
     let piece = crate::tune::get("GLYPHPIECE", STREAM_PIECE);
     let pieces = glyphs.div_ceil(piece);
     if pieces < 2 || threads < 2 {
-        return streams_of(d, s, min_run, 0..glyphs);
+        let mut st = Streams::default();
+        return streams_of(d, s, min_run, 0..glyphs, &mut st).map(|lengths| (st, lengths));
     }
     let parts = crate::parallel(pieces, threads, |k| {
-        streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs))
+        let mut st = Streams::default();
+        streams_of(d, s, min_run, k * piece..((k + 1) * piece).min(glyphs), &mut st).map(|lengths| (st, lengths))
     });
     let mut parts = parts.into_iter();
     let (mut st, mut lengths) = parts.next()??;
@@ -532,14 +532,13 @@ fn streams(d: &[u8], s: &Sfnt, min_run: usize, glyphs: usize, threads: usize) ->
 /// 6.3 ms; a 26 MB CJK font 99 and 103 ms; 64 no faster).
 const STREAM_PIECE: usize = 128;
 
-/// [`streams`] of the glyphs `range`.
-fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>) -> Option<(Streams, Vec<usize>)> {
+/// [`streams`] of the glyphs `range`, appended to `st`; their lengths.
+fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>, st: &mut Streams) -> Option<Vec<usize>> {
     let entry = if s.long_loca { 4 } else { 2 };
     let offset = |k: usize| -> Option<usize> {
         let at = s.loca.0 + entry * k;
         Some(if s.long_loca { u32_at(d, at)? } else { u16_at(d, at)? * 2 })
     };
-    let mut st = Streams::default();
     let mut lengths = Vec::with_capacity(range.len());
     let (mut scratch, mut o) = (Vec::new(), Outline::new());
     for k in range {
@@ -622,7 +621,7 @@ fn streams_of(d: &[u8], s: &Sfnt, min_run: usize, range: core::ops::Range<usize>
             st.pads.extend_from_slice(&g[end..]);
         }
     }
-    Some((st, lengths))
+    Some(lengths)
 }
 
 /// The font `d` in transformed form, if it is a TrueType font the transform gives back.
@@ -687,7 +686,11 @@ fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Ve
     })()
     .is_some()
         && loca == d[s.loca.0..s.loca.0 + s.loca.1];
-    let mut out = Vec::with_capacity(d.len());
+    drop(loca);
+    if !rebuilt {
+        st.raw.extend_from_slice(&d[s.loca.0..s.loca.0 + s.loca.1]);
+    }
+    let mut out = form_room(d, &s, &st);
     write_varint(&mut out, d.len() as u64);
     for v in [s.glyf.0, s.glyf.1, s.loca.0, s.loca.1, s.glyphs] {
         write_varint(&mut out, v as u64);
@@ -702,9 +705,6 @@ fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Ve
         from = start + len;
     }
     out.extend_from_slice(&d[from..]);
-    if !rebuilt {
-        st.raw.extend_from_slice(&d[s.loca.0..s.loca.0 + s.loca.1]);
-    }
     for stream in st.all() {
         write_varint(&mut out, stream.len() as u64);
     }
@@ -712,6 +712,27 @@ fn transform_with(d: &[u8], min_run: Option<usize>, threads: usize) -> Option<Ve
         out.extend_from_slice(stream);
     }
     Some(out)
+}
+
+/// Room for the transformed form of `d` with the streams `st`: its header's varints (at most 10
+/// bytes each), the font without `glyf` and `loca`, the streams and their lengths.
+fn form_room(d: &[u8], s: &Sfnt, st: &Streams) -> Vec<u8> {
+    let streams = st.all().iter().map(|v| v.len() + 10).sum::<usize>();
+    Vec::with_capacity(70 + d.len().saturating_sub(s.glyf.1 + s.loca.1) + streams)
+}
+
+/// What the streams of the simple glyphs of `d` take beyond their bytes, as their headers give
+/// their contours and points (cheap: no outline is read): a byte a contour (a count of up to 3
+/// bytes for an end point of 2), and 3 a point (its flag, and a triplet up to 2 bytes longer
+/// than its coordinates).
+fn point_bytes(d: &[u8], s: &Sfnt) -> usize {
+    (0..s.glyphs)
+        .filter_map(|k| {
+            let g = glyph_of(d, s, k)?;
+            let n = usize::try_from(i16_at(g, 0)?).ok().filter(|&n| n > 0)?;
+            Some(n + 3 * (u16_at(g, 8 + 2 * n)? + 1))
+        })
+        .sum()
 }
 
 /// The glyphs from the streams `r`: `count` of them appended to `glyf` (at most `glyf_len`
@@ -744,44 +765,58 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
                 if total > 0xFFFF || wide {
                     return Err(Error::Corrupt);
                 }
+                let given = (box_bits.byte()? != 0).then(|| boxes.bytes(8)).transpose()?;
+                let il = ins_len.u255()?;
+                let instructions = ins.bytes(il)?;
+                let folded = fold_flags(&mut flags, min_run);
+                // The glyph's bytes, all of them faults past `glyf`'s length (any fault here is
+                // corrupt): checked before they are written, into the room the font has.
+                fits(glyf, start, glyf_len, 12 + 2 * n + il + folded + xs.len() + ys.len())?;
                 glyf.extend_from_slice(n_bytes);
-                if box_bits.byte()? != 0 {
-                    glyf.extend_from_slice(boxes.bytes(8)?);
+                if let Some(given) = given {
+                    glyf.extend_from_slice(given);
                 } else {
                     for v in b {
                         glyf.extend_from_slice(&(v as i16).to_be_bytes());
                     }
                 }
                 for &e in &ends {
-                    glyf.extend_from_slice(&u16::try_from(e).map_err(|_| Error::Corrupt)?.to_be_bytes());
+                    glyf.extend_from_slice(&(e as u16).to_be_bytes());
                 }
-                let il = ins_len.u255()?;
                 glyf.extend_from_slice(&(il as u16).to_be_bytes());
-                glyf.extend_from_slice(ins.bytes(il)?);
-                write_flags(&flags, min_run, glyf);
+                glyf.extend_from_slice(instructions);
+                glyf.extend_from_slice(&flags[..folded]);
                 glyf.extend_from_slice(&xs);
                 glyf.extend_from_slice(&ys);
             }
             3 => {
-                glyf.extend_from_slice(contours.bytes(2)?);
-                glyf.extend_from_slice(boxes.bytes(8)?);
+                let (head, bbox) = (contours.bytes(2)?, boxes.bytes(8)?);
                 let n = components_len(&comps.data[comps.at..]).ok_or(Error::Corrupt)?;
+                fits(glyf, start, glyf_len, 10 + n)?;
+                glyf.extend_from_slice(head);
+                glyf.extend_from_slice(bbox);
                 glyf.extend_from_slice(comps.bytes(n)?);
             }
             4 => {
                 let n = raw.field()?;
-                glyf.extend_from_slice(raw.bytes(n)?);
+                let bytes = raw.bytes(n)?;
+                fits(glyf, start, glyf_len, n)?;
+                glyf.extend_from_slice(bytes);
                 continue;
             }
             _ => return Err(Error::Corrupt),
         }
         let pad = usize::from(pad_len.byte()?);
-        glyf.extend_from_slice(pads.bytes(pad)?);
-        if glyf.len() - start > glyf_len {
-            return Err(Error::Corrupt);
-        }
+        let bytes = pads.bytes(pad)?;
+        fits(glyf, start, glyf_len, pad)?;
+        glyf.extend_from_slice(bytes);
     }
     Ok(())
+}
+
+/// Whether `more` bytes appended to `glyf` keep the glyphs from `start` on within `glyf_len`.
+fn fits(glyf: &[u8], start: usize, glyf_len: usize, more: usize) -> Result<(), Error> {
+    if glyf.len() - start + more > glyf_len { Err(Error::Corrupt) } else { Ok(()) }
 }
 
 /// A simple glyph's points from their classes and triplet data (`overlap`: the first point's
@@ -789,7 +824,7 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
 /// of the points, and whether any delta does not fit 16 bits.
 fn points_back(point_classes: &[u8], mut data: &[u8], overlap: bool, (flags, xs, ys): (&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>)) -> ([i32; 4], bool) {
     let total = point_classes.len();
-    // Written by index into room made at once, as `write_flags`.
+    // Written by index into room made at once, as `fold_flags`.
     flags.clear();
     flags.resize(total, 0);
     xs.clear();
@@ -835,12 +870,10 @@ fn points_back(point_classes: &[u8], mut data: &[u8], overlap: bool, (flags, xs,
 }
 
 /// A simple glyph's point `flags`, runs of equal ones from `min_run` on folded with the repeat
-/// bit. Written by index into room made at once (folded, they take at most as many bytes): a
-/// push per byte was a sixth of the function's instructions.
-fn write_flags(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
-    let start = out.len();
-    out.resize(start + flags.len(), 0);
-    let room = &mut out[start..];
+/// bit, in place (folded, they take at most as many bytes, and each is written where those read
+/// already were); their length. By index: a push per byte was a sixth of the function's
+/// instructions.
+fn fold_flags(flags: &mut [u8], min_run: usize) -> usize {
     let (mut k, mut at) = (0, 0);
     while k < flags.len() {
         // Eight flags none equal to the next: eight runs of one, written as they are (most of a
@@ -849,7 +882,7 @@ fn write_flags(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
             let word = |w: &[u8]| <[u8; 8]>::try_from(w).map_or(0, u64::from_le_bytes);
             let x = word(a) ^ word(b);
             if x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0 {
-                room[at..at + 8].copy_from_slice(a);
+                flags.copy_within(k..k + 8, at);
                 at += 8;
                 k += 8;
                 continue;
@@ -860,17 +893,17 @@ fn write_flags(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
             run += 1;
         }
         if run >= min_run {
-            room[at] = flags[k] | 8;
-            room[at + 1] = (run - 1) as u8;
+            flags[at] = flags[k] | 8;
+            flags[at + 1] = (run - 1) as u8;
             at += 2;
             k += run;
         } else {
-            room[at] = flags[k];
+            flags[at] = flags[k];
             at += 1;
             k += 1;
         }
     }
-    out.truncate(start + at);
+    at
 }
 
 /// Moves the streams `r` past one glyph, as [`glyphs_back`] reads it.
@@ -1209,7 +1242,7 @@ fn glyph_of<'a>(d: &'a [u8], s: &Sfnt, i: usize) -> Option<&'a [u8]> {
 /// fields with the glyph count of the glyphs `keep` marks, `loca` rebuilt, the font without
 /// `glyf` and `loca`, and those glyphs' streams only.
 fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option<Vec<u8>> {
-    let mut all: Option<Streams> = None;
+    let mut st = Streams::default();
     let (mut kept, mut k) = (0, 0);
     while k < s.glyphs {
         if !keep[k] {
@@ -1220,18 +1253,10 @@ fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option
         while k < s.glyphs && keep[k] {
             k += 1;
         }
-        let (mut st, _) = streams_of(d, s, min_run, from..k)?;
+        streams_of(d, s, min_run, from..k, &mut st)?;
         kept += k - from;
-        match &mut all {
-            None => all = Some(st),
-            Some(a) => {
-                for (to, more) in a.all_mut().into_iter().zip(st.all_mut()) {
-                    to.append(more);
-                }
-            }
-        }
     }
-    let mut out = Vec::new();
+    let mut out = form_room(d, s, &st);
     write_varint(&mut out, d.len() as u64);
     for v in [s.glyf.0, s.glyf.1, s.loca.0, s.loca.1, kept] {
         write_varint(&mut out, v as u64);
@@ -1245,7 +1270,6 @@ fn transform_subset(d: &[u8], s: &Sfnt, min_run: usize, keep: &[bool]) -> Option
         from = start + len;
     }
     out.extend_from_slice(d.get(from..)?);
-    let st = all.unwrap_or_default();
     for stream in st.all() {
         write_varint(&mut out, stream.len() as u64);
     }
@@ -1477,7 +1501,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     lim.output(len)?;
     // The transformed base, and the transformed new font (charged as it is decoded). With a
     // memory limit the glyphs are rebuilt on one thread, each piece's not held apart first.
-    let hold = lim.hold(if base_run == 0 { 0 } else { transform_memory(base.len()) })?;
+    let hold = lim.hold(if base_run == 0 || !lim.limited() { 0 } else { transform_memory(base) })?;
     let threads = if lim.limited() { 1 } else { crate::decode_cores() };
     if base_run >= V2_MODE {
         return decode_v2(base, inner, (len, base_run - V2_MODE + 2), spare, &hold, threads);
@@ -1532,10 +1556,19 @@ fn transformed_limit(len: usize) -> usize {
     len.saturating_mul(2).saturating_add(1 << 16)
 }
 
-/// The most memory transforming a base font of `len` bytes takes: its tables, and the
-/// transformed form (at most [`transformed_limit`]).
-const fn transform_memory(len: usize) -> usize {
-    len.saturating_mul(4).saturating_add(1 << 20)
+/// The most memory transforming the base font `base` takes ([`transform_memory_of`]).
+fn transform_memory(base: &[u8]) -> usize {
+    sfnt(base).map_or(base.len(), |s| transform_memory_of(base.len(), (s.glyf.1, s.loca.1), s.glyphs, point_bytes(base, &s)))
+}
+
+/// The most memory transforming a font of `len` bytes takes, its tables `glyf` and `loca` that
+/// long, of `glyphs` glyphs whose points take `points` bytes more in streams ([`point_bytes`]):
+/// its streams `S` (`glyf`, those bytes, `loca` where it does not follow from the glyphs, and 11
+/// bytes a glyph of kinds, counts and lengths) three times as they grow, the form (the font
+/// with `S` for its two tables), the glyphs' lengths and an outline's tables (2 MiB).
+const fn transform_memory_of(len: usize, (glyf, loca): (usize, usize), glyphs: usize, points: usize) -> usize {
+    let streams = points.saturating_add(glyf).saturating_add(loca).saturating_add(glyphs.saturating_mul(11));
+    streams.saturating_mul(3).saturating_add(len).saturating_add(glyphs.saturating_mul(8)).saturating_add(2 << 20)
 }
 
 #[cfg(test)]
@@ -1711,7 +1744,7 @@ mod tests {
             sizes.push(1 + r.below(30) as usize);
         }
         let n: usize = sizes.iter().sum();
-        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() };
+        let mut o = Outline { contours: sizes.clone(), instructions: (0, 0), on: Vec::new(), dx: Vec::new(), dy: Vec::new(), overlap, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new() };
         for _ in 0..n {
             o.on.push(r.below(3) != 0);
             // Every size class: 0, short, medium, long.
@@ -1839,8 +1872,8 @@ mod tests {
         assert!(seen.iter().all(|&n| n > 1000), "{seen:?}");
     }
 
-    /// `write_flags` (room made at once, eight runs of one copied at a time) writes what the
-    /// plain run loop writes: random flags with runs of 1-300 and stretches without any.
+    /// `fold_flags` (in place, eight runs of one copied at a time) writes what the plain run
+    /// loop writes: random flags with runs of 1-300 and stretches without any.
     #[test]
     fn flags_are_written_as_the_run_loop_writes_them() {
         fn reference(flags: &[u8], min_run: usize, out: &mut Vec<u8>) {
@@ -1874,8 +1907,9 @@ mod tests {
                 flags.extend(core::iter::repeat_n(f, run));
             }
             for min_run in [2, 3] {
-                let (mut a, mut b) = (vec![7u8], vec![7u8]);
-                write_flags(&flags, min_run, &mut a);
+                let (mut a, mut b) = (flags.clone(), Vec::new());
+                let folded = fold_flags(&mut a, min_run);
+                a.truncate(folded);
                 reference(&flags, min_run, &mut b);
                 assert_eq!(a, b, "case {case}, runs from {min_run}");
             }
@@ -1975,7 +2009,7 @@ mod tests {
     #[test]
     fn fonts_transforming_too_large_are_coded_as_they_are() {
         let glyph = |n: usize, il: usize| {
-            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new(), runs: Vec::new() };
+            let o = Outline { contours: vec![n], instructions: (0, 0), on: vec![true; n], dx: vec![0; n], dy: vec![0; n], overlap: false, flags: (0, 0), end: 0, bounds: [0; 4], computed: Vec::new() };
             let mut g = Vec::new();
             g.extend_from_slice(&1i16.to_be_bytes());
             g.extend_from_slice(&[0; 8]);
@@ -2215,6 +2249,6 @@ pub(crate) fn kani_transformed_limit(len: usize) -> usize {
 }
 
 #[cfg(kani)]
-pub(crate) const fn kani_transform_memory(len: usize) -> usize {
-    transform_memory(len)
+pub(crate) const fn kani_transform_memory(len: usize, tables: (usize, usize), glyphs: usize, points: usize) -> usize {
+    transform_memory_of(len, tables, glyphs, points)
 }

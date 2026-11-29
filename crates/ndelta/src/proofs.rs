@@ -613,7 +613,7 @@ fn prove_alloc_size_computations() {
     let dm = crate::words::dict_memory(len);
     assert!(dm >= len);
     let tl = crate::font::kani_transformed_limit(len);
-    let tm = crate::font::kani_transform_memory(len);
+    let tm = crate::font::kani_transform_memory(len, (kani::any(), kani::any()), kani::any(), kani::any());
     assert!(tl >= len);
     assert!(tm >= len);
 

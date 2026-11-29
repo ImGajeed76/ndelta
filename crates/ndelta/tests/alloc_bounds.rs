@@ -1511,3 +1511,100 @@ fn contract_holds_for_base64_runs_of_a_made_base() {
         assert_eq!(r, Err(ndelta::Error::Corrupt));
     }
 }
+
+/// A TrueType font of `glyphs` (each padded to 4 bytes): tables `head` (long `loca`), `loca` and
+/// `glyf`, `glyf` last in the file.
+#[cfg(feature = "fonts")]
+fn font_of(glyphs: &[&[u8]]) -> Vec<u8> {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for g in glyphs {
+        loca.extend_from_slice(&u32::try_from(glyf.len()).unwrap().to_be_bytes());
+        glyf.extend_from_slice(g);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+    }
+    loca.extend_from_slice(&u32::try_from(glyf.len()).unwrap().to_be_bytes());
+    let mut head = vec![0u8; 54];
+    head[51] = 1;
+    let (head_at, loca_at) = (60, 116);
+    let glyf_at = loca_at + loca.len().next_multiple_of(4);
+    let mut font = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+    for (tag, at, len) in [(b"glyf", glyf_at, glyf.len()), (b"head", head_at, head.len()), (b"loca", loca_at, loca.len())] {
+        font.extend_from_slice(tag);
+        font.extend_from_slice(&[0; 4]);
+        font.extend_from_slice(&u32::try_from(at).unwrap().to_be_bytes());
+        font.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+    }
+    font.extend_from_slice(&head);
+    font.resize(loca_at, 0);
+    font.extend_from_slice(&loca);
+    font.resize(glyf_at, 0);
+    font.extend_from_slice(&glyf);
+    font
+}
+
+/// A simple glyph of 65,535 points all at the origin, its flags folded (526 bytes): the most
+/// points a glyph's bytes can give.
+#[cfg(feature = "fonts")]
+fn degenerate_glyph() -> Vec<u8> {
+    let mut g = vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe, 0, 0];
+    for _ in 0..255 {
+        g.extend_from_slice(&[0x39, 255]);
+    }
+    g.extend_from_slice(&[0x39, 254]);
+    g
+}
+
+/// A10 E-2: transforming a base font is charged by its points (two bytes of streams each), not
+/// its bytes: 100 glyphs of 65,535 points in 53 KB, refused at 2 MiB, and within the contract at
+/// the least limit that transforms them.
+#[cfg(feature = "fonts")]
+#[test]
+fn contract_holds_for_font_transform_by_points() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let g = degenerate_glyph();
+    let base = font_of(&vec![&g[..]; 100]);
+    // A font delta (version 1, repeat threshold 3) whose inner delta is 1 TiB shorter than the
+    // transformed base: corrupt once the base is transformed.
+    let mut delta = vec![0x80u8];
+    for v in [4096u64, 3, ((1u64 << 41) - 1) << 4 | 0b10] {
+        varint(&mut delta, v);
+    }
+    let r = within_contract("A10 E-2 font transform (2 MiB)", &base, &delta, Shape::default(), (4096, 2 << 20));
+    assert_eq!(r, Err(ndelta::Error::TooLarge));
+    let fits = |m| ndelta::decode_with(&base, &delta, ndelta::DecodeOptions::default().max_output(4096).max_memory(Some(m)).threads(1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A10 E-2 font transform (least)", &base, &delta, Shape::default(), (4096, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A10 E-7: a valid font whose last table is `glyf` and whose last glyph has 65,535 points at
+/// the origin (flags folded 128 to 1): its glyphs are rebuilt into the font's exact room, the
+/// flags folded before they are written.
+#[cfg(feature = "fonts")]
+#[test]
+fn contract_holds_for_font_glyphs_in_their_room() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut long = vec![0u8; 1049];
+    long[1] = 1;
+    long[12..14].copy_from_slice(&1034u16.to_be_bytes());
+    long[1048] = 0x31;
+    let last = degenerate_glyph();
+    let mut glyphs = vec![&long[..]; 16_000];
+    glyphs.push(&last);
+    let font = font_of(&glyphs);
+    let delta = ndelta::encode_with(b"", &font, ndelta::Options::level(3).check(false).containers(false));
+    assert_eq!(delta[0], 0x80, "expected font layer 0x80, got 0x{:02x}", delta[0]);
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(font.len()).max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A10 E-7 font glyphs (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (font.len(), lo));
+    assert!(r.as_ref() == Ok(&font), "{:?}", r.map(|v| v.len()));
+}
