@@ -184,3 +184,20 @@ fn archive_entries(delta: &[u8]) -> Vec<&[u8]> {
     }
     entries
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::{Error, Kind, closed, core_only, open_as};
+
+    pub(crate) fn closed_check(open: u8, kind: Kind) -> Result<(), Error> {
+        closed(open, kind)
+    }
+
+    pub(crate) fn open_as_check(open: u8, kind: Kind, at: &[u8]) -> Result<(&[u8], u8), Error> {
+        open_as(open, kind, at)
+    }
+
+    pub(crate) fn core_only_check(inner: &[u8]) -> Result<&[u8], Error> {
+        core_only(inner)
+    }
+}

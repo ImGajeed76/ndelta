@@ -127,6 +127,11 @@ pub(crate) fn central_directory(data: &[u8]) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+#[cfg(kani)]
+pub(crate) fn kani_zip64(extra: &[u8], wanted: usize) -> Option<Vec<u64>> {
+    zip64(extra, wanted)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

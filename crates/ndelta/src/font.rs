@@ -2202,3 +2202,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+pub(crate) fn kani_header(delta: &[u8], limit: Option<usize>) -> Result<(usize, usize, &[u8]), Error> {
+    header(delta, limit)
+}

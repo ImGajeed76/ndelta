@@ -4497,3 +4497,30 @@ pub(crate) mod research {
         core::mem::take(&mut *PIECES.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::*;
+
+    pub(crate) fn idat_chunks_check(data: &[u8], i: usize) -> Option<(usize, Vec<usize>, Vec<u8>)> {
+        idat_chunks(data, i)
+    }
+
+    pub(crate) fn read_scan_check(delta: &[u8]) -> Result<usize, Error> {
+        let (_scan, pos) = read_scan(delta)?;
+        Ok(pos)
+    }
+
+    pub(crate) fn deflate_start_check(data: &[u8], i: usize) -> Option<usize> {
+        deflate_start(data, i)
+    }
+
+    pub(crate) fn pdf_zlib_start_check(data: &[u8], i: usize) -> Option<usize> {
+        pdf_zlib_start(data, i)
+    }
+
+    pub(crate) fn xz_params_read_check(data: &[u8]) -> Result<(u8, u8, u64), Error> {
+        let p = XzParams::read(data)?;
+        Ok((p.preset, p.check, p.block_size))
+    }
+}

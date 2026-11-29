@@ -292,3 +292,268 @@ fn prove_rc_ended() {
         assert!(!dec.overrun());
     }
 }
+
+// ============================================================================
+// Area 3: Layer grammar walk (termination, depth bound, archive entry scan)
+// ============================================================================
+
+/// Compositional layer grammar termination and depth bound:
+/// 1. `layers::closed` and `layers::open_as` enforce strict 6-bit mask monotonicity across all
+///    6 `layers::Kind` variants, so any chain of 7 `open_as` transitions from `open = 0` must fail
+///    with `Error::Corrupt` (proving nesting depth <= 6 across `Signed`, `CallSites`, `Container`,
+///    `Base64`, `Font`, `Archive`).
+/// 2. `layers::core_only` accepts only empty or core-delta first bytes and rejects every wrapper
+///    layer tag (`CHECK_BYTE`, `FILTER_BYTE`, history, container, base64, font, words).
+/// 3. `check::split` strips at most one checked-delta envelope (strictly shrinking length by 5)
+///    and rejects nested `CHECK_BYTE`.
+#[kani::proof]
+#[kani::unwind(8)]
+fn prove_layers_depth_and_core_only() {
+    use crate::layers::{Kind, kani_access};
+
+    let kinds = [
+        Kind::Signed,
+        Kind::CallSites,
+        Kind::Container,
+        Kind::Base64,
+        Kind::Font,
+        Kind::Archive,
+    ];
+
+    // Arbitrary single transition: strict bitmask monotonicity and immediate duplicate refusal.
+    let open0: u8 = kani::any();
+    let idx: usize = kani::any();
+    kani::assume(idx < kinds.len());
+    let kind = kinds[idx];
+    let closed_res = kani_access::closed_check(open0, kind);
+    let open_res = kani_access::open_as_check(open0, kind, &[]);
+    if open0 & (kind as u8) != 0 {
+        assert_eq!(closed_res, Err(Error::Corrupt));
+        assert_eq!(open_res, Err(Error::Corrupt));
+    } else {
+        assert_eq!(closed_res, Ok(()));
+        let (_, open1) = open_res.unwrap();
+        assert_eq!((open1 & 0x3f).count_ones(), (open0 & 0x3f).count_ones() + 1);
+        assert_eq!(kani_access::open_as_check(open1, kind, &[]), Err(Error::Corrupt));
+    }
+
+    // Any sequence of 7 transitions from `open = 0` must fail (pigeonhole over the 6 Kind bits).
+    let mut mask: u8 = 0;
+    let mut failed = false;
+    for _ in 0..7 {
+        let k: usize = kani::any();
+        kani::assume(k < kinds.len());
+        match kani_access::open_as_check(mask, kinds[k], &[]) {
+            Ok((_, next)) => {
+                assert!(next.count_ones() == mask.count_ones() + 1);
+                mask = next;
+            }
+            Err(Error::Corrupt) => {
+                failed = true;
+                break;
+            }
+            Err(_) => unreachable!(),
+        }
+    }
+    assert!(failed);
+
+    // `core_only` and `check::split` on arbitrary slices up to 12 bytes.
+    let (buf, len) = any_bytes::<12>();
+    let data = &buf[..len];
+    match kani_access::core_only_check(data) {
+        Ok(inner) => {
+            assert_eq!(inner.len(), data.len());
+            if let Some(&b) = data.first() {
+                assert!(crate::is_core(b));
+                assert_ne!(b, crate::check::CHECK_BYTE);
+                assert_ne!(b, crate::filter::FILTER_BYTE);
+                assert!(!crate::history::is_layer(data));
+                #[cfg(feature = "containers")]
+                assert!(!crate::container::is_layer(data));
+                #[cfg(feature = "base64")]
+                assert_ne!(b, crate::BASE64_BYTE);
+                #[cfg(feature = "fonts")]
+                assert_ne!(b, crate::font::FONT_BYTE);
+                #[cfg(feature = "words")]
+                assert_ne!(b, crate::words::WORDS_BYTE);
+            }
+        }
+        Err(Error::Corrupt) => {
+            assert!(!data.is_empty());
+            assert!(!crate::is_core(data[0]));
+        }
+        Err(_) => unreachable!(),
+    }
+
+    if let Ok((inner, chk)) = crate::check::split(data) {
+        if chk.is_some() {
+            assert_eq!(inner.len() + 1 + crate::check::CHECK_LEN, data.len());
+            assert_ne!(inner.first(), Some(&crate::check::CHECK_BYTE));
+        } else {
+            assert_eq!(inner.len(), data.len());
+            assert_ne!(data.first(), Some(&crate::check::CHECK_BYTE));
+        }
+    }
+}
+
+/// `filter::split` and `callsite::split` on arbitrary slices up to 12 bytes:
+/// never panic or overflow, and any returned inner slice is a strict subslice of the input.
+#[kani::proof]
+#[kani::unwind(12)]
+fn prove_filter_and_callsite_split() {
+    let (buf, len) = any_bytes::<12>();
+    let data = &buf[..len];
+    if let Ok((_choice, rest)) = crate::filter::split(data) {
+        assert!(rest.len() < data.len());
+    }
+    if let Ok((rows, inner)) = crate::callsite::split(data) {
+        assert!(rows.len() + inner.len() < data.len());
+    }
+}
+
+/// `words::inner`, `words::decoded_len`, and `font::header` on arbitrary slices up to 12 bytes:
+/// never panic or overflow, enforce `limit` on `font::header`, and return strict inner subslices.
+#[cfg(all(feature = "words", feature = "fonts"))]
+#[kani::proof]
+#[kani::unwind(12)]
+fn prove_words_and_font_header() {
+    let (buf, len) = any_bytes::<12>();
+    let data = &buf[..len];
+    let base_len: usize = kani::any();
+    let _ = crate::words::decoded_len(base_len, data);
+    if let Ok(inner) = crate::words::inner(data) {
+        assert!(inner.len() < data.len());
+    }
+    let has_limit: bool = kani::any();
+    let lim_val: usize = kani::any();
+    let limit = if has_limit { Some(lim_val) } else { None };
+    if let Ok((new_len, base_mode, rest)) = crate::font::kani_header(data, limit) {
+        assert!(rest.len() < data.len());
+        assert!(base_mode != 1);
+        if let Some(lim) = limit {
+            assert!(new_len <= lim);
+        }
+    }
+}
+
+// ============================================================================
+// Area 4: Segments, ZIP, PNG IDAT, and container header parsers
+// ============================================================================
+
+/// Segment header validators (`segment_log_valid`, `max_body`, `group_valid`, `parse_header`)
+/// over all `u64` and `usize` inputs: never panic or overflow, and valid logs guarantee
+/// `16 <= log <= 40` and non-overflowing `max_body(log)`.
+#[kani::proof]
+fn prove_segment_header_bounds() {
+    let log: u64 = kani::any();
+    let new_len: usize = kani::any();
+    if crate::segment_log_valid(log, new_len) {
+        assert!((16..=40).contains(&log));
+        assert!(new_len > 0);
+        let seg = 1u64 << log;
+        let mb = crate::max_body(log);
+        assert!(mb == seg * 2 + (1 << 20));
+        assert!(mb > seg);
+    }
+    let units: usize = kani::any();
+    let layout: u64 = kani::any();
+    if crate::group_valid(units, layout) {
+        assert!(units >= 1);
+        assert!(layout <= 3);
+    }
+    let head: u64 = kani::any();
+    let (hdr_layout, _val) = crate::parse_header(head);
+    assert!(hdr_layout <= 3);
+}
+
+/// `zip::local_header_len` on all slices up to 34 bytes (covers the full 30-byte local header
+/// plus trailing bytes): never panics, overflows, or reads out of bounds, and always returns a
+/// length in `LOCAL_FIXED ..= LOCAL_FIXED + 2 * u16::MAX`.
+#[cfg(any(feature = "containers", feature = "std"))]
+#[kani::proof]
+fn prove_zip_local_header_len() {
+    let (buf, len) = any_bytes::<34>();
+    let data = &buf[..len];
+    if let Some(total) = crate::zip::local_header_len(data) {
+        assert!(total >= crate::zip::LOCAL_FIXED);
+        assert!(total <= crate::zip::LOCAL_FIXED + 2 * usize::from(u16::MAX));
+    }
+}
+
+/// `zip::zip64` on arbitrary extra fields up to 12 bytes with `wanted = 1` (covers scanning
+/// multiple extra headers and reading a 64-bit ZIP64 field): never panics, overflows, or reads
+/// out of bounds.
+#[cfg(any(feature = "containers", feature = "std"))]
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_zip_zip64() {
+    let (buf, len) = any_bytes::<12>();
+    let extra = &buf[..len];
+    if let Some(vals) = crate::zip::kani_zip64(extra, 1) {
+        assert_eq!(vals.len(), 1);
+    }
+}
+
+/// `container::idat_chunks` on arbitrary slices up to 28 bytes (up to two consecutive IDAT chunks)
+/// and arbitrary index `i: usize`: terminates without panic/overflow/OOB, and `joined.len()` equals
+/// the sum of chunk sizes and is at most `data.len()`.
+#[cfg(feature = "containers")]
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_png_idat_chunks() {
+    let (buf, len) = any_bytes::<28>();
+    let data = &buf[..len];
+    let i: usize = kani::any();
+    if let Some((end, sizes, joined)) = crate::container::kani_access::idat_chunks_check(data, i) {
+        assert!(end <= data.len());
+        let sum: usize = sizes.iter().sum();
+        assert_eq!(joined.len(), sum);
+        assert!(joined.len() <= data.len());
+    }
+}
+
+/// `container::read_scan` on all slices up to 11 bytes (full 1-byte tag + 10-byte varint):
+/// never panics or overflows, and consumes within `data.len()`.
+#[cfg(feature = "containers")]
+#[kani::proof]
+#[kani::unwind(12)]
+fn prove_container_read_scan() {
+    let (buf, len) = any_bytes::<11>();
+    let data = &buf[..len];
+    if let Ok(pos) = crate::container::kani_access::read_scan_check(data) {
+        assert!(pos >= 2 && pos <= data.len());
+    }
+}
+
+/// `container::deflate_start` (gzip with FEXTRA/FNAME/FCOMMENT/FHCRC + ZIP local deflate) and
+/// `container::pdf_zlib_start` on arbitrary slices up to 34 bytes: never panic, overflow, or
+/// return an offset past `data.len()`.
+#[cfg(feature = "containers")]
+#[kani::proof]
+#[kani::unwind(36)]
+fn prove_container_deflate_and_pdf_start() {
+    let (buf, len) = any_bytes::<34>();
+    let data = &buf[..len];
+    let i: usize = kani::any();
+    if i <= len {
+        if let Some(start) = crate::container::kani_access::deflate_start_check(data, i) {
+            assert!(start > i && start < data.len());
+        }
+    }
+    if let Some(start) = crate::container::kani_access::pdf_zlib_start_check(data, i) {
+        assert!(start > i && start <= data.len());
+    }
+}
+
+/// `container::XzParams::read` on all slices up to 12 bytes (preset + check + up to 10-byte
+/// `block_size` varint): never panics or overflows, and enforces `preset & 0x7f <= 9`.
+#[cfg(feature = "containers")]
+#[kani::proof]
+#[kani::unwind(12)]
+fn prove_container_xz_params() {
+    let (buf, len) = any_bytes::<12>();
+    let data = &buf[..len];
+    if let Ok((preset, _check, _block_size)) = crate::container::kani_access::xz_params_read_check(data) {
+        assert!((preset & 0x7f) <= 9);
+    }
+}
