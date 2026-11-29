@@ -1182,4 +1182,57 @@ fn contract_holds_for_large_font_rebuild() {
     assert!(peak <= most, "B-5 large font rebuild: peak {peak} > {most}");
 }
 
+/// A9 B-2: `Kind::Corrected` single-block `tokens` vector must fail fast on impossible bit counts
+/// (`new_len = 64`) and reserve its `Token` (6 B) capacity through `piece_memory` when valid.
+#[cfg(all(feature = "containers", feature = "corrections"))]
+#[test]
+fn contract_holds_for_corrected_tokens() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let plain_len = 16usize << 20;
+    let mut raw = Vec::with_capacity(plain_len + 4);
+    let mut bits = 0b011u64; // BFINAL=1, BTYPE=01
+    let mut have = 3u32;
+    for _ in 0..plain_len {
+        bits |= 0x0cu64 << have;
+        have += 8;
+        raw.push(bits.to_le_bytes()[0]);
+        bits >>= 8;
+        have -= 8;
+    }
+    have += 7;
+    while have > 0 {
+        raw.push(bits.to_le_bytes()[0]);
+        bits >>= 8;
+        have = have.saturating_sub(8);
+    }
+    let raw_len = raw.len();
+    let corr = ndelta_deflate::correct::corrections(&raw, plain_len).expect("corrections");
+    drop(raw);
+    let mut body = vec![0u8; plain_len];
+    body.extend_from_slice(&corr);
+    let inner = ndelta::encode_with(b"", &body, ndelta::Options::level(3).check(false).containers(false));
+    drop(body);
+    // Case 1 (REVIEW.md B-2): new_len = 64, M = 20 MiB -> rejected by count / 8 > max_out before allocating tokens.
+    let mut delta_small = vec![0x40u8];
+    for v in [16u64, 64, 1, 0, 5, plain_len as u64, corr.len() as u64] {
+        varint(&mut delta_small, v);
+    }
+    delta_small.extend_from_slice(&inner);
+    let r = within_contract("A9 B-2 corrected tokens (new_len=64)", b"", &delta_small, Shape { few: true, ..Shape::default() }, (64, 20 << 20));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+    // Case 2: valid new_len = raw_len (~16 MiB), M = 68 MiB (enough for body + rebuilds = 64 MiB,
+    // not enough for 96 MiB tokens) -> rejected by piece_memory before calling correct::rebuild.
+    let mut delta_valid = vec![0x40u8];
+    for v in [16u64, raw_len as u64, 1, 0, 5, plain_len as u64, corr.len() as u64] {
+        varint(&mut delta_valid, v);
+    }
+    delta_valid.extend_from_slice(&inner);
+    let r = within_contract("A9 B-2 corrected tokens (valid, tight M)", b"", &delta_valid, Shape { few: true, ..Shape::default() }, (raw_len, 68 << 20));
+    assert_eq!(r, Err(ndelta::Error::TooLarge));
+    // Case 3: valid with enough M (168 MiB) -> decodes Ok within contract.
+    let r = within_contract("A9 B-2 corrected tokens (valid, Ok)", b"", &delta_valid, Shape { few: true, ..Shape::default() }, (raw_len, 168 << 20));
+    assert_eq!(r.map(|v| v.len()), Ok(raw_len));
+}
+
+
 

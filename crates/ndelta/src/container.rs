@@ -3057,19 +3057,20 @@ fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (ba
 /// (and zlib's own tokens of the stream following it), the listed exceptions or chunk sizes.
 #[inline(never)]
 fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], places: &[Place<'_>]) -> usize {
-    #[cfg(not(feature = "xz"))]
-    let _ = left;
     let listed = these.len().saturating_mul(8);
+    // `correct::rebuild_inner` reserves exact `Token` (6 B) capacity for at most
+    // `min(plain_len + 1, left * 8 + 7)` tokens per block (each token emits >= 1 bit).
+    let corrected_tokens = || plain_len.min(left.saturating_mul(8)).saturating_add(8).saturating_mul(6);
     match kind {
         #[cfg(feature = "xz")]
         Kind::Xz => XzParams::read(these).map_or(0, |p| ndelta_xz::encode_memory(plain_len, xz_tool_params(p), left)),
         #[cfg(feature = "zstd")]
         Kind::Zstd => these.first().and_then(|&level| ndelta_zstd::stream_memory(plain_len, i32::from(level))).unwrap_or(0),
+        Kind::Corrected | Kind::CorrectedPng => listed.saturating_add(corrected_tokens()),
         Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed => {
             let place = read_varint_at(these, &mut 0).ok().and_then(|k| places.get(usize::try_from(k).ok()?));
-            // zlib's stream following one is written from all its tokens: 6 bytes for each byte
-            // of plain text at most, in a vector growing to twice that.
-            let tokens = if kind == Kind::ZlibFollowed { plain_len.saturating_mul(12) } else { 0 };
+            // `ZlibFollowed` grows a `Vec<Token>` (6 B/token) by doubling (up to 3x during realloc).
+            let tokens = if kind == Kind::ZlibFollowed { plain_len.saturating_mul(18) } else { corrected_tokens() };
             listed.saturating_add(tokens).saturating_add(place.map_or(0, |&(place, own)| follow_memory(place, own.is_some())))
         }
         _ => listed,
@@ -3077,12 +3078,17 @@ fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], pla
 }
 
 /// The memory following a base stream at `(start, len, png, size)` takes: its packed tokens
-/// (one for each byte of plain text at most), their index and match table, the plain text
-/// inflated again unless `own` (the expanded base holds it), and its compressed bytes joined.
+/// (4 B/token growing by doubling + 4 B/token `starts` index: up to 12 B/token), its match
+/// table, the plain text inflated again unless `own` (growing up to 3x), and its compressed
+/// bytes joined (up to 3x).
 fn follow_memory((_, len, _, size): (usize, usize, bool, usize), own: bool) -> usize {
     let tokens = size.saturating_add(1);
     let table = 4usize << tokens.min(1 << 23).saturating_mul(2).next_power_of_two().trailing_zeros().clamp(10, 24);
-    tokens.saturating_mul(5).saturating_add(table).saturating_add(len).saturating_add(if own { 0 } else { size })
+    tokens
+        .saturating_mul(12)
+        .saturating_add(table)
+        .saturating_add(len.saturating_mul(3))
+        .saturating_add(if own { 0 } else { size.saturating_mul(3) })
 }
 
 /// Research: a piece's rebuild time, for `piecetime` ([`research::take_pieces`]).

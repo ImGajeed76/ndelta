@@ -1991,28 +1991,33 @@ fn put_code(w: &mut BitWriter, codes: &[u16], lens: &[u8], sym: usize) -> Result
     Ok(())
 }
 
-fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8], dcodes: &[u16], dlens: &[u8]) -> Result<(), Error> {
-    for &t in tokens {
-        match t {
-            Token::Literal(b) => put_code(w, lcodes, llens, usize::from(b))?,
-            Token::Copy { len, dist } => {
-                let l = (usize::from(len) - 3) % 256;
-                let code = usize::from(LENGTH_CODE[l]).min(28);
-                put_code(w, lcodes, llens, 257 + code)?;
-                let extra = u32::from(EXTRA_LBITS[code]);
-                if extra > 0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    w.put(l as u32 - u32::from(BASE_LENGTH[code]), extra);
-                }
-                let d = usize::from(dist) - 1;
-                let code = dist_code(d).min(29);
-                put_code(w, dcodes, dlens, code)?;
-                let extra = u32::from(EXTRA_DBITS[code]);
-                if extra > 0 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    w.put(d as u32 - u32::from(BASE_DIST[code]), extra);
+fn put_tokens(w: &mut BitWriter, tokens: &[Token], lcodes: &[u16], llens: &[u8], dcodes: &[u16], dlens: &[u8], max_out: usize) -> Result<(), Error> {
+    for chunk in tokens.chunks(256) {
+        for &t in chunk {
+            match t {
+                Token::Literal(b) => put_code(w, lcodes, llens, usize::from(b))?,
+                Token::Copy { len, dist } => {
+                    let l = (usize::from(len) - 3) % 256;
+                    let code = usize::from(LENGTH_CODE[l]).min(28);
+                    put_code(w, lcodes, llens, 257 + code)?;
+                    let extra = u32::from(EXTRA_LBITS[code]);
+                    if extra > 0 {
+                        #[allow(clippy::cast_possible_truncation)]
+                        w.put(l as u32 - u32::from(BASE_LENGTH[code]), extra);
+                    }
+                    let d = usize::from(dist) - 1;
+                    let code = dist_code(d).min(29);
+                    put_code(w, dcodes, dlens, code)?;
+                    let extra = u32::from(EXTRA_DBITS[code]);
+                    if extra > 0 {
+                        #[allow(clippy::cast_possible_truncation)]
+                        w.put(d as u32 - u32::from(BASE_DIST[code]), extra);
+                    }
                 }
             }
+        }
+        if w.out.len() > max_out {
+            return Err(Error::Corrupt);
         }
     }
     put_code(w, lcodes, llens, 256)
@@ -2157,11 +2162,18 @@ fn rebuild_inner(
             pos += len;
         } else {
             let count = if d.bit(&mut m.same_count[kind as usize]) { prev_count } else { decode_count(&mut d, &mut m) };
-            if count > plain.len() - pos + 1 {
+            // Every deflate token emits at least one Huffman bit, so `count` tokens take at least
+            // `count / 8` output bytes.
+            if count > plain.len() - pos + 1 || count / 8 > max_out.saturating_sub(w.out.len()) {
                 return Err(Error::Corrupt);
             }
             prev_count = count;
-            tokens.clear();
+            if tokens.capacity() < count {
+                tokens = Vec::new();
+                tokens.try_reserve_exact(count).map_err(|_| Error::Limit)?;
+            } else {
+                tokens.clear();
+            }
             for _ in 0..count {
                 let from_base = follower.guess(plain, pos, &pr);
                 let (guess, context) = match from_base {
@@ -2226,13 +2238,13 @@ fn rebuild_inner(
                 tokens.push(t);
             }
             if kind == 1 {
-                put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN)?;
+                put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN, max_out)?;
             } else {
                 let h = decode_header(&mut d, &mut m, &mut trees, &tokens)?;
                 write_header(&mut w, &h)?;
                 let lit = usize::from(h.lit_codes);
                 let (ll, dl) = h.lengths.split_at(lit);
-                put_tokens(&mut w, &tokens, &codes_of(ll), ll, &codes_of(dl), dl)?;
+                put_tokens(&mut w, &tokens, &codes_of(ll), ll, &codes_of(dl), dl, max_out)?;
             }
         }
         if w.out.len() > max_out {
@@ -2455,7 +2467,7 @@ mod tests {
         assert!(moved > 500, "{moved} matches moved");
         let mut w = BitWriter::default();
         w.put(0b011, 3);
-        put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN).expect("codes for every token");
+        put_tokens(&mut w, &tokens, &STATIC_LCODE, &STATIC_LLEN, &STATIC_DCODE, &STATIC_DLEN, usize::MAX).expect("codes for every token");
         w.align();
         streams.push((text, w.out));
         let mut ahead_used = 0;
