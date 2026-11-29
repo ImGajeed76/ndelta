@@ -23,6 +23,8 @@ mod block;
 mod enc;
 mod fse;
 mod huffman;
+#[cfg(kani)]
+mod proofs;
 mod xxhash;
 
 use alloc::vec::Vec;

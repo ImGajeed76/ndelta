@@ -366,3 +366,43 @@ fn repeat_offset(r: &mut [usize; 3], offset_value: u64, lit_len: usize) -> Resul
     };
     Ok(offset)
 }
+
+#[cfg(kani)]
+pub(crate) mod kani_access {
+    use super::Error;
+
+    pub(crate) const MAX_LL: usize = super::MAX_LL;
+    pub(crate) const MAX_ML: usize = super::MAX_ML;
+    pub(crate) const MAX_OF: usize = super::MAX_OF;
+    pub(crate) const WILD: usize = super::WILD;
+
+    pub(crate) fn ll_value(c: usize) -> (u32, u8) {
+        super::ll_value(c)
+    }
+
+    pub(crate) fn ml_value(c: usize) -> (u32, u8) {
+        super::ml_value(c)
+    }
+
+    pub(crate) fn of_value(c: usize) -> (u32, u8) {
+        super::of_value(c)
+    }
+
+    pub(crate) fn repeat_offset(r: &mut [usize; 3], offset_value: u64, lit_len: usize) -> Result<usize, Error> {
+        super::repeat_offset(r, offset_value, lit_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_sequence(
+        literals: &[u8],
+        lit: usize,
+        run: usize,
+        out: &mut [u8],
+        at: usize,
+        start: usize,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize, Error> {
+        super::copy_sequence(literals, lit, run, out, at, start, offset, len)
+    }
+}
