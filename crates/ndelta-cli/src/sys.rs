@@ -1044,6 +1044,29 @@ pub(crate) mod temps {
         state.store(FREE, Ordering::Release);
     }
 
+    /// `remove_all` (what the signal handlers call) unlinks the file of a `LIVE` slot through the
+    /// path stored in it, and leaves the slot `UNLINKING`. (Under Miri, with isolation disabled,
+    /// this runs the unsafe read of the stored path.)
+    #[cfg(test)]
+    #[test]
+    fn remove_all_unlinks_the_live_files() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::env::temp_dir().join(format!("ndelta-temps-remove-all-{}", std::process::id()));
+        std::fs::write(&path, b"temporary output").expect("write the temporary file");
+        let slot = reserve(&path).expect("not exiting").expect("a slot");
+        activate(Some(slot)).expect("activated");
+        remove_all();
+        let gone = !path.exists();
+        let state = &chunks().nth(slot / SLOTS).expect("chunk").state[slot % SLOTS];
+        let after = state.load(Ordering::Acquire);
+        // Leave the table as the other tests expect it before asserting.
+        state.store(FREE, Ordering::Release);
+        EXITING.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&path);
+        assert!(gone, "{} left behind", path.display());
+        assert_eq!(after, UNLINKING);
+    }
+
     /// Once `EXITING` is set, `reserve` and `activate` fail with `Interrupted`, and a `WRITING`
     /// slot reserved before `create_new` is never unlinked by `remove_all` (review SF-4, nit 5).
     #[cfg(test)]
@@ -1070,6 +1093,11 @@ pub(crate) mod temps {
         struct OldAction([usize; 64]);
 
         static ONCE: std::sync::Once = std::sync::Once::new();
+        // Miri cannot install signal handlers: without them its runs check the slots' unsafe
+        // blocks (the tests above), which is all a test can reach anyway.
+        if cfg!(miri) {
+            return;
+        }
         ONCE.call_once(|| {
             for sig in [SIGHUP, SIGINT, SIGTERM] {
                 let mut old = OldAction([0; 64]);
@@ -1395,6 +1423,7 @@ mod tests {
     /// A mapped delta file's pages are given back and read back unchanged (the test binary as
     /// the file).
     #[test]
+    #[cfg_attr(miri, ignore = "maps a file and catches SIGBUS, which Miri cannot")]
     fn release_keeps_a_mapped_file_as_it_is() {
         let path = std::env::current_exe().unwrap();
         let file = std::fs::File::open(&path).unwrap();

@@ -40,6 +40,7 @@ fn assert_bytes_eq(got: &[u8], want: &[u8], context: &str) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn libzstd_frames_decode() {
     for data in samples() {
         for level in [-5, 1, 3, 7, 12, 19, 22] {
@@ -53,6 +54,7 @@ fn libzstd_frames_decode() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn damaged_frames_fail_cleanly() {
     let data = samples().swap_remove(5);
     let frame = compress(&data, 19, true, 0);

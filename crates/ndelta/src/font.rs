@@ -1674,6 +1674,7 @@ mod tests {
     /// Declared lengths a font cannot have are refused before anything is reserved (with no
     /// output limit, a corrupt transform could ask for any size).
     #[test]
+    #[cfg_attr(miri, ignore = "reserves a petabyte, which fails as TooLarge; Miri stops at an allocation that large instead of failing it")]
     fn impossible_tables_are_refused() {
         for (glyf_len, loca_len, glyphs) in [(1u64 << 50, 8u64, 1u64), (100, 8, 70_000), (100, 1 << 40, 10)] {
             let mut t = Vec::new();

@@ -72,6 +72,7 @@ fn liblzma(plain: &[u8], level: u8, extreme: bool, block_size: u64) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn xz_utils_inputs_as_liblzma() {
     for (name, plain) in [("abc", abc()), ("random", random()), ("text", text())] {
         for level in 0..=9 {
@@ -90,6 +91,7 @@ fn xz_utils_inputs_as_liblzma() {
 /// Blocks of at most 5 bytes are stored without tables: the same bytes as liblzma's, at every
 /// preset and block size; from 6 bytes the tables are made and counted.
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn short_inputs_match_liblzma() {
     let varied = b"abcdefghijklmnop";
     let repeated = b"aaaaaaaaaaaaaaaa";

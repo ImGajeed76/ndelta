@@ -24,6 +24,7 @@ fn liblzma_decode(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn xz_utils_test_files() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files");
     let mut names: Vec<String> = std::fs::read_dir(&dir)

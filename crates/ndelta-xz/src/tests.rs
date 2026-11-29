@@ -63,6 +63,7 @@ pub(crate) fn samples() -> Vec<Vec<u8>> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn decodes_liblzma_streams() {
     for plain in samples() {
         for (preset, check, block) in [
@@ -93,6 +94,7 @@ fn decodes_liblzma_streams() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn encodes_as_liblzma() {
     let mut failed = Vec::new();
     for (n, plain) in samples().into_iter().enumerate() {
@@ -149,6 +151,7 @@ fn liblzma_custom(plain: &[u8], level: u32, fast: bool, bt4: bool, nice: u32, de
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls liblzma (C) through FFI, which Miri cannot run")]
 fn custom_options_as_liblzma() {
     // Parser and match finder in other combinations than the presets have, and odd nice
     // lengths and depths.

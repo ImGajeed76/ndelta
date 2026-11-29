@@ -164,6 +164,7 @@ fn check(src: &[u8], level: i32) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn entropy_stage_matches_libzstd() {
     for level in [1, 3, 5, 6, 8, 13, 16, 18, 19] {
         for kind in 0..4 {
@@ -225,6 +226,7 @@ fn blocks_of(frame: &[u8]) -> Vec<(usize, usize)> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn presplit_matches_libzstd() {
     let mut cut = 0;
     for level in [1, 2, 3, 5, 6, 8, 13, 16, 19] {
@@ -298,6 +300,7 @@ fn ours_opt(src: &[u8], level: i32, reference: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn optimal_parser_matches_libzstd() {
     for level in [16, 18, 19, 20] {
         for kind in 0..4 {
@@ -375,6 +378,7 @@ fn reference_stream(src: &[u8], level: i32) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn streams_match_the_zstd_tool() {
     for level in [3, 4, 16, 19, 20] {
         for kind in 0..4 {
@@ -393,6 +397,7 @@ fn streams_match_the_zstd_tool() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn the_first_chunk_tells_the_level() {
     for kind in 0..4 {
         let src = sample(kind, 1_300_000, 40 + u64::from(kind));
@@ -452,6 +457,7 @@ fn reference_stream_params(src: &[u8], p: [u32; 7], v156: bool) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn jobs_match_the_zstd_tool() {
     let mut src = sample(3, 1 << 20, 41);
     src.extend_from_slice(&sample(0, 1 << 20, 42));
@@ -522,6 +528,7 @@ fn v156_matches_zstd_1_5_6() {
 
 /// A block of more than 0x8100 sequences (its count's high byte overlapping 0x7F00) decodes.
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn blocks_of_many_sequences_decode() {
     let n = 33_100usize;
     let data = vec![b'a'; 1 + 3 * n];
@@ -543,6 +550,7 @@ fn blocks_of_many_sequences_decode() {
 /// Matches that start in the last bytes of a job's prefix, which libzstd never puts in its
 /// tables: the second job repeats a stretch from 5 bytes before its start.
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn jobs_matching_the_prefix_end() {
     let mut x = 0x2545_F491_4F6C_DD1Du64;
     let mut random = |n: usize| -> Vec<u8> {
@@ -573,6 +581,7 @@ fn jobs_matching_the_prefix_end() {
 /// Short inputs (0..=16 bytes, varied and repeated, plus a short trailing job) must match
 /// libzstd byte for byte when `MatchState` is skipped (`< 7` bytes).
 #[test]
+#[cfg_attr(miri, ignore = "calls libzstd (C) through FFI, which Miri cannot run")]
 fn short_inputs_match_libzstd() {
     let varied = b"abcdefghijklmnop";
     let repeated = b"aaaaaaaaaaaaaaaa";
