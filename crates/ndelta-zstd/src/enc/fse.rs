@@ -491,8 +491,18 @@ mod tests {
         assert_eq!(INVERSE_LOG[3], 1642);
         assert_eq!(INVERSE_LOG[128], 256);
         assert_eq!(INVERSE_LOG[255], 1);
-        for x in 1..256 {
-            let exact = (-libm_log2(f64::from(x) / 256.0) * 256.0).floor() as u32;
+        for x in 1..256u32 {
+            // At a power of two the value is an integer, 256 · (8 − log2 x), which a `log2` a few
+            // units in the last place low (Rust leaves its precision to the platform; Miri varies
+            // it) would floor one lower: computed exactly there. Elsewhere it is irrational and
+            // far enough from an integer for the floor not to depend on the last bits.
+            let value = -libm_log2(f64::from(x) / 256.0) * 256.0;
+            let exact = if x.is_power_of_two() {
+                256 * (8 - x.ilog2())
+            } else {
+                assert!((value - value.round()).abs() > 1e-9, "{x}: {value} too close to an integer");
+                value.floor() as u32
+            };
             assert_eq!(INVERSE_LOG[x as usize], exact, "{x}");
         }
     }

@@ -80,7 +80,11 @@ mod tests {
         assert_eq!(round_u64(2.5), 3);
     }
 
+    // The reference is `f64::log2`, whose precision Rust leaves to the platform: Miri varies its
+    // last bits on purpose (more than this test's 4 units allow), so there it cannot judge ours.
+    // `log2` itself is plain arithmetic, which Miri runs in the other tests.
     #[test]
+    #[cfg_attr(miri, ignore = "compares with f64::log2, whose last bits Miri varies")]
     fn log2_close_to_std() {
         for k in -1074i32..1024 {
             #[allow(clippy::cast_sign_loss)]
