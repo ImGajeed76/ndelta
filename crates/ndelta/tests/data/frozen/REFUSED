@@ -260,3 +260,7 @@ refuse-order-level0-after-1-byte-copy-whole-t	one	x-ba7816bf8f01cfea	refuse-orde
 refuse-order-level0-long-copy-ends-short	one	x-ba7816bf8f01cfea	refuse-order-level0-long-copy-ends-short.delta	error=Truncated	-	headers=Ok/Ok
 refuse-order-group-count-0-then-cut	one	x-e3b0c44298fc1c14	refuse-order-group-count-0-then-cut.delta	error=Truncated	-	headers=Ok/Ok
 refuse-filter14-rows-cut	one	x-ba7816bf8f01cfea	refuse-filter14-rows-cut.delta	error=Corrupt	-	headers=Ok/Ok
+refuse-grammar-call-sites-in-rows-entry	one	x-e3b0c44298fc1c14	refuse-grammar-call-sites-in-rows-entry.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-archive-in-rows-under-archive	one	x-e3b0c44298fc1c14	refuse-grammar-archive-in-rows-under-archive.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-filter8-in-rows-entry	one	x-e3b0c44298fc1c14	refuse-grammar-filter8-in-rows-entry.delta	error=Corrupt	-	headers=Corrupt/Corrupt
+refuse-grammar-container-in-rows-under-container	one	x-e3b0c44298fc1c14	refuse-grammar-container-in-rows-under-container.delta	error=Corrupt	containers	headers=Corrupt/Corrupt
