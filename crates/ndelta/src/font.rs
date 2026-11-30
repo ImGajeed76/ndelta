@@ -757,12 +757,16 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
                     total = total.checked_add(points.u255()?).ok_or(Error::Corrupt)?;
                     ends.push(total.checked_sub(1).ok_or(Error::Corrupt)?);
                 }
+                // At most 65,535 points, before they are read and written out (5 bytes a point).
+                if total > 0xFFFF {
+                    return Err(Error::Corrupt);
+                }
                 let point_classes = point_flags.bytes(total)?;
                 let data_len = point_classes.iter().map(|&f| usize::from(TRIPLET_BYTES[usize::from(f & 0x7F)])).sum();
                 let data = triplets.bytes(data_len)?;
                 // One pass: each point's flag and coordinate bytes, and the box of the points.
                 let (b, wide) = points_back(point_classes, data, kind == 2, (&mut flags, &mut xs, &mut ys));
-                if total > 0xFFFF || wide {
+                if wide {
                     return Err(Error::Corrupt);
                 }
                 let given = (box_bits.byte()? != 0).then(|| boxes.bytes(8)).transpose()?;
@@ -816,7 +820,7 @@ fn glyphs_back(r: &mut [Reader<'_>; 13], count: usize, min_run: usize, glyf: &mu
 
 /// Whether `more` bytes appended to `glyf` keep the glyphs from `start` on within `glyf_len`.
 fn fits(glyf: &[u8], start: usize, glyf_len: usize, more: usize) -> Result<(), Error> {
-    if glyf.len() - start + more > glyf_len { Err(Error::Corrupt) } else { Ok(()) }
+    if (glyf.len() - start).saturating_add(more) > glyf_len { Err(Error::Corrupt) } else { Ok(()) }
 }
 
 /// A simple glyph's points from their classes and triplet data (`overlap`: the first point's

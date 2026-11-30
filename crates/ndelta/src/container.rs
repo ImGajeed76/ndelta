@@ -2915,7 +2915,9 @@ fn decode_body(
     }
     // The same bound as the scan's (`Scan::big` raises it).
     let (_, max_plain) = limits(scan);
-    let keep = hold.keeper();
+    // With streams expanded into it, the inner delta's base is one this layer made: what layers
+    // inside find in it (the call-site layer's tables) is charged, not in `E`.
+    let keep = hold.keeper().made(!places.is_empty());
     let body = crate::decode_one_mut(&mut base_plain, body, keep.lim(max_plain.saturating_add(new_len)))?;
     let corrections_len = manifest
         .iter()

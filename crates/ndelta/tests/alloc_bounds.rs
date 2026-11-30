@@ -2312,3 +2312,180 @@ fn stream_undo_decodes_segments_inside_its_hold() {
         }
     }
 }
+
+/// The least `max_memory` (bisected below 1 GiB, one thread) whose decode of `delta` against
+/// `base` (at most `out` bytes) `passes`.
+fn least_limit(base: &[u8], delta: &[u8], out: usize, passes: impl Fn(&Result<Vec<u8>, ndelta::Error>) -> bool) -> usize {
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if passes(&ndelta::decode_with(base, delta, ndelta::DecodeOptions::default().max_output(out).max_memory(Some(mid)).threads(1))) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// rerev-a10 B-2: a simple glyph whose contours' points add up past 65,535 is refused before its
+/// points are written out (5 bytes a point, not charged): one glyph of 1,024 contours of 32,768
+/// points in a 32 MiB font's form, at the least limit the form gets past.
+#[cfg(feature = "fonts")]
+#[test]
+fn contract_holds_for_glyph_points_past_their_count() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let len = 32usize << 20;
+    let (contours, each) = (1024usize, 32_768usize);
+    let total = contours * each;
+    // The transformed form: the font's length, glyf (at 16, all but the 16 bytes of the rest
+    // and loca), loca (8 bytes at 8), one glyph, long loca and rebuilt, runs of 2; 8 bytes of
+    // the rest; the 13 streams' lengths, then the streams (a simple glyph, its contours, their
+    // point counts, a point class of 0 each and their 1-byte triplets).
+    let mut form = Vec::new();
+    for v in [len, 16, len - 16, 8, 8, 1, 1 | 2 | 2 << 2] {
+        varint(&mut form, v as u64);
+    }
+    form.extend_from_slice(&[0; 8]);
+    let mut points = Vec::new();
+    for _ in 0..contours {
+        points.push(253);
+        points.extend_from_slice(&u16::try_from(each).unwrap().to_be_bytes());
+    }
+    for s in [1, 2, points.len(), total, total, 0, 0, 0, 0, 0, 0, 0, 0] {
+        varint(&mut form, s as u64);
+    }
+    form.push(1);
+    form.extend_from_slice(&i16::try_from(contours).unwrap().to_be_bytes());
+    form.extend_from_slice(&points);
+    form.resize(form.len() + 2 * total, 0);
+    let inner = ndelta::encode_with(b"", &form, ndelta::Options::level(1).check(false).containers(false));
+    drop(form);
+    let mut delta = vec![0x80u8];
+    varint(&mut delta, len as u64);
+    varint(&mut delta, 0);
+    delta.extend_from_slice(&inner);
+    let lo = least_limit(b"", &delta, len, |r| *r != Err(ndelta::Error::TooLarge));
+    let r = within_contract("rerev-a10 B-2 glyph points past 65,535 (least)", b"", &delta, Shape::default(), (len, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// rerev-a10 B-3: base64's gaps and tail are checked against the declared length before they are
+/// written, as its runs are (past it they grew the output, doubling it, before the length was
+/// checked): one run of 16,777,218 bytes in lines of 1 character with CRLF fills the declared
+/// 67,108,870 bytes and leaves the rest of the inner output as a tail, or a gap before a second
+/// run, each at the least limit.
+#[cfg(feature = "base64")]
+#[test]
+fn contract_holds_for_base64_tail_past_the_length() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let plain = 3usize * 5_592_406;
+    let new_len = 4 * plain - 2;
+    let inner = ndelta::encode_with(b"", &vec![0u8; new_len], ndelta::Options::level(1).check(false).containers(false));
+    let mut delta = vec![0x70u8];
+    // One run: no gap, the plain bytes, lines of 1, CRLF unpadded.
+    for v in [new_len, 1, 0, plain, 1, 2 << 1] {
+        varint(&mut delta, v as u64);
+    }
+    delta.extend_from_slice(&inner);
+    let lo = least_limit(b"", &delta, new_len, |r| *r != Err(ndelta::Error::TooLarge));
+    let r = within_contract("rerev-a10 B-3 base64 tail (least)", b"", &delta, Shape::default(), (new_len, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+    // A gap past the declared length: the same run, then one of 192 bytes (no lines) after a gap
+    // of 32 MiB.
+    let mut delta = vec![0x70u8];
+    for v in [new_len, 2, 0, plain, 1, 2 << 1, 32 << 20, 192, 0, 0] {
+        varint(&mut delta, v as u64);
+    }
+    delta.extend_from_slice(&inner);
+    let lo = least_limit(b"", &delta, new_len, |r| *r != Err(ndelta::Error::TooLarge));
+    let r = within_contract("rerev-a10 B-3 base64 gap (least)", b"", &delta, Shape::default(), (new_len, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A thin x86-64 Mach-O image's header: one `__TEXT` segment (address 2^32) whose sections are
+/// `__unwind_info`, `__gcc_except_tab` and, with `frames`, `__eh_frame`, at the file ranges given.
+fn macho_header(info: (usize, usize), except: (usize, usize), frames: Option<(usize, usize)>) -> Vec<u8> {
+    let sections: Vec<(&[u8; 16], (usize, usize))> =
+        [(b"__unwind_info\0\0\0", info), (b"__gcc_except_tab", except)].into_iter().chain(frames.map(|f| (b"__eh_frame\0\0\0\0\0\0", f))).collect();
+    let size = 72 + 80 * sections.len();
+    let mut h = vec![0u8; 32 + size];
+    h[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+    h[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    h[16..20].copy_from_slice(&1u32.to_le_bytes());
+    h[20..24].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+    h[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+    h[36..40].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+    h[40..46].copy_from_slice(b"__TEXT");
+    h[56..64].copy_from_slice(&(1u64 << 32).to_le_bytes());
+    h[96..100].copy_from_slice(&u32::try_from(sections.len()).unwrap().to_le_bytes());
+    for (k, (name, (at, end))) in sections.into_iter().enumerate() {
+        let (s, len) = (104 + 80 * k, end - at);
+        h[s..s + 16].copy_from_slice(name);
+        h[s + 16..s + 22].copy_from_slice(b"__TEXT");
+        h[s + 32..s + 40].copy_from_slice(&((1u64 << 32) + at as u64).to_le_bytes());
+        h[s + 40..s + 48].copy_from_slice(&(len as u64).to_le_bytes());
+        h[s + 48..s + 52].copy_from_slice(&u32::try_from(at).unwrap().to_le_bytes());
+    }
+    h
+}
+
+/// `__unwind_info` with no pages and an LSDA index of `n` entries, each naming the LSDA at
+/// `except` (offsets from the image's base): the call-site filter's LSDAs.
+fn lsda_info(n: usize, except: usize) -> Vec<u8> {
+    let (start, end) = (52usize, 52 + 8 * n);
+    let mut info = vec![0u8; end];
+    let mut put = |at: usize, v: usize| info[at..at + 4].copy_from_slice(&u32::try_from(v).unwrap().to_le_bytes());
+    // Version 1; a first-level index of two entries at 28, their LSDA offsets the index's ends.
+    for (at, v) in [(0, 1), (20, 28), (24, 2), (36, start), (48, end)] {
+        put(at, v);
+    }
+    for k in 0..n {
+        put(start + 8 * k + 4, except);
+    }
+    info
+}
+
+/// rerev-a10 B-4: a container's inner call-site layer over a caller's base whose streams it
+/// expanded charges the base's tables (it took them as the caller's base's, in `E`, but they are
+/// the expanded base's): a 64 KiB Mach-O image with a gzip member of 32 MiB of `__unwind_info`
+/// LSDA entries (one a byte of 8 KiB more than its base), the inner delta a call-site layer, at
+/// 1 MiB and at the least limit.
+#[cfg(feature = "containers")]
+#[test]
+fn contract_holds_for_call_site_tables_of_an_expanded_base() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_len = 64usize << 10;
+    let mut plain = lsda_info((1 << 22) + 1, base_len + 52 + 8 * ((1 << 22) + 1));
+    let info_len = plain.len();
+    plain.extend_from_slice(&[0; 4]);
+    let deflated = ndelta_deflate::zlib::deflate(&plain, ndelta_deflate::zlib::Settings { level: 6, ..ndelta_deflate::zlib::Settings::default() });
+    // The expanded base is the base, then the streams' plain texts: `__unwind_info` the member's.
+    let mut base = macho_header((base_len, base_len + info_len), (base_len + info_len, base_len + info_len + 4), None);
+    base.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+    base.extend_from_slice(&deflated);
+    base.extend_from_slice(&[0; 4]);
+    base.extend_from_slice(&u32::try_from(plain.len()).unwrap().to_le_bytes());
+    assert!(base.len() <= base_len);
+    base.resize(base_len, 0);
+    let expanded = plain.len();
+    drop(plain);
+    let rows = ndelta::encode_with(b"", b"x", ndelta::Options::level(0).check(false));
+    let mut inner = vec![0x20u8, 14];
+    varint(&mut inner, rows.len() as u64);
+    inner.extend_from_slice(&rows);
+    inner.extend_from_slice(&ndelta::encode_with(&vec![0u8; base_len + expanded], &[0u8; 2], ndelta::Options::level(0).check(false)));
+    // A container (scan bit 3: deflate streams) of 64 bytes, one zlib piece of 3 bytes after 1.
+    let mut delta = vec![0x40u8, 8];
+    for v in [64u64, 1, 0, 3, 0, 2] {
+        varint(&mut delta, v);
+    }
+    delta.extend_from_slice(&inner);
+    let shape = Shape { expanded, ..Shape::default() };
+    let r = within_contract("rerev-a10 B-4 call-site tables of an expanded base (1 MiB)", &base, &delta, shape, (64, 1 << 20));
+    assert_eq!(r, Err(ndelta::Error::TooLarge));
+    let lo = least_limit(&base, &delta, 64, |r| *r != Err(ndelta::Error::TooLarge));
+    let r = within_contract("rerev-a10 B-4 call-site tables of an expanded base (least)", &base, &delta, shape, (64, lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
