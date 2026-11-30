@@ -287,15 +287,6 @@ impl<'p> Plan<'p> {
             done: false,
         }
     }
-
-    fn step(&mut self, at: usize) {
-        if self.read - at < MIN_LOOKAHEAD {
-            if at - self.slides * self.w >= self.w + self.max_dist {
-                self.slides += 1;
-            }
-            self.read = self.plain.len().min(self.slides * self.w + 2 * self.w);
-        }
-    }
 }
 
 impl Iterator for Plan<'_> {
@@ -305,47 +296,66 @@ impl Iterator for Plan<'_> {
         if self.done {
             return None;
         }
-        let n = self.plain.len();
-        while let Some(&t) = self.tokens.get(self.k) {
-            self.k += 1;
-            if self.after_match {
-                self.step(self.at);
+        // The state in locals while the tokens of a block are run through (a token at a time:
+        // through the fields it took 1.6% more of a decode rebuilding zip entries).
+        let (plain, tokens, w, max_dist, full, gzip_ends) = (self.plain, self.tokens, self.w, self.max_dist, self.full, self.gzip_ends);
+        let n = plain.len();
+        let (mut slides, mut read, mut block_start, mut symbols) = (self.slides, self.read, self.block_start, self.symbols);
+        let (mut k, mut at, mut after_match) = (self.k, self.at, self.after_match);
+        let step = |at: usize, slides: &mut usize, read: &mut usize| {
+            if *read - at < MIN_LOOKAHEAD {
+                if at - *slides * w >= w + max_dist {
+                    *slides += 1;
+                }
+                *read = n.min(*slides * w + 2 * w);
             }
-            self.step(self.at + 1);
+        };
+        let mut block = None;
+        while let Some(&t) = tokens.get(k) {
+            k += 1;
+            if after_match {
+                step(at, &mut slides, &mut read);
+            }
+            step(at + 1, &mut slides, &mut read);
             let len = match t {
                 Token::Literal(_) => 1,
                 Token::Copy { len, dist } => {
-                    if self.gzip_ends {
+                    if gzip_ends {
                         self.dist_freq[dist_code(usize::from(dist) - 1)] += 1;
                     }
                     usize::from(len)
                 }
             };
-            self.symbols += 1;
-            let gzip_end = self.gzip_ends && gzip_stop(self.symbols, &self.dist_freq, self.at + 1 - self.block_start);
+            symbols += 1;
+            let gzip_end = gzip_ends && gzip_stop(symbols, &self.dist_freq, at + 1 - block_start);
             if let Some(r) = &mut self.rsync {
-                r.roll(self.plain, self.at, self.at + len);
+                r.roll(plain, at, at + len);
             }
-            self.at += len;
-            self.after_match = len > 1;
-            if self.at == n && len == 1 {
+            at += len;
+            after_match = len > 1;
+            if at == n && len == 1 {
                 break;
             }
             let synced = self.rsync.as_mut().is_some_and(Rsync::take);
-            if self.symbols == self.full || gzip_end || synced {
-                let block = Planned { tokens: self.k, plain: self.at, stored: self.block_start >= self.slides * self.w, pad: synced };
-                self.block_start = self.at;
-                self.symbols = 0;
+            if symbols == full || gzip_end || synced {
+                block = Some(Planned { tokens: k, plain: at, stored: block_start >= slides * w, pad: synced });
+                block_start = at;
+                symbols = 0;
                 self.dist_freq = [0; 30];
-                return Some(block);
+                break;
             }
         }
-        // The step at the end, which finds no input (after a literal it wrote that literal).
-        if self.after_match {
-            self.step(n);
+        if block.is_none() {
+            // The step at the end, which finds no input (after a literal it wrote that literal).
+            if after_match {
+                step(n, &mut slides, &mut read);
+            }
+            self.done = true;
+            block = Some(Planned { tokens: tokens.len(), plain: n, stored: block_start >= slides * w, pad: false });
         }
-        self.done = true;
-        Some(Planned { tokens: self.tokens.len(), plain: n, stored: self.block_start >= self.slides * self.w, pad: false })
+        (self.slides, self.read, self.block_start, self.symbols) = (slides, read, block_start, symbols);
+        (self.k, self.at, self.after_match) = (k, at, after_match);
+        block
     }
 }
 
