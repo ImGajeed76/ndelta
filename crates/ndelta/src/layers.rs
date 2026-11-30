@@ -26,7 +26,7 @@ pub(crate) enum Kind {
 /// checked delta, a history layer or reference, or a kind already open above it; filter 8 not
 /// below filter 14; ordinary filters, filter 10 and the word layer around a core delta only.
 /// Every inner delta is walked, a segmented core delta's archive entries too (wherever the core
-/// delta stands), in a loop. Headers that do not parse are left to the decoders, which refuse
+/// delta stands, filter 14's rows' delta included), in a loop. Headers that do not parse are left to the decoders, which refuse
 /// them as they always did.
 pub(crate) fn check_inner(kind: Kind, inner: &[u8]) -> Result<(), Error> {
     check_from(inner, kind as u8)
@@ -72,7 +72,18 @@ fn check_from(delta: &[u8], open: u8) -> Result<(), Error> {
                     }
                     crate::callsite::CALL_SITES => {
                         closed(open, Kind::CallSites)?;
-                        crate::callsite::split(rest).ok().map(|r| (r.1, Some(Kind::CallSites)))
+                        match crate::callsite::split(rest) {
+                            // The rows' delta, a core delta, is on the way to a core delta too: its
+                            // archive entries are walked with this layer open (its first byte is
+                            // the decoder's to check, after the inner delta).
+                            Ok((rows, inner)) => {
+                                for entry in archive_entries(rows) {
+                                    stack.push(open_as(open | Kind::CallSites as u8, Kind::Archive, entry)?);
+                                }
+                                Some((inner, Some(Kind::CallSites)))
+                            }
+                            Err(_) => None,
+                        }
                     }
                     #[cfg(feature = "containers")]
                     filter::CONTAINER_REMAPS => {

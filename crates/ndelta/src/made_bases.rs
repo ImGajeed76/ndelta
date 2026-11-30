@@ -211,6 +211,67 @@ fn derived_bases_are_made_and_kept_bases_kept() {
     assert!(failed.is_empty(), "{} cases failed:\n{}", failed.len(), failed.join("\n"));
 }
 
+/// rerev-a11 B-2 (a): the deepest nesting the grammar allows, every wrapping kind once on the
+/// longest way down (a checked delta, a history joining versions, filter 8, filter 14, its rows'
+/// archive entry, base64, a font, a container, an ordinary filter, the core delta), reaches its
+/// innermost layers on a 2 MiB thread through every decoder (the stack it takes is measured in
+/// the A12 report). Each layer's header is one its decoder reads as far as its inner delta.
+#[test]
+fn deepest_legal_nesting_decodes_on_a_small_stack() {
+    let base: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let empty = crate::encode_with(b"", b"", crate::Options::level(1).check(false).containers(false));
+    // Innermost: a container (scanning its base) whose inner delta is filtered.
+    let core = crate::encode_with(b"", b"x", crate::Options::level(1).check(false).containers(false));
+    let mut cont = vec![0x40u8];
+    for v in [8u64, 8, 1, 0, 3, 0, 0] {
+        varint(&mut cont, v);
+    }
+    let cont = with(&cont, &with(&[crate::filter::FILTER_BYTE, 1], &core));
+    let mut font = vec![crate::font::FONT_BYTE];
+    varint(&mut font, 9);
+    varint(&mut font, 0);
+    let font = with(&font, &cont);
+    let mut b64 = vec![crate::BASE64_BYTE];
+    for v in [10u64, 1, 0, 256 / 4 * 3 + 1, 0, 1] {
+        varint(&mut b64, v);
+    }
+    let b64 = with(&b64, &font);
+    let rows_of = |base: &[u8]| crate::callsite::all_rows(base).len();
+    let sites = |base: &[u8]| call_sites(&archive(rows_of(base), rows_of(base), 10, &b64), &empty);
+    let signed = |base: &[u8]| with(&[crate::filter::FILTER_BYTE, 8, 1, 0, 1, 0, 12], &sites(base));
+    let (older, newer) = (base[4000..].to_vec(), base[..4000].to_vec());
+    let history = with(&[crate::history::HISTORY_BYTE, 2, 0, 0], &signed(&base));
+    let checked = with(&[crate::check::CHECK_BYTE], &with(&history, &[0, 0, 0, 0]));
+    let filtered = signed(&base);
+    let whole = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let reached = |label: &str, s: &[(&'static str, bool)]| {
+                // The call-site layer, then the container below its rows' archive entry, base64
+                // and the font.
+                let names: Vec<_> = s.iter().map(|e| e.0).collect();
+                assert_eq!(names, ["call sites", "container"], "{label}: {s:?}");
+                std::eprintln!("deepest nesting, {label}: reached {s:?}");
+            };
+            let versions = [Version::Data(&older), Version::Data(&newer)];
+            let s = seen(|| drop(crate::decode_with(&versions[..], &checked, opts())));
+            reached("checked history, decode", &s);
+            let s = seen(|| drop(crate::decode_with(&versions[..], &history, opts().max_output(1 << 20).max_memory(Some(64 << 20)))));
+            reached("history, decode, limited", &s);
+            let s = seen(|| drop(crate::decode_with(&base[..], &filtered, opts())));
+            reached("filter 8, decode", &s);
+            let s = seen(|| drop(crate::decode_stream(&base[..], &filtered[..], std::io::sink(), opts())));
+            reached("filter 8, decode_stream", &s);
+            let mut mutable = base.clone();
+            let s = seen(|| drop(crate::decode_stream_mut(&mut mutable, &filtered[..], std::io::sink(), opts())));
+            reached("filter 8, decode_stream_mut", &s);
+            let s = seen(|| drop(crate::decode_mapped_mut(&mut mutable, &filtered, std::io::sink(), opts())));
+            reached("filter 8, decode_mapped_mut", &s);
+        })
+        .and_then(|t| t.join().map_err(|_| std::io::Error::other("panicked")));
+    assert!(whole.is_ok(), "a decoder did not reach the innermost layers");
+}
+
 /// A gzip member of `n` zero bytes (fixed Huffman codes: a literal, then copies of 258).
 fn zero_gzip(n: usize) -> Vec<u8> {
     let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];

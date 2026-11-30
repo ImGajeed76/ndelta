@@ -2191,3 +2191,70 @@ fn font_v2_glyph_map_run_overflow_is_corrupt() {
     );
 }
 
+
+/// A segmented core delta of `new_len` bytes after `base_len`, one segment: an archive entry of
+/// the base's first `slice` bytes and `entry`.
+fn one_entry(base_len: usize, slice: usize, new_len: usize, entry: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    varint(&mut body, slice as u64);
+    body.extend_from_slice(entry);
+    let diff = i64::try_from(new_len).unwrap() - i64::try_from(base_len).unwrap();
+    let mut d = Vec::new();
+    varint(&mut d, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+    for v in [16, 0, (body.len() as u64) << 2 | 2, 1, 2] {
+        varint(&mut d, v);
+    }
+    d.extend_from_slice(&body);
+    d
+}
+
+/// A filter 14 delta of the rows' delta `rows` and the inner delta `inner`.
+fn call_sites(rows: &[u8], inner: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x20u8, 14];
+    varint(&mut d, rows.len() as u64);
+    d.extend_from_slice(rows);
+    d.extend_from_slice(inner);
+    d
+}
+
+/// rerev-a11 B-2: filter 14's rows' delta is on the way to a core delta too: its archive entries
+/// are walked with filter 14 and the kinds above it open, so filter 14 nested through its rows
+/// (which recursed once per 15 bytes of delta until the stack overflowed: 8,000 deep aborted a
+/// 2 MiB thread), an archive entry or filter 8 inside them, or a kind open above it, is corrupt
+/// to every entry point, `decoded_len` and `describe` too, at once and on a small stack.
+#[test]
+fn call_site_rows_nest_no_deeper_than_the_grammar() {
+    let empty = ndelta::encode_with(b"", b"", ndelta::Options::level(1).check(false).containers(false));
+    let nested = |depth: usize| (0..depth).fold(empty.clone(), |inner, _| call_sites(&one_entry(0, 0, 1, &inner), &empty));
+    let signed = [&[0x20u8, 8, 1, 0, 1, 0, 12][..], &ndelta::encode(&b""[..], &[0u8; 64])].concat();
+    let mut cases = vec![
+        ("call sites in the rows' archive entry", nested(2)),
+        ("call sites 8,000 deep through the rows", nested(8000)),
+        ("call sites 40,000 deep through the rows", nested(40_000)),
+        ("an archive entry's call sites, an archive entry in the rows", one_entry(0, 0, 1, &call_sites(&one_entry(0, 0, 1, &empty), &empty))),
+        ("filter 8 in the rows' archive entry", call_sites(&one_entry(0, 0, 1, &signed), &empty)),
+    ];
+    #[cfg(feature = "containers")]
+    {
+        let container = |inner: &[u8]| [&[0x40u8, 8, 1, 1, 0, 3, 0, 0][..], inner].concat();
+        cases.push(("a container's call sites, a container in the rows", container(&call_sites(&one_entry(0, 0, 1, &container(&empty)), &empty))));
+    }
+    let checked = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            for (label, delta) in &cases {
+                let t0 = std::time::Instant::now();
+                refused(b"", delta, ndelta::Error::Corrupt);
+                let limited = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(4 << 20));
+                assert_eq!(decoded(b"", delta, limited), Err(ndelta::Error::Corrupt), "{label}, limited");
+                let history = [ndelta::Version::Data(b"")];
+                assert_eq!(ndelta::decode(&history[..], delta), Err(ndelta::Error::Corrupt), "{label}, after a history");
+                let took = t0.elapsed();
+                eprintln!("B-2 {label}: {} bytes, every entry point Corrupt in {took:?}", delta.len());
+                assert!(took < std::time::Duration::from_secs(2), "{label}: {took:?}");
+            }
+        })
+        .unwrap()
+        .join();
+    assert!(checked.is_ok(), "a case failed");
+}

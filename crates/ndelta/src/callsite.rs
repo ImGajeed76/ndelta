@@ -299,6 +299,9 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// rows in shortest form to its exact length.
 pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>) -> Result<(), Error> {
     crate::core_inner(rows)?;
+    // Its archive entries with this layer open, before they decode: nesting through the rows
+    // is refused as through the inner delta.
+    crate::layers::check_inner(crate::layers::Kind::CallSites, rows)?;
     #[cfg(all(test, feature = "std"))]
     crate::sync::seen_made("call sites", lim);
     // The output's tables, held from when they are made (by the hold `tables` returns, which

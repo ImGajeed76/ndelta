@@ -220,7 +220,9 @@ a layer of a kind that already wraps it. On the way from a delta to its innermos
 each of these kinds stands at most once: filter 8, filter 14 (never around filter 8), the
 container layer (filter 5 and the container delta it holds count as one), the base64 layer, the
 font layer, and an archive entry of a segmented delta (whose delta is a delta of its own under
-the same rule). The other filters (filter 10 included) and the word layer wrap a core delta
+the same rule). Filter 14's rows' delta is on that way too: its archive entries are checked with
+filter 14 open, and the kinds open above it (its decoder walks them once the rows' delta's first
+byte is checked, before decoding it). The other filters (filter 10 included) and the word layer wrap a core delta
 only (a segmented one's archive entries are walked there too), and level 0, the zstd frame and
 core deltas wrap nothing. A delta that breaks this is corrupt. Decoders check it, with the same
 reading of each layer's header, before they decode an inner delta, so that no nesting can take
