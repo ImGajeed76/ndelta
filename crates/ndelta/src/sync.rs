@@ -212,6 +212,9 @@ pub(crate) struct Mem<'a> {
     /// Whether the base of decodes with this was made by a layer (a history's version, base64's
     /// or a font's), not given by the caller: what its streams expand to is not in `E`.
     made: bool,
+    /// The hold this layer is, as [`watch`] knows it (debug builds).
+    #[cfg(all(feature = "std", debug_assertions))]
+    opened: Option<watch::Opened>,
 }
 
 /// No memory held, from no budget.
@@ -295,7 +298,17 @@ impl Budget {
 impl<'a> Mem<'a> {
     /// The memory of a decode from `budget`, nothing held yet.
     pub(crate) const fn root(budget: &'a Budget) -> Self {
-        Mem { budget, outer: None, own: core::sync::atomic::AtomicUsize::new(0), charge: None, holder: false, made_holder: false, made: false }
+        Mem {
+            budget,
+            outer: None,
+            own: core::sync::atomic::AtomicUsize::new(0),
+            charge: None,
+            holder: false,
+            made_holder: false,
+            made: false,
+            #[cfg(all(feature = "std", debug_assertions))]
+            opened: None,
+        }
     }
 
     /// Limits of at most `out` bytes of output with this memory.
@@ -357,6 +370,8 @@ impl<'a> Lim<'a> {
             return Err(Error::TooLarge);
         }
         if let Some(to) = self.mem.charge {
+            #[cfg(all(feature = "std", debug_assertions))]
+            watch::check(self.mem);
             let room = room(len);
             self.mem.budget.take(self.mem.held(), room, false)?;
             to.own.fetch_add(room, core::sync::atomic::Ordering::Relaxed);
@@ -371,12 +386,26 @@ impl<'a> Lim<'a> {
     pub(crate) fn hold(self, bytes: usize) -> Result<Hold<'a>, Error> {
         let mem = self.mem;
         let limited = self.limited();
+        #[cfg(all(feature = "std", debug_assertions))]
+        watch::check(mem);
         if limited {
             mem.budget.take(mem.held(), bytes, !mem.holder)?;
         }
         let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
         let holder = limited || mem.holder;
-        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: mem.charge, holder, made_holder: holder && !mem.holder, made: mem.made } })
+        Ok(Hold {
+            mem: Mem {
+                budget: mem.budget,
+                outer: Some(mem),
+                own,
+                charge: mem.charge,
+                holder,
+                made_holder: holder && !mem.holder,
+                made: mem.made,
+                #[cfg(all(feature = "std", debug_assertions))]
+                opened: watch::open(mem.budget),
+            },
+        })
     }
 
     /// Takes `bytes` given back before this chain takes more (a step's tables): taken by any
@@ -385,11 +414,25 @@ impl<'a> Lim<'a> {
     pub(crate) fn take(self, bytes: usize) -> Result<Hold<'a>, Error> {
         let mem = self.mem;
         let limited = self.limited();
+        #[cfg(all(feature = "std", debug_assertions))]
+        watch::check(mem);
         if limited {
             mem.budget.take(mem.held(), bytes, false)?;
         }
         let own = core::sync::atomic::AtomicUsize::new(if limited { bytes } else { 0 });
-        Ok(Hold { mem: Mem { budget: mem.budget, outer: Some(mem), own, charge: None, holder: mem.holder, made_holder: false, made: mem.made } })
+        Ok(Hold {
+            mem: Mem {
+                budget: mem.budget,
+                outer: Some(mem),
+                own,
+                charge: None,
+                holder: mem.holder,
+                made_holder: false,
+                made: mem.made,
+                #[cfg(all(feature = "std", debug_assertions))]
+                opened: watch::open(mem.budget),
+            },
+        })
     }
 }
 
@@ -433,7 +476,17 @@ impl<'a> Hold<'a> {
     pub(crate) fn keeper(&'a self) -> Mem<'a> {
         let m = &self.mem;
         let charge = (m.budget.limit != usize::MAX).then_some(m);
-        Mem { budget: m.budget, outer: Some(m), own: core::sync::atomic::AtomicUsize::new(0), charge, holder: m.holder, made_holder: false, made: m.made }
+        Mem {
+            budget: m.budget,
+            outer: Some(m),
+            own: core::sync::atomic::AtomicUsize::new(0),
+            charge,
+            holder: m.holder,
+            made_holder: false,
+            made: m.made,
+            #[cfg(all(feature = "std", debug_assertions))]
+            opened: None,
+        }
     }
 }
 
@@ -444,6 +497,134 @@ impl Drop for Hold<'_> {
         if m.budget.limit != usize::MAX {
             m.budget.give(*m.own.get_mut(), m.made_holder);
         }
+    }
+}
+
+/// Debug builds (the test gate's): checks that no step of a decode can wait in [`Budget::take`]
+/// for memory, or the holder's place, that its own thread holds, or a thread waiting for it.
+/// Every take, hold and charged output is made inside each hold of the same budget open on its
+/// thread, and on the threads that started it ([`Workers`]: they wait for it), as they are when
+/// it takes. A take beside one of them sees only its own chain's bytes, so once the two do not
+/// fit together it waits for the other forever (rerev-a8 H-1, rerev-a10 B-1); this fails at the
+/// first such take, whatever the limit and the timing.
+#[cfg(all(feature = "std", debug_assertions))]
+mod watch {
+    use super::{Budget, Mem, NO_BUDGET};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::vec::Vec;
+
+    /// The holds open on a thread (an id and its budget), and the context of the thread that
+    /// started it and waits for it.
+    pub(super) struct Ctx {
+        open: Mutex<Vec<(u64, usize)>>,
+        parent: Option<Arc<Ctx>>,
+    }
+
+    std::thread_local! {
+        static CTX: core::cell::RefCell<Option<Arc<Ctx>>> = const { core::cell::RefCell::new(None) };
+    }
+
+    /// This thread's context.
+    pub(super) fn current() -> Arc<Ctx> {
+        CTX.with(|c| Arc::clone(c.borrow_mut().get_or_insert_with(|| Arc::new(Ctx { open: Mutex::default(), parent: None }))))
+    }
+
+    /// Makes a new context, inside `parent`, this thread's until the returned one is put back.
+    pub(super) fn enter(parent: &Arc<Ctx>) -> Option<Arc<Ctx>> {
+        let ctx = Arc::new(Ctx { open: Mutex::default(), parent: Some(Arc::clone(parent)) });
+        CTX.with(|c| c.replace(Some(ctx)))
+    }
+
+    /// Puts back the context [`enter`] replaced.
+    pub(super) fn leave(was: Option<Arc<Ctx>>) {
+        CTX.with(|c| c.replace(was));
+    }
+
+    /// A hold open on a thread's context, closed when dropped.
+    pub(super) struct Opened {
+        id: u64,
+        ctx: Arc<Ctx>,
+    }
+
+    fn key(budget: &Budget) -> Option<usize> {
+        // Holds of the shared unlimited budget (`Lim::none`) take nothing from any decode's.
+        (!core::ptr::eq(budget, &raw const NO_BUDGET)).then_some(core::ptr::from_ref(budget) as usize)
+    }
+
+    /// Notes a hold of `budget` opened on this thread.
+    pub(super) fn open(budget: &Budget) -> Option<Opened> {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        let key = key(budget)?;
+        let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let ctx = current();
+        ctx.open.lock().unwrap_or_else(PoisonError::into_inner).push((id, key));
+        Some(Opened { id, ctx })
+    }
+
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            self.ctx.open.lock().unwrap_or_else(PoisonError::into_inner).retain(|&(id, _)| id != self.id);
+        }
+    }
+
+    /// Panics if a hold of `mem`'s budget open on this thread, or on one waiting for it, is not
+    /// in `mem`'s chain of layers.
+    pub(super) fn check(mem: &Mem<'_>) {
+        let Some(key) = key(mem.budget) else { return };
+        let mut chain = Vec::new();
+        let mut at = Some(mem);
+        while let Some(m) = at {
+            chain.extend(m.opened.as_ref().map(|o| o.id));
+            at = m.outer;
+        }
+        let mut ctx = Some(current());
+        while let Some(c) = ctx.take() {
+            let beside = c.open.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|&(id, k)| k == key && !chain.contains(&id));
+            assert!(!beside, "a decode step takes memory beside a hold of its own thread, or of one waiting for it: it could wait for it forever (sync::watch)");
+            ctx.clone_from(&c.parent);
+        }
+    }
+}
+
+/// The threads a decode step starts and waits for ([`watch`] in debug builds: their takes are
+/// made inside the holds of the thread that starts them). Nothing in other builds.
+#[cfg(feature = "std")]
+pub(crate) struct Workers {
+    #[cfg(debug_assertions)]
+    starter: std::sync::Arc<watch::Ctx>,
+}
+
+/// A thread working as one of [`Workers`] until dropped.
+#[cfg(feature = "std")]
+pub(crate) struct Working {
+    #[cfg(debug_assertions)]
+    was: Option<std::sync::Arc<watch::Ctx>>,
+}
+
+#[cfg(feature = "std")]
+impl Workers {
+    /// Workers this thread starts and waits for.
+    pub(crate) fn here() -> Self {
+        Self {
+            #[cfg(debug_assertions)]
+            starter: watch::current(),
+        }
+    }
+
+    /// This thread works as one of these (the thread that started them too, for the work it
+    /// shares with them: what it holds for that is its own, not theirs).
+    pub(crate) fn enter(&self) -> Working {
+        Working {
+            #[cfg(debug_assertions)]
+            was: watch::enter(&self.starter),
+        }
+    }
+}
+
+#[cfg(all(feature = "std", debug_assertions))]
+impl Drop for Working {
+    fn drop(&mut self) {
+        watch::leave(self.was.take());
     }
 }
 
@@ -500,7 +681,9 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
     let next = core::sync::atomic::AtomicUsize::new(1);
     // The decode threads asked for, as in the thread that starts these.
     let asked = crate::asked();
+    let workers = Workers::here();
     let work = || {
+        let _working = workers.enter();
         let _scope = crate::ThreadsScope::new(asked);
         loop {
             let i = next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -511,10 +694,12 @@ fn run_indexed(count: usize, threads: usize, job: &(dyn Fn(usize) + Sync)) {
         }
     };
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..threads.min(count)).map(|_| scope.spawn(work)).collect();
+        let threads: Vec<_> = (1..threads.min(count)).map(|_| scope.spawn(work)).collect();
+        let working = workers.enter();
         job(0);
+        drop(working);
         work();
-        for w in workers {
+        for w in threads {
             w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         }
     });
@@ -528,17 +713,22 @@ pub(crate) fn run_all<R: Send, F: FnOnce() -> R + Send>(jobs: Vec<F>) -> Vec<R> 
         let mut jobs = jobs;
         let last = jobs.pop();
         let asked = crate::asked();
+        let others = Workers::here();
         return std::thread::scope(|scope| {
             let workers: Vec<_> = jobs
                 .into_iter()
                 .map(|job| {
+                    let others = &others;
                     scope.spawn(move || {
+                        let _working = others.enter();
                         let _scope = crate::ThreadsScope::new(asked);
                         job()
                     })
                 })
                 .collect();
+            let working = others.enter();
             let last = last.map(|job| job());
+            drop(working);
             let mut results: Vec<R> = workers
                 .into_iter()
                 .map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))

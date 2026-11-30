@@ -1293,14 +1293,22 @@ fn undo_in_order(
     let work = parts.iter().map(|&(_, layout, body, units)| {
         crate::segment_work(layout, body, units.saturating_mul(segment)) + hash_work(sign, units.saturating_mul(segment))
     });
-    let threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
+    let mut threads = crate::decode_threads(parts.len(), (parts.len(), work.sum()));
     let ahead = decode_ahead(threads, segment);
     // The longest segment.
     let widest = parts.iter().map(|p| p.3).max().unwrap_or(0).saturating_mul(segment).min(size);
     let buffers = crate::Buffers::default();
+    // What the undoing holds once the headers are read, with a limit: the segments decoded after
+    // that are decoded inside it.
+    let undo_hold = crate::sync::Once::new();
+    // Segments are decoded by the workers and, for a fault's order, this thread: each as one of
+    // the workers this thread waits for (its takes inside what this thread holds while it waits).
+    let starter = crate::sync::Workers::here();
     let decode = |k: usize| {
+        let _working = starter.enter();
         let (cursor, layout, body, units) = parts[k];
         let len = units.saturating_mul(segment).min(size - starts[k]);
+        let lim = undo_hold.get().map_or(lim, |h: &crate::sync::Hold<'_>| h.lim(lim.out));
         let part = crate::decode_segment_output(base, body, (layout, len, cursor), buffers.take(), false, lim).map(|p| p.buf);
         if let (Some(sign), Ok(part)) = (sign, &part) {
             sign.hash_inside(starts[k], part, false);
@@ -1311,7 +1319,6 @@ fn undo_in_order(
     let mut ready = std::collections::BTreeMap::new();
     // `None` while the headers are read; then how the filter is undone (`None`: at the end).
     let mut plan: Option<Option<filter::Undo>> = None;
-    let mut undo_hold = None;
     let (mut held, mut held_at, mut next) = (Vec::new(), 0, 0);
     let (jobs, queue) = mpsc::channel::<usize>();
     let queue = Mutex::new(queue);
@@ -1385,9 +1392,23 @@ fn undo_in_order(
                     // span with a segment after it ([`filter::Undo::span`]) where a segment's
                     // room does not hold them (reserved once, the segment's buffer still held).
                     Some(u) if lim.limited() => {
+                        // The segments in flight finish first: a take beside the hold would
+                        // wait for it forever. Archive entries, which hold memory of their
+                        // own, are then decoded one at a time, on this thread.
+                        while decoding > 0 {
+                            let Some((k, part)) = decoded.recv().map_err(|_| invalid(Error::Corrupt))? else {
+                                return Err(invalid(Error::Corrupt));
+                            };
+                            decoding -= 1;
+                            ready.insert(k, part.map_err(|e| first_fault(k, e, &ready, next))?);
+                        }
+                        if parts.iter().any(|p| p.1 == crate::LAYOUT_SEGMENTED) {
+                            threads = 1;
+                        }
                         let span = u.span().saturating_add(widest);
                         let more = if span > crate::sync::room(segment) { span } else { 0 };
-                        undo_hold = Some(lim.hold(u.held_memory().saturating_add(more)).map_err(invalid)?);
+                        let tables = lim.hold(u.held_memory().saturating_add(more)).map_err(invalid)?;
+                        undo_hold.get_or_init(|| tables);
                     }
                     Some(_) => {}
                     None => held.try_reserve_exact(size).map_err(|_| invalid(Error::TooLarge))?,
@@ -1409,7 +1430,7 @@ fn undo_in_order(
                 }
                 next += 1;
                 if let Some(undo) = undo {
-                    let adv_lim = undo_hold.as_ref().map_or(lim, |h| h.lim(lim.out));
+                    let adv_lim = undo_hold.get().map_or(lim, |h| h.lim(lim.out));
                     let done = undo.advance(&mut held, held_at, size, adv_lim).map_err(invalid)?.min(held_at + held.len()) - held_at;
                     if let Some(sign) = sign {
                         sign.forget(undo.changed.clone());
@@ -1703,6 +1724,7 @@ fn decode_in_order<'a>(
     let buffers = crate::Buffers::default();
     let (jobs, queue) = mpsc::channel::<(usize, usize, Segment<'a>)>();
     let queue = Mutex::new(queue);
+    let starter = crate::sync::Workers::here();
     std::thread::scope(|scope| -> io::Result<()> {
         // Dropped on any return, which ends the workers.
         let jobs = jobs;
@@ -1721,12 +1743,13 @@ fn decode_in_order<'a>(
                     Ok(Some(job)) => {
                         if workers < threads {
                             workers += 1;
-                            let (queue, results) = (&queue, results.clone());
+                            let (queue, results, starter) = (&queue, results.clone(), &starter);
                             let asked = crate::asked();
                             #[cfg(test)]
                             let panic_on = TEST_WORKER_PANIC.get();
                             scope.spawn(move || {
                                 let _guard = PanicGuard(&results);
+                                let _working = starter.enter();
                                 let _threads = crate::ThreadsScope::new(asked);
                                 let _scope = release.then(crate::ReleaseScope::new);
                                 loop {

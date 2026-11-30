@@ -2049,7 +2049,9 @@ fn elf_with(sections: &[(&str, &[u8])]) -> Vec<u8> {
     let mut names = b"\0".to_vec();
     let mut headers = Vec::new();
     for (name, bytes) in sections {
-        headers.push((names.len(), d.len(), bytes.len(), 1u32));
+        // `.rela*`: a RELA table (type 4) of 24-byte entries, as the RELA filter finds them.
+        let kind = if name.starts_with(".rela") { 4u32 } else { 1 };
+        headers.push((names.len(), d.len(), bytes.len(), kind));
         names.extend_from_slice(name.as_bytes());
         names.push(0);
         d.extend_from_slice(bytes);
@@ -2074,6 +2076,9 @@ fn elf_with(sections: &[(&str, &[u8])]) -> Vec<u8> {
         header[4..8].copy_from_slice(&kind.to_le_bytes());
         for (f, v) in [0x40_0000 + at as u64, at as u64, len as u64].into_iter().enumerate() {
             header[0x10 + 8 * f..0x18 + 8 * f].copy_from_slice(&v.to_le_bytes());
+        }
+        if kind == 4 {
+            header[0x38..0x40].copy_from_slice(&24u64.to_le_bytes());
         }
         d.extend_from_slice(&header);
     }
@@ -2168,4 +2173,142 @@ fn contract_holds_for_pe_unwind_handlers() {
     // its length.
     let r = within_contract("A10 PE_UNWIND with handlers (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (pe.len(), lo));
     assert_eq!(r.map(|v| v.len()), Ok(pe.len()));
+}
+
+/// The layout and body of a one-segment core delta of `new` against `base` (level `level`).
+fn core_body(base: &[u8], new: &[u8], level: u8) -> (u64, Vec<u8>) {
+    let d = ndelta::encode_with(base, new, ndelta::Options::level(level).check(false).containers(false));
+    assert_eq!(d[0] & 3, 0b10, "a core delta");
+    let (mut head, mut shift, mut pos) = (0u64, 0, 0);
+    loop {
+        let b = d[pos];
+        pos += 1;
+        head |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    let layout = (head >> 2) & 3;
+    assert_ne!(layout, 2, "one segment");
+    (layout, d[pos..].to_vec())
+}
+
+/// `f`'s result, or a failure naming `label` if it gives none in 120 s (a decode waiting
+/// forever) or panics.
+fn within_deadline<T: Send + 'static>(label: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{label}: no result in 120 s"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("{label}: panicked"),
+    }
+}
+
+/// A segment's layout and body.
+type Body<'a> = (u64, &'a [u8]);
+
+/// rerev-a10 B-1: a stream decoder undoing a filter in pieces holds its tables' memory once it
+/// has read the headers; the segments decoded after that (a separated layout's literals, an
+/// archive entry's hold) are decoded inside that hold. Beside it they waited for it forever, on
+/// one thread (this thread's own hold) and on eight (the workers for this thread's hold, this
+/// thread for the workers): RELA tables of 3 MiB in the first of 32 segments of 1 MiB, the others
+/// separated, at 4,800,000 B (the tables and a segment's literals do not fit together: `TooLarge`,
+/// as in memory) and 16 MiB; ELF unwind tables before 19 archive entries, at 1 GiB. Each decode
+/// under a deadline, its peak within a stream decoder's bound.
+#[test]
+fn stream_undo_decodes_segments_inside_its_hold() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = 0xdead_beef_1234_5678u64;
+    let mut noise = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()[0]
+    };
+    // The base: `new`'s ELF parts with the last 8 KiB of each segment changed; the delta: the
+    // filter, a segmented core delta of `segments` of 2^log bytes, `bodies` first, `rest` after.
+    let filtered = |filter: u8, new: &[u8], log: u64, segments: usize, (bodies, rest): (&[(u64, Vec<u8>)], Body<'_>)| {
+        let mut delta = vec![0x20u8, filter];
+        varint(&mut delta, (((segments << log) - new.len()) as u64) << 5 | 2 << 2 | 0b10);
+        varint(&mut delta, log);
+        for (k, (layout, body)) in bodies.iter().enumerate() {
+            varint(&mut delta, (k as u64) << log);
+            varint(&mut delta, (body.len() as u64) << 2 | layout);
+            delta.extend_from_slice(body);
+        }
+        for _ in bodies.len()..segments {
+            varint(&mut delta, 0);
+            varint(&mut delta, (rest.1.len() as u64) << 2 | rest.0);
+            if rest.0 == 2 {
+                // A group of one unit, an archive entry.
+                delta.extend_from_slice(&[1, 2]);
+            }
+            delta.extend_from_slice(rest.1);
+        }
+        delta
+    };
+    let parts_of = |new: &[u8], base: &mut [u8], log: u32| -> Vec<(u64, Vec<u8>)> {
+        let size = 1usize << log;
+        (0..new.len() / size)
+            .map(|k| {
+                let (mut b, mut n) = (base[k * size..(k + 1) * size].to_vec(), new[k * size..(k + 1) * size].to_vec());
+                (b[0], n[0]) = (0, 0);
+                core_body(&b, &n, 1)
+            })
+            .collect()
+    };
+    let changed = |new: &[u8], log: u32, noise: &mut dyn FnMut() -> u8| -> Vec<u8> {
+        let mut base = new.to_vec();
+        for end in (1..=new.len() >> log).map(|k| k << log) {
+            base[end - 8192..end].iter_mut().for_each(|b| *b ^= noise() | 1);
+        }
+        base
+    };
+    let mut cases = Vec::new();
+    // A: ELF_RELA (6), 3 MiB of RELA entries.
+    let mut elf = elf_with(&[(".rela.dyn", &vec![0u8; 24 * 131_072])]);
+    elf.resize(elf.len().next_multiple_of(1 << 20), 0);
+    let mut base = changed(&elf, 20, &mut noise);
+    let bodies = parts_of(&elf, &mut base, 20);
+    let letters: Vec<u8> = (0..1 << 20).map(|_| b'a' + (noise() & 15)).collect();
+    let (layout, separated) = core_body(b"", &letters, 6);
+    assert_eq!(layout, 1, "the separated layout");
+    let delta = filtered(6, &elf, 20, 32, (&bodies, (1, &separated)));
+    cases.push(("B-1 separated literals inside the undoing's hold", base.clone(), delta.clone(), (32 << 20, 1 << 20), 4_800_000, Some(ndelta::Error::TooLarge)));
+    cases.push(("B-1 separated literals inside the undoing's hold", base, delta, (32 << 20, 1 << 20), 16 << 20, None));
+    // B: ELF_TABLES (11), archive entries of 64 KiB of `Z` after an empty base.
+    let mut hdr = vec![1u8, 0x1b, 0x03, 0x3b, 0, 0, 0, 0];
+    hdr.extend_from_slice(&1u32.to_le_bytes());
+    hdr.resize(20, 0);
+    let mut elf = elf_with(&[(".eh_frame_hdr", &hdr), (".eh_frame", &[0u8; 64])]);
+    elf.resize(1 << 16, 0);
+    let mut base = changed(&elf, 16, &mut noise);
+    let bodies = parts_of(&elf, &mut base, 16);
+    let mut entry = vec![0];
+    entry.extend_from_slice(&ndelta::encode_with(b"", &vec![b'Z'; 1 << 16], ndelta::Options::level(0).check(false)));
+    let delta = filtered(11, &elf, 16, 20, (&bodies, (2, &entry)));
+    cases.push(("B-1 archive entries inside the undoing's hold", base, delta, (20 << 16, 1 << 16), 1 << 30, None));
+    for (label, base, delta, (out, segment), m, refused) in cases {
+        let opts = ndelta::DecodeOptions::default().max_output(out).max_memory(Some(m));
+        let in_memory = ndelta::decode_with(&base, &delta, opts.threads(1));
+        assert_eq!(in_memory.as_ref().err().copied(), refused, "{label}: in memory at {m}");
+        for threads in [1, 8] {
+            let most = m + threads * W + 33 * base.len() + 64 * delta.len() + room(out) + (3 * threads + 2) * room(segment) + 3 * delta.len();
+            let (base, delta) = (base.clone(), delta.clone());
+            let baseline = reset_peak();
+            let r = within_deadline(&format!("{label}: {threads} threads, max_memory {m}"), move || {
+                let mut base = base;
+                ndelta::decode_stream_mut(&mut base, &delta[..], std::io::sink(), opts.threads(threads).stream_ahead(Some(0)))
+                    .map_err(|e| e.get_ref().and_then(|e| e.downcast_ref::<ndelta::Error>()).copied())
+            });
+            let peak = peak_delta(baseline);
+            eprintln!("{label}: streamed, threads {threads}, max_memory {m}: peak {peak}, bound {most}, {r:?}");
+            assert_eq!(r.err().flatten(), refused, "{label}: {threads} threads, max_memory {m}");
+            assert!(peak <= most, "{label}: {threads} threads, max_memory {m}: peak {peak} > {most}");
+        }
+    }
 }
