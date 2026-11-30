@@ -1943,3 +1943,229 @@ fn contract_holds_for_made_base_scan_copy() {
     let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
     let _ = made_base_at_least("A10 E-16 made base scan copy", &history, &scan_only(8, 64), (v1.len(), 64));
 }
+
+/// A10 E-13: the words layer's dictionary of a base a history's version made (no `E`): 2^20 + 16
+/// distinct words of 5 letters (a table entry, slot and occurrence each, the table doubling at
+/// the last) and a few repeated ones, taken as they are made.
+#[cfg(feature = "words")]
+#[test]
+fn contract_holds_for_words_dictionary_of_a_made_base() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut v1 = Vec::with_capacity(7 << 20);
+    for k in 0..(1u32 << 20) + 16 {
+        let (mut word, mut x) = ([b'a'; 5], k);
+        for c in word.iter_mut().rev() {
+            *c = b'a' + u8::try_from(x % 26).unwrap();
+            x /= 26;
+        }
+        v1.extend_from_slice(&word);
+        v1.push(b' ');
+    }
+    let repeats = v1[..6000].to_vec();
+    v1.extend_from_slice(&repeats);
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(1).check(false).containers(false));
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    // A words delta of 64 bytes whose inner delta is 1 TiB shorter than the rewritten base:
+    // corrupt once the dictionary is made.
+    let diff = 64 - i64::try_from(v1.len()).unwrap();
+    let mut delta = vec![0xa0u8];
+    varint(&mut delta, ((diff << 1) ^ (diff >> 63)).cast_unsigned());
+    varint(&mut delta, ((1u64 << 41) - 1) << 4 | 0b10);
+    let opts = |m, threads| ndelta::DecodeOptions::default().max_output(v1.len()).max_memory(Some(m)).threads(threads);
+    let fits = |m| ndelta::decode_with(&history[..], &delta, opts(m, 1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    for threads in [1, 8] {
+        let baseline = reset_peak();
+        let r = ndelta::decode_with(&history[..], &delta, opts(lo, threads));
+        let peak = peak_delta(baseline);
+        let most = lo + threads * W + (1 << 20) + room(64);
+        eprintln!("A10 E-13 words dictionary (made base, version {} B): threads {threads}, max_memory {lo}: peak {peak}, bound {most}, {r:?}", v1.len());
+        assert!(peak <= most, "E-13: threads {threads}: peak {peak} > {most}");
+        assert_eq!(r, Err(ndelta::Error::Corrupt));
+    }
+}
+
+/// A10 E-3: a separated layout's literals in single-symbol blocks (128 KiB in two bytes each):
+/// room made for all of them at once, taken from the budget before.
+#[test]
+fn contract_holds_for_separated_literals() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let new_len = 16usize << 20;
+    // The separated layout (1) of 16 MiB after an empty base, raw literals of that count, in
+    // blocks of one symbol; no operations follow (the delta ends there).
+    let mut delta = Vec::new();
+    varint(&mut delta, (new_len as u64) << 5 | 1 << 2 | 0b10);
+    varint(&mut delta, (new_len as u64) << 3);
+    for _ in 0..new_len >> 17 {
+        delta.extend_from_slice(&[2, b'A']);
+    }
+    let r = within_contract("A10 E-3 separated literals (1 MiB)", b"", &delta, Shape::default(), (new_len, 1 << 20));
+    assert_eq!(r, Err(ndelta::Error::TooLarge));
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(new_len).max_memory(Some(m)).threads(1)) != Err(ndelta::Error::TooLarge);
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    let r = within_contract("A10 E-3 separated literals (least)", b"", &delta, Shape::default(), (new_len, lo));
+    assert!(matches!(r, Err(ndelta::Error::Corrupt | ndelta::Error::Truncated)), "{:?}", r.map(|v| v.len()));
+}
+
+/// A10 (A9.7 item 3, SF-2): zstd's stream compression on four threads under a limit gives each
+/// job the limit left and starts none past it: four jobs' tables and the limit's room, not every
+/// job's whole output (256 MiB of incompressible bytes, about 32 jobs).
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_stream_stops_at_the_limit() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: Vec<u8> = (0..256 << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect();
+    let limit = 64 << 10;
+    let baseline = reset_peak();
+    let r = ndelta_zstd::compress_stream_threads(&noise, 3, ndelta_zstd::Libzstd::V1_5_6, (4, limit));
+    let peak = peak_delta(baseline);
+    let most = 4 * (ndelta_zstd::stream_memory(noise.len(), 3).unwrap() + 3 * (limit + (1 << 20)));
+    eprintln!("A10 SF-2 zstd stream past the limit: peak {peak}, at most {most}, {:?}", r.as_ref().map(Vec::len));
+    assert!(r.is_none());
+    assert!(peak <= most, "SF-2: peak {peak} > {most}");
+}
+
+/// A little-endian ELF64 file of the sections `sections` (name and bytes, after the ELF
+/// header), `.shstrtab` and the section headers.
+fn elf_with(sections: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut d = vec![0u8; 0x40];
+    d[..6].copy_from_slice(b"\x7fELF\x02\x01");
+    let mut names = b"\0".to_vec();
+    let mut headers = Vec::new();
+    for (name, bytes) in sections {
+        headers.push((names.len(), d.len(), bytes.len(), 1u32));
+        names.extend_from_slice(name.as_bytes());
+        names.push(0);
+        d.extend_from_slice(bytes);
+    }
+    headers.push((names.len(), d.len(), 0, 3));
+    names.extend_from_slice(b".shstrtab\0");
+    let names_at = d.len();
+    d.extend_from_slice(&names);
+    let last = headers.len() - 1;
+    headers[last].2 = names.len();
+    let shoff = d.len();
+    let count = u16::try_from(headers.len() + 1).unwrap();
+    d[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+    d[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+    d[0x3c..0x3e].copy_from_slice(&count.to_le_bytes());
+    d[0x3e..0x40].copy_from_slice(&(count - 1).to_le_bytes());
+    d.extend_from_slice(&[0u8; 0x40]);
+    for (k, &(name, at, len, kind)) in headers.iter().enumerate() {
+        let at = if k == last { names_at } else { at };
+        let mut header = [0u8; 0x40];
+        header[..4].copy_from_slice(&u32::try_from(name).unwrap().to_le_bytes());
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        for (f, v) in [0x40_0000 + at as u64, at as u64, len as u64].into_iter().enumerate() {
+            header[0x10 + 8 * f..0x18 + 8 * f].copy_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&header);
+    }
+    d
+}
+
+/// A10 (A9.7 item 3): the ELF unwind filter's tables (`ELF_TABLES`, 16 bytes an entry of
+/// `.eh_frame_hdr` and 6 a byte of `.eh_frame`) within the contract at the least limit: 2^20
+/// entries, and 2^21 + 1 CIEs of 8 bytes (a 16-byte table entry each, growing).
+#[test]
+fn contract_holds_for_elf_unwind_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = 1usize << 20;
+    let mut hdr = vec![1u8, 0x1b, 0x03, 0x3b, 0, 0, 0, 0];
+    hdr.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+    hdr.resize(12 + 8 * n, 0);
+    let frames = [4u8, 0, 0, 0, 0, 0, 0, 0].repeat((1 << 21) + 1);
+    let elf = elf_with(&[(".eh_frame_hdr", &hdr), (".eh_frame", &frames)]);
+    let mut delta = vec![0x20u8, 11];
+    delta.extend_from_slice(&ndelta::encode_with(b"", &elf, ndelta::Options::level(3).check(false).containers(false)));
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(elf.len()).max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    // The inner delta rebuilds the image as it is: the filter undone on it gives other bytes of
+    // its length.
+    let r = within_contract("A10 ELF unwind tables (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (elf.len(), lo));
+    assert_eq!(r.map(|v| v.len()), Ok(elf.len()));
+}
+
+/// A PE32+ image of `n` exception records, each naming its own unwind data with a handler
+/// (flags 1, no codes), whose handler data names its own `FuncInfo` (magic `0x1993_0520`): every
+/// table `pe_unwind_in` makes as large as a record makes it.
+fn pe_with_handlers(n: usize) -> Vec<u8> {
+    let put = |data: &mut [u8], at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
+    let header_size = 0x400usize;
+    let pdata = header_size;
+    let unwind = pdata + 12 * n;
+    let infos = unwind + 12 * n;
+    let total_len = infos + 40 * n;
+    let mut pe = vec![0u8; total_len];
+    put(&mut pe, 0, b"MZ");
+    pe[0x3c] = 0x40;
+    put(&mut pe, 0x40, b"PE\0\0");
+    put(&mut pe, 0x44, &0x8664u16.to_le_bytes());
+    pe[0x46] = 1;
+    pe[0x54] = 0xf0;
+    let opt = 0x58;
+    put(&mut pe, opt, &0x20bu16.to_le_bytes());
+    pe[opt + 108] = 16;
+    let u32_of = |v: usize| u32::try_from(v).unwrap().to_le_bytes();
+    put(&mut pe, opt + 112 + 8 * 3, &u32_of(pdata));
+    put(&mut pe, opt + 116 + 8 * 3, &u32_of(12 * n));
+    // One section of file offsets as addresses after the headers.
+    let sec = opt + 0xf0;
+    for (k, v) in [total_len - header_size, header_size, total_len - header_size, header_size].into_iter().enumerate() {
+        put(&mut pe, sec + 8 + 4 * k, &u32_of(v));
+    }
+    for k in 0..n {
+        let (e, u, f) = (pdata + 12 * k, unwind + 12 * k, infos + 40 * k);
+        put(&mut pe, e, &u32_of(0x10_0000 + 16 * k));
+        put(&mut pe, e + 4, &u32_of(0x10_0000 + 16 * k + 8));
+        put(&mut pe, e + 8, &u32_of(u));
+        // Version 1, flags 1 (exception handler), no codes; the handler, then its data's RVA.
+        pe[u] = 1 | (1 << 3);
+        put(&mut pe, u + 4, &u32_of(0x2000));
+        put(&mut pe, u + 8, &u32_of(f));
+        put(&mut pe, f, &0x1993_0520u32.to_le_bytes());
+    }
+    pe
+}
+
+/// A10 (A9.7 item 2): `PE_UNWIND`'s scratch is taken at 9 bytes for each byte of the exception
+/// table, its tables made in room for every record: within the contract at the least limit, the
+/// records each naming unwind data with a handler and a `FuncInfo`.
+#[test]
+fn contract_holds_for_pe_unwind_handlers() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pe = pe_with_handlers(400_000);
+    let inner = ndelta::encode_with(b"", &pe, ndelta::Options::level(3).check(false).containers(false));
+    let mut delta = vec![0x20u8, 13];
+    delta.extend_from_slice(&inner);
+    let fits = |m| ndelta::decode_with(b"", &delta, ndelta::DecodeOptions::default().max_output(pe.len()).max_memory(Some(m)).threads(1)).is_ok();
+    let (mut lo, mut hi) = (0usize, 1 << 30);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    // The inner delta rebuilds the image as it is: the filter undone on it gives other bytes of
+    // its length.
+    let r = within_contract("A10 PE_UNWIND with handlers (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (pe.len(), lo));
+    assert_eq!(r.map(|v| v.len()), Ok(pe.len()));
+}

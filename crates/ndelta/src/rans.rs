@@ -327,7 +327,9 @@ pub(crate) fn coded_symbols(data: &[u8], mut pos: usize, len: usize) -> usize {
 }
 
 pub(crate) fn decode(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(len.min(data.len().saturating_mul(64)));
+    // Room for all at once (`len` is at most the output's, which is reserved already): growing,
+    // single-symbol blocks of 128 KiB in 2 bytes each took three times that.
+    let mut out = Vec::with_capacity(len);
     let mut left = len;
     while left > 0 {
         let take = left.min(BLOCK);

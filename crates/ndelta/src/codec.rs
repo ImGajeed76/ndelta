@@ -2200,7 +2200,7 @@ fn decode_into_room(
     decode: impl FnOnce(&mut Out<'_>) -> Result<(), Error>,
 ) -> Result<(Vec<Hole>, usize), Error> {
     let room = new_len.checked_add(SLACK).ok_or(Error::TooLarge)?;
-    buf.try_reserve(if room >= HUGE_OUTPUT { room.saturating_add(HUGE_PAGE) } else { room })
+    buf.try_reserve_exact(if room >= HUGE_OUTPUT { room.saturating_add(HUGE_PAGE) } else { room })
         .map_err(|_| Error::TooLarge)?;
     let spare = &mut buf.spare_capacity_mut()[..room];
     let at = spare.as_ptr();

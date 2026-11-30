@@ -413,16 +413,33 @@ pub(crate) struct Dict<'a> {
 impl<'a> Dict<'a> {
     /// The dictionary of `base`, if it has enough free byte values and repeated words, and the
     /// base rewritten with it.
-    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn new(base: &'a [u8]) -> Option<(Self, Vec<u8>)> {
+        Self::within(base, usize::MAX).ok().flatten()
+    }
+
+    /// [`Dict::new`] taking at most `room` bytes as it is made (`usize::MAX`: no limit), else
+    /// too large: its tables as they grow, the occurrences (with a limit room made for all a base
+    /// may hold: a word of 3 bytes and a byte between, no table grown), the ranked words and the
+    /// rewritten base.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    pub(crate) fn within(base: &'a [u8], room: usize) -> Result<Option<(Self, Vec<u8>)>, Error> {
         if too_long(base.len()) {
-            return None;
+            return Ok(None);
         }
-        let mut table = Table::with_capacity(base.len() / 32 + 64);
+        let limited = room != usize::MAX;
+        let capacity = base.len() / 32 + 64;
+        let most = if limited { base.len() / (MIN_WORD + 1) + 1 } else { base.len() / 8 };
+        // Keys and slots, 12 bytes a slot, and the occurrences.
+        let mut taken = (capacity * 2).next_power_of_two().max(64).saturating_mul(12).saturating_add(most.saturating_mul(8));
+        if taken > room {
+            return Err(Error::TooLarge);
+        }
+        let mut table = Table::with_capacity(capacity);
         // Where each word of the base is and its entry, for rewriting the base without looking
         // its words up again. Code bytes are never word bytes: only the others count as used.
-        let mut occurrences: Vec<(u32, u32)> = Vec::with_capacity(base.len() / 8);
+        let mut occurrences: Vec<(u32, u32)> = Vec::with_capacity(most);
         let mut used = [false; 256];
+        let mut over = false;
         scan(
             base,
             #[inline(always)]
@@ -433,13 +450,32 @@ impl<'a> Dict<'a> {
                         table.entries[index].count += 1;
                         index
                     }
+                    // Past the room nothing more is entered (the table never fills up).
+                    Err(_) if over => return,
                     Err(i) => {
                         let index = table.entries.len();
+                        // The tables grow by doubling, each moved while both are held: checked
+                        // against the room before.
+                        if index == table.entries.capacity() {
+                            let more = index.max(4);
+                            if taken + 16 * (index + more) > room {
+                                over = true;
+                                return;
+                            }
+                            table.entries.reserve_exact(more);
+                            taken += 16 * more;
+                        }
                         table.keys[i] = k;
                         table.slots[i] = index as u32;
                         table.entries.push(Entry { start: at as u32, len: (end - at) as u32, count: 1, code: [0; 2], code_len: 0 });
                         if table.entries.len() * 2 > table.keys.len() {
+                            let size = table.keys.len();
+                            if taken + 24 * size > room {
+                                over = true;
+                                return;
+                            }
                             table.grow();
+                            taken += 12 * size;
                         }
                         index
                     }
@@ -448,28 +484,30 @@ impl<'a> Dict<'a> {
             },
             |b| used[usize::from(b)] = true,
         );
+        if over {
+            return Err(Error::TooLarge);
+        }
         let (mut free, mut n) = ([0u8; CODE_ORDER.len()], 0);
         for &b in &CODE_ORDER {
             free[n] = b;
             n += usize::from(!used[usize::from(b)]);
         }
         if n < MIN_FREE {
-            return None;
+            return Ok(None);
+        }
+        // The ranked words and their sort's copy, the codes' words and the rewritten base.
+        if taken + 16 * table.entries.len() + 8 * (256 + 256 * PREFIXES) + base.len() + SLACK > room {
+            return Err(Error::TooLarge);
         }
         let (escape, prefixes, ones) = (free[0], &free[1..=PREFIXES], &free[PREFIXES + 1..n]);
         let capacity = ones.len() + PREFIXES * 256;
         // Most frequent first, then by first occurrence: the words occurring twice or more, in
         // the order they first occur, sorted stably by count (a radix sort: the library's sorts
         // took 16 KB of the decoder).
-        let mut ranked: Vec<u64> = table
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.count >= 2)
-            .map(|(k, e)| u64::from(u32::MAX - e.count) << 32 | k as u64)
-            .collect();
+        let mut ranked: Vec<u64> = Vec::with_capacity(table.entries.len());
+        ranked.extend(table.entries.iter().enumerate().filter(|(_, e)| e.count >= 2).map(|(k, e)| u64::from(u32::MAX - e.count) << 32 | k as u64));
         if ranked.is_empty() {
-            return None;
+            return Ok(None);
         }
         sort_high(&mut ranked);
         ranked.truncate(capacity);
@@ -513,7 +551,12 @@ impl<'a> Dict<'a> {
         }
         rewritten.truncate(len);
         rewritten.extend_from_slice(&base[last..]);
-        Some((Self { base, table, kind, escape, words, prefix_index, two }, rewritten))
+        Ok(Some((Self { base, table, kind, escape, words, prefix_index, two }, rewritten)))
+    }
+
+    /// The memory the dictionary keeps.
+    fn memory(&self) -> usize {
+        12 * self.table.keys.len() + 16 * self.table.entries.capacity() + 8 * self.words.len()
     }
 
     /// The entry of the word `text[s..e]`, if the base has it.
@@ -816,19 +859,18 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     let inner = inner(delta)?;
     // The inner delta is a core delta (the layer is not nested).
     crate::core_inner(inner)?;
-    let hold = lim.hold(dict_memory(base.len()))?;
-    let (dict, rewritten_base) = Dict::new(base).ok_or(Error::Corrupt)?;
+    // With a limit, all the chain may take is held while the dictionary is made, what it keeps
+    // with the rewritten base after.
+    let room = if lim.limited() { lim.avail() } else { usize::MAX };
+    let hold = lim.hold(if lim.limited() { room } else { 0 })?;
+    let (dict, rewritten_base) = Dict::within(base, room)?.ok_or(Error::Corrupt)?;
+    if lim.limited() {
+        hold.give(room.saturating_sub(dict.memory() + rewritten_base.capacity()));
+    }
     // Each byte of the new data takes at most two of the rewritten text.
     let keep = hold.keeper();
     let rewritten = crate::decode_one_with(&rewritten_base, inner, keep.lim(len.saturating_mul(2)), spare)?;
     dict.restore(&rewritten, len)
-}
-
-/// The most memory [`Dict::new`] takes for a base of `len` bytes, the rewritten base with it:
-/// a table entry, its key and slot, and an occurrence for each word (a byte at least, and one
-/// between words), with their tables' growth.
-pub(crate) const fn dict_memory(len: usize) -> usize {
-    len.saturating_mul(16).saturating_add(1 << 20)
 }
 
 /// Research: the layer's delta, whatever its size.

@@ -344,7 +344,7 @@ impl<'a> Lim<'a> {
 
     /// What this chain of layers may still take from the budget (the same on any number of
     /// threads: what others hold they give back).
-    #[cfg(any(feature = "containers", feature = "jvm"))]
+    #[cfg(any(feature = "containers", feature = "jvm", feature = "words"))]
     pub(crate) fn avail(self) -> usize {
         self.mem.budget.limit.saturating_sub(self.mem.held())
     }

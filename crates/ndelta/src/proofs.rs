@@ -602,7 +602,7 @@ fn prove_sync_room_and_alloc_room() {
     assert_eq!(crate::room::<u32>(huge_u32), Err(Error::TooLarge));
 }
 
-/// Memory-size estimators across layers (`words::dict_memory`, `font::transformed_limit`,
+/// Memory-size estimators across layers (`font::transformed_limit`,
 /// `font::transform_memory`, `container::follow_memory`, `container::piece_memory` for non-xz
 /// kinds) over arbitrary `usize` inputs: never panic or overflow.
 #[cfg(all(feature = "words", feature = "fonts", feature = "containers"))]
@@ -610,8 +610,6 @@ fn prove_sync_room_and_alloc_room() {
 #[kani::unwind(12)]
 fn prove_alloc_size_computations() {
     let len: usize = kani::any();
-    let dm = crate::words::dict_memory(len);
-    assert!(dm >= len);
     let tl = crate::font::kani_transformed_limit(len);
     let tm = crate::font::kani_transform_memory(len, (kani::any(), kani::any()), kani::any(), kani::any());
     assert!(tl >= len);

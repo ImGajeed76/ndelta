@@ -623,6 +623,12 @@ impl Pieces {
     }
 }
 
+/// The scratch [`pe_unwind_in`] takes for each byte of the exception table, a record in 12: a
+/// key and its sort's copy (16 bytes, then 8 while the records are found), the record (32), its
+/// piece's key and that sort's copy (16), the `FuncInfo` it may name, its header's key and copy and
+/// its rewriting (24, 16 and 24 bytes): at most 104 bytes a record live at once.
+pub(crate) const PE_UNWIND_SCRATCH: usize = 9;
+
 /// [`pe_unwind`] on `data`, the file from offset `at` on, holding the span of `layout`.
 #[allow(clippy::cast_possible_truncation)]
 fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
@@ -653,18 +659,17 @@ fn pe_unwind_in(data: &mut [u8], at: usize, layout: &PeLayout, forward: bool) {
     }
     // The FuncInfos the records name (all that could be, protected), each rewritten for the
     // first record naming it (FuncInfos follow their records in address order).
-    let named: Vec<(u32, usize, u32)> =
-        records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }).collect();
+    // Room for every record's at once (not grown: [`PE_UNWIND_SCRATCH`]).
+    let mut named: Vec<(u32, usize, u32)> = Vec::with_capacity(records.len());
+    named.extend(records.iter().filter(|r| r.2 == 8).filter_map(|r| { let rva = word(data, r.1 + 4); Some((rva, layout.at(rva, 40)?, r.3)) }));
     let headers = Pieces::new(named.iter().map(|n| Pieces::key((n.1, n.1 + 40))).collect(), true);
     let mut last = 0;
-    let infos: Vec<PeInfo> = named
-        .iter()
-        .filter_map(|&(rva, fo, begin)| {
-            let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
-            last = last.max(rva);
-            first.then_some((fo, rva, begin))
-        })
-        .collect();
+    let mut infos: Vec<PeInfo> = Vec::with_capacity(named.len());
+    infos.extend(named.iter().filter_map(|&(rva, fo, begin)| {
+        let first = rva > last && matches!(word(data, fo), 0x1993_0520..=0x1993_0522);
+        last = last.max(rva);
+        first.then_some((fo, rva, begin))
+    }));
     if forward {
         for &i in &infos {
             pe_info(data, at, (layout, &pieces, &headers), i, true);
@@ -1746,12 +1751,13 @@ fn step_u32(word: &mut [u8; 4], last: &mut u32, forward: bool) -> u32 {
     plain
 }
 
-/// Bytes read through [`Reads`]: the ranges, for checking that nothing undone before they
-/// would be read changes them.
+/// Bytes read through [`Reads`]: whether any lies in `over` (a table undone before they would
+/// be read: none may change them).
 #[cfg(feature = "std")]
 struct Reads<'a, B: ?Sized> {
     data: &'a B,
-    ranges: core::cell::RefCell<Vec<(usize, usize)>>,
+    over: Option<(usize, usize)>,
+    hit: core::cell::Cell<bool>,
 }
 
 #[cfg(feature = "std")]
@@ -1761,7 +1767,9 @@ impl<B: Bytes + ?Sized> Bytes for Reads<'_, B> {
     }
 
     fn read<const N: usize>(&self, at: usize) -> Option<[u8; N]> {
-        self.ranges.borrow_mut().push((at, at.saturating_add(N)));
+        if self.over.is_some_and(|(s, e)| at < e && s < at.saturating_add(N)) {
+            self.hit.set(true);
+        }
         self.data.read(at)
     }
 }
@@ -1832,10 +1840,11 @@ impl Undo {
             PE_TABLES => {
                 // The whole data's undoing reads the exception table's headers after restoring
                 // the base relocations: both are read here, if those are none of these headers.
-                let reads = Reads { data, ranges: core::cell::RefCell::new(Vec::new()) };
+                let relocations = pe_directory(data, 5);
+                let reads = Reads { data, over: relocations, hit: core::cell::Cell::new(false) };
                 let pdata = pdata_range(&reads);
-                if let Some((s, e)) = pe_directory(data, 5) {
-                    if reads.ranges.borrow().iter().any(|r| r.0 < e && s < r.1) {
+                if let Some((s, e)) = relocations {
+                    if reads.hit.get() {
                         return None;
                     }
                     tables.push((s, e, Table::Relocations));
@@ -1846,10 +1855,11 @@ impl Undo {
             PE_UNWIND => {
                 // As for the PE tables, and the unwind data's headers too; the exception table
                 // is restored with the unwind data, which reads it.
-                let reads = Reads { data, ranges: core::cell::RefCell::new(Vec::new()) };
+                let relocations = pe_directory(data, 5);
+                let reads = Reads { data, over: relocations, hit: core::cell::Cell::new(false) };
                 let layout = pe_layout(&reads);
-                if let Some((s, e)) = pe_directory(data, 5) {
-                    if reads.ranges.borrow().iter().any(|r| r.0 < e && s < r.1) {
+                if let Some((s, e)) = relocations {
+                    if reads.hit.get() {
                         return None;
                     }
                     tables.push((s, e, Table::Relocations));
@@ -1940,7 +1950,7 @@ impl Undo {
                 match table {
                     Table::Unwind(u) => unwind_scratch(u),
                     Table::Macho(m) => macho_scratch(m),
-                    Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(16)),
+                    Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(PE_UNWIND_SCRATCH)),
                     _ => 0,
                 }
             } else {
@@ -2053,7 +2063,7 @@ impl Choice {
             return 0;
         }
         match table_filter(self.filter) {
-            PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(16)),
+            PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(PE_UNWIND_SCRATCH)),
             ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
             MACHO_TABLES => macho_unwind_tables(data).map_or(0, macho_scratch),
             _ => 0,

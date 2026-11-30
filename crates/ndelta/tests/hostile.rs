@@ -488,8 +488,10 @@ fn max_memory_bounds_non_container_layers_and_nested_entries() {
             assert_eq!(ndelta::decode_with(base, &delta, ndelta::DecodeOptions::default().max_output(new.len())), Ok(new.clone()));
             least_memory(base, &delta, new.len(), &new)
         };
-        let (small, large) = (least(8), least(2048));
-        assert!(large - small >= 2 * (2048 - 8), "rewritten text not charged: {small} -> {large}");
+        // (From 64 bytes on the rewritten text's room, not the dictionary's making, sets the
+        // least limit: the dictionary is charged as made.)
+        let (small, large) = (least(64), least(2048));
+        assert!(large - small >= 2 * (2048 - 64), "rewritten text not charged: {small} -> {large}");
     }
 
     // 2. Font layer (0x80): v1 oversized transformed buffer.

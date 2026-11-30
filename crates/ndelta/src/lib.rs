@@ -979,10 +979,11 @@ impl DecodeOptions {
     /// one at a time, each stopped once past it), the tables and windows of the xz and zstd compressors it runs
     /// again (their level is the delta's), each copy or transform of the base a layer makes (a
     /// filter's copy, base64's runs expanded, a font's tables, the words layer's dictionary and
-    /// rewritten base, at most 16 bytes a byte and 1 MiB, the call-site rows, the base before a
+    /// rewritten base as they are made, the call-site rows, the base before a
     /// zstd frame), the tables layers make from the output (the unwind filters' and call-site
     /// tables, the span of a table a stream decoder restores, the pieces of a level-0 delta it
-    /// writes), a layer's inner output, an archive entry's output, a history's versions. A
+    /// writes), the literals a segment holds apart from its copies, a layer's inner output, an
+    /// archive entry's output, a history's versions. A
     /// step that needs more than `bytes` beside what the layers outside it hold fails with
     /// [`Error::TooLarge`], on any number of threads alike; one that fits waits for other
     /// threads to give memory back, so the output and the errors are those of one thread. With
@@ -4075,11 +4076,21 @@ pub(crate) const fn max_body(log: u64) -> u64 {
     (1 << log) * 2 + (1 << 20)
 }
 
+/// The literals a separated layout's body `body` of `len` bytes decodes before its copies (the
+/// count its header gives, at most `len`; a fault is the decoder's to name), taken from `lim`.
+fn literals<'a>(body: &[u8], len: usize, lim: Lim<'a>) -> Result<sync::Hold<'a>, Error> {
+    let count = read_varint(body).map_or(0, |(header, _)| header >> codec::MODE_BITS);
+    lim.take(usize::try_from(count).ok().filter(|&c| c <= len).unwrap_or(0))
+}
+
 /// Decodes one segment of `len` bytes coded in `layout` into `out`, which must take all of it.
 fn decode_segment_into(base: &[u8], body: &[u8], (layout, len, cursor): (u64, usize, usize), out: &mut codec::Out<'_>, lim: Lim<'_>) -> Result<(), Error> {
     match layout {
         LAYOUT_INLINE => codec::decode_output(base, body, len, cursor, out, &mut codec::Spare::default()),
-        LAYOUT_SEPARATED => codec::decode_separated_output(base, body, len, cursor, out, &mut codec::Spare::default()),
+        LAYOUT_SEPARATED => {
+            let _literals = literals(body, len, lim)?;
+            codec::decode_separated_output(base, body, len, cursor, out, &mut codec::Spare::default())
+        }
         LAYOUT_FAST => fast::decode_output(base, body, len, cursor, out),
         LAYOUT_SEGMENTED => {
             // The entry's output, held until it is in its place.
@@ -4252,7 +4263,7 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
         if choice.filter == filter::MACHO_SIGNATURE {
             let (tables, inner) = signed_inner(inner)?;
             let mut out = decode_one_mut(base, inner, lim)?;
-            codesign::fill(&mut out, &tables)?;
+            codesign::fill(&mut out, &tables, lim.limited())?;
             return Ok(out);
         }
         if choice.filter == callsite::CALL_SITES {
@@ -4357,7 +4368,7 @@ pub(crate) fn decode_one_into(
             let (tables, inner) = signed_inner(inner)?;
             *out = codec::Output::plain(core::mem::take(&mut out.buf));
             decode_one_into(base, inner, lim, out, spare)?;
-            codesign::fill(&mut out.buf, &tables)?;
+            codesign::fill(&mut out.buf, &tables, lim.limited())?;
             return Ok(());
         }
         if choice == callsite::CALL_SITES {
@@ -4418,6 +4429,7 @@ pub(crate) fn decode_one_into(
     #[cfg(feature = "knobs")]
     let t0 = std::time::Instant::now();
     let body = &delta[used..];
+    let _literals = if layout == LAYOUT_SEPARATED { Some(literals(body, new_len, lim)?) } else { None };
     let done = match layout {
         LAYOUT_SEGMENTED => {
             decode_segmented(base, body, new_len, core::mem::take(&mut out.buf), lim).map(|data| *out = codec::Output::plain(data))
@@ -4471,7 +4483,7 @@ fn decode_splice(base: &[u8], delta: &[u8], lim: Lim<'_>, mut out: Vec<u8>) -> R
         return Err(Error::Corrupt);
     }
     out.clear();
-    out.reserve(new_len);
+    out.reserve_exact(new_len);
     out.extend_from_slice(&base[..prefix]);
     out.extend_from_slice(inserted);
     out.extend_from_slice(&base[prefix + removed..]);

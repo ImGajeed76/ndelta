@@ -237,65 +237,116 @@ struct Planned {
 /// gzip's blocks also end where `gzip_stop` says, counting the plain bytes up to one past the
 /// symbol, and with `--rsyncable` after the symbol that holds a sync point.
 fn plan(plain: &[u8], s: Settings, tokens: &[Token]) -> Vec<Planned> {
-    let plain_len = plain.len();
-    let w = 1usize << s.window_bits;
-    let max_dist = w - MIN_LOOKAHEAD;
-    let n = plain_len;
-    let full = (1usize << (s.mem_level + 6)) - 1;
-    let mut out = Vec::with_capacity(tokens.len() / full + 1);
-    // Slides so far, the end of the input read into the window, the block's start.
-    let (mut slides, mut read, mut block_start) = (0usize, 0usize, 0usize);
-    let step = |at: usize, slides: &mut usize, read: &mut usize| {
-        if *read - at < MIN_LOOKAHEAD {
-            if at - *slides * w >= w + max_dist {
-                *slides += 1;
-            }
-            *read = n.min(*slides * w + 2 * w);
-        }
-    };
-    let gzip_ends = matches!(s.tool, Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K) && s.level > 2;
-    let mut rsync = Rsync::of(s.tool);
-    let (mut symbols, mut dist_freq) = (0, [0u32; 30]);
-    let mut at = 0;
-    let mut after_match = true;
-    for (k, &t) in tokens.iter().enumerate() {
-        if after_match {
-            step(at, &mut slides, &mut read);
-        }
-        step(at + 1, &mut slides, &mut read);
-        let len = match t {
-            Token::Literal(_) => 1,
-            Token::Copy { len, dist } => {
-                if gzip_ends {
-                    dist_freq[dist_code(usize::from(dist) - 1)] += 1;
-                }
-                usize::from(len)
-            }
-        };
-        symbols += 1;
-        let gzip_end = gzip_ends && gzip_stop(symbols, &dist_freq, at + 1 - block_start);
-        if let Some(r) = &mut rsync {
-            r.roll(plain, at, at + len);
-        }
-        at += len;
-        after_match = len > 1;
-        if at == n && len == 1 {
-            break;
-        }
-        let synced = rsync.as_mut().is_some_and(Rsync::take);
-        if symbols == full || gzip_end || synced {
-            out.push(Planned { tokens: k + 1, plain: at, stored: block_start >= slides * w, pad: synced });
-            block_start = at;
-            symbols = 0;
-            dist_freq = [0; 30];
-        }
-    }
-    // The step at the end, which finds no input (after a literal it wrote that literal).
-    if after_match {
-        step(n, &mut slides, &mut read);
-    }
-    out.push(Planned { tokens: tokens.len(), plain: n, stored: block_start >= slides * w, pad: false });
+    let mut out = Vec::with_capacity(tokens.len() / ((1usize << (s.mem_level + 6)) - 1) + 1);
+    out.extend(Plan::new(plain, s, tokens));
     out
+}
+
+/// [`plan`]'s blocks one at a time, as they are found.
+struct Plan<'p> {
+    plain: &'p [u8],
+    tokens: &'p [Token],
+    /// The window, the farthest match distance, the symbols that fill a block.
+    w: usize,
+    max_dist: usize,
+    full: usize,
+    /// Slides so far, the end of the input read into the window, the block's start.
+    slides: usize,
+    read: usize,
+    block_start: usize,
+    gzip_ends: bool,
+    rsync: Option<Rsync>,
+    symbols: usize,
+    dist_freq: [u32; 30],
+    /// The next token, the plain text before it, and whether the one before was a match.
+    k: usize,
+    at: usize,
+    after_match: bool,
+    done: bool,
+}
+
+impl<'p> Plan<'p> {
+    fn new(plain: &'p [u8], s: Settings, tokens: &'p [Token]) -> Self {
+        let w = 1usize << s.window_bits;
+        Self {
+            plain,
+            tokens,
+            w,
+            max_dist: w - MIN_LOOKAHEAD,
+            full: (1usize << (s.mem_level + 6)) - 1,
+            slides: 0,
+            read: 0,
+            block_start: 0,
+            gzip_ends: matches!(s.tool, Tool::Gzip | Tool::GzipRsyncable | Tool::GzipRsyncable8K) && s.level > 2,
+            rsync: Rsync::of(s.tool),
+            symbols: 0,
+            dist_freq: [0; 30],
+            k: 0,
+            at: 0,
+            after_match: true,
+            done: false,
+        }
+    }
+
+    fn step(&mut self, at: usize) {
+        if self.read - at < MIN_LOOKAHEAD {
+            if at - self.slides * self.w >= self.w + self.max_dist {
+                self.slides += 1;
+            }
+            self.read = self.plain.len().min(self.slides * self.w + 2 * self.w);
+        }
+    }
+}
+
+impl Iterator for Plan<'_> {
+    type Item = Planned;
+
+    fn next(&mut self) -> Option<Planned> {
+        if self.done {
+            return None;
+        }
+        let n = self.plain.len();
+        while let Some(&t) = self.tokens.get(self.k) {
+            self.k += 1;
+            if self.after_match {
+                self.step(self.at);
+            }
+            self.step(self.at + 1);
+            let len = match t {
+                Token::Literal(_) => 1,
+                Token::Copy { len, dist } => {
+                    if self.gzip_ends {
+                        self.dist_freq[dist_code(usize::from(dist) - 1)] += 1;
+                    }
+                    usize::from(len)
+                }
+            };
+            self.symbols += 1;
+            let gzip_end = self.gzip_ends && gzip_stop(self.symbols, &self.dist_freq, self.at + 1 - self.block_start);
+            if let Some(r) = &mut self.rsync {
+                r.roll(self.plain, self.at, self.at + len);
+            }
+            self.at += len;
+            self.after_match = len > 1;
+            if self.at == n && len == 1 {
+                break;
+            }
+            let synced = self.rsync.as_mut().is_some_and(Rsync::take);
+            if self.symbols == self.full || gzip_end || synced {
+                let block = Planned { tokens: self.k, plain: self.at, stored: self.block_start >= self.slides * self.w, pad: synced };
+                self.block_start = self.at;
+                self.symbols = 0;
+                self.dist_freq = [0; 30];
+                return Some(block);
+            }
+        }
+        // The step at the end, which finds no input (after a literal it wrote that literal).
+        if self.after_match {
+            self.step(n);
+        }
+        self.done = true;
+        Some(Planned { tokens: self.tokens.len(), plain: n, stored: self.block_start >= self.slides * self.w, pad: false })
+    }
 }
 
 /// The stream zlib's lazy matching writes for `tokens` of `plain` (see `write`; `serial`: in
@@ -319,10 +370,13 @@ pub(super) fn write<'a, M>(plain: &[u8], s: Settings, tokens: &[Token], (serial,
 where
     M: Fn(usize, &(dyn Fn(usize) -> Piece<'a> + Sync)) -> Vec<Piece<'a>>,
 {
-    let blocks = plan(plain, s, tokens);
+    if serial {
+        return write_serial(plain, s, tokens, max_out);
+    }
     let lit_bufsize = 1usize << (s.mem_level + 6);
     let fixed = s.strategy == Strategy::Fixed;
-    let per = if serial { blocks.len() } else { blocks.len().div_ceil(GROUPS) }.max(1);
+    let blocks = plan(plain, s, tokens);
+    let per = blocks.len().div_ceil(GROUPS).max(1);
     let groups = blocks.len().div_ceil(per);
     let range = |b: usize| {
         let (t0, p0) = if b == 0 { (0, 0) } else { (blocks[b - 1].tokens, blocks[b - 1].plain) };
@@ -374,28 +428,11 @@ where
         }
     }
     let coded = map(groups, &|g| {
-        let mut bl = Blocks::new(lit_bufsize, false, fixed);
+        let (from, to) = (g * per, ((g + 1) * per).min(blocks.len()));
+        let start = if from == 0 { (0, 0) } else { (blocks[from - 1].tokens, blocks[from - 1].plain) };
+        let mut own = blocks[from..to].iter().enumerate().map(|(k, &b)| (b, from + k == blocks.len() - 1));
         #[allow(clippy::cast_possible_truncation)]
-        {
-            bl.bits = BitWriter::starting_at((starts[g] % 8) as u32);
-        }
-        let last = blocks.len() - 1;
-        for (b, planned) in blocks.iter().enumerate().take((g + 1) * per).skip(g * per) {
-            let (t, p) = range(b);
-            tally(&mut bl, t);
-            let choice = bl.choose(planned.stored, p.len());
-            debug_assert!(choices.get(b).is_none_or(|&c| c == choice), "the same choice twice");
-            bl.emit(choice, planned.stored.then(|| &plain[p]), b == last);
-            if planned.pad {
-                bl.gzip_pad();
-            }
-            // Past the most output: the stream is longer than that whatever follows.
-            if bl.bits.out.len() > max_out {
-                break;
-            }
-        }
-        bl.bits.align();
-        Piece(Work::Coded(core::mem::take(&mut bl.bits.out)))
+        Piece(Work::Coded(emit_blocks((plain, s, tokens), &mut own, (start, (starts[g] % 8) as u32), (choices.get(from..).unwrap_or_default(), max_out))))
     });
     let mut out = Vec::with_capacity(usize::try_from(bit.div_ceil(8)).unwrap_or(0) + 8);
     for (g, piece) in coded.into_iter().enumerate() {
@@ -409,6 +446,48 @@ where
         }
     }
     out
+}
+
+/// [`write`] on one thread: each block written as it is planned, no table of them kept (with
+/// `--rsyncable` a delta can have one ended every few symbols).
+fn write_serial(plain: &[u8], s: Settings, tokens: &[Token], max_out: usize) -> Vec<u8> {
+    let mut planned = Plan::new(plain, s, tokens).peekable();
+    let mut blocks = core::iter::from_fn(|| {
+        let block = planned.next()?;
+        Some((block, planned.peek().is_none()))
+    });
+    emit_blocks((plain, s, tokens), &mut blocks, ((0, 0), 0), (&[], max_out))
+}
+
+/// The bits of the blocks `blocks` gives (each with whether the stream ends with it), from the
+/// bit `first` of a byte on, their tokens and plain text from `start` on, until they take more
+/// than `max_out` bytes (the stream is longer than that whatever follows); `choices`: their
+/// codings, where found first.
+fn emit_blocks((plain, s, tokens): (&[u8], Settings, &[Token]), blocks: &mut dyn Iterator<Item = (Planned, bool)>, (start, first): ((usize, usize), u32), (choices, max_out): (&[Choice], usize)) -> Vec<u8> {
+    let mut bl = Blocks::new(1usize << (s.mem_level + 6), false, s.strategy == Strategy::Fixed);
+    bl.bits = BitWriter::starting_at(first);
+    let (mut t0, mut p0) = start;
+    for (k, (planned, last)) in blocks.enumerate() {
+        for &tok in &tokens[t0..planned.tokens] {
+            match tok {
+                Token::Literal(b) => bl.literal(b),
+                Token::Copy { len, dist } => bl.copy(usize::from(dist), usize::from(len)),
+            };
+        }
+        let p = p0..planned.plain;
+        (t0, p0) = (planned.tokens, planned.plain);
+        let choice = bl.choose(planned.stored, p.len());
+        debug_assert!(choices.get(k).is_none_or(|&c| c == choice), "the same choice twice");
+        bl.emit(choice, planned.stored.then(|| &plain[p]), last);
+        if planned.pad {
+            bl.gzip_pad();
+        }
+        if bl.bits.out.len() > max_out {
+            break;
+        }
+    }
+    bl.bits.align();
+    core::mem::take(&mut bl.bits.out)
 }
 
 #[cfg(test)]

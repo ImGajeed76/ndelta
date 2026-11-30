@@ -308,8 +308,9 @@ pub(crate) fn check(tables: &[Table], size: usize) -> Result<(), Error> {
 }
 
 /// Writes the hashes of `tables` into their slots in `data`, the decoded data, on as many
-/// threads as the work is worth.
-pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
+/// threads as the work is worth (`one`: on this one, each hash straight into its slot, as with
+/// a memory limit).
+pub(crate) fn fill(data: &mut [u8], tables: &[Table], one: bool) -> Result<(), Error> {
     check(tables, data.len())?;
     // The encoder zeroed the slots it leaves to the decoder (FORMAT.md, filter 8).
     if tables.iter().any(|&t| data[t.slot_bytes()].iter().any(|&b| b != 0)) {
@@ -317,6 +318,13 @@ pub(crate) fn fill(data: &mut [u8], tables: &[Table]) -> Result<(), Error> {
     }
     // Apart, so in any order.
     for &t in tables {
+        if one {
+            for k in 0..t.count() {
+                let hash = ndelta_sha256::sha256(t.hashed(data, k));
+                data[t.slots + 32 * k..t.slots + 32 * k + 32].copy_from_slice(&hash);
+            }
+            continue;
+        }
         let jobs = t.count().div_ceil(CHUNK_PAGES);
         let threads = crate::decode_threads(jobs, (jobs, HASH_WORK * t.limit as u64 / 1000));
         let hashes = t.hashes(data, threads);
@@ -442,9 +450,14 @@ impl<'t> Signing<'t> {
             }
             out(&data[from - at..s - at])?;
             let mut bytes = Vec::with_capacity(e - s + 64);
-            let hashes = self.hashes.lock();
+            let mut hashes = self.hashes.lock();
             for k in first + (s - t.slots) / 32..first + (e - t.slots).div_ceil(32) {
                 bytes.extend_from_slice(hashes.get(&k).ok_or_else(corrupt)?);
+                // A slot written whole needs its hash no more.
+                let slot = t.slots + 32 * (k - first);
+                if slot >= s && slot + 32 <= e {
+                    hashes.remove(&k);
+                }
             }
             drop(hashes);
             let skip = (s - t.slots) % 32;
@@ -503,6 +516,23 @@ pub(crate) mod tests {
         }
         blob.extend_from_slice(&directory);
         image.extend_from_slice(&blob);
+    }
+
+    /// Hashed on this thread straight into the slots (as with a memory limit), the slots are
+    /// those written from the threads' hashes: the image's own.
+    #[test]
+    fn slots_filled_on_one_thread_as_on_several() {
+        let image = signed(5, 300, 0);
+        let tables = super::tables(&image);
+        assert_eq!(tables.len(), 1);
+        for one in [true, false] {
+            let mut data = image.clone();
+            for t in &tables {
+                data[t.slot_bytes()].fill(0);
+            }
+            super::fill(&mut data, &tables, one).unwrap();
+            assert!(data == image, "one thread: {one}");
+        }
     }
 
     #[test]
