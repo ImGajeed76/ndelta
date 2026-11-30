@@ -1949,7 +1949,7 @@ impl Undo {
             let scratch = if lim.limited() {
                 match table {
                     Table::Unwind(u) => unwind_scratch(u),
-                    Table::Macho(m) => macho_scratch(m),
+                    Table::Macho(m) => macho_scratch(m, held.get(m.info.0.wrapping_sub(held_at)..m.info.1.wrapping_sub(held_at))),
                     Table::PeUnwind => self.pe.as_ref().map_or(0, |l| (l.pdata.1 - l.pdata.0).saturating_mul(PE_UNWIND_SCRATCH)),
                     _ => 0,
                 }
@@ -2030,10 +2030,16 @@ const fn unwind_scratch(u: Unwind) -> usize {
     u.entries.saturating_mul(16).saturating_add((u.frames.1 - u.frames.0).saturating_mul(6))
 }
 
-fn macho_scratch(m: MachoUnwind) -> usize {
-    (m.info.1 - m.info.0)
-        .saturating_mul(36)
-        .saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(6)))
+/// The scratch [`macho_in`] takes on `m` (`info`: its `__unwind_info`, if at hand). With
+/// `__eh_frame`, the functions and their index by FDE: at most 36 bytes a byte of
+/// `__unwind_info` (a function a 4-byte entry), and 6 a byte of the frames. Without, only
+/// [`info_pages`]: its pages' list and ranges, at most 16 bytes a byte of the first-level index
+/// (a page for each 12-byte entry, three ranges of 16 bytes each, as they grow).
+fn macho_scratch(m: MachoUnwind, info: Option<&[u8]>) -> usize {
+    match (m.frames, info) {
+        (None, Some(info)) => info_index(info).map_or(0, |(s, e)| (e - s).saturating_mul(16)),
+        _ => (m.info.1 - m.info.0).saturating_mul(36).saturating_add(m.frames.map_or(0, |(s, e, _)| (e - s).saturating_mul(6))),
+    }
 }
 
 /// A filter, and where Go's function table header is in the base and in the new data (for
@@ -2065,7 +2071,7 @@ impl Choice {
         match table_filter(self.filter) {
             PE_UNWIND => pdata_range(data).map_or(0, |(s, e)| (e - s).saturating_mul(PE_UNWIND_SCRATCH)),
             ELF_TABLES => unwind_tables(data).map_or(0, unwind_scratch),
-            MACHO_TABLES => macho_unwind_tables(data).map_or(0, macho_scratch),
+            MACHO_TABLES => macho_unwind_tables(data).map_or(0, |m| macho_scratch(m, data.get(m.info.0..m.info.1))),
             _ => 0,
         }
     }

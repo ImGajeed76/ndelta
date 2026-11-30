@@ -238,10 +238,9 @@ fn stream(src: &[u8], params: Params, version: Libzstd) -> Option<Vec<u8>> {
     stream_threads(src, params, version, (1, usize::MAX))
 }
 
-/// [`compress_stream`] on up to `threads` threads, one job each (the frame is the same);
-/// `None` also for a frame of more than `limit` bytes, given up on one thread as soon as it
-/// is past them.
-#[cfg(feature = "std")]
+/// [`compress_stream`] on up to `threads` threads, one job each (the frame is the same; one
+/// without `std`); `None` also for a frame of more than `limit` bytes, given up on one thread
+/// as soon as it is past them.
 #[must_use]
 pub fn compress_stream_threads(src: &[u8], level: i32, version: Libzstd, (threads, limit): (usize, usize)) -> Option<Vec<u8>> {
     stream_threads(src, stream_params(level)?, version, (threads, limit))

@@ -1245,13 +1245,7 @@ const ZSTD_VERSIONS: [ndelta_zstd::Libzstd; ZSTD_RELEASES as usize] = [ndelta_zs
 fn zstd_deflate(plain: &[u8], params: &[u8], (threads, limit): (usize, usize)) -> Option<Vec<u8>> {
     let [level, version] = *params else { return None };
     let version = *ZSTD_VERSIONS.get(usize::from(version))?;
-    #[cfg(feature = "std")]
-    return ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, (threads, limit));
-    #[cfg(not(feature = "std"))]
-    {
-        let _ = (threads, limit);
-        ndelta_zstd::compress_stream(plain, i32::from(level), version)
-    }
+    ndelta_zstd::compress_stream_threads(plain, i32::from(level), version, (threads, limit))
 }
 
 #[cfg(not(feature = "zstd"))]

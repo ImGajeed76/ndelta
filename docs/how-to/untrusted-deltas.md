@@ -84,7 +84,7 @@ With `-o`, a failed check leaves the target untouched. On stdout, unverified byt
 ## 3. Bound CPU time
 
 !!! warning
-    `--max-output` and `--max-memory` bound bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits.
+    `--max-output` and `--max-memory` bound bytes, not CPU time. Deltas that expand archives make the decoder recompress `xz` or high-level `zstd` at a few MB/s, which can busy a worker for minutes at large limits. A crafted DEX file in `BASE` whose classes share overlapping class data makes the DEX remap walk the same bytes once per class: time that grows with the square of the file's size.
 
 - Keep `--max-output` and `--max-memory` as small as possible.
 - Limit parallelism with `--threads 1` or `DecodeOptions::new().threads(1)`. `ndelta` has no built-in timeout; run untrusted decodes in a subprocess with an external timeout if you need hard cancellation.

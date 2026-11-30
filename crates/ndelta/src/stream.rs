@@ -1423,7 +1423,7 @@ fn undo_in_order(
                     buffers.give(core::mem::replace(&mut held, part));
                 } else {
                     if let Some(u) = undo {
-                        held.try_reserve_exact((u.span() + widest).saturating_sub(held.len())).map_err(|_| invalid(Error::TooLarge))?;
+                        held.try_reserve_exact(u.span().saturating_add(widest).saturating_sub(held.len())).map_err(|_| invalid(Error::TooLarge))?;
                     }
                     held.extend_from_slice(&part);
                     buffers.give(part);

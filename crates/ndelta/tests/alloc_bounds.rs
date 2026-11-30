@@ -2489,3 +2489,165 @@ fn contract_holds_for_call_site_tables_of_an_expanded_base() {
     assert_eq!(r, Err(ndelta::Error::Corrupt));
 }
 
+/// rerev-a10 SF-3: Mach-O call-site tables (`0x20 14`): 2^21 + 1 LSDAs of 4 bytes in a 24 MiB
+/// image, within the contract at the least limit.
+#[test]
+fn contract_holds_for_macho_call_site_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = (1usize << 21) + 1;
+    let info_at = 32 + 72 + 2 * 80;
+    let info = lsda_info(n, info_at + 52 + 8 * n);
+    let except = (info_at + info.len(), info_at + info.len() + 4 * n);
+    let mut macho = macho_header((info_at, info_at + info.len()), except, None);
+    macho.extend_from_slice(&info);
+    macho.resize(except.1, 0);
+    let rows = ndelta::encode_with(b"", b"x", ndelta::Options::level(0).check(false));
+    let mut delta = vec![0x20u8, 14];
+    varint(&mut delta, rows.len() as u64);
+    delta.extend_from_slice(&rows);
+    delta.extend_from_slice(&ndelta::encode_with(b"", &macho, ndelta::Options::level(1).check(false).containers(false)));
+    let lo = least_limit(b"", &delta, macho.len(), |r| *r != Err(ndelta::Error::TooLarge));
+    let r = within_contract("rerev-a10 SF-3 Mach-O call-site tables (least)", b"", &delta, Shape { few: true, ..Shape::default() }, (macho.len(), lo));
+    assert_eq!(r, Err(ndelta::Error::Corrupt));
+}
+
+/// A thin x86-64 Mach-O image as the Mach-O unwind filter (`0x20 12`) writes it: `__unwind_info`
+/// of `pages` compressed second-level pages of `per` functions each, every one with the common
+/// encoding `0x0400_0000` (DWARF), its first-level index as steps from the entry before; and,
+/// with `frames`, an `__eh_frame` of 64 zero bytes (no records). Undoing the filter finds every
+/// function and, with `frames`, indexes each one by its FDE. With `shared`, every index entry
+/// names the first page (one page in all: the layout refused, after its tables are made).
+fn macho_unwind_image(pages: usize, per: usize, (frames, shared): (bool, bool)) -> Vec<u8> {
+    let head = 32 + 72 + 80 * (2 + usize::from(frames));
+    let index = 32usize;
+    let mut info = vec![0u8; index + 12 * (pages + 1)];
+    let put = |info: &mut [u8], at: usize, v: u32| info[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    // Version 1, one common encoding at 28, the index at 32.
+    for (at, v) in [(0, 1), (4, 28), (8, 1), (20, 32), (24, u32::try_from(pages + 1).unwrap()), (28, 0x0400_0000)] {
+        put(&mut info, at, v);
+    }
+    let mut rows: Vec<[u32; 2]> = Vec::new();
+    let mut function = 0x1000u32;
+    for k in 0..pages {
+        if shared && k > 0 {
+            rows.push([function, rows[0][1]]);
+            continue;
+        }
+        let page = u32::try_from(info.len()).unwrap();
+        // Kind 3: entries at 12, `per` of them, no encodings of its own.
+        info.extend_from_slice(&3u32.to_le_bytes());
+        for v in [12u16, u16::try_from(per).unwrap(), 12, 0] {
+            info.extend_from_slice(&v.to_le_bytes());
+        }
+        for k in 0..per {
+            info.extend_from_slice(&(u32::try_from(k).unwrap() * 4).to_le_bytes());
+        }
+        rows.push([function, page]);
+        function += u32::try_from(per).unwrap() * 4;
+    }
+    rows.push([function, 0]);
+    // The LSDA index empty, at the end; every row's column as its step from the row before.
+    let lsda = u32::try_from(info.len()).unwrap();
+    let mut last = [0u32; 3];
+    for (k, row) in rows.iter().enumerate() {
+        for (c, v) in [row[0], row[1], lsda].into_iter().enumerate() {
+            put(&mut info, index + 12 * k + 4 * c, v.wrapping_sub(last[c]));
+            last[c] = v;
+        }
+    }
+    let info_end = head + info.len();
+    let frames_at = frames.then_some((info_end, info_end + 64));
+    let except_at = frames_at.map_or(info_end, |f| f.1);
+    let mut image = macho_header((head, info_end), (except_at, except_at + 4), frames_at);
+    image.extend_from_slice(&info);
+    image.resize(except_at + 4, 0);
+    image
+}
+
+/// rerev-a10 SF-3: the Mach-O unwind filter's tables, within the contract at the least limit
+/// (2^20 functions in 1,024 pages, all pointing to FDEs: the functions and their FDE index, 36
+/// bytes a byte of `__unwind_info` at most), and without `__eh_frame` charged by its first-level
+/// index only (16 bytes a byte of it: the pages and their ranges, all the filter then makes),
+/// not by all of `__unwind_info`; 2^18 index entries naming one page are the most such tables.
+#[test]
+fn contract_holds_for_macho_unwind_tables() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (frames, shared) in [(true, false), (false, false), (false, true)] {
+        let image = if shared { macho_unwind_image(1 << 18, 16, (false, true)) } else { macho_unwind_image(1024, 1024, (frames, false)) };
+        let mut delta = vec![0x20u8, 12];
+        delta.extend_from_slice(&ndelta::encode_with(b"", &image, ndelta::Options::level(1).check(false).containers(false)));
+        let lo = least_limit(b"", &delta, image.len(), Result::is_ok);
+        let label = match (frames, shared) {
+            (true, _) => "rerev-a10 SF-3 Mach-O unwind tables (least)",
+            (false, false) => "rerev-a10 SF-3 Mach-O unwind tables without frames (least)",
+            (false, true) => "rerev-a10 SF-3 Mach-O unwind index of one page (least)",
+        };
+        let r = within_contract(label, b"", &delta, Shape { few: true, ..Shape::default() }, (image.len(), lo));
+        assert_eq!(r.map(|v| v.len()), Ok(image.len()));
+        if !frames && !shared {
+            // The index (1,025 entries of 12 bytes), not the 4 MiB of pages.
+            assert!(lo < 1 << 20, "least max_memory {lo} without frames");
+        }
+    }
+}
+
+/// rerev-a10 N-1 (A10 E-14): a level-0 delta streamed is written as the pieces of base and delta
+/// it consists of, its tables (operations and pieces, 208 bytes a delta byte) taken from the
+/// limit first. Where they fit the output is never held: the peak is within `M + T·W` and the
+/// delta's bytes (64 a byte for its tables, 3 as it is read whole). Below them the data is built
+/// in memory (`O`). The same bytes as without a limit, on 1 and 8 threads.
+#[test]
+fn contract_holds_for_level0_stream_pieces() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 16 MiB of base, and new data of its 4 KiB blocks in another order, each after 16 new bytes.
+    let base = pattern(16 << 20);
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut new = Vec::with_capacity(base.len() + (base.len() >> 8));
+    for k in 0..base.len() >> 12 {
+        let j = usize::try_from((k as u64 * 2_654_435_761) % (base.len() as u64 >> 12)).unwrap();
+        for _ in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            new.push(x.to_le_bytes()[0]);
+        }
+        new.extend_from_slice(&base[j << 12..(j + 1) << 12]);
+    }
+    let delta = ndelta::encode_with(&base, &new, ndelta::Options::level(0).check(false));
+    assert_eq!(delta[0], 0x50, "a level-0 delta without copies from the new data");
+    let mut want = Fnv(0xcbf2_9ce4_8422_2325);
+    std::io::Write::write_all(&mut want, &new).unwrap();
+    let tables = 208 * delta.len();
+    for (m, held) in [(tables + (1 << 20), false), (tables / 2, true)] {
+        for threads in [1, 8] {
+            let opts = ndelta::DecodeOptions::default().max_output(new.len()).max_memory(Some(m)).threads(threads);
+            let mut out = Fnv(0xcbf2_9ce4_8422_2325);
+            let baseline = reset_peak();
+            let r = ndelta::decode_stream(&base, &delta[..], &mut out, opts);
+            let peak = peak_delta(baseline);
+            let most = m + threads * W + 67 * delta.len() + if held { room(new.len()) } else { 0 };
+            eprintln!("N-1 level-0 pieces: threads {threads}, max_memory {m}: peak {peak}, bound {most}, {r:?}");
+            assert_eq!(r.ok(), Some(new.len() as u64));
+            assert_eq!(out.0, want.0, "N-1: the same bytes at {m}");
+            assert!(peak <= most, "N-1: {threads} threads, max_memory {m}: peak {peak} > {most}");
+            // Within the tables' limit, written as pieces: not built in memory.
+            assert!(held || peak < new.len() / 2, "N-1: {threads} threads, max_memory {m}: peak {peak}, built in memory");
+        }
+    }
+}
+
+/// A writer keeping only the FNV-1a hash of what it is given (no memory of its own).
+struct Fnv(u64);
+
+impl std::io::Write for Fnv {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        for &b in data {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

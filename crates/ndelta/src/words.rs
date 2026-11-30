@@ -458,7 +458,7 @@ impl<'a> Dict<'a> {
                         // against the room before.
                         if index == table.entries.capacity() {
                             let more = index.max(4);
-                            if taken + 16 * (index + more) > room {
+                            if taken.saturating_add(16 * (index + more)) > room {
                                 over = true;
                                 return;
                             }
@@ -470,7 +470,7 @@ impl<'a> Dict<'a> {
                         table.entries.push(Entry { start: at as u32, len: (end - at) as u32, count: 1, code: [0; 2], code_len: 0 });
                         if table.entries.len() * 2 > table.keys.len() {
                             let size = table.keys.len();
-                            if taken + 24 * size > room {
+                            if taken.saturating_add(24 * size) > room {
                                 over = true;
                                 return;
                             }
@@ -496,7 +496,7 @@ impl<'a> Dict<'a> {
             return Ok(None);
         }
         // The ranked words and their sort's copy, the codes' words and the rewritten base.
-        if taken + 16 * table.entries.len() + 8 * (256 + 256 * PREFIXES) + base.len() + SLACK > room {
+        if taken.saturating_add(16 * table.entries.len() + 8 * (256 + 256 * PREFIXES)).saturating_add(base.len() + SLACK) > room {
             return Err(Error::TooLarge);
         }
         let (escape, prefixes, ones) = (free[0], &free[1..=PREFIXES], &free[PREFIXES + 1..n]);

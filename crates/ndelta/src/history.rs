@@ -246,7 +246,8 @@ fn decode_unchecked(parts: &[&[u8]], delta: &[u8], lim: crate::Lim<'_>, out: &mu
         }
         return Ok(());
     }
-    let len = parts.iter().map(|p| p.len()).sum();
+    // Aliased versions may add up past the address space (32-bit targets): too large.
+    let len = parts.iter().try_fold(0usize, |a, p| a.checked_add(p.len())).ok_or(Error::TooLarge)?;
     // The versions joined.
     let hold = lim.hold(len)?;
     let mut joined = if hold.limited() { crate::room(len)? } else { spare.version(len) };
@@ -266,7 +267,7 @@ fn version_len(parts: &[&[u8]], delta: &[u8], limit: usize) -> usize {
     let len = refs(delta)
         .ok()
         .filter(|(_, inner)| inner.first().is_some_and(|&b| crate::is_core(b)))
-        .and_then(|(_, inner)| crate::core_len(parts.iter().map(|p| p.len()).sum(), inner).ok());
+        .and_then(|(_, inner)| crate::core_len(parts.iter().fold(0usize, |a, p| a.saturating_add(p.len())), inner).ok());
     len.unwrap_or_else(|| parts.iter().map(|p| p.len()).max().unwrap_or(0)).min(limit)
 }
 
