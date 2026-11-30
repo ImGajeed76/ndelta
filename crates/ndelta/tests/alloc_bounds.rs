@@ -2651,3 +2651,72 @@ impl std::io::Write for Fnv {
         Ok(())
     }
 }
+
+/// The CRC-32 of the bytes of `parts` (PNG chunks').
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut c = !0u32;
+    for &b in parts.iter().flat_map(|p| p.iter()) {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A PNG image whose one IDAT chunk holds `plain` deflated as zlib does by default.
+fn png_of(plain: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        png.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+    };
+    // 1024 wide, 8-bit gray: a filter byte and 1024 bytes a row.
+    let mut ihdr = 1024u32.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&u32::try_from(plain.len() / 1025).unwrap().to_be_bytes());
+    ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    let mut zlib = vec![0x78, 0x9c];
+    zlib.extend_from_slice(&ndelta_deflate::zlib::deflate(plain, ndelta_deflate::zlib::Settings::default()));
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in plain {
+        a = (a + u32::from(x)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// rerev-a10 open item (A9.7 item 5): a container's PNG scan of a version a history made charges
+/// the chunk index by the IDAT chunks it finds, not 32 bytes for each byte of the version: the
+/// encoder's container delta of a PNG changed in a 16 MiB version, at the least limit.
+#[cfg(feature = "containers")]
+#[test]
+fn contract_holds_for_png_scan_of_a_made_base() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rows = |seed: u32| -> Vec<u8> {
+        let mut i = seed;
+        (0..256 * 1025)
+            .map(|k| {
+                i = i.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if k % 1025 == 0 { 0 } else { u8::try_from((k % 1025) / 8 + ((i >> 16) as usize & 3)).unwrap() }
+            })
+            .collect()
+    };
+    let mut v1 = pattern(16 << 20);
+    v1.extend_from_slice(&png_of(&rows(1)));
+    let mut v2 = pattern(16 << 20);
+    let mut changed = rows(1);
+    changed[100_000..101_000].copy_from_slice(&rows(2)[100_000..101_000]);
+    v2.extend_from_slice(&png_of(&changed));
+    let d1 = ndelta::encode_with(b"", &v1, ndelta::Options::level(0).check(false));
+    let d2 = ndelta::encode_with(&v1, &v2, ndelta::Options::level(3).check(false));
+    assert_eq!(d2[0], 0x40, "a container delta");
+    let history = [ndelta::Version::Data(b""), ndelta::Version::Delta(&d1)];
+    let r = made_base_at_least("PNG scan of a made base (least)", &history, &d2, (v1.len(), v2.len()));
+    assert!(r.as_ref() == Ok(&v2), "{:?}", r.map(|v| v.len()));
+}

@@ -260,6 +260,18 @@ impl Idat {
     }
 }
 
+/// The chunks [`Idat::new`] finds in `data`, counted.
+fn idat_count(data: &[u8]) -> usize {
+    let (mut count, mut from) = (0, 4);
+    while let Some(found) = data.get(from..).and_then(|rest| ndelta_memmem::find(rest, b"IDAT")) {
+        let at = from + found;
+        from = at + 4;
+        let len = data[at - 4..].first_chunk().and_then(|b| usize::try_from(u32::from_be_bytes(*b)).ok());
+        count += usize::from(len.and_then(|len| (at + 8).checked_add(len)).is_some_and(|end| end <= data.len()));
+    }
+    count
+}
+
 /// The chunk of `chunks` whose type is at `i`.
 #[inline(never)]
 fn find(chunks: &[Chunk], i: usize) -> Option<usize> {
@@ -783,8 +795,8 @@ fn streams(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'_>>, sk
 
 /// [`streams`] within `budget` bytes (`usize::MAX`: no budget), on one thread: the scan's
 /// tables (the copy of `data` the streams are expanded into, twice as it is moved once it
-/// holds them, and, for PNG streams, a chain joined and the chunk index: 32 bytes a byte, as
-/// `IDAT` texts are 4 bytes long), each
+/// holds them, and, for PNG streams, a chain joined, twice as the next is joined beside it, and
+/// the chunk index, its chunks counted first: three times as it grows), each
 /// stream's plain text three times (as it grows and is expanded) and its entries, and a
 /// candidate inflating at most a third of what is left. A candidate that holds more than that, below what the scan allows it, is too large:
 /// what the scan would find is not known.
@@ -792,7 +804,10 @@ fn streams_within(data: &[u8], scan: Scan, threads: usize, known: Option<Known<'
     let (stream_max, max_plain) = limits(scan);
     let mut used = 0usize;
     if budget != usize::MAX {
-        used = data.len().saturating_mul(if scan.png { 32 } else { 2 });
+        used = data.len().saturating_mul(2);
+        if scan.png {
+            used = used.saturating_add(data.len().saturating_mul(2)).saturating_add(idat_count(data).saturating_mul(3 * size_of::<Chunk>()));
+        }
     }
     if used > budget {
         return Err(Error::TooLarge);
@@ -2573,8 +2588,15 @@ fn followed_stream(kind: Kind, these: &[u8]) -> Option<usize> {
 
 /// A deflate stream of kind `kind` rebuilt from its plain text and `these` bytes (in up to
 /// `max_out` output bytes), with the base and where its streams are for those that guess from
-/// one (`places` has a [`Place`] for each).
-fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], (max_out, threads): (usize, usize), (base, places): (&[u8], &[Place<'_>])) -> Option<Vec<u8>> {
+/// one (`places` has a [`Place`] for each); a followed stream's tables taken inside `tables`.
+fn rebuild_stream(
+    kind: Kind,
+    plain: &[u8],
+    these: &[u8],
+    (max_out, threads): (usize, usize),
+    (base, places): (&[u8], &[Place<'_>]),
+    tables: &crate::sync::Hold<'_>,
+) -> Result<Vec<u8>, Error> {
     #[cfg(feature = "knobs")]
     crate::tune::work::add(
         "cont",
@@ -2589,31 +2611,36 @@ fn rebuild_stream(kind: Kind, plain: &[u8], these: &[u8], (max_out, threads): (u
     );
     // The base's stream the corrections guess from, or zlib's deflate follows: its packed
     // tokens inflated again.
-    let (source, these) = if matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) {
+    let (source, these, _followed) = if matches!(kind, Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed) {
         let mut pos = 0;
-        let k = usize::try_from(read_varint_at(these, &mut pos).ok()?).ok()?;
-        let &(place, own) = places.get(k)?;
+        let k = read_varint_at(these, &mut pos).ok().and_then(|k| usize::try_from(k).ok());
+        let &(place, own) = k.and_then(|k| places.get(k)).ok_or(Error::Corrupt)?;
         if place.2 != (kind == Kind::FollowedPng) {
-            return None;
+            return Err(Error::Corrupt);
         }
-        (Some(follow_source(base, place, own)?), &these[pos..])
+        let source = follow_source(base, place, own).ok_or(Error::Corrupt)?;
+        // Its tokens counted, the tables made from them and the stream's own tokens, beyond
+        // what inflating it took.
+        let more = followed_memory(kind, &source, (plain.len(), max_out), these).saturating_sub(piece_memory(kind, (plain.len(), max_out), these, places));
+        (Some(source), &these[pos..], Some(tables.lim(0).take(more)?))
     } else {
-        (None, these)
+        (None, these, None)
     };
     if kind == Kind::ZlibFollowed {
-        return zlib_following(plain, these, source?, (max_out, threads));
+        return source.and_then(|source| zlib_following(plain, these, source, (max_out, threads))).ok_or(Error::Corrupt);
     }
     let follow = match source {
-        Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens)?),
+        Some((ref p, tokens)) => Some(correct::Base::from_packed(p, tokens).ok_or(Error::Corrupt)?),
         None => None,
     };
     match kind {
         Kind::ZlibPng | Kind::CorrectedPng | Kind::FollowedPng => png_rebuild(plain, these, (max_out, threads), kind == Kind::ZlibPng, follow.as_ref()),
-        Kind::Zlib => zlib_rebuild(plain, recipe_for(these, plain.len())?, (max_out, threads)),
+        Kind::Zlib => recipe_for(these, plain.len()).and_then(|recipe| zlib_rebuild(plain, recipe, (max_out, threads))),
         Kind::Corrected => corrections_rebuild(plain, these, None, max_out, threads),
         Kind::Followed => corrections_rebuild(plain, these, follow.as_ref(), max_out, threads),
         _ => None,
     }
+    .ok_or(Error::Corrupt)
 }
 
 /// The stream zlib's deflate writes for `plain` with the settings in `these`, following the
@@ -2974,7 +3001,7 @@ fn decode_body(
         // Its tables (too large for the limit: refused) while it is rebuilt.
         let out = piece_lim
             .take(piece_memory(kind, (plain.len(), left), these, &base_places))
-            .and_then(|_tables| rebuild_piece(kind, (plain, these), left, (base, &base_places), (threads, xz_memory)).ok_or(Error::Corrupt))
+            .and_then(|tables| rebuild_piece(kind, (plain, these), left, (base, &base_places), (threads, xz_memory), &tables))
             .inspect_err(|_| budget.store(0, Relaxed))?;
         let mut rem = budget.load(Relaxed);
         loop {
@@ -3079,14 +3106,22 @@ fn trace_piece(kind: Kind, these: &[u8], rest: &[u8]) {
 pub(crate) static SEEN_XZ_MEMORY: std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// The stream of a piece of kind `kind` rebuilt from its plain text and its own bytes (in new
-/// data of `new_len` bytes; `base` and `places` for those that guess from or follow the base's).
-fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (base, places): (&[u8], &[Place<'_>]), (threads, xz_memory): (usize, usize)) -> Option<Vec<u8>> {
+/// data of `new_len` bytes; `base` and `places` for those that guess from or follow the base's),
+/// what it takes beyond `tables` (its [`piece_memory`]) taken inside them.
+fn rebuild_piece(
+    kind: Kind,
+    (plain, these): (&[u8], &[u8]),
+    new_len: usize,
+    (base, places): (&[u8], &[Place<'_>]),
+    (threads, xz_memory): (usize, usize),
+    tables: &crate::sync::Hold<'_>,
+) -> Result<Vec<u8>, Error> {
     #[cfg(feature = "knobs")]
     let start = std::time::Instant::now();
     let out = match kind {
-        Kind::Xz => xz_deflate(plain, XzParams::read(these).ok()?, threads, (xz_memory, new_len)),
-        Kind::Zstd => zstd_deflate(plain, these, (threads, new_len)),
-        _ => rebuild_stream(kind, plain, these, (new_len, threads), (base, places)),
+        Kind::Xz => XzParams::read(these).ok().and_then(|p| xz_deflate(plain, p, threads, (xz_memory, new_len))).ok_or(Error::Corrupt),
+        Kind::Zstd => zstd_deflate(plain, these, (threads, new_len)).ok_or(Error::Corrupt),
+        _ => rebuild_stream(kind, plain, these, (new_len, threads), (base, places), tables),
     };
     #[cfg(feature = "knobs")]
     time_piece(kind, plain, these, start);
@@ -3095,8 +3130,9 @@ fn rebuild_piece(kind: Kind, (plain, these): (&[u8], &[u8]), new_len: usize, (ba
 
 /// The tables rebuilding a piece of `kind` (`plain_len` bytes of plain text, its own bytes
 /// `these`) takes beyond each thread's fixed state, as their size is the delta's choice: an xz or
-/// zstd compressor's at its level, a base stream's tokens and match table where it is followed
-/// (and zlib's own tokens of the stream following it), the listed exceptions or chunk sizes.
+/// zstd compressor's at its level, the corrections' tokens, a base stream's tokens as it is
+/// inflated where it is followed ([`followed_memory`] after that), the listed exceptions or
+/// chunk sizes.
 #[inline(never)]
 fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], places: &[Place<'_>]) -> usize {
     let listed = these.len().saturating_mul(8);
@@ -3111,28 +3147,46 @@ fn piece_memory(kind: Kind, (plain_len, left): (usize, usize), these: &[u8], pla
         Kind::Corrected | Kind::CorrectedPng => listed.saturating_add(corrected_tokens()),
         Kind::Followed | Kind::FollowedPng | Kind::ZlibFollowed => {
             let place = read_varint_at(these, &mut 0).ok().and_then(|k| places.get(usize::try_from(k).ok()?));
-            // `ZlibFollowed` grows a `Vec<Token>` (6 B/token) by doubling (up to 3x during realloc).
-            let tokens = if kind == Kind::ZlibFollowed { plain_len.saturating_mul(18) } else { corrected_tokens() };
-            listed.saturating_add(tokens).saturating_add(place.map_or(0, |&(place, own)| follow_memory(place, own.is_some())))
+            listed.saturating_add(place.map_or(0, |&(place, own)| follow_memory(place, own.is_some())))
         }
         _ => listed,
     }
 }
 
-/// The memory following a base stream at `(start, len, png, size)` takes: its packed tokens
-/// (4 B/token growing by doubling + 4 B/token `starts` index: up to 12 B/token; a token for each
-/// byte of plain text, and for each empty stored block, 4 bytes at least), its match table, the
-/// plain text inflated again unless `own` (growing up to 3x), and its compressed bytes (up to
-/// 3x; a PNG stream's chunks joined from 16 bytes of index a chunk of 12 bytes or more, and
-/// copied: 5x).
+/// The memory inflating a base stream at `(start, len, png, size)` to follow it takes: its
+/// packed tokens (4 B/token growing by doubling: up to 12 B/token as they move; a token for each
+/// byte of plain text, and for each empty stored block, 4 bytes at least), the plain text
+/// inflated again unless `own` (up to 3x), and its compressed bytes (up to 3x; a PNG stream's
+/// chunks joined from 16 bytes of index a chunk of 12 bytes or more, and copied: 5x).
 fn follow_memory((_, len, png, size): (usize, usize, bool, usize), own: bool) -> usize {
     let tokens = size.saturating_add(len / 4).saturating_add(1);
-    let table = 4usize << tokens.min(1 << 23).saturating_mul(2).next_power_of_two().trailing_zeros().clamp(10, 24);
     tokens
         .saturating_mul(12)
-        .saturating_add(table)
         .saturating_add(len.saturating_mul(if png { 5 } else { 3 }))
         .saturating_add(if own { 0 } else { size.saturating_mul(3) })
+}
+
+/// The memory following a base stream `source` (its plain text and packed tokens, inflated)
+/// takes from then on, rebuilding a piece of `kind` (`plain_len` bytes of plain text, at most
+/// `left` bytes, its own bytes `these`): the tokens as they are held, their index (4 B/token) and
+/// match table (by their count, as zlib's deflate or the corrections size it), the plain text
+/// where it is not the expanded base's, and the stream's own tokens (zlib's deflate grows a
+/// `Vec<Token>` of 6 B/token by doubling: up to 18 B a byte of plain text; the corrections
+/// reserve theirs).
+fn followed_memory(kind: Kind, (plain, tokens): &(alloc::borrow::Cow<'_, [u8]>, Vec<u32>), (plain_len, left): (usize, usize), these: &[u8]) -> usize {
+    let count = tokens.len();
+    let slots = if kind == Kind::ZlibFollowed { count / 2 } else { count.min(1 << 23).saturating_mul(2) };
+    let own = if kind == Kind::ZlibFollowed {
+        plain_len.saturating_mul(18)
+    } else {
+        plain_len.min(left.saturating_mul(8)).saturating_add(8).saturating_mul(6)
+    };
+    let copy = if let alloc::borrow::Cow::Owned(p) = plain { p.capacity() } else { 0 };
+    (tokens.capacity().saturating_add(count).saturating_mul(4))
+        .saturating_add(4 << slots.next_power_of_two().trailing_zeros().clamp(10, 24))
+        .saturating_add(copy)
+        .saturating_add(own)
+        .saturating_add(these.len().saturating_mul(8))
 }
 
 /// Research: a piece's rebuild time, for `piecetime` ([`research::take_pieces`]).

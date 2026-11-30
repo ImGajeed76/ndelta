@@ -621,7 +621,8 @@ fn prove_alloc_size_computations() {
     let size: usize = kani::any();
     let own: bool = kani::any();
     let fm = crate::container::kani_access::follow_memory_check((start, plen, png, size), own);
-    assert!(fm >= (4usize << 10));
+    // A token at least (12 bytes as it moves).
+    assert!(fm >= 12);
 
     let (buf, tlen) = any_bytes::<4>();
     let these = &buf[..tlen];
