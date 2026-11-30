@@ -1344,7 +1344,7 @@ fn decode_v2(base: &[u8], data: &[u8], (len, base_run): (usize, usize), spare: &
     }
     let t_base = transform_subset(base, &sb, base_run, &outside).ok_or(Error::Corrupt)?;
     crate::layers::check_inner(crate::layers::Kind::Font, &data[map.len..])?;
-    let keep = hold.keeper().made(true);
+    let keep = hold.keeper();
     let t = crate::decode_one_with(&t_base, &data[map.len..], keep.lim(transformed_limit(len)), spare)?;
     drop(t_base);
     let font = rebuild(&t, len, Some((base, &sb, runs, glyphs - copied)), threads)?;
@@ -1523,7 +1523,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
             &t_base[..]
         };
         crate::layers::check_inner(crate::layers::Kind::Font, inner)?;
-        let keep = hold.keeper().made(base_run != 0);
+        let keep = hold.keeper().base_kept(base_run == 0);
         (crate::decode_one_with(base, inner, keep.lim(transformed_limit(len)), spare)?, base.len())
     };
     #[cfg(not(feature = "knobs"))]

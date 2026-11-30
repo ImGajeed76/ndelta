@@ -209,16 +209,46 @@ pub(crate) struct Mem<'a> {
     /// Whether this layer's chain is the budget's holder, and whether this layer made it so.
     holder: bool,
     made_holder: bool,
-    /// Whether the base of decodes with this was made by a layer (a history's version, base64's
-    /// or a font's), not given by the caller: what its streams expand to is not in `E`.
-    made: bool,
+    /// Whether the base of decodes with this, and the layer's own, were made by a layer.
+    made: Made,
     /// The hold this layer is, as [`watch`] knows it (debug builds).
     #[cfg(all(feature = "std", debug_assertions))]
     opened: Option<watch::Opened>,
 }
 
+/// Whether the base of decodes with a [`Mem`] may be one a layer made (a copy, a transform, a
+/// join, rows, versions rebuilt, the caller's bytes changed in place), not the caller's bytes
+/// untouched: what its streams expand to is not in `E`. Set by every hold and take, as a layer
+/// takes memory for the base it makes; a layer whose inner decodes have its own base says so
+/// ([`Hold::base_kept`]), so one that forgets is charged, never let past the limit.
+#[derive(Clone, Copy)]
+struct Made {
+    /// The base of decodes with the [`Mem`].
+    base: bool,
+    /// The layer's own base (the chain's outside its hold): what [`Hold::base_kept`] keeps.
+    own: bool,
+}
+
+impl Made {
+    /// For the decodes inside a hold or take of a chain whose base is `outer`'s.
+    const fn inside(outer: Self) -> Self {
+        Self { base: true, own: outer.base }
+    }
+}
+
 /// No memory held, from no budget.
 static NO_MEM: Mem<'static> = Mem::root(&NO_BUDGET);
+
+/// Tests: the readers of [`Lim::made`] (a container's scan, the call-site layer's base
+/// tables), what they saw, on which thread.
+#[cfg(all(test, feature = "std"))]
+pub(crate) static SEEN_MADE: std::sync::Mutex<Vec<(std::thread::ThreadId, &'static str, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Tests: notes what the reader `at` saw ([`SEEN_MADE`]).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn seen_made(at: &'static str, lim: Lim<'_>) {
+    SEEN_MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((std::thread::current().id(), at, lim.made()));
+}
 
 /// The limits of a decode as its layers pass them down: the most output, and the memory its
 /// layers hold.
@@ -305,7 +335,7 @@ impl<'a> Mem<'a> {
             charge: None,
             holder: false,
             made_holder: false,
-            made: false,
+            made: Made { base: false, own: false },
             #[cfg(all(feature = "std", debug_assertions))]
             opened: None,
         }
@@ -350,9 +380,9 @@ impl<'a> Lim<'a> {
         self.mem.holder
     }
 
-    /// Whether the base of a decode with these was made by a layer ([`Mem`]'s `made`).
+    /// Whether the base of a decode with these was made by a layer ([`Made`]).
     pub(crate) fn made(self) -> bool {
-        self.mem.made
+        self.mem.made.base
     }
 
     /// What this chain of layers may still take from the budget (the same on any number of
@@ -401,11 +431,30 @@ impl<'a> Lim<'a> {
                 charge: mem.charge,
                 holder,
                 made_holder: holder && !mem.holder,
-                made: mem.made,
+                made: Made::inside(mem.made),
                 #[cfg(all(feature = "std", debug_assertions))]
                 opened: watch::open(mem.budget),
             },
         })
+    }
+
+    /// Memory for decodes against the base of these limits' layer changed in place (the
+    /// caller's bytes filtered, no memory of their own): the same chain, its base made
+    /// ([`crate::Filtered`]).
+    #[cfg(any(feature = "std", feature = "containers"))]
+    pub(crate) fn changed(self) -> Mem<'a> {
+        let m = self.mem;
+        Mem {
+            budget: m.budget,
+            outer: Some(m),
+            own: core::sync::atomic::AtomicUsize::new(0),
+            charge: m.charge,
+            holder: m.holder,
+            made_holder: false,
+            made: Made::inside(m.made),
+            #[cfg(all(feature = "std", debug_assertions))]
+            opened: None,
+        }
     }
 
     /// Takes `bytes` given back before this chain takes more (a step's tables): taken by any
@@ -428,7 +477,7 @@ impl<'a> Lim<'a> {
                 charge: None,
                 holder: mem.holder,
                 made_holder: false,
-                made: mem.made,
+                made: Made::inside(mem.made),
                 #[cfg(all(feature = "std", debug_assertions))]
                 opened: watch::open(mem.budget),
             },
@@ -437,17 +486,22 @@ impl<'a> Lim<'a> {
 }
 
 impl Mem<'_> {
-    /// Marks the base of decodes with this as made by a layer, if `made`.
-    pub(crate) fn made(mut self, made: bool) -> Self {
-        self.made |= made;
+    /// If `kept`, the base of decodes with this is the layer's own, unchanged (a slice of it at
+    /// most): made only if that one is ([`Made`]).
+    pub(crate) fn base_kept(mut self, kept: bool) -> Self {
+        if kept {
+            self.made.base = self.made.own;
+        }
         self
     }
 }
 
 impl<'a> Hold<'a> {
-    /// Marks the base of decodes with this hold's limits as made by a layer, if `made`.
-    pub(crate) fn made(&mut self, made: bool) {
-        self.mem.made |= made;
+    /// [`Mem::base_kept`] for decodes with this hold's limits.
+    pub(crate) fn base_kept(&mut self, kept: bool) {
+        if kept {
+            self.mem.made.base = self.mem.made.own;
+        }
     }
 
     /// Limits for inner decodes while this is held: at most `out` bytes of output, charged where

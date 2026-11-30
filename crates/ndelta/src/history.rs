@@ -182,8 +182,8 @@ fn rebuild<'a>(
     }
     let mut out: Vec<Option<Cow<'a, [u8]>>> = (0..n).map(|_| None).collect();
     // The versions rebuilt are held until they are dropped; a delta against one of them has a
-    // base the history made.
-    let (keep, made) = (hold.keeper(), hold.keeper().made(true));
+    // base the history made, one against the given versions alone the history's own.
+    let (keep, made) = (hold.keeper().base_kept(true), hold.keeper());
     for k in 0..n {
         if !needed[k] {
             continue;
@@ -295,7 +295,7 @@ pub(crate) fn decode_into(history: &[Version], delta: &[u8], lim: crate::Lim<'_>
         .collect::<Result<Vec<_>, _>>()?;
     let mut hold = lim.hold(0)?;
     let versions = rebuild(history, &wanted, (&hold, lim.out), spare);
-    hold.made(wanted.iter().any(|&j| matches!(history[j], Version::Delta(_))));
+    hold.base_kept(wanted.iter().all(|&j| matches!(history[j], Version::Data(_))));
     let done = versions.and_then(|versions| {
         let parts: Vec<&[u8]> = wanted.iter().map(|&j| versions[j].as_deref().expect("rebuilt")).collect();
         // An output with no memory of its own takes a version's that is done.

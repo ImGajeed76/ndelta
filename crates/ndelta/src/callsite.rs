@@ -233,7 +233,7 @@ const fn uleb_len(v: u32) -> usize {
 
 /// The rows of every call-site table of `data` ([`tables`], [`rows`]): the stream the new
 /// data's taken records are coded against.
-fn all_rows(data: &[u8]) -> Vec<u8> {
+pub(crate) fn all_rows(data: &[u8]) -> Vec<u8> {
     all_rows_of(data, &tables(data, crate::Lim::none(usize::MAX)).map(|t| t.0).unwrap_or_default())
 }
 
@@ -299,6 +299,8 @@ pub(crate) fn split(delta: &[u8]) -> Result<(&[u8], &[u8]), Error> {
 /// rows in shortest form to its exact length.
 pub(crate) fn fill(out: &mut [u8], base: &[u8], rows: &[u8], lim: crate::Lim<'_>) -> Result<(), Error> {
     crate::core_inner(rows)?;
+    #[cfg(all(test, feature = "std"))]
+    crate::sync::seen_made("call sites", lim);
     // The output's tables, held from when they are made (by the hold `tables` returns, which
     // every later step is taken inside).
     let (found, found_held) = tables(out, lim)?;

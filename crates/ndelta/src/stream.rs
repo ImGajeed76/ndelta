@@ -1211,7 +1211,8 @@ fn decode_filtered(
     lim.output(size).map_err(invalid)?;
     let (segment, parts, read) = crate::segment_entries(base.len(), &inner[used..], size);
     choice.apply_limited(base, 0, true, lim).map_err(invalid)?;
-    let filtered = crate::InPlace::new(base, |base| choice.apply(base, 0, false));
+    let filtered = crate::Filtered::new(base, |base| choice.apply(base, 0, false), lim);
+    let lim = filtered.lim(lim.out);
     let written = match read {
         Ok(()) => undo_in_order(&filtered, choice, &parts, (segment, size), (out, lim), sign),
         // Entries up to one that does not read: decoded first (a fault in them comes first in

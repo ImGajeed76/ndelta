@@ -615,7 +615,7 @@ pub(crate) fn decode(base: &[u8], delta: &[u8], lim: crate::Lim<'_>, spare: &mut
     // the inner delta's output.
     let hold = lim.hold(base.len().saturating_mul(2))?;
     let expanded_base = expand(base, &runs(base));
-    let keep = hold.keeper().made(true);
+    let keep = hold.keeper();
     let expanded = crate::decode_one_with(&expanded_base, &delta[h.inner..], keep.lim(h.new_len), spare)?;
     let mut out = crate::room(h.new_len)?;
     let mut at = 0usize;

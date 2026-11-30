@@ -133,6 +133,8 @@ mod proofs;
 // without the `containers` feature).
 #[cfg(any(feature = "containers", feature = "std"))]
 mod zip;
+#[cfg(all(test, feature = "std", feature = "containers"))]
+mod made_bases;
 #[cfg(feature = "words")]
 mod words;
 // The layer byte is known everywhere (to name the feature a decoder lacks).
@@ -256,6 +258,36 @@ impl<U: FnMut(&mut [u8])> core::ops::DerefMut for InPlace<'_, U> {
 impl<U: FnMut(&mut [u8])> Drop for InPlace<'_, U> {
     fn drop(&mut self) {
         (self.undo)(self.data);
+    }
+}
+
+/// The caller's base changed in place by a filter ([`InPlace`]), with the limits of decodes
+/// against it, whose base is made ([`sync::Lim::changed`]): a layer inside that scans it
+/// charges what it finds, as for a copy a layer makes.
+#[cfg(any(feature = "std", feature = "containers"))]
+pub(crate) struct Filtered<'a, 'h, U: FnMut(&mut [u8])> {
+    data: InPlace<'a, U>,
+    mem: sync::Mem<'h>,
+}
+
+#[cfg(any(feature = "std", feature = "containers"))]
+impl<'a, 'h, U: FnMut(&mut [u8])> Filtered<'a, 'h, U> {
+    /// `data`, already filtered, how to put it back, and the limits of the layer that filtered it.
+    pub(crate) fn new(data: &'a mut [u8], undo: U, lim: Lim<'h>) -> Self {
+        Self { data: InPlace::new(data, undo), mem: lim.changed() }
+    }
+
+    /// Limits of at most `out` bytes of output for decodes against the filtered base.
+    pub(crate) fn lim(&self, out: usize) -> Lim<'_> {
+        self.mem.lim(out)
+    }
+}
+
+#[cfg(any(feature = "std", feature = "containers"))]
+impl<U: FnMut(&mut [u8])> core::ops::Deref for Filtered<'_, '_, U> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -973,7 +1005,10 @@ impl DecodeOptions {
     ///
     /// Everything else whose size the delta sets is taken from one budget of `bytes` for the
     /// call, whole for each step and before it is allocated: a container's scan of a base another
-    /// layer made (a history's version, base64's or a font's: its copy and chunk index, and three
+    /// layer made rather than the caller's bytes untouched (a filter's copy or the base it filters
+    /// in place, filter 10's remapped copy, the word layer's rewritten base, the call-site rows,
+    /// a history's versions joined or rebuilt, base64's expanded base, a font's transformed one:
+    /// its copy and chunk index, and three
     /// times its streams' plain text, a stream stopped past a third of what is left), its inner
     /// delta output and the streams it rebuilds (three times the room the new data leaves them:
     /// one at a time, each stopped once past it), the tables and windows of the xz and zstd compressors it runs
@@ -4093,9 +4128,9 @@ fn decode_segment_into(base: &[u8], body: &[u8], (layout, len, cursor): (u64, us
         }
         LAYOUT_FAST => fast::decode_output(base, body, len, cursor, out),
         LAYOUT_SEGMENTED => {
-            // The entry's output, held until it is in its place.
+            // The entry's output, held until it is in its place; its base a slice of this one.
             let hold = lim.hold(0)?;
-            let keep = hold.keeper();
+            let keep = hold.keeper().base_kept(true);
             out.buf.extend_from_slice(&archive_entry(base, body, len, cursor, keep.lim(len))?);
             Ok(())
         }
@@ -4279,8 +4314,8 @@ pub(crate) fn decode_one_mut(base: &mut [u8], delta: &[u8], lim: Lim<'_>) -> Res
             // made again) once the inner delta is decoded.
             let held = lim.hold(choice.scratch(base, lim))?;
             choice.apply(base, 0, true);
-            let filtered = InPlace::new(base, |base| choice.apply(base, 0, false));
-            let out = decode_one(&filtered, inner, held.lim(lim.out));
+            let filtered = Filtered::new(base, |base| choice.apply(base, 0, false), held.lim(lim.out));
+            let out = decode_one(&filtered, inner, filtered.lim(lim.out));
             drop(filtered);
             drop(held);
             let mut out = out?;

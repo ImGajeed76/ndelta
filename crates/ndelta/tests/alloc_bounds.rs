@@ -2720,3 +2720,167 @@ fn contract_holds_for_png_scan_of_a_made_base() {
     let r = made_base_at_least("PNG scan of a made base (least)", &history, &d2, (v1.len(), v2.len()));
     assert!(r.as_ref() == Ok(&v2), "{:?}", r.map(|v| v.len()));
 }
+
+/// A zstd frame of `plain` zero bytes in RLE blocks (one segment, a 4-byte content size).
+#[cfg(feature = "zstd")]
+fn zstd_rle_frame(plain: usize) -> Vec<u8> {
+    let mut out = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    out.extend_from_slice(&u32::try_from(plain - 256).unwrap().to_le_bytes());
+    let mut left = plain;
+    while left > 0 {
+        let block = left.min(1 << 17);
+        left -= block;
+        let header = u32::try_from(block).unwrap() << 3 | 1 << 1 | u32::from(left == 0);
+        out.extend_from_slice(&header.to_le_bytes()[..3]);
+        out.push(0);
+    }
+    out
+}
+
+/// A segmented core delta of `new_len` bytes after `base_len`, one segment: an archive entry of
+/// the whole base and `entry`.
+#[cfg(feature = "zstd")]
+fn one_archive_entry(base_len: usize, new_len: usize, entry: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    varint(&mut body, base_len as u64);
+    body.extend_from_slice(entry);
+    let diff = i64::try_from(new_len).unwrap() - i64::try_from(base_len).unwrap();
+    let mut d = Vec::new();
+    varint(&mut d, ((diff << 1) ^ (diff >> 63)).cast_unsigned() << 4 | 2 << 2 | 0b10);
+    for v in [16, 0, (body.len() as u64) << 2 | 2, 1, 2] {
+        varint(&mut d, v);
+    }
+    d.extend_from_slice(&body);
+    d
+}
+
+/// A container delta scanning for zstd streams (`Scan::big`), one stream declared, rebuilding
+/// `new_len` bytes with the core delta `inner`.
+#[cfg(feature = "zstd")]
+fn zstd_scan(new_len: usize, inner: &[u8]) -> Vec<u8> {
+    let mut d = vec![0x40u8];
+    for v in [64 | 128, new_len as u64, 1, 0, 9, 0, 2] {
+        varint(&mut d, v);
+    }
+    d.extend_from_slice(inner);
+    d
+}
+
+/// Peak of `decode` checked against the contract's bound for a caller's base of no streams.
+#[cfg(feature = "zstd")]
+fn peak_within(label: &str, most: usize, decode: impl FnOnce() -> String) {
+    let baseline = reset_peak();
+    let r = decode();
+    let peak = peak_delta(baseline);
+    eprintln!("{label}: peak {peak}, bound {most}, {r}");
+    assert!(peak <= most, "{label}: peak {peak} > {most} ({r})");
+}
+
+/// rerev-a11 B-1: a container inside a base a layer derived from the caller's (filtered, in a
+/// copy or in place; the call-site layer's rows; versions joined), the caller's base holding no
+/// compressed stream (no `E`): the 256 MiB zstd frame the derived base holds is expanded within
+/// the limit (it was outside it, 256 MiB for a 1 MiB limit). Every decoder: in memory, streamed,
+/// streamed in place, mapped in place.
+#[cfg(feature = "zstd")]
+#[test]
+fn contract_holds_for_containers_in_derived_bases() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = 1 << 20;
+    let inner = ndelta::encode_with(&[0u8; 64], &[0u8; 64], ndelta::Options::level(1).check(false).containers(false));
+    let scan = zstd_scan(64, &inner);
+
+    // Filter 1 (ARM64): one branch word filtered into the zstd magic's last byte, a frame of
+    // 0x1000_9500 bytes (its content size holds the branch opcode).
+    let frame = zstd_rle_frame(0x1000_9500);
+    let (code, pc) = (0x80usize, 0x100usize);
+    let mut elf = vec![0u8; (pc - 3 + frame.len()).next_multiple_of(16)];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    for (at, v, n) in [(16, 2u64, 2), (18, 183, 2), (20, 1, 4), (32, 64, 8), (52, 64, 2), (54, 56, 2), (56, 1, 2), (64, 1, 4), (68, 5, 4)] {
+        elf[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+    }
+    let size = (elf.len() - code) as u64;
+    for (at, v) in [(72, code as u64), (80, 0x40_0000 + code as u64), (88, 0x40_0000 + code as u64), (96, size), (104, size), (112, 0x1000)] {
+        elf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    elf[pc - 3..pc - 3 + frame.len()].copy_from_slice(&frame);
+    let word = u32::from_le_bytes(elf[pc..pc + 4].try_into().unwrap());
+    assert_eq!(word >> 26, 0x25, "a branch");
+    let before = (word & 0xfc00_0000) | (word.wrapping_sub(u32::try_from(pc >> 2).unwrap()) & 0x03ff_ffff);
+    elf[pc..pc + 4].copy_from_slice(&before.to_le_bytes());
+    assert!(!elf.windows(4).any(|w| w == [0x28, 0xb5, 0x2f, 0xfd]), "no stream in the caller's base");
+    let filtered = [&[0x20u8, 1][..], &one_archive_entry(elf.len(), 64, &scan)].concat();
+    for threads in [1, 8] {
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(m)).threads(threads);
+        let most = bound(m, threads, (&elf, &filtered), Shape::default(), (64, false));
+        peak_within(&format!("B-1 filtered copy, threads {threads}"), most, || format!("{:?}", ndelta::decode_with(&elf, &filtered, opts)));
+        let most = bound(m, threads, (&elf, &filtered), Shape::default(), (64, true));
+        peak_within(&format!("B-1 filtered copy streamed, threads {threads}"), most, || format!("{:?}", ndelta::decode_stream(&elf, &filtered[..], std::io::sink(), opts)));
+        let mut b = elf.clone();
+        peak_within(&format!("B-1 filtered in place streamed, threads {threads}"), most, || format!("{:?}", ndelta::decode_stream_mut(&mut b, &filtered[..], std::io::sink(), opts)));
+        assert!(b == elf, "the base put back");
+        // Inside the call-site layer: the whole delta filtered in place.
+        let empty_rows = ndelta::encode_with(b"", b"x", ndelta::Options::level(0).check(false));
+        let mut sites = vec![0x20u8, 14];
+        varint(&mut sites, empty_rows.len() as u64);
+        sites.extend_from_slice(&empty_rows);
+        sites.extend_from_slice(&filtered);
+        let most = bound(m, threads, (&elf, &sites), Shape::default(), (64, true));
+        peak_within(&format!("B-1 filtered in place mapped, threads {threads}"), most, || format!("{:?}", ndelta::decode_mapped_mut(&mut b, &sites, std::io::sink(), opts)));
+        assert!(b == elf, "the base put back");
+    }
+
+    // The call-site layer's rows: an LSDA's ULEB128 rows that are the frame's words.
+    let mut frame = zstd_rle_frame(256 << 20);
+    frame.resize(frame.len().next_multiple_of(16), 0);
+    let (mut table, mut last_end, mut pad) = (Vec::new(), 0u32, 0u32);
+    for row in frame.as_chunks::<16>().0 {
+        let w = |k: usize| u32::from_le_bytes(row[4 * k..4 * k + 4].try_into().unwrap());
+        let start = last_end.wrapping_add(w(0));
+        let landing = if w(2) == 0 { 0 } else if w(2) == pad.wrapping_neg() { pad } else { pad.wrapping_add(w(2)) };
+        for v in [start, w(1), landing, w(3)] {
+            varint(&mut table, u64::from(v));
+        }
+        last_end = start.wrapping_add(w(1));
+        if landing != 0 {
+            pad = landing;
+        }
+    }
+    let mut except = vec![0xff, 0xff, 0x01];
+    varint(&mut except, table.len() as u64);
+    except.extend_from_slice(&table);
+    // A CIE ("zLR", both pointers udata4) and an FDE naming the LSDA at the first section.
+    let mut frames = Vec::new();
+    let cie = [0u8, 0, 0, 0, 1, b'z', b'L', b'R', 0, 1, 1, 0, 2, 3, 3, 0];
+    frames.extend_from_slice(&16u32.to_le_bytes());
+    frames.extend_from_slice(&cie);
+    let mut fde = (u32::try_from(frames.len()).unwrap() + 4).to_le_bytes().to_vec();
+    for v in [0x40_0000u32, 0x100] {
+        fde.extend_from_slice(&v.to_le_bytes());
+    }
+    fde.push(4);
+    fde.extend_from_slice(&0x40_0040u32.to_le_bytes());
+    fde.extend_from_slice(&[0, 0, 0]);
+    frames.extend_from_slice(&u32::try_from(fde.len()).unwrap().to_le_bytes());
+    frames.extend_from_slice(&fde);
+    frames.extend_from_slice(&0u32.to_le_bytes());
+    let base = elf_with(&[(".gcc_except_table", &except), (".eh_frame", &frames)]);
+    assert!(!base.windows(4).any(|w| w == [0x28, 0xb5, 0x2f, 0xfd]), "no stream in the caller's base");
+    let two = ndelta::encode_with(&[0u8; 2], &[0u8; 2], ndelta::Options::level(1).check(false).containers(false));
+    let rows = one_archive_entry(frame.len(), 2, &zstd_scan(2, &two));
+    let mut sites = vec![0x20u8, 14];
+    varint(&mut sites, rows.len() as u64);
+    sites.extend_from_slice(&rows);
+    sites.extend_from_slice(&ndelta::encode_with(&base, b"", ndelta::Options::level(1).check(false).containers(false)));
+    let r = within_contract("B-1 call-site rows", &base, &sites, Shape::default(), (64, m));
+    assert!(r.is_err());
+
+    // Two given versions joined across the frame's magic.
+    let frame = zstd_rle_frame(256 << 20);
+    let history = [ndelta::Version::Data(&frame[2..]), ndelta::Version::Data(&frame[..2])];
+    let joined = [&[0x08u8, 2, 0, 0][..], &scan].concat();
+    for threads in [1, 8] {
+        let opts = ndelta::DecodeOptions::default().max_output(64).max_memory(Some(m)).threads(threads);
+        let most = bound(m, threads, (&frame, &joined), Shape::default(), (64, false));
+        peak_within(&format!("B-1 versions joined, threads {threads}"), most, || format!("{:?}", ndelta::decode_with(&history[..], &joined, opts)));
+    }
+}

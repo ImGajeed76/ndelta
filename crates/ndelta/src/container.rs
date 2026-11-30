@@ -2908,6 +2908,8 @@ fn decode_body(
     // One scan at a time, then the inner output: a caller's base's streams are in `E`; a made base
     // is scanned holding all the chain may take, the rest given back (with a limit, one thread).
     let limited = lim.limited();
+    #[cfg(all(test, feature = "std"))]
+    crate::sync::seen_made("container", lim);
     let budget = if limited && lim.made() { lim.avail() } else { usize::MAX };
     let hold = lim.hold(if budget == usize::MAX { 0 } else { budget })?;
     let threads = crate::decode_cores();
@@ -2937,8 +2939,9 @@ fn decode_body(
     // The same bound as the scan's (`Scan::big` raises it).
     let (_, max_plain) = limits(scan);
     // With streams expanded into it, the inner delta's base is one this layer made: what layers
-    // inside find in it (the call-site layer's tables) is charged, not in `E`.
-    let keep = hold.keeper().made(!places.is_empty());
+    // inside find in it (the call-site layer's tables) is charged, not in `E`. Without, it is
+    // this layer's own base, copied unchanged.
+    let keep = hold.keeper().base_kept(places.is_empty());
     let body = crate::decode_one_mut(&mut base_plain, body, keep.lim(max_plain.saturating_add(new_len)))?;
     let corrections_len = manifest
         .iter()
